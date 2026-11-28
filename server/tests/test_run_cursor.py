@@ -1559,6 +1559,133 @@ sys.exit(7)
         self.assertEqual([event.get("cursor_root_blob_id") for event in events if event["type"] == "process_started"], [None, None])
         self.assertEqual(self.session["cursor_session_id"], "parent-chat")
 
+    @contextmanager
+    def _idle_limit_after_init(self, seconds: float):
+        """An idle limit of `seconds` for each start from its init line on, and none before it: the time a
+        process takes to start is not the silence these tests are about. The warning comes at half the limit."""
+        no_limit = agent_server.CURSOR_STARTUP_TIMEOUT_SECONDS + agent_server.CURSOR_TURN_TIMEOUT_SECONDS
+        mark_ready, append_event = agent_server.mark_provider_turn_ready, agent_server.append_event
+
+        def limit(value: float) -> None:
+            agent_server.CURSOR_IDLE_WARN_SECONDS, agent_server.CURSOR_IDLE_TIMEOUT_SECONDS = value / 2, value
+
+        async def ready(*args: object) -> None:
+            await mark_ready(*args)
+            limit(seconds)
+
+        async def append(session_id: str, event_type: str, payload: dict | None = None) -> dict:
+            if event_type == "process_started":
+                limit(no_limit)
+            return await append_event(session_id, event_type, payload)
+
+        limit(no_limit)
+        with patch.object(agent_server, "mark_provider_turn_ready", ready), patch.object(agent_server, "append_event", append):
+            yield
+
+    # What the idle limit's notice says, for a limit of 0.2 seconds.
+    CONTINUED = (
+        "Cursor produced no output for 0.2 seconds while no tool call was running, and its process was ended. "
+        "The turn continues automatically in a new process. This is continue {} of at most 3 in a row without progress."
+    )
+
+    async def test_a_start_that_waits_for_a_tool_call_it_began_is_not_idle(self) -> None:
+        # The CLI's lines around a sub-agent, as measured on 2026.11.22: one when it starts, one when it ends,
+        # nothing in between. Here the sub-agent runs for six idle limits.
+        started, completed = (
+            json.dumps({
+                "type": "tool_call", "subtype": subtype, "call_id": "task-1", "session_id": "cursor-sess-test",
+                "tool_call": {"taskToolCall": {"args": {"description": "Fix the tests"}, **result}},
+            })
+            for subtype, result in (("started", {}), ("completed", {"result": {"success": {}}}))
+        )
+        script = f"""#!/usr/bin/env python3
+import sys, time
+sys.stdin.read()
+print({json.dumps(_init_event())!r}, {started!r}, sep="\\n", flush=True)
+time.sleep(1.2)
+print({completed!r}, {json.dumps(_result_event("Done."))!r}, sep="\\n", flush=True)
+"""
+        with self._idle_limit_after_init(0.2):
+            events = await self._run_script(script)
+        # No warning either: the chat must not read as idle while the sub-agent works.
+        self.assertEqual([event["type"] for event in events], [
+            "process_started", "tool_started", "tool_finished", "provider_session", "turn_finished",
+        ])
+        self.assertEqual((events[2]["tool_id"], events[2]["exit_code"]), ("task-1", 0))
+        self.assertEqual((events[-1]["is_error"], events[-1]["result_text"]), (False, "Done."))
+
+    async def test_a_start_line_repeated_for_an_ended_tool_call_does_not_open_the_call_again(self) -> None:
+        # When the CLI resumes its stream after a reconnect it repeats the lines of the step it resumes
+        # (measured on 2026.11.22): the start line of each call, and the end line of each call that has ended.
+        events = await self._run_script(_event_script([_init_event(), *TOOL_CALL, *TOOL_CALL, _result_event("Done.")]))
+        self.assertEqual([event["type"] for event in events], [
+            "process_started", "tool_started", "tool_finished", "provider_session", "turn_finished",
+        ])
+        self.assertEqual((events[2]["exit_code"], events[-1]["is_error"]), (0, False))
+
+    async def test_a_silent_start_with_no_tool_call_open_is_continued_and_the_turn_ends_normally(self) -> None:
+        # The first start ends a tool call, repeats the call's start line and then prints nothing more: no call
+        # is open, so the idle limit ends it.
+        script = self._retried_cli(
+            {"events": [*TOOL_CALL, TOOL_CALL[0]], "root": "root-1", "hang": 60},
+            {"events": [_result_event("Done.")], "root": "root-2"},
+        )
+        with self._idle_limit_after_init(0.2), patch.object(agent_server, "record_runtime_failure") as failure:
+            events = await self._run_script(script)
+
+        self.assertEqual([event["type"] for event in events], [
+            "process_started", "tool_started", "tool_finished", "idle_warning", "reasoning_summary",
+            "process_started", "provider_session", "turn_finished",
+        ])
+        # The notice is public commentary of the Cursor backend, like the notice of a retry.
+        self.assertEqual((events[4]["phase"], events[4]["backend"], events[4]["text"]), ("commentary", "cursor", self.CONTINUED.format(1)))
+        terminal = events[-1]
+        self.assertEqual((terminal["is_error"], terminal["exit_code"], terminal["result_text"]), (False, 0, "Done."))
+        self.assertNotIn("message", terminal)
+        failure.assert_not_called()
+        # The continue resumed the conversation, which held the prompt, and was told to go on.
+        first, second = self._cli_starts()
+        self.assertNotIn("--resume", first["argv"])
+        self.assertEqual((second["argv"][second["argv"].index("--resume") + 1], second["prompt"]), ("cursor-sess-test", "go on"))
+
+    async def test_after_three_continues_in_a_row_without_progress_the_turn_fails_and_says_how_often_it_was_continued(self) -> None:
+        silent = {"hang": 60}
+        with self._idle_limit_after_init(0.2):
+            events = await self._run_script(self._retried_cli({"root": "root-1", **silent}, *[silent] * 4))
+
+        self.assertEqual(self._notices(events), [self.CONTINUED.format(number) for number in (1, 2, 3)])
+        self.assertEqual([start["prompt"] for start in self._cli_starts()[1:]], ["go on"] * 3)
+        error, = (event for event in events if event["type"] == "error")
+        self.assertEqual(error["message"], (
+            "Cursor produced no output for 0.2 seconds. The turn had already been continued automatically 3 times "
+            "in a row without progress."
+        ))
+        terminal = events[-1]
+        self.assertEqual((terminal["type"], terminal["is_error"], terminal["message"]), ("turn_finished", True, error["message"]))
+        self.assertNotIn(self.session_id, agent_server.BUSY_SESSIONS)
+
+    async def test_stop_at_a_continue_ends_the_turn_as_stopped_and_the_chat_keeps_the_conversation(self) -> None:
+        saved = agent_server.cursor_history.LocalSession(
+            "cursor-sess-test", self.cwd, None, 0.0, Path(self.cwd) / "transcript.jsonl",
+        )
+
+        def stop_requested_meanwhile(*_args: object) -> object:
+            # Stop arrives after the silent start has ended, while the server looks up what it stored.
+            agent_server.STOP_REQUESTS.add(self.session_id)
+            return saved
+
+        with self._idle_limit_after_init(0.2), patch.object(agent_server.cursor_history, "find_session", side_effect=stop_requested_meanwhile):
+            events = await self._run_script(self._retried_cli({"events": TOOL_CALL, "root": "root-1", "hang": 60}, {}))
+
+        self.assertEqual(len(self._cli_starts()), 1)
+        terminal = events[-1]
+        self.assertEqual((terminal["type"], terminal["stopped"], terminal["is_error"]), ("turn_finished", True, False))
+        self.assertNotIn("message", terminal)
+        self.assertEqual([event["type"] for event in events if event["type"] == "error"], [])
+        # The next message resumes the conversation that holds this turn's work.
+        self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+        self.assertNotIn(self.session_id, agent_server.BUSY_SESSIONS)
+
     async def test_session_id_is_pinned_across_every_projected_event(self) -> None:
         for event in (
             {
@@ -2091,9 +2218,10 @@ print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":
             agent_server.CURSOR_IDLE_WARN_SECONDS = 0.02
             agent_server.CURSOR_IDLE_TIMEOUT_SECONDS = 0.12
 
+        # No continue: this test is about the one idle period of one start.
         with patch.object(
             agent_server, "mark_provider_turn_ready", side_effect=arm_idle_after_ready,
-        ) as ready:
+        ) as ready, patch.object(agent_server, "CURSOR_IDLE_CONTINUE_LIMIT", 0):
             events = await self._run_script(
                 """#!/usr/bin/env python3
 import json, sys, time

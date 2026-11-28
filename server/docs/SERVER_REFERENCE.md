@@ -955,6 +955,11 @@ transport stderr is drained while the CLI runs. A Codex parent turn waiting
 for its subagents re-reads the spawn tree every 60 s
 (`CODEX_CHILD_CONTINUATION_PROBE_SECONDS`) and ends as completed at the idle
 limit; a Codex turn waiting for the user's approval or answer is not idle.
+A Cursor turn is not idle while a tool call its CLI started is open (a
+sub-agent, a shell command); the absolute turn limit bounds that wait. With
+no call open, 900 s without a stream line end the CLI process, and the turn
+continues in a new process on the same conversation, at most 3 times in a row
+without progress.
 
 Claude-controls capability v3 adds authenticated MCP management without
 changing global API contract v13. Clients gate on

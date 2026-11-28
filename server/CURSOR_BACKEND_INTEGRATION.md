@@ -56,7 +56,17 @@ Each turn launches the exact admitted executable in print mode with
 `--output-format stream-json`. The runner:
 
 - drains stderr concurrently with a bounded retained tail;
-- enforces startup, idle, absolute wall-clock, and post-terminal-exit limits;
+- enforces startup, idle, absolute wall-clock, and post-terminal-exit limits.
+  The idle limit (`AGENTSDOCK_CURSOR_IDLE_TIMEOUT_SECONDS`, 900 s without a
+  stream line) does not run while a tool call the CLI started is open: the CLI
+  prints nothing between a call's start line and its end line, for a sub-agent
+  (`task`), a shell command or an `await`. The absolute limit and Stop bound
+  such a call. A start that the idle limit ends is continued in the same turn:
+  the server starts the CLI again on the same conversation with the prompt
+  `go on` and adds a notice to the turn. After 3 continues in a row without a
+  tool call or text the turn fails, and its error says how often it was
+  continued. A start that ended with RESOURCE_EXHAUSTED is retried the same
+  way, after a wait, up to 8 times in a row;
 - treats unknown schema, approval requests, missing init/result events,
   logical `is_error`, nonzero exits, and timeout/stop conditions explicitly;
 - bounds assistant/reasoning/tool payloads and aggregate in-memory tool/text

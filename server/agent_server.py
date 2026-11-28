@@ -1167,6 +1167,11 @@ CURSOR_IDLE_TIMEOUT_SECONDS = max(
     float(agentsdock_setting("CURSOR_IDLE_TIMEOUT_SECONDS", "900")),
 )
 CURSOR_IDLE_WARN_SECONDS = min(300.0, CURSOR_IDLE_TIMEOUT_SECONDS / 2)
+# A Cursor start that the idle limit ended is continued in the same turn (run_cursor_process), at once: it has
+# already been silent for the whole limit. At most this many in a row without progress, then the turn fails.
+# Each costs the limit, so 3 allow an hour of silence in all (4 x 900 s); the 8 that
+# CURSOR_PROVIDER_RETRY_WAITS_SECONDS allows a busy provider would allow 2 h 15 min.
+CURSOR_IDLE_CONTINUE_LIMIT = 3
 CURSOR_POST_TERMINAL_EXIT_SECONDS = max(
     0.1,
     float(agentsdock_setting("CURSOR_POST_TERMINAL_EXIT_SECONDS", "30")),
@@ -70606,7 +70611,8 @@ async def run_cursor_process(
     """Run one bounded, resumable Cursor CLI turn in a fresh subprocess.
 
     After the model provider returned RESOURCE_EXHAUSTED the turn waits and is retried in another
-    subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS).
+    subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is continued the
+    same way, without a wait (CURSOR_IDLE_CONTINUE_LIMIT).
     """
     goal_cleanup_state = {"finished": False}
     try:
@@ -70797,6 +70803,7 @@ async def _run_cursor_process_impl(
     # directory, the diff baseline, the prompt, the model, the text, the changed paths, the artifacts and the
     # terminal event. The absolute turn timeout bounds the turn across its starts and waits. A start owns its
     # process and what it reads from it, with its startup timeout and its tool-call and stream ceilings.
+    # A pass after the first can also be a continue after the idle limit ended the start before it.
     while True:
         cmd = build_cursor_cmd(
             runner_sess,
@@ -70945,6 +70952,8 @@ async def _run_cursor_process_impl(
         terminal_exit_forced = False
         stream_error: str | None = None
         timeout_error: str | None = None
+        # Whether timeout_error is the idle limit: such a start is continued below, the other timeouts end the turn.
+        idle_ended = False
         turn_is_error = False
         result_text = ""
         cursor_usage: dict[str, int] = {}
@@ -71114,6 +71123,15 @@ async def _run_cursor_process_impl(
                         )
                         await terminate_process_tree(proc)
                         break
+                    # The CLI prints nothing between the start line and the end line of a tool call (measured on
+                    # 2026.11.22 for a `task` sub-agent, a shell command and an `await`), so a start with a call open
+                    # waits for its own work and is not idle. This holds for every tool: the stream is the same for
+                    # each, and a list of the slow ones would miss the next one the CLI adds. A call that never ends
+                    # is bounded by the absolute turn timeout above and by Stop. A shell call also ends at its own
+                    # `timeout` argument; a sub-agent has no limit of its own.
+                    if tool_calls:
+                        last_event_monotonic = now_monotonic
+                        continue
                     if idle >= CURSOR_IDLE_WARN_SECONDS and not idle_warning_emitted:
                         await append_event(session_id, "idle_warning", {"run_id": run_id, "idle_seconds": int(idle)})
                         idle_warning_emitted = True
@@ -71122,6 +71140,7 @@ async def _run_cursor_process_impl(
                             "Cursor produced no output for "
                             f"{CURSOR_IDLE_TIMEOUT_SECONDS:g} seconds."
                         )
+                        idle_ended = True
                         await terminate_process_tree(proc)
                         break
                     continue
@@ -71269,7 +71288,11 @@ async def _run_cursor_process_impl(
                             else {"value": bounded_args}
                         ),
                     }
-                    tool_calls[call_id] = tool
+                    # load-bearing: tool_calls holds the open calls, which the idle limit above and the end of the
+                    # start read. The CLI writes a `started` line for every such update it receives, without
+                    # checking the call: one that arrives for a call that has ended must not open it again.
+                    if call_id not in finished_tool_ids:
+                        tool_calls[call_id] = tool
                     changed_paths.update(tool_changed_paths(tool))
                     if call_id not in started_tool_ids:
                         started_tool_ids.add(call_id)
@@ -71503,7 +71526,7 @@ async def _run_cursor_process_impl(
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
         # named one.
         root_before = conversation_root
-        if resource_exhausted and provider_id:
+        if (resource_exhausted or idle_ended) and provider_id:
             try:
                 conversation_root = await asyncio.to_thread(
                     cursor_history.latest_root_blob_id if root_before else cursor_history.new_session_root_blob_id,
@@ -71520,6 +71543,17 @@ async def _run_cursor_process_impl(
             and None not in (root_before, conversation_root) and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
             else None
         )
+        # A start that the idle limit ended is continued without a wait, on the same terms: the conversation
+        # could be read, and the count of starts in a row without progress allows it (CURSOR_IDLE_CONTINUE_LIMIT).
+        # The error of a turn that is not continued says how often it was.
+        if idle_ended and not stopped:
+            if None not in (root_before, conversation_root) and retries < CURSOR_IDLE_CONTINUE_LIMIT:
+                retry_wait = 0
+            elif retries:
+                timeout_error += (
+                    f" The turn had already been continued automatically {retries} time{'s' if retries > 1 else ''} "
+                    "in a row without progress."
+                )
         cursor_auth_signal = bool(
             not stopped
             and not resource_exhausted
@@ -71565,7 +71599,7 @@ async def _run_cursor_process_impl(
         elif turn_is_error and not provider_failure:
             provider_failure = cursor_logical_failure_message(result_text)
 
-        if timeout_error and not stopped:
+        if timeout_error and not stopped and retry_wait is None:
             await append_event(session_id, "error", {
                 "run_id": run_id,
                 "backend": BACKEND_CURSOR,
@@ -71627,10 +71661,10 @@ async def _run_cursor_process_impl(
             and terminal_event_seen
             and provider_started
         )
-        # A provider limit can end the first turn after tools have already run.
+        # A provider limit or the idle limit can end the first turn after tools have already run.
         # Bind that ID only if Cursor saved a conversation for this exact workspace.
         resumable_failure = False
-        if (resource_exhausted and provider_started and provider_id and not sess.get("cursor_session_id")
+        if ((resource_exhausted or idle_ended) and provider_started and provider_id and not sess.get("cursor_session_id")
                 and not standalone_provider_context
                 # load-bearing: a retry that starts another conversation must not leave the chat bound to this one.
                 and (retry_wait is None or conversation_root != root_before)):
@@ -71672,7 +71706,14 @@ async def _run_cursor_process_impl(
         await append_event(session_id, "reasoning_summary", {
             "run_id": run_id,
             "phase": "commentary",
+            # load-bearing: a server from before 2026-11-28 stored every Cursor thought as commentary without a
+            # backend, and the apps keep such an event in the reasoning trace. The backend keeps this notice public.
+            "backend": BACKEND_CURSOR,
             "text": (
+                f"Cursor produced no output for {CURSOR_IDLE_TIMEOUT_SECONDS:g} seconds while no tool call was running, and its "
+                "process was ended. The turn continues automatically in a new process. "
+                f"This is continue {retries + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
+                if idle_ended else
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
@@ -71741,7 +71782,7 @@ async def _run_cursor_process_impl(
         "stopped": stopped,
         "is_error": bool(not successful_terminal and not stopped),
         # The clients' latest-run banner reads the terminal event first.
-        **({"message": provider_failure} if resource_exhausted and not stopped else {}),
+        **({"message": provider_failure or timeout_error} if (resource_exhausted or idle_ended) and not stopped else {}),
         **({
             "input_tokens": cursor_usage.get("input_tokens"),
             "cached_input_tokens": cursor_usage.get("cache_read_tokens"),
