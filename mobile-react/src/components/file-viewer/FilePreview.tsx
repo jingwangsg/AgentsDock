@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { UITextView as SelectableText } from '@bsky.app/react-native-uitextview'
 import { Image } from 'expo-image'
-import { Pressable, ScrollView, StyleSheet, View } from 'react-native'
+import { Linking, Pressable, ScrollView, StyleSheet, View } from 'react-native'
+import WebView from 'react-native-webview'
 import { ActivityIndicator } from '../material/ActivityIndicator'
 import { Alert } from '../../lib/alert'
 import { AlertCircle, Code2, Download, Eye, FileQuestion, RefreshCw, RotateCcw, Save, Columns2 } from 'lucide-react-native'
@@ -14,6 +15,7 @@ import {
   type WorkspaceMarkdownMode,
 } from '../../editor/workspaceEditorLayout'
 import { mobileFileViewerKind, mobileTextPreviewLimit, type MobileFileViewerLayout } from '../../lib/file-viewer'
+import { HTML_PAGE_BASE_URL, buildHtmlPage, htmlPageNamesExternalResources } from '../../lib/html-page'
 import { dismissAppKeyboard } from '../../lib/app-keyboard'
 import { utf8ByteLength, workspaceTextIsDirectlyEditable } from '../../lib/workspace-file-editing'
 import { usePalette } from '../../theme'
@@ -73,12 +75,14 @@ export interface FilePreviewProps {
 export function FilePreview({ name, path, contentType, size, layout, previewURL, fallbackPreviewURL, imageCacheKeys, headers, loadText, saveText, maxEditableBytes, loadLocalPreview, onDirtyChange, onEditControllerChange, onTextSaved, imageViewer, onDownload }: FilePreviewProps) {
   const colors = usePalette()
   const kind = mobileFileViewerKind(name, contentType)
+  // An HTML file is loaded, bounded and edited as text; only the view it opens in differs.
+  const textual = kind === 'text' || kind === 'markdown' || kind === 'html'
   const textLimit = mobileTextPreviewLimit(layout)
   const serverTextLimit = typeof maxEditableBytes === 'number' && Number.isFinite(maxEditableBytes) && maxEditableBytes > 0 ? maxEditableBytes : textLimit
   // A mounted file keeps one limit. Responsive layout or late capability
   // updates must never reload and replace a draft that the user is editing.
   const effectiveTextLimit = useRef(Math.min(textLimit, serverTextLimit)).current
-  const tooLargeForText = (kind === 'text' || kind === 'markdown') && typeof size === 'number' && size > effectiveTextLimit
+  const tooLargeForText = textual && typeof size === 'number' && size > effectiveTextLimit
   const [revision, setRevision] = useState(0)
   const [text, setText] = useState<LoadedFileText | null>(null)
   const [localPreview, setLocalPreview] = useState<string | null>(null)
@@ -175,7 +179,7 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
     setEditorFallback(false)
     editorReadyRef.current = false
     updateSaveRequiresReload(false)
-    if ((kind === 'text' || kind === 'markdown') && !tooLargeForText && loadText) {
+    if (textual && !tooLargeForText && loadText) {
       setLoading(true)
       void loadText(effectiveTextLimit).then(value => {
         if (current) {
@@ -191,6 +195,12 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
             const bytes = utf8ByteLength(value.content)
             setMarkdownPreview(value.content)
             setMarkdownMode(defaultWorkspaceMarkdownMode(layoutRef.current, bytes))
+          }
+          // An HTML file opens as its page, through the Markdown source/preview switch. A cut-off file would
+          // be a broken page, so it stays in the source view.
+          if (kind === 'html' && !value.truncated) {
+            setMarkdownPreview(value.content)
+            setMarkdownMode('preview')
           }
         }
       }).catch(cause => {
@@ -415,6 +425,10 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   }, [])
   const effectiveMarkdownMode = workspaceMarkdownModeForLayout(markdownMode, layout)
   const markdownPanes = workspaceMarkdownPaneVisibility(effectiveMarkdownMode)
+  // One object per text: a fresh `source` identity makes the WebView reload the page.
+  const htmlSource = useMemo(() => kind === 'html' ? { html: buildHtmlPage(markdownPreview), baseUrl: HTML_PAGE_BASE_URL } : null, [kind, markdownPreview])
+  // Per text as well: the scan reads the whole file, up to megabytes, and this component renders again whenever its editing state changes.
+  const htmlNamesExternalResources = useMemo(() => kind === 'html' && htmlPageNamesExternalResources(markdownPreview), [kind, markdownPreview])
 
   if (loading) return <View style={styles.center}><ActivityIndicator color={colors.blue} /><Text style={{ color: colors.muted }}>Opening {name}…</Text></View>
   if (error) return <PreviewProblem title="Could not open file" message={error} onRetry={() => setRevision(value => value + 1)} onDownload={onDownload} />
@@ -436,7 +450,40 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
   }
   // The downloaded file goes to the bundled pdf.js page: Android's WebView has no PDF renderer, and iOS shows the same page.
   if (kind === 'pdf' && localPreview) return <PdfDocumentView key={localPreview} uri={localPreview} onError={setError} />
-  if ((kind === 'markdown' || kind === 'text') && text) {
+  if (textual && text) {
+    const htmlToggle = kind === 'html' && !text.truncated ? <EditorAction
+      icon={markdownPanes.preview ? Code2 : Eye}
+      label={markdownPanes.preview ? 'Source' : 'Preview'}
+      accessibilityLabel={markdownPanes.preview ? 'Show HTML source' : 'Show rendered page'}
+      testID="file-viewer-html-toggle"
+      onPress={() => selectMarkdownMode(markdownPanes.preview ? 'source' : 'preview')}
+    /> : null
+    const htmlPage = htmlSource && markdownPanes.preview ? <View style={styles.markdownPreviewPane}>
+      {htmlNamesExternalResources ? <Text testID="file-viewer-html-blocked" style={[styles.htmlNotice, { color: colors.muted, backgroundColor: colors.raised }]}>External resources in this page are not loaded.</Text> : null}
+      {/* The Canvas sheet's settings, minus its message bridge: the page gets no channel into the app. */}
+      <WebView
+        testID="file-viewer-html"
+        source={htmlSource}
+        // Every target reaches the handler below; the library itself opens whatever a narrower list leaves out.
+        originWhitelist={['*']}
+        javaScriptEnabled
+        domStorageEnabled={false}
+        cacheEnabled={false}
+        incognito
+        mixedContentMode="never"
+        allowFileAccess={false}
+        allowUniversalAccessFromFileURLs={false}
+        setSupportMultipleWindows={false}
+        style={styles.scroll}
+        onShouldStartLoadWithRequest={navigation => {
+          // iOS asks about the page's own load and its #fragment links. Any other target leaves the viewer
+          // through the system browser, or does not open.
+          if (navigation.url.split('#', 1)[0] === HTML_PAGE_BASE_URL) return true
+          if (/^https?:\/\//i.test(navigation.url)) void Linking.openURL(navigation.url).catch(() => undefined)
+          return false
+        }}
+      />
+    </View> : null
     const plainTextEditor = <TextInput
       key={`${fallbackRevision}:plain`}
       ref={fallbackEditorRef}
@@ -453,13 +500,14 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
       style={[styles.editor, layout === 'pad' && styles.editorPad, { color: colors.text, backgroundColor: colors.background }]}
     />
     return <View style={styles.documentViewer}>
-      {workspaceDocument ? <View collapsable={false} pointerEvents="auto" style={[styles.editorToolbar, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+      {workspaceDocument || htmlToggle ? <View collapsable={false} pointerEvents="auto" style={[styles.editorToolbar, { borderColor: colors.border, backgroundColor: colors.surface }]}>
         <View style={styles.editorStatus}>
-          <Text style={[styles.editorStatusText, { color: saveError || draftValidationError ? colors.red : dirty ? colors.orange : colors.muted }]} numberOfLines={1}>
+          {workspaceDocument ? <Text style={[styles.editorStatusText, { color: saveError || draftValidationError ? colors.red : dirty ? colors.orange : colors.muted }]} numberOfLines={1}>
             {saving ? 'Saving…' : saveError || draftValidationError || (dirty ? 'Unsaved changes' : editing ? 'Editing' : 'Read only')}
-          </Text>
+          </Text> : null}
         </View>
         {saveError ? <EditorAction icon={RefreshCw} label="Reload" accessibilityLabel="Reload file from disk" testID="workspace-file-edit-reload" onPress={reloadText} /> : null}
+        {htmlToggle}
         {editing
           ? <>
               {kind === 'markdown' ? <EditorAction icon={Code2} label="Source" accessibilityLabel="Show Markdown source" testID="workspace-markdown-source" selected={effectiveMarkdownMode === 'source'} onPress={() => selectMarkdownMode('source')} /> : null}
@@ -500,10 +548,11 @@ export function FilePreview({ name, path, contentType, size, layout, previewURL,
           style={[styles.markdownPreviewPane, !markdownPanes.preview && styles.hiddenEditorPane, layout === 'pad' && effectiveMarkdownMode === 'split' && [styles.markdownPreviewSplit, { borderColor: colors.border }]]}
           contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}
         ><MarkdownContent value={markdownPreview} /></ScrollView> : null}
+        {htmlPage}
       </View> : kind === 'markdown' ? <ScrollView testID="file-viewer-markdown" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
         {text.truncated ? <TruncationNotice /> : null}
         <MarkdownContent value={text.content} />
-      </ScrollView> : <ScrollView testID="file-viewer-text" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
+      </ScrollView> : htmlPage ?? <ScrollView testID="file-viewer-text" style={styles.scroll} contentContainerStyle={[styles.document, layout === 'pad' && styles.documentPad]}>
         {text.truncated ? <TruncationNotice /> : null}
         <SelectableText selectable uiTextView style={[styles.code, { color: colors.text, backgroundColor: colors.surface }]}>{text.content}</SelectableText>
       </ScrollView>}
@@ -620,6 +669,7 @@ const styles = StyleSheet.create({
   editorSourcePane: { flex: 1, minWidth: 0, minHeight: 0 },
   markdownPreviewPane: { flex: 1, minWidth: 0, minHeight: 0 },
   markdownPreviewSplit: { borderLeftWidth: StyleSheet.hairlineWidth },
+  htmlNotice: { paddingHorizontal: 14, paddingVertical: 7, fontSize: 11 },
   hiddenEditorPane: { display: 'none' },
   document: { width: '100%', maxWidth: 900, alignSelf: 'center', paddingHorizontal: 16, paddingVertical: 18 },
   documentPad: { paddingHorizontal: 28, paddingVertical: 24 },

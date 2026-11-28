@@ -10,7 +10,7 @@ const TEXT_FILENAMES = new Set([
   'dockerfile', 'gemfile', 'license', 'makefile', 'procfile', 'readme', 'workspace',
 ])
 
-export type MobileFileViewerKind = 'image' | 'video' | 'pdf' | 'markdown' | 'text' | 'unsupported'
+export type MobileFileViewerKind = 'image' | 'video' | 'pdf' | 'markdown' | 'html' | 'text' | 'unsupported'
 export type MobileFileViewerLayout = 'phone' | 'pad'
 
 export interface MobileFileViewerPaneVisibility {
@@ -51,6 +51,7 @@ export function mobileFileViewerKind(filename: string, recordedContentType?: str
   if (baseType.startsWith('video/')) return 'video'
   if (baseType === 'application/pdf') return 'pdf'
   if (baseType === 'text/markdown' || /\.(?:md|markdown)$/i.test(filename)) return 'markdown'
+  if (baseType === 'text/html' || /\.html?$/i.test(filename)) return 'html'
   if (isTextFile(filename, baseType)) return 'text'
   return 'unsupported'
 }
