@@ -4954,6 +4954,12 @@ def _copy_private_bounded_file(
                     raise ValueError("Git index exceeds the code-diff limit")
                 output.write(chunk)
             output.flush()
+        # load-bearing: Git compares a file's content with its index entry only
+        # when the entry's mtime is not older than the index file's own mtime.
+        # A copy stamped with the time of copying loses that comparison for a
+        # file rewritten with the same size in the second it was recorded, and
+        # `git add` on the copy then keeps the old content.
+        os.utime(destination, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
     except BaseException:
         with suppress(OSError):
             destination.unlink()
