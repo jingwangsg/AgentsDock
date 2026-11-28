@@ -258,9 +258,11 @@ class ExecutionTransportTests(unittest.IsolatedAsyncioTestCase):
 
         async def app(scope, receive, send):
             await send({"type": "http.response.start", "status": 200})
-            for index in range(512):
+            # 4 MiB is many times what the transport lets the app send ahead (2 chunks on macOS). 32 MiB cost
+            # 1.5 s of CPU in this debug event loop and overran the 5 s guard below on a loaded machine.
+            for index in range(64):
                 await send({"type": "http.response.body", "body": b"a" * 65536,
-                            "more_body": index < 511})
+                            "more_body": index < 63})
             finished.set()
 
         _, gateway = await self.start(app)
@@ -283,7 +285,7 @@ class ExecutionTransportTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
         await asyncio.wait_for(request, 5)
-        self.assertEqual(received_bytes, 512 * 65536)
+        self.assertEqual(received_bytes, 64 * 65536)
 
     async def test_gateway_loss_does_not_cancel_or_retry_accepted_mutation(self):
         accepted = asyncio.Event()

@@ -750,23 +750,32 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_edit_requests_of_one_canvas_file_run_one_after_another(self):
         order = []
+        three_started, release = asyncio.Event(), asyncio.Event()
 
         async def copy(_self, question, *, history, edit, on_step=None):
             canvas = "other" if "other.canvas.tsx" in question else "report"
             order.append(("start", canvas, edit))
-            await asyncio.sleep(0.05)
+            if len(order) == 3:
+                three_started.set()
+            await release.wait()
             order.append(("end", canvas, edit))
             return {"answer": "E"}
 
         chat = {"id": "probe", "backend": "gemini", "gemini_session_id": self.conversation()}
         with patch.object(server.AntigravitySideChat, "ask", copy), patch.dict(server.STORE.sessions, {"probe": chat}):
             handle = await server.create_canvas_comment_side_chat("probe")
-            await asyncio.gather(*(handle.ask(prompt, history=[]) for prompt in (
+            asks = asyncio.gather(*(handle.ask(prompt, history=[]) for prompt in (
                 self.comment("edit"), self.comment("edit"), self.comment("ask"), self.comment("edit", canvas="other"))))
-        # Two copies that changed one canvas file at once lost a change: the file's second edit request waits for
-        # the first, while a question and another file's edit request start at once.
-        self.assertEqual(order[:3], [("start", "report", True), ("start", "report", False), ("start", "other", True)])
-        self.assertEqual(order[-2:], [("start", "report", True), ("end", "report", True)])
+            await asyncio.wait_for(three_started.wait(), 5)
+            await asyncio.sleep(0.05)  # time for the file's second edit request to start, if nothing held it
+            # Two copies that changed one canvas file at once lost a change: the file's second edit request waits for
+            # the first, while a question and another file's edit request start at once.
+            self.assertEqual(order, [("start", "report", True), ("start", "report", False), ("start", "other", True)])
+            release.set()
+            await asyncio.wait_for(asks, 5)
+        # The file's two edit requests ran one after another: the second started after the first ended.
+        report_edits = [step for step, canvas, edit in order if (canvas, edit) == ("report", True)]
+        self.assertEqual(report_edits, ["start", "end", "start", "end"])
         # A file's lock is kept only while one of its edit requests runs or waits.
         self.assertEqual(len(server.CANVAS_EDIT_LOCKS), 0)
 

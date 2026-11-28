@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-11-29 — Uploads close their file once; the goal dialog closes when its chat changes backend; test isolation
+
+- Desktop uploads closed the uploaded file's descriptor twice. The upload body's read stream closed it when it was destroyed (Node does so even with `autoClose` off), and the code that opened the file closed it again after the upload. The second close failed with EBADF, or, if the descriptor number had been reused in between, closed another file or socket of the desktop's main process. The stream now leaves the descriptor to the code that opened it. Checked in the built desktop app against an isolated server: a 3 MB file attached through `/attach` uploaded completely (3,145,851 bytes stored), the main process held no descriptor for it afterwards, and its logs had no EBADF.
+- Because Claude, Cursor and Antigravity chats share one goal dialog state in the composer, a chat whose backend changed in place could open the new backend's goal dialog by itself, for example after another client switched a new Antigravity chat to Cursor while its goal dialog was open. The composer now records the backend the dialog was opened for and closes the dialog when the chat's backend changes. Checked in the built desktop app: with the goal dialog of a new Antigravity chat open, switching the chat to Cursor through the server closed it and opened no other dialog.
+- In the desktop app, Claude goal events, which the timeline does not show, no longer count as items of a history page; Cursor and Antigravity goal events already did not. Covered by a unit test; not checked in the app.
+- Server tests no longer read the instance registry under the account's home or take its history import lock. A local server takes the same lock during Import Chat, so a running test could make that Import Chat answer 503 "Local history import is busy", and a server's import could fail a test.
+- Availability: source only.
+
 ## 2026-11-29 — Composer dialogs and drafts survive a runtime check; an unanswered Hub request no longer refuses Antigravity turns
 
 - Found while testing goals: the Antigravity goal dialog closed by itself 3 times in about 9 runs. Each time fell on the desktop's 30-second health refresh, and the cause was two defects together.

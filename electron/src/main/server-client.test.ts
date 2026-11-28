@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TERMINAL_SHELL_EXITED_CLOSE_CODE } from '../shared/terminal'
 import { createHash } from 'node:crypto'
-import { closeSync, openSync } from 'node:fs'
+import { closeSync, fstatSync, openSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -2486,9 +2486,9 @@ describe('AgentServerClient live stream', () => {
       return {
         source: { fd, byteSize: bytes, filename: 'archive.bin' },
         async cleanup() {
-          // Destroying the body's read stream closes the descriptor even with autoClose
-          // off; production's admitted.close() tolerates that the same way.
-          try { closeSync(fd) } catch { /* already closed by the stream */ }
+          // Unguarded on purpose: the descriptor belongs to its opener, as in production's admission,
+          // so an upload that closed it makes this close throw EBADF and fail the test.
+          closeSync(fd)
           await rm(directory, { recursive: true, force: true })
         }
       }
@@ -2561,6 +2561,27 @@ describe('AgentServerClient live stream', () => {
 
         expect(head).toContain('filename="截图 %22测试%22.jpg"')
         expect(head).toContain(`filename*=UTF-8''${encodeURIComponent('截图 "测试".jpg')}`)
+      } finally {
+        await file.cleanup()
+      }
+    })
+
+    it('leaves the descriptor to the admission that opened it', async () => {
+      const file = await openedFile(CHUNK)
+      vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init: RequestInit = {}) => {
+        await take(init.body as unknown as Readable, Infinity)
+        return new Response(JSON.stringify(uploaded), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }))
+
+      try {
+        const client = new AgentServerClient('http://example.test:7850', 'secret', {
+          timeoutSignal: () => new AbortController().signal
+        })
+        await client.uploadOpened('chat', file.source)
+        // A stream closes its descriptor asynchronously, so wait first; the size check tells this file from
+        // another one that reused the number.
+        await new Promise(resolve => setTimeout(resolve, 50))
+        expect(fstatSync(file.source.fd).size).toBe(CHUNK)
       } finally {
         await file.cleanup()
       }

@@ -19,6 +19,7 @@ export const SEMANTIC_HIDDEN_EVENT_TYPES = [
   // Goal state belongs to the persistent provider controls, not the transcript.
   'codex_goal_updated',
   'codex_goal_cleared',
+  'claude_goal_changed',
   'cursor_goal_changed',
   'gemini_goal_changed',
   // Usage is durable control/header state, not a transcript row.
