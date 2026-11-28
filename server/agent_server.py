@@ -31914,7 +31914,8 @@ async def reconcile_provider_task_exit(
                     concise_error_message(exc),
                 )
     finally:
-        if backend == BACKEND_CURSOR and not standalone:
+        # A pending goal names only a chat-context run, so a run that matches it is not a standalone one.
+        if backend == BACKEND_CURSOR:
             if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
                 with suppress(Exception):
                     await finish_cursor_goal_run(session_id, run_id=run_id)
@@ -77486,7 +77487,7 @@ async def _start_turn_locked(
             reciprocal_route_grant=reciprocal_route_grant,
             cursor_goal_pending=(
                 cursor_goal_pending
-                if backend == BACKEND_CURSOR and provider_context_mode == "chat"
+                if requested_backend == BACKEND_CURSOR and provider_context_mode == "chat"
                 else None
             ),
         )
@@ -98240,6 +98241,9 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     # The copy for a fork, no conversation for a reset.
                     sess["cursor_session_id"] = cursor_copy_id
                     sess["session_id"] = cursor_copy_id
+                    # The cached goal state describes the conversation the chat leaves. Cleared here, where a
+                    # cancelled request still finishes, and before the tombstone, on which clients read the goal again.
+                    clear_cursor_goal_state(session_id)
                     # The copy can predate the instructions this hash stands for: the next turn sends them again.
                     sess.pop("cursor_instruction_hash", None)
                     sess.pop("cursor_instruction_version", None)
@@ -98344,9 +98348,6 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             "outputs_reverted": outputs_reverted,
             "history_revision": sess["history_revision"],
         })
-        if provider_rewind in {"cursor_reset", "cursor_fork"}:
-            clear_cursor_goal_state(session_id)
-            await append_event(session_id, "cursor_goal_changed", {})
         for queued_id in orphaned_queued_ids:
             await append_durable_event(session_id, "turn_unqueued", {
                 "queued_id": queued_id,

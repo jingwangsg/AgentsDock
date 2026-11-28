@@ -1597,6 +1597,32 @@ class ProviderTurnTaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         append_event.assert_not_awaited()
         schedule.assert_called_once_with("chat-1")
 
+    async def test_a_cursor_goal_run_that_exits_before_its_cleanup_finishes_the_goal_run_and_drains_the_queue(self) -> None:
+        sessions = {"chat-1": {"id": "chat-1", "backend": "cursor"}}
+        active = {"chat-1": {"run_id": "run-goal", "backend": "cursor"}}
+        current = {"chat-1": {"run_id": "run-goal", "backend": "cursor"}}
+        metadata = {"run-goal": {}}
+        finish_goal_run = AsyncMock()
+        with patch.object(agent_server.STORE, "sessions", sessions), \
+                patch.object(agent_server, "ACTIVE", active), \
+                patch.object(agent_server, "BUSY_SESSIONS", {"chat-1"}), \
+                patch.object(agent_server, "CURRENT_TURNS", current), \
+                patch.object(agent_server, "STOP_REQUESTS", set()), \
+                patch.object(agent_server, "STOPPED_RUNS", {"run-goal"}), \
+                patch.object(agent_server, "RUN_METADATA", metadata), \
+                patch.object(agent_server, "RUN_NOW_TURNS", {}), \
+                patch.object(agent_server, "STEERING_SESSIONS", set()), \
+                patch.object(agent_server, "CURSOR_GOAL_PENDING", {"chat-1": {"run_id": "run-goal"}}), \
+                patch.object(agent_server, "finish_cursor_goal_run", finish_goal_run), \
+                patch.object(agent_server, "append_event", AsyncMock(return_value={})), \
+                patch.object(agent_server, "schedule_next_queued_turn") as schedule:
+            released = await agent_server.reconcile_provider_task_exit("chat-1", "run-goal", "cursor")
+
+        self.assertTrue(released)
+        finish_goal_run.assert_awaited_once_with("chat-1", run_id="run-goal")
+        self.assertNotIn("run-goal", metadata)
+        schedule.assert_called_once_with("chat-1")
+
     async def test_finalizer_and_stop_duplicate_drains_launch_queue_once(self) -> None:
         human_turn = {
             "queued_id": "queued-human",
@@ -2738,6 +2764,24 @@ class RunQueuedTurnNowTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(raised.exception.status_code, 400)
         enqueue.assert_not_awaited()
+
+    async def test_busy_turn_is_queued_and_only_a_cursor_turn_keeps_the_pending_goal(self) -> None:
+        agent_server.BUSY_SESSIONS = {"chat-1"}
+        pending = {"objective": "All tests pass."}
+        for backend, queued_goal in (("codex", None), ("cursor", pending)):
+            with self.subTest(backend=backend):
+                agent_server.STORE.sessions["chat-1"]["backend"] = backend
+                enqueue = AsyncMock()
+                with patch.object(agent_server, "enqueue_turn", enqueue), \
+                     patch.object(agent_server, "prepare_codex_login_turn", AsyncMock()):
+                    await agent_server._start_turn_locked(
+                        "chat-1",
+                        agent_server.TurnRequest(prompt="Continue after this turn"),
+                        queue_if_busy=True,
+                        admission_backend=backend,
+                        cursor_goal_pending=pending,
+                    )
+                self.assertIs(enqueue.await_args.kwargs["cursor_goal_pending"], queued_goal)
 
     async def test_permanent_promotion_rejection_durably_unqueues_user_turn(self) -> None:
         agent_server.CURRENT_TURNS.clear()
