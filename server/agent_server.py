@@ -27892,6 +27892,8 @@ def truncate_session_events_sync(
         "max_seq_before": 0,
         "removed_run_ids": [],
         "removed_event_ids": [],
+        # What the rewrite itself removed: a peer's receipt can be appended up to the moment it starts.
+        "removed_mail_rows": [],
         "latest_event": None,
         "latest_agent_event": None,
         "bytes_before": 0,
@@ -27936,6 +27938,8 @@ def truncate_session_events_sync(
                             removed_run_ids.add(str(event["run_id"]))
                         if str(event.get("id") or ""):
                             summary["removed_event_ids"].append(str(event["id"]))
+                        if is_chat_mailbox_row(event):
+                            summary["removed_mail_rows"].append(event)
                         continue
                     event_type = str(event.get("type") or "")
                     summary["latest_event"] = {"seq": seq, "ts": event.get("ts"), "type": event_type}
@@ -41161,6 +41165,28 @@ def cross_chat_lifecycle_fields(record: dict[str, Any], status: str, *, session_
     }
 
 
+# The row a mailbox message's card begins with; its receipts (read, cancelled, deleted, failed) update that card.
+CHAT_MAILBOX_CARD_EVENT_TYPES = frozenset({
+    "chat_conversation_message_registered",
+    "chat_conversation_message_received",
+    "chat_conversation_message_mailbox_migrated",
+})
+
+
+def is_chat_mailbox_row(event: dict[str, Any]) -> bool:
+    """A timeline row of passive agent mail: written from the mailbox ledger, which never reads it back."""
+    return event.get("delivery_mode") == "mailbox" and str(event.get("type") or "").startswith("chat_conversation_message_")
+
+
+def mail_card_rewound(session_id: str, envelope_id: str) -> bool:
+    """Whether a rewind removed this mailbox message's card from the chat's timeline (see rewind_session).
+
+    The message then gets no later row there. Each row carries the whole message, so the apps and the
+    timeline index would show a receipt alone as a card of its own, after turns that never sent or received it.
+    """
+    return envelope_id in ((STORE.sessions.get(session_id) or {}).get("rewound_mail_ids") or ())
+
+
 async def append_cross_chat_lifecycle(
     record: dict[str, Any],
     event_type: str,
@@ -41189,6 +41215,7 @@ async def append_cross_chat_lifecycle(
                 not session_id
                 or session_id not in STORE.sessions
                 or session_id in DELETED_SESSION_TOMBSTONES
+                or mail_card_rewound(session_id, envelope_id)
                 or await cross_chat_event_exists_async(
                     session_id,
                     envelope_id,
@@ -41232,7 +41259,7 @@ async def append_cross_chat_event_once(
     envelope_id = str(record["id"])
     event_type = cross_chat_message_event_type(record, event_type)
     async with cross_chat_lifecycle_lock(envelope_id):
-        if await cross_chat_event_exists_async(
+        if mail_card_rewound(session_id, envelope_id) or await cross_chat_event_exists_async(
             session_id,
             envelope_id,
             event_type,
@@ -97862,8 +97889,11 @@ async def ensure_session_idle_for_rewind(session_id: str) -> None:
             })
 
 
-# Rows carrying another chat's or a secure peer's delivery identity cannot be
-# rewound: their counterpart ledgers would keep referencing removed events.
+# Rows of a direct cross-chat delivery, an ask/wait exchange or a Team Network delivery cannot be rewound.
+# Each runs as a turn of its target chat, and its ledger settles it from that chat's rows: after a restart
+# an unsettled one is submitted again or failed when they are missing (cross_chat_delivery_state,
+# reconcile_cross_chat_exchange_leg, reconcile_secure_peer_deliveries), and its later rows would arrive in
+# a timeline without its earlier ones. Passive mail is exempt (is_chat_mailbox_row).
 REWIND_FOREIGN_IDENTITY_KEYS = (
     "cross_chat_envelope_id",
     "cross_chat_exchange_id",
@@ -98140,6 +98170,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                         "through_seq": event.get("through_seq"),
                         "removed_events": event.get("removed_events"),
                         "provider_rewind": event.get("provider_rewind"),
+                        "read_mail_removed": event.get("read_mail_removed"),
                         "session": public_session(sess),
                         "replayed": True,
                     }
@@ -98173,11 +98204,15 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
         if any(
             str(event.get(key) or "").strip()
             for event in removed
+            if not is_chat_mailbox_row(event)
             for key in REWIND_FOREIGN_IDENTITY_KEYS
         ):
             raise HTTPException(status_code=409, detail={
                 "code": "rewind_cross_chat_history",
-                "message": "Turns after that point carry cross-chat or secure-peer identity and cannot be rewound.",
+                "message": (
+                    "Turns after that point hold a direct cross-chat delivery, an ask/wait exchange or a Team Network "
+                    "delivery, whose records refer to those turns. They cannot be rewound."
+                ),
             })
 
         provider_rewind: str | None = None
@@ -98189,6 +98224,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
         gemini_prompts: int | None = None
         gemini_goal_before = sess.get("gemini_goal")
         usage_signal: dict[str, Any] | None = None
+        removed_mail_cards: set[str] = set()
         if backend == BACKEND_CLAUDE:
             terminal_index = next((
                 index for index in range(len(prefix) - 1, -1, -1)
@@ -98444,7 +98480,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
 
         async with event_delivery_lock(session_id):
             async def perform_rewind() -> dict[str, Any]:
-                nonlocal usage_signal
+                nonlocal usage_signal, removed_mail_cards
                 cursor_copy: list[Path] = []
                 gemini_copy_id: str | None = None
                 if provider_rewind == "gemini_fork":
@@ -98498,6 +98534,13 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                 )
                 forget_session_history_caches(session_id)
                 set_session_latest_from_log(sess, summary, seq_high_water)
+                removed_mail_cards = {
+                    str(row.get("cross_chat_envelope_id") or "") for row in summary["removed_mail_rows"]
+                    if row.get("type") in CHAT_MAILBOX_CARD_EVENT_TYPES
+                }
+                if removed_mail_cards:
+                    # Saved below with the truncation: see mail_card_rewound.
+                    sess["rewound_mail_ids"] = sorted({*(sess.get("rewound_mail_ids") or ()), *removed_mail_cards})
                 if provider_rewind == "claude_reset":
                     sess["claude_session_id"] = None
                     sess["session_id"] = None
@@ -98675,6 +98718,14 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     await notify_timeline_pins_changed(session_id, state)
         except TimelinePinStorageError as exc:
             logger.warning("rewound chat pins could not be pruned session=%s: %s", session_id, exc)
+        # Mail the agent read in the removed turns stays read, as their commands stay run: the mailbox does not
+        # deliver it again, and the agent's conversation no longer holds it. The tombstone says how many.
+        # A receipt an earlier rewind recorded again is of a turn that rewind removed, and was counted then.
+        read_mail_removed = len({
+            str(row.get("cross_chat_envelope_id") or "") for row in summary["removed_mail_rows"]
+            if row.get("type") == "chat_conversation_message_read" and row.get("target_session_id") == session_id
+            and not row.get("restored_by_rewind")
+        })
         # Every rewind advances the chat's history revision and stamps it on the
         # tombstone, so a client can prove its cache saw every rewind the server made.
         sess["history_revision"] = int(sess.get("history_revision") or 0) + 1
@@ -98685,6 +98736,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             "removed_events": summary["removed_events"],
             "provider_rewind": provider_rewind,
             "outputs_reverted": outputs_reverted,
+            "read_mail_removed": read_mail_removed,
             "history_revision": sess["history_revision"],
         })
         if provider_rewind in {"gemini_reset", "gemini_fork"} and sess.get("gemini_goal") != gemini_goal_before:
@@ -98699,6 +98751,36 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                 "queued_id": queued_id,
                 "message": "Queued message removed together with the rewound turn it had become.",
             })
+        # The mailbox ledger is not rewound, and its rows are not conversation, so two kinds are recorded
+        # again as they were: the card of mail that is still unread in this chat's inbox, and a receipt
+        # (read, cancelled, deleted, failed) of a card that stays, which would otherwise show a state the
+        # ledger has left. Every other removed card is gone for good (mail_card_rewound).
+        unread_cards_kept = False
+        for row in summary["removed_mail_rows"]:
+            message_id = str(row.get("cross_chat_envelope_id") or "")
+            # Serialized with a cancellation or deletion of this message, which appends a row of its own.
+            async with cross_chat_lifecycle_lock(message_id):
+                card_removed = message_id in removed_mail_cards
+                if card_removed:
+                    stored = (
+                        await CROSS_CHAT.mailbox_envelopes(message_id=message_id)
+                        if row.get("type") in CHAT_MAILBOX_CARD_EVENT_TYPES and row.get("target_session_id") == session_id
+                        else []
+                    )
+                    if not stored or stored[0].get("read_at") or stored[0].get("excluded_reason") or stored[0].get("status") != "stored":
+                        continue
+                # Dated now, like any row: the chat's own dates follow its newest row, and the message's
+                # times (created_at, received_at, read_at) are fields of the row. Marked for read_mail_removed.
+                await append_durable_event(session_id, str(row["type"]), {
+                    **{key: value for key, value in row.items() if key not in {"seq", "id", "session_id", "type", "ts"}},
+                    "restored_by_rewind": True,
+                })
+                if card_removed:
+                    removed_mail_cards.discard(message_id)
+                    sess["rewound_mail_ids"].remove(message_id)
+                    unread_cards_kept = True
+        if unread_cards_kept:
+            await STORE.save(durable=True)
         if usage_signal is not None:
             await broadcast_provider_runtime_changed(session_id, usage_signal)
         return {
@@ -98707,6 +98789,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             "through_seq": summary["through_seq"],
             "removed_events": summary["removed_events"],
             "provider_rewind": provider_rewind,
+            "read_mail_removed": read_mail_removed,
             "session": public_session(sess),
         }
 

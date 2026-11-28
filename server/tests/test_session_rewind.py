@@ -3,6 +3,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -1617,3 +1618,297 @@ class RewindOutputsTests(RewindFixture):
 
         self.assertEqual((directory / "board.canvas.tsx").read_text(), "legacy")
         self.assertEqual(self.stored_events()[-1]["outputs_reverted"], {"canvases": 0, "artifacts": 0})
+
+
+class MailboxRewindTests(RewindFixture):
+    """A chat that exchanges passive mail with a peer; mail rows lie before and after the edited turn.
+
+    Every mail row is written by the server's own send, read and receipt code on a real mailbox ledger.
+    """
+
+    PAIR = "pair_" + "1" * 32
+    # Named by what each message is when the chat is rewound to its third turn.
+    RECEIVED_BEFORE_READ_AFTER = "handoff_" + "1" * 32
+    SENT_BEFORE_READ_AFTER = "handoff_" + "2" * 32
+    RECEIVED_AND_READ_AFTER = "handoff_" + "3" * 32
+    SENT_AFTER = "handoff_" + "4" * 32
+    SENT_AFTER_TO_ANOTHER_SERVER = "handoff_" + "5" * 32
+    UNREAD = "handoff_" + "6" * 32
+
+    def events(self):
+        return super().events()[:7]
+
+    async def asyncSetUp(self) -> None:
+        ledger = server.CrossChatStore(Path(self._temp.name) / "cross-chat.sqlite3")
+        await ledger.initialize()
+        for item in (patch.object(server, "CROSS_CHAT", ledger), patch.object(server, "CROSS_CHAT_EVENT_TYPE_CACHE", OrderedDict()),
+                     patch.object(server, "CHAT_MAILBOX_PENDING", set()), patch.object(server, "CROSS_SERVER_ROUTES", {})):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def append_rows(self, *rows: dict) -> None:
+        """Turn rows the fixture writes itself, after the rows the server appended."""
+        seq = self.stored_events()[-1]["seq"]
+        with server.events_path("chat").open("a", encoding="utf-8") as stream:
+            for offset, row in enumerate(rows, 1):
+                stream.write(json.dumps({"session_id": "chat", **row, "seq": seq + offset, "id": f"e{seq + offset}"}) + "\n")
+        # The server's next append reads the tail again.
+        server.EVENT_SEQ_CACHE.pop("chat", None)
+
+    async def mail(self, message_id: str, source: str, target: str, run_id: str) -> None:
+        record, _created = await server.CROSS_CHAT.create_instruction(
+            envelope_id=message_id, source_session_id=source, source_run_id=run_id, target_session_id=target,
+            body=f"Synthetic request {message_id[-1]}", idempotency_key=message_id, authorization_kind="configured_route",
+            authorization_route_id="route_" + ("a" if source == "chat" else "b") * 32, authorization_pair_id=self.PAIR,
+            initial_status="stored",
+        )
+        await server.publish_chat_mailbox_message(record)
+
+    async def read(self, reader: str, sender: str, run_id: str) -> list[str]:
+        """What `chats read --sender` does for one run."""
+        page = await server.CROSS_CHAT.mailbox_call(
+            "read_sender", target_session_id=reader, source_session_id=sender, reader_run_id=run_id,
+            request_id=f"read-by-{run_id}", allowed_pair_ids=[self.PAIR], now=server.now_iso(),
+        )
+        for row in page["messages"]:
+            await server.publish_chat_mailbox_read(row)
+        return [row["message_id"] for row in page["messages"]]
+
+    async def unread(self) -> list[str]:
+        """What `chats inbox` offers the chat's agent."""
+        page = await server.CROSS_CHAT.mailbox_call("list_messages", "chat", None, [self.PAIR], unread_only=True)
+        return [row["message_id"] for row in page["messages"]]
+
+    async def wake_row(self) -> dict:
+        def operation():
+            with server.CROSS_CHAT._transaction() as connection:
+                return dict(connection.execute("SELECT * FROM chat_mailbox_wakes WHERE target_session_id='chat'").fetchone())
+        return await server.CROSS_CHAT._call(operation)
+
+    def mail_rows(self, session_id: str = "chat", after_seq: int = 0) -> list[tuple[str, str]]:
+        return [(event["type"].removeprefix("chat_conversation_message_"), event["cross_chat_envelope_id"])
+                for event in server.iter_session_events(session_id)
+                if event.get("delivery_mode") == "mailbox" and event["seq"] > after_seq]
+
+    async def mailed_chat(self, backend: str = "claude", *, third_started: dict | None = None, **overrides) -> dict:
+        """Turns "first" and "second" stay; "third" and a mailbox wake turn after it are removed by a rewind to "third"."""
+        sess = self.chat(backend, latest_event_seq=7, latest_agent_event_seq=6, last_read_agent_event_seq=6, **overrides)
+        self.sessions["peer"] = {"id": "peer", "backend": "claude", "title": "Peer", "created_at": "2026-09-08T10:00:00Z"}
+        server.events_path("peer").parent.mkdir(parents=True)
+        await self.mail(self.RECEIVED_BEFORE_READ_AFTER, "peer", "chat", "peer-run")
+        await self.mail(self.SENT_BEFORE_READ_AFTER, "chat", "peer", "second")
+        started, text, finished = RewindFixture.events(self)[7:]
+        self.append_rows(started, *([third_started] if third_started else []), text, finished)
+        self.assertEqual(await self.read("peer", "chat", "peer-run"), [self.SENT_BEFORE_READ_AFTER])
+        await self.mail(self.RECEIVED_AND_READ_AFTER, "peer", "chat", "peer-run")
+        # The idle chat is woken once for its two unread messages; the wake turn reads them and sends two.
+        wake = {"run_id": "wake", "purpose": "chat_mailbox_wake", "provider_context_mode": "chat"}
+        claim = await server.CROSS_CHAT.mailbox_call("claim_wake", "chat", [self.PAIR], now=server.now_iso())
+        self.append_rows({"type": "turn_started", "ts": "2026-09-08T10:06:00Z", "prompt": "", **wake})
+        self.assertTrue(await server.CROSS_CHAT.mailbox_call(
+            "admit_wake", "chat", claim["claim_id"], "wake", [self.PAIR], now=server.now_iso()))
+        self.assertEqual(await self.read("chat", "peer", "wake"), [self.RECEIVED_BEFORE_READ_AFTER, self.RECEIVED_AND_READ_AFTER])
+        await self.mail(self.SENT_AFTER, "chat", "peer", "wake")
+        item, _created = await server.CROSS_CHAT.cross_server_call("enqueue", {
+            "id": self.SENT_AFTER_TO_ANOTHER_SERVER, "message_id": self.SENT_AFTER_TO_ANOTHER_SERVER, "kind": "mail",
+            "pair_id": "pair_" + "2" * 32, "route_id": "route_" + "c" * 32, "source_session_id": "chat", "source_title": "Chat",
+            "source_run_id": "wake", "idempotency_key": "to-another-server", "target_server_identity": "srv-remote",
+            "target_session_id": "sess_remote", "body": "Synthetic request 5", "reply_to_message_id": None,
+        })
+        await server.append_cross_chat_event_once(
+            "chat", server.cross_server_message_record(item), "chat_conversation_message_registered", "stored",
+            "Agent mail queued for a chat on another server.", run_id="wake",
+        )
+        self.append_rows({"type": "turn_finished", "ts": "2026-09-08T10:07:00Z", "exit_code": 0, "result_text": "Mail answer",
+                          "provider_thread_id": "thread-1", "provider_turn_id": "wake-turn", **wake})
+        await self.mail(self.UNREAD, "peer", "chat", "peer-run")
+        self.assertEqual(self.mail_rows(), [
+            ("received", self.RECEIVED_BEFORE_READ_AFTER), ("registered", self.SENT_BEFORE_READ_AFTER),
+            ("read", self.SENT_BEFORE_READ_AFTER), ("received", self.RECEIVED_AND_READ_AFTER),
+            ("read", self.RECEIVED_BEFORE_READ_AFTER), ("read", self.RECEIVED_AND_READ_AFTER),
+            ("registered", self.SENT_AFTER), ("registered", self.SENT_AFTER_TO_ANOTHER_SERVER), ("received", self.UNREAD),
+        ])
+        return sess
+
+    def request(self):
+        return rewind_request(expected_latest_seq=self.stored_events()[-1]["seq"])
+
+    def assertMailAfterRewind(self, sess: dict, result: dict) -> None:
+        """The timeline follows the ledger: unread mail and the receipts of the cards that stay are recorded again."""
+        stored = self.stored_events()
+        tombstone = next(event for event in stored if event["type"] == "history_rewound")
+        self.assertEqual((result["read_mail_removed"], tombstone["read_mail_removed"]), (2, 2))
+        self.assertEqual(self.mail_rows(), [
+            ("received", self.RECEIVED_BEFORE_READ_AFTER), ("registered", self.SENT_BEFORE_READ_AFTER),
+            ("read", self.SENT_BEFORE_READ_AFTER), ("read", self.RECEIVED_BEFORE_READ_AFTER), ("received", self.UNREAD),
+        ])
+        self.assertEqual([event["type"] for event in stored if event["seq"] < tombstone["seq"] and event.get("delivery_mode")],
+                         ["chat_conversation_message_received", "chat_conversation_message_registered"])
+        self.assertEqual(sess["rewound_mail_ids"], [self.RECEIVED_AND_READ_AFTER, self.SENT_AFTER, self.SENT_AFTER_TO_ANOTHER_SERVER])
+
+    async def test_a_claude_rewind_past_mail_keeps_unread_mail_and_drops_the_cards_of_read_and_sent_mail(self) -> None:
+        sess = await self.mailed_chat()
+        # The unread message arrived a day before the rewind.
+        path = server.events_path("chat")
+        *lines, last = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        unread_row = {**json.loads(last), "ts": "2026-09-07T09:00:00Z"}
+        self.assertEqual((unread_row["type"], unread_row["cross_chat_envelope_id"]), ("chat_conversation_message_received", self.UNREAD))
+        path.write_text("".join(lines) + json.dumps(unread_row) + "\n", encoding="utf-8")
+        with self.claude_transcript():
+            result = await server.rewind_session("chat", self.request())
+        self.assertEqual((result["provider_rewind"], result["from_seq"], sess["fork_resume_session_at"]), ("claude_fork", 10, "second-uuid"))
+        self.assertMailAfterRewind(sess, result)
+        # The card is the row that was removed, under a new sequence number, event id and date. An old date
+        # would date the chat back in the list, which follows its newest row.
+        again = self.stored_events()[-1]
+        unchanged = lambda event: {key: value for key, value in event.items() if key not in ("seq", "id", "ts")}
+        self.assertEqual(unchanged(again), {**unchanged(unread_row), "restored_by_rewind": True})
+        self.assertGreater(again["seq"], unread_row["seq"])
+        self.assertNotEqual(again["id"], unread_row["id"])
+        self.assertEqual((sess["updated_at"], sess["latest_event_at"]), (again["ts"], again["ts"]))
+        self.assertGreaterEqual(again["ts"], next(event["ts"] for event in self.stored_events() if event["type"] == "history_rewound"))
+        # Saved with the truncation, so a restart cannot bring a removed card back.
+        self.assertTrue(any(call.kwargs.get("durable") for call in server.STORE.save.await_args_list))
+
+    async def test_a_codex_rewind_past_mail_rows(self) -> None:
+        sess = await self.mailed_chat("codex")
+        server.CODEX_THREAD_SESSION_INDEX["thread-1"] = "chat"
+        with patch.object(server, "fork_codex_thread", AsyncMock(return_value="forked-thread")) as fork, patch.object(
+            server, "bind_forked_codex_thread", AsyncMock(side_effect=self.persisting_bind),
+        ):
+            result = await server.rewind_session("chat", self.request())
+        fork.assert_awaited_once_with("thread-1", sess, last_turn_id="turn-2")
+        self.assertEqual(result["provider_rewind"], "codex_fork")
+        self.assertMailAfterRewind(sess, result)
+
+    async def test_mail_that_arrives_while_the_provider_is_rewound_keeps_its_card(self) -> None:
+        # The rows to remove are read before the Codex fork, which can take seconds; the truncation
+        # also removes a row appended meanwhile, and reports it.
+        late = "handoff_" + "7" * 32
+        sess = await self.mailed_chat("codex")
+        server.CODEX_THREAD_SESSION_INDEX["thread-1"] = "chat"
+
+        async def fork(*_args, **_kwargs):
+            await self.mail(late, "peer", "chat", "peer-run")
+            return "forked-thread"
+
+        with patch.object(server, "fork_codex_thread", AsyncMock(side_effect=fork)), patch.object(
+            server, "bind_forked_codex_thread", AsyncMock(side_effect=self.persisting_bind),
+        ):
+            await server.rewind_session("chat", self.request())
+        self.assertEqual(self.mail_rows()[-2:], [("received", self.UNREAD), ("received", late)])
+        self.assertNotIn(late, sess["rewound_mail_ids"])
+        self.assertEqual(await self.unread(), [self.UNREAD, late])
+
+    async def test_a_cursor_rewind_past_mail_rows(self) -> None:
+        sess = await self.mailed_chat("cursor", cursor_session_id="native-cursor", third_started={
+            "type": "process_started", "run_id": "third", "backend": "cursor", "ts": "2026-09-08T10:04:01Z", "cursor_root_blob_id": "root"})
+        with patch.object(cursor_history, "has_blob", return_value=True), \
+                patch.object(cursor_history, "copy_session", return_value=[self.state / "copy"]) as copied:
+            result = await server.rewind_session("chat", self.request())
+        self.assertEqual((result["provider_rewind"], copied.call_args.args[3]), ("cursor_fork", "root"))
+        self.assertMailAfterRewind(sess, result)
+
+    async def test_an_antigravity_rewind_past_mail_rows(self) -> None:
+        sess = await self.mailed_chat("gemini", gemini_session_id="conversation", third_started={
+            "type": "process_started", "run_id": "third", "backend": "gemini", "ts": "2026-09-08T10:04:01Z",
+            "gemini_conversation": "conversation", "gemini_prompt_count": 2})
+        with patch.object(server.gemini_history, "prompt_count", return_value=4), \
+                patch.object(server.gemini_history, "copy_conversation", return_value="copy") as copied:
+            result = await server.rewind_session("chat", self.request())
+        self.assertEqual((result["provider_rewind"], copied.call_args.kwargs["prompts"]), ("gemini_fork", 2))
+        self.assertMailAfterRewind(sess, result)
+
+    async def test_unread_mail_is_still_offered_and_read_mail_is_not_after_a_rewind(self) -> None:
+        sess = await self.mailed_chat()
+        self.assertEqual(await self.unread(), [self.UNREAD])
+        wake_before = await self.wake_row()
+        self.assertEqual((wake_before["state"], wake_before["run_id"]), ("admitted", "wake"))
+        with self.claude_transcript():
+            await server.rewind_session("chat", self.request())
+        # The ledger is as it was: the read mail stays read, the unread message is in the inbox, and the wake the
+        # removed turn used is neither released nor due again for the mail it covered.
+        self.assertEqual(await self.unread(), [self.UNREAD])
+        self.assertEqual(await self.wake_row(), wake_before)
+        self.assertIn("chat", server.CHAT_MAILBOX_PENDING)
+        claim = await server.CROSS_CHAT.mailbox_call("claim_wake", "chat", [self.PAIR], now=server.now_iso())
+        newest = await server.CROSS_CHAT.mailbox_call("list_messages", "chat", None, [self.PAIR], unread_only=True)
+        self.assertEqual(claim["through_seq"], newest["messages"][0]["mailbox_seq"])
+        self.assertEqual(server.scan_queued_turns_from_events([("chat", sess)]), {})
+        # The agent's next read gets the unread message only, and its receipt joins the card recorded after the rewind.
+        self.assertEqual(await self.read("chat", "peer", "after-rewind"), [self.UNREAD])
+        self.assertEqual(self.mail_rows()[-2:], [("received", self.UNREAD), ("read", self.UNREAD)])
+        self.assertEqual(await self.unread(), [])
+
+    async def test_a_later_rewind_does_not_count_the_read_mail_of_an_earlier_one_again(self) -> None:
+        sess = await self.mailed_chat()
+        with self.claude_transcript():
+            await server.rewind_session("chat", self.request())
+            # Further back: the range now holds the receipt recorded again for the card that had stayed. Its
+            # message was read in a turn the first rewind removed, and left the conversation then.
+            result = await server.rewind_session("chat", rewind_request(to_run_id="second", expected_latest_seq=self.stored_events()[-1]["seq"]))
+        self.assertEqual((result["from_seq"], result["read_mail_removed"], sess["fork_resume_session_at"]), (4, 0, "first-uuid"))
+        self.assertEqual(self.mail_rows(), [("received", self.UNREAD)])
+        self.assertEqual(sess["rewound_mail_ids"], sorted([
+            self.RECEIVED_BEFORE_READ_AFTER, self.SENT_BEFORE_READ_AFTER, self.RECEIVED_AND_READ_AFTER, self.SENT_AFTER,
+            self.SENT_AFTER_TO_ANOTHER_SERVER,
+        ]))
+        self.assertEqual(await self.unread(), [self.UNREAD])
+
+    async def test_a_receipt_after_the_rewind_adds_no_row_for_a_card_the_rewind_removed(self) -> None:
+        await self.mailed_chat()
+        with self.claude_transcript():
+            await server.rewind_session("chat", self.request())
+        latest = self.stored_events()[-1]["seq"]
+        peer_latest = list(server.iter_session_events("peer"))[-1]["seq"]
+        # The peer reads the mail the removed turn sent, the hub brings a receipt from another server, and the
+        # user deletes a message the removed turn had read.
+        self.assertEqual(await self.read("peer", "chat", "peer-late"), [self.SENT_AFTER])
+        await server.accept_cross_server_receipt(self.SENT_AFTER_TO_ANOTHER_SERVER, "2026-09-08T10:09:00Z")
+        await server.delete_chat_mailbox_message("chat", self.RECEIVED_AND_READ_AFTER)
+        self.assertEqual(self.stored_events()[-1]["seq"], latest)
+        # The peer's own timeline, which kept its cards, gets both rows.
+        self.assertEqual(self.mail_rows("peer", peer_latest),
+                         [("read", self.SENT_AFTER), ("deleted", self.RECEIVED_AND_READ_AFTER)])
+        # A card that stayed still gets its rows.
+        await server.delete_chat_mailbox_message("chat", self.RECEIVED_BEFORE_READ_AFTER)
+        self.assertEqual(self.mail_rows()[-1], ("deleted", self.RECEIVED_BEFORE_READ_AFTER))
+
+    async def test_a_restart_after_the_rewind_neither_adds_nor_loses_a_mail_row(self) -> None:
+        await self.mailed_chat()
+        with self.claude_transcript():
+            await server.rewind_session("chat", self.request())
+        rows = {session_id: self.mail_rows(session_id) for session_id in ("chat", "peer")}
+        # A new process: no remembered rows, no pending set, and the startup replay of the mailbox ledger.
+        reopened = server.CrossChatStore(server.CROSS_CHAT.path)
+        await reopened.initialize()
+        with patch.object(server, "CROSS_CHAT", reopened), patch.object(server, "CROSS_CHAT_EVENT_TYPE_CACHE", OrderedDict()), \
+                patch.object(server, "CHAT_MAILBOX_PENDING", set()):
+            self.assertEqual(await reopened.mailbox_call("recover_wakes"), 0)
+            await server.reconcile_cross_chat_handoffs()
+            self.assertEqual({session_id: self.mail_rows(session_id) for session_id in ("chat", "peer")}, rows)
+            self.assertEqual(server.CHAT_MAILBOX_PENDING, {"chat", "peer"})
+            self.assertEqual(await self.unread(), [self.UNREAD])
+            # A receipt that arrives only now is judged by the saved chat, not by rows a scan no longer finds.
+            self.assertEqual(await self.read("peer", "chat", "peer-late"), [self.SENT_AFTER])
+            self.assertEqual(self.mail_rows(), rows["chat"])
+
+    async def test_rows_of_a_delivery_that_runs_in_the_chat_still_refuse_the_rewind(self) -> None:
+        # Their ledgers read the chat's rows back by these ids after a restart; passive mail's ledger does not.
+        for row in (
+            {"type": "turn_queued", "purpose": "cross_chat_handoff_delivery", "cross_chat_envelope_id": "handoff_direct"},
+            {"type": "chat_conversation_message_started", "conversation_mode": "async_route_v1", "cross_chat_envelope_id": "handoff_direct"},
+            {"type": "turn_started", "run_id": "leg", "cross_chat_exchange_id": "exchange-1", "cross_chat_exchange_leg_id": "leg-1"},
+            {"type": "cross_chat_exchange_leg_delivered", "exchange_id": "exchange-1", "exchange_leg_id": "leg-1"},
+            {"type": "turn_started", "run_id": "team", "secure_peer_envelope_id": "env-1"},
+        ):
+            with self.subTest(row=row["type"], keys=sorted(set(row) & set(server.REWIND_FOREIGN_IDENTITY_KEYS))):
+                self.chat(latest_event_seq=7)
+                self.append_rows(*RewindFixture.events(self)[7:], {"ts": "2026-09-08T10:06:00Z", **row})
+                before = self.stored_events()
+                refused = await self.assertRewindRejected(self.request(), 409, "rewind_cross_chat_history")
+                self.assertEqual(refused.detail["message"], (
+                    "Turns after that point hold a direct cross-chat delivery, an ask/wait exchange or a Team Network "
+                    "delivery, whose records refer to those turns. They cannot be rewound."
+                ))
+                self.assertEqual(self.stored_events(), before)
