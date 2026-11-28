@@ -1037,10 +1037,31 @@ class GeminiForkGoalRewindTests(RewindFixture):
                     result = await server.rewind_session("chat", rewind_request(to_run_id=target, expected_latest_seq=11))
                 self.assertEqual((result["provider_rewind"], sess.get("gemini_goal"), sess.get("gemini_goal_cancel_pending", False)),
                                  ("gemini_fork", None, pending))
+                # Until a turn ends that goal, an edit of a later turn cuts before the end again.
+                self.assertEqual(sess["gemini_goal_inherited"], "active" if pending else inherited)
                 # The goal did not change: no event for it.
                 self.assertEqual([event["seq"] for event in self.stored_events() if event["type"] == "gemini_goal_changed"],
                                  [7] if target == "fourth" else [])
-        # The first turn: a new conversation, which has nothing of the parent's.
+    async def test_an_edit_of_a_turn_sent_after_an_edit_among_the_copied_turns_ends_the_parents_goal_again(self) -> None:
+        # The fork's own goal ends with the cut, while the copy can still carry the parent's: the row says so.
+        sess = self.fork(gemini_goal_inherited="ended", gemini_goal={"objective": "own", "status": "active"})
+        with patch.object(server.gemini_history, "prompt_count", return_value=5), \
+                patch.object(server.gemini_history, "copy_conversation", return_value="copy1"):
+            await server.rewind_session("chat", rewind_request(to_run_id="second", expected_latest_seq=11))
+        self.assertEqual({key: self.stored_events()[-1].get(key) for key in ("type", "goal", "cancel_pending")},
+                         {"type": "gemini_goal_changed", "goal": None, "cancel_pending": True})
+        # The turn sent after it, then edited: the cut is before that turn ended the goal.
+        sess.pop("gemini_goal_cancel_pending")
+        await server.append_event("chat", "turn_started", {"run_id": "fifth", "prompt": "fifth"})
+        await server.append_event("chat", "process_started", {"run_id": "fifth", "backend": "gemini",
+                                                               "gemini_conversation": "copy1", "gemini_prompt_count": 1})
+        await server.append_event("chat", "turn_finished", {"run_id": "fifth", "exit_code": 0, "result_text": "A"})
+        with patch.object(server.gemini_history, "prompt_count", return_value=3), \
+                patch.object(server.gemini_history, "copy_conversation", return_value="copy2"):
+            result = await server.rewind_session("chat", rewind_request(to_run_id="fifth", expected_latest_seq=self.stored_events()[-1]["seq"]))
+        self.assertEqual((result["provider_rewind"], sess.get("gemini_goal_cancel_pending")), ("gemini_fork", True))
+
+    async def test_an_edit_of_the_first_turn_starts_a_conversation_with_nothing_of_the_parents(self) -> None:
         sess = self.fork(gemini_goal_inherited="active", gemini_goal_cancel_pending=True)
         result = await server.rewind_session("chat", rewind_request(to_run_id="first", expected_latest_seq=11))
         self.assertEqual(result["provider_rewind"], "gemini_reset")

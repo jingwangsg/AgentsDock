@@ -97708,10 +97708,13 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                         recorded = next((event for event in reversed(prefix) if event.get("type") == "gemini_goal_changed"), None)
                         sess["gemini_goal"] = recorded.get("goal") if recorded else None
                         inherited = sess.get("gemini_goal_inherited")
-                        if recorded is None and inherited and (inherited == "active" or events[target_index].get("forked") is True):
-                            # Cut among a fork's copied turns, or before its first turn ended the goal it inherited,
-                            # the copy can carry a goal of the parent's conversation: the next turn ends it.
+                        if (recorded.get("cancel_pending") if recorded else
+                                inherited and (inherited == "active" or events[target_index].get("forked") is True)):
+                            # Cut among a fork's copied turns, or before a turn ended the goal of the parent's
+                            # conversation such a copy carries, the copy can carry that goal: the next turn ends it.
+                            # Until then an edit of a later turn cuts before that end again.
                             sess["gemini_goal_cancel_pending"] = True
+                            sess["gemini_goal_inherited"] = "active"
                     else:
                         # A new conversation has none, nor anything of the parent's.
                         sess["gemini_goal"] = None
@@ -97827,7 +97830,11 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
         })
         if provider_rewind in {"gemini_reset", "gemini_fork"} and sess.get("gemini_goal") != gemini_goal_before:
             # For the clients, and for a later rewind, which takes the goal from the rows it keeps.
-            await append_event(session_id, "gemini_goal_changed", {"goal": sess.get("gemini_goal")})
+            await append_event(session_id, "gemini_goal_changed", {
+                "goal": sess.get("gemini_goal"),
+                # The copy still carries a goal the next turn ends: an edit after this row finds it again.
+                **({"cancel_pending": True} if sess.get("gemini_goal_cancel_pending") else {}),
+            })
         for queued_id in orphaned_queued_ids:
             await append_durable_event(session_id, "turn_unqueued", {
                 "queued_id": queued_id,
