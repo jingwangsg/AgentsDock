@@ -29092,6 +29092,9 @@ TERMINAL_OUTPUT_WINDOW_BYTES = 128 * 1024
 # it does not wait forever. A backstop: a viewer acknowledges every 16 KiB and each frame is at most one
 # 64 KiB pty read, about 3 s on a 20 KiB/s link.
 TERMINAL_VIEWER_STALL_SECONDS = 30.0
+# While the shell is paused, the pump checks the viewers this often; an acknowledgement or another viewer
+# becoming active wakes it at once.
+TERMINAL_FLOW_POLL_SECONDS = 1.0
 # A replay is acknowledged only once all of it has arrived, so until then a viewer gets this much longer per
 # replay byte, as on an 8 KiB/s link: 64 s more for a full scrollback.
 TERMINAL_REPLAY_ALLOWANCE_BYTES_PER_SECOND = 8 * 1024
@@ -29533,7 +29536,7 @@ class TerminalShell:
                         continue
                     self.flow_changed.clear()
                     with suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(self.flow_changed.wait(), 1.0)
+                        await asyncio.wait_for(self.flow_changed.wait(), TERMINAL_FLOW_POLL_SECONDS)
                 try:
                     data = await read_terminal_output(self.master_fd)
                 except OSError:

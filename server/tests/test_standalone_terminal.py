@@ -663,6 +663,8 @@ class ResyncTests(ScriptedShellTests):
         self.assertGreater(passive.received - passive.controls[0]["replay_bytes"], 2 * agent_server.TERMINAL_OUTPUT_WINDOW_BYTES)
 
     async def test_the_active_viewer_paces_the_shell_until_another_one_types(self) -> None:
+        # Longer than the wait below: only the wake-up of a viewer becoming active can resume the paused shell in time.
+        self.enterContext(mock.patch.object(agent_server, "TERMINAL_FLOW_POLL_SECONDS", 60))
         desktop, phone = ScriptedViewer(), ScriptedViewer()
         self._attach(desktop, flow_control=True)  # never acknowledges
         self._attach(phone, flow_control=True, passive=True)
@@ -671,8 +673,11 @@ class ResyncTests(ScriptedShellTests):
         self.assertLessEqual(paused_at, agent_server.TERMINAL_SCROLLBACK_BYTES + agent_server.TERMINAL_OUTPUT_WINDOW_BYTES + agent_server.TERMINAL_READ_BYTES)
         phone.messages.put_nowait({"type": "websocket.receive", "bytes": b"x"})
         resumed_at = phone.received
-        await asyncio.sleep(0.5)
-        self.assertGreater(phone.received - resumed_at, 2 * agent_server.TERMINAL_OUTPUT_WINDOW_BYTES)
+        # The phone, now active, gets more than two windows. Waited for rather than sampled over a fixed time, as how
+        # fast the shell writes depends on the machine's load; a TimeoutError means the phone never became active.
+        async with asyncio.timeout(5):
+            while phone.received - resumed_at <= 2 * agent_server.TERMINAL_OUTPUT_WINDOW_BYTES:
+                await asyncio.sleep(0.01)
         self.assertEqual(desktop.received, paused_at)  # behind and no longer active: no live output
 
     async def test_a_successor_that_never_acknowledged_its_replay_is_closed_after_its_allowance(self) -> None:
