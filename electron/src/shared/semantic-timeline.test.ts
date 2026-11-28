@@ -590,7 +590,8 @@ describe('timeline semantic units', () => {
       event(3, 'codex_goal_cleared'),
       event(4, 'codex_token_usage', { context_tokens: 12_000, context_window: 258_400 }),
       event(5, 'codex_compaction_completed', { operation_id: 'compact-1' }),
-      event(6, 'gemini_goal_changed', { goal: null })
+      event(6, 'gemini_goal_changed', { goal: null }),
+      event(7, 'claude_goal_changed')
     ])
 
     expect(units.map(unit => [unit.key, unit.anchorSeq, unit.events.length])).toEqual([
