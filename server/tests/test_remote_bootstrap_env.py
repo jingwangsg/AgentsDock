@@ -122,6 +122,22 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         self.assertNotIn("CODEX_SQLITE_HOME", self.bootstrap(self.home))
         self.assertFalse((self.home / ".agentsdock-server-test" / "codex-state").exists())
 
+    def test_the_hubs_confirmation_reaches_the_drain_as_its_force_argument(self) -> None:
+        self.bootstrap(self.home)
+        install = self.home / ".agentsdock-server-test"
+        # In place of remote_deploy_drain.py: records the arguments the bootstrap gives it.
+        drain = self.root / "remote_deploy_drain.py"
+        drain.write_text("import sys\nopen(sys.argv[0] + '.argv', 'w').write(' '.join(sys.argv[1:]))\n")
+        for prelude, arguments in ((b"", "59871 59871"), (b"AGENTSDOCK_DEPLOY_FORCE=1\n", "59871 59871 force")):
+            with tarfile.open(install / "upload.tgz", "w:gz") as tar:
+                tar.add(install / "server" / "agent_server.py", arcname="agent_server.py")
+                tar.add(drain, arcname="remote_deploy_drain.py")
+            # As the hub sends it: the prelude at the head of the script on stdin.
+            subprocess.run(["bash", "-s", "--", str(install), "59871", str(self.home)], input=prelude + SCRIPT.read_bytes(),
+                           check=True, capture_output=True,
+                           env={"HOME": str(self.home), "PATH": self.path, "AGENTSDOCK_HUB_PROOF": "d" * 64})
+            self.assertEqual((install / "server" / "remote_deploy_drain.py.argv").read_text(), arguments)
+
     def test_start_sh_waits_180s_exits_early_on_crash_and_stops_timed_out_server(self) -> None:
         # 2026-11-28: a cold NFS start took 75 s; start.sh timed out at 60 s and left the
         # still-booting server running with a token the hub never learned.

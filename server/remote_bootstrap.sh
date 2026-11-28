@@ -54,13 +54,15 @@ elif [ -f env ]; then
 fi
 # The incumbent uses the port in its own env even when the requested port has changed.
 # A config-only deploy needs the same cutover before start.sh reloads its credentials.
+# AGENTSDOCK_DEPLOY_FORCE (RemoteServerManager._deploy): the user confirmed that running chats stop, so
+# the cutover does not wait for them.
 if [ -n "$DRAIN_SOURCE" ]; then
   (
     export AGENTSDOCK_STATE_DIR="$INSTALL_DIR/state" AGENTSDOCK_AGENT_TOKEN="" AGENTSDOCK_AGENT_PORT="$PORT"
     [ ! -f env ] || . ./env
     python=server/.venv/bin/python
     [ -x "$python" ] || python=python3
-    "$python" "$DRAIN_SOURCE/remote_deploy_drain.py" "$AGENTSDOCK_AGENT_PORT" "$PORT"
+    "$python" "$DRAIN_SOURCE/remote_deploy_drain.py" "$AGENTSDOCK_AGENT_PORT" "$PORT" ${AGENTSDOCK_DEPLOY_FORCE:+force}
   )
 fi
 if [ -f upload.tgz ]; then

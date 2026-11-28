@@ -1,4 +1,6 @@
 """Exercise the SSH deploy's OS process identity, real health transport and on-disk admission fence."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,9 +11,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import remote_deploy_drain  # noqa: E402
+
 # Mirror the old bootstrap launcher and its state lock. Commands on other PIDs may match it too.
 INCUMBENT = """
 import fcntl, json, signal, sys, time
@@ -36,9 +42,12 @@ class Handler(BaseHTTPRequestHandler):
         counts = dict.fromkeys(("active_count", "provider_background_count", "restart_blocking_queued_count",
                                 "server_maintenance_count", "mutation_count", "deleting_session_count"), 0)
         counts.update(codex_goals_reconfiguring=False, provider_background_count=int((state / "busy").exists()))
-        data = json.dumps({"ok": True, "state_dir": str(state), "server_instance_id": "incumbent",
-                           "claude_stop_fence_count": 0, "server_update": update,
-                           "capabilities": {"server_restart": {"blocker_snapshot": counts}}}).encode()
+        data = {"ok": True, "state_dir": str(state), "server_instance_id": "incumbent",
+                "claude_stop_fence_count": 0, "server_update": update,
+                "capabilities": {"server_restart": {"blocker_snapshot": counts}}}
+        if (state / "no-work-counts").exists():
+            del data["claude_stop_fence_count"], data["capabilities"]
+        data = json.dumps(data).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -75,8 +84,9 @@ class RemoteDeployDrainTests(unittest.TestCase):
             process.kill()
         process.communicate(timeout=10)
 
-    def deploy(self, token="test-token", new_port=None):
-        child = subprocess.Popen([sys.executable, ROOT / "remote_deploy_drain.py", self.port, str(new_port or self.port)],
+    def deploy(self, token="test-token", new_port=None, force=False):
+        child = subprocess.Popen([sys.executable, ROOT / "remote_deploy_drain.py", self.port, str(new_port or self.port),
+                                  *(["force"] if force else [])],
                                  env={**os.environ, "AGENTSDOCK_STATE_DIR": str(self.state),
                                       "AGENTSDOCK_AGENT_TOKEN": token},
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -96,6 +106,38 @@ class RemoteDeployDrainTests(unittest.TestCase):
         self.assertEqual(child.returncode, 0, stderr)
         self.assertTrue((self.state / "stopped").is_file())
         self.assertFalse((self.state / "interrupted").exists())
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_a_confirmed_deploy_stops_busy_work_without_waiting(self):
+        (self.state / "busy").touch()
+        child = self.deploy(force=True)
+        stdout, stderr = child.communicate(timeout=25)
+        self.assertEqual(child.returncode, 0, stderr)
+        self.assertNotIn("Waiting for running work", stdout)
+        # Admission was closed before the signal, and the signal reached the server while its work ran.
+        self.assertTrue((self.state / "fenced").is_file())
+        self.assertTrue((self.state / "interrupted").is_file())
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_a_confirmed_deploy_stops_a_server_that_reports_no_work_counts(self):
+        # As a server from before the counts were part of its health: a confirmed deploy does not read them.
+        (self.state / "no-work-counts").touch()
+        child = self.deploy(force=True)
+        _, stderr = child.communicate(timeout=25)
+        self.assertEqual(child.returncode, 0, stderr)
+        self.assertTrue((self.state / "stopped").is_file())
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_work_that_does_not_finish_ends_an_unconfirmed_deploy(self):
+        (self.state / "busy").touch()
+        output = io.StringIO()
+        with mock.patch.object(remote_deploy_drain, "IDLE_WAIT_SECONDS", 0), contextlib.redirect_stdout(output), \
+                self.assertRaises(SystemExit) as ended:
+            remote_deploy_drain.stop_when_idle(int(self.port), self.state, "test-token", int(self.port))
+        # A message, not a status code: the hub shows the deploy's last output line as its error.
+        self.assertIn("this server was not redeployed", str(ended.exception.code))
+        self.assertIsNone(self.server.poll())
+        self.assertFalse((self.state / "fenced").exists())
         self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
 
     def test_rejected_auth_preserves_server_and_status(self):

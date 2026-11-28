@@ -1540,6 +1540,11 @@ class UpdateAllRequest(BaseModel):
     force: bool = False
 
 
+class RedeployRequest(BaseModel):
+    # The user confirmed that the server's running chats stop. Without it the deploy waits for them.
+    force: bool = False
+
+
 def parse_probe(lines: list[str]) -> dict[str, Any]:
     for line in lines:
         if line.startswith(PROBE_PREFIX):
@@ -2061,7 +2066,7 @@ class RemoteServerManager:
 
     # -- deploy ---------------------------------------------------------------
 
-    def start_deploy(self, request: RemoteDeployRequest | None, *, redeploy_id: str | None = None) -> DeployJob:
+    def start_deploy(self, request: RemoteDeployRequest | None, *, redeploy_id: str | None = None, force: bool = False) -> DeployJob:
         if self.job_running():
             raise HTTPException(status_code=409, detail="Another remote deployment is already running.")
         if redeploy_id is not None and redeploy_id not in self.servers:
@@ -2082,7 +2087,7 @@ class RemoteServerManager:
         del_ids = [job_id for job_id, old in list(self.jobs.items()) if old.done][:-20]
         for job_id in del_ids:
             self.jobs.pop(job_id, None)
-        job.task = asyncio.create_task(self._deploy(job, request, redeploy_id), name=f"remote-deploy:{job.job_id}")
+        job.task = asyncio.create_task(self._deploy(job, request, redeploy_id, force=force), name=f"remote-deploy:{job.job_id}")
         return job
 
     def job(self, job_id: str) -> DeployJob | None:
@@ -2107,19 +2112,20 @@ class RemoteServerManager:
         return running
 
     def start_update_all(self, *, hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]],
-                         hub_restart: Callable[[], Awaitable[str | None]]) -> DeployJob:
+                         hub_restart: Callable[[], Awaitable[str | None]], force: bool = False) -> DeployJob:
         """One job: redeploy each remote and update its CLIs, update the hub's CLIs, then restart the hub.
 
         The hub restarts last because this job runs inside it; the client sees the job finish, then
         waits for a new server instance. `hub_update_cli(backend)` returns the version the update left
         installed ("" if unknown) and whether it installed a missing CLI; `hub_restart()` returns an error
-        message when this process cannot restart itself.
+        message when this process cannot restart itself. `force`: the user confirmed that running chats
+        stop, so no remote's redeploy waits for them.
         """
         if any(job.task is not None and not job.task.done() for job in self.jobs.values()):
             raise HTTPException(status_code=409, detail="A deployment or update is already running.")
         job = DeployJob(job_id=secrets.token_hex(8), log_limit=5000)
         self.jobs[job.job_id] = job
-        job.task = asyncio.create_task(self._update_all(job, hub_update_cli, hub_restart), name=f"remote-update-all:{job.job_id}")
+        job.task = asyncio.create_task(self._update_all(job, hub_update_cli, hub_restart, force), name=f"remote-update-all:{job.job_id}")
         return job
 
     async def update_cli(self, server: RemoteServer, backend: str, timeout: float = CLI_UPDATE_REQUEST_TIMEOUT) -> tuple[str, bool]:
@@ -2171,7 +2177,7 @@ class RemoteServerManager:
                     return
 
     async def _update_all(self, job: DeployJob, hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]],
-                          hub_restart: Callable[[], Awaitable[str | None]]) -> None:
+                          hub_restart: Callable[[], Awaitable[str | None]], force: bool) -> None:
         failures: list[str] = []
         try:
             for server in list(self.servers.values()):
@@ -2179,7 +2185,7 @@ class RemoteServerManager:
                 # cli_step=False: this job runs each server's CLI step itself, below. It asks a server whose deploy
                 # failed too (it may still run), waits CLI_UPDATE_REQUEST_TIMEOUT for a CLI, and a cancel during the
                 # step ends this job as cancelled, where a deploy of its own stays deployed.
-                await self._deploy(child, None, server.id, cli_step=False)
+                await self._deploy(child, None, server.id, cli_step=False, force=force)
                 # _deploy swallows its own cancellation; a cancelled update-all must not go on to the next server.
                 task = asyncio.current_task()
                 if task is not None and task.cancelling():
@@ -2224,7 +2230,7 @@ class RemoteServerManager:
         return True
 
     async def _deploy(self, job: DeployJob, request: RemoteDeployRequest | None, redeploy_id: str | None, *,
-                      cli_step: bool = True) -> None:
+                      cli_step: bool = True, force: bool = False) -> None:
         ssh_host = ""  # the except reads it; the lookups below can raise first, and "" names no Sky host
         try:
             existing = self.servers[redeploy_id] if redeploy_id else None
@@ -2324,6 +2330,10 @@ class RemoteServerManager:
             prelude = f"AGENTSDOCK_CLAUDE_TOKEN={shlex.quote(token)}\n".encode() if token else b""
             provider_auth_key = secrets.token_hex(32)
             prelude += f"AGENTSDOCK_HUB_PROOF={provider_auth_key}\n".encode()
+            if force:
+                # The user confirmed that this server's running chats stop: remote_deploy_drain.py then signals
+                # the running server without waiting for them. Unset, it waits, at most its IDLE_WAIT_SECONDS.
+                prelude += b"AGENTSDOCK_DEPLOY_FORCE=1\n"
             self._bootstrapping = ssh_host
             try:
                 result_lines = await self._run_ssh(
@@ -2598,7 +2608,10 @@ def register_remote_server_routes(
 ) -> None:
     async def remote_servers_list(request: Request) -> dict[str, Any]:
         authorize_admin(request)
-        return {"servers": manager.list()}
+        # running_job_id: a client that opens its server list while a deploy or an update-all runs (started on
+        # another device, or before the app restarted) follows it through the deploy status route.
+        running = next((job.job_id for job in manager.jobs.values() if job.task is not None and not job.task.done()), None)
+        return {"servers": manager.list(), "running_job_id": running}
 
     # 377 requests in a day on a running hub, 2.5 KB of JSON each with seven servers, 0.7 KB gzipped (2026-11-13).
     app.router.add_api_route(ADMIN_PATH, remote_servers_list, methods=["GET"], route_class_override=gzip_route)
@@ -2654,7 +2667,7 @@ def register_remote_server_routes(
             running = await manager.servers_with_running_chats(hub_running_chat_count())
             if running:
                 return JSONResponse({"running": running})
-        job = manager.start_update_all(hub_update_cli=hub_update_cli, hub_restart=hub_restart)
+        job = manager.start_update_all(hub_update_cli=hub_update_cli, hub_restart=hub_restart, force=body.force)
         return JSONResponse({"job_id": job.job_id}, status_code=202)
 
     @app.post(f"{ADMIN_PATH}/hub/restart", status_code=202)
@@ -2670,9 +2683,10 @@ def register_remote_server_routes(
         return {"restarting": True}
 
     @app.post(f"{ADMIN_PATH}/{{remote_id}}/redeploy", status_code=202)
-    async def remote_servers_redeploy(request: Request, remote_id: str) -> dict[str, Any]:
+    async def remote_servers_redeploy(request: Request, remote_id: str, body: RedeployRequest | None = None) -> dict[str, Any]:
         authorize_admin(request)
-        return {"job_id": manager.start_deploy(None, redeploy_id=remote_id).job_id}
+        # No body: a client from before the field, which gets the wait for running chats as before.
+        return {"job_id": manager.start_deploy(None, redeploy_id=remote_id, force=body is not None and body.force).job_id}
 
     @app.patch(f"{ADMIN_PATH}/{{remote_id}}")
     async def remote_servers_update(request: Request, remote_id: str, body: RemoteServerUpdate) -> dict[str, Any]:

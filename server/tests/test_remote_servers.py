@@ -60,6 +60,7 @@ password = subprocess.run([askpass, "password:"], capture_output=True, text=True
 with open(os.path.join(state, "calls.jsonl"), "a") as log:
     log.write(json.dumps(dict(tail=tail, command=None if tail is not None else argv[-1], argv=argv, ca=os.environ.get("SSL_CERT_FILE"),
                               stdin_head=stdin[:120].decode("utf-8", "replace"), password=password,
+                              force=b"AGENTSDOCK_DEPLOY_FORCE=1\n" in stdin,
                               askpass_require=os.environ.get("SSH_ASKPASS_REQUIRE"))) + "\n")
 if password == "wrong":  # the host refuses the password
     print(argv[-2] + ": Permission denied (publickey,password).")
@@ -89,6 +90,11 @@ if tail is not None and b"AGENTSDOCK_TUNNEL_PROBE" in stdin:  # probe: bash -s -
 elif tail is not None:  # bootstrap: bash -s -- <install_dir> <port> <home> [restart]
     if host.get("bootstrap_failure"):  # the host's script prints these lines and fails
         print("\n".join(host["bootstrap_failure"]))
+        sys.exit(1)
+    if host.get("busy") and b"AGENTSDOCK_DEPLOY_FORCE=1\n" not in stdin:
+        # As remote_deploy_drain.py with running work: a deploy nobody confirmed waits, then gives up.
+        print("[AgentsDock setup] Waiting for running work before redeploy", flush=True)
+        print("Running work did not finish within 10 minutes; this server was not redeployed.", file=sys.stderr)
         sys.exit(1)
     print("[AgentsDock setup] Starting AgentsServer on port " + tail[1])
     print("AGENTSDOCK_SETUP_RESULT=" + json.dumps(dict(access_token=host["token"], remote_port=int(tail[1]), install_dir=tail[0], server_version="1.2.3")))
@@ -911,12 +917,12 @@ time.sleep(30)
     # --- deploy jobs against a scripted host ----------------------------------
 
     def fake_host(self, existing_port: int | None, bootstrap_failure: list[str] | None = None, installs: dict[str, int] | None = None,
-                  unmounted: list[str] | None = None, shared: str | None = None) -> Path:
+                  unmounted: list[str] | None = None, shared: str | None = None, busy: bool = False) -> Path:
         """Point ssh at a script playing the host; returns the argv log it appends to."""
         state = self.tmp_path / "host"
         state.mkdir(exist_ok=True)  # a test may script the host again with another failure shape
         (state / "host.json").write_text(json.dumps({"token": REMOTE_TOKEN, "existing_port": existing_port, "bootstrap_failure": bootstrap_failure,
-                                                     "installs": installs, "unmounted": unmounted or [], "shared": shared}))
+                                                     "installs": installs, "unmounted": unmounted or [], "shared": shared, "busy": busy}))
         script = self.tmp_path / "ssh"
         script.write_text(FAKE_SSH.format(python=sys.executable, state=str(state)))
         script.chmod(0o700)
@@ -2357,9 +2363,12 @@ time.sleep(30)
                         # One job at a time, as for deploys.
                         with self.assertRaises(rs.HTTPException):
                             manager.start_deploy(None, redeploy_id=remote.id)
+                        # A client that opens its server list now learns which job to follow.
+                        assert (await client.get("/api/admin/remote-servers")).json()["running_job_id"] == job.job_id
                         released.set()
                         with self.assertLogs(rs.logger, "WARNING") as logged:
                             await job.task
+                        assert (await client.get("/api/admin/remote-servers")).json()["running_job_id"] is None
                         view = (await client.get(f"/api/admin/remote-servers/deploy/{job.job_id}")).json()
             finally:
                 await close()
@@ -2381,6 +2390,52 @@ time.sleep(30)
             assert view["error"].startswith("dead: The remote server did not answer through the tunnel: no response; dead: CLI update stopped at Claude Code: ")
             # The hub restart that follows ends the job: its log keeps what failed.
             assert logged.output == [f"WARNING:agents-server:update-all {job.job_id} ended with failures: {view['error']}"]
+
+        asyncio.run(main())
+
+    def test_update_all_and_redeploy_cut_over_a_busy_remote_only_when_the_user_confirmed(self) -> None:
+        hooks = hub_hooks()
+
+        async def main() -> None:
+            manager, remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
+            # The remote's server has running work throughout.
+            calls = self.fake_host(existing_port=7850, busy=True)
+            manager.servers = {remote.id: remote}
+
+            async def run(path: str, **request) -> rs.DeployJob:
+                started = await client.post(f"/api/admin/remote-servers/{path}", **request)
+                assert started.status_code == 202, started.text
+                job = manager.jobs[started.json()["job_id"]]
+                await asyncio.wait_for(job.task, 30)
+                return job
+
+            def bootstrap_forced() -> bool:
+                return json.loads(calls.read_text().splitlines()[-1])["force"]
+
+            try:
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{hub_port}") as client:
+                    # Confirmed: the remote is redeployed although it is busy, and the job goes on to the hub restart.
+                    job = await run("update-all", json={"force": True})
+                    assert bootstrap_forced() and job.error is None and job.restarting, job.log
+                    assert hooks.hub_restart.await_count == 1
+
+                    # Not confirmed (the check before the job found nothing running; the work started later): the
+                    # remote is reported as not redeployed, and the hub's CLI updates and restart still run.
+                    with self.assertLogs(rs.logger, "WARNING"):
+                        job = await run("update-all", json={})
+                    assert not bootstrap_forced()
+                    assert job.error == "osmo: Running work did not finish within 10 minutes; this server was not redeployed.", job.log
+                    assert job.restarting and hooks.hub_restart.await_count == 2 and hooks.hub_update_cli.await_count == 8
+
+                    # One server's Redeploy carries the same confirmation; a request without a body (an app from
+                    # before the field) waits for the running work as before.
+                    job = await run(f"{remote.id}/redeploy", json={"force": True})
+                    assert bootstrap_forced() and job.error is None, job.log
+                    with self.assertLogs(rs.logger, "WARNING"):
+                        job = await run(f"{remote.id}/redeploy")
+                    assert not bootstrap_forced() and "this server was not redeployed" in job.error, job.log
+            finally:
+                await close()
 
         asyncio.run(main())
 

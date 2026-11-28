@@ -1,4 +1,5 @@
-"""Let work finish on a bootstrap-managed SSH server before replacing its source."""
+"""Stop a bootstrap-managed SSH server before its source is replaced: once its work has finished, or while
+it runs when the user confirmed that."""
 from contextlib import ExitStack
 import fcntl
 import json
@@ -14,6 +15,10 @@ import uuid
 
 from execution_http import request_json
 from server_instances import exclusive_lock
+
+# How long a deploy nobody confirmed waits for running work. A goal or a background task can run for hours:
+# without a limit it holds the deploy, and in Update & redeploy all every later server and the hub restart.
+IDLE_WAIT_SECONDS = 600
 
 
 def state_locked(lock_path):
@@ -86,7 +91,9 @@ def require_free_port(port):
         pass
 
 
-def stop_when_idle(port, state, token, new_port):
+def stop_when_idle(port, state, token, new_port, force=False):
+    """force: the user confirmed that running work stops. Only the wait for it is skipped; the admission
+    fence and the checks on the signaled process stay."""
     state = state.resolve()
     state_lock = state / ".server-process.lock"
     status = state / "admin/server-update.json"
@@ -123,10 +130,11 @@ def stop_when_idle(port, state, token, new_port):
         if not instance:
             raise RuntimeError("The responding server has no instance identity.")
         owner = "remote-deploy-" + uuid.uuid4().hex
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
         while True:
             if snapshot["server_instance_id"] != instance:
                 raise RuntimeError("The server instance changed during deployment.")
-            if not busy(snapshot):
+            if force or not busy(snapshot):
                 # Wait for active runs before closing admission: an existing turn may itself need
                 # authenticated server mutations to finish. A second snapshot covers admission races.
                 try:
@@ -142,7 +150,7 @@ def stop_when_idle(port, state, token, new_port):
                     if (fenced["server_instance_id"] != instance or fenced["server_update"]["phase"] != "starting"
                             or fenced["server_update"]["update_id"] != owner):
                         raise RuntimeError("The running server did not acknowledge the deployment fence.")
-                    if not busy(fenced):
+                    if force or not busy(fenced):
                         # The incumbent can reconcile an abandoned update after its startup grace.
                         # Recheck ownership under its writer lock before signaling the verified process.
                         with server_update_status_lock(status):
@@ -158,9 +166,13 @@ def stop_when_idle(port, state, token, new_port):
                             if not state_locked(state_lock):
                                 return
                             time.sleep(1)
-                        raise RuntimeError("The idle server has not stopped; leaving its installation in place.")
+                        raise RuntimeError("The server has not stopped; leaving its installation in place.")
                 finally:
                     restore_status(status, journal)
+            if time.monotonic() >= deadline:
+                # SystemExit prints only this line: the hub reports a failed deploy's last output line as its error.
+                raise SystemExit(f"Running work did not finish within {IDLE_WAIT_SECONDS // 60} minutes; "
+                                 "this server was not redeployed.")
             print("[AgentsDock setup] Waiting for running work before redeploy", flush=True)
             time.sleep(5)
             snapshot = health()
@@ -173,4 +185,4 @@ if __name__ == "__main__":
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     stop_when_idle(int(sys.argv[1]), Path(os.environ.get("AGENTSDOCK_STATE_DIR") or "state"),
-                   os.environ.get("AGENTSDOCK_AGENT_TOKEN", ""), int(sys.argv[2]))
+                   os.environ.get("AGENTSDOCK_AGENT_TOKEN", ""), int(sys.argv[2]), force=sys.argv[3:] == ["force"])
