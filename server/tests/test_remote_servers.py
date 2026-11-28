@@ -992,6 +992,19 @@ time.sleep(30)
         _, job = self.run_job(rs.RemoteDeployRequest(ssh_host="dev@build-host"))
         assert job.error == headline.strip(), job.log
         assert [entry["message"] for entry in job.log][-5:-1] == [line for line in output[2:] if line]
+        # start.sh timeout with a non-empty prior server.log: the error is start.sh's headline, not the trailing log line.
+        timeout_output = [
+            "[AgentsDock setup] Starting AgentsServer on port 8765",
+            "error: AgentsServer did not become healthy within 180s.",
+            "Server log tail:",
+            "2026-11-28 22:10:28,614 [INFO] uvicorn.error: Finished server process [54865]",
+        ]
+        self.fake_host(existing_port=None, bootstrap_failure=timeout_output)
+        _, job = self.run_job(rs.RemoteDeployRequest(ssh_host="dev@build-host"))
+        assert job.error == "error: AgentsServer did not become healthy within 180s.", job.log
+        assert "2026-11-28 22:10:28,614 [INFO] uvicorn.error: Finished server process [54865]" in [
+            entry["message"] for entry in job.log
+        ]
 
     def test_a_deploy_ends_by_updating_the_clis_and_a_failed_one_leaves_it_deployed(self) -> None:
         self.fake_host(existing_port=None)
@@ -1419,7 +1432,10 @@ print(json.dumps(answers[workflow]))
         self.enterContext(mock.patch.object(manager.http, "get", get))
         self.enterContext(mock.patch.object(rs.asyncio, "sleep", mock.AsyncMock()))
 
+        manager.mark_auth_mismatch(server)
+        assert manager.is_auth_mismatched(server)
         assert asyncio.run(manager._wait_health(server)) == {"version": "1.2.3"}
+        assert not manager.is_auth_mismatched(server)
         assert all(call.kwargs["timeout"] >= 15 for call in get.await_args_list)
 
     def test_a_missing_sky_ssh_entry_is_written_by_sky_status_before_giving_up(self) -> None:

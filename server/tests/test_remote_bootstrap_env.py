@@ -184,8 +184,13 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         proc = subprocess.run(["bash", str(start_sh)], capture_output=True, text=True, env=run_env, timeout=30)
         self.assertNotEqual(proc.returncode, 0)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertIn("AgentsServer exited before becoming healthy; log tail:", proc.stderr)
+        self.assertIn("error: AgentsServer exited before becoming healthy.", proc.stderr)
+        self.assertIn("Server log tail:", proc.stderr)
         self.assertIn("boom: missing dependency", proc.stderr)
+        self.assertLess(
+            proc.stderr.index("error: AgentsServer exited before becoming healthy."),
+            proc.stderr.index("boom: missing dependency"),
+        )
         self.assertFalse((install / "server.pid").exists())
 
         # 2. Silent crash with empty server.log still prints a self-contained error line.
@@ -195,23 +200,36 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         proc = subprocess.run(["bash", str(start_sh)], capture_output=True, text=True, env=run_env, timeout=30)
         self.assertNotEqual(proc.returncode, 0)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertIn("AgentsServer exited before becoming healthy (no server log output).", proc.stderr)
+        self.assertIn("error: AgentsServer exited before becoming healthy (no server log output).", proc.stderr)
 
-        # 3. Timeout kills the still-booting server so it cannot come up later with an unreported token.
+        # 3. Timeout kills the still-booting server so it cannot come up later with an unreported token,
+        #    and prints an `error:` headline even when a prior run left lines in server.log.
         agent_script.write_text(
             f"import os, time\nopen({str(launched_pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
         )
         short_start = install / "start-short.sh"
         short_start.write_text(start_text.replace("START_WAIT_SECONDS=180", "START_WAIT_SECONDS=2", 1))
         short_start.chmod(0o700)
-        log_file.write_text("")
+        log_file.write_text("2026-11-28 22:10:28,614 [INFO] uvicorn.error: Finished server process [54865]\n")
         proc = subprocess.run(["bash", str(short_start)], capture_output=True, text=True, env=run_env, timeout=30)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("AgentsServer did not become healthy within 2s (no server log output).", proc.stderr)
+        self.assertIn("error: AgentsServer did not become healthy within 2s.", proc.stderr)
+        self.assertIn("Finished server process [54865]", proc.stderr)
+        self.assertLess(
+            proc.stderr.index("error: AgentsServer did not become healthy within 2s."),
+            proc.stderr.index("Finished server process [54865]"),
+        )
         self.assertTrue(launched_pid_file.exists())
         launched_pid = int(launched_pid_file.read_text().strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(launched_pid, 0)
+        self.assertFalse((install / "server.pid").exists())
+
+        log_file.write_text("")
+        launched_pid_file.unlink()
+        proc = subprocess.run(["bash", str(short_start)], capture_output=True, text=True, env=run_env, timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("error: AgentsServer did not become healthy within 2s (no server log output).", proc.stderr)
         self.assertFalse((install / "server.pid").exists())
 
         # 4. Terminating start.sh mid-wait (deploy cancel / SSH drop) also stops the booting server.

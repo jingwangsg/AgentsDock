@@ -308,10 +308,11 @@ else
   msg="AgentsServer did not become healthy within ${START_WAIT_SECONDS}s"
 fi
 if [[ -s "$DIR/logs/server.log" ]]; then
-  echo "$msg; log tail:" >&2
+  echo "error: $msg." >&2
+  echo "Server log tail:" >&2
   tail -30 "$DIR/logs/server.log" >&2
 else
-  echo "$msg (no server log output)." >&2
+  echo "error: $msg (no server log output)." >&2
 fi
 exit 1
 START
