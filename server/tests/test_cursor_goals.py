@@ -311,7 +311,30 @@ class CursorGoalStoreAndProjectionTests(unittest.TestCase):
             self.assertEqual(projection.goal["active_duration_ms"], 4_200)
             self.assertNotIn("last_accrued_at_ms", projection.goal)
 
-            # Once store.db writes an authoritative root blob, store.db takes over.
+            # An intermediate root blob carrying the pre-update active goal must NOT
+            # wipe the live complete overlay before the goal checkpoint lands.
+            _write_cursor_store(
+                chats_root,
+                cwd,
+                conv_id,
+                root_blob_id="root-intermediate",
+                root_blob=_encode_root_blob(
+                    _encode_goal_state(
+                        conversation_id=conv_id,
+                        goal_id=goal_id,
+                        objective="Ship cursor goals",
+                        status=1,
+                        active_duration_ms=2_500,
+                        continuation_count=0,
+                    )
+                ),
+            )
+            with patch.dict("os.environ", {"CURSOR_CONFIG_DIR": str(root)}):
+                changed = projection.refresh(conv_id, str(cwd))
+            self.assertFalse(changed)
+            self.assertEqual(projection.goal["status"], "complete")
+
+            # Once store.db writes an authoritative root blob reflecting complete, store.db takes over.
             _write_cursor_store(
                 chats_root,
                 cwd,

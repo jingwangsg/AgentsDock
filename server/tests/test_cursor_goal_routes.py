@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -20,9 +21,11 @@ from cursor_goals import CursorGoalProjection
 def load_routes():
     names = {
         "cursor_controls_available",
+        "_record_cursor_cli_version",
         "cursor_cli_supports_single_turn",
         "cursor_provider_id_for_session",
         "_cursor_active_run_id_locked",
+        "_discard_orphaned_cursor_goal_queue_item",
         "_cursor_goal_queued_pending_alive",
         "clear_cursor_goal_state",
         "refresh_cursor_goal",
@@ -59,6 +62,7 @@ def load_routes():
         "Literal": Literal,
         "Path": Path,
         "asyncio": asyncio,
+        "suppress": suppress,
         "BaseModel": BaseModel,
         "Field": Field,
         "HTTPException": HTTPException,
@@ -72,6 +76,7 @@ def load_routes():
         "existing_cwd": lambda value: str(value or "/tmp"),
         "TurnRequest": lambda **kwargs: SimpleNamespace(**kwargs),
         "STORE": SimpleNamespace(sessions={"chat": {"backend": "cursor", "cwd": "/tmp"}}),
+        "DELETING_SESSIONS": set(),
         "append_event": AsyncMock(),
         "CURSOR_GOAL_PROJECTIONS": {},
         "CURSOR_GOAL_LOCKS": {},
@@ -82,9 +87,12 @@ def load_routes():
         "CURRENT_TURNS": {},
         "RUN_NOW_TURNS": {},
         "QUEUED_TURNS": {},
+        "QUEUE_START_TASKS": {},
         "STEERING_WAIT_TASKS": {},
         "SCHEDULED_JOB_STOP_HOLDS": set(),
         "run_queued_turn_now": AsyncMock(return_value={"ok": True}),
+        "unqueue_turn": AsyncMock(return_value={"ok": True}),
+        "stop_turn": AsyncMock(return_value={"stopped": True}),
         "start_turn": AsyncMock(return_value={"run_id": "new-run"}),
         "stop_turn_endpoint": AsyncMock(return_value={"stopped": True}),
     }
@@ -293,6 +301,72 @@ class CursorGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         runtime = await self.client.get("/api/sessions/chat/cursor/runtime")
         self.assertEqual(runtime.status_code, 200)
         self.assertEqual(runtime.json()["goal"]["objective"], "Verify live projection")
+
+    async def test_single_turn_support_reads_runtime_diagnostics_version_fallback(self) -> None:
+        self.ns["CURSOR_CLI_VERSION"] = None
+        self.ns["RUNTIME_DIAGNOSTICS"]["cursor"] = {"status": "ready", "version": "2026.11.22-e9042b2"}
+        self.assertTrue(self.ns["cursor_cli_supports_single_turn"]())
+        self.assertEqual(self.ns["CURSOR_CLI_VERSION"], (2026, 11, 22))
+
+    async def test_force_send_failure_discards_orphaned_queue_item_and_hold(self) -> None:
+        self.ns["STORE"].sessions["chat"]["cursor_session_id"] = "sess-2"
+        self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "working-run"}
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "clear-orphan"}]
+        self.ns["start_turn"].return_value = {"queued": True, "queued_id": "clear-orphan"}
+        self.ns["run_queued_turn_now"].side_effect = HTTPException(status_code=503, detail="busy")
+
+        response = await self.client.delete("/api/sessions/chat/cursor/goal")
+        self.assertEqual(response.status_code, 503)
+        self.ns["unqueue_turn"].assert_awaited_once_with("chat", "clear-orphan")
+        self.assertNotIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+        self.assertNotIn("chat", self.ns["SCHEDULED_JOB_STOP_HOLDS"])
+
+    async def test_force_send_404_recovers_when_queue_item_was_already_promoted(self) -> None:
+        self.ns["STORE"].sessions["chat"]["cursor_session_id"] = "sess-2"
+        self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "working-run"}
+        self.ns["start_turn"].return_value = {"queued": True, "queued_id": "clear-promoted"}
+
+        async def promote_then_404(session_id: str, queued_id: str) -> dict[str, Any]:
+            self.ns["CURRENT_TURNS"][session_id] = {"backend": "cursor", "run_id": "run-clear", "queued_id": queued_id}
+            self.ns["ACTIVE"][session_id] = {"backend": "cursor", "run_id": "run-clear"}
+            raise HTTPException(status_code=404, detail="queued turn not found")
+
+        self.ns["run_queued_turn_now"].side_effect = promote_then_404
+        response = await self.client.delete("/api/sessions/chat/cursor/goal")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.ns["CURSOR_GOAL_PENDING"]["chat"]["run_id"], "run-clear")
+        self.ns["unqueue_turn"].assert_not_awaited()
+
+    async def test_force_send_deferred_stops_pre_init_turn_without_pausing_queue(self) -> None:
+        self.ns["STORE"].sessions["chat"]["cursor_session_id"] = "sess-2"
+        self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "pre-init-run"}
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "clear-deferred"}]
+        self.ns["start_turn"].return_value = {"queued": True, "queued_id": "clear-deferred"}
+        self.ns["run_queued_turn_now"].return_value = {"ok": False, "deferred": True}
+
+        response = await self.client.delete("/api/sessions/chat/cursor/goal")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.ns["stop_turn"].assert_awaited_once_with(
+            "chat",
+            emit_event=True,
+            schedule_queue=True,
+            require_provider_turn_ready=False,
+            pause_queued_turns_on_stop=False,
+            preserve_active_goal=True,
+        )
+        self.assertTrue(response.json()["goal_clearing"])
+
+    async def test_runtime_snapshot_prunes_stale_pending_from_replaced_run_and_rejects_deleting(self) -> None:
+        self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "new-run"}
+        self.ns["CURSOR_GOAL_PENDING"]["chat"] = {"run_id": "crashed-run", "action": "clear"}
+        runtime = await self.client.get("/api/sessions/chat/cursor/runtime")
+        self.assertEqual(runtime.status_code, 200)
+        self.assertFalse(runtime.json()["goal_clearing"])
+        self.assertNotIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+
+        self.ns["DELETING_SESSIONS"].add("chat")
+        deleting = await self.client.get("/api/sessions/chat/cursor/runtime")
+        self.assertEqual(deleting.status_code, 404)
 
 
 if __name__ == "__main__":

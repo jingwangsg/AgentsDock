@@ -889,10 +889,12 @@ class CursorGoalToolCallAndVersionTests(unittest.TestCase):
     def test_parse_cursor_cli_version(self) -> None:
         about = (
             "About Cursor CLI\n\n"
-            "CLI Version         2026.11.22-e9042b2\n"
+            "\x1b[1mCLI Version\x1b[0m         2026.11.22-e9042b2\n"
             "Subscription Tier   Pro\n"
         )
         self.assertEqual(parse_cursor_cli_version(about), (2026, 11, 22))
+        self.assertEqual(parse_cursor_cli_version("2026.11.22-e9042b2\n"), (2026, 11, 22))
+        self.assertEqual(parse_cursor_cli_version("cursor-agent 2026.12.01"), (2026, 12, 1))
         self.assertIsNone(parse_cursor_cli_version("About Cursor CLI\nSubscription Tier Pro\n"))
 
 

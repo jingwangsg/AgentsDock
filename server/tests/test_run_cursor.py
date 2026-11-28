@@ -2889,6 +2889,85 @@ for event in events:
         # createGoal + updateGoal (+ finish_cursor_goal_run reconciliation).
         self.assertGreaterEqual(len(goal_events), 2)
 
+    async def test_goal_clear_probes_cli_version_when_unset_and_cleans_up_on_unbound_exit(self) -> None:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        cwd = Path(tempdir.name) / "workspace"
+        cwd.mkdir()
+        session_id = "chat-cursor-goal-version-probe"
+        provider_id = "00000000-0000-4000-8000-000000000088"
+        argv_capture = Path(tempdir.name) / "argv.json"
+        script = _write_fake_cli(
+            Path(tempdir.name),
+            f'''#!/usr/bin/env python3
+import json, pathlib, sys
+if "--version" in sys.argv[1:]:
+    print("2026.11.22-e9042b2", flush=True)
+    sys.exit(0)
+pathlib.Path({str(argv_capture)!r}).write_text(json.dumps(sys.argv[1:]))
+print(json.dumps({{"type": "result", "subtype": "success", "duration_ms": 5, "is_error": False, "result": "Cleared.", "session_id": {provider_id!r}}}), flush=True)
+''',
+        )
+        session = {
+            "id": session_id,
+            "backend": agent_server.BACKEND_CURSOR,
+            "cwd": str(cwd),
+            "_cursor_executable": str(script),
+        }
+        manifest = Path(tempdir.name) / "manifest.json"
+        with (
+            patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
+            patch.object(agent_server.STORE, "sessions", {session_id: session}),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", {session_id}),
+            patch.object(agent_server, "CURRENT_TURNS", {session_id: {"run_id": "run-clear-probe", "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "STOP_REQUESTS", set()),
+            patch.object(agent_server, "STOPPED_RUNS", set()),
+            patch.object(agent_server, "CURSOR_CLI_VERSION", None),
+            patch.object(agent_server, "RUNTIME_DIAGNOSTICS", {agent_server.BACKEND_CURSOR: {"status": "ready"}}),
+            patch.object(agent_server, "append_event", new=AsyncMock()),
+            patch.object(agent_server, "finalize_owned_turn_finished", new=AsyncMock()),
+            patch.object(agent_server, "persist_run_provider_session", new=AsyncMock(return_value=True)),
+        ):
+            agent_server.CURSOR_GOAL_PENDING[session_id] = {"run_id": "run-clear-probe", "action": "clear"}
+            try:
+                await agent_server.run_cursor_process(
+                    session_id,
+                    "run-clear-probe",
+                    agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    session,
+                    manifest,
+                )
+                self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+            finally:
+                agent_server.clear_cursor_goal_state(session_id)
+
+        argv = json.loads(argv_capture.read_text(encoding="utf-8"))
+        self.assertIn("--single-turn", argv)
+
+        # Abnormal exit (bind_active_turn returns (False, False)) must still clean up CURSOR_GOAL_PENDING.
+        with (
+            patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
+            patch.object(agent_server.STORE, "sessions", {session_id: session}),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", {session_id}),
+            patch.object(agent_server, "CURRENT_TURNS", {session_id: {"run_id": "run-unbound", "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "bind_active_turn", new=AsyncMock(return_value=(False, False))),
+            patch.object(agent_server, "append_event", new=AsyncMock()),
+        ):
+            agent_server.CURSOR_GOAL_PENDING[session_id] = {"run_id": "run-unbound", "action": "clear"}
+            try:
+                await agent_server.run_cursor_process(
+                    session_id,
+                    "run-unbound",
+                    agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    session,
+                    manifest,
+                )
+                self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+            finally:
+                agent_server.clear_cursor_goal_state(session_id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -244,7 +244,7 @@ def decode_cursor_goal_state(
             if len_pair is None:
                 return None
             length, pos = len_pair
-            if length < 0 or pos + length > end:
+            if length < 0 or length > MAX_GOAL_STATE_BYTES or pos + length > end:
                 return None
             # Protobuf last-value-wins if field 32 appears more than once.
             goal_payload = data[pos : pos + length]
@@ -287,8 +287,9 @@ def open_cursor_store_readonly(database: Path) -> sqlite3.Connection:
     ``?mode=ro`` on the first read with ``SQLITE_CANTOPEN``; only when ``-wal``
     is absent is ``?mode=ro&immutable=1`` safe to use as a fallback.
     """
-    wal_path = Path(f"{database}-wal")
-    resolved_uri = database.resolve().as_uri()
+    resolved_db = database.resolve()
+    wal_path = Path(f"{resolved_db}-wal")
+    resolved_uri = resolved_db.as_uri()
     has_wal = wal_path.exists()
     try:
         return _open_readonly_uri(f"{resolved_uri}?mode=ro")
@@ -360,14 +361,37 @@ def read_cursor_store_goal(
         return root_blob_id, goal, False
 
 
+def _stored_reflects_live_goal(
+    stored_goal: dict[str, Any] | None,
+    live_goal: dict[str, Any],
+    base_goal: dict[str, Any] | None,
+) -> bool:
+    """Return whether ``store.db`` has checkpointed past ``base_goal`` to match ``live_goal``."""
+    if stored_goal is None:
+        return False
+    if (
+        stored_goal.get("objective") != live_goal.get("objective")
+        or stored_goal.get("status") != live_goal.get("status")
+    ):
+        return False
+    if (
+        base_goal is not None
+        and base_goal.get("objective") == live_goal.get("objective")
+        and base_goal.get("status") == live_goal.get("status")
+    ):
+        return stored_goal.get("goal_id") != base_goal.get("goal_id")
+    return True
+
+
 class CursorGoalProjection:
     """One Cursor session's native goal state from ``store.db`` plus live tool events.
 
-    ``store.db`` is authoritative whenever its ``latestRootBlobId`` advances or
-    a run finishes. During an in-flight run, Cursor may emit ``createGoal`` /
-    ``updateGoal`` tool completions before checkpointing ``store.db``; those
-    native tool outcomes project live until ``store.db`` advances past the root
-    observed when the tool completed or the run ends.
+    ``store.db`` is authoritative whenever it checkpoints the updated goal or a
+    run finishes. During an in-flight run, Cursor may emit ``createGoal`` /
+    ``updateGoal`` tool completions before checkpointing ``store.db`` (and may
+    write intermediate root blobs for prompt/tool turns carrying the previous
+    goal); those native tool outcomes project live until ``store.db`` reflects
+    the updated goal or the run ends.
     """
 
     def __init__(self, provider_session_id: str = ""):
@@ -377,6 +401,7 @@ class CursorGoalProjection:
         self._live_goal: dict[str, Any] | None = None
         self._live_run_id: str | None = None
         self._live_base_root_id: str | None = None
+        self._live_base_goal: dict[str, Any] | None = None
         self.reset(provider_session_id)
 
     def reset(self, provider_session_id: str = "") -> None:
@@ -386,6 +411,7 @@ class CursorGoalProjection:
         self._live_goal = None
         self._live_run_id = None
         self._live_base_root_id = None
+        self._live_base_goal = None
 
     @property
     def goal(self) -> dict[str, Any] | None:
@@ -422,6 +448,7 @@ class CursorGoalProjection:
                 return False
             self._live_run_id = run_id
             self._live_base_root_id = self._stored_root_blob_id
+            self._live_base_goal = dict(self._stored_goal) if self._stored_goal is not None else None
             self._live_goal = {
                 "objective": objective,
                 "status": "active",
@@ -456,6 +483,7 @@ class CursorGoalProjection:
                     )
             self._live_run_id = run_id
             self._live_base_root_id = self._stored_root_blob_id
+            self._live_base_goal = dict(self._stored_goal) if self._stored_goal is not None else None
             self._live_goal = updated
             return self.goal != previous
 
@@ -469,6 +497,7 @@ class CursorGoalProjection:
         self._live_goal = None
         self._live_run_id = None
         self._live_base_root_id = None
+        self._live_base_goal = None
         return self.goal != previous
 
     def refresh(
@@ -498,7 +527,7 @@ class CursorGoalProjection:
                 cwd,
                 cached_root_blob_id=self._stored_root_blob_id,
             )
-        except (FileNotFoundError, OSError, ValueError, sqlite3.Error):
+        except (FileNotFoundError, OSError, ValueError, RecursionError, sqlite3.Error):
             # A brand-new chat before its first checkpoint or a briefly busy DB
             # preserves the last observed native state.
             return self.goal != previous
@@ -506,14 +535,22 @@ class CursorGoalProjection:
             return self.goal != previous
         self._stored_root_blob_id = root_blob_id
         self._stored_goal = stored_goal
-        # Once store.db moves past the root observed during the live tool event,
-        # the checkpointed native GoalState takes over cleanly.
+        # Once store.db moves past the base root and reflects the live tool
+        # update, hand off cleanly to the checkpointed native GoalState.
+        # Intermediate roots carrying the pre-update goal keep the live overlay
+        # active until the goal checkpoint lands or finish_run() runs.
         if (
             self._live_goal is not None
             and root_blob_id is not None
             and root_blob_id != self._live_base_root_id
+            and _stored_reflects_live_goal(
+                stored_goal,
+                self._live_goal,
+                self._live_base_goal,
+            )
         ):
             self._live_goal = None
             self._live_run_id = None
             self._live_base_root_id = None
+            self._live_base_goal = None
         return self.goal != previous

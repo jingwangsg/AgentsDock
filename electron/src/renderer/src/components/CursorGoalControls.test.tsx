@@ -186,4 +186,63 @@ describe('Cursor native goals', () => {
     expect(screen.queryByText('Active goal')).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
+
+  it('re-enables Continue and Clear when a Clear turn stops or finishes without closing the goal', async () => {
+    runtime.mockResolvedValue(activeStopped)
+    render(surface(false))
+    const user = userEvent.setup()
+    const summaryBar = await screen.findByRole('region', { name: 'Cursor goal' })
+
+    const clearingSnapshot: CursorRuntimeSnapshot = {
+      ...activeStopped,
+      status: { type: 'active', activeFlags: [] },
+      goal_clearing: true
+    }
+    clearGoal.mockResolvedValue(clearingSnapshot)
+    runtime.mockResolvedValue(clearingSnapshot)
+    await user.click(within(summaryBar).getByRole('button', { name: 'Clear goal' }))
+    expect(await screen.findByText('Clearing goal in Cursor…')).toBeInTheDocument()
+    expect(within(summaryBar).getByRole('button', { name: 'Clear goal and stop current work' })).toBeDisabled()
+
+    // Clear turn ends/fails without completing the goal: server clears goal_clearing=false.
+    runtime.mockResolvedValue(activeStopped)
+    act(() => listeners.get('server:event')?.({
+      profileId: 'a',
+      profileGeneration: 1,
+      event: { session_id: session.id, type: 'cursor_goal_changed' }
+    }))
+    await waitFor(() => {
+      expect(within(summaryBar).getByRole('button', { name: 'Continue' })).toBeEnabled()
+      expect(within(summaryBar).getByRole('button', { name: 'Clear goal' })).toBeEnabled()
+    })
+  })
+
+  it('hides controls on shared chats, disables controls when unsupported, and shows busy replace hints', async () => {
+    runtime.mockResolvedValue(activeRunning)
+    const { rerender } = render(surface(true))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('button', { name: 'Replace goal' })).toBeInTheDocument()
+    expect(within(dialog).getByText('Replacing stops the current work; Cursor then continues with the new goal.')).toBeInTheDocument()
+
+    // Unsupported server capability shows unavailable status and disables submission.
+    runtime.mockResolvedValue({ ...empty, available: false, features: { goals: false } })
+    rerender(<CursorRuntimeProvider session={session} capability={{ available: false, features: { goals: false } }}>
+      <CursorGoalControls open={true} onOpenChange={vi.fn()} />
+    </CursorRuntimeProvider>)
+    expect(await screen.findByText(/Native Cursor goals are unavailable/)).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Goal objective' })).toBeDisabled()
+
+    // Shared chat hides all native Cursor goal UI.
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        sharedChat: true,
+        cursor: { runtime, setGoal, clearGoal },
+        events: { on: () => () => {} }
+      } as unknown as AgentsDockAPI
+    })
+    rerender(surface(true))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Cursor goal' })).not.toBeInTheDocument()
+  })
 })

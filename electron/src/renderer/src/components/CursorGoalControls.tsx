@@ -21,7 +21,7 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
   disabled?: boolean
 }) {
   useLocale()
-  const { runtime, session, mutating, runtimeError, setGoal, clearGoal } = useCursorRuntime()
+  const { runtime, session, loading, mutating, runtimeError, setGoal, clearGoal } = useCursorRuntime()
   const available = useCursorGoalsAvailable()
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
@@ -38,26 +38,15 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
   const [objective, setObjective] = useState('')
   const [error, setError] = useState<string | null>(null)
   const errorAction = useRef<'set' | 'clear' | null>(null)
-  const [clearRequested, setClearRequested] = useState(false)
   const [now, setNow] = useState(Date.now)
   const wasOpen = useRef(false)
   const objectiveEdited = useRef(false)
   const blocked = disabled || Boolean(switchingProfileId) || !available
 
   useEffect(() => {
-    const show = (event: Event) => {
-      const detail = (event as CustomEvent<{ sessionId?: string }>).detail
-      if (detail?.sessionId === session?.id) onOpenChange(true)
-    }
-    window.addEventListener('agentsdock:open-cursor-goal', show)
-    return () => window.removeEventListener('agentsdock:open-cursor-goal', show)
-  }, [session?.id, onOpenChange])
-
-  useEffect(() => {
     scopeRef.current = scope
     setError(null)
     errorAction.current = null
-    setClearRequested(false)
     wasOpen.current = false
     objectiveEdited.current = false
     return () => { scopeRef.current = '' }
@@ -71,10 +60,6 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
     if (!open) objectiveEdited.current = false
     wasOpen.current = open
   }, [goal?.objective, open, scope])
-
-  useEffect(() => {
-    if (!hasOpenGoal) setClearRequested(false)
-  }, [hasOpenGoal])
 
   useEffect(() => {
     if (!hasOpenGoal && errorAction.current === 'clear') {
@@ -98,10 +83,7 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
     setError(null)
     errorAction.current = null
     try {
-      const snapshot = await (next === null ? clearGoal() : setGoal(next))
-      if (scopeRef.current !== requestScope || !snapshot) return
-      const stillOpen = snapshot.goal?.status === 'active' || snapshot.goal?.status === 'paused'
-      setClearRequested(next === null && (stillOpen || snapshot.goal_clearing === true))
+      await (next === null ? clearGoal() : setGoal(next))
     } catch (cause) {
       if (scopeRef.current !== requestScope) return
       errorAction.current = next === null ? 'clear' : 'set'
@@ -121,7 +103,7 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
     : NaN
   const elapsed = goal ? goalElapsed(elapsedMs) : null
   const starting = runtime?.goal_starting === true
-  const clearing = runtime?.goal_clearing === true || clearRequested
+  const clearing = runtime?.goal_clearing === true
   const waiting = starting || clearing
   const clearLabel = busy ? t('cursorGoal.clearAndStop') : t('cursorGoal.clear')
   const clearHint = busy ? t('cursorGoal.clearAndStopHint') : t('cursorGoal.clear')
@@ -197,7 +179,7 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
         }}>
           {!available && (
             <p className="goal-feedback" role="status">
-              {t(runtime ? 'cursorGoal.unavailable' : 'cursorGoal.loading')}
+              {t(loading ? 'cursorGoal.loading' : 'cursorGoal.unavailable')}
             </p>
           )}
           {goal && (

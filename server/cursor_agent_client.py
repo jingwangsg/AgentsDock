@@ -670,12 +670,24 @@ def parse_cursor_account_tier(about_output: str) -> str | None:
     return None
 
 
-def parse_cursor_cli_version(about_output: str) -> tuple[int, int, int] | None:
-    """Parse ``agent about``'s ``CLI Version`` row into ``(year, month, day)``."""
-    for raw_line in about_output.splitlines():
+def parse_cursor_cli_version(version_output: str) -> tuple[int, int, int] | None:
+    """Parse ``agent about`` or ``agent --version`` into ``(year, month, day)``."""
+    cleaned_lines = [
+        CURSOR_ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        for raw_line in str(version_output or "").splitlines()
+    ]
+    for line in cleaned_lines:
         match = re.match(
-            r"^\s*cli\s+version\s*(?::\s*|\s+)(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\b|-|$)",
-            raw_line,
+            r"^cli\s+version\s*(?::\s*|\s+)(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\b|-|$)",
+            line,
+            re.IGNORECASE,
+        )
+        if match:
+            return int(match.group(1)), int(match.group(2)), int(match.group(3))
+    for line in cleaned_lines:
+        match = re.match(
+            r"^(?:(?:cursor-agent|agent)\s+)?v?(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\b|-|$)",
+            line,
             re.IGNORECASE,
         )
         if match:
