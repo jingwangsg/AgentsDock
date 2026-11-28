@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import React from 'react'
+import { act, create, type ReactTestInstance } from 'react-test-renderer'
+import { ServerProfilesManager, type RemoteDeployProgressEntry } from '../src/components/ServerProfiles'
+import type { ServerProfileListItem } from '../src/lib/server-profile-ui'
+
+const profile = (id: string, serverUrl: string): ServerProfileListItem => ({
+  id, name: id, serverUrl, serverIdentity: null, hasAccessToken: true, serverSetupComplete: true, connectionState: 'online', cachedUnreadCount: 0,
+})
+const hub = profile('hub', 'http://hub.test:7850')
+const remote = profile('r1', 'http://hub.test:7850/api/remote/r1')
+
+const texts = (root: ReactTestInstance) => root.findAll(node => (node.type as unknown) === 'Text').flatMap(node => node.children.filter(child => typeof child === 'string'))
+const button = (root: ReactTestInstance, label: string) => root.find(node => (node.type as unknown) === 'Pressable' && node.props.accessibilityLabel === label)
+const updateAllLabel = 'Redeploy every remote server from the hub, update the supported CLIs on each server, then restart the hub'
+
+type Followed = { failures: string | null; restarted: boolean } | null
+
+async function openServers(onFollowRunningJob: (onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<Followed>) {
+  let tree!: ReturnType<typeof create>
+  await act(async () => {
+    tree = create(<ServerProfilesManager
+      profiles={[hub, remote]}
+      activeProfileId="hub"
+      hubAvailable
+      onSwitchProfile={() => true}
+      onTestConnection={async () => { throw new Error('unused') }}
+      onUpdateProfile={() => undefined}
+      onReorderProfiles={() => undefined}
+      onRemoveProfile={() => undefined}
+      onRedeployRemote={async () => ({ redeployed: true, running: 0 })}
+      onMoveRemote={async () => undefined}
+      onSetRemoteHidden={async () => undefined}
+      onRenameRemote={async () => undefined}
+      onUpdateCli={async () => ''}
+      onUpdateAll={async () => ({ running: [], failures: null })}
+      onFollowRunningJob={onFollowRunningJob}
+    />)
+  })
+  return tree
+}
+
+test('the server list shows a deployment or update the hub already runs when it opens', async () => {
+  let progress!: (entry: RemoteDeployProgressEntry) => void
+  let finish!: (result: Followed) => void
+  const tree = await openServers(onProgress => {
+    progress = onProgress
+    return new Promise(resolve => { finish = resolve })
+  })
+  const root = tree.root
+  // The hub is asked; until it reports a job the list is as usual.
+  assert.equal(button(root, updateAllLabel).props.disabled, false)
+
+  // Started on another device, or by this app before the sheet closed: its lines arrive although nothing was pressed.
+  await act(async () => {
+    progress({ phase: 'install', message: 'r1: Uploading AgentsServer source to r1…' })
+    progress({ phase: 'install', message: 'r1: Waiting for running work before redeploy' })
+  })
+  assert.ok(texts(root).includes('A deployment or update is running on the hub.'))
+  assert.ok(texts(root).includes('r1: Waiting for running work before redeploy'))
+  assert.deepEqual(button(root, updateAllLabel).props.accessibilityState, { disabled: true, busy: true })
+  assert.equal(button(root, 'Redeploy r1').props.disabled, true)
+
+  // An update-all ends with the hub's restart; what it could not do stays on the list.
+  await act(async () => { finish({ failures: 'r1: Running work did not finish within 10 minutes; this server was not redeployed.', restarted: true }) })
+  assert.ok(texts(root).includes('Some steps failed: r1: Running work did not finish within 10 minutes; this server was not redeployed.'))
+  assert.deepEqual(button(root, updateAllLabel).props.accessibilityState, { disabled: false, busy: false })
+  await act(async () => { tree.unmount() })
+})
+
+test('a followed job that ends well reports the restart of an update-all and clears after one server\'s deploy', async () => {
+  for (const [restarted, shown] of [[true, true], [false, false]] as const) {
+    let progress!: (entry: RemoteDeployProgressEntry) => void
+    let finish!: (result: Followed) => void
+    const tree = await openServers(onProgress => {
+      progress = onProgress
+      return new Promise(resolve => { finish = resolve })
+    })
+    await act(async () => { progress({ phase: 'health', message: 'Waiting for the server behind the tunnel…' }) })
+    await act(async () => { finish({ failures: null, restarted }) })
+    assert.equal(texts(tree.root).includes('Updated and restarted.'), shown)
+    assert.equal(texts(tree.root).includes('A deployment or update is running on the hub.'), false)
+    assert.equal(button(tree.root, updateAllLabel).props.disabled, false)
+    await act(async () => { tree.unmount() })
+  }
+})
+
+test('a hub that runs no job leaves the list as it is', async () => {
+  const tree = await openServers(async () => null)
+  assert.equal(texts(tree.root).includes('A deployment or update is running on the hub.'), false)
+  assert.deepEqual(button(tree.root, updateAllLabel).props.accessibilityState, { disabled: false, busy: false })
+  await act(async () => { tree.unmount() })
+})
