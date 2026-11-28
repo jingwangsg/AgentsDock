@@ -654,7 +654,9 @@ class NativeCatalogTests(unittest.IsolatedAsyncioTestCase):
             "model_messages": {"base_instructions": "native policy", "instructions_template": "native template"},
             "tool_mode": "native-tools", "context_window": 272000}
         with tempfile.TemporaryDirectory(prefix="provider-native-catalog-") as temporary:
-            target = Path(temporary) / "models.json"
+            # Not directly in the temporary directory: its parent can be /tmp, a symlink on macOS, and ProviderStore
+            # refuses a directory whose parent is a symlink.
+            target = Path(temporary) / "private" / "models.json"
             async def read(command, *, prompt, cwd, env, timeout):
                 self.assertEqual(command[-2:], ["debug", "models"])
                 self.assertEqual((env["HOME"], env["CODEX_HOME"], env["TMPDIR"]), (cwd, cwd, cwd))
@@ -672,7 +674,7 @@ class NativeCatalogTests(unittest.IsolatedAsyncioTestCase):
                 }, target)
             self.assertEqual(result, str(target))
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(list(Path(temporary).iterdir()), [target])
+            self.assertEqual(list(target.parent.iterdir()), [target])
             model = json.loads(target.read_text())["models"][0]
             for key in ("model_messages", "tool_mode", "context_window", "supported_reasoning_levels"):
                 self.assertEqual(model[key], original[key])
@@ -686,7 +688,9 @@ class NativeCatalogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_native_catalog_is_safe_and_preserves_previous_file(self):
         with tempfile.TemporaryDirectory(prefix="provider-native-catalog-") as temporary:
-            target = Path(temporary) / "models.json"
+            # As above; directly under /tmp the refusal alone raised the expected 503, so the test checked nothing else.
+            target = Path(temporary) / "private" / "models.json"
+            target.parent.mkdir(mode=0o700)
             target.write_text("previous-catalog")
             for raw in (KEY, '{"models": []}', '{"models": [{"slug": "same"}, {"slug": "same"}]}'):
                 with self.subTest(raw_is_json=raw != KEY), patch.object(provider, "run_isolated_command", AsyncMock(return_value=raw)):
@@ -695,7 +699,7 @@ class NativeCatalogTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(caught.exception.status_code, 503)
                     self.assertNotIn(KEY, str(caught.exception.detail))
                     self.assertEqual(target.read_text(), "previous-catalog")
-                    self.assertEqual(list(Path(temporary).iterdir()), [target])
+                    self.assertEqual(list(target.parent.iterdir()), [target])
 
 
 class ProbeTests(unittest.IsolatedAsyncioTestCase):
