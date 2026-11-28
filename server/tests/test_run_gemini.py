@@ -1219,6 +1219,14 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed.exception.status_code, 404)
         unqueued.assert_awaited_once_with(self.sid, "q1")
 
+    async def test_a_failure_in_the_turns_last_steps_ends_the_turn_as_an_error(self):
+        with patch.object(server, "collect_manifest", AsyncMock(side_effect=RuntimeError("disk full"))):
+            run, task = self.run_turn("Hello")
+            await task
+        terminal = self.events(run)[-1]
+        self.assertEqual((terminal["type"], terminal["is_error"]), ("turn_finished", True))
+        self.assertIn("disk full", terminal["message"])
+
     async def test_canvas_contract_is_scoped_to_the_chat_and_kept_out_of_imported_prompts(self):
         run, task = self.run_turn("Create a Canvas")
         await task

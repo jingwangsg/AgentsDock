@@ -72458,6 +72458,11 @@ async def run_gemini(
                 await collect_manifest(session_id, run_id, manifest, seen_artifacts=seen_artifacts, final=True)
                 if baseline is not None:
                     await publish_turn_code_diff(session_id, run_id, BACKEND_GEMINI, cwd, baseline, changed_paths | turn.changed)
+            except Exception as exc:
+                # Not re-raised: the finally below ends the turn in every case, and only a failure recorded here
+                # reaches that end. Re-raised, it would escape run_gemini after the turn had ended without it.
+                logger.exception("Gemini turn finish failed session=%s run=%s", session_id, run_id)
+                failure = failure or f"AgentsDock could not finish the Antigravity turn: {concise_error_message(exc)}"
             finally:
                 resources.close()
                 stopped = stopped or run_id in STOPPED_RUNS
