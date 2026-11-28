@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import agent_server
+from cursor_provider_mcp import MCP_NAME
 
 FAKE_AGENT_CLI = """#!/usr/bin/env python3
 import json, os, sys
@@ -2744,6 +2745,71 @@ class CursorCanvasInstructionTests(unittest.TestCase):
         self.assertNotIn("managed Canvas directory", instructions)
         # A chat is told again when node is installed or removed.
         self.assertNotEqual(available, unavailable)
+
+
+class CursorInstructionParityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(agent_server, "STATE_DIR", self.state))
+        self.enterContext(patch.object(
+            agent_server.agentsdock_canvas, "node_binary", lambda: "/fake/node"
+        ))
+        self.manifest = self.state / "manifest.json"
+
+    def test_cursor_instructions_include_all_agentsdock_sections(self) -> None:
+        session = {"system_prompt": "Follow the staging checklist."}
+        instructions = agent_server.cursor_provider_instructions(
+            "chat-x", session, self.manifest
+        )
+
+        for snippet in (
+            # Restored prelude parity rules
+            "Treat milestone completion as progress",
+            "join child tasks you started and wait for every requested milestone and acceptance check",
+            "relative to the chat working directory",
+            "`#L42`",
+            "do not use `file://`",
+            "After creating a git worktree, tell the user its absolute path as a Markdown link",
+            "query it instead of relying on a prompt snapshot",
+            # Composed instruction sections
+            f"Use only `run on MCP server {MCP_NAME}` for Chats, Jobs, Publish, Emergency, Mail, and Team helpers.",
+            "AgentsDock cross-chat deliveries",
+            "Delivering files in this Cursor session:",
+            "[Per-chat system instructions]\nFollow the staging checklist.\n[End per-chat system instructions]",
+            f"## Canvas\nThis chat has a managed Canvas directory: {self.state / 'canvases' / 'chat-x'}\n",
+        ):
+            with self.subTest(snippet=snippet[:60]):
+                self.assertIn(snippet, instructions)
+        self.assertNotIn(agent_server.CLAUDE_PROVIDER_MCP_TOOL_NAME, instructions)
+
+    def test_resumed_chat_reinjects_once_after_prelude_change(self) -> None:
+        with patch.object(
+            agent_server,
+            "CURSOR_PROMPT_PRELUDE",
+            agent_server.CURSOR_PROMPT_PRELUDE.replace("relative to the chat working directory", "in the workspace"),
+        ):
+            stored = agent_server.cursor_instruction_hash("chat-x", {}, self.manifest)
+        session = {
+            "backend": agent_server.BACKEND_CURSOR,
+            "cursor_session_id": "cursor-sess-test",
+            "cursor_instruction_hash": stored,
+            "cursor_instruction_version": agent_server.CURSOR_PROMPT_POLICY_VERSION,
+        }
+
+        prompt, current, injected, _memory = agent_server.build_cursor_provider_prompt(
+            "chat-x", session, "hello", self.manifest
+        )
+
+        self.assertNotEqual(stored, current)
+        self.assertTrue(injected)
+        self.assertIn("relative to the chat working directory", prompt)
+        self.assertEqual(agent_server.cursor_import_user_preview(prompt), "hello")
+
+        session["cursor_instruction_hash"] = current
+        self.assertEqual(
+            agent_server.build_cursor_provider_prompt("chat-x", session, "hello", self.manifest),
+            ("[Current user prompt]\nhello", current, False, False),
+        )
 
 
 if __name__ == "__main__":

@@ -497,15 +497,27 @@ class AgentTerminalContextTests(unittest.TestCase):
             terminal_session="zd_sess_123",
             chat_id="sess-123",
         )
+        cursor_prompt = agent_server.CURSOR_PROMPT_PRELUDE.format(
+            manifest_path="/tmp/manifest.json",
+            terminal_session="zd_sess_123",
+            chat_id="sess-123",
+        )
 
         claude_compact = " ".join(claude_prompt.split())
-        self.assertIn("relative to the chat working directory", claude_compact)
         codex_compact = " ".join(codex_prompt.split())
-        for compact in (claude_compact, codex_compact):
-            self.assertIn("`#L42`", compact)
-            self.assertIn("`file://`", compact)
+        cursor_compact = " ".join(cursor_prompt.split())
+        for provider, compact in (
+            ("claude", claude_compact),
+            ("codex", codex_compact),
+            ("cursor", cursor_compact),
+        ):
+            with self.subTest(provider=provider):
+                self.assertIn("relative to the chat working directory", compact)
+                self.assertIn("`#L42`", compact)
+                self.assertIn("`file://`", compact)
         self.assertIn("$AGENTSDOCK_MANIFEST_PATH", claude_compact)
         self.assertIn("/tmp/manifest.json", codex_compact)
+        self.assertIn("/tmp/manifest.json", cursor_compact)
 
     def test_agent_prompts_ask_for_each_new_worktree_path_as_a_link(self) -> None:
         # Desktop (Open in Zed, Copy path) and Android (Copy path) add these actions only to
