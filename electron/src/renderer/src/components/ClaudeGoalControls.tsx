@@ -5,7 +5,7 @@ import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
 import { useAppStore } from '../store/app-store'
 import { useClaudeRuntime } from './ClaudeRuntimeContext'
-import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar } from './GoalDialog'
+import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar, goalElapsed } from './GoalDialog'
 
 export function useClaudeGoalsAvailable(): boolean {
   const { supported, runtime } = useClaudeRuntime()
@@ -140,12 +140,4 @@ export function ClaudeGoalControls({ open, onOpenChange, disabled = false }: {
       </GoalDialogContent>
     </Dialog.Root>
   </>
-}
-
-function goalElapsed(durationMs: number): string | null {
-  if (!Number.isFinite(durationMs)) return null
-  const seconds = Math.max(0, Math.floor(durationMs / 1000))
-  const hours = Math.floor(seconds / 3600)
-  const minutes = Math.floor(seconds % 3600 / 60)
-  return `${hours ? `${hours}:` : ''}${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 }

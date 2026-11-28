@@ -3722,24 +3722,30 @@ describe('AgentServerClient live stream', () => {
     expect(JSON.parse(String(calls[12][1].body))).toEqual({ confirmed: true })
   })
 
-  it('sets and clears Claude goals through the actual native HTTP transport', async () => {
+  it('sets and clears Claude and Antigravity goals through the actual native HTTP transport', async () => {
     const calls: Array<{ method: string; url: string; headers: IncomingMessage['headers']; body: string }> = []
     await withLocalHTTPServer(async (request, response) => {
       calls.push({ method: request.method ?? '', url: request.url ?? '', headers: request.headers, body: await incomingBody(request) })
       response.setHeader('Content-Type', 'application/json')
-      response.end(JSON.stringify({ available: true, features: { goals: true }, goal: null }))
+      response.end(JSON.stringify(request.url?.includes('/gemini/') ? { accepted: true } : { available: true, features: { goals: true }, goal: null }))
     }, async baseURL => {
       const client = new AgentServerClient(baseURL, 'fixture-token')
       await expect(client.setClaudeGoal('claude-chat', 'The application builds.')).resolves.toMatchObject({ features: { goals: true } })
       await expect(client.clearClaudeGoal('claude-chat')).resolves.toMatchObject({ goal: null })
+      await expect(client.setGeminiGoal('gemini-chat', 'The application builds.')).resolves.toEqual({ accepted: true })
+      await expect(client.clearGeminiGoal('gemini-chat')).resolves.toEqual({ accepted: true })
       client.dispose()
     })
     expect(calls.map(call => [call.method, call.url])).toEqual([
       ['PUT', '/api/sessions/claude-chat/claude/goal'],
-      ['DELETE', '/api/sessions/claude-chat/claude/goal']
+      ['DELETE', '/api/sessions/claude-chat/claude/goal'],
+      ['PUT', '/api/sessions/gemini-chat/gemini/goal'],
+      ['DELETE', '/api/sessions/gemini-chat/gemini/goal']
     ])
     expect(JSON.parse(calls[0].body)).toEqual({ condition: 'The application builds.' })
     expect(calls[1].body).toBe('')
+    expect(JSON.parse(calls[2].body)).toEqual({ objective: 'The application builds.' })
+    expect(calls[3].body).toBe('')
     for (const call of calls) {
       expect(call.headers['x-agentsdock-token']).toBe('fixture-token')
       expect(call.headers.origin).toBeUndefined()

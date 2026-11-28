@@ -73,3 +73,12 @@ export function GoalProgress({ label, status, condition, metrics, reason }: {
     {reason && <div className="goal-reason"><strong>{reason.label}</strong><p>{reason.text}</p></div>}
   </section>
 }
+
+/** h:mm:ss, or mm:ss under an hour; null for an unknown duration. */
+export function goalElapsed(durationMs: number): string | null {
+  if (!Number.isFinite(durationMs)) return null
+  const seconds = Math.max(0, Math.floor(durationMs / 1000))
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds % 3600 / 60)
+  return `${hours ? `${hours}:` : ''}${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
+}

@@ -160,11 +160,27 @@ class AcpConnection:
         await asyncio.gather(self.reader, return_exceptions=True)
 
 
+# The CLI's /goal runs until its answer holds one of these, as its goal stop hook instructs the model. The terminal
+# shows no marker; the answer shown here holds none either.
+GOAL_MARKERS = {"<!-- GOAL_COMPLETE -->": "achieved", "<!-- GOAL_CANCELLED -->": "cleared"}
+
+
+def strip_goal_markers(text):
+    """The text without goal markers, and the goal status the markers in it set (None without one)."""
+    status = None
+    for marker, outcome in GOAL_MARKERS.items():
+        if marker in text:
+            status = outcome
+            text = text.replace(marker, "")
+    return text, status
+
+
 class AcpTurn:
     """Project one prompt's session updates as AgentsServer events, in the order the CLI sent them."""
 
     def __init__(self, secrets=()):
         self.secrets = tuple(secret for secret in secrets if secret)
+        self.goal_status = None  # "achieved" or "cleared" once the answer holds a goal marker.
         self.calls = {}  # The tools that started and have not finished.
         self.seen = set()
         self.kinds = {}
@@ -184,17 +200,24 @@ class AcpTurn:
         return json.loads(text)
 
     def release(self, stream, delta="", *, end=False):
-        """The stream's text that can be shown now, redacted.
+        """The stream's text that can be shown now, redacted and without goal markers.
 
-        A delta can end inside a bearer. Just that suffix is held until the stream's next delta, so streamed and
-        persisted text have identical redaction.
+        A delta can end inside a bearer or a marker. Just that suffix is held until the stream's next delta, so
+        streamed and persisted text have identical redaction.
         """
         text = self.suffix.pop(stream, "") + delta
+        held = self.secrets
+        if stream == "text":
+            # Only the answer ends a goal: a thought can name a marker while it plans. Removed before redaction, so a
+            # marker cannot split a secret.
+            text, status = strip_goal_markers(text)
+            self.goal_status = status or self.goal_status
+            held += tuple(GOAL_MARKERS)
         for secret in self.secrets:
             text = text.replace(secret, "[redacted]")
         if not end:
-            tail = max((n for secret in self.secrets for n in range(1, min(len(text) + 1, len(secret)))
-                        if text.endswith(secret[:n])), default=0)
+            tail = max((n for value in held for n in range(1, min(len(text) + 1, len(value)))
+                        if text.endswith(value[:n])), default=0)
             if tail:
                 self.suffix[stream], text = text[-tail:], text[:-tail]
         return text
@@ -358,6 +381,28 @@ async def conversations(connection):
         if not cursor:
             break
     return listed
+
+
+async def clear_goal(connection, conversation, secrets):
+    """End the goal a copied conversation can carry with the CLI's `/goal clear`; its answer is not shown.
+
+    The CLI's changelog says it cancels an inherited goal at its own /fork and /btw: a copy here must not go on working
+    on it either. True once the answer cancels the goal, which it also does without an active goal (agy 1.5.19).
+    """
+    turn = AcpTurn(secrets=secrets)
+    shown = connection.on_update
+
+    async def collect(params):
+        if params.get("sessionId") == conversation:
+            turn.update(params.get("update") or {})
+
+    connection.on_update = collect
+    try:
+        await connection.request("session/prompt", {"sessionId": conversation, "prompt": [{"type": "text", "text": "/goal clear"}]})
+        turn.flush()
+    finally:
+        connection.on_update = shown
+    return turn.goal_status == "cleared"
 
 
 async def history(connection, native_id, cwd):

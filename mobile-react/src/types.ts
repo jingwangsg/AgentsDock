@@ -40,6 +40,15 @@ export interface CodexGoal {
   updatedAt: number
 }
 
+/** The Antigravity CLI's /goal as the chat's turns set or ended it. */
+export interface GeminiGoal {
+  objective: string
+  status: 'active' | 'achieved' | 'cleared'
+  /** ISO time of the turn that set it; null for a goal imported from the CLI's history. */
+  set_at?: string | null
+  ended_at?: string | null
+}
+
 export interface CodexPermissionProfile {
   id: string
   allowed: boolean
@@ -424,6 +433,7 @@ export interface Session {
   claude_needs_user_action?: boolean | null
   gemini_session_id?: string | null
   gemini_permission_mode?: 'default' | 'accept_edits' | 'plan' | 'full_access' | null
+  gemini_goal?: GeminiGoal | null
   cursor_session_id?: string | null
   provider_jobs_access?: ProviderJobsAccess | null
   parent_id?: string | null
@@ -1137,6 +1147,8 @@ export interface Event {
   stopped?: boolean | null
   codex_thread_status?: CodexThreadStatus | null
   codex_goal?: CodexGoal | null
+  /** gemini_goal_changed: the Antigravity goal, null for none. */
+  goal?: GeminiGoal | null
   /** Durable normalized/native Codex usage; every field is additive. */
   token_usage?: CodexTokenUsage | null
   token_usage_before?: CodexTokenUsage | null
@@ -1631,7 +1643,7 @@ export interface HealthCapabilities {
   provider_jobs_access_control_v1?: ProviderJobsAccessControlCapability
   codex_controls?: InteractiveProviderCapability
   claude_controls?: InteractiveProviderCapability
-  gemini_backend?: { available: boolean; version: number; native_resume?: boolean }
+  gemini_backend?: { available: boolean; version: number; native_resume?: boolean; goals?: boolean }
   cursor_backend?: CursorBackendCapability
   agent_team_mail_v1?: AgentTeamMailCapability
   /** The server accepts the access token as a WebSocket subprotocol instead of a query parameter. */

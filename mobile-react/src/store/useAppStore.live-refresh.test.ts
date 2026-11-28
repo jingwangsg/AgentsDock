@@ -140,6 +140,18 @@ try {
   await settleBurst()
   assert.equal(jobsFetches, jobsFetchesBefore + 1, 'a burst of job events re-reads the jobs list once')
 
+  // An Antigravity chat's goal bar follows its gemini_goal_changed events; one the row already has changes nothing.
+  const goal = { objective: 'Ship it.', status: 'active' as const, set_at: timestamp }
+  useAppStore.setState(state => ({ sessions: state.sessions.map(value => value.id === sessionA.id ? { ...value, backend: 'gemini' } : value) }))
+  const rowSeq = useAppStore.getState().sessions[0]!.latest_event_seq ?? 0
+  emit!({ ...event(rowSeq + 1, 'gemini_goal_changed'), goal })
+  assert.deepEqual(useAppStore.getState().sessions[0]?.gemini_goal, goal, 'a newer goal event sets the goal')
+  emit!({ ...event(rowSeq, 'gemini_goal_changed'), goal: null })
+  assert.deepEqual(useAppStore.getState().sessions[0]?.gemini_goal, goal, 'an event the row already has is not applied again')
+  emit!({ ...event(rowSeq + 2, 'gemini_goal_changed'), goal: null })
+  assert.equal(useAppStore.getState().sessions[0]?.gemini_goal, null, 'a recorded end clears the goal')
+  await settleBurst()
+
   // A stale scope at fire time must not write into the new connection's state.
   const pageCallsBeforeSwitch = pageCalls.length
   emit!(event(11, 'turn_finished'))

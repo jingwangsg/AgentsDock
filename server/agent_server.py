@@ -34131,6 +34131,7 @@ TIMELINE_INDEX_HIDDEN_TYPES = {
     "codex_goal_cleared",
     "claude_subagents_stopped",
     "claude_goal_changed",
+    "gemini_goal_changed",
     "cursor_goal_changed",
     "claude_background_tasks_reconciled",
     "claude_background_task_reconciliation_consumed",
@@ -50895,10 +50896,11 @@ def cursor_history_event_item(event: dict[str, Any], *, for_preview: bool = Fals
     return normalized_history_item(role, "\n".join(parts), allow_user_boilerplate=True)
 
 
-def cursor_initial_history(provider_id: str, cwd: str, limit: int | None = None) -> tuple[Path | None, list[dict[str, Any]]]:
+def cursor_initial_history(provider_id: str, cwd: str, limit: int | None = None) -> tuple[Path | None, list[dict[str, Any]], None]:
+    """The session's public text; no goal (the shape of gemini_initial_history, which the importers call in its place)."""
     session = cursor_history.find_session(provider_id, cwd)
     if session is None:
-        return None, []
+        return None, [], None
     snapshot, _continued = provider_history_source_snapshot(session.transcript, None)
     items: deque[dict[str, Any]] = deque(maxlen=normalized_history_import_limit(limit))
     for event in bounded_jsonl_events_range(
@@ -50909,7 +50911,7 @@ def cursor_initial_history(provider_id: str, cwd: str, limit: int | None = None)
             # The export has no immutable message IDs. Identical consecutive
             # public messages can be legitimate; never deduplicate by text here.
             items.append(item)
-    return session.transcript, list(items)
+    return session.transcript, list(items), None
 
 
 def local_cursor_session_candidates(known_provider_ids: set[str]) -> list[dict[str, Any]]:
@@ -50947,26 +50949,35 @@ def local_cursor_session_candidates(known_provider_ids: set[str]) -> list[dict[s
     return list(candidates.values())
 
 
-def gemini_initial_history(provider_id: str, cwd: str, limit: int | None = None) -> tuple[Path | None, list[dict[str, Any]]]:
-    """The conversation's public text as the CLI replays it (session/load)."""
+def gemini_initial_history(
+    provider_id: str, cwd: str, limit: int | None = None,
+) -> tuple[Path | None, list[dict[str, Any]], dict[str, Any] | None]:
+    """The conversation's public text as the CLI replays it (session/load), and the goal it left."""
     executable = shutil.which(AGY_BIN, path=runner_env().get("PATH"))
     if not cwd or not gemini_agent_client.session_id(provider_id) or not executable:
-        return None, []
+        return None, [], None
     try:
         rows = gemini_agent_client.read_store(
             executable, gemini_agent_client.history_environment(runner_env()), cwd,
             lambda connection: gemini_agent_client.history(connection, provider_id, cwd))
     except (gemini_agent_client.AcpError, OSError, asyncio.TimeoutError) as exc:
         logger.warning("gemini history unreadable error_type=%s", type(exc).__name__)
-        return None, []
+        return None, [], None
     items: deque[dict[str, Any]] = deque(maxlen=normalized_history_import_limit(limit))
+    goal = None
     for role, text in rows:
         if role == "user":
             text = strip_agentsdock_generated_user_text(gemini_history.user_prompt_text(text), provider_history=True)
+            if objective := gemini_goal_objective(text):
+                goal = {"objective": objective, "status": "active", "set_at": None}
+        else:
+            text, outcome = gemini_agent_client.strip_goal_markers(text)
+            if outcome and goal and goal["status"] == "active":
+                goal = {**goal, "status": outcome}
         item = normalized_history_item(role, text, allow_user_boilerplate=True)
         if item:
             items.append(item)
-    return gemini_history.conversation_path(Path.home(), provider_id), list(items)
+    return gemini_history.conversation_path(Path.home(), provider_id), list(items), goal
 
 
 def local_session_candidates(
@@ -53041,12 +53052,15 @@ async def import_session_history(sess: dict[str, Any], *, force: bool = False, l
             # The chat's own turns are its CLI history: importing it would show each of them twice.
             return {"imported": 0, "source_path": None, "message": f"This chat's turns already show its {name} history."}
         try:
-            source, items = await asyncio.to_thread(reader, provider_id, str(sess.get("cwd") or ""), limit)
+            source, items, goal = await asyncio.to_thread(reader, provider_id, str(sess.get("cwd") or ""), limit)
         except (OSError, ValueError, RecursionError):
             return {"imported": 0, "source_path": None, "message": f"{name} local history is unavailable; native resume is unchanged."}
         if source is None or not items:
             return {"imported": 0, "source_path": None, "message": f"No readable {name} CLI history was found for this ID and workspace."}
-        return await append_imported_history(sess, source, items)
+        imported = await append_imported_history(sess, source, items)
+        if goal:
+            await set_gemini_goal(session_id, goal)
+        return imported
     if not force and any(event.get("type") == "history_imported" for event in read_events(session_id, limit=10000)):
         return {"imported": 0, "source_path": None, "message": "History already imported."}
 
@@ -54032,6 +54046,10 @@ def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, 
     if public["backend"] == BACKEND_GEMINI and public["model"]:
         # Chats of the earlier Gemini CLI integration stored the Hub's model ids; clients offer the Antigravity CLI's.
         public["model"] = gemini_agent_client.model_family(public["model"])
+    if public["backend"] == BACKEND_GEMINI and (not summary or "gemini_goal" in sess):
+        # Also in the list row (the chat on screen takes each change from its gemini_goal_changed events); as for
+        # subagent_limit, only a stored value, including a stored None that clears it.
+        public["gemini_goal"] = sess.get("gemini_goal")
     # A chat that was never rewound reports revision 0 in detail responses, so a
     # client can record a baseline and later prove its cache saw every rewind.
     if not summary:
@@ -61513,6 +61531,14 @@ def probe_runtime(backend: str) -> dict[str, Any]:
                 raise gemini_gateway.GatewayError(403)
         except (gemini_gateway.GatewayError, hub_provider_auth.HubLoginError, gemini_agent_client.GeminiConfigurationError) as exc:
             status = getattr(exc, "status", None)
+            with RUNTIME_DIAGNOSTICS_LOCK:
+                ready = (RUNTIME_DIAGNOSTICS.get(backend) or {}).get("status") == "ready"
+            if isinstance(exc, gemini_gateway.GatewayError) and (status >= 500 or status == 429) and ready:
+                # The Hub gave no answer about the credential or its models: no connection or no reply in time (1 of 30
+                # model-list requests timed out in a measurement), a server error, or a rate limit, also as relayed by
+                # the hub's gateway to a managed server. As a check that ran out of time, it keeps the ready result
+                # (runtime_diagnostic), so turns are not refused until the next check.
+                raise RuntimeCatalogBudgetExpired() from None
             return runtime_diagnostic_payload(backend, "unauthenticated" if status == 401 else "error",
                     installed=True, authenticated=False if status == 401 else None,
                     executable=exe, version=version, message=str(exc))
@@ -72197,6 +72223,9 @@ async def run_gemini(
     cwd = None
     env = None
     memory = None
+    # The chat's goal before this turn's /goal set one; restored when the CLI kept no conversation.
+    goal_replaced = False
+    goal_before: dict[str, Any] | None = None
     resources = ExitStack()
     metadata = {"backend": BACKEND_GEMINI, "run_id": run_id, **run_event_metadata(run_id)}
 
@@ -72271,6 +72300,9 @@ async def run_gemini(
         turn.secrets = tuple(protected)
         canvas_guidance = await asyncio.to_thread(agentsdock_canvas.prompt_section, STATE_DIR, session_id)
         context = "\n\n".join(part for part in (session_prompt_addendum(sess), canvas_guidance, memory, runtime_context) if part)
+        # A standalone run's conversation is not the chat's, nor is its goal. The CLI takes /goal also behind the context
+        # build_memory_augmented_prompt puts first (agy 1.5.19: such a prompt set and achieved a goal).
+        objective = None if standalone_provider_context else gemini_goal_objective(prompt)
         prompt = build_memory_augmented_prompt(gemini_history.CONTEXT_LABEL, context, prompt)
         env = gemini_agent_client.environment(agent_runner_env(session_id), access)
         add_provider_no_proxy_environment(env, "127.0.0.1")
@@ -72318,6 +72350,23 @@ async def run_gemini(
             directories=gemini_canvas_directories(session_id)), 60)
         await mark_provider_turn_ready(session_id, run_id, native_id)
         ready.set()
+        if resume and sess.get("gemini_goal_cancel_pending") and not standalone_provider_context:
+            # Set by a fork of a chat with an active goal, or by an edit among a fork's copied turns: the copy can carry
+            # a goal this chat does not have. Tried again each turn until the CLI answers with the cancel marker. The
+            # bound is the turn's own scale: a /goal clear answer took 6 to 57 s (it may stop the CLI's background tasks).
+            if not await asyncio.wait_for(gemini_agent_client.clear_goal(connection, native_id, turn.secrets), 600):
+                # As a side run: no message goes to a conversation that can still work on another chat's goal.
+                failure = "Antigravity CLI did not end the goal this chat's conversation copied. Send the message again."
+                return
+            async with STORE._lock:
+                if current := STORE.sessions.get(session_id):
+                    current.pop("gemini_goal_cancel_pending", None)
+            # Saved with an event that records the end, which an edit of a later turn keeps (rewind_session).
+            await set_gemini_goal(session_id, None)
+        if objective:
+            goal_before = (STORE.sessions.get(session_id) or {}).get("gemini_goal")
+            goal_replaced = True
+            await set_gemini_goal(session_id, {"objective": objective, "status": "active", "set_at": now_iso()})
         prompting = asyncio.ensure_future(connection.request(
             "session/prompt", {"sessionId": native_id, "prompt": [{"type": "text", "text": prompt}]}))
         # load-bearing: the shield keeps the prompt request alive past this wait's timeout or cancellation, so that
@@ -72377,12 +72426,18 @@ async def run_gemini(
                         **metadata, "tool_id": call_id, "tool": tool, "exit_code": None,
                         "output": "Antigravity CLI stopped before reporting the tool result.",
                     })
+                goal = (STORE.sessions.get(session_id) or {}).get("gemini_goal") or {}
+                if turn.goal_status and goal.get("status") == "active" and not standalone_provider_context:
+                    await set_gemini_goal(session_id, {**goal, "status": turn.goal_status, "ended_at": now_iso()})
                 success = bool(result) and not failure and not stopped
                 saved = bool(native_id) and ready.is_set() and not standalone_provider_context and (
                     bool(resume) or gemini_history.conversation_path(Path.home(), native_id).is_file()
                 )
                 if success and not standalone_provider_context and not saved:
                     failure = "Antigravity CLI completed without saving a resumable conversation in this workspace."
+                if goal_replaced and not resume and not saved:
+                    # The CLI kept no conversation, so no goal either.
+                    await set_gemini_goal(session_id, goal_before)
                 if failure and not stopped:
                     await append_event(session_id, "error", {**metadata, "message": failure})
                 if saved and (success or not resume):
@@ -86171,7 +86226,7 @@ async def health() -> dict[str, Any]:
                 "max_batch_items": MAX_BULK_IMPORT_ITEMS,
                 "max_list_items": MAX_LOCAL_SESSION_LIST_ITEMS,
             },
-            "gemini_backend": {"available": True, "version": 1, "native_resume": True},
+            "gemini_backend": {"available": True, "version": 1, "native_resume": True, "goals": True},
             "local_session_import_gemini_v1": {
                 "available": True, "version": 1, "history_mode": "initial_text_snapshot",
             },
@@ -88326,6 +88381,10 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                             or gemini_default_family(runtime["_gemini_families"]),
                             effort=session.get("effort"), permission=permission,
                             directories=gemini_canvas_directories(self.session_id))
+                        if (((session.get("gemini_goal") or {}).get("status") == "active" or session.get("gemini_goal_cancel_pending"))
+                                and not await gemini_agent_client.clear_goal(connection, copy_id, turn.secrets)):
+                            # The CLI's changelog says it cancels the goal at its own /btw: the copy answers the question.
+                            raise RuntimeError("The copy's goal did not end")
                         result = await connection.request("session/prompt", {
                             "sessionId": copy_id, "prompt": [{"type": "text", "text": question}]})
                         turn.flush()
@@ -92000,10 +92059,11 @@ async def bulk_import_sessions_guarded(
                 continue
 
             staged_session: dict[str, Any] | None = None
+            goal: dict[str, Any] | None = None
             try:
                 if item.backend in (BACKEND_CURSOR, BACKEND_GEMINI):
                     reader = gemini_initial_history if item.backend == BACKEND_GEMINI else cursor_initial_history
-                    source_path, history_items = await asyncio.to_thread(
+                    source_path, history_items, goal = await asyncio.to_thread(
                         reader, item.provider_session_id, candidate_cwd or "",
                     )
                 else:
@@ -92063,6 +92123,8 @@ async def bulk_import_sessions_guarded(
                 )
                 if int(imported.get("imported") or 0) <= 0:
                     raise RuntimeError("history import produced no durable messages")
+                if goal:
+                    await set_gemini_goal(str(staged_session["id"]), goal)
                 await commit_staged_history_import(staged_session)
                 committed.append(staged_session)
                 known_provider_keys.add(key)
@@ -94562,6 +94624,63 @@ async def delete_claude_goal(session_id: str) -> dict[str, Any]:
         await start_claude_goal_command(session_id, "clear")
     await refresh_claude_goal(session_id)
     return await claude_runtime_snapshot(session_id)
+
+
+def gemini_goal_objective(prompt: str) -> str | None:
+    """What a prompt's `/goal <objective>` asks of the Antigravity CLI; None for another prompt or `/goal clear`."""
+    match = re.fullmatch(r"\s*/goal\s+(.+)", prompt, re.S)
+    objective = match[1].strip() if match else ""
+    return objective if objective and objective.lower() != "clear" else None
+
+
+async def set_gemini_goal(session_id: str, goal: dict[str, Any] | None) -> None:
+    """Keep an Antigravity chat's goal as its CLI's /goal set or ended it, and tell the clients."""
+    async with STORE._lock:
+        current = STORE.sessions.get(session_id)
+        if current is None:
+            return
+        current["gemini_goal"] = goal
+    await STORE.save()
+    await append_event(session_id, "gemini_goal_changed", {"goal": goal})
+
+
+def require_gemini_goal_session(session_id: str) -> None:
+    session = STORE.sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="session not found")
+    if str(session.get("backend") or DEFAULT_BACKEND) != BACKEND_GEMINI:
+        raise HTTPException(status_code=400, detail="Goals here require an Antigravity chat")
+
+
+async def start_gemini_goal_command(session_id: str, argument: str) -> None:
+    """Run the CLI's `/goal <argument>` as the chat's next turn. The CLI takes /goal only as a prompt, so while a turn
+    runs, Force Send stops it and runs this one next, as for Claude. The goal changes once the CLI runs the command;
+    the clients learn it from gemini_goal_changed."""
+    accepted = await start_turn(session_id, TurnRequest(prompt=f"/goal {argument}"), queue_if_busy=True)
+    if accepted.get("queued"):
+        await run_queued_turn_now(session_id, str(accepted.get("queued_id") or ""))
+
+
+class GeminiGoalRequest(BaseModel):
+    objective: str = Field(min_length=1, max_length=4000)
+
+
+@app.put("/api/sessions/{session_id}/gemini/goal")
+async def put_gemini_goal(session_id: str, req: GeminiGoalRequest) -> dict[str, Any]:
+    require_gemini_goal_session(session_id)
+    objective = req.objective.strip()
+    if not objective or objective.lower() == "clear":
+        raise HTTPException(status_code=400, detail="Enter a goal for Antigravity")
+    await start_gemini_goal_command(session_id, objective)
+    return {"accepted": True}
+
+
+@app.delete("/api/sessions/{session_id}/gemini/goal")
+async def delete_gemini_goal(session_id: str) -> dict[str, Any]:
+    """Clear & stop: the CLI's `/goal clear`; Force Send stops a running turn first."""
+    require_gemini_goal_session(session_id)
+    await start_gemini_goal_command(session_id, "clear")
+    return {"accepted": True}
 
 
 async def claude_runtime_snapshot(session_id: str) -> dict[str, Any]:
@@ -97374,6 +97493,15 @@ async def _fork_session_locked(
             child.update(gemini_session_id=gemini_copy_id, session_id=gemini_copy_id,
                          gemini_session_cwd=parent.get("gemini_session_cwd"),
                          gemini_lineage=[*(parent.get("gemini_lineage") or ()), parent["gemini_session_id"]][-GEMINI_LINEAGE_LIMIT:])
+            # The parent's goal is active, or the parent's own copy still has to end one it inherited.
+            goal_active = (parent.get("gemini_goal") or {}).get("status") == "active" or parent.get("gemini_goal_cancel_pending")
+            if goal_active:
+                # The CLI's changelog says its own /fork cancels the goal the fork inherits: the child's first turn ends it.
+                child["gemini_goal_cancel_pending"] = True
+            if parent.get("gemini_goal") or parent.get("gemini_goal_inherited"):
+                # The copied turns do not bring the parent's goal events: an edit can bring back a goal of the parent's
+                # conversation (rewind_session). "active": one the child's first turn ends.
+                child["gemini_goal_inherited"] = "active" if goal_active else "ended"
         elif parent.get("gemini_session_id") or parent.get("memory_seed"):
             # Also a memory fork before its first turn: its history is still memory text.
             gemini_fork_reason = "the parent's conversation is not available to the Antigravity CLI; using bounded conversation memory"
@@ -97867,6 +97995,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
         forked_thread_id = ""
         cursor_copy_id: str | None = None
         gemini_prompts: int | None = None
+        gemini_goal_before = sess.get("gemini_goal")
         usage_signal: dict[str, Any] | None = None
         if backend == BACKEND_CLAUDE:
             terminal_index = next((
@@ -98237,6 +98366,24 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                                               if gemini_copy_id else [])
                     sess["gemini_session_id"] = gemini_copy_id
                     sess["session_id"] = gemini_copy_id
+                    # The CLI keeps a goal with the prompts of its conversation.
+                    if gemini_copy_id:
+                        # The copy has the goal the rows that stay recorded last, also a recorded end.
+                        recorded = next((event for event in reversed(prefix) if event.get("type") == "gemini_goal_changed"), None)
+                        sess["gemini_goal"] = recorded.get("goal") if recorded else None
+                        inherited = sess.get("gemini_goal_inherited")
+                        if (recorded.get("cancel_pending") if recorded else
+                                inherited and (inherited == "active" or events[target_index].get("forked") is True)):
+                            # Cut among a fork's copied turns, or before a turn ended the goal of the parent's
+                            # conversation such a copy carries, the copy can carry that goal: the next turn ends it.
+                            # Until then an edit of a later turn cuts before that end again.
+                            sess["gemini_goal_cancel_pending"] = True
+                            sess["gemini_goal_inherited"] = "active"
+                    else:
+                        # A new conversation has none, nor anything of the parent's.
+                        sess["gemini_goal"] = None
+                        sess.pop("gemini_goal_cancel_pending", None)
+                        sess.pop("gemini_goal_inherited", None)
                 elif provider_rewind in {"cursor_reset", "cursor_fork"}:
                     # The copy for a fork, no conversation for a reset.
                     sess["cursor_session_id"] = cursor_copy_id
@@ -98348,6 +98495,13 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             "outputs_reverted": outputs_reverted,
             "history_revision": sess["history_revision"],
         })
+        if provider_rewind in {"gemini_reset", "gemini_fork"} and sess.get("gemini_goal") != gemini_goal_before:
+            # For the clients, and for a later rewind, which takes the goal from the rows it keeps.
+            await append_event(session_id, "gemini_goal_changed", {
+                "goal": sess.get("gemini_goal"),
+                # The copy still carries a goal the next turn ends: an edit after this row finds it again.
+                **({"cancel_pending": True} if sess.get("gemini_goal_cancel_pending") else {}),
+            })
         for queued_id in orphaned_queued_ids:
             await append_durable_event(session_id, "turn_unqueued", {
                 "queued_id": queued_id,

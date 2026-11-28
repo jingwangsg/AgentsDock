@@ -13,6 +13,7 @@ test('the Claude goal editor prefills the current condition and can replace a ru
   // Stop first, wait until the server reports the chat idle, then start the edited condition.
   assert.match(composer, /if \(stopFirst && !clearing\) \{[\s\S]{0,400}connection\.clearClaudeGoal\(id\)\)[\s\S]{0,600}claudeRuntime\.refresh\(\)\)\?\.status\?\.type !== 'active'/)
   assert.match(composer, /Claude is still stopping\. Set the goal again in a moment\./)
-  const bar = read('src/components/ClaudeGoalBar.tsx')
-  assert.match(bar, /testID="claude-goal-edit"[^\n]*disabled=\{mutating\} onPress=\{onEdit\}/)
+  // The pencil is disabled only while a goal request is in flight, not while Claude works.
+  assert.match(read('src/components/ClaudeGoalBar.tsx'), /disabled=\{mutating\} onEdit=\{onEdit\}/)
+  assert.match(read('src/components/GoalBar.tsx'), /testID=\{`\$\{testID\}-edit`\}[^\n]*disabled=\{disabled\} onPress=\{onEdit\}/)
 })

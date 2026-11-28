@@ -162,6 +162,15 @@ def prompt(rid, sid, text):
         record(sid, False, " A" + key)
         send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
         return
+    if mode.startswith("/goal"):
+        # As the CLI: the answer that ends a goal ends with its marker; a long goal goes on.
+        argument = mode[len("/goal"):].strip()
+        if argument == "unsaved":
+            db(sid).unlink()
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Model request failed."}})
+            return
+        reply = ("Cleared.\n\n<!-- GOAL_CANCELLED -->" if argument == "clear"
+                 else "Working on it." if "long" in argument else "Done.\n\n<!-- GOAL_COMPLETE -->")
     if mode == "context":
         # What a resumed copy knows: whether its file names it, and the prompts it holds.
         reply = json.dumps([stored(sid, "SELECT cascade_id FROM trajectory_meta")[0][0] == sid,
@@ -237,6 +246,9 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
                                          CROSS_CHAT_CAPABILITIES={}, CROSS_CHAT=server.CrossChatStore(self.root / "cross-chat.sqlite"),
                                          QUEUED_TURNS={}, RUN_NOW_TURNS={}))
         self.enterContext(patch.object(server.STORE, "sessions", {self.sid: self.session}))
+        # load-bearing: an event's coalesced sessions.json write can land after a short test; join it before the
+        # patches end and the directory is removed ("Directory not empty").
+        self.addAsyncCleanup(server.STORE.flush_pending_save)
         await server.CROSS_CHAT.initialize()
 
     def conversation(self):
@@ -247,12 +259,13 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         path.touch()
         return native_id
 
-    def run_turn(self, prompt, *, standalone=False, run_id=None):
+    def run_turn(self, prompt, *, standalone=False, run_id=None, session=None):
         run_id = run_id or str(uuid4())
-        server.BUSY_SESSIONS.add(self.sid)
-        server.CURRENT_TURNS[self.sid] = {"run_id": run_id, "backend": "gemini", "prompt": prompt}
+        session = session or self.session
+        server.BUSY_SESSIONS.add(session["id"])
+        server.CURRENT_TURNS[session["id"]] = {"run_id": run_id, "backend": "gemini", "prompt": prompt}
         task = asyncio.create_task(server.run_gemini(
-            self.sid, run_id, prompt, self.session.copy(), self.root / "manifest.json",
+            session["id"], run_id, prompt, session.copy(), self.root / "manifest.json",
             standalone_provider_context=standalone,
         ))
         return run_id, task
@@ -516,8 +529,9 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         _, task = self.run_turn("original user message")
         await task
         provider_id = self.session["gemini_session_id"]
-        source, items = await asyncio.to_thread(server.gemini_initial_history, provider_id, str(self.root))
+        source, items, goal = await asyncio.to_thread(server.gemini_initial_history, provider_id, str(self.root))
         self.assertEqual(source, gemini_history.conversation_path(self.home, provider_id))
+        self.assertIsNone(goal)
         self.assertEqual(items, [{"kind": "user", "text": "original user message"}, {"kind": "assistant", "text": "A"}])
         with (patch.object(server, "other_local_instance_provider_keys", return_value=set()),
               patch.object(server, "local_claude_session_candidates", return_value=[]),
@@ -970,6 +984,19 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused.exception.status_code, 409)
         self.assertIn("Gemini CLI", str(refused.exception))
 
+    def test_a_hub_without_an_answer_keeps_a_ready_check_and_a_refusal_replaces_it(self):
+        expired = {**server.runtime_diagnostic_payload("gemini", "ready", installed=True, authenticated=True), "checked_at_epoch": 0}
+        # (the Hub's status, the last check, the check's status)
+        for status, cached, outcome in ((502, expired, "ready"), (503, expired, "ready"), (429, expired, "ready"),
+                                        (403, expired, "error"), (503, None, "error")):
+            with self.subTest(status=status, cached=bool(cached)), \
+                    patch.dict(server.RUNTIME_DIAGNOSTICS, {"gemini": cached} if cached else {}, clear=True), \
+                    patch.object(server.gemini_gateway, "credential", return_value="key"), \
+                    patch.object(server.gemini_gateway, "models", side_effect=server.gemini_gateway.GatewayError(status)):
+                self.assertEqual(server.runtime_diagnostic("gemini")["status"], outcome)
+                # Without an answer the expired check is kept as it was, not made fresh.
+                self.assertEqual(server.RUNTIME_DIAGNOSTICS.get("gemini", {}).get("checked_at_epoch") == 0, outcome == "ready")
+
     def test_the_side_chat_is_offered_unless_the_cli_is_missing(self):
         for status, offered in (("ready", True), ("error", True), ("unauthenticated", True), ("missing", False)):
             with self.subTest(status=status), patch.dict(server.RUNTIME_DIAGNOSTICS, {"gemini": {"status": status}}):
@@ -1001,6 +1028,156 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(copies.recorded_copies("gemini"), [])
         self.assertEqual(await asyncio.to_thread(listed), sorted([source, unrecorded]))
 
+    def goals(self):
+        """The goals the chat's events recorded, in order (None for a recorded end without a goal)."""
+        rows = map(json.loads, server.events_path(self.sid).read_text().splitlines())
+        return [row["goal"] and (row["goal"]["objective"], row["goal"]["status"]) for row in rows if row["type"] == "gemini_goal_changed"]
+
+    async def test_a_goal_stays_until_an_answer_of_the_cli_ends_it(self):
+        _, task = self.run_turn("/goal write the long report")
+        await task
+        self.assertEqual(self.goals(), [("write the long report", "active")])
+        self.assertEqual(sorted(self.session["gemini_goal"]), ["objective", "set_at", "status"])
+        # The CLI's /goal clear ends it; the marker that says so is not shown.
+        run, task = self.run_turn("/goal clear")
+        await task
+        self.assertEqual(self.goals()[1:], [("write the long report", "cleared")])
+        self.assertEqual("".join(e["text"] for e in self.events(run) if e["type"] == "assistant_text").strip(), "Cleared.")
+        self.assertEqual(self.events(run)[-1]["result_text"].strip(), "Cleared.")
+        # A goal the turn achieves.
+        _, task = self.run_turn("/goal write the summary")
+        await task
+        self.assertEqual(self.goals()[2:], [("write the summary", "active"), ("write the summary", "achieved")])
+
+    async def test_a_standalone_run_neither_sets_nor_ends_the_chats_goal(self):
+        _, task = self.run_turn("/goal write another report", standalone=True)
+        await task
+        self.assertEqual((self.goals(), self.session.get("gemini_goal")), ([], None))
+
+    async def test_the_chats_list_row_carries_its_goal_and_is_pushed_when_it_changes(self):
+        # Before a goal: no key in the list row, as for other values a chat never had.
+        self.assertNotIn("gemini_goal", server.public_session(self.session, summary=True))
+        self.assertIsNone(server.public_session(self.session)["gemini_goal"])
+        self.assertNotIn("gemini_goal", server.public_session({"id": "c", "backend": "codex"}))
+        with patch.object(server.HUB, "broadcast", AsyncMock()) as pushed:
+            _, task = self.run_turn("/goal write the long report")
+            await task
+        rows = [call.args[1]["session"] for call in pushed.await_args_list if call.args[1].get("type") == "session_summary"]
+        # No row is pushed for the goal change itself: one pushed while a turn runs names the previous turn's end as
+        # the latest agent event, and the mobile app then takes the chat for idle. The turn's end carries the goal.
+        self.assertNotIn("gemini_goal_changed", [row["latest_event_type"] for row in rows])
+        self.assertEqual((rows[-1]["latest_event_type"], rows[-1]["gemini_goal"]["status"]), ("turn_finished", "active"))
+
+    async def test_the_first_turn_of_a_fork_ends_the_goal_its_copy_carries_unseen(self):
+        run = str(uuid4())
+        await server.append_event(self.sid, "turn_started", {"run_id": run, "prompt": "/goal write the long report"})
+        _, task = self.run_turn("/goal write the long report", run_id=run)
+        await task
+        store = server.SessionStore()
+        store.sessions[self.sid] = self.session
+        with patch.object(server, "STORE", store), patch.object(store, "save", AsyncMock()):
+            forked = await server.fork_session(self.sid, server.ForkSessionRequest())
+            child = store.sessions[forked["session"]["id"]]
+            self.assertEqual((child["gemini_goal_cancel_pending"], child["gemini_goal_inherited"], child.get("gemini_goal")),
+                             (True, "active", None))
+            # A fork of the fork before its first turn: its copy carries the same goal.
+            grandchild = store.sessions[(await server.fork_session(child["id"], server.ForkSessionRequest()))["session"]["id"]]
+            self.assertEqual((grandchild["gemini_goal_cancel_pending"], grandchild["gemini_goal_inherited"]), (True, "active"))
+            prompts = len(self.calls("session/prompt"))
+            run, task = self.run_turn("ok", session={**child, "_gemini_executable": str(self.script),
+                                                     "_gemini_default_model": gemini.DEFAULT_MODEL})
+            await task
+        texts = [call["params"]["prompt"][0]["text"] for call in self.calls("session/prompt")[prompts:]]
+        self.assertEqual(texts[0], "/goal clear")
+        self.assertTrue(texts[1].endswith("[Current user prompt]\nok"))
+        self.assertNotIn("gemini_goal_cancel_pending", child)
+        child_events = list(map(json.loads, server.events_path(child["id"]).read_text().splitlines()))
+        # The end is recorded, for an edit of a later turn.
+        self.assertEqual([e["goal"] for e in child_events if e["type"] == "gemini_goal_changed"], [None])
+        # Only the message's own answer is shown.
+        self.assertEqual("".join(e["text"] for e in child_events if e["type"] == "assistant_text" and e.get("run_id") == run), "A")
+        # The parent's goal is not touched.
+        self.assertEqual(self.session["gemini_goal"]["status"], "active")
+
+    async def test_a_turn_sends_nothing_while_the_goal_its_copied_conversation_carries_does_not_end(self):
+        _, task = self.run_turn("ok")
+        await task
+        self.session["gemini_goal_cancel_pending"] = True
+        prompts = len(self.calls("session/prompt"))
+        with patch.object(gemini, "clear_goal", AsyncMock(return_value=False)):
+            run, task = self.run_turn("ok")
+            await task
+        self.assertEqual(len(self.calls("session/prompt")), prompts)
+        self.assertIn("did not end the goal", next(e["message"] for e in self.events(run) if e["type"] == "error"))
+        self.assertTrue(self.session["gemini_goal_cancel_pending"])
+
+    async def test_a_goal_whose_turn_kept_no_conversation_is_undone(self):
+        _, task = self.run_turn("/goal unsaved")
+        await task
+        # Set as the prompt went out, and undone with the turn.
+        self.assertEqual(self.goals(), [("unsaved", "active"), None])
+        self.assertIsNone(self.session["gemini_goal"])
+        self.assertIsNone(self.session.get("gemini_session_id"))
+
+    async def test_a_side_run_ends_the_chats_active_goal_in_its_copy_before_the_question(self):
+        _, task = self.run_turn("/goal write the long report")
+        await task
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            answer = await server.AntigravitySideChat(self.sid).ask("context", history=[])
+        self.assertEqual([call["params"]["prompt"][0]["text"] for call in self.calls("session/prompt")][-2], "/goal clear")
+        # The copy holds the chat's prompt, the clear and the question; the answer is the question's.
+        self.assertEqual(json.loads(answer["answer"]), [True, 3])
+        self.assertEqual(self.session["gemini_goal"]["status"], "active")
+        # Also a fork before its first turn, whose copy carries a goal the chat does not record.
+        self.session.update(gemini_goal=None, gemini_goal_cancel_pending=True)
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            await server.AntigravitySideChat(self.sid).ask("context", history=[])
+        self.assertEqual([call["params"]["prompt"][0]["text"] for call in self.calls("session/prompt")][-2], "/goal clear")
+
+    async def test_import_takes_the_goal_the_conversation_left(self):
+        _, task = self.run_turn("/goal write the long report")
+        await task
+        provider_id = self.session["gemini_session_id"]
+        _, items, goal = await asyncio.to_thread(server.gemini_initial_history, provider_id, str(self.root))
+        self.assertEqual((goal["objective"], goal["status"]), ("write the long report", "active"))
+        _, task = self.run_turn("/goal clear")
+        await task
+        _, items, goal = await asyncio.to_thread(server.gemini_initial_history, provider_id, str(self.root))
+        self.assertEqual(goal["status"], "cleared")
+        self.assertEqual(items[-1], {"kind": "assistant", "text": "Cleared."})
+        # Import Chat of several conversations takes it too.
+        store = server.SessionStore()
+        request = server.BulkImportSessionsRequest(items=[{"provider_session_id": provider_id, "backend": "gemini",
+                                                           "cwd": str(self.root)}])
+        with (patch.object(server, "STORE", store), patch.object(store, "save", AsyncMock()),
+              patch.object(server, "local_claude_session_candidates", return_value=[]),
+              patch.object(server, "local_codex_session_candidates", return_value=[])):
+            [result] = (await server.bulk_import_sessions_guarded(request, set()))["results"]
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(store.sessions[result["session_id"]]["gemini_goal"]["objective"], "write the long report")
+
+    async def test_goal_routes_run_the_clis_goal_command_and_force_send_it_past_a_running_turn(self):
+        with patch.object(server, "AGENT_TOKEN", "configured"):
+            self.assertTrue((await server.health())["capabilities"]["gemini_backend"]["goals"])
+        started = AsyncMock(return_value={"run_id": "r"})
+        with patch.object(server, "start_turn", started):
+            await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="  ship it "))
+            await server.delete_gemini_goal(self.sid)
+            with self.assertRaises(server.HTTPException) as refused:
+                await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="clear"))
+        self.assertEqual(refused.exception.status_code, 400)
+        self.assertEqual([call.args[1].prompt for call in started.await_args_list], ["/goal ship it", "/goal clear"])
+        self.assertTrue(all(call.kwargs["queue_if_busy"] for call in started.await_args_list))
+        # While a turn runs, Force Send stops it and runs the command next.
+        with patch.object(server, "start_turn", AsyncMock(return_value={"queued": True, "queued_id": "q1"})), \
+                patch.object(server, "run_queued_turn_now", AsyncMock(return_value={"ok": False})) as run_now:
+            await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it"))
+        run_now.assert_awaited_once_with(self.sid, "q1")
+        with patch.dict(self.session, {"backend": "codex"}), self.assertRaises(server.HTTPException) as other:
+            await server.delete_gemini_goal(self.sid)
+        self.assertEqual(other.exception.status_code, 400)
+
     async def test_canvas_contract_is_scoped_to_the_chat_and_kept_out_of_imported_prompts(self):
         run, task = self.run_turn("Create a Canvas")
         await task
@@ -1012,7 +1189,7 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(gemini_history.conversation_path(self.home, native_id))) as db:
             (prompt,) = db.execute("SELECT payload FROM steps WHERE step_type = 14").fetchone()
         self.assertIn(str(directory / "AUTHORING.md"), prompt)
-        _, items = await asyncio.to_thread(server.gemini_initial_history, native_id, str(self.root))
+        _, items, _ = await asyncio.to_thread(server.gemini_initial_history, native_id, str(self.root))
         self.assertEqual(items[0], {"kind": "user", "text": "Create a Canvas"})
 
 class GeminiRewindTests(unittest.TestCase):
@@ -1117,6 +1294,27 @@ class GeminiProtocolTests(unittest.TestCase):
                          [("user", "first"), ("user", "second"), ("assistant", "AB")])
         self.assertEqual([gemini.model_family(m) for m in ("gcp/google/gemini-3.1-pro-preview", "gcp/google/gemini-4-argon",
                                                            "gemini-4-argon", "")], ["gemini-3.1-pro", "gemini-4-argon", "gemini-4-argon", ""])
+
+    def test_a_goal_marker_ends_the_goal_and_is_not_shown_also_across_chunks(self):
+        turn = gemini.AcpTurn()
+        texts = []
+        for chunk in ("Done.\n\n<!-- GOAL_", "COMPLETE -->", " Bye <"):
+            for kind, data in turn.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}):
+                texts.append(data["text"])
+        texts += [data["text"] for kind, data in turn.flush() if kind == "assistant_text"]
+        self.assertEqual("".join(texts), "Done.\n\n Bye <")
+        self.assertEqual(turn.goal_status, "achieved")
+        # A thought that names a marker while it plans ends nothing.
+        thinking = gemini.AcpTurn()
+        thinking.update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "I will write <!-- GOAL_CANCELLED -->"}})
+        thinking.flush()
+        self.assertIsNone(thinking.goal_status)
+        # A marker cannot split a secret past redaction.
+        hidden = gemini.AcpTurn(secrets=("SECRETTOKEN",))
+        released = [data["text"] for chunk in ("SEC<!-- GOAL_COMPLETE -->RET", "TOKEN")
+                    for kind, data in hidden.update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}})]
+        released += [data["text"] for kind, data in hidden.flush() if kind == "assistant_text"]
+        self.assertEqual("".join(released), "[redacted]")
 
     def test_a_repeated_or_invalid_tool_update_does_not_start_another_tool(self):
         turn = gemini.AcpTurn()

@@ -925,6 +925,16 @@ export class AgentServerClient {
     return this.delete(`/api/sessions/${encodeURIComponent(sessionId)}/claude/goal`)
   }
 
+  /** The Antigravity CLI's `/goal <objective>` as the chat's next turn; a running turn is stopped first. */
+  setGeminiGoal(sessionId: string, objective: string): Promise<{ accepted: boolean }> {
+    return this.put(`/api/sessions/${encodeURIComponent(sessionId)}/gemini/goal`, { objective })
+  }
+
+  /** The CLI's `/goal clear`; a running turn is stopped first. */
+  clearGeminiGoal(sessionId: string): Promise<{ accepted: boolean }> {
+    return this.delete(`/api/sessions/${encodeURIComponent(sessionId)}/gemini/goal`)
+  }
+
   refreshClaudeContextUsage(sessionId: string): Promise<ClaudeRuntimeSnapshot> {
     return this.post(
       `/api/sessions/${encodeURIComponent(sessionId)}/claude/context-usage/refresh`,

@@ -37,6 +37,7 @@ import { dismissAppKeyboard } from '../lib/app-keyboard'
 import { isClaudeMcpCommand } from '../lib/claude-mcp'
 import { TEAM_MAIL_COMMAND_TEMPLATE, teamMailCapabilityError, teamMailCommandError } from '../lib/team-mail-command'
 import {
+  ANTIGRAVITY_GOAL_COMMAND_DESCRIPTION,
   CLAUDE_GOAL_COMMAND_DESCRIPTION,
   COMPOSER_COMMANDS,
   cacheProviderCommands,
@@ -105,6 +106,7 @@ import { appendWelcomeExchange, isWelcomeSession } from '../lib/welcome-session'
 import { Text, TextInput } from './AppText'
 import { BackendMark } from './BackendMark'
 import { useCodexRuntime } from './CodexRuntimeContext'
+import { AntigravityGoalBar } from './AntigravityGoalBar'
 import { ClaudeGoalBar } from './ClaudeGoalBar'
 import { CodexGoalBar, CodexGoalEditorSheet } from './CodexGoalBar'
 import { WorkingDirectoryPicker } from './WorkingDirectoryPicker'
@@ -325,6 +327,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     : { key: providerCommandsKey, status: 'idle' as const, snapshot: null }
   const codexGoalsAvailable = backend === 'codex' && codexRuntime.goalsSupported && codexRuntime.goalsEnabled
   const claudeGoalsAvailable = backend === 'claude' && claudeRuntime.supported && claudeRuntime.runtime?.features?.goals === true
+  const antigravityGoalsAvailable = backend === 'gemini' && health?.capabilities?.gemini_backend?.goals === true
   const hasModelChoices = backend === 'gemini' ? Boolean(runtime?.backends.gemini?.models.some(option => option.value)) : runtimeCatalogHasSelectableModels(runtime)
   const commandAvailable = (command: ComposerCommand): boolean => {
     if (!backend) return false
@@ -332,7 +335,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     switch (command.id) {
       case 'chat': return crossChatSupported
       case 'mail': return TEAM_NETWORK_UI_ENABLED && !teamMentionsSupported
-      case 'goal': return codexGoalsAvailable || claudeGoalsAvailable
+      case 'goal': return codexGoalsAvailable || claudeGoalsAvailable || antigravityGoalsAvailable
       case 'compact': return backend === 'codex' ? codexRuntime.supported : backend === 'claude' && claudeRuntime.supported
       case 'model': return hasModelChoices
       case 'reasoning': return backend !== 'cursor' && runtimeEffortOptions(runtime, backend, model, effort).some(option => option.value !== (effort ?? ''))
@@ -342,7 +345,9 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
     }
   }
   const allComposerCommands = useMemo(() => [
-    ...COMPOSER_COMMANDS.map(command => command.id === 'goal' && backend === 'claude' ? { ...command, description: CLAUDE_GOAL_COMMAND_DESCRIPTION } : command),
+    ...COMPOSER_COMMANDS.map(command => command.id !== 'goal' ? command
+      : backend === 'claude' ? { ...command, description: CLAUDE_GOAL_COMMAND_DESCRIPTION }
+      : backend === 'gemini' ? { ...command, description: ANTIGRAVITY_GOAL_COMMAND_DESCRIPTION } : command),
     ...providerComposerCommands(activeProviderCommandState.snapshot, backend),
   ], [activeProviderCommandState.snapshot, backend])
   const commandCandidates = commandTrigger ? filterComposerCommands(allComposerCommands, commandTrigger.query, commandAvailable) : []
@@ -845,6 +850,9 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
           if (!idle) throw new Error('Claude is still stopping. Set the goal again in a moment.')
         }
         await claudeRuntime.run((connection, id) => clearing ? connection.clearClaudeGoal(id) : connection.setClaudeGoal(id, argument))
+      } else if (backend === 'gemini') {
+        // AgentsServer runs the CLI's `/goal <objective>` or `/goal clear` as the chat's next turn, stopping a running one first.
+        await (argument.toLocaleLowerCase() === 'clear' ? client.clearGeminiGoal(sessionId) : client.setGeminiGoal(sessionId, argument))
       }
     } catch (error) {
       if (composerScopeIsCurrent(activeProfileId, profileGeneration, sessionId)) Alert.alert('Could not update goal', errorText(error))
@@ -853,6 +861,20 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
   const openRuntimeSheet = (section: 'model' | 'reasoning') => { setRuntimeSheetSection(section); requestAnimationFrame(dismissAppKeyboard) }
   const openGoalCommand = () => {
     if (backend === 'codex') { setGoalEditorOpen(true); requestAnimationFrame(dismissAppKeyboard); return }
+    if (backend === 'gemini') {
+      const current = useAppStore.getState().sessions.find(session => session.id === sessionId)?.gemini_goal
+      const busy = active
+      void promptText({
+        title: 'Antigravity goal',
+        initialValue: current?.status === 'active' ? current.objective : '',
+        message: busy
+          ? 'Antigravity is working. Saving stops that work, then starts this goal.'
+          : 'Antigravity runs until this goal is completely finished. Enter "clear" to remove the current goal.',
+        confirmLabel: busy ? 'Stop & set goal' : 'Set goal',
+        placeholder: 'Goal',
+      }).then(value => { if (value?.trim()) void setGoalFromCommand(value.trim()) })
+      return
+    }
     // Edit the current condition in place, as the desktop dialog prefills it.
     const goal = claudeRuntime.runtime?.goal
     const busy = claudeRuntime.runtime?.status?.type === 'active'
@@ -902,7 +924,8 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       return
     }
     const goalArgument = consumeComposer ? goalCommandArgument(currentDraft) : null
-    if (goalArgument != null && (codexGoalsAvailable || claudeGoalsAvailable)) {
+    // For Antigravity only a bare /goal opens the editor: `/goal <objective>` goes to the CLI as the chat's message.
+    if (goalArgument != null && (codexGoalsAvailable || claudeGoalsAvailable || (antigravityGoalsAvailable && !goalArgument))) {
       if (!composerScopeIsCurrent(activeProfileId, profileGeneration, sessionId)) return
       draftRef.current = ''
       setSessionDraft(sessionId, '', profileGeneration)
@@ -1350,6 +1373,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
       {!welcome ? <WorkingDirectoryPicker sessionId={sessionId} chipVisible={viewportLimits.auxiliaryMaxHeight > 0} open={workingDirectoryOpen} onOpenChange={setWorkingDirectoryOpen} trailing={<SideChatButton sessionId={sessionId} onPress={() => { dismissAppKeyboard(); setSideChatOpen(true) }} />} /> : null}
       {!welcome && backend === 'codex' ? <CodexGoalBar /> : null}
       {!welcome && backend === 'claude' ? <ClaudeGoalBar onEdit={openGoalCommand} onClear={() => setGoalFromCommand('clear')} /> : null}
+      {!welcome && backend === 'gemini' ? <AntigravityGoalBar key={sessionId} sessionId={sessionId} onEdit={openGoalCommand} onClear={() => setGoalFromCommand('clear')} /> : null}
       {hasAuxiliaryContent && viewportLimits.auxiliaryMaxHeight > 0 ? <ScrollView
         testID="composer-auxiliary-scroll"
         style={[styles.auxiliaryScroll, { maxHeight: viewportLimits.auxiliaryMaxHeight }]}

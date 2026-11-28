@@ -443,7 +443,7 @@ class CursorDiscoveryTests(CursorFixture, unittest.TestCase):
             {"role": "assistant", "message": {"content": [{"type": "thinking", "text": "private"}, {"type": "tool_use", "text": "tool"}]}},
         ]
         self.fixture(events=events)
-        _, items = server.cursor_initial_history("native-cursor", str(self.cwd))
+        _, items, _ = server.cursor_initial_history("native-cursor", str(self.cwd))
         self.assertEqual([(item["kind"], item["text"]) for item in items], [
             ("user", "Quote </user_query> literally"), ("assistant", "Same reply"), ("assistant", "Same reply"),
         ])

@@ -4816,6 +4816,69 @@ describe('Composer', () => {
     expect(send).not.toHaveBeenCalled()
   })
 
+  it('opens Antigravity goal controls by a bare /goal without creating a model turn, and starts the goal from them', async () => {
+    const send = vi.fn()
+    const setGoal = vi.fn().mockResolvedValue({ accepted: true })
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+      turns: { send },
+      gemini: { setGoal, clearGoal: vi.fn() },
+      events: { on: vi.fn().mockReturnValue(() => undefined) }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({ health: { ok: true, capabilities: { gemini_backend: { available: true, version: 1, goals: true } } } as Health,
+      sessions: [{ id: 'chat-1', title: 'Chat', backend: 'gemini' }] })
+    const user = userEvent.setup()
+    render(<Composer />)
+    expect(await screen.findByRole('button', { name: 'Antigravity goal' })).toBeInTheDocument()
+    const editor = screen.getByPlaceholderText('Message')
+    await user.type(editor, '/goal')
+    expect(screen.getByRole('option', { name: /Run until the specified goal is completely finished/ })).toBeInTheDocument()
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    const dialog = await screen.findByRole('dialog', { name: 'Antigravity goal' })
+    expect(editor).toHaveValue('')
+    expect(send).not.toHaveBeenCalled()
+    await user.type(within(dialog).getByRole('textbox', { name: 'Goal' }), 'The app builds.')
+    await user.click(within(dialog).getByRole('button', { name: 'Start goal' }))
+    expect(setGoal).toHaveBeenCalledWith('chat-1', 'The app builds.')
+  })
+
+  it('keeps an open goal dialog when a health refresh changes whether the chat\'s backend takes cross-chat deliveries', async () => {
+    // The server lists Antigravity as a target only while its runtime check reports it ready, so a health refresh can
+    // drop and restore it while the chat stays the same.
+    const health = (targets: CrossChatHandoffsCapability['supported_target_backends']) => ({ ok: true, capabilities: {
+      gemini_backend: { available: true, version: 1, goals: true },
+      cross_chat_handoffs_v1: durableComposerCapability({ supported_target_backends: targets })
+    } }) as Health
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+      turns: { send: vi.fn() },
+      gemini: { setGoal: vi.fn(), clearGoal: vi.fn() },
+      events: { on: vi.fn().mockReturnValue(() => undefined) }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({ health: health(['codex', 'claude', 'gemini']), sessions: [{ id: 'chat-1', title: 'Chat', backend: 'gemini' }] })
+    const user = userEvent.setup()
+    render(<Composer />)
+    await user.click(await screen.findByRole('button', { name: 'Antigravity goal' }))
+    expect(await screen.findByRole('dialog', { name: 'Antigravity goal' })).toBeInTheDocument()
+    act(() => useAppStore.setState({ health: health(['codex', 'claude']) }))
+    act(() => useAppStore.setState({ health: health(['codex', 'claude', 'gemini']) }))
+    expect(screen.getByRole('dialog', { name: 'Antigravity goal' })).toBeInTheDocument()
+  })
+
+  it('keeps text typed before the draft is saved when a health refresh changes the chat\'s cross-chat support', async () => {
+    const health = (targets: CrossChatHandoffsCapability['supported_target_backends']) => ({ ok: true, capabilities: {
+      cross_chat_handoffs_v1: durableComposerCapability({ supported_target_backends: targets })
+    } }) as Health
+    useAppStore.setState({ health: health(['codex', 'claude', 'gemini']), sessions: [{ id: 'chat-1', title: 'Chat', backend: 'gemini' }] })
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message')
+    // Typed and not yet saved to the store, which happens 450 ms after the last key.
+    fireEvent.change(editor, { target: { value: 'A message in progress' } })
+    act(() => useAppStore.setState({ health: health(['codex', 'claude']) }))
+    act(() => useAppStore.setState({ health: health(['codex', 'claude', 'gemini']) }))
+    expect(editor).toHaveValue('A message in progress')
+  })
+
   it.each([
     ['keyboard selection', 'enter'],
     ['palette click', 'option'],

@@ -52,6 +52,8 @@ export const COMPOSER_COMMANDS: readonly ComposerCommand[] = [
 ]
 
 export const CLAUDE_GOAL_COMMAND_DESCRIPTION = 'Set or clear a persistent Claude goal'
+/** The Antigravity CLI's own description of /goal. */
+export const ANTIGRAVITY_GOAL_COMMAND_DESCRIPTION = 'Run until the specified goal is completely finished'
 
 /** Display order + heading for each command category, top to bottom in the palette. */
 export const COMPOSER_COMMAND_CATEGORIES: readonly ComposerCommandCategory[] = [

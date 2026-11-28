@@ -10,6 +10,7 @@ import type { TeamHubScope } from '@shared/team-hub'
 import { mailHintPending, type MailArrivalCursor, type MailboxCoverage, type MailHintProjection, type MailHintScope } from '@shared/team-mail-hints'
 import { bulletinHintPending, type BulletinHintRefresh } from '@shared/team-bulletin-hints'
 import { applyOpenCodeSessionEvent, openCodeProviderCommandsAvailable } from '@shared/opencode'
+import { applyGeminiGoalEvent } from '@shared/gemini-goal'
 import { folderIsWithin, folderOrderAfterRename, folderParent, folderPath, folderTree, renamedFolder } from '@shared/folders'
 import { t } from '@shared/i18n'
 import { runtimeSelectionError, selectableChatBackends } from '@shared/runtime-catalog'
@@ -5064,7 +5065,9 @@ function flushLiveEvents(forceAll = false): void {
       })
       const pendingSubmission = pendingTurnSubmissions[sessionId]
       const owner = sessions.find(session => session.id === sessionId)
-      const updatedOwner = owner ? events.reduce(applyOpenCodeSessionEvent, owner) : undefined
+      const updatedOwner = owner
+        ? events.reduce((session, event) => applyGeminiGoalEvent(applyOpenCodeSessionEvent(session, event), event), owner)
+        : undefined
       if (updatedOwner && updatedOwner !== owner) sessions = sessions.map(session => session.id === sessionId ? updatedOwner : session)
       if (pendingSubmission && pendingTurnSubmissionAccepted(pendingSubmission, events)) {
         pendingTurnSubmissions = removePendingTurnSubmission(

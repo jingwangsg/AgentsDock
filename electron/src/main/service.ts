@@ -3,6 +3,7 @@ import { app, BrowserWindow, clipboard, dialog, nativeImage, Notification, sessi
 import { bannerDedupeKey, notificationBannerContent, type NotificationPopupController } from './notification-popup'
 import { rememberedFolderOrder, sidebarFolders } from '../shared/folders'
 import { applyOpenCodeSessionEvent } from '../shared/opencode'
+import { applyGeminiGoalEvent } from '../shared/gemini-goal'
 import { chmodSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { open, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
@@ -4394,6 +4395,14 @@ export class AppService {
     return this.providerRequest(scope => scope.client.clearClaudeGoal(sessionId))
   }
 
+  async setGeminiGoal(sessionId: string, objective: string): Promise<{ accepted: boolean }> {
+    return this.providerRequest(scope => scope.client.setGeminiGoal(sessionId, objective))
+  }
+
+  async clearGeminiGoal(sessionId: string): Promise<{ accepted: boolean }> {
+    return this.providerRequest(scope => scope.client.clearGeminiGoal(sessionId))
+  }
+
   async cursorRuntime(sessionId: string): Promise<CursorRuntimeSnapshot> {
     return this.providerRequest(scope => scope.client.cursorRuntime(sessionId))
   }
@@ -7233,7 +7242,7 @@ export class AppService {
     if (!events.length) return
     const session = this.sessions.find(candidate => candidate.id === sessionId)
     if (session && this.isCurrentScope(scope)) {
-      const updated = events.reduce(applyOpenCodeSessionEvent, session)
+      const updated = events.reduce((value, event) => applyGeminiGoalEvent(applyOpenCodeSessionEvent(value, event), event), session)
       if (updated !== session) this.upsertSession(scope, updated)
     }
     let queued: QueuedTurn[] | null = null
