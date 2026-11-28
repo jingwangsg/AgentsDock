@@ -1,5 +1,14 @@
 # Public development log
 
+## 2026-11-29 — A Cursor goal's waiting state clears when its queued turn is removed or paused; the phone hides Cursor goal events
+
+- Desktop app, Cursor chats: after a queued `/goal` turn was removed from the queue, was discarded by the server, or was paused by an explicit Stop, the goal bar stayed in "Starting" or "Clearing" with its buttons disabled until another action refreshed it. The server now clears the waiting state of that queued turn and tells the clients, and the desktop reads the goal again when a queued turn is removed or the queue is paused. The waiting state is kept while the turn is still queued, is being started from the queue, or runs. A goal turn that Stop paused stays in the queue and runs when it is sent again.
+- A Cursor goal turn that failed before the Cursor CLI started (no CLI, or the process could not be started) now reports the end of its goal request once, before the chat is free for the next turn. A turn that ended before its runner started, after a Stop had already released the chat, reports it as well.
+- Android app: a Cursor goal change that arrived live could split two adjacent scheduled-job cards into separate cards. The event is now hidden on the phone, as it is on the desktop and as Claude and Antigravity goal changes are.
+- Chats on other backends take the same steps as before: the server looks for a Cursor goal's waiting state before it takes a lock, and a test pins that no lock is taken when there is none.
+- Tests reproduce each case and fail on the previous code (a queued goal turn removed, discarded, paused, promoted at the same moment; a failure before the CLI starts; the three goal events next to job cards on the phone). Checked by tests only: no app was run for this change.
+- Availability: source only.
+
 ## 2026-11-29 — Uploads close their file after its last read; Antigravity goal changes stop a turn whose CLI is still starting
 
 - An uploaded file could be closed while a read of it was still in progress on another thread: when the window closed, the profile or server was switched or the app quit, and when an upload failed, was stopped or got the server's answer before the whole file was sent. A file opened in the meantime could get the same descriptor number, and the read still in progress then read from that file, for an upload that had already ended. Every read of an uploaded file now goes through the code that opened it, which closes the file only after the reads in progress have returned and refuses later reads; an upload that ends early also stops reading its file. Team attachments read their files the same way.
