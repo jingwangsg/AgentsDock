@@ -208,11 +208,37 @@ describe('sidebar chat rename', () => {
     expect(writeClipboard).not.toHaveBeenCalled()
   })
 
+  // A failure of the read reaches the page through Electron's IPC, which puts this prefix before the reason.
+  const overIPC = (reason: string) => new Error(`Error invoking remote method 'sessions:list-with-provider-ids': Error: ${reason}`)
+
   it('shows why the read of the server\'s list failed, and copies nothing', async () => {
-    const { writeClipboard } = await copySessionId(async () => { throw new Error('Server unavailable') }, { ...session, codex_thread_id: 'thread-held' })
+    const { writeClipboard } = await copySessionId(async () => { throw overIPC('Server unavailable') }, { ...session, codex_thread_id: 'thread-held' })
 
     await waitFor(() => expect(useAppStore.getState().error).toBe('Server unavailable'))
     expect(writeClipboard).not.toHaveBeenCalled()
+  })
+
+  // The ID and a failure both belong to the server the menu was opened on. A read can end while the switch to
+  // another server is still running, or after it is done.
+  it.each([
+    ['is switching', 'lists the ID'], ['is switching', 'lists no ID'], ['is switching', 'fails'],
+    ['has switched', 'lists the ID'], ['has switched', 'lists no ID'], ['has switched', 'fails']
+  ] as const)('copies nothing and shows nothing when the app %s to another server before the read %s', async (phase, outcome) => {
+    let resolve: (sessions: Session[]) => void = () => undefined
+    let reject: (error: Error) => void = () => undefined
+    const { writeClipboard } = await copySessionId(() => new Promise<Session[]>((res, rej) => { resolve = res; reject = rej }))
+    const other: PublicServerProfile = { ...profile, id: 'profile-b', name: 'Lab', serverIdentity: 'server-b' }
+    act(() => useAppStore.setState(phase === 'is switching'
+      ? { profiles: [profile, other], switchingProfileId: other.id }
+      : { profiles: [profile, other], activeProfileId: other.id, profileGeneration: 2 }))
+
+    await act(async () => {
+      if (outcome === 'fails') reject(overIPC('Server profile switch superseded this operation.'))
+      else resolve([outcome === 'lists the ID' ? { ...session, codex_thread_id: 'thread-on-first-server' } : session])
+    })
+
+    expect(writeClipboard).not.toHaveBeenCalled()
+    expect(useAppStore.getState().error).toBeNull()
   })
 
   it('dispatches agentsdock:rename-folder from the folder context menu', async () => {
@@ -256,6 +282,32 @@ describe('sidebar chat rename', () => {
     await user.click(screen.getByRole('menuitem', { name: 'New Cursor Chat' }))
 
     expect(requestNewChat).toHaveBeenCalledWith({ folder: 'Research', backend: 'cursor' })
+  })
+
+  it('lists New Cursor Chat before the catalog arrives, and after a server restart while the health status is unknown', async () => {
+    const requestNewChat = vi.fn().mockResolvedValue(undefined)
+    const capabilities = { cursor_backend: { available: true, required: false, message: '', action: null, version: 2 as const } }
+    const newChats = async () => (await screen.findAllByRole('menuitem')).map(item => item.textContent).filter(label => label?.startsWith('New ') && label.endsWith(' Chat'))
+    useAppStore.setState({
+      requestNewChat, sessions: [session], folderOrder: ['General'], runtimeCatalog: null,
+      health: { ok: true, capabilities, runtimes: { cursor: { backend: 'cursor', status: 'ready', available: true, message: '' } } }
+    })
+    const user = userEvent.setup()
+    render(<Sidebar />)
+
+    fireEvent.contextMenu(screen.getByText('General').closest('.section-header')!)
+    expect(await newChats()).toEqual(['New Claude Chat', 'New Codex Chat', 'New Cursor Chat'])
+    await user.click(screen.getByRole('menuitem', { name: 'New Cursor Chat' }))
+    expect(requestNewChat).toHaveBeenCalledWith({ folder: 'General', backend: 'cursor' })
+
+    // The restarted server has not probed Cursor yet; the app still holds the catalog it read before.
+    act(() => useAppStore.setState({
+      health: { ok: true, capabilities, runtimes: { cursor: { backend: 'cursor', status: 'unknown', available: false, message: 'Cursor has not been checked yet.', checked_at: '2026-08-30T10:05:00Z' } } },
+      runtimeCatalog: { backends: { cursor: { available: true, models: [{ value: 'auto', label: 'Auto' }], efforts: [],
+        diagnostic: { backend: 'cursor', status: 'ready', available: true, message: '', checked_at: '2026-08-30T10:00:00Z' } } } }
+    }))
+    fireEvent.contextMenu(screen.getByText('General').closest('.section-header')!)
+    expect(await newChats()).toEqual(['New Claude Chat', 'New Codex Chat', 'New Cursor Chat'])
   })
 
   it('explains an unavailable Antigravity CLI from the folder menu without creating a chat', async () => {
