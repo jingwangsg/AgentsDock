@@ -26,6 +26,7 @@ import { ClaudeInteractionShelf } from './components/ClaudeInteractionShelf'
 import { ClaudeRuntimeProvider } from './components/ClaudeRuntimeContext'
 import { CodexInteractionShelf } from './components/CodexInteractionShelf'
 import { CodexRuntimeProvider } from './components/CodexRuntimeContext'
+import { CursorRuntimeProvider } from './components/CursorRuntimeContext'
 import { Composer } from './components/Composer'
 import { Dialogs } from './components/Dialogs'
 import { EmergencyTimelineDock } from './components/EmergencyTimelineDock'
@@ -95,6 +96,7 @@ const AVAILABLE_CLAUDE_CONTROLS = Object.freeze({
   available: true,
   interactive_client_capability: 'claude_sdk_interactive_v1'
 })
+const AVAILABLE_CURSOR_CONTROLS = Object.freeze({ available: true, features: { goals: true } })
 
 export function App() {
   useLocale()
@@ -131,8 +133,13 @@ export function App() {
     return capability?.available === true
       && (capability.interactive_client_capability ?? capability.interactive_capability) === 'claude_sdk_interactive_v1'
   })
+  const cursorControlsAvailable = useAppStore(state => (
+    state.health?.capabilities?.cursor_controls?.available === true
+    && state.health?.capabilities?.cursor_controls?.features?.goals !== false
+  ))
   const codexControlsCapability = codexControlsAvailable ? AVAILABLE_CODEX_CONTROLS : null
   const claudeControlsCapability = claudeControlsAvailable ? AVAILABLE_CLAUDE_CONTROLS : null
+  const cursorControlsCapability = cursorControlsAvailable ? AVAILABLE_CURSOR_CONTROLS : null
   const error = useAppStore(state => state.error)
   const storageFull = useAppStore(state => state.storageFull)
   const activeProfileKey = rendererWorkspaceKey(activeProfileId, activeServerIdentity)
@@ -942,7 +949,9 @@ export function App() {
             ? singleConversation
             : <ClaudeRuntimeProvider key={`claude-runtime:${selectedRenderKey}`} session={selectedSession} capability={claudeControlsCapability}>
               <CodexRuntimeProvider key={`codex-runtime:${selectedRenderKey}`} session={selectedSession} capability={codexControlsCapability}>
-                {singleConversation}
+                <CursorRuntimeProvider key={`cursor-runtime:${selectedRenderKey}`} session={selectedSession} capability={cursorControlsCapability}>
+                  {singleConversation}
+                </CursorRuntimeProvider>
               </CodexRuntimeProvider>
             </ClaudeRuntimeProvider>}
         {canvasOpen && selectedSession && canvasTarget && <CanvasPane

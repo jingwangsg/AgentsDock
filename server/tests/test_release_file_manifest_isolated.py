@@ -31,7 +31,7 @@ NEW_MODULES = {
     "claude_model_catalog.py", "codex_model_catalog.py",
     "agentsdock_canvas.py", "remote_servers.py",
     "agentsdock_cli_common.py",
-    "claude_goals.py",
+    "claude_goals.py", "cursor_goals.py",
     "opencode_agent_client.py", "gemini_agent_client.py", "gemini_gateway.py",
     "team_mail_runtime.py", "team_mail_websocket.py",
     "team_mail_grants.py",

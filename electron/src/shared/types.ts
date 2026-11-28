@@ -141,6 +141,38 @@ export interface ClaudeRuntimeSnapshot {
   goal_loading?: boolean
 }
 
+export type CursorGoalStatus = 'active' | 'paused' | 'complete' | 'cleared'
+
+export interface CursorGoal {
+  goal_id?: string
+  objective: string
+  status: CursorGoalStatus
+  active_duration_ms?: number
+  last_accrued_at_ms?: number
+  continuation_count?: number
+  idle_continuations?: number
+  context_tokens_added?: number
+}
+
+export interface CursorGoalInput {
+  objective?: string
+  action?: 'start' | 'continue' | 'resume'
+}
+
+export interface CursorRuntimeFeatures {
+  goals?: boolean
+}
+
+export interface CursorRuntimeSnapshot {
+  available: boolean
+  persisted_session?: boolean
+  status?: CodexThreadStatus | null
+  features?: CursorRuntimeFeatures | null
+  goal?: CursorGoal | null
+  goal_starting?: boolean
+  goal_clearing?: boolean
+}
+
 export type ClaudeTokenUsage = Record<string, JsonValue>
 
 export type ClaudeMcpServerStatus =
@@ -1984,6 +2016,7 @@ export interface HealthCapabilities {
   scheduled_jobs?: ScheduledJobsCapability
   codex_controls?: InteractiveProviderCapability
   claude_controls?: InteractiveProviderCapability
+  cursor_controls?: InteractiveProviderCapability
   gemini_backend?: { available: boolean; version: number; native_resume?: boolean }
   cursor_backend?: CursorBackendCapability
   opencode_backend?: OpenCodeBackendCapability

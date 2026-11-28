@@ -13,6 +13,7 @@ import { teamMessageLinkURL } from '../lib/team-message-links'
 import { projectTeamMessageComposer } from '../lib/team-message-composer'
 import { Composer, TeamMentionPalette } from './Composer'
 import { ClaudeRuntimeProvider } from './ClaudeRuntimeContext'
+import { CursorRuntimeProvider } from './CursorRuntimeContext'
 import { CodexRuntimeProvider } from './CodexRuntimeContext'
 import { CodexStatusButton } from './CodexControls'
 
@@ -4887,6 +4888,135 @@ describe('Composer', () => {
     expect(useAppStore.getState().error).toBe('/mcp is available in Claude chats only.')
   })
 
+  it('opens the Cursor goal dialog from the toolbar button and bare /goal without sending a raw turn', async () => {
+    const send = vi.fn()
+    const runtime = vi.fn().mockResolvedValue({
+      available: true,
+      persisted_session: true,
+      status: { type: 'idle' },
+      features: { goals: true },
+      goal: null
+    })
+    const setGoal = vi.fn().mockResolvedValue({
+      available: true,
+      persisted_session: true,
+      status: { type: 'active', activeFlags: [] },
+      features: { goals: true },
+      goal: null,
+      goal_starting: true
+    })
+    const clearGoal = vi.fn()
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        turns: { send },
+        cursor: { runtime, setGoal, clearGoal },
+        events: { on: () => () => {} }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'p1',
+      profileGeneration: 1,
+      selectedSessionId: 'cursor-chat',
+      sessions: [{ id: 'cursor-chat', title: 'Cursor Chat', backend: 'cursor' }],
+      health: {
+        ok: true,
+        backends: ['claude', 'codex', 'cursor'],
+        runtimes: {
+          cursor: {
+            backend: 'cursor',
+            status: 'ready',
+            available: true,
+            installed: true,
+            authenticated: true,
+            message: ''
+          }
+        },
+        capabilities: {
+          cursor_backend: {
+            available: true,
+            required: false,
+            message: '',
+            action: null,
+            version: 2
+          },
+          cursor_controls: {
+            available: true,
+            required: false,
+            message: '',
+            action: null,
+            version: 1,
+            features: { goals: true }
+          }
+        }
+      },
+      runtimeCatalog: {
+        backends: {
+          cursor: { available: true, models: [{ value: 'auto', label: 'Auto' }], efforts: [] }
+        }
+      }
+    })
+    const user = userEvent.setup()
+    render(<CursorComposerHarness />)
+    const goalButton = await screen.findByRole('button', { name: 'Cursor goal' })
+    await user.click(goalButton)
+    expect(await screen.findByRole('dialog', { name: 'Cursor goal' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Close Cursor goal' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Cursor goal' })).not.toBeInTheDocument())
+
+    const editor = screen.getByPlaceholderText('Message')
+    await user.type(editor, '/goal')
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(await screen.findByRole('dialog', { name: 'Cursor goal' })).toBeInTheDocument()
+    expect(editor).toHaveValue('')
+    expect(send).not.toHaveBeenCalled()
+
+    // Trailing whitespace /goal via Send button also opens dialog without sending a raw turn.
+    await user.click(screen.getByRole('button', { name: 'Close Cursor goal' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Cursor goal' })).not.toBeInTheDocument())
+    await user.type(editor, '/goal  ')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    expect(await screen.findByRole('dialog', { name: 'Cursor goal' })).toBeInTheDocument()
+    expect(editor).toHaveValue('')
+    expect(send).not.toHaveBeenCalled()
+
+    // /goal <objective> passes straight through as a normal Cursor turn.
+    await user.click(screen.getByRole('button', { name: 'Close Cursor goal' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Cursor goal' })).not.toBeInTheDocument())
+    await user.type(editor, '/goal Fix tests and verify')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: 'cursor-chat',
+        prompt: '/goal Fix tests and verify'
+      })
+    ))
+  })
+
+  it('hides Cursor goal controls on unsupported servers and shared chats', async () => {
+    const send = vi.fn()
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        sharedChat: true,
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        turns: { send },
+        cursor: { runtime: vi.fn(), setGoal: vi.fn(), clearGoal: vi.fn() },
+        events: { on: () => () => {} }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'p1',
+      profileGeneration: 1,
+      selectedSessionId: 'cursor-chat',
+      sessions: [{ id: 'cursor-chat', title: 'Cursor Chat', backend: 'cursor' }],
+      health: { ok: true, capabilities: {} }
+    })
+    render(<CursorComposerHarness />)
+    expect(screen.queryByRole('button', { name: 'Cursor goal' })).not.toBeInTheDocument()
+  })
+
   it('supports slash keyboard navigation, Escape, Enter, Tab, and ignores composing Enter', async () => {
     const send = vi.fn()
     const requestNewChat = vi.fn().mockResolvedValue(undefined)
@@ -7098,6 +7228,16 @@ function ClaudeComposerHarness() {
   >
     <Composer />
   </ClaudeRuntimeProvider>
+}
+
+function CursorComposerHarness() {
+  const session = useAppStore(state => state.sessions.find(candidate => candidate.id === state.selectedSessionId) ?? null)
+  return <CursorRuntimeProvider
+    session={session}
+    capability={{ available: true, features: { goals: true } }}
+  >
+    <Composer />
+  </CursorRuntimeProvider>
 }
 
 function composerCodexBridge(policy?: CodexRuntimeSnapshot['policy']) {

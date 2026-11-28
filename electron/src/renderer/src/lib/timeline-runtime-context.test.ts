@@ -15,12 +15,13 @@ const context = (seq: number, patch: Partial<Event> = {}): Event => event(seq, '
 })
 
 describe('goal-runtime timeline projection', () => {
-  it('keeps Claude goal refresh events out of the visible conversation', () => {
+  it('keeps Claude and Cursor goal refresh events out of the visible conversation', () => {
     const rows = renderTimelineItems(projectTimeline([
       event(1, 'turn_started', { backend: 'claude', run_id: 'goal-run', prompt: '/goal Complete the task' }),
       event(2, 'claude_goal_changed', { backend: 'claude' }),
-      event(3, 'assistant_text', { backend: 'claude', run_id: 'goal-run', text: 'The task is complete.' }),
-      event(4, 'turn_finished', { backend: 'claude', run_id: 'goal-run' })
+      event(3, 'cursor_goal_changed', { backend: 'cursor' }),
+      event(4, 'assistant_text', { backend: 'claude', run_id: 'goal-run', text: 'The task is complete.' }),
+      event(5, 'turn_finished', { backend: 'claude', run_id: 'goal-run' })
     ], []))
     expect(rows.filter(row => row.kind === 'message').map(row => messageItemText(row)))
       .toEqual(['/goal Complete the task', 'The task is complete.'])

@@ -9,7 +9,8 @@ const nativeFiles = vi.hoisted(() => ({
 }))
 const runtimeProviders = vi.hoisted(() => ({
   claude: vi.fn(),
-  codex: vi.fn()
+  codex: vi.fn(),
+  cursor: vi.fn()
 }))
 
 vi.mock('../lib/native-files', () => ({ nativeFileRefsFromFiles: nativeFiles.fromFiles }))
@@ -25,6 +26,12 @@ vi.mock('./ClaudeRuntimeContext', () => ({
 vi.mock('./CodexRuntimeContext', () => ({
   CodexRuntimeProvider: ({ children }: { children: React.ReactNode }) => {
     runtimeProviders.codex()
+    return children
+  }
+}))
+vi.mock('./CursorRuntimeContext', () => ({
+  CursorRuntimeProvider: ({ children }: { children: React.ReactNode }) => {
+    runtimeProviders.cursor()
     return children
   }
 }))
@@ -65,6 +72,7 @@ describe('ChatPane', () => {
     nativeFiles.fromFiles.mockReset()
     runtimeProviders.claude.mockClear()
     runtimeProviders.codex.mockClear()
+    runtimeProviders.cursor.mockClear()
     useAppStore.setState({
       activeProfileId: profile.id,
       profileGeneration: 7,
@@ -112,6 +120,7 @@ describe('ChatPane', () => {
     const view = renderSecondary()
     runtimeProviders.claude.mockClear()
     runtimeProviders.codex.mockClear()
+    runtimeProviders.cursor.mockClear()
 
     act(() => useAppStore.setState({ health: health(['chat-b']) }))
     view.rerender(<ChatPane
@@ -123,6 +132,7 @@ describe('ChatPane', () => {
 
     expect(runtimeProviders.claude).not.toHaveBeenCalled()
     expect(runtimeProviders.codex).not.toHaveBeenCalled()
+    expect(runtimeProviders.cursor).not.toHaveBeenCalled()
   })
 
   it('keeps an active emergency outside the scrolling timeline directly above the composer', () => {
@@ -211,6 +221,7 @@ describe('ChatPane', () => {
     expect(screen.queryByTestId('composer')).not.toBeInTheDocument()
     expect(runtimeProviders.claude).not.toHaveBeenCalled()
     expect(runtimeProviders.codex).not.toHaveBeenCalled()
+    expect(runtimeProviders.cursor).not.toHaveBeenCalled()
     fireEvent.drop(workspace, {
       dataTransfer: { types: ['Files'], files: [new File(['blocked'], 'blocked.txt')], dropEffect: 'none' }
     })

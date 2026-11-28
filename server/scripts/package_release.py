@@ -63,6 +63,7 @@ FILES = (
     "claude_model_catalog.py",
     "codex_model_catalog.py",
     "claude_goals.py",
+    "cursor_goals.py",
     "claude_background_reconciliation.py",
     "codex_app_server.py",
     "codex_auth.py",

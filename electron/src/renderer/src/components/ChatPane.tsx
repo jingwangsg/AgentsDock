@@ -12,6 +12,7 @@ import { ClaudeInteractionShelf } from './ClaudeInteractionShelf'
 import { ClaudeRuntimeProvider } from './ClaudeRuntimeContext'
 import { CodexInteractionShelf } from './CodexInteractionShelf'
 import { CodexRuntimeProvider } from './CodexRuntimeContext'
+import { CursorRuntimeProvider } from './CursorRuntimeContext'
 import { Composer } from './Composer'
 import { EmergencyTimelineDock } from './EmergencyTimelineDock'
 import { Timeline } from './Timeline'
@@ -21,6 +22,7 @@ const AVAILABLE_CLAUDE_CONTROLS = Object.freeze({
   available: true,
   interactive_client_capability: 'claude_sdk_interactive_v1'
 })
+const AVAILABLE_CURSOR_CONTROLS = Object.freeze({ available: true, features: { goals: true } })
 
 export const ChatPane = memo(function ChatPane({
   pane,
@@ -50,8 +52,13 @@ export const ChatPane = memo(function ChatPane({
     return capability?.available === true
       && (capability.interactive_client_capability ?? capability.interactive_capability) === 'claude_sdk_interactive_v1'
   })
+  const cursorControlsAvailable = useAppStore(state => (
+    state.health?.capabilities?.cursor_controls?.available === true
+    && state.health?.capabilities?.cursor_controls?.features?.goals !== false
+  ))
   const codexCapability = codexControlsAvailable ? AVAILABLE_CODEX_CONTROLS : null
   const claudeCapability = claudeControlsAvailable ? AVAILABLE_CLAUDE_CONTROLS : null
+  const cursorCapability = cursorControlsAvailable ? AVAILABLE_CURSOR_CONTROLS : null
   const dragTimer = useRef<number | null>(null)
   const [dropActive, setDropActive] = useState(false)
   const [outputsOpen, setOutputsOpen] = useState(false)
@@ -192,7 +199,9 @@ export const ChatPane = memo(function ChatPane({
       ? paneContent
       : <ClaudeRuntimeProvider session={session} capability={claudeCapability}>
         <CodexRuntimeProvider session={session} capability={codexCapability} focused={focused}>
-          {paneContent}
+          <CursorRuntimeProvider session={session} capability={cursorCapability}>
+            {paneContent}
+          </CursorRuntimeProvider>
         </CodexRuntimeProvider>
       </ClaudeRuntimeProvider>}
   </section>
