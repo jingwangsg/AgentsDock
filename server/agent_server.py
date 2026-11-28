@@ -53573,6 +53573,9 @@ async def copy_fork_history(
         if (
             event_type == "turn_finished"
             and str(event.get("run_id") or "").strip() in assistant_runs
+            # A Gemini answer arrives in parts. The apps rebuild it from this text when a page of the
+            # timeline starts inside it, and replace its parts with it rather than show it twice.
+            and event.get("backend") != BACKEND_GEMINI
         ):
             # Preserve the terminal lifecycle so desktop and iOS flush the
             # run, while keeping the established final-answer dedupe behavior.

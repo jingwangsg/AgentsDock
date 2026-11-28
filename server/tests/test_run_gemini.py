@@ -424,6 +424,8 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(copy, source)
         self.assertEqual((child["session_id"], child["gemini_permission_mode"], child.get("memory_seed")), (copy, "plan", None))
         self.assertEqual((gemini_history.prompt_count(self.home, copy), gemini_history.prompt_count(self.home, source)), (1, 1))
+        copied = [e for e in map(json.loads, server.events_path(child["id"]).read_text().splitlines()) if e["type"] == "turn_finished"]
+        self.assertEqual([e["result_text"] for e in copied], ["A"])
 
     async def test_a_canvas_question_runs_in_a_copy_that_is_deleted_after_its_answer(self):
         _, task = self.run_turn("ok")
