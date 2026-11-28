@@ -1,4 +1,4 @@
-import { fstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fstatSync, mkdtempSync, openSync, read, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -277,7 +277,7 @@ describe('FileUploadGrantRegistry', () => {
       return new Response(JSON.stringify({ file: { id: 'file-a', filename: 'a.bin' } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }))
     const client = new AgentServerClient('http://example.test:7850', 'secret', { timeoutSignal: () => new AbortController().signal })
-    const sent = client.uploadOpened('chat-a', { fd: admitted.fd, byteSize: size, filename: 'a.bin' })
+    const sent = client.uploadOpened('chat-a', { fd: admitted.fd, byteSize: size, filename: 'a.bin', read: admitted.read })
     await fileReading
     // The grant expires mid-upload. A new descriptor gets the lowest free
     // number, which would be the upload's if releasing the grant had closed it.
@@ -320,6 +320,50 @@ describe('FileUploadGrantRegistry', () => {
     const [held] = grants.admit([first], scope, 'chat-a')
     grants.clear()
     expect(() => fstatSync(held.fd)).toThrow(/EBADF/)
+  })
+
+  it('closes an admitted descriptor only after its reads in progress return, so none reads a file that took its number', async () => {
+    const { first, second } = fixture()
+    const held: Array<() => void> = []
+    // Each read waits, as one on the thread pool would, until the test lets it run.
+    const grants = new FileUploadGrantRegistry({
+      read: ((fd, buffer, offset, length, position, callback) => {
+        held.push(() => read(fd, buffer, offset, length, position, callback))
+      }) as typeof read
+    })
+    grants.registerFreshSelection([first], scope)
+    const [admitted] = grants.admit([first], scope, 'chat-a')
+    const reading = new Promise<string>((resolve, reject) => {
+      admitted.read(Buffer.alloc(5), 0, 5, 0, (error, bytesRead, buffer) => (
+        error ? reject(error) : resolve(buffer.subarray(0, bytesRead).toString())
+      ))
+    })
+    grants.clear() // teardown while the read is in progress
+    // A new descriptor gets the lowest free number, which would be the
+    // admitted one's if the teardown had closed it.
+    const next = openSync(second, 'r')
+    try {
+      expect(next).not.toBe(admitted.fd)
+      held.shift()!() // the read in progress returns
+      expect(await reading).toBe('first')
+      expect(() => fstatSync(admitted.fd)).toThrow(/EBADF/)
+      await expect(new Promise((resolve, reject) => {
+        admitted.read(Buffer.alloc(1), 0, 1, 0, error => (error ? reject(error) : resolve(null)))
+      })).rejects.toMatchObject({ code: 'EBADF' })
+      expect(held).toEqual([]) // the read after close did not reach the descriptor
+    } finally {
+      closeSync(next)
+    }
+  })
+
+  it('closes an admitted descriptor after a read that threw before it started', () => {
+    const { first } = fixture()
+    const grants = new FileUploadGrantRegistry()
+    grants.registerFreshSelection([first], scope)
+    const [admitted] = grants.admit([first], scope, 'chat-a')
+    expect(() => admitted.read(Buffer.alloc(4), 0, 8, 0, () => undefined)).toThrow(/out of range/i)
+    admitted.close()
+    expect(() => fstatSync(admitted.fd)).toThrow(/EBADF/)
   })
 
   it('cleans managed staged files on release and expiry', () => {

@@ -4937,7 +4937,8 @@ export class AppService {
           file = await scope.client.uploadOpened(sessionId, {
             fd: admitted.fd,
             byteSize: admitted.byteSize,
-            filename: basename(admitted.requestedPath)
+            filename: basename(admitted.requestedPath),
+            read: admitted.read
           }, operation.signal)
           this.assertCurrentScope(scope)
           this.assertRendererGrantEpoch(rendererId, rendererEpoch)
