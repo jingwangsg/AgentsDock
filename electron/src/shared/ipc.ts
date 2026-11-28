@@ -545,6 +545,12 @@ export interface AgentsDockAPI {
       response: Record<string, JsonValue>
     ): Promise<ClaudePendingInteraction>
   }
+  gemini: {
+    /** The Antigravity CLI's `/goal <objective>` as the chat's next turn; a running turn is stopped first. */
+    setGoal(sessionId: string, objective: string): Promise<{ accepted: boolean }>
+    /** The CLI's `/goal clear`; a running turn is stopped first. */
+    clearGoal(sessionId: string): Promise<{ accepted: boolean }>
+  }
   queue: {
     list(sessionId: string): Promise<QueuedTurn[]>
     update(

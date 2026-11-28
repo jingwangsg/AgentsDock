@@ -42,6 +42,15 @@ export interface CodexGoal {
   updatedAt: number
 }
 
+/** The Antigravity CLI's /goal as the chat's turns set or ended it. */
+export interface GeminiGoal {
+  objective: string
+  status: 'active' | 'achieved' | 'cleared'
+  /** ISO time of the turn that set it; null for a goal imported from the CLI's history. */
+  set_at?: string | null
+  ended_at?: string | null
+}
+
 export interface CodexPermissionProfile {
   id: string
   allowed: boolean
@@ -468,6 +477,7 @@ export interface Session {
   claude_permission_mode?: ClaudePermissionMode | null
   gemini_session_id?: string | null
   gemini_permission_mode?: 'default' | 'accept_edits' | 'plan' | 'full_access' | null
+  gemini_goal?: GeminiGoal | null
   cursor_session_id?: string | null
   cursor_permission_mode?: CursorPermissionMode | null
   opencode_session_id?: string | null
@@ -1319,7 +1329,8 @@ export interface Event extends SharedChatAttribution {
   superseded_by_run_id?: string | null
   steer_interrupted_run_id?: string | null
   codex_thread_status?: CodexThreadStatus | null
-  goal?: CodexGoal | null
+  /** codex_goal_updated, or gemini_goal_changed (an Antigravity goal, null for none). */
+  goal?: CodexGoal | GeminiGoal | null
   codex_goal?: CodexGoal | null
   /** Durable normalized/native Codex context usage; additive for old servers. */
   token_usage?: CodexTokenUsage | null
@@ -1984,7 +1995,7 @@ export interface HealthCapabilities {
   scheduled_jobs?: ScheduledJobsCapability
   codex_controls?: InteractiveProviderCapability
   claude_controls?: InteractiveProviderCapability
-  gemini_backend?: { available: boolean; version: number; native_resume?: boolean }
+  gemini_backend?: { available: boolean; version: number; native_resume?: boolean; goals?: boolean }
   cursor_backend?: CursorBackendCapability
   opencode_backend?: OpenCodeBackendCapability
   local_provider_commands_v1?: ServerCapability & { version?: number; supported_backends?: Backend[] }

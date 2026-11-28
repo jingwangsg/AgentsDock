@@ -4815,6 +4815,32 @@ describe('Composer', () => {
     expect(send).not.toHaveBeenCalled()
   })
 
+  it('opens Antigravity goal controls by a bare /goal without creating a model turn, and starts the goal from them', async () => {
+    const send = vi.fn()
+    const setGoal = vi.fn().mockResolvedValue({ accepted: true })
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+      turns: { send },
+      gemini: { setGoal, clearGoal: vi.fn() },
+      events: { on: vi.fn().mockReturnValue(() => undefined) }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({ health: { ok: true, capabilities: { gemini_backend: { available: true, version: 1, goals: true } } } as Health,
+      sessions: [{ id: 'chat-1', title: 'Chat', backend: 'gemini' }] })
+    const user = userEvent.setup()
+    render(<Composer />)
+    expect(await screen.findByRole('button', { name: 'Antigravity goal' })).toBeInTheDocument()
+    const editor = screen.getByPlaceholderText('Message')
+    await user.type(editor, '/goal')
+    expect(screen.getByRole('option', { name: /Run until the specified goal is completely finished/ })).toBeInTheDocument()
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    const dialog = await screen.findByRole('dialog', { name: 'Antigravity goal' })
+    expect(editor).toHaveValue('')
+    expect(send).not.toHaveBeenCalled()
+    await user.type(within(dialog).getByRole('textbox', { name: 'Goal' }), 'The app builds.')
+    await user.click(within(dialog).getByRole('button', { name: 'Start goal' }))
+    expect(setGoal).toHaveBeenCalledWith('chat-1', 'The app builds.')
+  })
+
   it.each([
     ['keyboard selection', 'enter'],
     ['palette click', 'option'],

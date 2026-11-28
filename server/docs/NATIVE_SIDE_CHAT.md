@@ -362,6 +362,12 @@ Side chat keeps only the status (`side_question_http_409`), which the apps
 show as their message that the conversation is not available yet. Its Canvas
 comments start a turn.
 
+A copy carries the conversation's goal (the CLI's `/goal`). When the chat's
+goal is active, the run sends `/goal clear` in the copy before the question
+and fails if the CLI does not answer with its cancel marker, so the copy
+answers the question instead of working on the goal; the chat's own goal is
+unchanged.
+
 Not behind the interface yet: the side chat store finds the thread ids of
 Codex forks, which are not offered as chats to import, by the name `codex` in
 the saved state, and the approval path is Codex's own. `CopiedSessionSideChat`

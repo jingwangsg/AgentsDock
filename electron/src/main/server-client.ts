@@ -1442,6 +1442,18 @@ export class AgentServerClient {
     })
   }
 
+  setGeminiGoal(sessionId: string, objective: string): Promise<{ accepted: boolean }> {
+    return this.privilegedNativeRequest(`/api/sessions/${encodeURIComponent(sessionId)}/gemini/goal`, {
+      method: 'PUT', body: JSON.stringify({ objective })
+    })
+  }
+
+  clearGeminiGoal(sessionId: string): Promise<{ accepted: boolean }> {
+    return this.privilegedNativeRequest(`/api/sessions/${encodeURIComponent(sessionId)}/gemini/goal`, {
+      method: 'DELETE'
+    })
+  }
+
   refreshClaudeContextUsage(sessionId: string): Promise<ClaudeRuntimeSnapshot> {
     return this.post(
       `/api/sessions/${encodeURIComponent(sessionId)}/claude/context-usage/refresh`,
@@ -3549,7 +3561,7 @@ function isPrivilegedNativeControlTarget(
     || !target.pathname.startsWith(`${serverPrefix}/api/`)
   ) return false
   const path = target.pathname.slice(serverPrefix.length)
-  if (/^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/claude\/goal$/.test(path)) {
+  if (/^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/(?:claude|gemini)\/goal$/.test(path)) {
     return !target.search && (method === 'PUT' || method === 'DELETE')
   }
   const workspaceGit = /^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/workspace\/git(?:\/(diff|conflict|action|checkpoint\/restore|refs|compare|compare\/diff))?$/.exec(path)

@@ -37,9 +37,10 @@ const mocks = {
   './BackendMark': `export const BackendMark='BackendMark';`,
   './CodexGoalBar': `export const CodexGoalBar=()=>null, CodexGoalEditorSheet=()=>null;`,
   './ClaudeGoalBar': `export const ClaudeGoalBar=()=>null;`,
+  './AntigravityGoalBar': `export const AntigravityGoalBar=()=>null;`,
   './WorkingDirectoryPicker': `export const WorkingDirectoryPicker=()=>null;`,
   './SideChatSheet': `export const SideChatButton=()=>null, SideChatSheet=()=>null;`,
-  './TextPromptDialog': `export const useTextPrompt=()=>({promptText:async()=>null,textPromptDialog:null});`,
+  './TextPromptDialog': `export const useTextPrompt=()=>({promptText:async options=>{globalThis.__teamComposerFixture.prompts?.push(options);return null},textPromptDialog:null});`,
   './CodexRuntimeContext': `export const useCodexRuntime=()=>({refresh:async()=>{}});`,
   './ClaudeRuntimeContext': `export const useClaudeRuntime=()=>({refresh:async()=>{}});`,
   './FullscreenImageViewer': `export const FullscreenViewerCloseButton='FullscreenViewerCloseButton', SwipeDismissImage='SwipeDismissImage';`,
@@ -445,6 +446,23 @@ test('rejected target selections do not lock the picker, and captured handlers c
     await act(async()=>select());assert.equal(selections,2)
     await click(renderer,'chat-target-new');assert.equal(selections,3)
   }finally{await act(async()=>renderer.unmount())}
+})
+
+test('a bare /goal opens the Antigravity goal editor without a turn, and `/goal <objective>` goes to the CLI as the message',async()=>{
+  reset({sessions:[{id:'chat',title:'Mobile',backend:'gemini'}],health:{...health(),capabilities:{...health().capabilities,gemini_backend:{available:true,version:1,goals:true}}}})
+  fixture.prompts=[]
+  const renderer=await render()
+  try{
+    await type(renderer,'/goal')
+    await click(renderer,'chat-send')
+    assert.equal(fixture.sends.length,0)
+    assert.equal(fixture.prompts.length,1)
+    assert.equal(fixture.prompts[0].title,'Antigravity goal')
+    await type(renderer,'/goal ship it')
+    await click(renderer,'chat-send')
+    assert.equal(fixture.sends.length,1)
+    assert.equal(fixture.sends[0][3].admittedDraft,'/goal ship it')
+  }finally{delete fixture.prompts;await act(async()=>renderer.unmount())}
 })
 
 test('composer disables Send while granted access is being revoked',async()=>{

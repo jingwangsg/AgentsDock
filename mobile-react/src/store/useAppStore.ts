@@ -5745,7 +5745,7 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
       active.delete(sessionId)
     }
     const updateSessionMetadata = !SESSION_METADATA_PASSIVE_EVENT_TYPES.has(event.type)
-    const sessions = updateSessionMetadata
+    const updatedSessions = updateSessionMetadata
       ? state.sessions.map(session => session.id === sessionId ? {
           ...session,
           latest_event_seq: Math.max(session.latest_event_seq ?? 0, event.seq),
@@ -5758,6 +5758,12 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
           } : {}),
         } : session)
       : state.sessions
+    // The goal bar of the chat on screen follows its gemini_goal_changed events. A chat off screen gets its goal with
+    // its list row, which has every event up to the row's latest.
+    const before = state.sessions.find(session => session.id === sessionId)
+    const sessions = event.type === 'gemini_goal_changed' && before?.backend === 'gemini' && event.seq > (before.latest_event_seq ?? 0)
+      ? updatedSessions.map(session => session.id === sessionId ? { ...session, gemini_goal: event.goal ?? null } : session)
+      : updatedSessions
     const profiles = updateSessionMetadata
       ? updateProfileRuntime(state.profiles, scope.profileId, { cachedUnreadCount: unreadCount(sessions) })
       : state.profiles

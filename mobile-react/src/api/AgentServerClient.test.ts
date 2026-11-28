@@ -859,6 +859,10 @@ try {
   assert(fetchRecords.at(-1)?.method === 'PUT' && fetchRecords.at(-1)?.url.endsWith('/claude/goal') && JSON.parse(fetchRecords.at(-1)?.body ?? '{}').condition === 'tests pass', 'Claude goals use PUT /claude/goal with the condition')
   await codex.clearClaudeGoal('session /?')
   assert(fetchRecords.at(-1)?.method === 'DELETE' && fetchRecords.at(-1)?.url.endsWith('/claude/goal'), 'Clearing a Claude goal uses DELETE /claude/goal')
+  await codex.setGeminiGoal('session /?', 'tests pass')
+  assert(fetchRecords.at(-1)?.method === 'PUT' && fetchRecords.at(-1)?.url === 'https://codex.example/api/sessions/session%20%2F%3F/gemini/goal' && JSON.parse(fetchRecords.at(-1)?.body ?? '{}').objective === 'tests pass', 'Antigravity goals use PUT /gemini/goal with the objective')
+  await codex.clearGeminiGoal('session /?')
+  assert(fetchRecords.at(-1)?.method === 'DELETE' && fetchRecords.at(-1)?.url.endsWith('/gemini/goal'), 'Clearing an Antigravity goal uses DELETE /gemini/goal')
   const chatReference = {
     session_id: 'target',
     display_title_snapshot: 'Target',

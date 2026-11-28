@@ -386,6 +386,8 @@ export function registerIpc(
   handle('claude:token:set', (scope, token) => service.setClaudeToken(scope, token))
   handle('claude:goal:set', (sessionId, condition) => service.setClaudeGoal(sessionId, condition))
   handle('claude:goal:clear', sessionId => service.clearClaudeGoal(sessionId))
+  handle('gemini:goal:set', (sessionId, objective) => service.setGeminiGoal(sessionId, objective))
+  handle('gemini:goal:clear', sessionId => service.clearGeminiGoal(sessionId))
   handle('claude:context-usage:refresh', sessionId => service.refreshClaudeContextUsage(sessionId))
   handle('claude:compact', sessionId => service.compactClaudeContext(sessionId))
   handle('claude:send-held-now', sessionId => service.sendClaudeHeldNow(sessionId))
