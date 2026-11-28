@@ -26,6 +26,8 @@ const aliases = new Map(Object.entries({
   'lucide-react-native': 'tests/component-mocks/icons.ts',
   'expo-clipboard': 'tests/mocks/expo-clipboard.ts',
   'expo-file-system': 'tests/mocks/expo-file-system.ts',
+  'expo-file-system/legacy': 'tests/mocks/expo-file-system.ts',
+  'expo-image': 'tests/component-mocks/react-native.ts',
 }).map(([name, path]) => [name, resolve(projectRoot, path)]))
 
 try {
@@ -60,6 +62,10 @@ try {
           if (alias) return { path: alias }
           if (/(?:^|\/)store\/useAppStore(?:\.[jt]sx?)?$/.test(args.path)) {
             return { path: resolve(projectRoot, 'tests/component-mocks/app-store.ts') }
+          }
+          // FilePreview's Markdown, zoomable-image and editor children draw through native modules and a web engine.
+          if (/\/FilePreview\.tsx$/.test(args.importer) && /\/(?:MarkdownContent|FullscreenImageViewer|MobileCodeEditor)$/.test(args.path)) {
+            return { path: resolve(projectRoot, 'tests/component-mocks/native-wrappers.ts') }
           }
           return undefined
         })

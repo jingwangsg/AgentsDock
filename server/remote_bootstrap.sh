@@ -215,7 +215,10 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 source "$DIR/env"
 HEALTH="http://127.0.0.1:$AGENTSDOCK_AGENT_PORT/api/health"
-if curl -fsS -m 3 -H "Authorization: Bearer $AGENTSDOCK_AGENT_TOKEN" "$HEALTH" >/dev/null 2>&1; then
+health_ok() {
+  curl -fsS -m 3 -H "Authorization: Bearer $AGENTSDOCK_AGENT_TOKEN" "$HEALTH" >/dev/null 2>&1
+}
+if health_ok; then
   echo "AgentsServer already listening on port $AGENTSDOCK_AGENT_PORT"; exit 0
 fi
 # A dead default tmux socket left by a container's startup makes new-session fail.
@@ -224,25 +227,92 @@ if [[ -S "$sock" ]] && ! tmux -S "$sock" list-sessions >/dev/null 2>&1; then rm 
 # The command lives in a file so tmux never expands $AGENTSDOCK_* itself: a
 # tmux server started earlier from a login shell has no env file loaded, and
 # `bash -c "... --bind \"$AGENTSDOCK_AGENT_BIND\" ..."` collapsed to `--bind --port`.
+PID_FILE="$DIR/server.pid"
+rm -f "$PID_FILE"
 cat > "$DIR/run.sh" <<RUN
 #!/usr/bin/env bash
+printf '%s\n' "\$\$" > '$PID_FILE'
 cd '$DIR/server' && source '$DIR/env' && exec .venv/bin/python agent_server.py serve --bind "\${AGENTSDOCK_AGENT_BIND:-127.0.0.1}" --port "\${AGENTSDOCK_AGENT_PORT:-7850}" >> '$DIR/logs/server.log' 2>&1
 RUN
 chmod +x "$DIR/run.sh"
 SESSION="agentsdock-$AGENTSDOCK_AGENT_PORT"
+USE_TMUX=0
+LAUNCH_PID=""
+SERVER_PID=""
+cleanup_failed_start() {
+  local pid="$SERVER_PID"
+  if [[ ! "$pid" =~ ^[0-9]+$ && -s "$PID_FILE" ]]; then
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  fi
+  if [[ ! "$pid" =~ ^[0-9]+$ && "$LAUNCH_PID" =~ ^[0-9]+$ ]]; then
+    pid="$LAUNCH_PID"
+  fi
+  if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  if [[ "$USE_TMUX" -eq 1 ]]; then
+    tmux kill-session -t "=$SESSION" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+}
 if command -v tmux >/dev/null 2>&1; then
+  USE_TMUX=1
   tmux new-session -d -s "$SESSION" "bash '$DIR/run.sh'"
-else
+elif command -v setsid >/dev/null 2>&1; then
   setsid nohup bash "$DIR/run.sh" >/dev/null 2>&1 < /dev/null &
+  LAUNCH_PID=$!
+else
+  nohup bash "$DIR/run.sh" >/dev/null 2>&1 < /dev/null &
+  LAUNCH_PID=$!
 fi
-for _ in $(seq 1 60); do
+# Stop the still-booting server if this wait is cancelled or SSH drops mid-deploy.
+trap 'cleanup_failed_start; exit 1' INT TERM HUP
+# Cold imports from shared NFS storage have taken 75 s before listening; wait up to 180 s
+# wall-clock and stop early if the launched process exits.
+START_WAIT_SECONDS=180
+DEADLINE=$((SECONDS + START_WAIT_SECONDS))
+EXITED=0
+while (( SECONDS < DEADLINE )); do
   sleep 1
-  if curl -fsS -m 3 -H "Authorization: Bearer $AGENTSDOCK_AGENT_TOKEN" "$HEALTH" >/dev/null 2>&1; then
+  if health_ok; then
+    trap - INT TERM HUP
     echo "AgentsServer started on port $AGENTSDOCK_AGENT_PORT (tmux session $SESSION)"; exit 0
   fi
+  if [[ -z "$SERVER_PID" && -s "$PID_FILE" ]]; then
+    candidate="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ "$candidate" =~ ^[0-9]+$ ]]; then SERVER_PID="$candidate"; fi
+  fi
+  if [[ -n "$SERVER_PID" ]]; then
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then EXITED=1; break; fi
+  elif [[ "$USE_TMUX" -eq 0 && "$LAUNCH_PID" =~ ^[0-9]+$ ]] && ! kill -0 "$LAUNCH_PID" 2>/dev/null; then
+    EXITED=1; break
+  fi
+  if [[ "$USE_TMUX" -eq 1 ]] && ! tmux has-session -t "=$SESSION" 2>/dev/null; then
+    EXITED=1; break
+  fi
 done
-echo "AgentsServer did not become healthy; log tail:" >&2
-tail -30 "$DIR/logs/server.log" >&2
+trap - INT TERM HUP
+# Do not leave a still-booting server behind on timeout: a failed deploy never reports its
+# token to the hub, so a late start would answer the hub's old token with 401.
+cleanup_failed_start
+if [[ "$EXITED" -eq 1 ]]; then
+  msg="AgentsServer exited before becoming healthy"
+else
+  msg="AgentsServer did not become healthy within ${START_WAIT_SECONDS}s"
+fi
+if [[ -s "$DIR/logs/server.log" ]]; then
+  echo "$msg; log tail:" >&2
+  tail -30 "$DIR/logs/server.log" >&2
+else
+  echo "$msg (no server log output)." >&2
+fi
 exit 1
 START
 chmod +x start.sh

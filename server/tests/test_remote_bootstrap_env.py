@@ -1,5 +1,7 @@
 """remote_bootstrap.sh env file, run against a stubbed host in a temporary directory."""
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -119,6 +121,152 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
     def test_the_machines_own_home_leaves_codex_state_where_codex_puts_it(self) -> None:
         self.assertNotIn("CODEX_SQLITE_HOME", self.bootstrap(self.home))
         self.assertFalse((self.home / ".agentsdock-server-test" / "codex-state").exists())
+
+    def test_start_sh_waits_180s_exits_early_on_crash_and_stops_timed_out_server(self) -> None:
+        # 2026-11-28: a cold NFS start took 75 s; start.sh timed out at 60 s and left the
+        # still-booting server running with a token the hub never learned.
+        self.bootstrap(self.home)
+        install = self.home / ".agentsdock-server-test"
+        start_sh = install / "start.sh"
+        start_text = start_sh.read_text()
+        self.assertIn("START_WAIT_SECONDS=180", start_text)
+
+        # Drop the bootstrap stubs so start.sh exercises real curl and tmux in an isolated server.
+        for name in ("curl", "tmux"):
+            (self.home / ".local" / "bin" / name).unlink()
+
+        def free_port() -> int:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                return sock.getsockname()[1]
+
+        port = free_port()
+        token = "a" * 64
+        tmux_dir = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="ad-tmux-")))
+        real_path = os.pathsep.join(p for p in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin") if os.path.isdir(p))
+        run_env = {"HOME": str(self.home), "PATH": real_path, "TMUX_TMPDIR": str(tmux_dir)}
+        agent_script = install / "server" / "agent_server.py"
+        log_file = install / "logs" / "server.log"
+        launched_pid_file = self.root / "launched.pid"
+        pids_to_kill: list[int] = []
+
+        def write_env(target_port: int, path_value: str) -> None:
+            (install / "env").write_text(
+                f"export AGENTSDOCK_AGENT_TOKEN={token}\n"
+                f"export AGENTSDOCK_STATE_DIR={install}/state\n"
+                f"export AGENTSDOCK_AGENT_BIND=127.0.0.1\n"
+                f"export AGENTSDOCK_AGENT_PORT={target_port}\n"
+                f"export HOME={self.home}\n"
+                f"export PATH={path_value}\n"
+            )
+
+        def cleanup_processes() -> None:
+            for pid_path in (install / "server.pid", launched_pid_file):
+                if pid_path.exists():
+                    try:
+                        pids_to_kill.append(int(pid_path.read_text().strip()))
+                    except ValueError:
+                        pass
+            for pid in set(pids_to_kill):
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass
+            if shutil.which("tmux", path=real_path):
+                subprocess.run(["tmux", "kill-server"], env=run_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        self.addCleanup(cleanup_processes)
+        write_env(port, real_path)
+
+        # 1. Immediate crash with output fails fast instead of waiting 180 s.
+        agent_script.write_text("import sys\nprint('boom: missing dependency', file=sys.stderr)\nsys.exit(1)\n")
+        started = time.monotonic()
+        proc = subprocess.run(["bash", str(start_sh)], capture_output=True, text=True, env=run_env, timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("AgentsServer exited before becoming healthy; log tail:", proc.stderr)
+        self.assertIn("boom: missing dependency", proc.stderr)
+        self.assertFalse((install / "server.pid").exists())
+
+        # 2. Silent crash with empty server.log still prints a self-contained error line.
+        log_file.write_text("")
+        agent_script.write_text("import sys\nsys.exit(1)\n")
+        started = time.monotonic()
+        proc = subprocess.run(["bash", str(start_sh)], capture_output=True, text=True, env=run_env, timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("AgentsServer exited before becoming healthy (no server log output).", proc.stderr)
+
+        # 3. Timeout kills the still-booting server so it cannot come up later with an unreported token.
+        agent_script.write_text(
+            f"import os, time\nopen({str(launched_pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+        )
+        short_start = install / "start-short.sh"
+        short_start.write_text(start_text.replace("START_WAIT_SECONDS=180", "START_WAIT_SECONDS=2", 1))
+        short_start.chmod(0o700)
+        log_file.write_text("")
+        proc = subprocess.run(["bash", str(short_start)], capture_output=True, text=True, env=run_env, timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("AgentsServer did not become healthy within 2s (no server log output).", proc.stderr)
+        self.assertTrue(launched_pid_file.exists())
+        launched_pid = int(launched_pid_file.read_text().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(launched_pid, 0)
+        self.assertFalse((install / "server.pid").exists())
+
+        # 4. Terminating start.sh mid-wait (deploy cancel / SSH drop) also stops the booting server.
+        launched_pid_file.unlink()
+        waiting = subprocess.Popen(["bash", str(start_sh)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=run_env)
+        deadline = time.monotonic() + 10
+        while not launched_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(launched_pid_file.exists())
+        waiting.terminate()
+        waiting.wait(timeout=10)
+        interrupted_pid = int(launched_pid_file.read_text().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(interrupted_pid, 0)
+        self.assertFalse((install / "server.pid").exists())
+
+        # 5. A slow start that finishes before the deadline succeeds.
+        agent_script.write_text(
+            "import http.server, os, time\n"
+            "time.sleep(1.5)\n"
+            "token = os.environ['AGENTSDOCK_AGENT_TOKEN']\n"
+            "port = int(os.environ['AGENTSDOCK_AGENT_PORT'])\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        ok = self.path == '/api/health' and self.headers.get('Authorization') == f'Bearer {token}'\n"
+            "        self.send_response(200 if ok else 401); self.end_headers(); self.wfile.write(b'{\"ok\":true}')\n"
+            "    def log_message(self, *args): pass\n"
+            "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+        )
+        proc = subprocess.run(["bash", str(start_sh)], capture_output=True, text=True, env=run_env, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(f"AgentsServer started on port {port}", proc.stdout)
+        if (install / "server.pid").exists():
+            pids_to_kill.append(int((install / "server.pid").read_text().strip()))
+
+        # 6. Without tmux (isolated PATH without tmux), a launcher failing before server.pid still exits early.
+        no_tmux_bin = self.root / "no-tmux-bin"
+        no_tmux_bin.mkdir()
+        for tool in ("bash", "cat", "chmod", "curl", "dirname", "id", "nohup", "rm", "sleep", "tail"):
+            found = shutil.which(tool, path=real_path)
+            if found:
+                (no_tmux_bin / tool).symlink_to(found)
+        failing_setsid = no_tmux_bin / "setsid"
+        failing_setsid.write_text("#!/bin/sh\nexit 1\n")
+        failing_setsid.chmod(0o755)
+        write_env(free_port(), str(no_tmux_bin))
+        log_file.write_text("")
+        started = time.monotonic()
+        proc = subprocess.run(
+            ["bash", str(start_sh)], capture_output=True, text=True,
+            env={"HOME": str(self.home), "PATH": str(no_tmux_bin), "TMUX_TMPDIR": str(tmux_dir)}, timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn("AgentsServer exited before becoming healthy", proc.stderr)
 
 
 if __name__ == "__main__":
