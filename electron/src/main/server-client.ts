@@ -1,4 +1,4 @@
-import { createReadStream, openAsBlob } from 'node:fs'
+import { createReadStream, openAsBlob, read } from 'node:fs'
 import { parseProviderUsage, type ProviderUsageSnapshot, type UsageBackend } from '../shared/provider-usage'
 import { parseCodexAuthStatus } from '../shared/codex-auth'
 import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, RuntimeCliUpdate, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
@@ -3477,7 +3477,13 @@ function multipartFileBody(
   return Readable.from((async function * () {
     yield prefix
     if (byteSize > 0) {
-      const file = createReadStream('', { fd, autoClose: false, start: 0, end: byteSize - 1 })
+      // load-bearing: the no-op `close` leaves the descriptor to the admission that opened it, which closes
+      // it. destroy() closes it even with autoClose off, and the admission's later close could then hit a
+      // reused number.
+      const file = createReadStream('', {
+        fd, autoClose: false, start: 0, end: byteSize - 1,
+        fs: { read, close: (_fd: number, done: (error: null) => void) => done(null) }
+      })
       try {
         for await (const chunk of file) {
           progress.onChunk()
