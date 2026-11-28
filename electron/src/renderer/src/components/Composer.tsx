@@ -743,6 +743,12 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const supportedTargetBackends = useMemo(() => supportedCrossChatTargetBackends(health), [healthRevision])
   const routeHintsSupported = session?.backend !== 'opencode' && routeHintMentionsAvailable(health)
     && (session?.backend !== 'gemini' || supportedCrossChatTargetBackends(health).includes('gemini'))
+  // Read by the chat-load effect, not its dependency. The value changes with a health refresh in the same chat (an
+  // Antigravity chat while its runtime check changes), which must neither reload the draft from the store, which lags
+  // typing by its 450 ms save, nor close the composer's menus and dialogs. Route hints of a draft loaded before the
+  // capability keep their loaded form until the chat loads again; a send canonicalizes what it sends.
+  const routeHintsSupportedRef = useRef(routeHintsSupported)
+  routeHintsSupportedRef.current = routeHintsSupported
   const teamMentionsSupported = teamMessagesAvailable(health)
   const teamAllServersSupported = teamAllServersAliasAvailable(health)
   const teamMessagesAdvertised = health?.capabilities?.agent_team_messages_v1?.available === true
@@ -1048,7 +1054,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
       parsedImmediateReferences,
       parsedImmediateTeamReferences,
       selectedId,
-      routeHintsSupported
+      routeHintsSupportedRef.current
     )
     const immediateWasCanonicalized = immediateState.text !== immediate
       || immediateState.chatReferences.some((reference, index) => reference.action !== parsedImmediateReferences[index]?.action)
@@ -1113,7 +1119,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
         const parsedTeam = liveHasTeamReferences
           ? parseStoredTeamReferences(latest.teamReferencesBySession[selectedId], text)
           : parseStoredTeamReferences(storedTeamReferences, text)
-        const restored = canonicalizeComposerReferences(text, parsed, parsedTeam, selectedId, routeHintsSupported)
+        const restored = canonicalizeComposerReferences(text, parsed, parsedTeam, selectedId, routeHintsSupportedRef.current)
         const wasCanonicalized = restored.text !== text
           || restored.chatReferences.some((reference, index) => reference.action !== parsed[index]?.action)
         draftRef.current = restored.text
@@ -1129,7 +1135,8 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
         latest.setTeamReferencesForSession(selectedId, restored.teamReferences)
       }
     }).catch(() => undefined)
-  }, [activeProfileId, profileGeneration, routeHintsSupported, selectedId, serverIdentity, workspaceKey])
+  }, [activeProfileId, profileGeneration, selectedId, serverIdentity, workspaceKey])
+
 
   useEffect(() => {
     const flush = (event: Event) => {

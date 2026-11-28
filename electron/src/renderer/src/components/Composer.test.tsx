@@ -4841,6 +4841,43 @@ describe('Composer', () => {
     expect(setGoal).toHaveBeenCalledWith('chat-1', 'The app builds.')
   })
 
+  it('keeps an open goal dialog when a health refresh changes whether the chat\'s backend takes cross-chat deliveries', async () => {
+    // The server lists Antigravity as a target only while its runtime check reports it ready, so a health refresh can
+    // drop and restore it while the chat stays the same.
+    const health = (targets: CrossChatHandoffsCapability['supported_target_backends']) => ({ ok: true, capabilities: {
+      gemini_backend: { available: true, version: 1, goals: true },
+      cross_chat_handoffs_v1: durableComposerCapability({ supported_target_backends: targets })
+    } }) as Health
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+      turns: { send: vi.fn() },
+      gemini: { setGoal: vi.fn(), clearGoal: vi.fn() },
+      events: { on: vi.fn().mockReturnValue(() => undefined) }
+    } as unknown as AgentsDockAPI })
+    useAppStore.setState({ health: health(['codex', 'claude', 'gemini']), sessions: [{ id: 'chat-1', title: 'Chat', backend: 'gemini' }] })
+    const user = userEvent.setup()
+    render(<Composer />)
+    await user.click(await screen.findByRole('button', { name: 'Antigravity goal' }))
+    expect(await screen.findByRole('dialog', { name: 'Antigravity goal' })).toBeInTheDocument()
+    act(() => useAppStore.setState({ health: health(['codex', 'claude']) }))
+    act(() => useAppStore.setState({ health: health(['codex', 'claude', 'gemini']) }))
+    expect(screen.getByRole('dialog', { name: 'Antigravity goal' })).toBeInTheDocument()
+  })
+
+  it('keeps text typed before the draft is saved when a health refresh changes the chat\'s cross-chat support', async () => {
+    const health = (targets: CrossChatHandoffsCapability['supported_target_backends']) => ({ ok: true, capabilities: {
+      cross_chat_handoffs_v1: durableComposerCapability({ supported_target_backends: targets })
+    } }) as Health
+    useAppStore.setState({ health: health(['codex', 'claude', 'gemini']), sessions: [{ id: 'chat-1', title: 'Chat', backend: 'gemini' }] })
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message')
+    // Typed and not yet saved to the store, which happens 450 ms after the last key.
+    fireEvent.change(editor, { target: { value: 'A message in progress' } })
+    act(() => useAppStore.setState({ health: health(['codex', 'claude']) }))
+    act(() => useAppStore.setState({ health: health(['codex', 'claude', 'gemini']) }))
+    expect(editor).toHaveValue('A message in progress')
+  })
+
   it.each([
     ['keyboard selection', 'enter'],
     ['palette click', 'option'],
