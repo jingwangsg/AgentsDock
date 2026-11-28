@@ -678,6 +678,43 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         self.assertNotIn(sess["cursor_session_id"], {"native-cursor", copy_id})
         self.assertEqual(cursor_history.latest_root_blob_id(sess["cursor_session_id"], str(self.cwd)), roots[4])
 
+    def cursor_chat_with_a_cached_goal(self) -> None:
+        """A Cursor chat of three turns, and goal state the server cached from its conversation."""
+        roots = self.conversation("Earlier question", "Second question", "Third question")
+        self.started = {"first": {"cursor_root_blob_id": ""}, "second": {"cursor_root_blob_id": roots[4]},
+                        "third": {"cursor_root_blob_id": roots[6]}}
+        self.cursor_chat()
+        for cache in (server.CURSOR_GOAL_PROJECTIONS, server.CURSOR_GOAL_PENDING):
+            cache["chat"] = {"objective": "Earlier goal"}
+            self.addCleanup(cache.pop, "chat", None)
+
+    def cached_goal(self) -> tuple:
+        return server.CURSOR_GOAL_PROJECTIONS.get("chat"), server.CURSOR_GOAL_PENDING.get("chat")
+
+    async def test_a_cursor_rewind_clears_the_cached_goal_before_its_tombstone(self) -> None:
+        self.cursor_chat_with_a_cached_goal()
+        cached_at_tombstone = []
+        append_event = server.append_event
+
+        async def recording_append_event(session_id, event_type, *args, **kwargs):
+            if event_type == "history_rewound":
+                cached_at_tombstone.append(self.cached_goal())
+            return await append_event(session_id, event_type, *args, **kwargs)
+
+        with patch.object(server, "append_event", recording_append_event):
+            await server.rewind_session("chat", self.request("third"))
+
+        self.assertEqual(cached_at_tombstone, [(None, None)])
+
+    async def test_a_cancelled_cursor_rewind_still_clears_the_cached_goal(self) -> None:
+        self.cursor_chat_with_a_cached_goal()
+        # The caller goes away while the rewind prunes the chat's pins, after the part that finishes regardless.
+        with patch.object(server, "timeline_pin_file_call", AsyncMock(side_effect=asyncio.CancelledError)), \
+                self.assertRaises(asyncio.CancelledError):
+            await server.rewind_session("chat", self.request("third"))
+
+        self.assertEqual(self.cached_goal(), (None, None))
+
     async def test_a_retried_turn_is_rewound_to_the_root_of_its_first_start(self) -> None:
         roots = self.conversation("Earlier question", "Second question", "Third question")
         self.started = {"first": {"cursor_root_blob_id": ""}, "second": {"cursor_root_blob_id": roots[4]},
