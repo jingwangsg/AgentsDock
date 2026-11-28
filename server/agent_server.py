@@ -88132,11 +88132,13 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                     for kind, data in turn.update(params.get("update") or {}):
                         if on_step is None or kind not in ("tool_started", "tool_finished"):
                             continue
-                        if kind == "tool_started" and len(turn.parts) > reported:
-                            # The text before a tool is an interim message.
+                        if kind == "tool_started":
+                            # The text items before a tool are interim messages; a thought can split them.
+                            for number, part in enumerate(turn.parts[reported:], start=reported + 1):
+                                if part.strip():
+                                    await on_step({"id": f"text-{number}", "kind": "message", "status": "completed",
+                                                   "title": part.strip()[:2000]})
                             reported = len(turn.parts)
-                            await on_step({"id": f"text-{reported}", "kind": "message", "status": "completed",
-                                           "title": turn.parts[-1].strip()[:2000]})
                         tool = data["tool"]
                         step = {"id": data["tool_id"], "title": str(tool.get("title") or tool.get("name") or "")[:2000],
                                 "kind": {"execute": "command", "edit": "file_change", "delete": "file_change", "move": "file_change",

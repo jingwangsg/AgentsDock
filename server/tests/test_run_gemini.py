@@ -128,6 +128,15 @@ def prompt(rid, sid, text):
         # within a second of its baseline (5 of 60 tries, none with another size or after 1.1 s).
         Path("notes.txt").write_text("new content\n")
         update(sid, sessionUpdate="tool_call_update", toolCallId="call_e", status="completed", rawOutput="Wrote notes.txt")
+    if mode == "split-texts":
+        # A blank item, then two items that a thought splits, all before one tool.
+        for kind, text in (("agent_message_chunk", "\n"), ("agent_thought_chunk", "Plan"), ("agent_message_chunk", "First."),
+                           ("agent_thought_chunk", "More"), ("agent_message_chunk", "Second.")):
+            update(sid, sessionUpdate=kind, content={"type": "text", "text": text})
+        update(sid, sessionUpdate="tool_call", toolCallId="call_3", name="run_command", kind="execute",
+               status="in_progress", rawInput={"CommandLine": "true"})
+        update(sid, sessionUpdate="tool_call_update", toolCallId="call_3", status="completed", rawOutput={"output": "", "exit_code": 0})
+        reply = "Third."
     if mode == "think-wait":
         update(sid, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "Pondering"})
         cancelled.wait(10)
@@ -932,6 +941,12 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
             {"id": "text-1", "kind": "message", "status": "completed", "title": "First."},
             {"id": "call_2", "kind": "command", "status": "running", "title": "run_command"},
             {"id": "call_2", "kind": "command", "status": "completed", "title": "run_command"}])
+        # Every text item before a tool is a step, also where a thought split them; a blank one is none.
+        steps.clear()
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            await server.AntigravitySideChat(self.sid).ask("split-texts", history=[], on_step=on_step)
+        self.assertEqual([(step["kind"], step["title"]) for step in steps if step["kind"] == "message"], [
+            ("message", "First."), ("message", "Second.")])
 
     async def test_a_side_run_resumes_the_conversation_in_the_workspace_its_turns_gave_the_cli(self):
         # Under another path of the workspace the CLI does not find the conversation; on macOS /tmp is one.
