@@ -2117,6 +2117,9 @@ CURSOR_PROVIDER_RETRY_WAITS_SECONDS = (30, 60, 120, 240, 300, 300, 300, 300)
 # user message in a new turn after the failed one. That is not used here: the request was for a wait and for
 # the turn not to end.
 CURSOR_PROVIDER_RETRY_PROMPT = "go on"
+# The output recorded for a tool call that was open when its turn was stopped. The subagent snapshot reads it
+# to tell a stopped `task` call from a failed one.
+CURSOR_TOOL_STOPPED_OUTPUT = "Cursor tool stopped before completion."
 
 MAX_PROVIDER_RUNTIME_CONTEXT_CHARS = 32 * 1024
 MAX_PROVIDER_RUNTIME_CONTEXT_BYTES = 32 * 1024
@@ -5849,6 +5852,9 @@ FORK_INTERNAL_RUN_LOCKS: dict[str, threading.Lock] = {}
 CLAUDE_SUBAGENT_FOLD_CACHE_MAX = 128
 CLAUDE_SUBAGENT_FOLD_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 CLAUDE_SUBAGENT_FOLD_LOCKS: dict[str, threading.Lock] = {}
+CURSOR_SUBAGENT_FOLD_CACHE_MAX = 128
+CURSOR_SUBAGENT_FOLD_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+CURSOR_SUBAGENT_FOLD_LOCKS: dict[str, threading.Lock] = {}
 VISIBLE_COUNT_CACHE_MAX = 128
 VISIBLE_COUNT_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 VISIBLE_COUNT_LOCKS: dict[str, threading.Lock] = {}
@@ -33187,6 +33193,9 @@ def build_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str, Any]:
         for state in claude.get("subagents") or []:
             key = f"{str(state.get('backend') or BACKEND_CLAUDE)}:{state.get('subagent_id')}"
             merged[key] = dict(state)
+    if str(session.get("backend") or "") == BACKEND_CURSOR:
+        for state in build_cursor_subagent_snapshot(session_id, SUBAGENT_SNAPSHOT_STATE_LIMIT)["subagents"]:
+            merged[f"{BACKEND_CURSOR}:{state['subagent_id']}"] = state
     with CODEX_SUBAGENT_INDEX_LOCK:
         codex_states = [dict(state) for state in CODEX_SUBAGENT_STATE.values()]
     for state in codex_states:
@@ -34131,6 +34140,222 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
         "active_count": sum(state["status"] in active_statuses for state in retained),
         "latest_seq": latest_seq,
     }
+
+
+def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str, Any]:
+    """Fold a Cursor chat's `task` tool calls into the snapshot shape of build_claude_subagent_snapshot.
+
+    The CLI's stream names a sub-agent when its `task` call starts and when it returns, and nothing in between
+    (verified with 2026.11.22). Its steps are read from the transcript the CLI keeps for it: one log entry per
+    finished tool call, as the tool's name with its description, path or pattern, and the sub-agent's final
+    message as the summary. Prompts, commands, tool output and the sub-agent's other text are not copied.
+    """
+    with CURSOR_SUBAGENT_FOLD_LOCKS.setdefault(session_id, threading.Lock()):
+        limit = max(1, min(int(limit or 64), SUBAGENT_SNAPSHOT_STATE_LIMIT))
+        try:
+            source = events_path(session_id).open("rb")
+        except OSError:
+            source = None
+        # Resume the fold where the last one stopped, re-reading only what was appended.
+        cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
+        if cached is None or source is None or not transcript_offset_is_current(source, cached):
+            cached = {"states": OrderedDict(), "run_cwds": {}, "stores": {}, "latest_seq": 0, "offset": 0}
+        states: OrderedDict[str, dict[str, Any]] = cached["states"]
+        # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
+        run_cwds: dict[str, str] = cached["run_cwds"]
+        latest_seq: int = cached["latest_seq"]
+        offset: int = cached["offset"]
+
+        def end(state: dict[str, Any], event: dict[str, Any], status: str, note: str) -> None:
+            state.update(status=status, end_note=note, updated_at=str(event.get("ts") or state["updated_at"]),
+                         seq=max(int(state["seq"]), int(event.get("seq") or 0)))
+
+        if source is not None:
+            with source:
+                source.seek(offset)
+                for raw_line in source:
+                    line = raw_line.decode("utf-8", "ignore")
+                    try:
+                        event = json.loads(line) if line.strip() else None
+                    except Exception:
+                        if not raw_line.endswith(b"\n"):
+                            # A row still being written; fold it once it is complete.
+                            break
+                        event = None
+                    offset += len(raw_line)
+                    if event is None:
+                        continue
+                    latest_seq = max(latest_seq, int(event.get("seq") or 0))
+                    event_type = str(event.get("type") or "")
+                    run_id = str(event.get("run_id") or "")
+
+                    if event_type == "process_started" and event.get("backend") == BACKEND_CURSOR:
+                        run_cwds[run_id] = str(event.get("cwd") or "")
+                    elif event_type == "tool_started" and run_id in run_cwds:
+                        tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
+                        if tool.get("name") != "task":
+                            continue
+                        tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+                        name = compact_subagent_text(tool_input.get("description")) or "Cursor subagent"
+                        states[f"{run_id}\x00{tool.get('id')}"] = {
+                            "call_id": str(tool.get("id") or ""), "run_id": run_id, "name": name, "kind": "agent",
+                            "status": "running", "background": False, "end_note": "", "summary": "",
+                            "started_at": str(event.get("ts") or ""), "updated_at": str(event.get("ts") or ""),
+                            "seq": int(event.get("seq") or 0),
+                            "log": [{"ts": str(event.get("ts") or ""), "text": f"Starting {name}"}],
+                            "cwd": run_cwds[run_id],
+                            # A call that resumes a sub-agent names it; any other call's sub-agent is found by the call.
+                            "resume": str(tool_input.get("resume") or ""),
+                            "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False,
+                        }
+                        while len(states) > SUBAGENT_SNAPSHOT_STATE_LIMIT:
+                            states.pop(next(
+                                (key for key, state in states.items() if state["status"] != "running"),
+                                next(iter(states)),
+                            ))
+                    elif event_type == "tool_finished":
+                        state = states.get(f"{run_id}\x00{event.get('tool_id')}")
+                        exit_code = event.get("exit_code")
+                        # No exit code: the CLI reported an intermediate status of a call that is still open.
+                        if state is None or state["status"] != "running" or exit_code is None:
+                            continue
+                        try:
+                            receipt = json.loads(str(event.get("output") or ""))
+                        except ValueError:
+                            receipt = None
+                        if exit_code == 0 and isinstance(receipt, dict) and receipt.get("isBackground") is True:
+                            # A sub-agent started with run_in_background: the call returns at once, and the CLI
+                            # keeps the turn open until the sub-agent has ended.
+                            state["background"] = True
+                            state["seq"] = max(int(state["seq"]), int(event.get("seq") or 0))
+                        elif exit_code == 0:
+                            end(state, event, "completed", "Subagent completed")
+                        elif event.get("output") == CURSOR_TOOL_STOPPED_OUTPUT:
+                            end(state, event, "stopped", "Parent turn stopped")
+                        else:
+                            end(state, event, "failed", "Subagent failed")
+                    elif event_type in {"turn_finished", "turn_stopped", "error"}:
+                        # A sub-agent runs inside the turn's CLI process, so none outlives the turn.
+                        if event_type == "turn_stopped" or event.get("stopped") is True:
+                            status, note = "stopped", "Parent turn stopped"
+                        elif event_type == "error" or event.get("exit_code") not in (None, 0):
+                            status, note = "failed", "Parent turn ended with an error"
+                        else:
+                            status, note = "completed", "Parent turn completed"
+                        for state in states.values():
+                            if state["run_id"] == run_id and state["status"] == "running":
+                                end(state, event, status, note)
+                        if event_type != "error":
+                            run_cwds.pop(run_id, None)
+                CURSOR_SUBAGENT_FOLD_CACHE[session_id] = {
+                    **transcript_fingerprint(source, offset), "offset": offset, "states": states,
+                    "run_cwds": run_cwds, "stores": cached["stores"], "latest_seq": latest_seq,
+                }
+            CURSOR_SUBAGENT_FOLD_CACHE.move_to_end(session_id)
+            while len(CURSOR_SUBAGENT_FOLD_CACHE) > CURSOR_SUBAGENT_FOLD_CACHE_MAX:
+                stale_session_id, _ = CURSOR_SUBAGENT_FOLD_CACHE.popitem(last=False)
+                CURSOR_SUBAGENT_FOLD_LOCKS.pop(stale_session_id, None)
+
+        retained = sorted(states.values(), key=lambda state: (state["status"] != "running", -int(state["seq"])))
+        selected = retained[:limit]
+        for state in selected:
+            # A sub-agent that has ended is read once more, for the rows written since the last read.
+            if state["transcript_read"]:
+                continue
+            state["transcript_read"] = state["status"] != "running"
+            if state["transcript"] is None:
+                found = cursor_history.subagent_transcript(
+                    state["cwd"], cached["stores"], tool_call_id=state["call_id"], agent_id=state["resume"],
+                )
+                if found is None:
+                    continue
+                store, state["transcript"] = found
+                state["agent_id"] = str(store["id"])
+                state["kind"] = compact_subagent_text(store.get("type_name")) or state["kind"]
+            try:
+                with state["transcript"].open("rb") as rows:
+                    rows.seek(state["transcript_offset"])
+                    appended = rows.read()
+                    # The rows carry no time: each is given the time the transcript was last written before this read.
+                    written_at = iso_from_timestamp(os.fstat(rows.fileno()).st_mtime)
+            except OSError:
+                continue
+            for raw_row in appended.splitlines(keepends=True):
+                if not raw_row.endswith(b"\n"):
+                    break
+                state["transcript_offset"] += len(raw_row)
+                try:
+                    row = json.loads(raw_row)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
+                    # A background sub-agent's `task` call returned when it started, so its end is read here. A
+                    # resumed one is left to the turn's end: its transcript also holds the ends of its earlier runs.
+                    succeeded = row.get("status") == "success"
+                    state.update(status="completed" if succeeded else "failed", updated_at=written_at,
+                                 end_note="Subagent completed" if succeeded else "Subagent failed")
+                    state["transcript_read"] = True
+                message = row.get("message") if isinstance(row.get("message"), dict) else {}
+                blocks = [
+                    block for block in (message.get("content") if isinstance(message.get("content"), list) else [])
+                    if isinstance(block, dict)
+                ] if row.get("role") == "assistant" else []
+                steps = []
+                for block in blocks:
+                    if block.get("type") != "tool_use":
+                        continue
+                    tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    target = next((
+                        value for key in ("description", "pattern", "glob_pattern", "path", "toolName")
+                        if isinstance(value := tool_input.get(key), str) and value.strip()
+                    ), "")
+                    tool_name = compact_subagent_text(block.get("name")) or "tool"
+                    steps.append(compact_subagent_text(
+                        f"{tool_name}: {target.removeprefix(os.path.join(state['cwd'], ''))}" if target else f"Using {tool_name}"
+                    ))
+                answer = compact_subagent_text(
+                    "".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text")
+                )
+                if answer and not steps:
+                    # A message without a tool call ends the sub-agent's turn: its answer to the parent.
+                    state["summary"] = answer
+                for text in steps:
+                    if state["log"][-1]["text"] != text:
+                        state["log"].append({"ts": written_at, "text": text})
+                        del state["log"][:-SUBAGENT_SNAPSHOT_LOG_LIMIT]
+                        if state["status"] == "running":
+                            state["updated_at"] = written_at
+        projected = [{
+            "seq": int(state["seq"]),
+            "id": f"subagent:{session_id}:{state['run_id']}:{state['call_id']}",
+            "session_id": session_id,
+            "run_id": state["run_id"],
+            "backend": BACKEND_CURSOR,
+            "type": "subagent_state",
+            "ts": state["updated_at"],
+            "subagent_id": state["call_id"],
+            "subagent_tool_id": state["call_id"],
+            "subagent_name": state["name"],
+            "subagent_kind": state["kind"],
+            "subagent_status": state["status"],
+            "subagent_activity": state["end_note"] or state["log"][-1]["text"],
+            "subagent_summary": state["summary"] or None,
+            "subagent_started_at": state["started_at"],
+            "subagent_provider_ref": state["agent_id"] or None,
+            # The end of the sub-agent is the last entry, after the steps read from its transcript.
+            "subagent_log": [
+                *state["log"], *([{"ts": state["updated_at"], "text": state["end_note"]}] if state["end_note"] else []),
+            ][-SUBAGENT_SNAPSHOT_LOG_LIMIT:],
+        } for state in selected]
+        return {
+            "session_id": session_id,
+            "subagents": projected,
+            "count": len(retained),
+            "active_count": sum(state["status"] == "running" for state in retained),
+            "latest_seq": latest_seq,
+        }
 
 
 TIMELINE_INDEX_HIDDEN_TYPES = {
@@ -71436,7 +71661,7 @@ async def _run_cursor_process_impl(
         outstanding_tools = list(tool_calls.items())
         if outstanding_tools:
             unfinished_reason = (
-                "Cursor tool stopped before completion."
+                CURSOR_TOOL_STOPPED_OUTPUT
                 if stopped
                 else "Cursor tool did not emit a completion event."
             )

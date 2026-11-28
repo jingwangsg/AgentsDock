@@ -4642,6 +4642,60 @@ describe('timeline pin state', () => {
       expect(container.querySelector('.subagent-rows')).toBeNull()
       expect(container.querySelector('.run-activity-summary')).not.toHaveTextContent('subagent')
     })
+
+    it('names a Cursor chat\'s running task sub-agents in the live strip and shows their answers once the turn ends', () => {
+      const cursor = { id: 'chat-1', title: 'Chat', backend: 'cursor' as const }
+      const thought: Event = { ...commentary, backend: 'cursor', phase: undefined, text: 'Splitting the scan.' }
+      const task = (seq: number, id: string, description: string): Event => ({
+        id: `task-${id}`, seq, session_id: 'chat-1', run_id: 'run-1', type: 'tool_started', ts: `2026-07-10T14:29:0${seq}Z`,
+        tool: { id, name: 'task', input: { description, prompt: 'Scan it.' } }
+      })
+      const state = (seq: number, id: string, name: string, status: string, fields: Partial<Event> = {}): Event => ({
+        ...subagent(seq, id, name, status, fields), id: `subagent:chat-1:run-1:${id}`, backend: 'cursor',
+        subagent_tool_id: id, subagent_kind: 'generalPurpose'
+      })
+      const seedCursor = (events: Event[]) => useAppStore.setState({
+        sessions: [cursor],
+        snapshots: { 'chat-1': { session: cursor, events, queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: events.length, filesTotal: 0, cachedAt: 1 } }
+      })
+      const calls = [thought, task(2, 'call-a', 'Scan the server'), task(3, 'call-b', 'Scan the clients')]
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-07-10T14:30:00Z'))
+      try {
+        // The first sub-agent has a server state with its latest step; the second is known from its tool call alone.
+        seedCursor([...calls, state(2, 'call-a', 'Scan the server', 'running', { subagent_activity: 'Read: server/routes.py' })])
+        const { container } = render(row({ ...live, events: [thought] }))
+        expect(container.querySelector('.run-activity-summary'))
+          .toHaveTextContent('Working for 1m 0s · 2 subagents running (Scan the server, Scan the clients)')
+        const rows = container.querySelectorAll('.subagent-row')
+        expect(rows).toHaveLength(2)
+        expect(rows[0].querySelector('.activity-ring')).not.toBeNull()
+        expect(within(rows[0] as HTMLElement).getByText('generalPurpose')).toBeInTheDocument()
+        expect(within(rows[0] as HTMLElement).getByText('Read: server/routes.py')).toBeInTheDocument()
+        expect(rows[0].querySelector('.subagent-row-elapsed')).toHaveTextContent('58s')
+        expect(within(rows[1] as HTMLElement).getByText('Starting Scan the clients')).toBeInTheDocument()
+        expect(rows[1].querySelector('.subagent-row-elapsed')).toHaveTextContent('57s')
+      } finally {
+        cleanup()
+        vi.useRealTimers()
+      }
+
+      seedCursor([
+        ...calls,
+        state(4, 'call-a', 'Scan the server', 'completed', {
+          subagent_summary: 'Found two routes.', subagent_activity: 'Subagent completed', subagent_started_at: '2026-07-10T14:29:02Z'
+        }),
+        state(5, 'call-b', 'Scan the clients', 'stopped', { subagent_activity: 'Parent turn stopped' })
+      ])
+      const { container } = render(row({ ...finished, events: [thought] }))
+      fireEvent.click(screen.getByRole('button', { name: '2 subagents · 1 completed · 1 stopped' }))
+      const rows = container.querySelectorAll('.subagent-row')
+      expect(rows[0]).toHaveClass('completed')
+      expect(within(rows[0] as HTMLElement).getByText('Found two routes.')).toBeInTheDocument()
+      expect(rows[0].querySelector('.subagent-row-elapsed')).toHaveTextContent('28s')
+      expect(rows[1]).toHaveClass('stopped')
+      expect(within(rows[1] as HTMLElement).getByText('Parent turn stopped')).toBeInTheDocument()
+    })
   })
 })
 

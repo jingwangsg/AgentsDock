@@ -665,4 +665,75 @@ describe('subagentsFromEvents', () => {
     expect(subagentDisplayName(agent)).toBe('Investigate read-only files')
     expect(subagentDetailText(agent)).toBe('Leibniz the 2nd')
   })
+
+  describe('Cursor task sub-agents', () => {
+    const task = (seq: number, id: string, description: string): Event => event(seq, 'tool_started', {
+      tool: { id, name: 'task', input: { description, prompt: 'Scan it.', subagentType: { unspecified: {} } } }
+    })
+    const returned = (seq: number, id: string, exitCode: number | null, output = '{"conversationSteps":[],"isBackground":false}'): Event => (
+      event(seq, 'tool_finished', { tool_id: id, tool: { id, name: 'task' }, exit_code: exitCode, output })
+    )
+    const state = (seq: number, id: string, status: string, patch: Partial<Event> = {}): Event => event(seq, 'subagent_state', {
+      id: `subagent:chat-1:run-1:${id}`, backend: 'cursor', subagent_id: id, subagent_tool_id: id,
+      subagent_status: status, subagent_kind: 'generalPurpose', ...patch
+    })
+    const statuses = (events: Event[]) => Object.fromEntries(
+      subagentsFromEvents(events, 'cursor').map(agent => [subagentDisplayName(agent), agent.status])
+    )
+
+    it('shows each task call as a sub-agent from the tool events alone, as an older server leaves them', () => {
+      const events = [
+        event(1, 'turn_started', { backend: 'cursor' }),
+        task(2, 'call-a', 'Scan the server'), task(3, 'call-b', 'Scan the clients'), task(4, 'call-c', 'Scan the docs'),
+        task(5, 'call-d', 'Scan in the background'),
+        returned(6, 'call-a', 0), returned(7, 'call-b', 1, 'Cursor tool did not emit a completion event.'),
+        // An intermediate status has no exit code, and a background start returns at once: both still run.
+        returned(8, 'call-c', null, 'Cursor reports that the underlying task is still running.'),
+        returned(9, 'call-d', 0, '{"conversationSteps":[],"agentId":"agent-d","isBackground":true}')
+      ]
+      const agents = subagentsFromEvents(events, 'cursor')
+      expect(agents.map(agent => [agent.backend, agent.runId, agent.kind])).toEqual(Array(4).fill(['cursor', 'run-1', 'agent']))
+      expect(statuses(events)).toEqual({
+        'Scan the server': 'completed', 'Scan the clients': 'failed', 'Scan the docs': 'starting', 'Scan in the background': 'running'
+      })
+      expect(agents.find(agent => agent.id === 'call-a')).toMatchObject({ startedAt: '2026-07-12T10:00:02Z', updatedAt: '2026-07-12T10:00:06Z', latestActivity: 'Subagent completed' })
+      // The sub-agents run inside the turn's CLI process: none outlives the turn, a background one included.
+      expect(statuses([...events, event(10, 'turn_finished', { backend: 'cursor', exit_code: 0 })]))
+        .toMatchObject({ 'Scan the docs': 'completed', 'Scan in the background': 'completed' })
+      expect(statuses([...events, event(10, 'turn_finished', { backend: 'cursor', exit_code: 143, stopped: true })]))
+        .toMatchObject({ 'Scan the server': 'completed', 'Scan the docs': 'stopped', 'Scan in the background': 'stopped' })
+      // The same tool in a chat of another backend is not a sub-agent.
+      expect(subagentsFromEvents(events.slice(1), 'claude')).toEqual([])
+    })
+
+    it('takes the steps and the answer from the server state and applies a chat event that is newer than it', () => {
+      const running = state(2, 'call-a', 'running', {
+        subagent_name: 'Scan the server', subagent_activity: 'Read: server/routes.py', subagent_provider_ref: 'agent-a',
+        subagent_started_at: '2026-07-12T10:00:02Z',
+        subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Starting Scan the server' }, { ts: '2026-07-12T10:00:04Z', text: 'Read: server/routes.py' }]
+      })
+      const live = [event(1, 'turn_started', { backend: 'cursor' }), task(2, 'call-a', 'Scan the server'), running]
+      const [agent, ...others] = subagentsFromEvents(live, 'cursor')
+      expect(others).toEqual([])
+      expect(agent).toMatchObject({
+        id: 'call-a', backend: 'cursor', status: 'running', kind: 'generalPurpose', providerRef: 'agent-a',
+        latestActivity: 'Read: server/routes.py', seq: 2
+      })
+      expect(agent.log.map(entry => entry.text)).toEqual(['Starting Scan the server', 'Read: server/routes.py'])
+
+      // The call returned and the turn ended after the last snapshot: the chat's own events end the sub-agent.
+      expect(statuses([...live, returned(5, 'call-a', 0)])).toEqual({ 'Scan the server': 'completed' })
+      expect(statuses([...live, event(5, 'turn_finished', { backend: 'cursor', stopped: true })])).toEqual({ 'Scan the server': 'stopped' })
+
+      // A state as new as the event is the server's reading of that event, in either order of arrival.
+      const stopped = state(5, 'call-a', 'stopped', { subagent_name: 'Scan the server', subagent_activity: 'Parent turn stopped', subagent_summary: null })
+      const open = returned(5, 'call-a', 1, 'Cursor tool stopped before completion.')
+      for (const events of [[...live, open, stopped], [...live, stopped, open]]) {
+        expect(statuses(events)).toEqual({ 'Scan the server': 'stopped' })
+      }
+      const answered = state(5, 'call-a', 'completed', { subagent_name: 'Scan the server', subagent_activity: 'Subagent completed', subagent_summary: 'Found two routes.' })
+      const [done] = subagentsFromEvents([...live, answered, returned(5, 'call-a', 0)], 'cursor')
+      expect(done).toMatchObject({ status: 'completed', summary: 'Found two routes.', updatedAt: '2026-07-12T10:00:05Z' })
+    })
+  })
 })

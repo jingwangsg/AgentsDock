@@ -26,8 +26,8 @@ test('streamed subagent_state feeds the slice, never the timeline, and a rewind 
   assert.match(store, /^  'subagent_state',$/m, 'still a timeline-internal type')
   assert.match(store, /if \(event\.type === 'subagent_state'\) set\(state => \(\{ subagentsBySession: withSubagentStates\(state\.subagentsBySession, sessionId, \[event\]\) \}\)\)/)
   assert.match(store, /if \(event\.type === 'history_rewound'\) \{[\s\S]*?delete subagentsBySession\[sessionId\][\s\S]*?void get\(\)\.refreshSubagents\(sessionId\)/)
-  // Latest record per id wins; an equal or older seq keeps the existing object.
-  assert.match(store, /if \(existing && existing\.seq >= event\.seq\) continue/)
+  // Latest record per id wins; an older seq, or an equal seq with the same activity, keeps the existing object.
+  assert.match(store, /if \(existing && \(existing\.seq > event\.seq \|\| existing\.seq === event\.seq && existing\.subagent_activity === event\.subagent_activity\)\) continue/)
 })
 
 test('the snapshot is fetched on open and turn end, and polled every 5 s while a child of the open chat runs', () => {

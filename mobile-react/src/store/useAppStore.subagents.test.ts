@@ -263,6 +263,39 @@ try {
   polls()[0].tick()
   await flush()
   assert.equal(polls().length, 0, 'and the poll ends with it')
+
+  // A Cursor sub-agent: its `task` tool starts the poll, each step the server read from the CLI's transcript arrives
+  // at the seq of the last chat event, and the sub-agent ends with its call.
+  useAppStore.setState(state => ({ snapshots: { ...state.snapshots, [sessionB.id]: { ...state.snapshots[sessionB.id]!, session: { ...sessionB, backend: 'cursor' } } } }))
+  const cursorEvent = (seq: number, type: string, extra: Partial<Event> = {}): Event => ({ ...event(seq, type, { run_id: 'run-c', ...extra }), session_id: sessionB.id })
+  const cursorState = (seq: number, status: string, activity: string, extra: Partial<Event> = {}): Event => cursorEvent(seq, 'subagent_state', {
+    backend: 'cursor', subagent_id: 'call-a', subagent_tool_id: 'call-a', subagent_status: status, subagent_activity: activity, ...extra,
+  })
+  liveB(cursorEvent(12, 'turn_started', { backend: 'cursor' }))
+  assert.equal(polls().length, 0)
+  liveB(cursorEvent(13, 'tool_started', { tool_id: 'call-a', tool: { id: 'call-a', name: 'task', input: { description: 'Scan the server' } } }))
+  assert.equal(polls().length, 1, 'a Cursor task tool starts the poll')
+  subagentRecords = [cursorState(13, 'running', 'Starting Scan the server')]
+  polls()[0].tick()
+  await flush()
+  subagentRecords = [cursorState(13, 'running', 'Read: server/routes.py')]
+  polls()[0].tick()
+  await flush()
+  let cursorSlice = useAppStore.getState().subagentsBySession[sessionB.id]
+  assert.equal(cursorSlice?.['call-a']?.subagent_activity, 'Read: server/routes.py', 'a step at the same seq replaces the earlier one')
+  polls()[0].tick()
+  await flush()
+  assert.equal(useAppStore.getState().subagentsBySession[sessionB.id], cursorSlice, 'the same record again leaves the slice reference untouched')
+  // The call returns while the last state still says running: the tool event ends the sub-agent, and the closing
+  // fetch brings its answer.
+  subagentRecords = [cursorState(14, 'completed', 'Subagent completed', { subagent_summary: 'Found two routes.' })]
+  const callsBeforeReturn = subagentCalls.length
+  liveB(cursorEvent(14, 'tool_finished', { tool_id: 'call-a', tool: { id: 'call-a', name: 'task' }, exit_code: 0, output: '{"conversationSteps":[],"isBackground":false}' }))
+  await flush()
+  assert.equal(polls().length, 0, 'the poll stops when the task call has returned')
+  assert.equal(subagentCalls.length, callsBeforeReturn + 1, 'with one closing fetch')
+  cursorSlice = useAppStore.getState().subagentsBySession[sessionB.id]
+  assert.equal(cursorSlice?.['call-a']?.subagent_summary, 'Found two routes.')
 } finally {
   globalThis.setInterval = originalSetInterval
   globalThis.clearInterval = originalClearInterval

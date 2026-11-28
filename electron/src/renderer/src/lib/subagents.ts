@@ -3,6 +3,7 @@ import { getLocale, t } from '@shared/i18n'
 import { timelineStatusLabel } from './timeline-labels'
 
 export type SubagentStatus = 'starting' | 'running' | 'completed' | 'failed' | 'stopped' | 'killed' | 'tracking_lost'
+export type SubagentBackend = 'claude' | 'codex' | 'cursor'
 
 export interface SubagentLogEntry {
   ts: string
@@ -15,7 +16,7 @@ export interface SubagentActivity {
   runId: string
   /** Sequence of the first event that showed this child. */
   seq: number
-  backend: 'claude' | 'codex'
+  backend: SubagentBackend
   name: string
   title?: string | null
   nickname?: string
@@ -46,17 +47,21 @@ const CODEX_COORDINATION_OPERATIONS = new Set([
   'closeagent'
 ])
 const LOG_LIMIT = 80
+const DEFAULT_NAMES: Record<SubagentBackend, string> = { claude: 'Claude subagent', codex: 'Codex subagent', cursor: 'Cursor subagent' }
 
-export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | 'codex'): SubagentActivity[] {
+export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBackend): SubagentActivity[] {
   const agents = new Map<string, SubagentActivity>()
   const taskKeys = new Map<string, string>()
   const toolKeys = new Map<string, string>()
   // One CLI session per Claude chat: a task id names the same task in every run. A background
   // agent launched in one run finishes in whichever run is open then, so its frames look up by id.
   const claudeTaskKeys = new Map<string, string>()
-  const runBackends = new Map<string, 'claude' | 'codex'>()
+  const runBackends = new Map<string, SubagentBackend>()
   const unsupportedRuns = new Set<string>()
   const authoritativeKeys = new Set<string>()
+  // A Cursor sub-agent's server state is folded from the chat's own tool and turn events, and it arrives with the
+  // 5 s snapshot poll. So a chat event newer than the latest state received (its seq, by agent key) is applied.
+  const cursorStateSeqs = new Map<string, number>()
   const agentStartSeqs = new Map<string, number>()
 
   const ensure = (key: string, seed: Omit<SubagentActivity, 'key' | 'log' | 'seq'>): SubagentActivity => {
@@ -102,12 +107,12 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
 
   for (const event of orderedEvents) {
     const runId = String(event.run_id || '')
-    if (event.backend && event.backend !== 'claude' && event.backend !== 'codex') {
+    if (event.backend && event.backend !== 'claude' && event.backend !== 'codex' && event.backend !== 'cursor') {
       if (runId) unsupportedRuns.add(runId)
       continue
     }
     if (unsupportedRuns.has(runId)) continue
-    const eventBackend = event.backend === 'claude' || event.backend === 'codex' ? event.backend : undefined
+    const eventBackend = event.backend === 'claude' || event.backend === 'codex' || event.backend === 'cursor' ? event.backend : undefined
     if (runId && eventBackend) runBackends.set(runId, eventBackend)
     const backend = eventBackend || runBackends.get(runId) || ownerBackend || 'codex'
     const tool = event.tool || undefined
@@ -128,12 +133,13 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
       && CODEX_COORDINATION_OPERATIONS.has(normalizedAgentOperation)
     )
     const isClaudeAgentTool = toolName === 'agent' && backend === 'claude' && !isCoordinationOnlyAgent
+    const isCursorTaskTool = toolName === 'task' && backend === 'cursor'
 
     if (event.type === 'subagent_state' && event.subagent_id) {
       const childId = String(event.subagent_id)
       const projectedToolId = String(event.subagent_tool_id || '')
       const identity = subagentEventIdentity(event)
-      const key = backend === 'claude' ? `${backend}:${runId}:subagent:${childId}` : `${backend}:subagent:${childId}`
+      const key = backend === 'codex' ? `${backend}:subagent:${childId}` : `${backend}:${runId}:subagent:${childId}`
       const existingKey = (
         taskKeys.get(taskAlias(backend, childId, runId))
         || (projectedToolId ? toolKeys.get(toolAlias(backend, runId, projectedToolId)) : undefined)
@@ -176,13 +182,14 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
       agent.providerRef = event.subagent_provider_ref || agent.providerRef
       if (event.subagent_log?.length) agent.log = event.subagent_log.slice(-LOG_LIMIT)
       authoritativeKeys.add(key)
+      if (backend === 'cursor') cursorStateSeqs.set(key, event.seq)
       agentStartSeqs.set(key, Math.min(agentStartSeqs.get(key) ?? event.seq, event.seq))
       taskKeys.set(taskAlias(backend, childId, runId), key)
       if (projectedToolId) toolKeys.set(toolAlias(backend, runId, projectedToolId), key)
       note(agent, event.ts, event.subagent_activity)
     }
 
-    if (event.type === 'tool_started' && (isClaudeAgentTool || isLegacyCodexSpawn)) {
+    if (event.type === 'tool_started' && (isClaudeAgentTool || isLegacyCodexSpawn || isCursorTaskTool)) {
       const id = String(tool?.id || toolId || event.id)
       const alias = toolAlias(backend, runId, id)
       const key = toolKeys.get(alias) || `${backend}:${runId}:${id}`
@@ -191,9 +198,9 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
         id,
         runId,
         backend,
-        name: task || (backend === 'claude' ? 'Claude subagent' : 'Codex subagent'),
+        name: task || DEFAULT_NAMES[backend],
         task: task || undefined,
-        kind: backend === 'claude' ? String(input.subagent_type || 'agent') : 'collaborator',
+        kind: backend === 'codex' ? 'collaborator' : String(input.subagent_type || 'agent'),
         status: 'starting',
         startedAt: event.ts,
         updatedAt: event.ts
@@ -223,6 +230,22 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
       if (!agentStartSeqs.has(agent.key)) agentStartSeqs.set(agent.key, event.seq)
       toolKeys.set(alias, key)
       if (!authoritativeKeys.has(agent.key)) note(agent, event.ts, t('timeline.subagent.starting', { name: agent.name }))
+    }
+
+    if (event.type === 'tool_finished' && isCursorTaskTool) {
+      const agent = agents.get(toolKeys.get(toolAlias(backend, runId, String(event.tool_id || tool?.id || ''))) || '')
+      // No exit code: the CLI reported an intermediate status of a call that is still open.
+      if (agent && ACTIVE_STATUSES.has(agent.status) && event.exit_code != null && event.seq > (cursorStateSeqs.get(agent.key) ?? -1)) {
+        if (event.exit_code === 0 && parseRawEvent(event.output).isBackground === true) {
+          // Started with run_in_background: the call returns at once, and the sub-agent ends with its turn at the latest.
+          agent.background = true
+          agent.status = 'running'
+          note(agent, event.ts, t('timeline.subagent.runningInBackground'))
+        } else {
+          agent.status = event.exit_code === 0 ? 'completed' : 'failed'
+          note(agent, event.ts, t(event.exit_code === 0 ? 'timeline.subagent.completed' : 'timeline.subagent.failed'))
+        }
+      }
     }
 
     if (
@@ -310,15 +333,16 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
     if (event.type === 'turn_finished' || event.type === 'turn_stopped' || event.type === 'error') {
       for (const agent of agents.values()) {
         if (
-          agent.backend !== 'claude'
-          || authoritativeKeys.has(agent.key)
+          agent.backend === 'codex'
+          || (agent.backend === 'cursor' ? event.seq <= (cursorStateSeqs.get(agent.key) ?? -1) : authoritativeKeys.has(agent.key))
           || agent.runId !== runId
           || !ACTIVE_STATUSES.has(agent.status)
         ) continue
         const parentStopped = event.type === 'turn_stopped' || (event.type === 'turn_finished' && event.stopped === true)
         const parentFailed = event.type === 'error' || (event.exit_code != null && event.exit_code !== 0)
-        // A background agent outlives a turn that ended normally; only a stop or an error takes it down.
-        if (agent.background === true && !parentStopped && !parentFailed) continue
+        // A background Claude agent outlives a turn that ended normally; only a stop or an error takes it down.
+        // A Cursor sub-agent runs inside the turn's CLI process and ends with it.
+        if (agent.backend === 'claude' && agent.background === true && !parentStopped && !parentFailed) continue
         agent.status = parentStopped ? 'stopped' : parentFailed ? 'failed' : 'completed'
         note(agent, event.ts, t(agent.status === 'stopped' ? 'timeline.subagent.parentStopped' : agent.status === 'failed' ? 'timeline.subagent.parentFailed' : 'timeline.subagent.parentCompleted'))
       }
@@ -334,7 +358,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
 
 const EMPTY_SUBAGENTS: SubagentActivity[] = []
 const runViewCache = new WeakMap<Event[], {
-  backend: 'claude' | 'codex'
+  backend: SubagentBackend
   locale: string
   byRun: Map<string, SubagentActivity[]>
   segments: Map<string, SubagentActivity[]>
@@ -346,7 +370,7 @@ const runViewCache = new WeakMap<Event[], {
  * empty array; their selector output stays identical and they never re-render.
  */
 export function subagentsForRun(
-  events: Event[], ownerBackend: 'claude' | 'codex', runId: string,
+  events: Event[], ownerBackend: SubagentBackend, runId: string,
   segment: { afterSeq?: number; throughSeq?: number } = {},
 ): SubagentActivity[] {
   const locale = getLocale()
@@ -411,7 +435,7 @@ export function subagentDisplayName(agent: SubagentActivity): string {
     if (leaf && leaf !== agent.id) return readableSubagentTask(leaf)
   }
   if (agent.nickname) return agent.nickname
-  return cleanIdentityText(agent.name) || (agent.backend === 'claude' ? 'Claude subagent' : 'Codex subagent')
+  return cleanIdentityText(agent.name) || DEFAULT_NAMES[agent.backend]
 }
 
 function subagentTaskLabel(agent: SubagentActivity): string {
@@ -516,12 +540,12 @@ function applySubagentIdentity(agent: SubagentActivity, identity: SubagentIdenti
   if (identity.path) agent.path = identity.path
   if (identity.task) agent.task = identity.task
   agent.name = agent.nickname || agent.task || agent.path || cleanIdentityText(agent.name)
-    || (agent.backend === 'claude' ? 'Claude subagent' : 'Codex subagent')
+    || DEFAULT_NAMES[agent.backend]
 }
 
-function preferredIdentityName(identity: SubagentIdentity, backend: 'claude' | 'codex'): string {
+function preferredIdentityName(identity: SubagentIdentity, backend: SubagentBackend): string {
   return identity.nickname || identity.task || identity.path
-    || (backend === 'claude' ? 'Claude subagent' : 'Codex subagent')
+    || DEFAULT_NAMES[backend]
 }
 
 function parseProviderIdentity(output?: string | null): SubagentIdentity {
@@ -544,11 +568,11 @@ function asRecord(value: JsonValue | unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {}
 }
 
-function taskAlias(backend: 'claude' | 'codex', id: string, runId: string): string {
+function taskAlias(backend: SubagentBackend, id: string, runId: string): string {
   return backend === 'claude' ? `${backend}:${runId}:${id}` : `${backend}:${id}`
 }
 
-function toolAlias(backend: 'claude' | 'codex', runId: string, id: string): string {
+function toolAlias(backend: SubagentBackend, runId: string, id: string): string {
   return `${backend}:${runId}:${id}`
 }
 
@@ -560,7 +584,7 @@ function cleanIdentityText(value: unknown): string {
   const clean = compactText(value)
   if (
     !clean
-    || /^(?:Codex|Claude) subagent$/i.test(clean)
+    || /^(?:Codex|Claude|Cursor) subagent$/i.test(clean)
     || /^\[AgentsDock context\](?:\s|$)/i.test(clean)
   ) return ''
   return clean

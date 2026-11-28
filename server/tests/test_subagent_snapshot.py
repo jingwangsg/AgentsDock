@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 
 import agent_server
+import cursor_history
+from tests.test_cursor_local_import import CursorFixture
 
 
 class ClaudeSubagentSnapshotTests(unittest.IsolatedAsyncioTestCase):
@@ -542,6 +544,191 @@ class ClaudeSubagentSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(offload.await_args.args[0], agent_server.build_subagent_snapshot)
         self.assertEqual(offload.await_args.args[1:], (self.session_id, 12))
         self.assertEqual(raised.exception.status_code, 404)
+
+
+class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
+    """A Cursor chat's `task` tool calls, with each sub-agent's steps read from a store laid out as the CLI's."""
+
+    session_id = "cursor-chat"
+    parent_id = "parent-session"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(patch.object(agent_server, "STATE_DIR", self.root / "state"))
+        agent_server.CURSOR_SUBAGENT_FOLD_CACHE.clear()
+        self.addCleanup(agent_server.CURSOR_SUBAGENT_FOLD_CACHE.clear)
+        self.events: list[dict[str, object]] = []
+        self.add("process_started", backend="cursor", cwd=str(self.cwd))
+
+    def add(self, event_type: str, *, run_id: str = "run-1", **fields: object) -> None:
+        seq = len(self.events) + 1
+        self.events.append({
+            "seq": seq, "id": f"event-{seq}", "session_id": self.session_id, "run_id": run_id,
+            "type": event_type, "ts": f"2026-07-21T00:00:{seq:02d}Z", **fields,
+        })
+        path = agent_server.events_path(self.session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(event) + "\n" for event in self.events), encoding="utf-8")
+
+    def start_task(self, call_id: str, description: str, **tool_input: object) -> None:
+        self.add("tool_started", tool={"id": call_id, "name": "task", "input": {
+            "description": description, "prompt": "PROMPT_SECRET_DO_NOT_EXPOSE", **tool_input,
+        }})
+
+    def finish_task(self, call_id: str, output: object, exit_code: int | None = 0) -> None:
+        self.add("tool_finished", tool_id=call_id, tool={"id": call_id, "name": "task"},
+                 output=output if isinstance(output, str) else json.dumps(output, separators=(",", ":")), exit_code=exit_code)
+
+    def sub_agent(self, agent_id: str, call_id: str, rows: list[dict[str, object]]) -> Path:
+        self.fixture(agent_id, metadata={"subagentInfo": {
+            "parentAgentId": self.parent_id, "rootParentAgentId": self.parent_id,
+            "toolCallId": call_id, "typeName": "generalPurpose",
+        }})
+        transcript = (self.config / "projects" / cursor_history.project_slug(str(self.cwd)) / "agent-transcripts"
+                      / self.parent_id / "subagents" / f"{agent_id}.jsonl")
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return transcript
+
+    @staticmethod
+    def step(*tools: tuple[str, dict[str, object]], text: str = "") -> dict[str, object]:
+        return {"role": "assistant", "message": {"content": [
+            *([{"type": "text", "text": text}] if text else []),
+            *({"type": "tool_use", "name": name, "input": tool_input} for name, tool_input in tools),
+        ]}}
+
+    def states(self) -> dict[str, dict[str, object]]:
+        snapshot = agent_server.build_cursor_subagent_snapshot(self.session_id)
+        return {state["subagent_name"]: state for state in snapshot["subagents"]}
+
+    async def test_running_sub_agents_show_the_steps_the_cli_wrote_and_end_with_their_answer(self) -> None:
+        self.start_task("call-a", "Scan the server")
+        self.start_task("call-b", "Scan the clients")
+        transcript = self.sub_agent("agent-a", "call-a", [
+            {"role": "user", "message": {"content": [{"type": "text", "text": "PROMPT_SECRET_DO_NOT_EXPOSE"}]}},
+            self.step(
+                ("Shell", {"command": "COMMAND_SECRET_DO_NOT_EXPOSE", "description": "List the routes"}),
+                text="THOUGHT_SECRET_DO_NOT_EXPOSE",
+            ),
+        ])
+        with transcript.open("a") as rows:
+            # A row the CLI is still writing.
+            rows.write(json.dumps(self.step(("Read", {"path": str(self.cwd / "server" / "routes.py")})))[:40])
+
+        with patch.dict(agent_server.STORE.sessions, {
+            self.session_id: {"id": self.session_id, "backend": agent_server.BACKEND_CURSOR},
+        }, clear=True):
+            live = await agent_server.get_session_subagents(self.session_id, limit=64)
+
+        self.assertEqual((live["count"], live["active_count"]), (2, 2))
+        by_name = {state["subagent_name"]: state for state in live["subagents"]}
+        scan = by_name["Scan the server"]
+        self.assertEqual(scan["backend"], "cursor")
+        self.assertEqual(scan["subagent_status"], "running")
+        self.assertEqual(scan["subagent_kind"], "generalPurpose")
+        self.assertEqual(scan["subagent_provider_ref"], "agent-a")
+        self.assertEqual(scan["subagent_started_at"], "2026-07-21T00:00:02Z")
+        self.assertEqual(scan["subagent_activity"], "Shell: List the routes")
+        self.assertEqual([entry["text"] for entry in scan["subagent_log"]], ["Starting Scan the server", "Shell: List the routes"])
+        # The CLI has not created the second sub-agent's store yet: its call alone shows it running.
+        self.assertEqual(by_name["Scan the clients"]["subagent_status"], "running")
+        self.assertEqual(by_name["Scan the clients"]["subagent_activity"], "Starting Scan the clients")
+        self.assertIsNone(by_name["Scan the clients"]["subagent_provider_ref"])
+        self.assertNotIn("SECRET", json.dumps(live))
+
+        with transcript.open("a") as rows:
+            rows.write(json.dumps(self.step(("Read", {"path": str(self.cwd / "server" / "routes.py")})))[40:] + "\n" + "".join(
+                json.dumps(row) + "\n" for row in [
+                    self.step(("Grep", {"pattern": "add_api_route", "path": str(self.cwd)}), ("Glob", {"target_directory": str(self.cwd)})),
+                    self.step(text="Found two routes."),
+                    {"type": "turn_ended", "status": "success"},
+                ]
+            ))
+        self.finish_task("call-a", "[Earlier tool output truncated by AgentsServer]\nOUTPUT_SECRET_DO_NOT_EXPOSE")
+        with patch.object(cursor_history, "store_metadata", wraps=cursor_history.store_metadata) as opened:
+            done = self.states()["Scan the server"]
+
+        # Each store's metadata was read at the first snapshot; a poll opens only stores created since.
+        opened.assert_not_called()
+        self.assertEqual(done["subagent_status"], "completed")
+        self.assertEqual(done["subagent_summary"], "Found two routes.")
+        self.assertEqual(done["ts"], "2026-07-21T00:00:04Z")
+        self.assertEqual(done["seq"], 4)
+        self.assertEqual([entry["text"] for entry in done["subagent_log"]], [
+            "Starting Scan the server", "Shell: List the routes", "Read: server/routes.py", "Grep: add_api_route",
+            "Using Glob", "Subagent completed",
+        ])
+        self.assertEqual(self.states()["Scan the clients"]["subagent_status"], "running")
+        self.assertNotIn("SECRET", json.dumps(self.states()))
+
+    def test_a_stopped_turn_stops_its_sub_agents_and_a_failed_call_fails(self) -> None:
+        self.start_task("call-a", "Open at Stop")
+        self.start_task("call-b", "Failed before Stop")
+        self.start_task("call-c", "Still reported as running")
+        self.finish_task("call-b", "Cursor tool did not emit a completion event.", 1)
+        # An intermediate status carries no exit code: the call is still open.
+        self.finish_task("call-c", "Cursor reports that the underlying task is still running.", None)
+        self.finish_task("call-a", agent_server.CURSOR_TOOL_STOPPED_OUTPUT, 1)
+        self.add("turn_finished", backend="cursor", exit_code=143, stopped=True)
+
+        states = self.states()
+
+        self.assertEqual({name: state["subagent_status"] for name, state in states.items()}, {
+            "Open at Stop": "stopped", "Failed before Stop": "failed", "Still reported as running": "stopped",
+        })
+        self.assertEqual(states["Open at Stop"]["subagent_activity"], "Parent turn stopped")
+        self.assertEqual(states["Failed before Stop"]["subagent_activity"], "Subagent failed")
+        self.assertEqual(states["Still reported as running"]["ts"], "2026-07-21T00:00:08Z")
+
+    def test_a_background_sub_agent_ends_with_its_transcript_or_with_its_turn(self) -> None:
+        receipt = {"conversationSteps": [], "agentId": "agent-a", "isBackground": True, "durationMs": "212"}
+        self.start_task("call-a", "Ends by itself")
+        self.start_task("call-b", "Ends with the turn")
+        self.finish_task("call-a", receipt)
+        self.finish_task("call-b", {**receipt, "agentId": "agent-b"})
+        transcript = self.sub_agent("agent-a", "call-a", [self.step(("Shell", {"description": "Wait"}))])
+
+        self.assertEqual({state["subagent_status"] for state in self.states().values()}, {"running"})
+
+        with transcript.open("a") as rows:
+            rows.write(json.dumps(self.step(text="Waited.")) + "\n" + json.dumps({"type": "turn_ended", "status": "success"}) + "\n")
+        states = self.states()
+        self.assertEqual(states["Ends by itself"]["subagent_status"], "completed")
+        self.assertEqual(states["Ends by itself"]["subagent_summary"], "Waited.")
+        self.assertEqual(states["Ends with the turn"]["subagent_status"], "running")
+
+        self.add("turn_finished", backend="cursor", exit_code=0, stopped=False)
+        states = self.states()
+        self.assertEqual(states["Ends with the turn"]["subagent_status"], "completed")
+        self.assertEqual(states["Ends with the turn"]["subagent_activity"], "Parent turn completed")
+        self.assertEqual(states["Ends by itself"]["subagent_activity"], "Subagent completed")
+
+    def test_a_resumed_sub_agent_is_found_by_its_id(self) -> None:
+        self.sub_agent("agent-a", "call-of-an-earlier-turn", [
+            self.step(("Shell", {"description": "First run"})), self.step(text="Interrupted."),
+            {"type": "turn_ended", "status": "success"}, self.step(("Write", {"path": str(self.cwd / "done.txt")})),
+        ])
+        self.start_task("call-resume", "Resume the scan", resume="agent-a")
+
+        state = self.states()["Resume the scan"]
+
+        self.assertEqual(state["subagent_status"], "running")
+        self.assertEqual(state["subagent_provider_ref"], "agent-a")
+        self.assertEqual(state["subagent_activity"], "Write: done.txt")
+
+    def test_a_task_tool_outside_a_cursor_run_is_not_a_sub_agent(self) -> None:
+        self.add("tool_started", run_id="claude-run", tool={"id": "call-x", "name": "task", "input": {"description": "Not Cursor"}})
+        self.start_task("call-a", "Cursor task")
+        self.add("turn_finished", backend="cursor", exit_code=0)
+        # The run has ended: a later event that reuses its id starts no sub-agent.
+        self.start_task("call-late", "After the run")
+
+        self.assertEqual(list(self.states()), ["Cursor task"])
+        self.assertEqual(agent_server.build_claude_subagent_snapshot(self.session_id)["subagents"], [])
+        with patch.dict(agent_server.STORE.sessions, {
+            self.session_id: {"id": self.session_id, "backend": agent_server.BACKEND_CLAUDE},
+        }, clear=True):
+            self.assertEqual(agent_server.build_subagent_snapshot(self.session_id)["subagents"], [])
 
 
 if __name__ == "__main__":

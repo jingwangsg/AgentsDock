@@ -533,7 +533,7 @@ function TraceDisclosure({
   )
   const runSubagents = useAppStore(state => {
     const sessionEvents = state.snapshots[sessionId]?.events
-    return runActivityMode && runId && sessionEvents && (backend === 'claude' || backend === 'codex')
+    return runActivityMode && runId && sessionEvents && (backend === 'claude' || backend === 'codex' || backend === 'cursor')
       ? subagentsForRun(sessionEvents, backend, runId, { afterSeq: runActivity?.afterSeq, throughSeq: runActivity?.throughSeq })
       : EMPTY_SUBAGENTS
   })
