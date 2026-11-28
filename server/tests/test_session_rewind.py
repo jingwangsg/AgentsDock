@@ -486,9 +486,8 @@ class SessionRewindTests(RewindFixture):
         server.QUEUED_TURNS["chat"] = [{"id": "queued"}]
         await self.assertRewindRejected(rewind_request(), 409, "turn_queue_not_empty")
         server.QUEUED_TURNS.clear()
-        for backend in ("gemini", "opencode"):
-            self.chat(backend=backend)
-            await self.assertRewindRejected(rewind_request(), 409, "rewind_unsupported_backend")
+        self.chat(backend="opencode")
+        await self.assertRewindRejected(rewind_request(), 409, "rewind_unsupported_backend")
         self.chat()
         path = server.events_path("chat")
         path.write_text(path.read_text(encoding="utf-8").replace('"run_id": "third", "ts": "2026-09-08T10:04:00Z"',
@@ -845,13 +844,13 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         self.assertEqual((result["provider_rewind"], sess["cursor_session_id"], sess["session_id"]), (None, None, None))
         self.assertEqual([event["run_id"] for event in self.stored_events() if event["type"] == "turn_started"], ["first"])
 
-    async def test_the_capability_lists_cursor_for_rewind_only(self) -> None:
+    async def test_the_capability_lists_cursor_and_antigravity_for_rewind_only(self) -> None:
         with patch.object(server, "tmux_capability", return_value={"available": False}), patch.object(
             server, "runtime_diagnostics_snapshot", return_value={},
         ):
             capability = (await server.health())["capabilities"]["session_rewind_v1"]
         self.assertEqual((capability["supported_backends"], capability["steer_backends"]),
-                         (["claude", "codex", "cursor"], ["claude"]))
+                         (["claude", "codex", "cursor", "gemini"], ["claude"]))
 
 
 class CheckpointRestoreGuardTests(RewindFixture):

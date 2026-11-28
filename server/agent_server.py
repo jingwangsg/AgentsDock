@@ -71864,6 +71864,14 @@ async def run_gemini(
         if not Path(cwd).is_dir() or (resume and sess.get("gemini_session_cwd") not in (None, cwd)):
             failure = "The original Gemini workspace is unavailable."
             return
+        if resume and not (gemini_history.session_id(resume) and gemini_history.conversation_path(
+                runner_env().get("HOME") or str(Path.home()), resume).is_file()):
+            # A chat of the earlier Gemini CLI integration, or a conversation deleted from the CLI's store: the turn
+            # starts a new conversation, which gets the chat's history as memory text.
+            resume = native_id = None
+            memory = memory or await asyncio.to_thread(
+                build_fork_memory, dict(sess), session_id,
+                reason="The chat's earlier conversation is not available to the Antigravity CLI.")
         if HUB_PROVIDER_INSTALL:
             access = await asyncio.to_thread(hub_provider_auth.request, HUB_PROVIDER_INSTALL, BACKEND_GEMINI)
         else:

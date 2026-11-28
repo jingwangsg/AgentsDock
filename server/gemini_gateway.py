@@ -16,6 +16,8 @@ HUB = "https://inference-api.nvidia.com"
 # Captured from the server configuration before spawning any provider.
 hub_key = ""
 MODEL = re.compile(r"gcp/google/(?:eccn-)?gemini-[A-Za-z0-9._-]{1,100}")
+# load-bearing: a remote that has not been redeployed still runs the Gemini CLI, which sends the chat's reasoning
+# level in this header. The Antigravity CLI sets thinkingLevel itself and sends no header.
 ARGON_MODEL = "gcp/google/gemini-4-argon"
 ARGON_EFFORTS = ("low", "medium", "high")
 EFFORT_HEADER = "X-AgentsDock-Gemini-Effort"

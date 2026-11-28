@@ -268,6 +268,23 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gemini_prompt_count", next(e for e in self.events(run) if e["type"] == "process_started"))
         self.assertEqual(self.session["gemini_session_id"], native_id)
 
+    async def test_a_chat_whose_conversation_the_cli_lacks_continues_in_a_new_one_with_its_history(self):
+        legacy = str(uuid4())
+        self.session["gemini_session_id"] = legacy
+        run, task = self.run_turn("ok")
+        await task
+        self.assertFalse(self.events(run)[-1]["is_error"])
+        self.assertFalse(self.calls("session/resume"))
+        native_id = self.session["gemini_session_id"]
+        self.assertNotEqual(native_id, legacy)
+        self.assertEqual(next(e for e in self.events(run) if e["type"] == "process_started")["gemini_prompt_count"], 0)
+        with closing(sqlite3.connect(gemini_history.conversation_path(self.home, native_id))) as db:
+            (prompt,) = db.execute("SELECT payload FROM steps WHERE step_type = 14").fetchone()
+        self.assertIn("[AgentsDock memory fork]", prompt)
+        run, task = self.run_turn("ok")
+        await task
+        self.assertEqual(self.calls("session/resume")[-1]["params"]["sessionId"], native_id)
+
     async def test_permission_model_and_effort_reach_the_cli(self):
         self.session.update(model="gcp/google/gemini-4-argon", effort="high")
         for selected, mode, skip in ((None, "default", True), ("plan", "plan", False),
