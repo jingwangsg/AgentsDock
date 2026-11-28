@@ -4636,6 +4636,77 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
                 {"queued_id": "queued-goal-precommit", "action": "clear"},
             )
 
+    async def test_non_cursor_paths_skip_cursor_goal_locks_when_no_pending_entry(self) -> None:
+        class CountingLock:
+            def __init__(self) -> None:
+                self.acquires = 0
+                self._lock = asyncio.Lock()
+
+            async def __aenter__(self) -> None:
+                self.acquires += 1
+                await self._lock.acquire()
+
+            async def __aexit__(self, *_exc: object) -> None:
+                self._lock.release()
+
+        session_id = "chat-claude-no-cursor-goal"
+        session = {
+            "id": session_id,
+            "backend": agent_server.BACKEND_CLAUDE,
+            "cwd": "/tmp",
+            "title": "Claude chat",
+            "created_at": "2026-11-28T00:00:00Z",
+            "updated_at": "2026-11-28T00:00:00Z",
+        }
+        active_lock = CountingLock()
+        queue_lock = CountingLock()
+        acquires_at_failure = 0
+        failure_triggered = False
+
+        async def fail_durable_turn_started(*_args: object, **_kwargs: object) -> dict[str, object]:
+            nonlocal acquires_at_failure, failure_triggered
+            acquires_at_failure = active_lock.acquires
+            failure_triggered = True
+            raise OSError("disk full on turn_started")
+
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: dict(session)}),
+            patch.object(agent_server, "ACTIVE_LOCK", active_lock),
+            patch.object(agent_server, "QUEUE_LOCK", queue_lock),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", set()),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
+            patch.object(agent_server, "QUEUED_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "SESSION_TURN_TASKS", {}),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {}),
+            patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=fail_durable_turn_started)),
+            patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
+            patch.object(agent_server, "release_turn_slot", new=AsyncMock(return_value=True)),
+        ):
+            # 1. clear_cursor_goal_pending_for_queued_turn returns False with zero awaits and zero locks.
+            coro = agent_server.clear_cursor_goal_pending_for_queued_turn(session_id, "queued-claude-1")
+            try:
+                with self.assertRaises(StopIteration) as stopped:
+                    coro.send(None)
+                self.assertFalse(stopped.exception.value)
+            finally:
+                coro.close()
+            self.assertEqual(active_lock.acquires, 0)
+            self.assertEqual(queue_lock.acquires, 0)
+
+            # 2. settle_precommit_failure skips ACTIVE_LOCK when CURSOR_GOAL_PENDING has no entry.
+            with self.assertRaises(OSError):
+                await agent_server._start_turn_locked(
+                    session_id,
+                    agent_server.TurnRequest(prompt="Ordinary Claude turn"),
+                    queued_id="queued-claude-1",
+                    admission_backend=agent_server.BACKEND_CLAUDE,
+                )
+            self.assertTrue(failure_triggered)
+            self.assertEqual(active_lock.acquires, acquires_at_failure)
+
 
 if __name__ == "__main__":
     unittest.main()

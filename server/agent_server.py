@@ -78480,25 +78480,26 @@ async def _start_turn_locked(
                                 "Cross-chat delivery failed before the target provider launched.",
                             )
             if failed_run_id:
-                cleared_direct_goal_pending = False
-                async with ACTIVE_LOCK:
-                    pending_goal = CURSOR_GOAL_PENDING.get(session_id)
-                    if pending_goal and pending_goal.get("run_id") == failed_run_id:
-                        if pending_goal.get("queued_id"):
-                            CURSOR_GOAL_PENDING[session_id] = {
-                                k: v for k, v in pending_goal.items() if k != "run_id"
-                            }
-                        else:
-                            CURSOR_GOAL_PENDING.pop(session_id, None)
-                            cleared_direct_goal_pending = True
-                if (
-                    cleared_direct_goal_pending
-                    and session_id in STORE.sessions
-                    and session_id not in DELETING_SESSIONS
-                    and session_id not in DELETED_SESSION_TOMBSTONES
-                ):
-                    with suppress(BaseException):
-                        await append_event(session_id, "cursor_goal_changed", {})
+                if CURSOR_GOAL_PENDING.get(session_id) is not None:
+                    cleared_direct_goal_pending = False
+                    async with ACTIVE_LOCK:
+                        pending_goal = CURSOR_GOAL_PENDING.get(session_id)
+                        if pending_goal and pending_goal.get("run_id") == failed_run_id:
+                            if pending_goal.get("queued_id"):
+                                CURSOR_GOAL_PENDING[session_id] = {
+                                    k: v for k, v in pending_goal.items() if k != "run_id"
+                                }
+                            else:
+                                CURSOR_GOAL_PENDING.pop(session_id, None)
+                                cleared_direct_goal_pending = True
+                    if (
+                        cleared_direct_goal_pending
+                        and session_id in STORE.sessions
+                        and session_id not in DELETING_SESSIONS
+                        and session_id not in DELETED_SESSION_TOMBSTONES
+                    ):
+                        with suppress(BaseException):
+                            await append_event(session_id, "cursor_goal_changed", {})
                 try:
                     await revoke_cross_chat_capability(failed_run_id)
                 except BaseException as revoke_error:
@@ -95069,7 +95070,7 @@ async def clear_cursor_goal_pending_for_queued_turn(
     queued_id: str,
 ) -> bool:
     """Clear queued Cursor goal pending state only if ``queued_id`` is no longer live."""
-    if not queued_id:
+    if not queued_id or session_id not in CURSOR_GOAL_PENDING:
         return False
     cleared = False
     async with ACTIVE_LOCK:

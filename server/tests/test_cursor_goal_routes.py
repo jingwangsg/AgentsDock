@@ -520,6 +520,35 @@ class CursorGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("chat", self.ns["CURSOR_GOAL_PENDING"])
 
+    async def test_clear_pending_for_queued_turn_skips_locks_without_pending_entry(self) -> None:
+        class CountingLock:
+            def __init__(self) -> None:
+                self.acquires = 0
+                self._lock = asyncio.Lock()
+
+            async def __aenter__(self) -> None:
+                self.acquires += 1
+                await self._lock.acquire()
+
+            async def __aexit__(self, *_exc: object) -> None:
+                self._lock.release()
+
+        active_lock = CountingLock()
+        queue_lock = CountingLock()
+        self.ns["ACTIVE_LOCK"] = active_lock
+        self.ns["QUEUE_LOCK"] = queue_lock
+        self.ns["CURSOR_GOAL_PENDING"].clear()
+
+        coro = self.ns["clear_cursor_goal_pending_for_queued_turn"]("claude-chat", "queued-1")
+        try:
+            with self.assertRaises(StopIteration) as stopped:
+                coro.send(None)
+            self.assertFalse(stopped.exception.value)
+        finally:
+            coro.close()
+        self.assertEqual(active_lock.acquires, 0)
+        self.assertEqual(queue_lock.acquires, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
