@@ -71,15 +71,15 @@ def prompt_count(home: str | Path, native_id: str) -> int:
     return count
 
 
-def copy_conversation(home: str | Path, source_id: str, *, prompts: int | None = None) -> str:
-    """Copy a conversation under a new id and return the id. With ``prompts``, keep only its first prompts.
+def copy_conversation(home: str | Path, source_id: str, *, prompts: int | None = None, copy_id: str | None = None) -> str:
+    """Copy a conversation under a new id, or ``copy_id``, and return the id. With ``prompts``, keep only its first prompts.
 
     The source is only read; SQLite's backup gives a consistent copy while the CLI writes to it.
     """
     source = conversation_path(home, source_id)
     if not source.is_file():
         raise FileNotFoundError(source)
-    copy_id = str(uuid.uuid4())
+    copy_id = copy_id or str(uuid.uuid4())
     target = conversation_path(home, copy_id)
     try:
         # Private like the CLI's own conversation files; SQLite gives its -wal and -shm files the same mode.
