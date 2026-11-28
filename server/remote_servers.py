@@ -2553,6 +2553,7 @@ class RemoteServerManager:
             try:
                 response = await self.http.get(f"http://127.0.0.1:{server.local_port}/api/health", headers={"X-AgentsDock-Token": server.token}, timeout=HEALTH_REQUEST_TIMEOUT)
                 if response.status_code == 200:
+                    self.clear_auth_mismatch(server.id)
                     data = response.json()
                     return data if isinstance(data, dict) else {}
                 last_error = f"health returned {response.status_code}"

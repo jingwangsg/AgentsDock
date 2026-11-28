@@ -3754,6 +3754,34 @@ describe('AgentServerClient live stream', () => {
     }
   })
 
+  it('reads, sets, and clears Cursor goals through the actual native HTTP transport', async () => {
+    const calls: Array<{ method: string; url: string; headers: IncomingMessage['headers']; body: string }> = []
+    await withLocalHTTPServer(async (request, response) => {
+      calls.push({ method: request.method ?? '', url: request.url ?? '', headers: request.headers, body: await incomingBody(request) })
+      response.setHeader('Content-Type', 'application/json')
+      response.end(JSON.stringify({ available: true, features: { goals: true }, goal: null }))
+    }, async baseURL => {
+      const client = new AgentServerClient(baseURL, 'fixture-token')
+      await expect(client.cursorRuntime('cursor-chat')).resolves.toMatchObject({ features: { goals: true } })
+      await expect(client.setCursorGoal('cursor-chat', { objective: 'Fix tests.', action: 'start' })).resolves.toMatchObject({ features: { goals: true } })
+      await expect(client.clearCursorGoal('cursor-chat')).resolves.toMatchObject({ goal: null })
+      client.dispose()
+    })
+    expect(calls.map(call => [call.method, call.url])).toEqual([
+      ['GET', '/api/sessions/cursor-chat/cursor/runtime'],
+      ['PUT', '/api/sessions/cursor-chat/cursor/goal'],
+      ['DELETE', '/api/sessions/cursor-chat/cursor/goal']
+    ])
+    expect(JSON.parse(calls[1].body)).toEqual({ objective: 'Fix tests.', action: 'start' })
+    expect(calls[2].body).toBe('')
+    for (const call of calls.slice(1)) {
+      expect(call.headers['x-agentsdock-token']).toBe('fixture-token')
+      expect(call.headers.origin).toBeUndefined()
+      expect(call.headers['sec-fetch-mode']).toBeUndefined()
+      expect(call.headers.cookie).toBeUndefined()
+    }
+  })
+
   it('uses authenticated, encoded routes for Claude SDK runtime, MCP controls, refresh, and interactions', async () => {
     const interaction = {
       id: 'permission-1',

@@ -583,6 +583,8 @@ def build_cursor_cmd(
     model = sess.get("model")
     if model:
         cmd += ["--model", str(model)]
+    if sess.get("_cursor_single_turn") is True:
+        cmd.append("--single-turn")
     cmd += cursor_permission_flags(str(sess.get("cursor_permission_mode") or "default"))
     return cmd
 
@@ -665,6 +667,31 @@ def parse_cursor_account_tier(about_output: str) -> str | None:
         )
         if match:
             return match.group(1).strip() or None
+    return None
+
+
+def parse_cursor_cli_version(version_output: str) -> tuple[int, int, int] | None:
+    """Parse ``agent about`` or ``agent --version`` into ``(year, month, day)``."""
+    cleaned_lines = [
+        CURSOR_ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        for raw_line in str(version_output or "").splitlines()
+    ]
+    for line in cleaned_lines:
+        match = re.match(
+            r"^cli\s+version\s*(?::\s*|\s+)(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\b|-|$)",
+            line,
+            re.IGNORECASE,
+        )
+        if match:
+            return int(match.group(1)), int(match.group(2)), int(match.group(3))
+    for line in cleaned_lines:
+        match = re.match(
+            r"^(?:(?:cursor-agent|agent)\s+)?v?(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\b|-|$)",
+            line,
+            re.IGNORECASE,
+        )
+        if match:
+            return int(match.group(1)), int(match.group(2)), int(match.group(3))
     return None
 
 

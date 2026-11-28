@@ -16,9 +16,10 @@ export const SEMANTIC_HIDDEN_EVENT_TYPES = [
   // Native thread status is durable runtime/header state. It is deliberately
   // not transcript content and must not consume history page slots.
   'codex_thread_status',
-  // Goal state belongs to the persistent Codex controls, not the transcript.
+  // Goal state belongs to the persistent provider controls, not the transcript.
   'codex_goal_updated',
   'codex_goal_cleared',
+  'cursor_goal_changed',
   // Usage is durable control/header state, not a transcript row.
   'codex_token_usage',
   // Durable acknowledgement of an internal SDK context hook, not chat content.

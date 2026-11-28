@@ -472,9 +472,18 @@ class Repository:
                         "lock_path": str(lock_path),
                     }) from exc
         try:
+            source = None
             with os.fdopen(temp_fd, "wb") as stream:
                 if self.index.exists():
+                    source = self.index.stat()
                     stream.write(self.index.read_bytes())
+            if source is not None:
+                # load-bearing: Git compares a file's content with its index entry only
+                # when the entry's mtime is not older than the index file's own mtime. A
+                # copy stamped with the time of copying loses that comparison for a file
+                # rewritten with the same size in the second it was recorded, and
+                # publishing the copy then hides the rewrite from every later Git status.
+                os.utime(temporary, ns=(source.st_atime_ns, source.st_mtime_ns))
             if temporary.stat().st_size == 0:
                 temporary.unlink()  # Git treats a missing index as an unborn index.
             try:

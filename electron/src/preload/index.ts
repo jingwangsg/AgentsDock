@@ -319,6 +319,11 @@ const api: AgentsDockAPI = {
     setGoal: (sessionId, objective) => ipcRenderer.invoke('gemini:goal:set', sessionId, objective),
     clearGoal: sessionId => ipcRenderer.invoke('gemini:goal:clear', sessionId)
   },
+  cursor: {
+    runtime: sessionId => ipcRenderer.invoke('cursor:runtime', sessionId),
+    setGoal: (sessionId, input) => ipcRenderer.invoke('cursor:goal:set', sessionId, input),
+    clearGoal: sessionId => ipcRenderer.invoke('cursor:goal:clear', sessionId)
+  },
   queue: {
     list: sessionId => ipcRenderer.invoke('queue:list', sessionId),
     update: (sessionId, queuedId, prompt, chatReferences, clientCapabilities, teamReferences, expectedMessageRevision) => (

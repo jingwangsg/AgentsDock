@@ -1,7 +1,7 @@
 import { createReadStream, openAsBlob } from 'node:fs'
 import { parseProviderUsage, type ProviderUsageSnapshot, type UsageBackend } from '../shared/provider-usage'
 import { parseCodexAuthStatus } from '../shared/codex-auth'
-import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, FolderOrder, RuntimeCliUpdate, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
+import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, RuntimeCliUpdate, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
 import { parseCodexProviderConfiguration, parseCodexProviderModels, parseCodexProviderTestResult, validateCodexProviderInput, validateCodexProviderModelTestInput, validateCodexProviderSelection } from '../shared/codex-provider'
 import { randomUUID } from 'node:crypto'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
@@ -1450,6 +1450,22 @@ export class AgentServerClient {
 
   clearGeminiGoal(sessionId: string): Promise<{ accepted: boolean }> {
     return this.privilegedNativeRequest(`/api/sessions/${encodeURIComponent(sessionId)}/gemini/goal`, {
+      method: 'DELETE'
+    })
+  }
+
+  cursorRuntime(sessionId: string): Promise<CursorRuntimeSnapshot> {
+    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/cursor/runtime`)
+  }
+
+  setCursorGoal(sessionId: string, input: CursorGoalInput): Promise<CursorRuntimeSnapshot> {
+    return this.privilegedNativeRequest(`/api/sessions/${encodeURIComponent(sessionId)}/cursor/goal`, {
+      method: 'PUT', body: JSON.stringify(input)
+    })
+  }
+
+  clearCursorGoal(sessionId: string): Promise<CursorRuntimeSnapshot> {
+    return this.privilegedNativeRequest(`/api/sessions/${encodeURIComponent(sessionId)}/cursor/goal`, {
       method: 'DELETE'
     })
   }
@@ -3561,7 +3577,7 @@ function isPrivilegedNativeControlTarget(
     || !target.pathname.startsWith(`${serverPrefix}/api/`)
   ) return false
   const path = target.pathname.slice(serverPrefix.length)
-  if (/^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/(?:claude|gemini)\/goal$/.test(path)) {
+  if (/^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/(?:claude|cursor|gemini)\/goal$/.test(path)) {
     return !target.search && (method === 'PUT' || method === 'DELETE')
   }
   const workspaceGit = /^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/workspace\/git(?:\/(diff|conflict|action|checkpoint\/restore|refs|compare|compare\/diff))?$/.exec(path)

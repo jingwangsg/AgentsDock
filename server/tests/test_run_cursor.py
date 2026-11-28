@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import agent_server
+from cursor_provider_mcp import MCP_NAME
 
 FAKE_AGENT_CLI = """#!/usr/bin/env python3
 import json, os, sys
@@ -2744,6 +2745,228 @@ class CursorCanvasInstructionTests(unittest.TestCase):
         self.assertNotIn("managed Canvas directory", instructions)
         # A chat is told again when node is installed or removed.
         self.assertNotEqual(available, unavailable)
+
+
+class CursorInstructionParityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(agent_server, "STATE_DIR", self.state))
+        self.enterContext(patch.object(
+            agent_server.agentsdock_canvas, "node_binary", lambda: "/fake/node"
+        ))
+        self.manifest = self.state / "manifest.json"
+
+    def test_cursor_instructions_include_all_agentsdock_sections(self) -> None:
+        session = {"system_prompt": "Follow the staging checklist."}
+        instructions = agent_server.cursor_provider_instructions(
+            "chat-x", session, self.manifest
+        )
+
+        for snippet in (
+            # Restored prelude parity rules
+            "Treat milestone completion as progress",
+            "join child tasks you started and wait for every requested milestone and acceptance check",
+            "relative to the chat working directory",
+            "`#L42`",
+            "do not use `file://`",
+            "After creating a git worktree, tell the user its absolute path as a Markdown link",
+            "query it instead of relying on a prompt snapshot",
+            # Composed instruction sections
+            f"Use only `run on MCP server {MCP_NAME}` for Chats, Jobs, Publish, Emergency, Mail, and Team helpers.",
+            "AgentsDock cross-chat deliveries",
+            "Delivering files in this Cursor session:",
+            "[Per-chat system instructions]\nFollow the staging checklist.\n[End per-chat system instructions]",
+            f"## Canvas\nThis chat has a managed Canvas directory: {self.state / 'canvases' / 'chat-x'}\n",
+        ):
+            with self.subTest(snippet=snippet[:60]):
+                self.assertIn(snippet, instructions)
+        self.assertNotIn(agent_server.CLAUDE_PROVIDER_MCP_TOOL_NAME, instructions)
+
+    def test_resumed_chat_reinjects_once_after_prelude_change(self) -> None:
+        with patch.object(
+            agent_server,
+            "CURSOR_PROMPT_PRELUDE",
+            agent_server.CURSOR_PROMPT_PRELUDE.replace("relative to the chat working directory", "in the workspace"),
+        ):
+            stored = agent_server.cursor_instruction_hash("chat-x", {}, self.manifest)
+        session = {
+            "backend": agent_server.BACKEND_CURSOR,
+            "cursor_session_id": "cursor-sess-test",
+            "cursor_instruction_hash": stored,
+            "cursor_instruction_version": agent_server.CURSOR_PROMPT_POLICY_VERSION,
+        }
+
+        prompt, current, injected, _memory = agent_server.build_cursor_provider_prompt(
+            "chat-x", session, "hello", self.manifest
+        )
+
+        self.assertNotEqual(stored, current)
+        self.assertTrue(injected)
+        self.assertIn("relative to the chat working directory", prompt)
+        self.assertEqual(agent_server.cursor_import_user_preview(prompt), "hello")
+
+        session["cursor_instruction_hash"] = current
+        self.assertEqual(
+            agent_server.build_cursor_provider_prompt("chat-x", session, "hello", self.manifest),
+            ("[Current user prompt]\nhello", current, False, False),
+        )
+
+
+class CursorGoalRunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_goal_tool_calls_emit_cursor_goal_changed_and_clear_prompt_uses_single_turn(self) -> None:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        cwd = Path(tempdir.name) / "workspace"
+        cwd.mkdir()
+        session_id = "chat-cursor-goal-test"
+        provider_id = "00000000-0000-4000-8000-000000000077"
+        argv_capture = Path(tempdir.name) / "argv.json"
+        script = _write_fake_cli(
+            Path(tempdir.name),
+            f'''#!/usr/bin/env python3
+import json, pathlib, sys
+pathlib.Path({str(argv_capture)!r}).write_text(json.dumps(sys.argv[1:]))
+events = [
+    {{"type": "system", "subtype": "init", "cwd": ".", "session_id": {provider_id!r}, "model": "Auto"}},
+    {{"type": "tool_call", "subtype": "started", "call_id": "goal-create",
+      "tool_call": {{"createGoalToolCall": {{"args": {{"objective": "Ship cursor goals"}}}}}},
+      "session_id": {provider_id!r}}},
+    {{"type": "tool_call", "subtype": "completed", "call_id": "goal-create",
+      "tool_call": {{"createGoalToolCall": {{"args": {{"objective": "Ship cursor goals"}},
+                                            "result": {{"success": {{}}}}}}}},
+      "session_id": {provider_id!r}}},
+    {{"type": "tool_call", "subtype": "completed", "call_id": "goal-update",
+      "tool_call": {{"updateGoalToolCall": {{"args": {{"status": "GOAL_STATUS_COMPLETE"}},
+                                            "result": {{"success": {{"status": "GOAL_STATUS_COMPLETE"}}}}}}}},
+      "session_id": {provider_id!r}}},
+    {{"type": "result", "subtype": "success", "duration_ms": 10, "is_error": False,
+      "result": "Goal complete.", "session_id": {provider_id!r}}},
+]
+for event in events:
+    print(json.dumps(event), flush=True)
+''',
+        )
+        emitted: list[tuple[str, dict]] = []
+
+        async def record_event(sid: str, event_type: str, payload: dict) -> dict:
+            emitted.append((event_type, dict(payload)))
+            return {"type": event_type, "session_id": sid, **payload}
+
+        session = {
+            "id": session_id,
+            "backend": agent_server.BACKEND_CURSOR,
+            "cwd": str(cwd),
+            "_cursor_executable": str(script),
+        }
+        manifest = Path(tempdir.name) / "manifest.json"
+        with (
+            patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
+            patch.object(agent_server.STORE, "sessions", {session_id: session}),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", {session_id}),
+            patch.object(agent_server, "CURRENT_TURNS", {session_id: {"run_id": "run-cursor-goal", "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "STOP_REQUESTS", set()),
+            patch.object(agent_server, "STOPPED_RUNS", set()),
+            patch.object(agent_server, "CURSOR_CLI_VERSION", (2026, 11, 22)),
+            patch.object(agent_server, "append_event", side_effect=record_event),
+            patch.object(agent_server, "finalize_owned_turn_finished", new=AsyncMock()),
+            patch.object(agent_server, "persist_run_provider_session", new=AsyncMock(return_value=True)),
+        ):
+            try:
+                await agent_server.run_cursor_process(
+                    session_id,
+                    "run-cursor-goal",
+                    agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    session,
+                    manifest,
+                )
+            finally:
+                agent_server.clear_cursor_goal_state(session_id)
+
+        argv = json.loads(argv_capture.read_text(encoding="utf-8"))
+        self.assertIn("--single-turn", argv)
+        goal_events = [item for item in emitted if item[0] == "cursor_goal_changed"]
+        # createGoal + updateGoal (+ finish_cursor_goal_run reconciliation).
+        self.assertGreaterEqual(len(goal_events), 2)
+
+    async def test_goal_clear_probes_cli_version_when_unset_and_cleans_up_on_unbound_exit(self) -> None:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        cwd = Path(tempdir.name) / "workspace"
+        cwd.mkdir()
+        session_id = "chat-cursor-goal-version-probe"
+        provider_id = "00000000-0000-4000-8000-000000000088"
+        argv_capture = Path(tempdir.name) / "argv.json"
+        script = _write_fake_cli(
+            Path(tempdir.name),
+            f'''#!/usr/bin/env python3
+import json, pathlib, sys
+if "--version" in sys.argv[1:]:
+    print("2026.11.22-e9042b2", flush=True)
+    sys.exit(0)
+pathlib.Path({str(argv_capture)!r}).write_text(json.dumps(sys.argv[1:]))
+print(json.dumps({{"type": "result", "subtype": "success", "duration_ms": 5, "is_error": False, "result": "Cleared.", "session_id": {provider_id!r}}}), flush=True)
+''',
+        )
+        session = {
+            "id": session_id,
+            "backend": agent_server.BACKEND_CURSOR,
+            "cwd": str(cwd),
+            "_cursor_executable": str(script),
+        }
+        manifest = Path(tempdir.name) / "manifest.json"
+        with (
+            patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
+            patch.object(agent_server.STORE, "sessions", {session_id: session}),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", {session_id}),
+            patch.object(agent_server, "CURRENT_TURNS", {session_id: {"run_id": "run-clear-probe", "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "STOP_REQUESTS", set()),
+            patch.object(agent_server, "STOPPED_RUNS", set()),
+            patch.object(agent_server, "CURSOR_CLI_VERSION", None),
+            patch.object(agent_server, "RUNTIME_DIAGNOSTICS", {agent_server.BACKEND_CURSOR: {"status": "ready"}}),
+            patch.object(agent_server, "append_event", new=AsyncMock()),
+            patch.object(agent_server, "finalize_owned_turn_finished", new=AsyncMock()),
+            patch.object(agent_server, "persist_run_provider_session", new=AsyncMock(return_value=True)),
+        ):
+            agent_server.CURSOR_GOAL_PENDING[session_id] = {"run_id": "run-clear-probe", "action": "clear"}
+            try:
+                await agent_server.run_cursor_process(
+                    session_id,
+                    "run-clear-probe",
+                    agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    session,
+                    manifest,
+                )
+                self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+            finally:
+                agent_server.clear_cursor_goal_state(session_id)
+
+        argv = json.loads(argv_capture.read_text(encoding="utf-8"))
+        self.assertIn("--single-turn", argv)
+
+        # Abnormal exit (bind_active_turn returns (False, False)) must still clean up CURSOR_GOAL_PENDING.
+        with (
+            patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
+            patch.object(agent_server.STORE, "sessions", {session_id: session}),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", {session_id}),
+            patch.object(agent_server, "CURRENT_TURNS", {session_id: {"run_id": "run-unbound", "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "bind_active_turn", new=AsyncMock(return_value=(False, False))),
+            patch.object(agent_server, "append_event", new=AsyncMock()),
+        ):
+            agent_server.CURSOR_GOAL_PENDING[session_id] = {"run_id": "run-unbound", "action": "clear"}
+            try:
+                await agent_server.run_cursor_process(
+                    session_id,
+                    "run-unbound",
+                    agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    session,
+                    manifest,
+                )
+                self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+            finally:
+                agent_server.clear_cursor_goal_state(session_id)
 
 
 if __name__ == "__main__":

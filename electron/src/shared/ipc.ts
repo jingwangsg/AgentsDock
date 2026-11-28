@@ -20,6 +20,8 @@ import type {
   ClaudeMcpControlInput,
   ClaudeMcpSnapshot,
   ClaudeRuntimeSnapshot,
+  CursorGoalInput,
+  CursorRuntimeSnapshot,
   CodexBackgroundTerminalTerminateInput,
   CodexBackgroundTerminalsCleanInput,
   CodexBackgroundTerminalsSnapshot,
@@ -550,6 +552,11 @@ export interface AgentsDockAPI {
     setGoal(sessionId: string, objective: string): Promise<{ accepted: boolean }>
     /** The CLI's `/goal clear`; a running turn is stopped first. */
     clearGoal(sessionId: string): Promise<{ accepted: boolean }>
+  }
+  cursor?: {
+    runtime(sessionId: string): Promise<CursorRuntimeSnapshot>
+    setGoal(sessionId: string, input: CursorGoalInput): Promise<CursorRuntimeSnapshot>
+    clearGoal(sessionId: string): Promise<CursorRuntimeSnapshot>
   }
   queue: {
     list(sessionId: string): Promise<QueuedTurn[]>

@@ -14,7 +14,7 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { isImportedHistoryRecord, isImportedProviderControlMetadata, mergeProviderInterruptionEvent } from '../shared/provider-origin'
 import type { ChatShareMode, CreateChatShareInput } from '../shared/chat-shares'
 import type { WorkspaceGitAction, WorkspaceGitStatus, WorkspaceGitView } from '../shared/workspace-git'
-import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
+import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
 import { buildCanvasPage, type CanvasHostTheme } from './canvas-protocol'
 import { sameCanvasState } from '../shared/canvas'
 import { CanvasCache } from './canvas-cache'
@@ -4401,6 +4401,18 @@ export class AppService {
 
   async clearGeminiGoal(sessionId: string): Promise<{ accepted: boolean }> {
     return this.providerRequest(scope => scope.client.clearGeminiGoal(sessionId))
+  }
+
+  async cursorRuntime(sessionId: string): Promise<CursorRuntimeSnapshot> {
+    return this.providerRequest(scope => scope.client.cursorRuntime(sessionId))
+  }
+
+  async setCursorGoal(sessionId: string, input: CursorGoalInput): Promise<CursorRuntimeSnapshot> {
+    return this.providerRequest(scope => scope.client.setCursorGoal(sessionId, input))
+  }
+
+  async clearCursorGoal(sessionId: string): Promise<CursorRuntimeSnapshot> {
+    return this.providerRequest(scope => scope.client.clearCursorGoal(sessionId))
   }
 
   async refreshClaudeContextUsage(sessionId: string): Promise<ClaudeRuntimeSnapshot> {
