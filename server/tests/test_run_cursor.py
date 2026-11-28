@@ -2812,5 +2812,83 @@ class CursorInstructionParityTests(unittest.TestCase):
         )
 
 
+class CursorGoalRunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_goal_tool_calls_emit_cursor_goal_changed_and_clear_prompt_uses_single_turn(self) -> None:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        cwd = Path(tempdir.name) / "workspace"
+        cwd.mkdir()
+        session_id = "chat-cursor-goal-test"
+        provider_id = "00000000-0000-4000-8000-000000000077"
+        argv_capture = Path(tempdir.name) / "argv.json"
+        script = _write_fake_cli(
+            Path(tempdir.name),
+            f'''#!/usr/bin/env python3
+import json, pathlib, sys
+pathlib.Path({str(argv_capture)!r}).write_text(json.dumps(sys.argv[1:]))
+events = [
+    {{"type": "system", "subtype": "init", "cwd": ".", "session_id": {provider_id!r}, "model": "Auto"}},
+    {{"type": "tool_call", "subtype": "started", "call_id": "goal-create",
+      "tool_call": {{"createGoalToolCall": {{"args": {{"objective": "Ship cursor goals"}}}}}},
+      "session_id": {provider_id!r}}},
+    {{"type": "tool_call", "subtype": "completed", "call_id": "goal-create",
+      "tool_call": {{"createGoalToolCall": {{"args": {{"objective": "Ship cursor goals"}},
+                                            "result": {{"success": {{}}}}}}}},
+      "session_id": {provider_id!r}}},
+    {{"type": "tool_call", "subtype": "completed", "call_id": "goal-update",
+      "tool_call": {{"updateGoalToolCall": {{"args": {{"status": "GOAL_STATUS_COMPLETE"}},
+                                            "result": {{"success": {{"status": "GOAL_STATUS_COMPLETE"}}}}}}}},
+      "session_id": {provider_id!r}}},
+    {{"type": "result", "subtype": "success", "duration_ms": 10, "is_error": False,
+      "result": "Goal complete.", "session_id": {provider_id!r}}},
+]
+for event in events:
+    print(json.dumps(event), flush=True)
+''',
+        )
+        emitted: list[tuple[str, dict]] = []
+
+        async def record_event(sid: str, event_type: str, payload: dict) -> dict:
+            emitted.append((event_type, dict(payload)))
+            return {"type": event_type, "session_id": sid, **payload}
+
+        session = {
+            "id": session_id,
+            "backend": agent_server.BACKEND_CURSOR,
+            "cwd": str(cwd),
+            "_cursor_executable": str(script),
+        }
+        manifest = Path(tempdir.name) / "manifest.json"
+        with (
+            patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
+            patch.object(agent_server.STORE, "sessions", {session_id: session}),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", {session_id}),
+            patch.object(agent_server, "CURRENT_TURNS", {session_id: {"run_id": "run-cursor-goal", "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "STOP_REQUESTS", set()),
+            patch.object(agent_server, "STOPPED_RUNS", set()),
+            patch.object(agent_server, "CURSOR_CLI_VERSION", (2026, 11, 22)),
+            patch.object(agent_server, "append_event", side_effect=record_event),
+            patch.object(agent_server, "finalize_owned_turn_finished", new=AsyncMock()),
+            patch.object(agent_server, "persist_run_provider_session", new=AsyncMock(return_value=True)),
+        ):
+            try:
+                await agent_server.run_cursor_process(
+                    session_id,
+                    "run-cursor-goal",
+                    agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    session,
+                    manifest,
+                )
+            finally:
+                agent_server.clear_cursor_goal_state(session_id)
+
+        argv = json.loads(argv_capture.read_text(encoding="utf-8"))
+        self.assertIn("--single-turn", argv)
+        goal_events = [item for item in emitted if item[0] == "cursor_goal_changed"]
+        # createGoal + updateGoal (+ finish_cursor_goal_run reconciliation).
+        self.assertGreaterEqual(len(goal_events), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

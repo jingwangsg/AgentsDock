@@ -20,6 +20,8 @@ import type {
   ClaudeMcpControlInput,
   ClaudeMcpSnapshot,
   ClaudeRuntimeSnapshot,
+  CursorGoalInput,
+  CursorRuntimeSnapshot,
   CodexBackgroundTerminalTerminateInput,
   CodexBackgroundTerminalsCleanInput,
   CodexBackgroundTerminalsSnapshot,
@@ -544,6 +546,11 @@ export interface AgentsDockAPI {
       interactionId: string,
       response: Record<string, JsonValue>
     ): Promise<ClaudePendingInteraction>
+  }
+  cursor?: {
+    runtime(sessionId: string): Promise<CursorRuntimeSnapshot>
+    setGoal(sessionId: string, input: CursorGoalInput): Promise<CursorRuntimeSnapshot>
+    clearGoal(sessionId: string): Promise<CursorRuntimeSnapshot>
   }
   queue: {
     list(sessionId: string): Promise<QueuedTurn[]>

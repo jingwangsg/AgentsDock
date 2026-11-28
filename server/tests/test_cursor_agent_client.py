@@ -19,6 +19,7 @@ from cursor_agent_client import (
     normalize_cursor_stream_event,
     parse_cursor_account_tier,
     parse_cursor_auth_status,
+    parse_cursor_cli_version,
     parse_cursor_models_list,
 )
 
@@ -805,6 +806,94 @@ class BuildCursorCmdTests(unittest.TestCase):
     def test_prompt_is_never_part_of_process_argv(self) -> None:
         secret = "AUTHORITY-SENTINEL"
         self.assertNotIn(secret, build_cursor_cmd({}, cursor_bin="agent"))
+
+    def test_single_turn_flag_appended_only_when_explicitly_requested(self) -> None:
+        cmd_default = build_cursor_cmd({}, cursor_bin="agent")
+        self.assertNotIn("--single-turn", cmd_default)
+        cmd_single = build_cursor_cmd({"_cursor_single_turn": True}, cursor_bin="agent")
+        self.assertIn("--single-turn", cmd_single)
+
+
+class CursorGoalToolCallAndVersionTests(unittest.TestCase):
+    def test_captured_create_and_update_goal_tool_calls_normalize(self) -> None:
+        create_started = json.dumps({
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "tool_goal_create_1",
+            "tool_call": {
+                "createGoalToolCall": {
+                    "args": {"objective": "Create hello.txt and mark complete"},
+                }
+            },
+            "session_id": "00000000-0000-4000-8000-000000000009",
+        })
+        create_completed = json.dumps({
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "tool_goal_create_1",
+            "tool_call": {
+                "createGoalToolCall": {
+                    "args": {"objective": "Create hello.txt and mark complete"},
+                    "result": {"success": {}},
+                }
+            },
+            "session_id": "00000000-0000-4000-8000-000000000009",
+        })
+        update_completed = json.dumps({
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "tool_goal_update_1",
+            "tool_call": {
+                "updateGoalToolCall": {
+                    "args": {"status": "GOAL_STATUS_COMPLETE"},
+                    "result": {"success": {"status": "GOAL_STATUS_COMPLETE"}},
+                }
+            },
+            "session_id": "00000000-0000-4000-8000-000000000009",
+        })
+        self.assertEqual(
+            normalize_cursor_stream_event(create_started),
+            {
+                "kind": "tool_started",
+                "session_id": "00000000-0000-4000-8000-000000000009",
+                "call_id": "tool_goal_create_1",
+                "tool": "createGoal",
+                "args": {"objective": "Create hello.txt and mark complete"},
+            },
+        )
+        self.assertEqual(
+            normalize_cursor_stream_event(create_completed),
+            {
+                "kind": "tool_finished",
+                "session_id": "00000000-0000-4000-8000-000000000009",
+                "call_id": "tool_goal_create_1",
+                "tool": "createGoal",
+                "args": {"objective": "Create hello.txt and mark complete"},
+                "result": {},
+                "exit_code": 0,
+            },
+        )
+        self.assertEqual(
+            normalize_cursor_stream_event(update_completed),
+            {
+                "kind": "tool_finished",
+                "session_id": "00000000-0000-4000-8000-000000000009",
+                "call_id": "tool_goal_update_1",
+                "tool": "updateGoal",
+                "args": {"status": "GOAL_STATUS_COMPLETE"},
+                "result": {"status": "GOAL_STATUS_COMPLETE"},
+                "exit_code": 0,
+            },
+        )
+
+    def test_parse_cursor_cli_version(self) -> None:
+        about = (
+            "About Cursor CLI\n\n"
+            "CLI Version         2026.11.22-e9042b2\n"
+            "Subscription Tier   Pro\n"
+        )
+        self.assertEqual(parse_cursor_cli_version(about), (2026, 11, 22))
+        self.assertIsNone(parse_cursor_cli_version("About Cursor CLI\nSubscription Tier Pro\n"))
 
 
 if __name__ == "__main__":

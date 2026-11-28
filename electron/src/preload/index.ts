@@ -315,6 +315,11 @@ const api: AgentsDockAPI = {
       ipcRenderer.invoke('claude:interaction:resolve', sessionId, interactionId, response)
     )
   },
+  cursor: {
+    runtime: sessionId => ipcRenderer.invoke('cursor:runtime', sessionId),
+    setGoal: (sessionId, input) => ipcRenderer.invoke('cursor:goal:set', sessionId, input),
+    clearGoal: sessionId => ipcRenderer.invoke('cursor:goal:clear', sessionId)
+  },
   queue: {
     list: sessionId => ipcRenderer.invoke('queue:list', sessionId),
     update: (sessionId, queuedId, prompt, chatReferences, clientCapabilities, teamReferences, expectedMessageRevision) => (

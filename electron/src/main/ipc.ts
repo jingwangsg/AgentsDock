@@ -395,6 +395,10 @@ export function registerIpc(
     service.resolveClaudeInteraction(sessionId, interactionId, response)
   ))
 
+  handle('cursor:runtime', sessionId => service.cursorRuntime(sessionId))
+  handle('cursor:goal:set', (sessionId, input) => service.setCursorGoal(sessionId, input))
+  handle('cursor:goal:clear', sessionId => service.clearCursorGoal(sessionId))
+
   handle('queue:list', sessionId => service.queue(sessionId))
   handle('queue:update', (sessionId, queuedId, prompt, chatReferences, clientCapabilities, teamReferences, expectedMessageRevision) => (
     service.updateQueued(sessionId, queuedId, prompt, chatReferences, clientCapabilities, teamReferences,

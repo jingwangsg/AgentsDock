@@ -583,6 +583,8 @@ def build_cursor_cmd(
     model = sess.get("model")
     if model:
         cmd += ["--model", str(model)]
+    if sess.get("_cursor_single_turn") is True:
+        cmd.append("--single-turn")
     cmd += cursor_permission_flags(str(sess.get("cursor_permission_mode") or "default"))
     return cmd
 
@@ -665,6 +667,19 @@ def parse_cursor_account_tier(about_output: str) -> str | None:
         )
         if match:
             return match.group(1).strip() or None
+    return None
+
+
+def parse_cursor_cli_version(about_output: str) -> tuple[int, int, int] | None:
+    """Parse ``agent about``'s ``CLI Version`` row into ``(year, month, day)``."""
+    for raw_line in about_output.splitlines():
+        match = re.match(
+            r"^\s*cli\s+version\s*(?::\s*|\s+)(\d{4})\.(\d{1,2})\.(\d{1,2})(?:\b|-|$)",
+            raw_line,
+            re.IGNORECASE,
+        )
+        if match:
+            return int(match.group(1)), int(match.group(2)), int(match.group(3))
     return None
 
 

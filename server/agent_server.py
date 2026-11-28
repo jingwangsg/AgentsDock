@@ -188,6 +188,7 @@ from codex_history_repair import (
 )
 from claude_history_provenance import ClaudeInterruptionTracker, normalize_claude_interruption_context
 from claude_goals import ClaudeGoalProjection
+from cursor_goals import CursorGoalProjection
 from claude_background_reconciliation import (
     CONSUMED_EVENT as CLAUDE_BACKGROUND_CONSUMED_EVENT,
     RECONCILED_EVENT as CLAUDE_BACKGROUND_RECONCILED_EVENT,
@@ -483,6 +484,7 @@ CURSOR_DEFAULT_MODEL = "gemini-4-neon-xhigh"
 # Whether the server's Cursor account offers it, as the last model list said. Assumed until a list has been
 # read: an account without it then gets Cursor's own refusal on that turn, not a different model unannounced.
 CURSOR_DEFAULT_MODEL_OFFERED = True
+CURSOR_CLI_VERSION: tuple[int, int, int] | None = None
 OPENCODE_BIN_OVERRIDE = os.environ.get("OPENCODE_BIN", "").strip()
 OPENCODE_BIN = OPENCODE_BIN_OVERRIDE or "opencode"
 OPENCODE_EXECUTABLE_CANDIDATES = ("opencode",)
@@ -34118,6 +34120,7 @@ TIMELINE_INDEX_HIDDEN_TYPES = {
     "codex_goal_cleared",
     "claude_subagents_stopped",
     "claude_goal_changed",
+    "cursor_goal_changed",
     "claude_background_tasks_reconciled",
     "claude_background_task_reconciliation_consumed",
     # Legacy beta servers briefly emitted usage as timeline events. Keep those
@@ -62632,9 +62635,10 @@ def discover_cursor_catalog(*, executable: str | None = None) -> dict[str, Any]:
     from cursor_agent_client import (
         cursor_account_is_free_tier,
         parse_cursor_account_tier,
+        parse_cursor_cli_version,
         parse_cursor_models_list,
     )
-    global CURSOR_DEFAULT_MODEL_OFFERED
+    global CURSOR_DEFAULT_MODEL_OFFERED, CURSOR_CLI_VERSION
 
     model_source = f"{Path(executable or CURSOR_BIN).name} --list-models"
     try:
@@ -62662,6 +62666,9 @@ def discover_cursor_catalog(*, executable: str | None = None) -> dict[str, Any]:
         if executable and not runtime_catalog_budget_expired():
             about_output = cursor_catalog_command([executable, "about"])
             is_free_tier = cursor_account_is_free_tier(parse_cursor_account_tier(about_output))
+            parsed_cli_version = parse_cursor_cli_version(about_output)
+            if parsed_cli_version is not None:
+                CURSOR_CLI_VERSION = parsed_cli_version
             plan_read = True
             # --list-models marks the provider's router as default even after /model
             # selects a different model and reasoning effort in the user's CLI.
@@ -70587,6 +70594,8 @@ async def run_cursor_process(
                     **run_event_metadata(run_id),
                 })
         finally:
+            if not standalone_provider_context and (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
+                CURSOR_GOAL_PENDING.pop(session_id, None)
             RUN_METADATA.pop(run_id, None)
             STOPPED_RUNS.discard(run_id)
             if released:
@@ -70605,6 +70614,28 @@ async def run_cursor_process(
         sess
     )
     runner_sess["model"] = cursor_chat_model(sess)
+    is_cursor_goal_clear = False
+    if not standalone_provider_context:
+        async with ACTIVE_LOCK:
+            pending_goal = CURSOR_GOAL_PENDING.get(session_id)
+            current_turn = CURRENT_TURNS.get(session_id) or {}
+            turn_queued_id = str(current_turn.get("queued_id") or "")
+            if (
+                pending_goal
+                and turn_queued_id
+                and pending_goal.get("queued_id") == turn_queued_id
+            ):
+                pending_goal["run_id"] = run_id
+            is_cursor_goal_clear = bool(
+                prompt == CURSOR_GOAL_CLEAR_PROMPT
+                or (
+                    pending_goal
+                    and pending_goal.get("action") == "clear"
+                    and pending_goal.get("run_id") == run_id
+                )
+            )
+    if is_cursor_goal_clear and cursor_cli_supports_single_turn():
+        runner_sess["_cursor_single_turn"] = True
     # A rewind to this turn resumes the chat's conversation from the root recorded here ("" when the chat has
     # none yet). Read before the CLI starts: the CLI moves the root with the first message it stores. Nothing is
     # recorded for a standalone run, whose session is not the chat's and which a rewind passes over, or when
@@ -70699,6 +70730,8 @@ async def run_cursor_process(
                         **run_event_metadata(run_id),
                     })
             finally:
+                if not standalone_provider_context and (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
+                    CURSOR_GOAL_PENDING.pop(session_id, None)
                 RUN_METADATA.pop(run_id, None)
                 STOPPED_RUNS.discard(run_id)
                 if released:
@@ -71174,6 +71207,20 @@ async def run_cursor_process(
                             "exit_code": exit_code,
                         })
                         tool_calls.pop(call_id, None)
+                        if (
+                            not standalone_provider_context
+                            and kind == "tool_finished"
+                            and exit_code == 0
+                            and normalized.get("tool") in {"createGoal", "updateGoal"}
+                        ):
+                            await record_cursor_goal_tool_event(
+                                session_id,
+                                run_id=run_id,
+                                provider_id=provider_id,
+                                tool=str(normalized.get("tool") or ""),
+                                args=normalized.get("args"),
+                                result=normalized.get("result"),
+                            )
                         if kind == "tool_confirmation_required":
                             stream_error = (
                                 "Cursor requested confirmation for a tool action, "
@@ -71533,6 +71580,8 @@ async def run_cursor_process(
     await collect_manifest(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts, final=True)
     await collect_recent_leftover_manifests(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts)
     await publish_turn_code_diff(session_id, run_id, BACKEND_CURSOR, cwd, diff_baseline, changed_paths)
+    if not standalone_provider_context:
+        await finish_cursor_goal_run(session_id, run_id=run_id)
 
     terminal_payload = {
         "run_id": run_id,
@@ -86392,6 +86441,24 @@ async def health() -> dict[str, Any]:
                 },
                 "fallback_transport": CLAUDE_TRANSPORT_PRINT,
             },
+            "cursor_controls": {
+                "available": cursor_controls_available(),
+                "required": False,
+                "version": 1,
+                "message": (
+                    "Cursor runtime and native Goal controls are available."
+                    if cursor_controls_available()
+                    else "Install a compatible cursor-agent or agent CLI to use Cursor Goals."
+                ),
+                "action": (
+                    None
+                    if cursor_controls_available()
+                    else "Install cursor-agent or agent and recheck CLIs."
+                ),
+                "features": {
+                    "goals": cursor_controls_available(),
+                },
+            },
         },
         "websocket_runtime": True,
         "websocket_runtime_version": websockets.__version__,
@@ -94494,6 +94561,414 @@ app.router.add_api_route("/api/sessions/{session_id}/claude/runtime", get_claude
                          route_class_override=GzipWhenAcceptedRoute)
 
 
+CURSOR_GOAL_PROJECTIONS: dict[str, CursorGoalProjection] = {}
+CURSOR_GOAL_LOCKS: dict[str, asyncio.Lock] = {}
+CURSOR_GOAL_PENDING: dict[str, dict[str, Any]] = {}
+CURSOR_GOAL_CLEAR_PROMPT = (
+    "Stop working on the current goal. Call UpdateGoal immediately with status "
+    "complete and do not perform any further work."
+)
+CURSOR_GOAL_CONTINUE_PROMPT = (
+    "Continue working on the active goal until it is complete."
+)
+CURSOR_GOAL_RESUME_PROMPT = (
+    "Resume the paused goal by calling UpdateGoal with status active, then "
+    "continue working on it until it is complete."
+)
+
+
+def cursor_controls_available() -> bool:
+    # Matches CursorSideChat.usable(): unavailable only when runtime diagnostics
+    # confirmed no compatible CLI is installed.
+    with RUNTIME_DIAGNOSTICS_LOCK:
+        return (RUNTIME_DIAGNOSTICS.get(BACKEND_CURSOR) or {}).get("status") != "missing"
+
+
+def cursor_cli_supports_single_turn() -> bool:
+    return bool(CURSOR_CLI_VERSION and CURSOR_CLI_VERSION >= (2026, 11, 22))
+
+
+def cursor_provider_id_for_session(session: dict[str, Any]) -> str:
+    return str(session.get("cursor_session_id") or "").strip()
+
+
+def _cursor_active_run_id_locked(session_id: str) -> str | None:
+    """Return the active Cursor run_id while holding ``ACTIVE_LOCK``.
+
+    ``start_turn`` reserves ``BUSY_SESSIONS`` + ``CURRENT_TURNS`` synchronously
+    at admission before ``run_cursor_process`` finishes spawning and binding
+    ``ACTIVE``, so goal controls must recognize both phases.
+    """
+    active_record = ACTIVE.get(session_id)
+    if active_record and active_record.get("backend") == BACKEND_CURSOR:
+        return str(active_record.get("run_id") or "") or None
+    current_record = CURRENT_TURNS.get(session_id)
+    if (
+        session_id in BUSY_SESSIONS
+        and current_record
+        and current_record.get("backend") == BACKEND_CURSOR
+    ):
+        return str(current_record.get("run_id") or "") or None
+    return None
+
+
+def clear_cursor_goal_state(session_id: str) -> None:
+    CURSOR_GOAL_PROJECTIONS.pop(session_id, None)
+    CURSOR_GOAL_LOCKS.pop(session_id, None)
+    CURSOR_GOAL_PENDING.pop(session_id, None)
+
+
+async def refresh_cursor_goal(
+    session_id: str, *, provider_id: str | None = None, notify: bool = True,
+) -> dict[str, Any] | None:
+    """Project Cursor's native GoalState from ``store.db`` during existing runtime activity."""
+    session = STORE.sessions.get(session_id)
+    if not session or str(session.get("backend") or DEFAULT_BACKEND) != BACKEND_CURSOR:
+        return None
+    resolved_provider_id = (
+        str(provider_id).strip()
+        if provider_id is not None
+        else cursor_provider_id_for_session(session)
+    )
+    cwd = existing_cwd(str(session.get("cwd") or DEFAULT_CWD))
+    async with CURSOR_GOAL_LOCKS.setdefault(session_id, asyncio.Lock()):
+        projection = CURSOR_GOAL_PROJECTIONS.get(session_id)
+        if projection is None:
+            if not resolved_provider_id:
+                return None
+            projection = CursorGoalProjection(resolved_provider_id)
+            CURSOR_GOAL_PROJECTIONS[session_id] = projection
+        changed = await asyncio.to_thread(projection.refresh, resolved_provider_id, cwd)
+        goal = projection.goal
+        pending = CURSOR_GOAL_PENDING.get(session_id)
+        if pending and changed:
+            action = pending.get("action")
+            resolved = (
+                (action == "clear" and (goal is None or goal.get("status") in {"complete", "cleared"}))
+                or (
+                    action == "start"
+                    and goal is not None
+                    and goal.get("status") == "active"
+                    and goal.get("goal_id") != pending.get("previous_goal_id")
+                )
+                or (
+                    action == "resume"
+                    and goal is not None
+                    and goal.get("status") == "active"
+                )
+            )
+            if resolved:
+                CURSOR_GOAL_PENDING.pop(session_id, None)
+        if changed and notify:
+            await append_event(session_id, "cursor_goal_changed", {})
+        return dict(goal) if goal else None
+
+
+async def record_cursor_goal_tool_event(
+    session_id: str,
+    *,
+    run_id: str,
+    provider_id: str | None,
+    tool: str,
+    args: Any,
+    result: Any,
+) -> dict[str, Any] | None:
+    """Fold a successful native ``createGoal``/``updateGoal`` event live during a turn."""
+    session = STORE.sessions.get(session_id)
+    if not session or str(session.get("backend") or DEFAULT_BACKEND) != BACKEND_CURSOR:
+        return None
+    resolved_provider_id = (
+        str(provider_id or "").strip() or cursor_provider_id_for_session(session)
+    )
+    async with CURSOR_GOAL_LOCKS.setdefault(session_id, asyncio.Lock()):
+        projection = CURSOR_GOAL_PROJECTIONS.get(session_id)
+        if projection is None:
+            projection = CursorGoalProjection(resolved_provider_id)
+            CURSOR_GOAL_PROJECTIONS[session_id] = projection
+        changed = projection.record_tool_event(
+            run_id=run_id,
+            provider_session_id=resolved_provider_id or None,
+            tool=tool,
+            args=args,
+            result=result,
+        )
+        if changed and (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
+            CURSOR_GOAL_PENDING.pop(session_id, None)
+        goal = projection.goal
+    if changed:
+        await append_event(session_id, "cursor_goal_changed", {})
+    return dict(goal) if goal else None
+
+
+async def finish_cursor_goal_run(
+    session_id: str,
+    *,
+    run_id: str,
+) -> dict[str, Any] | None:
+    """Reconcile live goal overlay with authoritative ``store.db`` at turn end."""
+    session = STORE.sessions.get(session_id)
+    if not session or str(session.get("backend") or DEFAULT_BACKEND) != BACKEND_CURSOR:
+        if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
+            CURSOR_GOAL_PENDING.pop(session_id, None)
+        return None
+    provider_id = cursor_provider_id_for_session(session)
+    cwd = existing_cwd(str(session.get("cwd") or DEFAULT_CWD))
+    async with CURSOR_GOAL_LOCKS.setdefault(session_id, asyncio.Lock()):
+        pending_cleared = False
+        if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
+            CURSOR_GOAL_PENDING.pop(session_id, None)
+            pending_cleared = True
+        projection = CURSOR_GOAL_PROJECTIONS.get(session_id)
+        if projection is None:
+            if not provider_id:
+                changed = pending_cleared
+                goal = None
+            else:
+                projection = CursorGoalProjection(provider_id)
+                CURSOR_GOAL_PROJECTIONS[session_id] = projection
+                before = projection.goal
+                await asyncio.to_thread(projection.refresh, provider_id, cwd)
+                goal = projection.goal
+                changed = (goal != before) or pending_cleared
+        else:
+            before = projection.goal
+            projection.finish_run(run_id)
+            await asyncio.to_thread(projection.refresh, provider_id, cwd)
+            goal = projection.goal
+            changed = (goal != before) or pending_cleared
+    if changed:
+        await append_event(session_id, "cursor_goal_changed", {})
+    return dict(goal) if goal else None
+
+
+def require_cursor_goal_session(session_id: str) -> dict[str, Any]:
+    session = STORE.sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="session not found")
+    if str(session.get("backend") or DEFAULT_BACKEND) != BACKEND_CURSOR:
+        raise HTTPException(status_code=400, detail="Goals here require a Cursor chat")
+    if not cursor_controls_available():
+        raise HTTPException(
+            status_code=409,
+            detail="Cursor Goals require a compatible cursor-agent or agent CLI",
+        )
+    return session
+
+
+async def start_cursor_goal_turn(
+    session_id: str,
+    prompt: str,
+    *,
+    queue_if_busy: bool = False,
+    pending_action: Literal["start", "resume", "clear"] | None = None,
+    previous_goal_id: str | None = None,
+) -> dict[str, Any]:
+    accepted = await start_turn(
+        session_id,
+        TurnRequest(prompt=prompt),
+        queue_if_busy=queue_if_busy,
+    )
+    if accepted.get("queued"):
+        queued_id = str(accepted.get("queued_id") or "")
+        if pending_action and queued_id:
+            async with ACTIVE_LOCK:
+                CURSOR_GOAL_PENDING[session_id] = {
+                    "queued_id": queued_id,
+                    "action": pending_action,
+                    **({"previous_goal_id": previous_goal_id} if previous_goal_id is not None else {}),
+                }
+        try:
+            outcome = await run_queued_turn_now(session_id, queued_id)
+        except BaseException:
+            if pending_action and queued_id:
+                async with ACTIVE_LOCK:
+                    if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("queued_id") == queued_id:
+                        CURSOR_GOAL_PENDING.pop(session_id, None)
+            raise
+        if not outcome.get("ok") and not outcome.get("deferred"):
+            if pending_action and queued_id:
+                async with ACTIVE_LOCK:
+                    if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("queued_id") == queued_id:
+                        CURSOR_GOAL_PENDING.pop(session_id, None)
+            return accepted
+        waiter = STEERING_WAIT_TASKS.get(session_id)
+        if outcome.get("ok") and waiter is not None and waiter[0] == queued_id:
+            await asyncio.shield(waiter[2])
+        async with ACTIVE_LOCK:
+            promoted = CURRENT_TURNS.get(session_id) or {}
+            if promoted.get("queued_id") == queued_id and promoted.get("run_id"):
+                promoted_run_id = str(promoted["run_id"])
+                accepted = {"run_id": promoted_run_id, "queued_id": queued_id}
+                pending = CURSOR_GOAL_PENDING.get(session_id)
+                if pending and pending.get("queued_id") == queued_id:
+                    pending["run_id"] = promoted_run_id
+    elif pending_action:
+        run_id = str(accepted.get("run_id") or "")
+        async with ACTIVE_LOCK:
+            if run_id and _cursor_active_run_id_locked(session_id) == run_id:
+                CURSOR_GOAL_PENDING[session_id] = {
+                    "run_id": run_id,
+                    "action": pending_action,
+                    **({"previous_goal_id": previous_goal_id} if previous_goal_id is not None else {}),
+                }
+    return accepted
+
+
+def _cursor_goal_queued_pending_alive(session_id: str, queued_id: str) -> bool:
+    if not queued_id:
+        return False
+    current = CURRENT_TURNS.get(session_id) or {}
+    if current.get("queued_id") == queued_id:
+        return True
+    run_now = RUN_NOW_TURNS.get(session_id) or {}
+    if run_now.get("queued_id") == queued_id:
+        return True
+    if any(item.get("queued_id") == queued_id for item in (QUEUED_TURNS.get(session_id) or ())):
+        return True
+    waiter = STEERING_WAIT_TASKS.get(session_id)
+    if waiter is not None and waiter[0] == queued_id and not waiter[2].done():
+        return True
+    return False
+
+
+class CursorGoalRequest(BaseModel):
+    objective: str | None = Field(default=None, max_length=4000)
+    action: Literal["start", "continue", "resume"] = "start"
+
+
+@app.put("/api/sessions/{session_id}/cursor/goal")
+async def put_cursor_goal(session_id: str, req: CursorGoalRequest) -> dict[str, Any]:
+    session = require_cursor_goal_session(session_id)
+    previous = await refresh_cursor_goal(session_id, notify=False)
+    if req.action == "start":
+        objective = str(req.objective or "").strip()
+        if not objective or objective.lower() == "clear":
+            raise HTTPException(status_code=400, detail="Enter a goal objective for Cursor")
+        await start_cursor_goal_turn(
+            session_id,
+            f"/goal {objective}",
+            queue_if_busy=True,
+            pending_action="start",
+            previous_goal_id=(previous or {}).get("goal_id"),
+        )
+    elif req.action == "continue":
+        if (
+            not cursor_provider_id_for_session(session)
+            or not previous
+            or previous.get("status") != "active"
+        ):
+            raise HTTPException(status_code=409, detail="No active Cursor goal to continue")
+        await start_cursor_goal_turn(
+            session_id, CURSOR_GOAL_CONTINUE_PROMPT, queue_if_busy=False,
+        )
+    else:
+        if (
+            not cursor_provider_id_for_session(session)
+            or not previous
+            or previous.get("status") != "paused"
+        ):
+            raise HTTPException(status_code=409, detail="No paused Cursor goal to resume")
+        await start_cursor_goal_turn(
+            session_id,
+            CURSOR_GOAL_RESUME_PROMPT,
+            queue_if_busy=False,
+            pending_action="resume",
+            previous_goal_id=previous.get("goal_id"),
+        )
+    return await cursor_runtime_snapshot(session_id)
+
+
+@app.delete("/api/sessions/{session_id}/cursor/goal")
+async def delete_cursor_goal(session_id: str) -> dict[str, Any]:
+    session = require_cursor_goal_session(session_id)
+    current = await refresh_cursor_goal(session_id, notify=False)
+    async with ACTIVE_LOCK:
+        active_run_id = _cursor_active_run_id_locked(session_id)
+    is_busy = active_run_id is not None
+    provider_id = cursor_provider_id_for_session(session)
+    if not provider_id:
+        if is_busy:
+            SCHEDULED_JOB_STOP_HOLDS.add(session_id)
+            await stop_turn_endpoint(session_id)
+            await finish_cursor_goal_run(
+                session_id,
+                run_id=active_run_id or "",
+            )
+        return await cursor_runtime_snapshot(session_id)
+    if not is_busy and (
+        current is None or current.get("status") not in {"active", "paused"}
+    ):
+        return await cursor_runtime_snapshot(session_id)
+    if is_busy:
+        SCHEDULED_JOB_STOP_HOLDS.add(session_id)
+    await start_cursor_goal_turn(
+        session_id,
+        CURSOR_GOAL_CLEAR_PROMPT,
+        queue_if_busy=True,
+        pending_action="clear",
+    )
+    return await cursor_runtime_snapshot(session_id)
+
+
+async def cursor_runtime_snapshot(session_id: str) -> dict[str, Any]:
+    session = STORE.sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="session not found")
+    is_cursor = str(session.get("backend") or DEFAULT_BACKEND) == BACKEND_CURSOR
+    available = bool(is_cursor and cursor_controls_available())
+    provider_id = cursor_provider_id_for_session(session) if is_cursor else ""
+    async with ACTIVE_LOCK:
+        active_run_id = _cursor_active_run_id_locked(session_id)
+        pending = CURSOR_GOAL_PENDING.get(session_id)
+        queued_pending_alive = False
+        if pending and not pending.get("run_id"):
+            queued_pending_alive = _cursor_goal_queued_pending_alive(
+                session_id, str(pending.get("queued_id") or "")
+            )
+            if not queued_pending_alive:
+                CURSOR_GOAL_PENDING.pop(session_id, None)
+                pending = None
+        elif pending and pending.get("run_id") and active_run_id is None:
+            # Guard against any crashed turn that never reached finish_cursor_goal_run.
+            if not _cursor_goal_queued_pending_alive(
+                session_id, str(pending.get("queued_id") or "")
+            ):
+                CURSOR_GOAL_PENDING.pop(session_id, None)
+                pending = None
+        active = bool(active_run_id is not None or queued_pending_alive)
+    if active:
+        status = {"type": "active", "activeFlags": []}
+    elif provider_id:
+        status = {"type": "idle"}
+    else:
+        status = {"type": "notLoaded"}
+    goal = await refresh_cursor_goal(session_id, notify=False) if is_cursor else None
+    pending = CURSOR_GOAL_PENDING.get(session_id)
+    return {
+        "available": available,
+        "persisted_session": bool(provider_id),
+        "goal": goal,
+        "goal_starting": bool(pending and pending.get("action") != "clear"),
+        "goal_clearing": bool(pending and pending.get("action") == "clear"),
+        "status": status,
+        "features": {
+            "goals": available,
+        },
+    }
+
+
+async def get_cursor_runtime(session_id: str) -> dict[str, Any]:
+    return await cursor_runtime_snapshot(session_id)
+
+
+app.router.add_api_route(
+    "/api/sessions/{session_id}/cursor/runtime",
+    get_cursor_runtime,
+    methods=["GET"],
+    route_class_override=GzipWhenAcceptedRoute,
+)
+
+
 @app.get("/api/sessions/{session_id}/claude/mcp")
 async def get_claude_mcp(session_id: str) -> dict[str, Any]:
     return await manage_claude_mcp(session_id)
@@ -95970,6 +96445,7 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                 BUSY_SESSIONS.discard(session_id)
                 CURRENT_TURNS.pop(session_id, None)
                 STOP_REQUESTS.discard(session_id)
+            clear_cursor_goal_state(session_id)
             if provider_thread_ids:
                 async with CODEX_APP_SERVER_THREAD_LRU_LOCK:
                     for provider_thread_id in provider_thread_ids:
@@ -97696,6 +98172,9 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             "outputs_reverted": outputs_reverted,
             "history_revision": sess["history_revision"],
         })
+        if provider_rewind in {"cursor_reset", "cursor_fork"}:
+            clear_cursor_goal_state(session_id)
+            await append_event(session_id, "cursor_goal_changed", {})
         for queued_id in orphaned_queued_ids:
             await append_durable_event(session_id, "turn_unqueued", {
                 "queued_id": queued_id,

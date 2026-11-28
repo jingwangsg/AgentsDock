@@ -9,7 +9,8 @@ const nativeFiles = vi.hoisted(() => ({
 }))
 const runtimeProviders = vi.hoisted(() => ({
   claude: vi.fn(),
-  codex: vi.fn()
+  codex: vi.fn(),
+  cursor: vi.fn()
 }))
 
 vi.mock('../lib/native-files', () => ({ nativeFileRefsFromFiles: nativeFiles.fromFiles }))
@@ -25,6 +26,12 @@ vi.mock('./ClaudeRuntimeContext', () => ({
 vi.mock('./CodexRuntimeContext', () => ({
   CodexRuntimeProvider: ({ children }: { children: React.ReactNode }) => {
     runtimeProviders.codex()
+    return children
+  }
+}))
+vi.mock('./CursorRuntimeContext', () => ({
+  CursorRuntimeProvider: ({ children }: { children: React.ReactNode }) => {
+    runtimeProviders.cursor()
     return children
   }
 }))

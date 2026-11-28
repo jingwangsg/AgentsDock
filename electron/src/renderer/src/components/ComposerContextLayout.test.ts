@@ -56,13 +56,16 @@ describe('composer context layout', () => {
     )
   })
 
-  it('uses one goal surface for both providers with theme tokens, readable labels and keyboard focus', () => {
+  it('uses one goal surface for all providers with theme tokens, readable labels and keyboard focus', () => {
     const claude = readFileSync(resolve(process.cwd(), 'src/renderer/src/components/ClaudeGoalControls.tsx'), 'utf8')
+    const cursor = readFileSync(resolve(process.cwd(), 'src/renderer/src/components/CursorGoalControls.tsx'), 'utf8')
     expect(workingDirectoryPopover).toContain('className="composer-context-control cwd-pill"')
     expect(codexControls).toContain('<GoalSummaryBar')
     expect(claude).toContain('<GoalSummaryBar')
+    expect(cursor).toContain('<GoalSummaryBar')
     expect(codexControls).toContain('<GoalProgress')
     expect(claude).toContain('<GoalProgress')
+    expect(cursor).toContain('<GoalProgress')
     expect(goalStyles).toMatch(/\.goal-summary-bar \{[^}]*border: 1px solid var\(--border\);[^}]*border-radius: var\(--radius-control\);[^}]*background: var\(--surface\);/s)
     expect(goalStyles).toMatch(/\.goal-summary-condition \{[^}]*font-size: var\(--text-size-label\);/s)
     expect(goalStyles).toMatch(/\.goal-summary-meta \{[^}]*font-size: var\(--text-size-meta\);/s)

@@ -119,6 +119,7 @@ import { ClaudeContextIndicator } from './ClaudeContextIndicator'
 import { useClaudeRuntime } from './ClaudeRuntimeContext'
 import { ClaudeMcpDialog, claudeMcpCapabilityAdvertised, claudeMcpCapabilitySupported } from './ClaudeMcpDialog'
 import { ClaudeGoalControls, useClaudeGoalsAvailable } from './ClaudeGoalControls'
+import { CursorGoalControls, useCursorGoalsAvailable } from './CursorGoalControls'
 import { openCodeProviderCommandsAvailable } from '@shared/opencode'
 import { opencodeBackendAvailable, opencodeBackendUnavailableReason } from '@shared/runtime-catalog'
 import { RuntimeHealthNotice } from './RuntimeHealth'
@@ -575,6 +576,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     && (codexRuntime.runtime ? codexRuntime.runtime.goal : session.codex_goal)?.status === 'active'
   const claudeRuntime = useClaudeRuntime()
   const claudeGoalsAvailable = useClaudeGoalsAvailable()
+  const cursorGoalsAvailable = useCursorGoalsAvailable()
   const workspaceKey = selectedId ? profileSessionKey(activeProfileId, selectedId, serverIdentity) : null
   const steeringScope = useMemo<SteeringScope | null>(() => selectedId ? {
     profileId: activeProfileId,
@@ -635,6 +637,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const [runtimeMenuSection, setRuntimeMenuSection] = useState<'model' | 'reasoning' | null>(null)
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false)
   const [claudeGoalOpen, setClaudeGoalOpen] = useState(false)
+  const [cursorGoalOpen, setCursorGoalOpen] = useState(false)
   const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false)
   // The @ span "Create new agent" was picked from; the new-agent dialog's confirm inserts the chip there.
   const [newAgentTrigger, setNewAgentTrigger] = useState<ChatMentionTrigger | null>(null)
@@ -837,10 +840,15 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     && codexControls.features?.goals !== false
     && codexRuntime.supported
     && codexRuntime.runtime?.goals_enabled !== false
-  const goalControlsAvailable = !window.agentsDock.sharedChat && (codexGoalsAvailable || claudeGoalsAvailable)
-  const goalTitle = t(session?.backend === 'claude' ? 'claudeGoal.title' : 'codexGoal.title')
+  const goalControlsAvailable = !window.agentsDock.sharedChat && (codexGoalsAvailable || claudeGoalsAvailable || cursorGoalsAvailable)
+  const goalTitle = t(session?.backend === 'claude'
+    ? 'claudeGoal.title'
+    : session?.backend === 'cursor'
+      ? 'cursorGoal.title'
+      : 'codexGoal.title')
   const openGoalControls = () => {
     if (session?.backend === 'claude') setClaudeGoalOpen(true)
+    else if (session?.backend === 'cursor') setCursorGoalOpen(true)
     else if (session?.backend === 'codex') window.dispatchEvent(new CustomEvent('agentsdock:open-codex-controls', {
       detail: { sessionId: session.id, focus: 'goal' }
     }))
@@ -854,6 +862,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     if (command.id === 'mail') return TEAM_NETWORK_UI_ENABLED && !teamMessagesAdvertised
     if (command.id === 'goal') {
       if (session.backend === 'claude') return claudeGoalsAvailable
+      if (session.backend === 'cursor') return cursorGoalsAvailable
       return codexGoalsAvailable
     }
     if (command.id === 'reasoning') {
@@ -870,7 +879,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     if (command.id === 'import') return localSessionImportSupported(health)
     if (command.id === 'split') return !splitOpen
     return true
-  }, [catalog, claudeGoalsAvailable, claudeMcpAvailable, claudeRuntime.runtime?.features?.compact, claudeRuntime.supported, codexGoalsAvailable, codexRuntime.supported, crossChatSupported, healthRevision, session, splitOpen, teamMessagesAdvertised])
+  }, [catalog, claudeGoalsAvailable, claudeMcpAvailable, claudeRuntime.runtime?.features?.compact, claudeRuntime.supported, codexGoalsAvailable, codexRuntime.supported, crossChatSupported, cursorGoalsAvailable, healthRevision, session, splitOpen, teamMessagesAdvertised])
   const activeProviderCommandState: ProviderCommandLoadState = providerCommandState.key === providerCommandsKey
     ? providerCommandState
     : { key: providerCommandsKey, status: 'idle', snapshot: null }
@@ -880,7 +889,10 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   )
   const allComposerCommands = useMemo(
     () => [...COMPOSER_COMMANDS.map(command => command.id === 'goal' && session?.backend === 'claude'
-      ? { ...command, description: t('claudeGoal.commandDescription') } : command), ...dynamicComposerCommands],
+      ? { ...command, description: t('claudeGoal.commandDescription') }
+      : command.id === 'goal' && session?.backend === 'cursor'
+        ? { ...command, description: t('cursorGoal.commandDescription') }
+        : command), ...dynamicComposerCommands],
     [dynamicComposerCommands, getLocale(), session?.backend]
   )
   const commandCandidates = useMemo(
@@ -1020,6 +1032,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     setRuntimeMenuSection(null)
     setMcpDialogOpen(false)
     setClaudeGoalOpen(false)
+    setCursorGoalOpen(false)
     setWorkingDirectoryOpen(false)
     if (!selectedId) {
       draftRef.current = ''
@@ -1374,7 +1387,8 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
       return
     }
     const claudeGoalCommand = session.backend === 'claude' && /^\s*\/goal\s*$/iu.test(outgoing)
-    if (consumeComposer && session.backend === 'claude' && (isStandaloneMcpCommand(outgoing) || claudeGoalCommand)) {
+    const cursorGoalCommand = session.backend === 'cursor' && cursorGoalsAvailable && /^\s*\/goal\s*$/iu.test(outgoing)
+    if (consumeComposer && ((session.backend === 'claude' && (isStandaloneMcpCommand(outgoing) || claudeGoalCommand)) || cursorGoalCommand)) {
       draftRef.current = ''
       draftDirtyRef.current = true
       referencesRef.current = []
@@ -1400,6 +1414,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
         ]).catch(() => undefined)
       }
       if (claudeGoalCommand) setClaudeGoalOpen(true)
+      else if (cursorGoalCommand) setCursorGoalOpen(true)
       else setMcpDialogOpen(true)
       return
     }
@@ -2063,6 +2078,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
       </div>}
       <fieldset className="composer-goal-controls" disabled={writeDisabled}><CodexGoalBar /></fieldset>
       <ClaudeGoalControls open={claudeGoalOpen} onOpenChange={setClaudeGoalOpen} disabled={writeDisabled} />
+      <CursorGoalControls open={cursorGoalOpen} onOpenChange={setCursorGoalOpen} disabled={writeDisabled} />
       <div className={`composer ${dropActive ? 'drop-active' : ''}${writeDisabled ? ' write-disabled' : ''}`}>
       <div className="composer-scroll-region">
         <fieldset className="composer-queue-controls" disabled={writeDisabled}>
