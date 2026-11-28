@@ -258,7 +258,7 @@ describe('sidebar chat rename', () => {
     expect(requestNewChat).toHaveBeenCalledWith({ folder: 'Research', backend: 'cursor' })
   })
 
-  it('explains an unavailable Gemini CLI from the folder menu without creating a chat', async () => {
+  it('explains an unavailable Antigravity CLI from the folder menu without creating a chat', async () => {
     const message = 'The NVIDIA Inference Hub budget for this credential is exhausted.'
     const requestNewChat = vi.fn()
     useAppStore.setState({
@@ -268,7 +268,7 @@ describe('sidebar chat rename', () => {
     })
     render(<Sidebar />)
     fireEvent.contextMenu(screen.getByText('General').closest('.section-header')!)
-    await userEvent.setup().click(screen.getByRole('menuitem', { name: 'New Gemini CLI Chat · Unavailable' }))
+    await userEvent.setup().click(screen.getByRole('menuitem', { name: 'New Antigravity Chat · Unavailable' }))
     expect(useAppStore.getState().error).toBe(message)
     expect(requestNewChat).not.toHaveBeenCalled()
   })

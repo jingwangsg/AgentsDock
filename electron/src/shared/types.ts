@@ -467,7 +467,7 @@ export interface Session {
   claude_transport?: string | null
   claude_permission_mode?: ClaudePermissionMode | null
   gemini_session_id?: string | null
-  gemini_permission_mode?: 'default' | 'plan' | 'full_access' | null
+  gemini_permission_mode?: 'default' | 'accept_edits' | 'plan' | 'full_access' | null
   cursor_session_id?: string | null
   cursor_permission_mode?: CursorPermissionMode | null
   opencode_session_id?: string | null

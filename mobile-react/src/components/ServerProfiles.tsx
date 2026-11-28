@@ -53,7 +53,7 @@ export type {
 type Awaitable<T> = T | Promise<T>
 type ActionResult = boolean | void
 type CreatedProfile = string | Pick<ServerProfileListItem, 'id'>
-const cliNames: Record<Backend, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', gemini: 'Gemini CLI' }
+const cliNames: Record<Backend, string> = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', gemini: 'Antigravity CLI' }
 
 interface CommonServerProfileProps {
   profiles: readonly ServerProfileListItem[]

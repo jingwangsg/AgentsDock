@@ -1353,7 +1353,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       // An admin action goes only to the server the profile pinned, as on the active connection.
       const health = profile.serverIdentity || backend === 'gemini' ? await server.health() : null
-      if (backend === 'gemini' && !geminiBackendSupported(health)) throw new Error('Update this AgentsServer to enable Gemini CLI updates.')
+      if (backend === 'gemini' && !geminiBackendSupported(health)) throw new Error('Update this AgentsServer to enable Antigravity CLI updates.')
       if (profile.serverIdentity && health?.server_identity !== profile.serverIdentity) {
         throw new Error('This server reports a different identity. Select it once to confirm the change, then update again.')
       }
@@ -2907,7 +2907,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const session = get().sessions.find(value => value.id === sessionId)
     if (!session) return false
     if (steer && session.backend === 'gemini' && get().activeSessionIds.has(sessionId)) {
-      set({ error: 'Gemini CLI does not support live steering. Queue the message or stop the active turn.' }); return false
+      set({ error: 'Antigravity does not support live steering. Queue the message or stop the active turn.' }); return false
     }
     const selectionError = runtimeSelectionError(get().health, get().runtime, session.backend, session.model)
     if (selectionError) {
@@ -3460,7 +3460,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   async forkSession(sessionId, expectedGeneration) {
     if (get().sessions.find(chat => chat.id === sessionId)?.backend === 'gemini') {
-      set({ error: 'Native Gemini CLI session forks are unavailable.' }); return
+      set({ error: 'Native Antigravity conversation forks are unavailable.' }); return
     }
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope) return
@@ -3941,7 +3941,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   async runQueuedNow(sessionId, queuedId, expectedGeneration) {
     if (get().activeSessionIds.has(sessionId) && get().sessions.find(chat => chat.id === sessionId)?.backend === 'gemini') {
-      set({ error: 'Gemini CLI does not support live steering. Wait for the active turn or stop it first.' }); return false
+      set({ error: 'Antigravity does not support live steering. Wait for the active turn or stop it first.' }); return false
     }
     const queuedTurns = get().snapshots[sessionId]?.queuedTurns ?? []
     const queued = queuedTurns.find(turn => turn.queued_id === queuedId)
@@ -6449,7 +6449,7 @@ async function notifyOnce(scope: ConnectionScope, session: Session, turnKey: str
     await Notifications.scheduleNotificationAsync({
       content: {
         title: session.title,
-        body: session.backend === 'gemini' ? 'Gemini CLI turn finished' : session.backend === 'cursor' ? 'Cursor turn finished' : 'Response finished',
+        body: session.backend === 'gemini' ? 'Antigravity turn finished' : session.backend === 'cursor' ? 'Cursor turn finished' : 'Response finished',
         data: { profileId: scope.profileId, serverIdentity: scope.namespace, sessionId: session.id },
       },
       trigger: null,

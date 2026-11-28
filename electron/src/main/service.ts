@@ -2019,7 +2019,7 @@ export class AppService {
           try { if (geminiBackendSupported(await probe.health())) backends.push('gemini') } finally { probe.dispose() }
         } catch (error) {
           failed = true
-          results.push(`Gemini CLI capability: ${errorText(error)}`)
+          results.push(`Antigravity capability: ${errorText(error)}`)
         }
         for (const backend of backends) {
           onProgress({ profileId: profile.id, step: backend })
@@ -3071,7 +3071,7 @@ export class AppService {
       throw new Error('Cursor Import Chat requires a server with Cursor local import support.')
     }
     if (normalized.some(item => item.backend === 'gemini') && !snapshotImportSupported(this.health, 'gemini')) {
-      throw new Error('Gemini Import Chat requires a server with Gemini CLI local import support.')
+      throw new Error('Antigravity Import Chat requires a server with Antigravity local import support.')
     }
     const batchLimit = localSessionImportBatchLimit(capability)
     const results: BulkImportSessionResult[] = []

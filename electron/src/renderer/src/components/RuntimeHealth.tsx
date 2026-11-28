@@ -166,7 +166,7 @@ function RuntimeStatus({
   if (compact && !chatError && !providerNeedsAttention && !needsClaudeToken) return null
   const tone = chatError || needsClaudeToken ? 'warning' : optionalUnavailable ? 'error' : runtimeDiagnosticTone(diagnostic)
   const Icon = tone === 'ready' ? CheckCircle2 : tone === 'error' ? XCircle : tone === 'warning' ? AlertTriangle : CircleHelp
-  const provider = backend === 'gemini' ? 'Gemini CLI' : backend === 'claude' ? 'Claude Code' : backend === 'cursor' ? 'Cursor' : backend === 'opencode' ? 'OpenCode' : codexProvider === 'custom' ? t('codexProvider.label') : 'Codex'
+  const provider = backend === 'gemini' ? 'Antigravity CLI' : backend === 'claude' ? 'Claude Code' : backend === 'cursor' ? 'Cursor' : backend === 'opencode' ? 'OpenCode' : codexProvider === 'custom' ? t('codexProvider.label') : 'Codex'
   const optionalUnavailableDetail = optionalUnavailable
     ? (backend === 'gemini' ? runtimeSelectionError(health, catalog, backend) : backend === 'opencode' ? opencodeBackendUnavailableReason(health, catalog) : cursorBackendUnavailableReason(health, catalog)) || ''
     : ''

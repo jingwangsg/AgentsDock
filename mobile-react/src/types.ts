@@ -423,7 +423,7 @@ export interface Session {
   claude_pending_interaction_count?: number | null
   claude_needs_user_action?: boolean | null
   gemini_session_id?: string | null
-  gemini_permission_mode?: 'default' | 'plan' | 'full_access' | null
+  gemini_permission_mode?: 'default' | 'accept_edits' | 'plan' | 'full_access' | null
   cursor_session_id?: string | null
   provider_jobs_access?: ProviderJobsAccess | null
   parent_id?: string | null
@@ -505,8 +505,8 @@ export interface RuntimeDiagnostic {
   oauth_token_configured?: boolean
 }
 export interface RuntimeBackendCatalog {
-  permission_modes?: ('default' | 'plan' | 'full_access')[]
-  default_permission_mode?: 'default' | 'plan' | 'full_access'
+  permission_modes?: ('default' | 'accept_edits' | 'plan' | 'full_access')[]
+  default_permission_mode?: 'default' | 'accept_edits' | 'plan' | 'full_access'
   models: RuntimeOption[]
   efforts: RuntimeOption[]
   available?: boolean

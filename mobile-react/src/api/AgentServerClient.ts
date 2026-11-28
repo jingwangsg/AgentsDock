@@ -382,7 +382,7 @@ export class AgentServerClient {
     } catch (error) {
       if ((backend === 'cursor' || backend === 'gemini') && error instanceof ServerError
         && (error.status === 422 || (error.status === 404 && error.detail === 'Not Found'))) {
-        throw new Error(`Update this AgentsServer to enable ${backend === 'gemini' ? 'Gemini' : 'Cursor'} CLI updates.`)
+        throw new Error(`Update this AgentsServer to enable ${backend === 'gemini' ? 'Antigravity' : 'Cursor'} CLI updates.`)
       }
       throw error
     }
@@ -541,7 +541,7 @@ export class AgentServerClient {
 
   async createSession(input: CreateSessionInput): Promise<Session> {
     if (input.providerId && input.backend === 'gemini' && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(input.providerId)) {
-      throw new Error('Gemini CLI requires a canonical session UUID.')
+      throw new Error('Antigravity requires a canonical conversation UUID.')
     }
     return (await this.post<{ session: Session }>('/api/sessions', {
       title: input.title,
