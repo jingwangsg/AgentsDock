@@ -3052,6 +3052,7 @@
   "updateAll.count": "{server}（{count}）",
   "updateAll.unchecked": "{server}（无法检查）",
   "updateAll.anyway": "仍然更新",
+  "updateAll.hubJob": "hub 正在执行部署或更新：{message}",
   "sessionExport.markdown": "下载为 Markdown",
   "sessionExport.html": "下载为 HTML",
   "sessionExport.jsonl": "下载事件日志（JSONL）",

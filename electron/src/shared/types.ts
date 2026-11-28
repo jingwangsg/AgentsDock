@@ -2354,6 +2354,8 @@ export interface RemoteServerDeployJob {
   error: string | null
   log: RemoteServerDeployLogEntry[]
   server: RemoteServer | null
+  /** The hub's own Update & redeploy all (a phone starts it): the hub is restarting, so a follower waits for a new server instance. */
+  restarting?: boolean
   /** What a deploy's CLI step could not do although the server is deployed, one sentence each. Absent from a hub without that step. */
   cli_failures?: string[]
 }
@@ -2951,6 +2953,7 @@ export interface AppEventMap {
   'server:setup-progress': ServerSetupProgress
   'remote-servers:redeploy-progress': ServerSetupProgress
   'remote-servers:update-all-progress': ServerUpdateAllProgress
+  'remote-servers:running-job-progress': ServerSetupProgress
   'server:files': ProfileFilesEvent
   'server:timeline': ProfileTimelineEvent
   'terminal:data': ProfileTerminalDataEvent

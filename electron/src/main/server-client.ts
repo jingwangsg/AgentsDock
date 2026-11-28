@@ -962,7 +962,8 @@ export class AgentServerClient {
   // Hub for SSH-only remote servers (see server/remote_servers.py): this
   // server can deploy and proxy other AgentsServer installs it reaches by
   // SSH. Never returns a remote's own token; the client keeps using the hub's.
-  listRemoteServers(): Promise<{ servers: RemoteServer[] }> {
+  /** `running_job_id`: the deploy or update-all job the hub runs now; a hub from before the field sends none. */
+  listRemoteServers(): Promise<{ servers: RemoteServer[]; running_job_id?: string | null }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers')
   }
   startRemoteDeploy(input: RemoteServerDeployInput): Promise<{ job_id: string }> {
@@ -987,8 +988,9 @@ export class AgentServerClient {
   restartHub(): Promise<{ restarting: boolean }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers/hub/restart', { method: 'POST' })
   }
-  startRemoteRedeploy(remoteId: string): Promise<{ job_id: string }> {
-    return this.privilegedNativeRequest(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST' })
+  /** `force`: the user confirmed that the remote's running chats stop. Without it the hub's deploy waits for them. */
+  startRemoteRedeploy(remoteId: string, force: boolean): Promise<{ job_id: string }> {
+    return this.privilegedNativeRequest(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST', body: JSON.stringify({ force }) })
   }
   setRemoteServerHidden(remoteId: string, hidden: boolean): Promise<{ server: RemoteServer }> {
     return this.privilegedNativeRequest(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}`, {

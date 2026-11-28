@@ -266,6 +266,10 @@ export function registerIpc(
   handleWithEvent('remote-servers:update-all', (event, force) => service.updateAndRedeployAll(force === true, progress => {
     if (!event.sender.isDestroyed()) event.sender.send('remote-servers:update-all-progress', progress)
   }))
+  // Its own progress channel too: these lines belong to no row.
+  handleWithEvent('remote-servers:follow-running-job', event => service.followRunningHubJob(progress => {
+    if (!event.sender.isDestroyed()) event.sender.send('remote-servers:running-job-progress', progress)
+  }))
   handle('servers:update-cli', (profileId, backend) => service.updateServerRuntimeCli(profileId, backend))
   handle('hub:adopt-local-token', token => service.retryLocalHubToken(typeof token === 'string' ? token : undefined))
   handle('hub:local-token-files', () => localHubConfigDirs().map(dir => join(dir, 'env')))

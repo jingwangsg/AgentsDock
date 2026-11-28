@@ -3052,6 +3052,7 @@
   "updateAll.count": "{server} ({count})",
   "updateAll.unchecked": "{server} (couldn't check)",
   "updateAll.anyway": "Update anyway",
+  "updateAll.hubJob": "A deployment or update is running on the hub: {message}",
   "sessionExport.markdown": "Download as Markdown",
   "sessionExport.html": "Download as HTML",
   "sessionExport.jsonl": "Download event log (JSONL)",

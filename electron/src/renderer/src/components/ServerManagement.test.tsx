@@ -2,7 +2,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentsDockAPI } from '@shared/ipc'
-import type { PublicServerProfile, ServerUpdateAllProgress } from '@shared/types'
+import type { PublicServerProfile, ServerSetupProgress, ServerUpdateAllProgress } from '@shared/types'
 import { useAppStore } from '../store/app-store'
 import { trackEvent } from '../lib/analytics'
 import { ServerManagement, serverOrderAfterDrag, useMovedCliFailures } from './ServerManagement'
@@ -83,9 +83,11 @@ describe('ServerManagement', () => {
   const remoteMove = vi.fn()
   const remoteRedeploy = vi.fn()
   const remoteUpdateAll = vi.fn()
+  const remoteFollowRunningJob = vi.fn()
   const remoteSetHidden = vi.fn()
   const remoteRename = vi.fn()
   const progressListeners = new Set<(value: ServerUpdateAllProgress) => void>()
+  const runningJobListeners = new Set<(value: ServerSetupProgress) => void>()
   const pairingUrl = vi.fn()
   const copyToken = vi.fn()
   const startLocalServer = vi.fn()
@@ -107,9 +109,12 @@ describe('ServerManagement', () => {
     remoteMove.mockReset().mockResolvedValue([])
     remoteRedeploy.mockReset()
     remoteUpdateAll.mockReset()
+    // The hub runs no job unless a test says so.
+    remoteFollowRunningJob.mockReset().mockResolvedValue(null)
     remoteSetHidden.mockReset().mockResolvedValue(undefined)
     remoteRename.mockReset().mockResolvedValue(undefined)
     progressListeners.clear()
+    runningJobListeners.clear()
     pairingUrl.mockReset().mockResolvedValue('http://nvmac.tail46daa8.ts.net:7850')
     copyToken.mockReset().mockResolvedValue(true)
     startLocalServer.mockReset().mockResolvedValue(undefined)
@@ -124,12 +129,14 @@ describe('ServerManagement', () => {
       configurable: true,
       value: {
         servers: { list, update, remove, reorder },
-        remoteServers: { deploy: remoteDeploy, cancel: remoteCancel, remove: remoteRemove, move: remoteMove, redeploy: remoteRedeploy, updateAll: remoteUpdateAll, setHidden: remoteSetHidden, rename: remoteRename },
+        remoteServers: { deploy: remoteDeploy, cancel: remoteCancel, remove: remoteRemove, move: remoteMove, redeploy: remoteRedeploy, updateAll: remoteUpdateAll, followRunningJob: remoteFollowRunningJob, setHidden: remoteSetHidden, rename: remoteRename },
         hub: { pairingUrl, copyToken, startLocalServer, restartLocalServer, startMirror, stopMirror },
-        events: { on: (name: string, listener: (value: ServerUpdateAllProgress) => void) => {
-          if (name !== 'remote-servers:update-all-progress') return () => undefined
-          progressListeners.add(listener)
-          return () => progressListeners.delete(listener)
+        events: { on: (name: string, listener: (value: never) => void) => {
+          const listeners: Set<(value: never) => void> | null = name === 'remote-servers:update-all-progress' ? progressListeners
+            : name === 'remote-servers:running-job-progress' ? runningJobListeners : null
+          if (!listeners) return () => undefined
+          listeners.add(listener)
+          return () => listeners.delete(listener)
         } }
       } as unknown as AgentsDockAPI
     })
@@ -375,6 +382,32 @@ describe('ServerManagement', () => {
     expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeEnabled()
     // The listener is gone once the run ends.
     expect(progressListeners.size).toBe(0)
+  })
+
+  it('shows a deployment or update the hub already runs when the list opens, and keeps Update & redeploy all busy', async () => {
+    let finish: (result: { failures: string | null }) => void = () => {}
+    remoteFollowRunningJob.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    useAppStore.setState({ profiles: [hub, osmo, gb300], activeProfileId: osmo.id })
+    render(<ServerManagement />)
+    expect(remoteFollowRunningJob).toHaveBeenCalledOnce()
+    // The hub is asked; until it reports a job the list is as usual.
+    expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeEnabled()
+
+    // Started on a phone: its lines arrive although nothing was pressed here.
+    act(() => runningJobListeners.forEach(listener => listener({ phase: 'install', message: 'OSMO: Uploading AgentsServer source to osmo_9000…' })))
+    act(() => runningJobListeners.forEach(listener => listener({ phase: 'install', message: 'GB300: Waiting for running work before redeploy' })))
+    expect(screen.getByText('A deployment or update is running on the hub: GB300: Waiting for running work before redeploy')).toBeInTheDocument()
+    expect(screen.queryByText(/Uploading AgentsServer source/)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Redeploy GB300' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Add server' })).toBeDisabled()
+
+    // What the job could not do stays; the actions are usable again.
+    await act(async () => finish({ failures: 'GB300: Running work did not finish within 10 minutes; this server was not redeployed.' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('GB300: Running work did not finish within 10 minutes; this server was not redeployed.')
+    expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Redeploy GB300' })).toBeEnabled()
+    expect(runningJobListeners.size).toBe(0)
   })
 
   it('asks before redeploying a remote whose running chats could not be checked', async () => {

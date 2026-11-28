@@ -413,6 +413,32 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
     }
   }
 
+  // A deploy or Update & redeploy all the hub already runs when this list opens: one a phone started, or this app
+  // before its window reloaded. Its latest line shows under the heading, and `busy` keeps the actions that would
+  // collide with it disabled, as during a run started here.
+  const [hubJob, setHubJob] = useState<{ text: string; failed?: boolean } | null>(null)
+  const hubId = hub?.id
+  useEffect(() => {
+    if (!hubId) return
+    let open = true
+    let following = false
+    const stop = window.agentsDock.events?.on?.('remote-servers:running-job-progress', value => {
+      if (!open) return
+      following = true
+      setBusy('update-all')
+      setHubJob({ text: t('updateAll.hubJob', { message: value.message }) })
+    })
+    void window.agentsDock.remoteServers.followRunningJob().then(
+      result => { if (open && result) setHubJob(result.failures ? { failed: true, text: result.failures } : null) },
+      error => { if (open) setHubJob({ failed: true, text: cleanIPCError(errorMessage(error)) }) }
+    ).finally(() => {
+      stop?.()
+      // Only a `busy` this effect set: a run the user started meanwhile owns its own.
+      if (open && following) setBusy(null)
+    })
+    return () => { open = false; stop?.() }
+  }, [hubId])
+
   // Phones connect to the same hub over Tailscale; the token stays in the main process.
   const [pairingUrl, setPairingUrl] = useState<string | null>(null)
   const [tokenCopied, setTokenCopied] = useState(false)
@@ -465,6 +491,9 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
           })}</small>
           <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void updateAll(true)}>{t('updateAll.anyway')}</button>
           <button type="button" className="quiet-button" onClick={() => setUpdateAllConfirm(null)}>{t('editor.cancel')}</button>
+        </div>}
+        {hubJob && <div className="server-management-work">
+          <small className={hubJob.failed ? 'server-management-error' : ''} role={hubJob.failed ? 'alert' : 'status'}>{hubJob.text}</small>
         </div>}
       </div>
       {hub && <button type="button" className="quiet-button" disabled={updateAllBlocked} title={t('updateAll.title')} onClick={() => void updateAll(false)}>
