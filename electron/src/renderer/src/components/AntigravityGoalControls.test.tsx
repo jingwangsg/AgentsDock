@@ -94,6 +94,19 @@ describe('Antigravity goals', () => {
     expect(within(dialog).getByRole('button', { name: 'Replace goal' })).toBeDisabled()
   })
 
+  it('stops waiting when the queue drops the command before its turn starts', async () => {
+    render(surface(active, { open: true, running: true }))
+    const dialog = screen.getByRole('dialog', { name: 'Antigravity goal' })
+    const user = userEvent.setup()
+    await user.click(within(dialog).getByRole('button', { name: 'Replace goal' }))
+    expect(await within(dialog).findByText(requested)).toBeInTheDocument()
+    // The server removes a queued turn it cannot start, for example when the runtime check refuses it.
+    serverEvent('turn_stopped')
+    serverEvent('turn_unqueued')
+    expect(screen.queryByText(requested)).not.toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: 'Replace goal' })).toBeEnabled()
+  })
+
   it('keeps a rejected request in the dialog with its reason', async () => {
     setGoal.mockRejectedValueOnce(new Error("Error invoking remote method 'gemini:goal:set': Error: Enter a goal for Antigravity"))
     render(surface(session, { open: true }))

@@ -38,7 +38,8 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
   const [error, setError] = useState<string | null>(null)
   const [mutating, setMutating] = useState(false)
   // A request shows as waiting until the goal changes or the turn that runs its command ends. That turn is the first
-  // to start after the request: a turn running before it ends first when Force Send stops it.
+  // to start after the request: a turn running before it ends first when Force Send stops it. A queued command the
+  // server cannot start leaves the queue without a turn; another queued message removed then also ends the wait.
   const request = useRef<{ goalKey: string; started: boolean } | null>(null)
   const [waiting, setWaiting] = useState(false)
   const [now, setNow] = useState(Date.now)
@@ -77,7 +78,7 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
       if (!request.current || payload.profileId !== activeProfileId || payload.profileGeneration !== profileGeneration
         || event.session_id !== session.id) return
       if (event.type === 'turn_started') request.current.started = true
-      else if (request.current.started && (event.type === 'turn_finished' || event.type === 'turn_stopped')) endWait()
+      else if (request.current.started ? event.type === 'turn_finished' || event.type === 'turn_stopped' : event.type === 'turn_unqueued') endWait()
     })
   }, [activeProfileId, available, profileGeneration, session.id])
 
