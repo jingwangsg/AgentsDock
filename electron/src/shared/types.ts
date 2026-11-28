@@ -1336,6 +1336,8 @@ export interface Event extends SharedChatAttribution {
   to_run_id?: string | null
   removed_events?: number | null
   provider_rewind?: string | null
+  /** Agent mail this chat's agent read in the removed turns: it stays read and is not delivered again. */
+  read_mail_removed?: number | null
   /** `history_reload`: the range was an import batch removed by Reload history, not a rewind. */
   reason?: string | null
   byte_count?: number | null
