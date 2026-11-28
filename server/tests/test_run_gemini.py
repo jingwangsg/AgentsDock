@@ -461,6 +461,7 @@ class GeminiRewindTests(unittest.TestCase):
 
     def test_a_copy_keeps_the_turns_before_the_cut_and_the_source_is_unchanged(self):
         copy = gemini_history.copy_conversation(self.home, self.source, turns=2)
+        self.assertEqual(gemini_history.conversation_path(self.home, copy).stat().st_mode & 0o777, 0o600)
         with closing(sqlite3.connect(gemini_history.conversation_path(self.home, copy))) as db:
             self.assertEqual(db.execute("SELECT max(idx) FROM steps").fetchone(), (5,))
             self.assertEqual(db.execute("SELECT count(*) FROM executor_metadata").fetchone(), (2,))

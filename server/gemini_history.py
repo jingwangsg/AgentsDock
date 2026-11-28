@@ -6,6 +6,7 @@ conversation and an edited turn continues a copy cut before that turn. Both copy
 file, which is not a documented format, so every operation first checks the tables and columns it uses.
 """
 from contextlib import closing
+import os
 from pathlib import Path
 import re
 import shutil
@@ -81,6 +82,8 @@ def copy_conversation(home: str | Path, source_id: str, *, turns: int | None = N
     copy_id = str(uuid.uuid4())
     target = conversation_path(home, copy_id)
     try:
+        # Private like the CLI's own conversation files; SQLite gives its -wal and -shm files the same mode.
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as src, closing(sqlite3.connect(target)) as dst:
             checked(src).backup(dst)
             if turns is not None:
