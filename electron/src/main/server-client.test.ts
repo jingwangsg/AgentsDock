@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TERMINAL_SHELL_EXITED_CLOSE_CODE } from '../shared/terminal'
 import { createHash } from 'node:crypto'
-import { closeSync, fstatSync, openSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, read } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -15,6 +15,7 @@ import {
   AgentServerClient,
   LOCAL_SESSION_IMPORT_RESPONSE_MAX_BYTES,
   LOCAL_SESSION_LIST_RESPONSE_MAX_BYTES,
+  type OpenedUploadSource,
   uploadRequestTimeoutMs
 } from './server-client'
 import { PinRevisionConflictError } from './pin-sync'
@@ -2484,7 +2485,11 @@ describe('AgentServerClient live stream', () => {
       await writeFile(path, Buffer.alloc(bytes, 1))
       const fd = openSync(path, 'r')
       return {
-        source: { fd, byteSize: bytes, filename: 'archive.bin' },
+        // A plain read on the test's own descriptor, where production passes its admission's.
+        source: {
+          fd, byteSize: bytes, filename: 'archive.bin',
+          read: (buffer, offset, length, position, callback) => read(fd, buffer, offset, length, position, callback)
+        } satisfies OpenedUploadSource,
         async cleanup() {
           // Unguarded on purpose: the descriptor belongs to its opener, as in production's admission,
           // so an upload that closed it makes this close throw EBADF and fail the test.
@@ -2620,6 +2625,25 @@ describe('AgentServerClient live stream', () => {
           timeoutSignal: () => new AbortController().signal
         })
         await expect(client.uploadOpened('chat', file.source)).rejects.toMatchObject({ name: 'TimeoutError', message: 'The server did not answer the upload.' })
+      } finally {
+        await file.cleanup()
+      }
+    })
+
+    it('stops reading the file when the server answers before the body was sent', async () => {
+      const file = await openedFile(20 * CHUNK)
+      let body: Readable | null = null
+      vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init: RequestInit = {}) => {
+        body = init.body as unknown as Readable // left unread, as by a server that refuses the upload at once
+        return new Response(JSON.stringify({ detail: 'The file is too large.' }), { status: 413, headers: { 'Content-Type': 'application/json' } })
+      }))
+
+      try {
+        const client = new AgentServerClient('http://example.test:7850', 'secret', {
+          timeoutSignal: () => new AbortController().signal
+        })
+        await expect(client.uploadOpened('chat', file.source)).rejects.toMatchObject({ status: 413, message: 'The file is too large.' })
+        expect(body!.destroyed).toBe(true)
       } finally {
         await file.cleanup()
       }

@@ -1187,6 +1187,47 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
             await server.delete_gemini_goal(self.sid)
         self.assertEqual(other.exception.status_code, 400)
 
+    async def test_a_goal_command_force_sent_past_a_starting_or_ending_turn_still_runs_or_leaves_the_queue(self):
+        queued = AsyncMock(return_value={"queued": True, "queued_id": "q1"})
+        # The running turn's CLI is still starting, so Force Send does not interrupt it: the turn is stopped
+        # outright, with the queue left running, so the command runs next.
+        deferred = AsyncMock(return_value={"ok": False, "deferred": True})
+        with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", deferred), \
+                patch.dict(server.CURRENT_TURNS, {self.sid: {"run_id": "r0"}}), \
+                patch.object(server, "stop_turn", AsyncMock(return_value={"ok": True})) as stopped:
+            self.assertEqual(await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it")),
+                             {"accepted": True})
+        stopped.assert_awaited_once_with(self.sid, expected_run_id="r0", require_provider_turn_ready=False,
+                                         pause_queued_turns_on_stop=False)
+        # The starting turn ended meanwhile, and the queue started the command or is about to: nothing is left to stop.
+        for current in ({self.sid: {"run_id": "r1", "queued_id": "q1"}}, {}):
+            with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", deferred), \
+                    patch.dict(server.CURRENT_TURNS, current, clear=True), \
+                    patch.object(server, "stop_turn", AsyncMock()) as stopped:
+                await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it"))
+            stopped.assert_not_awaited()
+        # The running turn ended first, and the queue started the command itself.
+        missing = AsyncMock(side_effect=server.HTTPException(status_code=404, detail="queued turn not found"))
+        with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", missing), \
+                patch.dict(server.CURRENT_TURNS, {self.sid: {"queued_id": "q1", "run_id": "r1"}}):
+            self.assertEqual(await server.delete_gemini_goal(self.sid), {"accepted": True})
+        # A command Force Send could not send leaves the queue, so it does not run later unasked.
+        unqueued = AsyncMock()
+        with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", missing), \
+                patch.dict(server.QUEUED_TURNS, {self.sid: [{"queued_id": "q1"}]}), \
+                patch.object(server, "unqueue_turn", unqueued), self.assertRaises(server.HTTPException) as failed:
+            await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it"))
+        self.assertEqual(failed.exception.status_code, 404)
+        unqueued.assert_awaited_once_with(self.sid, "q1")
+
+    async def test_a_failure_in_the_turns_last_steps_ends_the_turn_as_an_error(self):
+        with patch.object(server, "collect_manifest", AsyncMock(side_effect=RuntimeError("disk full"))):
+            run, task = self.run_turn("Hello")
+            await task
+        terminal = self.events(run)[-1]
+        self.assertEqual((terminal["type"], terminal["is_error"]), ("turn_finished", True))
+        self.assertIn("disk full", terminal["message"])
+
     async def test_canvas_contract_is_scoped_to_the_chat_and_kept_out_of_imported_prompts(self):
         run, task = self.run_turn("Create a Canvas")
         await task

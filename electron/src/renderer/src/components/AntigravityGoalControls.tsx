@@ -28,7 +28,7 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const switchingProfileId = useAppStore(state => state.switchingProfileId)
-  const scope = `${activeProfileId}:${profileGeneration}:${session.id}`
+  const scope = `${activeProfileId}:${profileGeneration}:${session.id}:${session.backend}`
   const scopeRef = useRef(scope)
   scopeRef.current = scope
   const goal = session.gemini_goal ?? null
@@ -53,6 +53,8 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
 
   useEffect(() => {
     setError(null)
+    // A request still out when the scope changed no longer resets this when it returns.
+    setMutating(false)
     endWait()
     wasOpen.current = false
     objectiveEdited.current = false

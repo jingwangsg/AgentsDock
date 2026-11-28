@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants as fsConstants, fstatSync, openSync, read as readDescriptor, realpathSync, statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
 export interface FileUploadGrantScope {
@@ -12,9 +12,22 @@ export interface AdmittedUploadFile {
   readonly canonicalPath: string
   readonly fd: number
   readonly byteSize: number
-  // The caller closes it when its operation ends; the registry does so only at teardown.
+  // Read the file only through this, never with fs.read on `fd`: after close() a read fails without
+  // touching the descriptor.
+  readonly read: UploadFileRead
+  // The caller closes it when its operation ends; the registry does so only at teardown. The
+  // descriptor itself closes when the reads in progress have returned, so none of them can read
+  // a file that has taken its number.
   close(): void
 }
+
+export type UploadFileRead = <TBuffer extends NodeJS.ArrayBufferView>(
+  buffer: TBuffer,
+  offset: number,
+  length: number,
+  position: number | null,
+  callback: (error: NodeJS.ErrnoException | null, bytesRead: number, buffer: TBuffer) => void
+) => void
 
 export interface FileUploadGrantRegistryOptions {
   now?: () => number
@@ -23,6 +36,7 @@ export interface FileUploadGrantRegistryOptions {
   maxAdmissions?: number
   realpath?: (path: string) => string
   isRegularFile?: (path: string) => boolean
+  read?: typeof readDescriptor
 }
 
 interface FileUploadGrant extends FileUploadGrantScope {
@@ -63,6 +77,7 @@ export class FileUploadGrantRegistry {
   private readonly maxAdmissions: number
   private readonly realpath: (path: string) => string
   private readonly isRegularFile: (path: string) => boolean
+  private readonly readDescriptor: typeof readDescriptor
 
   constructor(options: FileUploadGrantRegistryOptions = {}) {
     this.now = options.now ?? Date.now
@@ -71,6 +86,7 @@ export class FileUploadGrantRegistry {
     this.maxAdmissions = positiveInteger(options.maxAdmissions, DEFAULT_MAX_ADMISSIONS)
     this.realpath = options.realpath ?? realpathSync
     this.isRegularFile = options.isRegularFile ?? (path => statSync(path).isFile())
+    this.readDescriptor = options.read ?? readDescriptor
   }
 
   register(paths: readonly string[], scope: FileUploadGrantScope, replaceExisting = true): void {
@@ -209,6 +225,9 @@ export class FileUploadGrantRegistry {
         if (canonicalPath !== grant.canonicalPath) throw unauthorizedPathError()
         const fd = openSync(canonicalPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
         let closed = false
+        let readsInProgress = 0
+        // Best effort: a throw here would skip a read's callback, leaving its reader waiting, or end a teardown loop.
+        const closeDescriptor = () => { try { closeSync(fd) } catch { /* nothing left to do */ } }
         try {
           const info = fstatSync(fd)
           if (
@@ -222,11 +241,29 @@ export class FileUploadGrantRegistry {
             canonicalPath,
             fd,
             byteSize: info.size,
+            read: (buffer, offset, length, position, callback) => {
+              if (closed) {
+                callback(Object.assign(new Error('The upload file was closed.'), { code: 'EBADF' }), 0, buffer)
+                return
+              }
+              readsInProgress += 1
+              try {
+                this.readDescriptor(fd, buffer, offset, length, position, (error, bytesRead) => {
+                  readsInProgress -= 1
+                  if (closed && readsInProgress === 0) closeDescriptor()
+                  callback(error, bytesRead, buffer)
+                })
+              } catch (error) {
+                // A read refused before it started (an invalid argument) never calls back.
+                readsInProgress -= 1
+                throw error
+              }
+            },
             close: () => {
               if (closed) return
               closed = true
               grant.activeAdmissions.delete(admitted)
-              try { closeSync(fd) } catch { /* already closed by teardown */ }
+              if (readsInProgress === 0) closeDescriptor()
             }
           }
           candidates.push({ grant, admitted })
@@ -394,7 +431,8 @@ export class FileUploadGrantRegistry {
 }
 
 // Teardown only: revokeRenderer and clear run after the service has aborted
-// the file operations using these descriptors, so none is still being read.
+// the file operations using these descriptors; a read still in progress keeps
+// its descriptor open until it returns.
 function closeHeldDescriptors(grant: FileUploadGrant): void {
   for (const admitted of [...grant.activeAdmissions]) admitted.close()
 }

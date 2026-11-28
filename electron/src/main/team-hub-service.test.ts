@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdtempSync, openSync, read, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1729,7 +1729,8 @@ describe('TeamHubService embedded discovery', () => {
         idempotencyKey: '42e7bb2e-3b47-4be7-89fc-2cecd90f4434'
       }, {
         requestedPath: largePath, canonicalPath: largePath, fd: largeFd,
-        byteSize: 4 * 1024 * 1024, close: vi.fn()
+        byteSize: 4 * 1024 * 1024, close: vi.fn(),
+        read: (buffer, offset, length, position, callback) => read(largeFd, buffer, offset, length, position, callback)
       }, hashAbort.signal)
       queueMicrotask(() => hashAbort.abort(new Error('renderer destroyed during hash')))
       await expect(hashing).rejects.toThrow('renderer destroyed during hash')
@@ -1761,7 +1762,8 @@ describe('TeamHubService embedded discovery', () => {
         teamId: 'team-1', attachmentId: 'attachment-1', path: smallPath
       }, {
         requestedPath: smallPath, canonicalPath: smallPath, fd: smallFd,
-        byteSize: contents.byteLength, close: vi.fn()
+        byteSize: contents.byteLength, close: vi.fn(),
+        read: (buffer, offset, length, position, callback) => read(smallFd, buffer, offset, length, position, callback)
       }, chunkAbort.signal)
       await vi.waitFor(() => expect(test.client.uploadTeamAttachmentChunk).toHaveBeenCalledOnce())
       chunkAbort.abort(new Error('renderer destroyed during upload'))

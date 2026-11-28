@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { fstatSync, read as readFileDescriptor } from 'node:fs'
+import { fstatSync } from 'node:fs'
 import { basename } from 'node:path'
 import type {
   TeamHubBootstrapInput,
@@ -4848,7 +4848,7 @@ function messageForError(error: unknown): string {
 }
 
 async function inspectAttachmentFile(
-  source: Pick<AdmittedUploadFile, 'fd' | 'byteSize'>,
+  source: Pick<AdmittedUploadFile, 'fd' | 'byteSize' | 'read'>,
   maximumBytes?: number,
   signal?: AbortSignal
 ): Promise<{ byteSize: number; sha256: string }> {
@@ -4868,7 +4868,7 @@ async function inspectAttachmentFile(
   let offset = 0
   while (offset < before.size) {
     const length = Math.min(buffer.length, before.size - offset)
-    const bytesRead = await readDescriptor(source.fd, buffer, length, offset, signal)
+    const bytesRead = await readAdmitted(source, buffer, length, offset, signal)
     if (bytesRead !== length) throw new Error('Team attachment changed while it was being inspected.')
     hash.update(buffer.subarray(0, bytesRead))
     offset += bytesRead
@@ -4882,7 +4882,7 @@ async function inspectAttachmentFile(
 }
 
 async function uploadVerifiedAttachment(
-  source: Pick<AdmittedUploadFile, 'fd' | 'byteSize'>,
+  source: Pick<AdmittedUploadFile, 'fd' | 'byteSize' | 'read'>,
   attachment: { byte_size: number; sha256: string },
   chunkBytes: number,
   maximumBytes: number,
@@ -4905,7 +4905,7 @@ async function uploadVerifiedAttachment(
   while (offset < opened.size) {
     const length = Math.min(chunkBytes, opened.size - offset)
     const bytes = new Uint8Array(length)
-    const bytesRead = await readDescriptor(source.fd, bytes, length, offset, signal)
+    const bytesRead = await readAdmitted(source, bytes, length, offset, signal)
     if (bytesRead !== length) throw new Error('Team attachment changed during upload.')
     hash.update(bytes)
     await upload(bytes, offset)
@@ -4921,8 +4921,10 @@ async function uploadVerifiedAttachment(
   ) throw new Error('Team attachment changed during upload.')
 }
 
-function readDescriptor(
-  fd: number,
+// An abort settles this at once while the read goes on; the admission keeps the descriptor open until that
+// read returns.
+function readAdmitted(
+  source: Pick<AdmittedUploadFile, 'read'>,
   buffer: Uint8Array,
   length: number,
   position: number,
@@ -4935,7 +4937,7 @@ function readDescriptor(
     }
     const onAbort = () => reject(signal?.reason ?? new Error('The attachment operation was cancelled.'))
     signal?.addEventListener('abort', onAbort, { once: true })
-    readFileDescriptor(fd, buffer, 0, length, position, (error, bytesRead) => {
+    source.read(buffer, 0, length, position, (error, bytesRead) => {
       signal?.removeEventListener('abort', onAbort)
       if (signal?.aborted) reject(signal.reason ?? new Error('The attachment operation was cancelled.'))
       else if (error) reject(error)

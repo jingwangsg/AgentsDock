@@ -1,4 +1,4 @@
-import { createReadStream, openAsBlob, read } from 'node:fs'
+import { createReadStream, openAsBlob } from 'node:fs'
 import { parseProviderUsage, type ProviderUsageSnapshot, type UsageBackend } from '../shared/provider-usage'
 import { parseCodexAuthStatus } from '../shared/codex-auth'
 import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, RuntimeCliUpdate, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
@@ -135,6 +135,7 @@ import { PinRevisionConflictError } from './pin-sync'
 import { PORT_TUNNEL_SSH_PORT, PORT_TUNNEL_SUBPROTOCOL } from './port-tunnel-manager'
 import { SecurePeerRequestAdmission } from './secure-peer-request-admission'
 import { appLog } from './logger'
+import type { UploadFileRead } from './file-upload-grants'
 import { networkErrorDetails } from './network-error'
 import {
   parseMailHintPacket, TEAM_MAIL_HINTS_MAX_PACKET_CHARS, TEAM_MAIL_HINTS_PATH, TEAM_MAIL_HINTS_PROTOCOL,
@@ -357,6 +358,8 @@ export interface OpenedUploadSource {
   fd: number
   byteSize: number
   filename: string
+  // The admission's read, which keeps the descriptor open until the reads in progress return.
+  read: UploadFileRead
 }
 
 export interface TerminalConnection {
@@ -1857,7 +1860,7 @@ export class AgentServerClient {
       stallTimer = setTimeout(() => watchdog.abort(new DOMException(failure, 'TimeoutError')), timeoutMs)
     }
     const onChunk = (): void => expectProgressWithin(this.uploadStallTimeoutMs, 'The upload stalled.')
-    const body = multipartFileBody(source.fd, source.byteSize, prefix, suffix, {
+    const body = multipartFileBody(source, prefix, suffix, {
       onChunk,
       onEnd: () => expectProgressWithin(this.uploadResponseTimeoutMs, 'The server did not answer the upload.')
     })
@@ -1889,6 +1892,9 @@ export class AgentServerClient {
     } finally {
       settled = true
       if (stallTimer !== null) clearTimeout(stallTimer)
+      // An answer before the whole body was sent, or an abort, leaves the body to Undici, which goes on
+      // pulling it to discard it: stop reading the file.
+      body.destroy()
     }
   }
 
@@ -3466,8 +3472,7 @@ function quotedUploadFilename(value: string): string {
 }
 
 function multipartFileBody(
-  fd: number,
-  byteSize: number,
+  source: Pick<OpenedUploadSource, 'fd' | 'byteSize' | 'read'>,
   prefix: Buffer,
   suffix: Buffer,
   progress: { onChunk: () => void; onEnd: () => void }
@@ -3476,13 +3481,16 @@ function multipartFileBody(
   // buffers one), so each resumption means the previous piece was taken.
   return Readable.from((async function * () {
     yield prefix
-    if (byteSize > 0) {
-      // load-bearing: the no-op `close` leaves the descriptor to the admission that opened it, which closes
-      // it. destroy() closes it even with autoClose off, and the admission's later close could then hit a
-      // reused number.
+    if (source.byteSize > 0) {
+      // load-bearing: the stream reads through the admission that opened the descriptor, and its no-op
+      // `close` leaves closing to the admission. destroy() closes a stream's descriptor even with
+      // autoClose off, and the admission's own close could then hit a reused number.
       const file = createReadStream('', {
-        fd, autoClose: false, start: 0, end: byteSize - 1,
-        fs: { read, close: (_fd: number, done: (error: null) => void) => done(null) }
+        fd: source.fd, autoClose: false, start: 0, end: source.byteSize - 1,
+        fs: {
+          read: (_fd: number, ...args: Parameters<UploadFileRead>) => source.read(...args),
+          close: (_fd: number, done: (error: null) => void) => done(null)
+        }
       })
       try {
         for await (const chunk of file) {
