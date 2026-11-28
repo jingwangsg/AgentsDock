@@ -217,6 +217,32 @@ describe('Cursor native goals', () => {
     })
   })
 
+  it('refreshes and clears waiting state when a queued Cursor goal turn is unqueued', async () => {
+    const queuedClearing: CursorRuntimeSnapshot = {
+      ...activeStopped,
+      status: { type: 'active', activeFlags: [] },
+      goal_clearing: true
+    }
+    runtime.mockResolvedValue(queuedClearing)
+    render(surface(false))
+    const summaryBar = await screen.findByRole('region', { name: 'Cursor goal' })
+    expect(await screen.findByText('Clearing goal in Cursor…')).toBeInTheDocument()
+    expect(within(summaryBar).getByRole('button', { name: 'Clear goal and stop current work' })).toBeDisabled()
+
+    // Older servers emit only turn_unqueued when removing a queued turn; refreshing heals stale pending state.
+    runtime.mockResolvedValue(activeStopped)
+    act(() => listeners.get('server:event')?.({
+      profileId: 'a',
+      profileGeneration: 1,
+      event: { session_id: session.id, type: 'turn_unqueued', queued_id: 'queued-clear-1' }
+    }))
+    await waitFor(() => {
+      expect(screen.queryByText('Clearing goal in Cursor…')).not.toBeInTheDocument()
+      expect(within(summaryBar).getByRole('button', { name: 'Continue' })).toBeEnabled()
+      expect(within(summaryBar).getByRole('button', { name: 'Clear goal' })).toBeEnabled()
+    })
+  })
+
   it('hides controls on shared chats, disables controls when unsupported, and shows busy replace hints', async () => {
     runtime.mockResolvedValue(activeRunning)
     const { rerender } = render(surface(true))

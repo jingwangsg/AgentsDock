@@ -4360,5 +4360,112 @@ class ClaudeResultDiagnosticTests(unittest.TestCase):
         self.assertEqual(claude_result_error(event), "Authentication failed")
 
 
+class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unqueue_turn_clears_matching_cursor_goal_pending_and_emits_event(self) -> None:
+        session_id = "chat-cursor-unqueue"
+        queued_goal = {
+            "queued_id": "queued-goal-1",
+            "prompt": "/goal Ship cleanly",
+            "file_ids": [],
+            "backend": agent_server.BACKEND_CURSOR,
+            "_durable": True,
+        }
+        queued_other = {
+            "queued_id": "queued-other-2",
+            "prompt": "Unrelated follow-up",
+            "file_ids": [],
+            "backend": agent_server.BACKEND_CURSOR,
+            "_durable": True,
+        }
+        emitted: list[tuple[str, str, dict[str, object]]] = []
+
+        async def record_event(sid: str, event_type: str, payload: dict[str, object]) -> None:
+            emitted.append((sid, event_type, dict(payload)))
+
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "QUEUED_TURNS", {session_id: deque([queued_goal, queued_other])}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-1", "action": "start"}}),
+            patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=record_event)),
+            patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
+        ):
+            # Unqueuing an unrelated turn must NOT clear or notify the queued goal pending entry.
+            await agent_server.unqueue_turn(session_id, "queued-other-2")
+            self.assertEqual(
+                agent_server.CURSOR_GOAL_PENDING.get(session_id),
+                {"queued_id": "queued-goal-1", "action": "start"},
+            )
+            self.assertFalse(any(event_type == "cursor_goal_changed" for _, event_type, _ in emitted))
+
+            # Unqueuing the matching goal turn MUST clear pending state and emit cursor_goal_changed.
+            await agent_server.unqueue_turn(session_id, "queued-goal-1")
+            self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+            self.assertEqual(
+                [(sid, event_type) for sid, event_type, _ in emitted if event_type == "cursor_goal_changed"],
+                [(session_id, "cursor_goal_changed")],
+            )
+
+    async def test_unqueue_turn_preserves_cursor_goal_pending_on_durable_write_rollback(self) -> None:
+        session_id = "chat-cursor-unqueue-rollback"
+        queued_goal = {
+            "queued_id": "queued-goal-rb",
+            "prompt": "/goal Keep on rollback",
+            "file_ids": [],
+            "backend": agent_server.BACKEND_CURSOR,
+            "_durable": True,
+        }
+        append_event_mock = AsyncMock()
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "QUEUED_TURNS", {session_id: deque([queued_goal])}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-rb", "action": "clear"}}),
+            patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=OSError("disk full"))),
+            patch.object(agent_server, "append_event", new=append_event_mock),
+        ):
+            with self.assertRaises(OSError):
+                await agent_server.unqueue_turn(session_id, "queued-goal-rb")
+            self.assertEqual(
+                agent_server.CURSOR_GOAL_PENDING.get(session_id),
+                {"queued_id": "queued-goal-rb", "action": "clear"},
+            )
+            append_event_mock.assert_not_awaited()
+
+    async def test_terminally_discard_queued_turn_clears_matching_cursor_goal_pending_and_emits_event(self) -> None:
+        session_id = "chat-cursor-discard"
+        emitted: list[tuple[str, str]] = []
+
+        async def record_event(sid: str, event_type: str, payload: dict[str, object]) -> None:
+            emitted.append((sid, event_type))
+
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-discard", "action": "start"}}),
+            patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=record_event)),
+            patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
+        ):
+            await agent_server.terminally_discard_queued_turn(
+                session_id,
+                {"queued_id": "queued-other", "prompt": "other", "backend": agent_server.BACKEND_CURSOR},
+                "invalid",
+            )
+            self.assertEqual(
+                agent_server.CURSOR_GOAL_PENDING.get(session_id),
+                {"queued_id": "queued-goal-discard", "action": "start"},
+            )
+            self.assertNotIn((session_id, "cursor_goal_changed"), emitted)
+
+            await agent_server.terminally_discard_queued_turn(
+                session_id,
+                {"queued_id": "queued-goal-discard", "prompt": "/goal X", "backend": agent_server.BACKEND_CURSOR},
+                "invalid runtime",
+            )
+            self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+            self.assertIn((session_id, "cursor_goal_changed"), emitted)
+
+
 if __name__ == "__main__":
     unittest.main()

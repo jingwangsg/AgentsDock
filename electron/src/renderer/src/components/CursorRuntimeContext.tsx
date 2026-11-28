@@ -281,6 +281,7 @@ function isCursorControlEvent(type: string): boolean {
     || type === 'turn_started'
     || type === 'turn_finished'
     || type === 'turn_stopped'
+    || type === 'turn_unqueued'
     || type === 'error'
     || type === 'history_rewound'
 }

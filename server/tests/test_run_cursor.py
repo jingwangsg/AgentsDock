@@ -17,7 +17,7 @@ import tempfile
 import time
 import unittest
 from collections import OrderedDict, deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -2967,6 +2967,72 @@ print(json.dumps({{"type": "result", "subtype": "success", "duration_ms": 5, "is
                 self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
             finally:
                 agent_server.clear_cursor_goal_state(session_id)
+
+    async def test_pre_spawn_failures_finish_cursor_goal_run_once_and_emit_goal_changed(self) -> None:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        cwd = Path(tempdir.name) / "workspace"
+        cwd.mkdir()
+        session_id = "chat-cursor-prespawn-fail"
+        manifest = Path(tempdir.name) / "manifest.json"
+        original_finish = agent_server.finish_cursor_goal_run
+
+        for case_name, run_id, cursor_exec, spawn_side_effect in (
+            ("missing_binary", "run-no-bin", "", None),
+            ("first_spawn_error", "run-spawn-err", "/nonexistent/cursor-agent", OSError("spawn denied")),
+        ):
+            with self.subTest(case=case_name):
+                session = {
+                    "id": session_id,
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "cwd": str(cwd),
+                    "_cursor_executable": cursor_exec,
+                }
+                emitted: list[tuple[str, dict[str, object]]] = []
+                finish_calls: list[str] = []
+
+                async def record_event(_sid: str, event_type: str, payload: dict[str, object]) -> None:
+                    emitted.append((event_type, dict(payload)))
+
+                async def wrapped_finish(sid: str, *, run_id: str) -> dict[str, object] | None:
+                    finish_calls.append(run_id)
+                    return await original_finish(sid, run_id=run_id)
+
+                patches = [
+                    patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
+                    patch.object(agent_server.STORE, "sessions", {session_id: session}),
+                    patch.object(agent_server, "ACTIVE", {}),
+                    patch.object(agent_server, "BUSY_SESSIONS", {session_id}),
+                    patch.object(agent_server, "CURRENT_TURNS", {session_id: {"run_id": run_id, "backend": agent_server.BACKEND_CURSOR}}),
+                    patch.object(agent_server, "STOP_REQUESTS", set()),
+                    patch.object(agent_server, "STOPPED_RUNS", set()),
+                    patch.object(agent_server, "resolve_cursor_executable", return_value=None),
+                    patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
+                    patch.object(agent_server, "append_turn_finished_event", new=AsyncMock()),
+                    patch.object(agent_server, "finish_cursor_goal_run", new=wrapped_finish),
+                ]
+                if spawn_side_effect is not None:
+                    patches.append(patch.object(asyncio, "create_subprocess_exec", new=AsyncMock(side_effect=spawn_side_effect)))
+                with ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    agent_server.CURSOR_GOAL_PENDING[session_id] = {"run_id": run_id, "action": "start"}
+                    try:
+                        await agent_server.run_cursor_process(
+                            session_id,
+                            run_id,
+                            "/goal Ship safely",
+                            session,
+                            manifest,
+                        )
+                        self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+                    finally:
+                        agent_server.clear_cursor_goal_state(session_id)
+                self.assertEqual(finish_calls, [run_id])
+                self.assertEqual(
+                    [event_type for event_type, _ in emitted if event_type == "cursor_goal_changed"],
+                    ["cursor_goal_changed"],
+                )
 
 
 if __name__ == "__main__":

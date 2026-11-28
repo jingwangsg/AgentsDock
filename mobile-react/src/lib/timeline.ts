@@ -107,8 +107,9 @@ const hidden = new Set([
   'codex_goal_updated',
   'codex_goal_cleared',
   'codex_token_usage',
-  // Goal state belongs to the persistent Claude and Antigravity controls, not the transcript.
+  // Goal state belongs to the persistent Claude, Cursor, and Antigravity controls, not the transcript.
   'claude_goal_changed',
+  'cursor_goal_changed',
   'gemini_goal_changed',
   // Durable acknowledgement of an internal SDK context hook, not chat content.
   'claude_background_task_reconciliation_consumed',

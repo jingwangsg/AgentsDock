@@ -25,6 +25,7 @@ def load_routes():
         "cursor_cli_supports_single_turn",
         "cursor_provider_id_for_session",
         "_cursor_active_run_id_locked",
+        "clear_cursor_goal_pending_for_queued_turn",
         "_discard_orphaned_cursor_goal_queue_item",
         "_cursor_goal_queued_pending_alive",
         "clear_cursor_goal_state",
@@ -77,6 +78,7 @@ def load_routes():
         "TurnRequest": lambda **kwargs: SimpleNamespace(**kwargs),
         "STORE": SimpleNamespace(sessions={"chat": {"backend": "cursor", "cwd": "/tmp"}}),
         "DELETING_SESSIONS": set(),
+        "DELETED_SESSION_TOMBSTONES": set(),
         "append_event": AsyncMock(),
         "CURSOR_GOAL_PROJECTIONS": {},
         "CURSOR_GOAL_LOCKS": {},
@@ -367,6 +369,36 @@ class CursorGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         self.ns["DELETING_SESSIONS"].add("chat")
         deleting = await self.client.get("/api/sessions/chat/cursor/runtime")
         self.assertEqual(deleting.status_code, 404)
+
+    async def test_clear_pending_for_queued_turn_only_clears_matching_unpromoted_entry(self) -> None:
+        self.ns["CURSOR_GOAL_PENDING"]["chat"] = {
+            "queued_id": "goal-q1",
+            "run_id": "goal-run-1",
+            "action": "start",
+        }
+        # Already promoted (run_id set) must not be cleared by a queued_id helper call.
+        cleared = await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1")
+        self.assertFalse(cleared)
+        self.assertIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+        self.ns["append_event"].assert_not_awaited()
+
+        self.ns["CURSOR_GOAL_PENDING"]["chat"] = {"queued_id": "goal-q1", "action": "clear"}
+        # Already promoted into CURRENT_TURNS must not be cleared even before run_id is visible.
+        self.ns["CURRENT_TURNS"]["chat"] = {"backend": "cursor", "run_id": "goal-run-1", "queued_id": "goal-q1"}
+        self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+        self.assertIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+        self.ns["append_event"].assert_not_awaited()
+        self.ns["CURRENT_TURNS"].clear()
+
+        # Unrelated queued_id must not clear.
+        self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "other-q2"))
+        self.assertIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+        self.ns["append_event"].assert_not_awaited()
+
+        # Matching unpromoted queued_id clears and emits cursor_goal_changed.
+        self.assertTrue(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+        self.assertNotIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+        self.ns["append_event"].assert_awaited_once_with("chat", "cursor_goal_changed", {})
 
 
 if __name__ == "__main__":

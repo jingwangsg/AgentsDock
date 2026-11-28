@@ -195,6 +195,25 @@ assert(
   'a visible non-job event must split repeated scheduled occurrences into chronological cards',
 )
 
+for (const goalEventType of ['claude_goal_changed', 'cursor_goal_changed', 'gemini_goal_changed'] as const) {
+  const goalInterleavedOccurrences = projectTimeline([
+    event(301, 'job_ran', { run_id: `${goalEventType}-run-1`, job_id: `job-${goalEventType}`, job_occurrence_id: 'occ-1' }),
+    event(302, 'job_finished', { run_id: `${goalEventType}-run-1`, job_id: `job-${goalEventType}`, job_occurrence_id: 'occ-1', result_text: 'First goal-adjacent result.' }),
+    event(303, goalEventType, {}),
+    event(304, 'job_ran', { run_id: `${goalEventType}-run-2`, job_id: `job-${goalEventType}`, job_occurrence_id: 'occ-2' }),
+    event(305, 'job_finished', { run_id: `${goalEventType}-run-2`, job_id: `job-${goalEventType}`, job_occurrence_id: 'occ-2', result_text: 'Second goal-adjacent result.' }),
+  ], [])
+  assert(
+    goalInterleavedOccurrences.length === 1 && goalInterleavedOccurrences[0]?.kind === 'job' && goalInterleavedOccurrences[0].seq === 301,
+    `${goalEventType} must stay hidden and never split adjacent scheduled job cards`,
+  )
+  assert(
+    goalInterleavedOccurrences[0]?.kind === 'job'
+    && jobDisplayEvents(goalInterleavedOccurrences[0].events).map(candidate => candidate.result_text).join('|') === 'First goal-adjacent result.|Second goal-adjacent result.',
+    `${goalEventType} between scheduled runs must keep both occurrence results on one job card`,
+  )
+}
+
 const authoritativeJobGroups = projectTimeline([
   event(34, 'job_ran', { run_id: 'group-run-1', job_id: 'job-groups', job_timeline_group_id: 'group-a' }),
   event(35, 'job_finished', { run_id: 'group-run-1', job_id: 'job-groups', job_timeline_group_id: 'group-a', result_text: 'Group A.' }),
