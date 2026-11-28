@@ -94,6 +94,8 @@ class GeminiRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((child["GEMINI_API_KEY"], child["GOOGLE_GEMINI_BASE_URL"]), ("fixture", "http://127.0.0.1:12345"))
 
     async def test_permission_patch_reaches_the_persisted_chat(self):
+        for model in (server.CreateSessionRequest, server.UpdateSessionRequest):
+            self.assertEqual(model(gemini_permission_mode="accept_edits").gemini_permission_mode, "accept_edits")
         store = server.SessionStore()
         store.sessions["chat"] = {"id": "chat", "backend": "gemini", "folder": "General"}
         with patch.object(store, "save", AsyncMock()):

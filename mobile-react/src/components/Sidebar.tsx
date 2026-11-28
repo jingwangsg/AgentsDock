@@ -834,7 +834,7 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
     { id: 'rename', title: 'Rename Chat', image: 'pencil' },
     { id: 'copy-session-id', title: 'Copy Session ID', image: 'doc.on.doc' },
     { id: 'primary-actions', title: '', displayInline: true, subactions: [
-      ...(session.backend === 'gemini' ? [] : [{ id: 'fork', title: 'Fork Chat', image: 'arrow.triangle.branch' } satisfies MenuAction]),
+      { id: 'fork', title: 'Fork Chat', image: 'arrow.triangle.branch' } satisfies MenuAction,
       ...(reloadable ? [{ id: 'reload-history', title: 'Reload History…', image: 'clock.arrow.circlepath' } satisfies MenuAction] : []),
       { id: 'move-up', title: 'Move Up', image: 'arrow.up', attributes: { disabled: !canMoveUp } },
       { id: 'move-down', title: 'Move Down', image: 'arrow.down', attributes: { disabled: !canMoveDown } },

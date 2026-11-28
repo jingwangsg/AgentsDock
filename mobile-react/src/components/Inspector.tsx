@@ -102,7 +102,7 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
       && !state.workspaceAdopting
   }
   const providerSessionId = session?.session_id?.trim() || session?.codex_thread_id?.trim() || session?.claude_session_id?.trim() || session?.gemini_session_id?.trim() || session?.cursor_session_id?.trim() || ''
-  const forkDisabled = session?.backend === 'gemini' || !connected || running || stopping || admitting
+  const forkDisabled = !connected || running || stopping || admitting
   const conversationTransfer = useFileTransfer(`${activeProfileId ?? 'none'}:${profileGeneration}:${sessionId}`)
   const downloadConversation = () => {
     if (!session || !scopeIsCurrent()) return
@@ -232,7 +232,7 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
     </View>
 
     <View style={styles.commandGrid}>
-      <Command icon={GitFork} label="Fork" testID="inspector-fork-chat" disabled={forkDisabled} hint={session.backend === 'gemini' ? 'Native Antigravity conversation forks are unavailable.' : stopping ? 'Wait for the current turn to stop before forking this chat.' : running ? 'Wait for the active turn to finish before forking this chat.' : admitting ? 'Wait for the pending message to be accepted before forking this chat.' : !connected ? 'Connect to the server to fork this chat.' : undefined} onPress={() => { if (!forkDisabled && scopeIsCurrent()) void fork(sessionId, profileGeneration) }} />
+      <Command icon={GitFork} label="Fork" testID="inspector-fork-chat" disabled={forkDisabled} hint={stopping ? 'Wait for the current turn to stop before forking this chat.' : running ? 'Wait for the active turn to finish before forking this chat.' : admitting ? 'Wait for the pending message to be accepted before forking this chat.' : !connected ? 'Connect to the server to fork this chat.' : undefined} onPress={() => { if (!forkDisabled && scopeIsCurrent()) void fork(sessionId, profileGeneration) }} />
       <Command icon={providerSessionId && copiedSessionId === providerSessionId ? Check : Copy} label={providerSessionId && copiedSessionId === providerSessionId ? 'Copied' : 'Copy session'} testID="inspector-copy-session-id" disabled={!providerSessionId} hint={providerSessionId ? 'Copies the full provider session ID.' : 'Available after the chat agent starts a provider session.'} onPress={() => void copySessionId()} />
       <Command icon={FileText} label="Digest" onPress={() => { if (scopeIsCurrent()) onDigest() }} />
       <Command icon={Download} label="Download conversation" testID="inspector-download-conversation" disabled={!connected || conversationTransfer.busy} onPress={downloadConversation} />

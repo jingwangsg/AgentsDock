@@ -3459,9 +3459,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     scheduleCurrentWorkspaceSave(get)
   },
   async forkSession(sessionId, expectedGeneration) {
-    if (get().sessions.find(chat => chat.id === sessionId)?.backend === 'gemini') {
-      set({ error: 'Native Antigravity conversation forks are unavailable.' }); return
-    }
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope) return
     const state = get()

@@ -410,6 +410,21 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate["label"], f"Antigravity chat {provider_id[:8]}")
         self.assertFalse([c for c in known if c["backend"] == "gemini"])
 
+    async def test_a_fork_continues_a_copy_of_the_conversation(self):
+        self.session.update(title="Parent", folder="General", gemini_permission_mode="plan")
+        _, task = self.run_turn("ok")
+        await task
+        source = self.session["gemini_session_id"]
+        store = server.SessionStore()
+        store.sessions[self.sid] = self.session
+        with patch.object(server, "STORE", store), patch.object(store, "save", AsyncMock()):
+            forked = await server.fork_session(self.sid, server.ForkSessionRequest())
+            child = store.sessions[forked["session"]["id"]]
+        copy = child["gemini_session_id"]
+        self.assertNotEqual(copy, source)
+        self.assertEqual((child["session_id"], child["gemini_permission_mode"], child.get("memory_seed")), (copy, "plan", None))
+        self.assertEqual((gemini_history.prompt_count(self.home, copy), gemini_history.prompt_count(self.home, source)), (1, 1))
+
     async def test_a_canvas_question_runs_in_a_copy_that_is_deleted_after_its_answer(self):
         _, task = self.run_turn("ok")
         await task

@@ -203,7 +203,6 @@
   "gemini.browseHistory": "从此服务器可用的 CLI 历史记录中选择会话。",
   "gemini.snapshotHistory": "浏览此服务器上的 CLI 会话。Antigravity 会导入初始文本快照，并在原工作区继续原生会话。快照不含历史工具调用和后续原生编辑。",
   "composer.runtimeSteerUnavailable": "此运行时不支持实时引导。请将消息加入队列，或停止当前轮次。",
-  "gemini.forkUnavailable": "Antigravity 不支持原生会话分支。",
   "gemini.historyReloadUnavailable": "Antigravity 支持导入初始快照，后续原生编辑不会同步。",
   "updateAll.updatingGemini": "正在更新 Antigravity CLI…",
   "gemini.permissions": "Antigravity 工具权限",

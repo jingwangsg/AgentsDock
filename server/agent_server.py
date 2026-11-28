@@ -6854,7 +6854,7 @@ class CreateSessionRequest(BaseModel):
     cursor_session_id: str | None = None
     gemini_session_id: str | None = None
     opencode_session_id: str | None = None
-    gemini_permission_mode: Literal["default", "plan", "full_access"] | None = None
+    gemini_permission_mode: Literal["default", "accept_edits", "plan", "full_access"] | None = None
     cursor_permission_mode: Literal["default", "full_access", "plan"] | None = None
     # Same three names as Cursor, but "default" means OpenCode's own
     # permissions, which do allow shell.
@@ -6921,7 +6921,7 @@ class UpdateSessionRequest(BaseModel):
     codex_permission_profile: str | None = Field(default=None, max_length=240)
     codex_approvals_reviewer: Literal["user", "auto_review", "guardian_subagent"] | None = None
     provider_jobs_access: Literal["full", "read_only", "blocked"] | None = None
-    gemini_permission_mode: Literal["default", "plan", "full_access"] | None = None
+    gemini_permission_mode: Literal["default", "accept_edits", "plan", "full_access"] | None = None
     cursor_permission_mode: Literal["default", "full_access", "plan"] | None = None
     opencode_permission_mode: Literal["default", "full_access", "plan"] | None = None
 
@@ -65444,6 +65444,8 @@ async def cleanup_aborted_session_fork(
 ) -> None:
     """Best-effort cleanup that survives cancellation of the HTTP request."""
 
+    if cleanup_state.get("gemini_copy_id"):
+        gemini_history.remove_copy_files(runner_env().get("HOME") or str(Path.home()), cleanup_state["gemini_copy_id"])
     provider_thread_id = str(
         cleanup_state.get("provider_thread_id") or ""
     ).strip()
@@ -95922,8 +95924,6 @@ async def fork_session(session_id: str, req: ForkSessionRequest) -> dict[str, An
     async with session_lifecycle_lock(session_id):
         try:
             ensure_session_not_deleting(session_id)
-            if (STORE.sessions.get(session_id) or {}).get("backend") == BACKEND_GEMINI:
-                raise HTTPException(status_code=409, detail="Gemini CLI does not support native chat fork.")
             if (STORE.sessions.get(session_id) or {}).get("backend") == BACKEND_OPENCODE:
                 raise HTTPException(status_code=409, detail="OpenCode native chat fork is unavailable; no transcript-copy fallback is enabled.")
             async with ACTIVE_LOCK:
@@ -96083,6 +96083,7 @@ async def _fork_session_locked(
             claude_permission_mode=effective_claude_permission_mode(parent),
             cursor_permission_mode=effective_cursor_permission_mode(parent),
             opencode_permission_mode=effective_opencode_permission_mode(parent),
+            gemini_permission_mode=parent.get("gemini_permission_mode") if parent_backend == BACKEND_GEMINI else None,
             codex_approval_policy=parent.get("codex_approval_policy"),
             codex_sandbox_mode=parent.get("codex_sandbox_mode"),
             codex_permission_profile=parent.get("codex_permission_profile"),
@@ -96204,6 +96205,29 @@ async def _fork_session_locked(
         child["memory_seed_used"] = False
         child["memory_forked"] = True
         child["memory_fork_reason"] = codex_fork_error[:2000]
+        async with STORE._lock:
+            STORE.sessions[child["id"]] = child
+            await STORE.save()
+    elif parent_backend == BACKEND_GEMINI:
+        # The CLI forks only in its terminal (/fork), not over ACP: the child continues a copy of the parent's
+        # conversation. A parent without one in the CLI's store gives its history as memory text instead.
+        try:
+            gemini_copy_id = await asyncio.to_thread(
+                gemini_history.copy_conversation, runner_env().get("HOME") or str(Path.home()),
+                str(parent.get("gemini_session_id") or ""))
+        except Exception as exc:
+            logger.warning("antigravity fork copy unavailable parent_session=%s error_type=%s", session_id, type(exc).__name__)
+            gemini_copy_id = None
+        if gemini_copy_id:
+            cleanup_state["gemini_copy_id"] = gemini_copy_id
+            child.update(gemini_session_id=gemini_copy_id, session_id=gemini_copy_id,
+                         gemini_session_cwd=parent.get("gemini_session_cwd"))
+        elif parent.get("gemini_session_id"):
+            gemini_fork_reason = "the parent's conversation is not available to the Antigravity CLI; using bounded conversation memory"
+            child["memory_seed"] = await asyncio.to_thread(build_fork_memory, parent, session_id, reason=gemini_fork_reason)
+            child["memory_seed_used"] = False
+            child["memory_forked"] = True
+            child["memory_fork_reason"] = gemini_fork_reason
         async with STORE._lock:
             STORE.sessions[child["id"]] = child
             await STORE.save()
