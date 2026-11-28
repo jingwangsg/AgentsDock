@@ -467,7 +467,7 @@ export interface Session {
   claude_transport?: string | null
   claude_permission_mode?: ClaudePermissionMode | null
   gemini_session_id?: string | null
-  gemini_permission_mode?: 'default' | 'plan' | 'full_access' | null
+  gemini_permission_mode?: 'default' | 'accept_edits' | 'plan' | 'full_access' | null
   cursor_session_id?: string | null
   cursor_permission_mode?: CursorPermissionMode | null
   opencode_session_id?: string | null
@@ -582,8 +582,8 @@ export interface RuntimeBackendCatalog {
   default_model?: string | null
   default_effort?: string | null
   diagnostic?: RuntimeDiagnostic | null
-  permission_modes?: OpenCodePermissionMode[]
-  default_permission_mode?: OpenCodePermissionMode
+  permission_modes?: (OpenCodePermissionMode | 'accept_edits')[]
+  default_permission_mode?: OpenCodePermissionMode | 'accept_edits'
 }
 export interface RuntimeCatalog {
   backends: Record<string, RuntimeBackendCatalog>
@@ -2649,7 +2649,7 @@ export interface SessionSnapshot {
 export interface ReasoningSummaryStreamItem extends Omit<Partial<Event>, 'seq' | 'id' | 'session_id' | 'type' | 'run_id' | 'item_id' | 'backend' | 'phase' | 'text' | 'ts'> {
   run_id: string
   item_id: string
-  backend: 'codex'
+  backend: 'codex' | 'gemini'
   phase: 'summary' | 'reasoning'
   text: string
   ts: string

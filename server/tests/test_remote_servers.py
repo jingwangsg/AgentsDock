@@ -995,7 +995,7 @@ time.sleep(30)
 
     def test_a_deploy_ends_by_updating_the_clis_and_a_failed_one_leaves_it_deployed(self) -> None:
         self.fake_host(existing_port=None)
-        # A server with the Gemini backend: update-all updates that CLI, a deploy does not.
+        # A server with the Gemini backend: a deploy updates its Antigravity CLI too.
         health = {"version": "1.2.3", "capabilities": {"gemini_backend": {"available": True, "version": 1}}}
         self.enterContext(mock.patch.object(rs.RemoteServerManager, "_wait_health", mock.AsyncMock(return_value=health)))
 
@@ -1011,17 +1011,18 @@ time.sleep(30)
         assert job.done and job.error is None and job.server is not None, job.log
         # Each CLI once, on the server the deploy registered, with the deploy's bound.
         assert [call.args for call in self.update_cli.await_args_list] == [
-            (job.server, backend, rs.DEPLOY_CLI_UPDATE_TIMEOUT) for backend in ("claude", "codex", "cursor")]
+            (job.server, backend, rs.DEPLOY_CLI_UPDATE_TIMEOUT) for backend in ("claude", "codex", "cursor", "gemini")]
         # After the health check. The line that ends a deploy and the job's view repeat the failure: a client keeps the latest line.
         failed = "Codex: The codex installer exited with 22: curl: (22) The requested URL returned error: 403"
         assert job.view(None)["cli_failures"] == [failed]
         # The job and a row note do not outlast a hub restart or a closed server list; the hub's log does.
         assert logged.output == [f"WARNING:agents-server:remote deployment {job.job_id} left CLI failures on {job.server.id} (dev@build-host): {failed}"]
-        assert [(entry["phase"], entry["message"]) for entry in job.log[-8:]] == [
+        assert [(entry["phase"], entry["message"]) for entry in job.log[-10:]] == [
             ("health", "Waiting for the server behind the tunnel…"),
             ("cli", "Updating Claude Code…"), ("cli", "Claude Code claude-2.0"),
             ("cli", "Updating Codex…"), ("cli", failed),
             ("cli", "Updating Cursor…"), ("cli", "Installed Cursor cursor-2.0"),
+            ("cli", "Updating Antigravity CLI…"), ("cli", "Antigravity CLI gemini-2.0"),
             ("complete", f"AgentsServer 1.2.3 is reachable through the hub. {failed}"),
         ]
         # A deploy that fails before its server is up asks for no CLI. fake_host stubs update_cli anew: the count starts at 0.

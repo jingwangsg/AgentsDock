@@ -1,9 +1,11 @@
-"""Exercise Gemini's stream-json contract through the guarded subprocess and Stop path."""
+"""Exercise the Antigravity CLI's ACP contract through the guarded subprocess, Stop, history, copies and rewind."""
 import asyncio
-import hashlib
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,88 +15,237 @@ from uuid import uuid4
 
 import agent_server as server
 import gemini_agent_client as gemini
+import gemini_history
 
 
-CLI = """#!PYTHON
-import hashlib, json, os, sys, time
+# An `agy` that speaks ACP over stdio and keeps conversations in the store layout the server reads.
+CLI = r'''#!PYTHON
+import json, os, sqlite3, sys, threading, uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
-def emit(**fields):
-    print(json.dumps(fields), flush=True)
+STORE = Path(os.environ["HOME"]) / ".gemini/antigravity-cli"
+LOG = Path(os.environ["HOME"]) / "agy-calls.jsonl"
+args = sys.argv[1:]
 
-prompt = sys.stdin.read()
-mode = prompt.split('[Current user prompt]' + chr(10))[-1].splitlines()[0]
-flag = '--resume' if '--resume' in sys.argv else '--session-id'
-session = sys.argv[sys.argv.index(flag) + 1]
-Path('child.pid').write_text(str(os.getpid()))
-if mode == 'trust':
-    print('Gemini CLI is not running in a trusted directory. SECRET-STDERR', file=sys.stderr)
-    sys.exit(55)
-emit(type='init', session_id=session)
-emit(type='message', role='user', content='SECRET-USER-ECHO')
-if mode in ('failure', 'bad-stream'):
-    print('SECRET-STDERR' * 20000, file=sys.stderr)
-    if mode == 'failure':
-        emit(type='result', status='error', error={'message':'The NVIDIA Inference Hub budget for this credential is exhausted. SECRET'})
-    else:
-        print('SECRET-BAD-STREAM', flush=True)
-    sys.exit(1)
-if mode == 'copy':
-    # A resumed copy answers with what its own records and argv say.
-    project = Path(os.environ.get('GEMINI_CLI_HOME') or os.environ['HOME']) / '.gemini/tmp/workspace'
-    (copy,) = [path for path in (project / 'chats').iterdir() if path.name.endswith('-' + session[:8] + '.jsonl')]
-    header, question = [json.loads(line) for line in copy.read_text().splitlines()]
-    (project / 'tool-outputs' / ('session-' + session)).mkdir(parents=True)
-    emit(type='message', role='assistant', delta=True, content=json.dumps(
-        [header['sessionId'] == session, question['id'], sys.argv[sys.argv.index('--approval-mode') + 1], '--include-directories' in sys.argv]))
-    emit(type='result', status='success', stats={'total_tokens':1, 'input_tokens':1, 'output_tokens':0, 'cached':0})
+def log(**fields):
+    with LOG.open("a") as f:
+        f.write(json.dumps(fields) + "\n")
+
+def db(cid):
+    return STORE / "conversations" / (cid + ".db")
+
+if args == ["--version"]:
+    print("1.5.19"); sys.exit(0)
+if args == ["acp", "--help"]:
+    print("  --disable-telemetry  If true, disable telemetry", file=sys.stderr); sys.exit(0)
+if args == ["models"]:
+    print("Fetching available models...")
+    for line in ("gemini-4-argon-high\tGemini 4 Argon (High)", "gemini-4-argon-low\tGemini 4 Argon (Low)",
+                 "gemini-4-neon-high\tGemini 4 Neon (High)", "gemini-3.1-pro-high\tGemini 3.1 Pro (High)"):
+        print(line)
     sys.exit(0)
-if mode != 'no-history':
-    native = Path(os.environ.get('GEMINI_CLI_HOME') or os.environ['HOME']) / '.gemini/tmp/workspace'
-    chats = native / 'chats'
-    chats.mkdir(parents=True, exist_ok=True)
-    cwd = str(Path.cwd().resolve())
-    (native / '.project_root').write_text(cwd)
-    (chats / f'session-test-{session[:8]}.jsonl').write_text(json.dumps({
-        'sessionId': session, 'kind': 'main', 'projectHash': hashlib.sha256(cwd.encode()).hexdigest()
-    }) + chr(10) + json.dumps({'id':'user-turn','type':'user','content':prompt}) + chr(10))
-    if mode == 'large-history':
-        with (chats / f'session-test-{session[:8]}.jsonl').open('a') as transcript:
-            for i in range(4):
-                transcript.write(json.dumps({'id': f'reply-{i}', 'type': 'gemini', 'content': 'A',
-                                             'toolCalls': [{'resultDisplay': 'x' * (17 * 1024 * 1024)}]}) + chr(10))
-emit(type='message', role='assistant', content='A', delta=True)
-if mode == 'wait':
-    emit(type='tool_use', tool_name='read_file', tool_id='read_file__read_file_1_0', parameters={'file_path':'marker.txt'})
-    while not Path('continue').exists():
-        time.sleep(.01)
-    emit(type='tool_result', tool_id='read_file__read_file_1_0', status='success', output='')
-if mode == 'delta':
-    key = os.environ['GEMINI_API_KEY']
-    for chunk in (' ', 'A', key[:20], key[20:]):
-        emit(type='message', role='assistant', content=chunk, delta=True)
-emit(type='result', status='success', stats={'total_tokens':23, 'input_tokens':15, 'output_tokens':8, 'cached':3})
-"""
+if args[:3] == ["conversations", "clean", "--yes"]:
+    for cid in args[3:]:
+        db(cid).unlink(missing_ok=True)
+        log(clean=cid)
+    sys.exit(0)
+assert args[:2] == ["acp", "--disable-telemetry"], args
+log(argv=args, key=os.environ.get("GEMINI_API_KEY"), base=os.environ.get("GOOGLE_GEMINI_BASE_URL"),
+    coordinates=sorted(name for name in os.environ if name.startswith("AGENTSDOCK")))
+lock = threading.Lock()
+cancelled = threading.Event()
+answers = {}
+answered = {}
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + "\n"); sys.stdout.flush()
+
+def update(sid, **fields):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": fields}})
+
+def create(cid, cwd):
+    (STORE / "conversations").mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db(cid))
+    con.executescript("CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text);"
+                      "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, payload text);"
+                      "CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);"
+                      "CREATE TABLE fixture (cwd text);")
+    con.execute("INSERT INTO trajectory_meta VALUES (?, ?)", (str(uuid.uuid4()), cid))
+    con.execute("INSERT INTO fixture VALUES (?)", (cwd,))
+    con.commit(); con.close()
+
+def record(cid, user, text):
+    con = sqlite3.connect(db(cid))
+    (n,) = con.execute("SELECT count(*) FROM steps").fetchone()
+    con.execute("INSERT INTO steps VALUES (?, ?, ?)", (n, 14 if user else 15, text))
+    if user:
+        (turns,) = con.execute("SELECT count(*) FROM executor_metadata").fetchone()
+        con.execute("INSERT INTO executor_metadata VALUES (?, x'00')", (turns,))
+    con.commit(); con.close()
+
+def stored(cid, query):
+    con = sqlite3.connect(db(cid))
+    try:
+        return con.execute(query).fetchall()
+    finally:
+        con.close()
+
+def prompt(rid, sid, text):
+    mode = text.split("[Current user prompt]\n")[-1].split("Question:\n")[-1].splitlines()[0]
+    record(sid, True, text)
+    usage = {"inputTokens": 15, "outputTokens": 8, "cachedReadTokens": 3, "totalTokens": 23}
+    reply = "A"
+    if mode == "failure":
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000,
+              "message": "The NVIDIA Inference Hub budget for this credential is exhausted. SECRET"}})
+        return
+    if mode == "thought-tool":
+        update(sid, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "**Plan** read"})
+        update(sid, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "ing it"})
+        update(sid, sessionUpdate="tool_call", toolCallId="call_1", name="run_command", title="cat x", kind="execute",
+               status="in_progress", rawInput={"CommandLine": "cat x"})
+        update(sid, sessionUpdate="tool_call_update", toolCallId="call_1", status="completed",
+               rawOutput={"output": "x-content", "exit_code": 0})
+    if mode == "wait":
+        update(sid, sessionUpdate="tool_call", toolCallId="call_w", name="run_command", status="in_progress",
+               rawInput={"CommandLine": "sleep"})
+        Path("child.pid").write_text(str(os.getpid()))
+        while not cancelled.wait(0.01) and not Path("continue").exists():
+            pass
+        if cancelled.is_set():
+            log(cancelled=sid)
+            update(sid, sessionUpdate="tool_call_update", toolCallId="call_w", status="failed", rawOutput={"output": ""})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled", "usage": usage}})
+            return
+        update(sid, sessionUpdate="tool_call_update", toolCallId="call_w", status="completed", rawOutput={"output": "", "exit_code": 0})
+    if mode == "edit":
+        # As the CLI reports a file tool: PascalCase arguments, and the file in ACP's locations.
+        update(sid, sessionUpdate="tool_call", toolCallId="call_e", name="write_file", kind="edit", status="pending",
+               locations=[{"path": str(Path.cwd() / "notes.txt")}], rawInput={"Path": "notes.txt", "Content": "new content\n"})
+        # load-bearing: another size than the committed text. The turn's Git snapshot missed a rewrite of the same size
+        # within a second of its baseline (5 of 60 tries, none with another size or after 1.1 s).
+        Path("notes.txt").write_text("new content\n")
+        update(sid, sessionUpdate="tool_call_update", toolCallId="call_e", status="completed", rawOutput="Wrote notes.txt")
+    if mode == "split-texts":
+        # A blank item, then two items that a thought splits, all before one tool.
+        for kind, text in (("agent_message_chunk", "\n"), ("agent_thought_chunk", "Plan"), ("agent_message_chunk", "First."),
+                           ("agent_thought_chunk", "More"), ("agent_message_chunk", "Second.")):
+            update(sid, sessionUpdate=kind, content={"type": "text", "text": text})
+        update(sid, sessionUpdate="tool_call", toolCallId="call_3", name="run_command", kind="execute",
+               status="in_progress", rawInput={"CommandLine": "true"})
+        update(sid, sessionUpdate="tool_call_update", toolCallId="call_3", status="completed", rawOutput={"output": "", "exit_code": 0})
+        reply = "Third."
+    if mode == "think-wait":
+        update(sid, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "Pondering"})
+        cancelled.wait(10)
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled", "usage": usage}})
+        return
+    if mode == "two-items":
+        update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "First."})
+        update(sid, sessionUpdate="tool_call", toolCallId="call_2", name="run_command", kind="execute",
+               status="in_progress", rawInput={"CommandLine": "true"})
+        update(sid, sessionUpdate="tool_call_update", toolCallId="call_2", status="completed", rawOutput={"output": "", "exit_code": 0})
+        reply = "Second."
+    if mode.startswith("permission"):
+        answered["perm"] = threading.Event()
+        send({"jsonrpc": "2.0", "id": "perm", "method": "session/request_permission", "params": {
+            "sessionId": sid, "toolCall": {"toolCallId": "call_p", "kind": mode.partition(":")[2] or "edit"},
+            "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]}})
+        answered["perm"].wait(10)
+        reply = "chose " + answers.get("perm", "nothing")
+    if mode == "secret":
+        key = os.environ["GEMINI_API_KEY"]
+        for chunk in (" ", "A", key[:20], key[20:]):
+            update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": chunk})
+        record(sid, False, " A" + key)
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
+        return
+    if mode == "context":
+        # What a resumed copy knows: whether its file names it, and the prompts it holds.
+        reply = json.dumps([stored(sid, "SELECT cascade_id FROM trajectory_meta")[0][0] == sid,
+                            stored(sid, "SELECT count(*) FROM steps WHERE step_type = 14")[0][0]])
+    update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": reply})
+    record(sid, False, reply)
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params, rid = message.get("method"), message.get("params") or {}, message.get("id")
+    if method is None:
+        outcome = message["result"]["outcome"]
+        answers[rid] = outcome.get("optionId") or outcome["outcome"]
+        answered[rid].set()
+        continue
+    log(method=method, params=params)
+    def reply(result):
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    if method == "initialize":
+        reply({"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
+    elif method == "authenticate":
+        reply({})
+    elif method == "session/new":
+        cid = str(uuid.uuid4())
+        create(cid, params["cwd"])
+        reply({"sessionId": cid})
+    elif method in ("session/resume", "session/load"):
+        sid = params["sessionId"]
+        # As the CLI: a conversation is found in the workspace it was started in.
+        if not db(sid).exists() or stored(sid, "SELECT cwd FROM fixture")[0][0] != params.get("cwd"):
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Conversation not found"}})
+            continue
+        if method == "session/load":
+            for step_type, payload in stored(sid, "SELECT step_type, payload FROM steps ORDER BY idx"):
+                kind = "user_message_chunk" if step_type == 14 else "agent_message_chunk"
+                update(sid, sessionUpdate=kind, content={"type": "text", "text": payload})
+        reply({})
+    elif method == "session/list":
+        rows = []
+        for path in sorted((STORE / "conversations").glob("*.db")):
+            cid = path.stem
+            first = stored(cid, "SELECT payload FROM steps WHERE step_type = 14 ORDER BY idx LIMIT 1")
+            rows.append({"sessionId": cid, "cwd": stored(cid, "SELECT cwd FROM fixture")[0][0],
+                         "title": first[0][0][:80] if first else "",
+                         "updatedAt": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")})
+        reply({"sessions": rows})
+    elif method in ("session/set_config_option", "session/set_mode", "session/close"):
+        reply({})
+    elif method == "session/prompt":
+        threading.Thread(target=prompt, args=(rid, params["sessionId"], params["prompt"][0]["text"]), daemon=True).start()
+    elif method == "session/cancel":
+        cancelled.set()
+'''
 
 
 class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.script = self.root / "gemini"
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.script = self.root / "agy"
         self.script.write_text(CLI.replace("#!PYTHON", "#!" + sys.executable))
         self.script.chmod(0o700)
         self.sid = "gemini-" + str(uuid4())
         self.session = {"id": self.sid, "backend": "gemini", "cwd": str(self.root),
                         "_gemini_executable": str(self.script), "_gemini_default_model": gemini.DEFAULT_MODEL}
-        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root / "home"),
-            "GEMINI_CLI_HOME": str(self.root / "home"), "GEMINI_CLI_SYSTEM_SETTINGS_PATH": str(self.root / "system.json")}))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
         self.enterContext(patch.multiple(server, STATE_DIR=self.root / "state", SESSIONS_FILE=self.root / "sessions.json",
-                                        CONFIG_ENV_FILE=self.root / "config/config.env", HUB_PROVIDER_INSTALL=None,
-                                        ACTIVE={}, CURRENT_TURNS={}, BUSY_SESSIONS=set(), STOPPED_RUNS=set(),
-                                        STOP_REQUESTS=set(), CROSS_CHAT_AUTHORITY_ROOT=self.root / "authority", CROSS_CHAT_CAPABILITIES={}, CROSS_CHAT=server.CrossChatStore(self.root / "cross-chat.sqlite"), QUEUED_TURNS={}, RUN_NOW_TURNS={}))
+                                         CONFIG_ENV_FILE=self.root / "config/config.env", HUB_PROVIDER_INSTALL=None,
+                                         AGY_BIN=str(self.script), ACTIVE={}, CURRENT_TURNS={}, BUSY_SESSIONS=set(),
+                                         STOPPED_RUNS=set(), STOP_REQUESTS=set(), CROSS_CHAT_AUTHORITY_ROOT=self.root / "authority",
+                                         CROSS_CHAT_CAPABILITIES={}, CROSS_CHAT=server.CrossChatStore(self.root / "cross-chat.sqlite"),
+                                         QUEUED_TURNS={}, RUN_NOW_TURNS={}))
         self.enterContext(patch.object(server.STORE, "sessions", {self.sid: self.session}))
-
         await server.CROSS_CHAT.initialize()
+
+    def conversation(self):
+        """A conversation in the CLI's store."""
+        native_id = str(uuid4())
+        path = gemini_history.conversation_path(self.home, native_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return native_id
 
     def run_turn(self, prompt, *, standalone=False, run_id=None):
         run_id = run_id or str(uuid4())
@@ -110,126 +261,381 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         path = server.events_path(self.sid)
         if not path.exists():
             return []
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
-        return [row for row in rows if row.get("run_id") == run_id]
+        return [row for row in map(json.loads, path.read_text().splitlines()) if row.get("run_id") == run_id]
+
+    def calls(self, method=None):
+        path = self.home / "agy-calls.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [row for row in rows if method is None or row.get("method") == method]
 
     async def wait_for_tool(self, run_id, task):
-        for _ in range(500):
+        for _ in range(1500):
             if task.done():
                 await task
                 self.fail(str([e.get("message") for e in self.events(run_id) if e["type"] == "error"]))
             if any(e["type"] == "tool_started" for e in self.events(run_id)):
                 return
             await asyncio.sleep(.01)
-        self.fail("Gemini test tool did not start")
+        self.fail("Antigravity test tool did not start")
 
-    async def test_tool_permissions_default_to_full_access_and_respect_explicit_modes(self):
-        for selected, expected in ((None, "yolo"), ("plan", "plan"), ("default", "default")):
+    async def test_thoughts_text_tools_usage_and_native_resume(self):
+        run, task = self.run_turn("thought-tool")
+        await task
+        events = self.events(run)
+        kinds = [e["type"] for e in events]
+        self.assertLess(kinds.index("reasoning_summary"), kinds.index("tool_started"))
+        thought = next(e for e in events if e["type"] == "reasoning_summary")
+        self.assertEqual((thought["text"], thought["phase"], thought["backend"]), ("**Plan** reading it", "summary", "gemini"))
+        finished = next(e for e in events if e["type"] == "tool_finished")
+        self.assertEqual((finished["output"], finished["exit_code"], finished["tool"]["name"]), ("x-content", 0, "run_command"))
+        terminal = events[-1]
+        self.assertEqual((terminal["type"], terminal["is_error"], terminal["result_text"]), ("turn_finished", False, "A"))
+        self.assertEqual([terminal[k] for k in ("total_tokens", "input_tokens", "output_tokens", "cached_input_tokens")], [23, 15, 8, 3])
+        started = next(e for e in events if e["type"] == "process_started")
+        self.assertEqual(started["gemini_prompt_count"], 0)
+        self.assertEqual(started["argv"][1:], ["acp", "--disable-telemetry", "--dangerously-skip-permissions"])
+        native_id = self.session["gemini_session_id"]
+        self.assertTrue(gemini_history.conversation_path(self.home, native_id).is_file())
+        [launch] = [row for row in self.calls() if "argv" in row]
+        self.assertTrue(launch["key"] and launch["base"].startswith("http://127.0.0.1:"))
+
+        run, task = self.run_turn("ok")
+        await task
+        self.assertEqual(self.calls("session/resume")[-1]["params"]["sessionId"], native_id)
+        self.assertEqual(next(e for e in self.events(run) if e["type"] == "process_started")["gemini_prompt_count"], 1)
+        run, task = self.run_turn("ok", standalone=True)
+        await task
+        self.assertNotIn("gemini_prompt_count", next(e for e in self.events(run) if e["type"] == "process_started"))
+        self.assertEqual(self.session["gemini_session_id"], native_id)
+
+    async def test_a_chat_whose_conversation_the_cli_lacks_continues_in_a_new_one_with_its_history(self):
+        legacy = str(uuid4())
+        self.session.update(gemini_session_id=legacy, gemini_lineage=[str(uuid4())])
+        await server.append_event(self.sid, "turn_started", {"run_id": "earlier", "prompt": "EARLIER-PROMPT"})
+        for chunk in ("EARLIER-", "ANSWER"):
+            await server.append_event(self.sid, "assistant_text", {"run_id": "earlier", "backend": "gemini", "delta": True,
+                                                                    "item_id": "gemini-text-1", "text": chunk})
+
+        def prompts(native_id):
+            with closing(sqlite3.connect(gemini_history.conversation_path(self.home, native_id))) as db:
+                return [row[0] for row in db.execute("SELECT payload FROM steps WHERE step_type = 14 ORDER BY idx")]
+
+        failed = str(uuid4())
+        await server.append_event(self.sid, "turn_started", {"run_id": failed, "prompt": "failure"})
+        _, task = self.run_turn("failure", run_id=failed)
+        await task
+        self.assertTrue(self.events(failed)[-1]["is_error"])
+        self.assertFalse(self.calls("session/resume"))
+        native_id = self.session["gemini_session_id"]
+        self.assertNotEqual(native_id, legacy)
+        self.assertEqual(next(e for e in self.events(failed) if e["type"] == "process_started")["gemini_prompt_count"], 0)
+        self.assertEqual(self.session["gemini_lineage"], [])
+        # The first turn failed, so the next one gets the history again.
+        run = str(uuid4())
+        await server.append_event(self.sid, "turn_started", {"run_id": run, "prompt": "ok"})
+        _, task = self.run_turn("ok", run_id=run)
+        await task
+        self.assertFalse(self.events(run)[-1]["is_error"])
+        self.assertEqual(self.calls("session/resume")[-1]["params"]["sessionId"], native_id)
+        first, second = prompts(native_id)
+        for prompt in (first, second):
+            self.assertIn("[AgentsDock memory fork]", prompt)
+            self.assertIn("EARLIER-PROMPT", prompt)
+            # A streamed answer is one item of the memory text.
+            self.assertIn("\nAssistant:\nEARLIER-ANSWER\n", prompt)
+        # The current message is the prompt, not also part of the memory text.
+        self.assertNotIn("User:\nfailure", first.split("[Current user prompt]")[0])
+        self.assertTrue(self.session["memory_seed_used"])
+        _, task = self.run_turn("ok")
+        await task
+        self.assertNotIn("[AgentsDock memory fork]", prompts(native_id)[-1])
+        # A rewind to the first turn leaves no conversation: the new one gets the history.
+        self.session.update(gemini_session_id=None, session_id=None)
+        _, task = self.run_turn("ok")
+        await task
+        self.assertIn("EARLIER-PROMPT", prompts(self.session["gemini_session_id"])[0])
+
+    async def test_permission_model_and_effort_reach_the_cli(self):
+        self.session.update(model="gcp/google/gemini-4-argon", effort="high")
+        for selected, mode, skip in ((None, "default", True), ("plan", "plan", False),
+                                     ("accept_edits", "accept-edits", False), ("default", "default", False)):
             with self.subTest(selected=selected):
-                if selected is not None:
-                    self.session["gemini_permission_mode"] = selected
+                self.session["gemini_permission_mode"] = selected
                 run, task = self.run_turn("ok")
                 await task
                 argv = next(e["argv"] for e in self.events(run) if e["type"] == "process_started")
-                self.assertEqual(argv[argv.index("--approval-mode") + 1], expected)
+                self.assertEqual("--dangerously-skip-permissions" in argv, skip)
+                self.assertEqual(self.calls("session/set_mode")[-1]["params"]["modeId"], mode)
+                options = {row["params"]["configId"]: row["params"]["value"] for row in self.calls("session/set_config_option")[-2:]}
+                self.assertEqual(options, {"model": "gemini-4-argon", "thought_level": "high"})
 
-    async def test_streamed_content_usage_repeated_text_and_native_resume(self):
-        run, task = self.run_turn("delta")
+    async def test_an_action_that_asks_is_declined_outside_full_access(self):
+        self.session["gemini_permission_mode"] = "default"
+        run, task = self.run_turn("permission:execute")
+        await task
+        self.assertEqual(self.events(run)[-1]["result_text"], "chose deny")
+
+    async def test_streamed_text_reaches_the_digest_and_the_export_as_whole_items(self):
+        await server.append_event(self.sid, "turn_started", {"run_id": "r", "prompt": "Hi"})
+        for chunk in ("Hel", "lo", " there"):
+            await server.append_event(self.sid, "assistant_text", {"run_id": "r", "backend": "gemini", "delta": True,
+                                                                    "item_id": "gemini-text-1", "text": chunk})
+        await server.append_event(self.sid, "turn_finished", {"run_id": "r", "backend": "gemini", "result_text": "Hello there"})
+        pack = server.build_handoff_source_pack(self.sid)["source_pack"]
+        self.assertEqual(pack.count("Assistant:"), 1)
+        self.assertIn("Assistant:\nHello there", pack)
+        markdown = (await server.export_session(self.sid, "markdown")).body.decode()
+        self.assertEqual(markdown.count("Assistant"), 1)
+        self.assertIn("Hello there", markdown)
+
+    def test_a_legacy_model_id_reaches_clients_as_the_clis(self):
+        self.assertEqual(server.public_session({"id": "a", "backend": "gemini", "model": "gcp/google/gemini-4-argon"})["model"],
+                         "gemini-4-argon")
+        self.assertIsNone(server.public_session({"id": "b", "backend": "gemini"})["model"])
+        self.assertEqual(server.public_session({"id": "c", "backend": "opencode", "model": "gcp/google/x"})["model"], "gcp/google/x")
+
+    async def test_a_gateway_token_split_across_chunks_is_redacted(self):
+        run, task = self.run_turn("secret")
+        await task
+        text = [e for e in self.events(run) if e["type"] == "assistant_text"]
+        self.assertEqual("".join(e["text"] for e in text), " A[redacted]")
+        self.assertEqual(self.events(run)[-1]["result_text"], " A[redacted]")
+
+    async def test_failure_reports_only_the_public_reason_and_keeps_retry(self):
+        run, task = self.run_turn("failure")
         await task
         events = self.events(run)
-        text = [e for e in events if e["type"] == "assistant_text"]
-        self.assertEqual("".join(e["text"] for e in text), "A A[redacted]")
-        self.assertEqual(len({e["item_id"] for e in text}), 1)
-        self.assertTrue(all(e["delta"] for e in text))
-        self.assertNotIn("SECRET-USER-ECHO", str(events))
-        terminal = events[-1]
-        self.assertFalse(terminal["is_error"])
-        self.assertEqual(terminal["result_text"], "A A[redacted]")
-        self.assertEqual([terminal[k] for k in ("total_tokens", "input_tokens", "output_tokens", "cached_input_tokens")],
-                         [23, 15, 8, 3])
-        native_id = self.session["gemini_session_id"]
-        for standalone in (False, True):
-            run, task = self.run_turn("ok", standalone=standalone)
-            await task
-            events = self.events(run)
-            argv = next(e["argv"] for e in events if e["type"] == "process_started")
-            self.assertIn("--session-id" if standalone else "--resume", argv)
-            self.assertEqual(native_id in argv, not standalone)
-            self.assertEqual(self.session["gemini_session_id"], native_id)
-
-    async def test_first_turn_with_a_large_native_transcript_keeps_its_result_and_native_id(self):
-        # Each record is above 16 MiB and the file above 64 MiB: the limits that rejected a real 96 MiB transcript.
-        run, task = self.run_turn("large-history")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertIn("budget", events[-1]["message"])
+        self.assertNotIn("SECRET", str(events))
+        self.assertNotIn(self.sid, server.BUSY_SESSIONS)
+        run, task = self.run_turn("ok")
         await task
-        terminal = self.events(run)[-1]
-        self.assertEqual((terminal["is_error"], terminal["result_text"]), (False, "A"))
-        self.assertTrue(self.session["gemini_session_id"])
+        self.assertFalse(self.events(run)[-1]["is_error"])
 
-    async def test_a_canvas_question_is_answered_in_a_copy_of_the_session_deleted_once_its_answer_returns(self):
-        _, task = self.run_turn("ok")
+    async def test_a_file_the_cli_edits_is_in_the_turns_code_diff(self):
+        git = ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=test"]
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / "notes.txt").write_text("old\n")
+        subprocess.run([*git, "add", "notes.txt"], cwd=self.root, check=True)
+        subprocess.run([*git, "commit", "-qm", "base"], cwd=self.root, check=True)
+        run, task = self.run_turn("edit")
         await task
-        project = self.root / "home/.gemini/tmp/workspace"
-        (original,) = (project / "chats").iterdir()
-        before = original.read_bytes()
-        runtime = {"_executable": str(self.script), "_gemini_models": [gemini.DEFAULT_MODEL]}
-        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
-            answer = await server.CopiedSessionSideChat(self.sid).ask("copy", history=[])
-            # The copy carried the session's records under its own id, and the CLI ran without write tools.
-            self.assertEqual(json.loads(answer["answer"]), [True, "user-turn", "default", True])
-            self.assertEqual(answer["backend"], "gemini")
-            # Nothing of the copy is left, and the chat's session was only read.
-            self.assertEqual(list((project / "chats").iterdir()), [original])
-            self.assertEqual(list((project / "tool-outputs").iterdir()), [])
-            self.assertEqual(original.read_bytes(), before)
-            with self.assertRaises(server.side_questions.SideQuestionError) as failed:
-                await server.CopiedSessionSideChat(self.sid).ask("failure", history=[])
-        self.assertEqual(failed.exception.status_code, 503)
-        self.assertEqual(list((project / "chats").iterdir()), [original])
+        finished = next(e for e in self.events(run) if e["type"] == "tool_finished")
+        self.assertEqual(finished["output"], "Wrote notes.txt")
+        [diff] = [e for e in self.events(run) if e["type"] == "code_diff"]
+        self.assertIn("notes.txt", json.dumps(diff))
 
-    async def test_an_edit_request_runs_in_a_copy_in_the_chats_permission_mode_deleted_once_its_answer_returns(self):
-        _, task = self.run_turn("ok")
-        await task
-        project = self.root / "home/.gemini/tmp/workspace"
-        (original,) = (project / "chats").iterdir()
-        before = original.read_bytes()
-        runtime = {"_executable": str(self.script), "_gemini_models": [gemini.DEFAULT_MODEL]}
-        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
-            for selected, expected in ((None, "yolo"), ("plan", "plan"), ("default", "default")):
-                self.session["gemini_permission_mode"] = selected
-                answer = await server.CopiedSessionSideChat(self.sid).ask("copy", history=[], edit=True)
-                self.assertEqual(json.loads(answer["answer"]), [True, "user-turn", expected, True])
-        self.assertEqual(list((project / "chats").iterdir()), [original])
-        self.assertEqual(list((project / "tool-outputs").iterdir()), [])
-        self.assertEqual(original.read_bytes(), before)
-
-    async def test_a_question_stopped_while_its_session_is_copied_leaves_no_copy(self):
-        _, task = self.run_turn("ok")
-        await task
-        chats = self.root / "home/.gemini/tmp/workspace/chats"
-        copied, release = threading.Event(), threading.Event()
-        copy_session = server.gemini_history.copy_session
-
-        def slow_copy(session, copy_id):
-            paths = copy_session(session, copy_id)
-            copied.set()
-            release.wait(5)
-            return paths
-
-        runtime = {"_executable": str(self.script), "_gemini_models": [gemini.DEFAULT_MODEL]}
-        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)), \
-                patch.object(server.gemini_history, "copy_session", slow_copy):
-            asking = asyncio.create_task(server.CopiedSessionSideChat(self.sid).ask("copy", history=[]))
-            await asyncio.to_thread(copied.wait, 5)
-            self.assertEqual(len(list(chats.iterdir())), 2)
-            # The worker thread still holds the copy when the question is stopped.
-            asking.cancel()
-            await asyncio.gather(asking, return_exceptions=True)
-            release.set()
-            for _ in range(500):
-                if len(list(chats.iterdir())) == 1:
+    async def test_a_thought_stopped_before_its_end_is_kept_as_partial(self):
+        run, task = self.run_turn("think-wait")
+        try:
+            for _ in range(1500):
+                if server.REASONING_SUMMARY_STREAMS.get(self.sid) or task.done():
                     break
-                await asyncio.sleep(0.01)
-        self.assertEqual(len(list(chats.iterdir())), 1)
+                await asyncio.sleep(.01)
+            stop = await asyncio.wait_for(server.stop_turn(
+                self.sid, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False), 8)
+            self.assertTrue(stop["stopped"])
+            await asyncio.wait_for(task, 8)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        [thought] = [e for e in self.events(run) if e["type"] == "reasoning_summary"]
+        self.assertEqual((thought["text"], thought.get("partial")), ("Pondering", True))
+
+    async def test_stop_cancels_the_turn_natively_and_cancellation_reaps_the_cli(self):
+        for cancel in (False, True):
+            run, task = self.run_turn("wait")
+            try:
+                await self.wait_for_tool(run, task)
+                guard_pid = server.ACTIVE[self.sid]["pid"]
+                cli_pid = int((self.root / "child.pid").read_text())
+                if cancel:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 8)
+                else:
+                    stop = await asyncio.wait_for(server.stop_turn(
+                        self.sid, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False,
+                    ), 8)
+                    self.assertTrue(stop["stopped"])
+                    await asyncio.wait_for(task, 8)
+                    self.assertTrue(any(row.get("cancelled") for row in self.calls()))
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            events = self.events(run)
+            terminal = [e for e in events if e["type"] == "turn_finished"]
+            self.assertEqual(len(terminal), 1)
+            self.assertTrue(terminal[0]["stopped"])
+            self.assertFalse(terminal[0]["is_error"])
+            self.assertEqual([e["tool_id"] for e in events if e["type"] in ("tool_started", "tool_finished")], ["call_w"] * 2)
+            self.assertNotIn(self.sid, server.ACTIVE)
+            self.assertNotIn(self.sid, server.BUSY_SESSIONS)
+            for pid in (guard_pid, cli_pid):
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    async def test_helper_authority_requires_exact_gemini_process_and_run(self):
+        run = "run_" + uuid4().hex
+        grant = await server.issue_cross_chat_capability(self.sid, run, [], actions={"publish"})
+        self.assertTrue(grant)
+        _, task = self.run_turn("wait", run_id=run)
+        try:
+            await self.wait_for_tool(run, task)
+            [mcp] = self.calls("session/new")[-1]["params"]["mcpServers"]
+            self.assertEqual(mcp["name"], gemini.MCP_SERVER_NAME)
+            owner = server.ACTIVE[self.sid]["cursor_mcp_owner_token"]
+            for token, run_id in (("wrong-owner", run), (owner, "different-run")):
+                with self.assertRaises(server.ProviderToolError):
+                    await server.provider_tool_capability_snapshot(
+                        self.sid, run_id, backend="gemini", cursor_owner_token=token,
+                    )
+            path, _ = await server.provider_tool_capability_snapshot(
+                self.sid, run, backend="gemini", cursor_owner_token=owner,
+            )
+            self.assertEqual(path, grant)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        with self.assertRaises(server.ProviderToolError):
+            await server.provider_tool_capability_snapshot(self.sid, run, backend="gemini", cursor_owner_token=owner)
+        self.assertFalse(grant.exists())
+
+    async def test_prebind_stop_does_not_deliver_prompt(self):
+        run, task = self.run_turn("wait")
+        server.STOPPED_RUNS.add(run)
+        await asyncio.wait_for(task, 8)
+        self.assertFalse((self.root / "child.pid").exists())
+        self.assertTrue(self.events(run)[-1]["stopped"])
+
+    async def test_history_import_and_picker_read_conversations_through_the_cli(self):
+        self.session.update(memory_seed="PRIVATE MEMORY", system_prompt="PRIVATE INSTRUCTIONS")
+        _, task = self.run_turn("original user message")
+        await task
+        provider_id = self.session["gemini_session_id"]
+        source, items = await asyncio.to_thread(server.gemini_initial_history, provider_id, str(self.root))
+        self.assertEqual(source, gemini_history.conversation_path(self.home, provider_id))
+        self.assertEqual(items, [{"kind": "user", "text": "original user message"}, {"kind": "assistant", "text": "A"}])
+        with (patch.object(server, "other_local_instance_provider_keys", return_value=set()),
+              patch.object(server, "local_claude_session_candidates", return_value=[]),
+              patch.object(server, "local_codex_session_candidates", return_value=[])):
+            listed = await asyncio.to_thread(server.local_session_candidates, 50, set(), include_gemini=True)
+            known = await asyncio.to_thread(server.local_session_candidates, 50, {("gemini", provider_id)}, include_gemini=True)
+        [candidate] = [c for c in listed if c["backend"] == "gemini"]
+        self.assertEqual((candidate["provider_session_id"], candidate["cwd"]), (provider_id, str(self.root)))
+        # The CLI's title is the first prompt, which holds this server's context: it is not shown.
+        self.assertEqual(candidate["label"], f"Antigravity chat {provider_id[:8]}")
+        self.assertFalse([c for c in known if c["backend"] == "gemini"])
+
+    async def test_provider_history_is_not_imported_again_into_a_chat_with_its_own_turns(self):
+        run = str(uuid4())
+        await server.append_event(self.sid, "turn_started", {"run_id": run, "prompt": "ok"})
+        _, task = self.run_turn("ok", run_id=run)
+        await task
+        before = server.events_path(self.sid).read_text()
+        result = await server.import_session_history(self.session)
+        self.assertEqual(result["imported"], 0)
+        self.assertEqual(server.events_path(self.sid).read_text(), before)
+
+    async def test_a_memory_fork_forked_before_its_first_turn_passes_its_history_on(self):
+        self.session.update(title="Memory fork", memory_seed="SEED", memory_seed_used=False, memory_forked=True)
+        await server.append_event(self.sid, "turn_started", {"run_id": "copied", "prompt": "PARENT-PROMPT", "forked": True})
+        store = server.SessionStore()
+        store.sessions[self.sid] = self.session
+        with patch.object(server, "STORE", store), patch.object(store, "save", AsyncMock()):
+            forked = await server.fork_session(self.sid, server.ForkSessionRequest())
+            child = store.sessions[forked["session"]["id"]]
+        self.assertIsNone(child.get("gemini_session_id"))
+        self.assertIn("PARENT-PROMPT", child["memory_seed"])
+        self.assertEqual((child["memory_seed_used"], child["memory_forked"]), (False, True))
+
+    async def test_a_fork_cancelled_after_it_was_committed_keeps_its_conversation(self):
+        _, task = self.run_turn("ok")
+        await task
+        store = server.SessionStore()
+        store.sessions[self.sid] = self.session
+        append = server.append_event
+
+        async def cancelled_at_the_parents_marker(session_id, kind, *args, **kwargs):
+            if kind == "session_forked":
+                raise asyncio.CancelledError()
+            return await append(session_id, kind, *args, **kwargs)
+
+        with patch.object(server, "STORE", store), patch.object(store, "save", AsyncMock()), \
+                patch.object(server, "append_event", cancelled_at_the_parents_marker):
+            with self.assertRaises(asyncio.CancelledError):
+                await server.fork_session(self.sid, server.ForkSessionRequest())
+        [child] = [session for session in store.sessions.values() if session["id"] != self.sid]
+        self.assertTrue(gemini_history.conversation_path(self.home, child["gemini_session_id"]).is_file())
+
+    async def test_a_fork_continues_a_copy_of_the_conversation(self):
+        self.session.update(title="Parent", folder="General", gemini_permission_mode="plan")
+        run = str(uuid4())
+        await server.append_event(self.sid, "turn_started", {"run_id": run, "prompt": "ok"})
+        _, task = self.run_turn("ok", run_id=run)
+        await task
+        source = self.session["gemini_session_id"]
+        store = server.SessionStore()
+        store.sessions[self.sid] = self.session
+        with patch.object(server, "STORE", store), patch.object(store, "save", AsyncMock()):
+            forked = await server.fork_session(self.sid, server.ForkSessionRequest())
+            child = store.sessions[forked["session"]["id"]]
+        copy = child["gemini_session_id"]
+        self.assertNotEqual(copy, source)
+        self.assertEqual((child["session_id"], child["gemini_permission_mode"], child.get("memory_seed")), (copy, "plan", None))
+        self.assertEqual((gemini_history.prompt_count(self.home, copy), gemini_history.prompt_count(self.home, source)), (1, 1))
+        copied = list(map(json.loads, server.events_path(child["id"]).read_text().splitlines()))
+        self.assertEqual([e["result_text"] for e in copied if e["type"] == "turn_finished"], ["A"])
+        # The copy continues the parent's prompts, and each copied turn keeps its place in them.
+        self.assertEqual(child["gemini_lineage"], [source])
+        [turn] = [e for e in copied if e["type"] == "turn_started"]
+        self.assertEqual((turn["gemini_conversation"], turn["gemini_prompt_count"]), ("", 0))
+
+    async def test_a_canvas_question_runs_in_a_copy_that_is_deleted_after_its_answer(self):
+        _, task = self.run_turn("ok")
+        await task
+        source = self.session["gemini_session_id"]
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            answer = await server.AntigravitySideChat(self.sid).ask("context", history=[])
+            # The copy names itself and holds the chat's prompt and the question.
+            self.assertEqual(json.loads(answer["answer"]), [True, 2])
+            # A question can run commands: its process gets none of the chat's own coordinates.
+            self.assertEqual([row["coordinates"] for row in self.calls() if "argv" in row][-1], [])
+            [copy] = [row["clean"] for row in self.calls() if "clean" in row]
+            self.assertNotEqual(copy, source)
+            self.assertEqual(self.calls("session/resume")[-1]["params"]["sessionId"], copy)
+            self.assertEqual(self.calls("session/set_mode")[-1]["params"]["modeId"], "default")
+            self.assertFalse(gemini_history.conversation_path(self.home, copy).exists())
+            self.assertFalse((gemini_history.store_dir(self.home) / "brain" / copy).exists())
+            self.assertEqual(gemini_history.prompt_count(self.home, source), 1)
+            with self.assertRaises(server.side_questions.SideQuestionError) as failed:
+                await server.AntigravitySideChat(self.sid).ask("failure", history=[])
+        self.assertEqual(failed.exception.status_code, 503)
+        conversations = gemini_history.conversation_path(self.home, source).parent
+        self.assertEqual(sorted(path.stem for path in conversations.glob("*.db")), [source])
+        # Each copy was recorded while it existed, and is forgotten.
+        self.assertEqual(server.SIDE_QUESTIONS.synced.store.recorded_copies("gemini"), [])
+
+    async def test_a_canvas_question_reads_and_runs_commands_but_edits_nothing(self):
+        _, task = self.run_turn("ok")
+        await task
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            for kind, chosen in (("execute", "allow"), ("read", "allow"), ("edit", "deny"), ("other", "deny")):
+                with self.subTest(kind=kind):
+                    answer = await server.AntigravitySideChat(self.sid).ask(f"permission:{kind}", history=[])
+                    self.assertEqual(answer["answer"], f"chose {chosen}")
+            # The text before a tool and the text after it stay two paragraphs.
+            answer = await server.AntigravitySideChat(self.sid).ask("two-items", history=[])
+            self.assertEqual(answer["answer"], "First.\n\nSecond.")
+            # An edit request is answered as the chat's turns are: outside full access an action that asks is declined.
+            self.session["gemini_permission_mode"] = "default"
+            answer = await server.AntigravitySideChat(self.sid).ask("permission:execute", history=[], edit=True)
+            self.assertEqual(answer["answer"], "chose deny")
 
     async def test_a_native_side_chat_gets_the_threads_earlier_exchanges_where_it_does_not_replay_them(self):
         asked = []
@@ -290,35 +696,39 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(asked, [
             (earlier + edit, [], True), (earlier + edit_on_a_question_prompt, [], True), (question_on_an_edit_prompt, history, False),
             (earlier + edit, [], True)])
-        with patch.object(server.CopiedSessionSideChat, "ask", AsyncMock(return_value={"answer": "E"})) as copied:
+        with patch.object(server.AntigravitySideChat, "ask", AsyncMock(return_value={"answer": "E"})) as copied, \
+                patch.object(server.CopiedSessionSideChat, "ask", AsyncMock(return_value={"answer": "E"})) as forked:
             # A Gemini comment through the handle the server makes for it.
-            with patch.dict(server.STORE.sessions, {"probe": {"id": "probe", "backend": "gemini", "gemini_session_id": "native-1"}}):
+            gemini_chat = {"id": "probe", "backend": "gemini", "gemini_session_id": self.conversation()}
+            with patch.dict(server.STORE.sessions, {"probe": gemini_chat}):
                 for prompt in (edit, question, question_on_an_edit_prompt):
                     await (await server.create_canvas_comment_side_chat("probe")).ask(prompt, history=history)
             await server.ClaudeSideChat("probe").ask(earlier + edit, history=[], edit=True)
         # A Gemini copy may write only for an edit request, and gets the comment's own text: the thread's
         # exchanges in front, and nothing of what the composer's Side chat writes before a question.
-        # The fork of Claude's edit request is the copy carrier's too.
         self.assertEqual([(call.args[0], call.kwargs) for call in copied.await_args_list], [
             (earlier + edit, {"history": [], "edit": True, "on_step": None}),
             (earlier + question, {"history": [], "edit": False, "on_step": None}),
-            (earlier + question_on_an_edit_prompt, {"history": [], "edit": False, "on_step": None}),
-            (earlier + edit, {"history": [], "edit": True})])
+            (earlier + question_on_an_edit_prompt, {"history": [], "edit": False, "on_step": None})])
+        # The fork of Claude's edit request is the copy carrier's.
+        self.assertEqual([(call.args[0], call.kwargs) for call in forked.await_args_list], [(earlier + edit, {"history": [], "edit": True})])
 
     async def test_a_comment_is_bound_to_the_session_the_chat_has_before_its_run(self):
-        for backend, key in (("gemini", "gemini_session_id"), ("cursor", "cursor_session_id")):
+        for backend, key, carrier, (first, second) in (
+                ("gemini", "gemini_session_id", server.AntigravitySideChat, (self.conversation(), self.conversation())),
+                ("cursor", "cursor_session_id", server.CopiedSessionSideChat, ("native-1", "native-2"))):
             chat = {"id": "probe", "backend": backend}
             with self.subTest(backend=backend), patch.dict(server.STORE.sessions, {"probe": chat}), \
-                    patch.object(server.CopiedSessionSideChat, "ask", AsyncMock(return_value={"answer": "E"})) as copied:
+                    patch.object(carrier, "ask", AsyncMock(return_value={"answer": "E"})) as copied:
                 # Before the chat's first turn there is no session to copy.
                 with self.assertRaises(server.side_questions.SideQuestionError) as unbound:
                     await server.create_canvas_comment_side_chat("probe")
                 self.assertEqual(unbound.exception.status_code, 409)
-                chat[key] = "native-1"
+                chat[key] = first
                 handle = await server.create_canvas_comment_side_chat("probe")
                 self.assertEqual((await handle.ask(self.comment("ask"), history=[]))["answer"], "E")
                 # Replaced after the binding, as by a rewind: no copy is started for the session the chat has left.
-                chat[key] = "native-2"
+                chat[key] = second
                 with self.assertRaises(server.side_questions.SideQuestionError) as changed:
                     await handle.ask(self.comment("ask"), history=[])
                 self.assertEqual(changed.exception.status_code, 410)
@@ -334,8 +744,8 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
             order.append(("end", canvas, edit))
             return {"answer": "E"}
 
-        chat = {"id": "probe", "backend": "gemini", "gemini_session_id": "native-1"}
-        with patch.object(server.CopiedSessionSideChat, "ask", copy), patch.dict(server.STORE.sessions, {"probe": chat}):
+        chat = {"id": "probe", "backend": "gemini", "gemini_session_id": self.conversation()}
+        with patch.object(server.AntigravitySideChat, "ask", copy), patch.dict(server.STORE.sessions, {"probe": chat}):
             handle = await server.create_canvas_comment_side_chat("probe")
             await asyncio.gather(*(handle.ask(prompt, history=[]) for prompt in (
                 self.comment("edit"), self.comment("edit"), self.comment("ask"), self.comment("edit", canvas="other"))))
@@ -366,36 +776,26 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(asyncio.get_running_loop().time() - started, 2)
         self.assertEqual(len(server.CANVAS_EDIT_LOCKS), 0)
 
-    def test_a_copied_session_leaves_out_a_record_still_being_appended_and_renames_only_the_session(self):
-        native_id, copy_id = str(uuid4()), str(uuid4())
-        chats = self.root / "chats"
-        chats.mkdir()
-        path = chats / f"session-test-{native_id[:8]}.jsonl"
-        records = [{"sessionId": native_id, "kind": "main"}, {"id": "a", "type": "user", "content": "about " + native_id},
-                   {"$set": {"sessionId": native_id, "lastUpdated": "t"}}]
-        path.write_text("".join(json.dumps(row) + "\n" for row in records) + '{"id": "b", "type": "gem')
-        copy, *_ = server.gemini_history.copy_session(server.gemini_history.Session(native_id, str(self.root), path, 0, 0), copy_id)
-        copied = [json.loads(line) for line in copy.read_text().splitlines()]
-        self.assertEqual(copy.name, f"session-copy-{copy_id[:8]}.jsonl")
-        self.assertEqual(copied, [{"sessionId": copy_id, "kind": "main"}, records[1], {"$set": {"sessionId": copy_id, "lastUpdated": "t"}}])
-
     def test_a_canvas_question_gets_a_side_chat_only_where_a_copy_of_the_chat_can_answer(self):
         def available(session, prompt="why?"):
             with patch.dict(server.STORE.sessions, {"probe": session}):
                 return server.canvas_comment_side_chat_available("probe", prompt)
 
+        conversation = self.conversation()
         with patch.object(server, "CLAUDE_TRANSPORT", server.CLAUDE_TRANSPORT_AGENT_SDK), \
                 patch.object(server, "claude_sdk_dependency_available", return_value=True):
-            for backend, native in (("codex", "codex_thread_id"), ("claude", "claude_session_id"),
-                                    ("gemini", "gemini_session_id"), ("cursor", "cursor_session_id")):
+            for backend, native, value in (("codex", "codex_thread_id", "native-1"), ("claude", "claude_session_id", "native-1"),
+                                           ("gemini", "gemini_session_id", conversation), ("cursor", "cursor_session_id", "native-1")):
                 with self.subTest(backend=backend):
-                    self.assertTrue(available({"backend": backend, native: "native-1"}))
+                    self.assertTrue(available({"backend": backend, native: value}))
                     # Nothing to copy before the chat's native conversation starts.
                     self.assertFalse(available({"backend": backend}))
+            # A chat of the earlier Gemini CLI integration: the comment starts a turn, which continues the chat.
+            self.assertFalse(available({"backend": "gemini", "gemini_session_id": str(uuid4())}))
             self.assertFalse(available({"backend": "opencode", "opencode_session_id": "native-1"}))
             limit = server.side_questions.MAX_QUESTION_CHARS
             self.assertFalse(available({"backend": "claude", "claude_session_id": "native-1"}, "x" * (limit + 1)))
-            self.assertTrue(available({"backend": "gemini", "gemini_session_id": "native-1"}, "x" * (limit + 1)))
+            self.assertTrue(available({"backend": "gemini", "gemini_session_id": conversation}, "x" * (limit + 1)))
             with patch.object(server, "CLAUDE_TRANSPORT", server.CLAUDE_TRANSPORT_PRINT):
                 self.assertFalse(available({"backend": "claude", "claude_session_id": "native-1"}))
 
@@ -421,10 +821,185 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
             # A CLI without the flag would write the fork's transcript beside the chat's.
             self.assertFalse(available(claude, edit, cli_keeps_the_fork_in_memory=False))
             self.assertTrue(available(claude, question, cli_keeps_the_fork_in_memory=False))
-            # The other backends' copies run with the chat's own permissions.
-            for backend, native, mode in (("codex", "codex_thread_id", "codex_approval_policy"),
-                                          ("gemini", "gemini_session_id", "gemini_permission_mode"), ("cursor", "cursor_session_id", "cursor_permission_mode")):
+            # Codex and Cursor run an edit request with the chat's own permissions.
+            for backend, native, mode in (("codex", "codex_thread_id", "codex_approval_policy"), ("cursor", "cursor_session_id", "cursor_permission_mode")):
                 self.assertTrue(available({"backend": backend, native: "native-1", mode: "plan"}, edit))
+            # Antigravity, as Claude: only a chat that writes files without being asked. In its default and plan modes
+            # an edit asks, which a side run can only decline, so the edit request starts a turn.
+            gemini_chat = {"backend": "gemini", "gemini_session_id": self.conversation()}
+            for mode, side_run in ((None, True), ("full_access", True), ("accept_edits", True), ("default", False), ("plan", False)):
+                with self.subTest(gemini=mode):
+                    self.assertEqual(available({**gemini_chat, "gemini_permission_mode": mode}, edit), side_run)
+                    self.assertTrue(available({**gemini_chat, "gemini_permission_mode": mode}, question))
+
+    async def test_an_edit_request_runs_in_a_copy_in_the_chats_permission_mode_deleted_once_its_answer_returns(self):
+        _, task = self.run_turn("ok")
+        await task
+        source = self.session["gemini_session_id"]
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            for selected, mode, skip in ((None, "default", True), ("plan", "plan", False),
+                                         ("accept_edits", "accept-edits", False), ("default", "default", False)):
+                with self.subTest(selected=selected):
+                    self.session["gemini_permission_mode"] = selected
+                    answer = await server.AntigravitySideChat(self.sid).ask("context", history=[], edit=True)
+                    self.assertEqual(json.loads(answer["answer"]), [True, 2])
+                    argv = [row["argv"] for row in self.calls() if "argv" in row][-1]
+                    self.assertEqual("--dangerously-skip-permissions" in argv, skip)
+                    # An edit request keeps them: it needs the Canvas directory.
+                    self.assertTrue([row["coordinates"] for row in self.calls() if "argv" in row][-1])
+                    self.assertEqual(self.calls("session/set_mode")[-1]["params"]["modeId"], mode)
+        conversations = gemini_history.conversation_path(self.home, source).parent
+        self.assertEqual(sorted(path.stem for path in conversations.glob("*.db")), [source])
+        self.assertEqual(gemini_history.prompt_count(self.home, source), 1)
+
+    async def test_a_question_stopped_while_its_conversation_is_copied_leaves_no_copy(self):
+        _, task = self.run_turn("ok")
+        await task
+        conversations = gemini_history.conversation_path(self.home, self.session["gemini_session_id"]).parent
+        copied, release = threading.Event(), threading.Event()
+        copy_conversation = gemini_history.copy_conversation
+
+        def slow_copy(*args, **kwargs):
+            copy_id = copy_conversation(*args, **kwargs)
+            copied.set()
+            release.wait(5)
+            return copy_id
+
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)), \
+                patch.object(gemini_history, "copy_conversation", slow_copy):
+            asking = asyncio.create_task(server.AntigravitySideChat(self.sid).ask("context", history=[]))
+            await asyncio.to_thread(copied.wait, 5)
+            self.assertEqual(len(list(conversations.glob("*.db"))), 2)
+            # The worker thread still holds the copy when the question is stopped.
+            asking.cancel()
+            await asyncio.gather(asking, return_exceptions=True)
+            release.set()
+            for _ in range(500):
+                if len(list(conversations.glob("*.db"))) == 1:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual(len(list(conversations.glob("*.db"))), 1)
+
+    async def test_a_side_chat_asks_in_a_copy_and_stop_with_clear_leaves_no_copy(self):
+        _, task = self.run_turn("ok")
+        await task
+        source = self.session["gemini_session_id"]
+        conversations = gemini_history.conversation_path(self.home, source).parent
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        key = ("owner", self.sid)
+        chats = server.side_questions.SyncedSideChats(self.root / "side.sqlite3", native_factory=server.create_native_side_chat)
+        self.addAsyncCleanup(chats.close)
+        side_chat = (await chats.snapshot(*key))["side_chat_id"]
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            await chats.submit(*key, "one", "context", side_chat, None)
+            await chats.tasks[key]
+            exchange = (await chats.snapshot(*key))["exchanges"][-1]
+            self.assertEqual((exchange["status"], exchange["backend"]), ("completed", "gemini"))
+            # The copy names itself and holds the chat's prompt and the question, which carries the side chat's words.
+            self.assertEqual(json.loads(exchange["answer"]), [True, 2])
+            self.assertTrue(self.calls("session/prompt")[-1]["params"]["prompt"][0]["text"].startswith(server.SIDE_QUESTION_INSTRUCTION))
+            # Stop while the copy's CLI runs a command, and Clear before Stop is done: the CLI ends first, then
+            # neither the copy nor its record stays.
+            (self.root / "child.pid").unlink(missing_ok=True)
+            await chats.submit(*key, "two", "wait", side_chat, "one")
+            for _ in range(1500):
+                if (self.root / "child.pid").exists():
+                    break
+                await asyncio.sleep(0.01)
+            copies = server.SIDE_QUESTIONS.synced.store.recorded_copies("gemini")
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(sorted(path.stem for path in conversations.glob("*.db")), sorted([source, copies[0][0]]))
+            await asyncio.gather(chats.cancel(*key, "two"), chats.clear(*key, side_chat))
+            await asyncio.gather(*(task for task in [chats.tasks.get(key)] if task), return_exceptions=True)
+        cli = int((self.root / "child.pid").read_text())
+        for _ in range(500):
+            try:
+                os.kill(cli, 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            self.fail("The stopped side run's CLI still runs")
+        self.assertEqual(sorted(path.stem for path in conversations.glob("*.db")), [source])
+        self.assertEqual(server.SIDE_QUESTIONS.synced.store.recorded_copies("gemini"), [])
+
+    async def test_a_side_runs_tool_calls_are_its_steps(self):
+        _, task = self.run_turn("ok")
+        await task
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        steps = []
+
+        async def on_step(step):
+            steps.append(step)
+
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            answer = await server.AntigravitySideChat(self.sid).ask("two-items", history=[], on_step=on_step)
+        self.assertEqual(answer["answer"], "First.\n\nSecond.")
+        self.assertEqual(steps, [
+            {"id": "text-1", "kind": "message", "status": "completed", "title": "First."},
+            {"id": "call_2", "kind": "command", "status": "running", "title": "run_command"},
+            {"id": "call_2", "kind": "command", "status": "completed", "title": "run_command"}])
+        # Every text item before a tool is a step, also where a thought split them; a blank one is none.
+        steps.clear()
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            await server.AntigravitySideChat(self.sid).ask("split-texts", history=[], on_step=on_step)
+        self.assertEqual([(step["kind"], step["title"]) for step in steps if step["kind"] == "message"], [
+            ("message", "First."), ("message", "Second.")])
+
+    async def test_a_side_run_resumes_the_conversation_in_the_workspace_its_turns_gave_the_cli(self):
+        # Under another path of the workspace the CLI does not find the conversation; on macOS /tmp is one.
+        link = self.root.parent / (self.root.name + "-link")
+        link.symlink_to(self.root, target_is_directory=True)
+        self.addCleanup(link.unlink)
+        self.session["cwd"] = str(link)
+        _, task = self.run_turn("ok")
+        await task
+        runtime = {"_executable": str(self.script), "_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [])}}
+        with patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime)):
+            answer = await server.AntigravitySideChat(self.sid).ask("context", history=[])
+        self.assertEqual(json.loads(answer["answer"]), [True, 2])
+        self.assertEqual(self.calls("session/resume")[-1]["params"]["cwd"], str(self.root))
+
+    async def test_a_side_chat_of_a_gemini_cli_chat_says_why_it_cannot_answer(self):
+        self.session["gemini_session_id"] = str(uuid4())
+        native = await server.create_native_side_chat(self.sid)
+        with self.assertRaises(server.side_questions.SideQuestionError) as refused:
+            await native.ask("why?", history=[])
+        self.assertEqual(refused.exception.status_code, 409)
+        self.assertIn("Gemini CLI", str(refused.exception))
+
+    def test_the_side_chat_is_offered_unless_the_cli_is_missing(self):
+        for status, offered in (("ready", True), ("error", True), ("unauthenticated", True), ("missing", False)):
+            with self.subTest(status=status), patch.dict(server.RUNTIME_DIAGNOSTICS, {"gemini": {"status": status}}):
+                self.assertEqual(server.AntigravitySideChat.usable(), offered)
+
+    async def test_a_side_runs_copy_is_no_import_chat_candidate_and_a_start_removes_one_left_behind(self):
+        _, task = self.run_turn("ok")
+        await task
+        source = self.session["gemini_session_id"]
+        recorded, unrecorded = (gemini_history.copy_conversation(self.home, source) for _ in range(2))
+        copies = server.SIDE_QUESTIONS.synced.store
+        copies.record_copy("gemini", recorded, str(self.root))
+        self.addCleanup(copies.forget_copy, "gemini", recorded)
+        # Recorded and never made: the server ended before the copy.
+        never_made = str(uuid4())
+        copies.record_copy("gemini", never_made, str(self.root))
+        self.addCleanup(copies.forget_copy, "gemini", never_made)
+
+        def listed():
+            with (patch.object(server, "other_local_instance_provider_keys", return_value=set()),
+                  patch.object(server, "local_claude_session_candidates", return_value=[]),
+                  patch.object(server, "local_codex_session_candidates", return_value=[])):
+                return sorted(c["provider_session_id"] for c in server.local_session_candidates(50, set(), include_gemini=True))
+
+        self.assertEqual(await asyncio.to_thread(listed), sorted([source, unrecorded]))
+        server.remove_leftover_gemini_copies()
+        self.assertFalse(gemini_history.conversation_path(self.home, recorded).exists())
+        self.assertTrue(gemini_history.conversation_path(self.home, unrecorded).exists())
+        self.assertEqual(copies.recorded_copies("gemini"), [])
+        self.assertEqual(await asyncio.to_thread(listed), sorted([source, unrecorded]))
 
     async def test_canvas_contract_is_scoped_to_the_chat_and_kept_out_of_imported_prompts(self):
         run, task = self.run_turn("Create a Canvas")
@@ -432,180 +1007,128 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         directory = server.STATE_DIR / "canvases" / self.sid
         self.assertTrue((directory / "AUTHORING.md").is_file())
         self.assertTrue((directory / "sdk.d.ts").is_file())
-        argv = next(e["argv"] for e in self.events(run) if e["type"] == "process_started")
-        self.assertEqual(argv[argv.index("--include-directories") + 1], str(directory))
-        source, items = server.gemini_initial_history(self.session["gemini_session_id"], str(self.root))
-        self.assertIn(str(directory / "AUTHORING.md"), source.read_text())
-        self.assertEqual(items, [{"kind": "user", "text": "Create a Canvas"}])
+        self.assertEqual(self.calls("session/new")[-1]["params"]["additionalDirectories"], [str(directory.resolve())])
+        native_id = self.session["gemini_session_id"]
+        with closing(sqlite3.connect(gemini_history.conversation_path(self.home, native_id))) as db:
+            (prompt,) = db.execute("SELECT payload FROM steps WHERE step_type = 14").fetchone()
+        self.assertIn(str(directory / "AUTHORING.md"), prompt)
+        _, items = await asyncio.to_thread(server.gemini_initial_history, native_id, str(self.root))
+        self.assertEqual(items[0], {"kind": "user", "text": "Create a Canvas"})
 
-    async def test_history_import_projects_only_the_user_prompt(self):
-        self.session.update(memory_seed="PRIVATE MEMORY", system_prompt="PRIVATE INSTRUCTIONS")
-        _, task = self.run_turn("original user message")
-        await task
-        provider_id = server.STORE.sessions[self.sid]["gemini_session_id"]
-        source, items = server.gemini_initial_history(provider_id, str(self.root))
-        self.assertIn("PRIVATE MEMORY", source.read_text())
-        self.assertIn("PRIVATE INSTRUCTIONS", source.read_text())
-        self.assertEqual(items, [{"kind": "user", "text": "original user message"}])
+class GeminiRewindTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.source = str(uuid4())
+        path = gemini_history.conversation_path(self.home, self.source)
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text);"
+                             "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer);"
+                             "CREATE TABLE executor_metadata (idx integer PRIMARY KEY);")
+            db.execute("INSERT INTO trajectory_meta VALUES ('t', ?)", (self.source,))
+            # Three turns: a prompt, a tool step and an answer each.
+            db.executemany("INSERT INTO steps VALUES (?, ?)", [(i, (14, 132, 15)[i % 3]) for i in range(9)])
+            db.executemany("INSERT INTO executor_metadata VALUES (?)", [(0,), (1,), (2,)])
+        (gemini_history.store_dir(self.home) / "brain" / self.source / "scratch").mkdir(parents=True)
 
-    async def test_failure_after_init_preserves_retry_and_redacts_stderr(self):
-        for prompt, message in (("failure", "budget"), ("bad-stream", "invalid stream"), ("trust", "Trust folder"),
-                                ("no-history", "without saving")):
-            run, task = self.run_turn(prompt)
-            await task
-            events = self.events(run)
-            terminal = events[-1]
-            self.assertTrue(terminal["is_error"])
-            self.assertIn(message, terminal["message"])
-            self.assertNotIn("SECRET", str(events))
-            self.assertNotIn("gemini_session_id", self.session)
-            self.assertNotIn(self.sid, server.BUSY_SESSIONS)
-        run, task = self.run_turn("ok")
-        await task
-        self.assertFalse(self.events(run)[-1]["is_error"])
+    def test_a_copy_keeps_the_turns_before_the_cut_and_the_source_is_unchanged(self):
+        copy = gemini_history.copy_conversation(self.home, self.source, prompts=2)
+        self.assertEqual(gemini_history.conversation_path(self.home, copy).stat().st_mode & 0o777, 0o600)
+        with closing(sqlite3.connect(gemini_history.conversation_path(self.home, copy))) as db:
+            self.assertEqual(db.execute("SELECT max(idx) FROM steps").fetchone(), (5,))
+            self.assertEqual(db.execute("SELECT count(*) FROM executor_metadata").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT cascade_id FROM trajectory_meta").fetchone(), (copy,))
+        self.assertEqual((gemini_history.prompt_count(self.home, copy), gemini_history.prompt_count(self.home, self.source)), (2, 3))
+        self.assertTrue((gemini_history.store_dir(self.home) / "brain" / copy / "scratch").is_dir())
+        for prompts in (0, 3):
+            with self.assertRaises(ValueError):
+                gemini_history.copy_conversation(self.home, self.source, prompts=prompts)
+        self.assertEqual(sorted(p.stem for p in gemini_history.conversation_path(self.home, copy).parent.glob("*.db")),
+                         sorted([self.source, copy]))
 
-    async def test_stop_and_cancellation_reap_child_and_close_partial_tool(self):
-        for cancel in (False, True):
-            run, task = self.run_turn("wait")
-            try:
-                await self.wait_for_tool(run, task)
-                events = self.events(run)
-                self.assertEqual([e["type"] for e in events][-2:], ["assistant_text", "tool_started"])
-                guard_pid = server.ACTIVE[self.sid]["pid"]
-                cli_pid = int((self.root / "child.pid").read_text())
-                if cancel:
-                    task.cancel()
-                    with self.assertRaises(asyncio.CancelledError):
-                        await asyncio.wait_for(task, 8)
-                else:
-                    stop = await asyncio.wait_for(server.stop_turn(
-                        self.sid, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False,
-                    ), 8)
-                    self.assertTrue(stop["stopped"])
-                    await asyncio.wait_for(task, 8)
-            finally:
-                if not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-            events = self.events(run)
-            terminal = [e for e in events if e["type"] == "turn_finished"]
-            self.assertEqual(len(terminal), 1)
-            self.assertTrue(terminal[0]["stopped"])
-            self.assertFalse(terminal[0]["is_error"])
-            self.assertEqual([e["tool_id"] for e in events if e["type"] in ("tool_started", "tool_finished")],
-                             ["read_file__read_file_1_0"] * 2)
-            self.assertNotIn(self.sid, server.ACTIVE)
-            self.assertNotIn(self.sid, server.BUSY_SESSIONS)
-            for pid in (guard_pid, cli_pid):
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(pid, 0)
+    def test_an_unknown_store_layout_is_refused_before_anything_is_copied(self):
+        with closing(sqlite3.connect(gemini_history.conversation_path(self.home, self.source))) as db, db:
+            db.execute("ALTER TABLE steps RENAME COLUMN step_type TO kind")
+        with self.assertRaises(ValueError):
+            gemini_history.copy_conversation(self.home, self.source)
+        self.assertEqual(len(list(gemini_history.conversation_path(self.home, self.source).parent.glob("*.db"))), 1)
 
-    async def test_helper_authority_requires_exact_gemini_process_and_run(self):
-        run = "run_" + uuid4().hex
-        grant = await server.issue_cross_chat_capability(self.sid, run, [], actions={"publish"})
-        self.assertTrue(grant)
-        _, task = self.run_turn("wait", run_id=run)
-        try:
-            await self.wait_for_tool(run, task)
-            owner = server.ACTIVE[self.sid]["cursor_mcp_owner_token"]
-            for token, run_id in (("wrong-owner", run), (owner, "different-run")):
-                with self.assertRaises(server.ProviderToolError):
-                    await server.provider_tool_capability_snapshot(
-                        self.sid, run_id, backend="gemini", cursor_owner_token=token,
-                    )
-            path, _ = await server.provider_tool_capability_snapshot(
-                self.sid, run, backend="gemini", cursor_owner_token=owner,
-            )
-            self.assertEqual(path, grant)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        with self.assertRaises(server.ProviderToolError):
-            await server.provider_tool_capability_snapshot(self.sid, run, backend="gemini", cursor_owner_token=owner)
-        self.assertFalse(grant.exists())
+    def test_the_rewind_place_comes_from_the_run_record_in_the_conversations_lineage(self):
+        earlier = str(uuid4())
+        sess = {"gemini_session_id": self.source, "gemini_lineage": [earlier]}
+        run = lambda name, **record: [{"type": "turn_started", "run_id": name},
+                                      {"type": "process_started", "backend": "gemini", "run_id": name, **record}]
+        events = [*run("a", gemini_conversation="", gemini_prompt_count=0),
+                  *run("b", gemini_conversation=earlier, gemini_prompt_count=1),
+                  *run("c", gemini_conversation=self.source, gemini_prompt_count=2),
+                  *run("d"),
+                  # A turn a fork copied carries its run's record.
+                  {"type": "turn_started", "run_id": "e", "forked": True, "gemini_conversation": self.source, "gemini_prompt_count": 2}]
 
-    async def test_prebind_stop_does_not_deliver_prompt(self):
-        run, task = self.run_turn("wait")
-        server.STOPPED_RUNS.add(run)
-        await asyncio.wait_for(task, 8)
-        self.assertFalse((self.root / "child.pid").exists())
-        self.assertTrue(self.events(run)[-1]["stopped"])
+        async def place(index, chat=sess):
+            return await server.gemini_rewind_prompts("chat", chat, events, index)
+
+        def refused(index, chat=sess):
+            with self.assertRaises(server.HTTPException) as raised:
+                asyncio.run(place(index, chat))
+            return raised.exception.detail["code"]
+
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            self.assertEqual(asyncio.run(place(0)), 0)
+            # The current conversation continues the earlier one's prompts.
+            self.assertEqual(asyncio.run(place(2)), 1)
+            self.assertEqual(asyncio.run(place(4)), 2)
+            self.assertEqual(asyncio.run(place(8)), 2)
+            self.assertEqual(refused(6), "rewind_boundary_ambiguous")
+            # A run in a conversation the chat no longer continues cannot be placed.
+            self.assertEqual(refused(2, {"gemini_session_id": self.source}), "rewind_boundary_ambiguous")
+            # Removed turns that never reached the conversation change nothing.
+            events[5]["gemini_prompt_count"] = 3
+            self.assertIsNone(asyncio.run(place(4)))
+            events[5]["gemini_prompt_count"] = 4
+            self.assertEqual(refused(4), "rewind_provider_unavailable")
+            # A memory fork's copied turns are text in its first prompt.
+            self.assertEqual(asyncio.run(place(8, {**sess, "memory_forked": True})), 0)
 
 
 class GeminiProtocolTests(unittest.TestCase):
-    def test_duplicate_or_unsolicited_tool_result_fails_closed(self):
-        for messages in (
-            [{"type": "tool_result", "tool_id": "missing", "status": "success"}],
-            [{"type": "tool_use", "tool_id": "read_1", "tool_name": "read_file", "parameters": {}},
-             {"type": "tool_result", "tool_id": "read_1", "status": "error"},
-             {"type": "tool_use", "tool_id": "read_1", "tool_name": "read_file", "parameters": {}}],
-        ):
-            native_id = str(uuid4())
-            stream = gemini.GeminiStream(native_id)
-            stream.consume(json.dumps({"type": "init", "session_id": native_id}))
-            with self.assertRaises(ValueError):
-                for item in messages:
-                    stream.consume(json.dumps(item))
+    def test_models_listing_groups_levels_by_family(self):
+        text = "Fetching available models...\ngemini-4-argon-high\tGemini 4 Argon (High)\ngemini-4-argon-low\tGemini 4 Argon (Low)\n" \
+               "gemini-3.1-pro-high\tGemini 3.1 Pro (High)\nnot a model line\n"
+        self.assertEqual(gemini.parse_models(text), {
+            "gemini-4-argon": ("Gemini 4 Argon", [("high", "High"), ("low", "Low")]),
+            "gemini-3.1-pro": ("Gemini 3.1 Pro", [("high", "High")]),
+        })
 
-    def test_first_turn_rewind_and_same_basename_do_not_bind_another_native_session(self):
-        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"GEMINI_CLI_HOME": temp, "SANDBOX": ""}):
-            root = Path(temp).resolve()
-            sessions = []
-            for i, name in enumerate(("left", "right")):
-                cwd = root / name / "work"
-                cwd.mkdir(parents=True)
-                project = root / ".gemini/tmp" / ("work-1" if i else "work")
-                chats = project / "chats"
-                chats.mkdir(parents=True)
-                (project / ".project_root").write_text(str(cwd))
-                native_id = str(uuid4())
-                records = [
-                    {"sessionId": native_id, "kind": "main", "projectHash": hashlib.sha256(str(cwd).encode()).hexdigest()},
-                    {"type": "user", "id": "setup", "content": "<session_context>native setup</session_context>"},
-                    {"type": "user", "id": "question", "content": "read marker.txt"},
-                ]
-                if i:
-                    records.append({"$rewindTo": "question"})
-                (chats / f"session-test-{native_id[:8]}.jsonl").write_text(
-                    "".join(json.dumps(row) + "\n" for row in records)
-                )
-                sessions.append((str(cwd), native_id))
-            self.assertTrue(gemini.has_native_history(*sessions[0]))
-            self.assertFalse(gemini.has_native_history(*sessions[1]))
-            self.assertFalse(gemini.has_native_history(sessions[1][0], sessions[0][1]))
+    def test_history_splits_prompts_of_this_server_and_maps_legacy_model_ids(self):
+        context = "[" + gemini_history.CONTEXT_LABEL + "; chars=3]\nctx\n[End " + gemini_history.CONTEXT_LABEL + "]\n\n[Current user prompt]\n"
 
-    def test_credentials_settings_history_and_native_permission_flags(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            native = root / ".gemini"
-            native.mkdir()
-            workspace = root / "workspace"
-            workspace.mkdir()
-            path = native / "settings.json"
-            original = '// comments are native\n{"security":{"auth":{"selectedType":"oauth-personal"}}, "ui":{"theme":"x://y"}}'
-            path.write_text(original)
-            system_path = root / "system.json"
-            env = {"HOME": directory, "GEMINI_CLI_SYSTEM_SETTINGS_PATH": str(system_path)}
-            access = {"port": 123, "accessToken": "synthetic"}
-            with gemini.native_environment(env, access, cwd=workspace) as child:
-                self.assertNotIn("GEMINI_CLI_HOME", child)
-                self.assertEqual(child["GEMINI_CLI_AUTH_OVERRIDE"], "gemini-api-key")
-            with gemini.native_environment(env, access, ("test-helper", {"command":"fixture"}), cwd=workspace) as child:
-                profile = Path(child["GEMINI_CLI_HOME"]) / ".gemini"
-                self.assertEqual((profile / "history").resolve(), (native / "history").resolve())
-                self.assertEqual((profile / "tmp").resolve(), (native / "tmp").resolve())
-                self.assertEqual(child["GEMINI_CLI_SYSTEM_SETTINGS_PATH"], str(system_path))
-                settings = json.loads((profile / "settings.json").read_text())
-                self.assertEqual(settings["ui"]["theme"], "x://y")
-                self.assertEqual(settings["mcpServers"], {"test-helper": {"command": "fixture"}})
-            self.assertFalse(profile.exists())
-            self.assertEqual(path.read_text(), original)
-            system_path.write_text('{"security":{"auth":{"enforcedType":"oauth-personal"}}}')
-            with self.assertRaises(gemini.GeminiConfigurationError):
-                with gemini.native_environment(env, access, cwd=workspace):
-                    pass
-            native_id = str(uuid4())
-            for permission, mode in (("default", "default"), ("plan", "plan"), ("full_access", "yolo")):
-                cmd = gemini.command("gemini", gemini.DEFAULT_MODEL, permission, native_id, False)
-                self.assertEqual(cmd[cmd.index("--approval-mode") + 1], mode)
-                self.assertNotIn("--skip-trust", cmd)
+        class Replay:
+            on_update = None
+
+            async def request(self, method, params):
+                for kind, text in (("user_message_chunk", context + "first"), ("user_message_chunk", context + "second"),
+                                   ("agent_message_chunk", "A"), ("agent_message_chunk", "B")):
+                    await self.on_update({"update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}}})
+                return {}
+
+        rows = asyncio.run(gemini.history(Replay(), "id", "/"))
+        self.assertEqual([(role, gemini_history.user_prompt_text(text)) for role, text in rows],
+                         [("user", "first"), ("user", "second"), ("assistant", "AB")])
+        self.assertEqual([gemini.model_family(m) for m in ("gcp/google/gemini-3.1-pro-preview", "gcp/google/gemini-4-argon",
+                                                           "gemini-4-argon", "")], ["gemini-3.1-pro", "gemini-4-argon", "gemini-4-argon", ""])
+
+    def test_a_repeated_or_invalid_tool_update_does_not_start_another_tool(self):
+        turn = gemini.AcpTurn()
+        started = {"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "read_file", "status": "in_progress", "rawInput": {}}
+        self.assertEqual([kind for kind, _ in turn.update(started)], ["tool_started"])
+        self.assertEqual(turn.update({**started, "status": "pending"}), [])
+        self.assertEqual([kind for kind, _ in turn.update({**started, "status": "completed"})], ["tool_finished"])
+        self.assertEqual(turn.update({**started, "status": "completed"}), [])
+        self.assertEqual(turn.calls, {})
+        with self.assertRaises(ValueError):
+            turn.update({**started, "toolCallId": "bad id/"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4051,3 +4051,12 @@ it('preserves exact native Gemini deltas up to Stop and through completed replay
     expect(texts(projectTimeline([...stream, event(9, 'turn_finished', { ...native, ...terminal })], []))).toEqual(['  hahaha\n', 'done '])
   }
 })
+
+it('starts no Gemini message with a chunk of only whitespace', () => {
+  const native = { backend: 'gemini' as const, run_id: 'gemini-space' }
+  const chunk = (seq: number, text: string, item_id: string) => event(seq, 'assistant_text', { ...native, delta: true, text, item_id })
+  const events = [event(1, 'turn_started', { ...native, prompt: 'Edit' }),
+    event(2, 'tool_started', { ...native, tool_id: 't', text: 'write_file' }), event(3, 'tool_finished', { ...native, tool_id: 't', text: 'write_file' }),
+    chunk(4, '\n\n', 'two'), chunk(5, 'Done', 'three'), event(6, 'turn_finished', { ...native, result_text: '\n\nDone' })]
+  expect(renderTimelineItems(projectTimeline(events, [])).flatMap(row => row.kind === 'message' && row.role === 'assistant' ? [messageItemText(row)] : [])).toEqual(['Done'])
+})

@@ -71,12 +71,12 @@ afterEach(async () => {
   tree = null
 })
 
-test('a supported Gemini CLI stays visible and explains a blocked runtime', async () => {
+test('a supported Antigravity CLI stays visible and explains a blocked runtime', async () => {
   const message = 'The NVIDIA Inference Hub budget for this credential is exhausted.'
   await renderSidebar({ ok: true, capabilities: { gemini_backend: { available: true, version: 1 } },
     runtimes: { gemini: { backend: 'gemini', status: 'error', available: false, message } } })
   const actions = menu('folder-actions-Work').props.actions as Array<{ id: string; title: string }>
-  const gemini = actions.filter(action => action.title.startsWith('New Gemini CLI chat'))
+  const gemini = actions.filter(action => action.title.startsWith('New Antigravity chat'))
   assert.equal(gemini.length, 1)
   assert.match(gemini[0].title, /unavailable/i)
   Alert.__reset()

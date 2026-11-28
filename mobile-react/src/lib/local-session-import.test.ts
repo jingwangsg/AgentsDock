@@ -38,7 +38,7 @@ const sessions = parseLocalSessionCandidatesResponse({ sessions: [
   { provider_session_id: 'cursor-session-3', backend: 'cursor', label: '普通标题 — 🚀', updated_at: '2026-08-03T00:00:00Z', cwd: null },
   { provider_session_id: 'gemini-native', backend: 'gemini', label: null, updated_at: '2026-08-04T00:00:00Z', cwd: '/gemini' },
 ] })
-assert.deepEqual(sessions.map(session => session.label), ['Claude chat claude-s', 'Codex chat codex-se', '普通标题 — 🚀', 'Gemini CLI chat gemini-n'])
+assert.deepEqual(sessions.map(session => session.label), ['Claude chat claude-s', 'Codex chat codex-se', '普通标题 — 🚀', 'Antigravity chat gemini-n'])
 assert.throws(() => parseLocalSessionCandidatesResponse({ sessions: [
   { provider_session_id: 'p', backend: 'claude', label: 'One', updated_at: '2026-08-01T00:00:00Z', cwd: null },
   { provider_session_id: 'p', backend: 'claude', label: 'Two', updated_at: '2026-08-02T00:00:00Z', cwd: null },

@@ -799,10 +799,11 @@ export class TimelineProjector {
         const previous = turn.assistant.at(-1)
         if (previous?.delta === true && previous.item_id === event.item_id) {
           turn.assistant[turn.assistant.length - 1] = { ...previous, text: (previous.text ?? '') + text }
-        } else turn.assistant.push(event)
+        } else if (text.trim()) turn.assistant.push(event)
       } else if (event.backend === 'gemini' && event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
         // A truncated replay can start halfway through a native item. The terminal snapshot restores its full answer.
-        if (turn.assistant.map(part => part.text).join('') !== text) turn.assistant.splice(0, turn.assistant.length, event)
+        // Whitespace is not compared: an item never starts with a chunk of only whitespace.
+        if (turn.assistant.map(part => part.text).join('').replace(/\s+/g, '') !== text.replace(/\s+/g, '')) turn.assistant.splice(0, turn.assistant.length, event)
       } else if (text?.trim()) this.appendAssistantOutput(turn, event, text, event.type === 'turn_finished')
       if (event.type === 'turn_finished') {
         if (event.stopped) {

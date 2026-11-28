@@ -1,23 +1,29 @@
-"""Discover native Gemini CLI JSONL chats and replay their public text revisions."""
-from collections import OrderedDict
-from dataclasses import dataclass
-import hashlib
-import json
-import os
-import re
-from pathlib import Path
-from typing import Iterator
-from uuid import UUID
+"""The Antigravity CLI's local conversation store, for the side chats and edits ACP does not offer.
 
-from cursor_history import safe_path
-from pinned_jsonl import pinned_records, regular_stamp
-from server_instances import read_regular
+`agy acp` lists and replays conversations (session/list, session/load) but has no fork or rewind, which the
+CLI offers only in its terminal UI (/btw, /fork, /rewind). A side chat runs in a copy of the chat's
+conversation and an edited turn continues a copy cut before that turn. Both copy the conversation's SQLite
+file, which is not a documented format, so every operation first checks the tables and columns it uses.
+"""
+from contextlib import closing
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import uuid
+from uuid import UUID
 
 
 CONTEXT_LABEL = "AgentsDock Gemini turn context"
-MAX_DISCOVERY_BYTES = 16 * 1024 * 1024
-MAX_PICKER_TRANSCRIPT_BYTES = 256 * 1024
-MAX_PICKER_TOTAL_BYTES = 8 * 1024 * 1024
+# load-bearing: the step type of a user prompt in the conversation stores of agy 1.5.
+USER_INPUT_STEP = 14
+SCHEMA = {
+    "trajectory_meta": {"trajectory_id", "cascade_id"},
+    "steps": {"idx", "step_type"},
+    # One row per prompt, numbered from 0.
+    "executor_metadata": {"idx"},
+}
 
 
 def user_prompt_text(content: str) -> str:
@@ -38,186 +44,71 @@ def session_id(value):
         return None
 
 
-@dataclass(frozen=True)
-class Session:
-    provider_id: str
-    cwd: str
-    path: Path
-    updated: float
-    size: int
+def store_dir(home: str | Path) -> Path:
+    return Path(home) / ".gemini/antigravity-cli"
 
 
-def local_sessions(*, cwd: str | None = None, provider_id: str | None = None) -> Iterator[Session]:
-    home = Path(os.environ.get("GEMINI_CLI_HOME") or Path.home())
-    base = home / (".cache/.gemini" if os.environ.get("SANDBOX") == "sandbox-exec" else ".gemini")
-    root = base / "tmp"
-    if not root.is_dir() or not safe_path(root, base):
-        return
-    try:
-        projects = os.scandir(root)
-    except OSError:
-        return
-    with projects:
-        remaining = 10000
-        read_budget = MAX_DISCOVERY_BYTES
-        for entry in projects:
-            project = Path(entry.path)
-            remaining -= 1
-            if remaining <= 0:
-                return
-            marker, chats = project / ".project_root", project / "chats"
-            if not safe_path(chats, base) or not chats.is_dir():
-                continue
-            try:
-                marker_size = marker.lstat().st_size
-                if marker_size > 8192:
-                    continue
-                if marker_size + 1 > read_budget:
-                    return
-                read_budget -= marker_size + 1
-                workspace = read_regular(marker, max_bytes=marker_size).decode().strip()
-                if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
-                    continue
-                if cwd and Path(cwd).resolve() != Path(workspace):
-                    continue
-                digest = hashlib.sha256(workspace.encode()).hexdigest()
-                for path in chats.iterdir():
-                    remaining -= 1
-                    if remaining <= 0:
-                        return
-                    # A copy answering a Canvas question (copy_session) is not a chat to resume or import.
-                    if not (path.name.startswith("session-") and path.suffix == ".jsonl") or path.name.startswith("session-copy-"):
-                        continue
-                    if provider_id and not path.stem.endswith("-" + provider_id[:8]):
-                        continue
-                    try:
-                        stamp = regular_stamp(path)
-                        header_bytes = min(stamp[2], 8192)
-                        if header_bytes > read_budget:
-                            return
-                        read_budget -= header_bytes
-                        records = pinned_records(path, stamp, end=header_bytes, max_line_bytes=8192)
-                        try:
-                            header = next(records)[0]
-                        finally:
-                            records.close()
-                        native_id = session_id(header.get("sessionId"))
-                        if (native_id and (not provider_id or native_id == provider_id)
-                                and path.stem.endswith("-" + native_id[:8]) and header.get("kind") == "main"
-                                and header.get("projectHash") == digest):
-                            yield Session(native_id, workspace, path, stamp[3] / 1e9, stamp[2])
-                    except (ValueError, OSError, StopIteration, RecursionError):
-                        continue
-            except (ValueError, OSError):
-                continue
+def conversation_path(home: str | Path, native_id: str) -> Path:
+    if not session_id(native_id):
+        raise ValueError("Invalid Antigravity conversation id.")
+    return store_dir(home) / "conversations" / f"{native_id}.db"
 
 
-def copy_session(session: Session, copy_id: str) -> list[Path]:
-    """Copy the session's complete records under another id, for the CLI to resume as a session of its own.
+def checked(db: sqlite3.Connection) -> sqlite3.Connection:
+    for table, columns in SCHEMA.items():
+        if not columns <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+            raise ValueError("Unsupported Antigravity conversation store.")
+    return db
 
-    The source is only read, and a record its CLI is still appending is left out. Returns every path the
-    copy and its resumed run leave on disk, the copy first.
+
+def prompt_count(home: str | Path, native_id: str) -> int:
+    """How many user prompts the conversation holds."""
+    path = conversation_path(home, native_id)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        (count,) = checked(db).execute("SELECT count(*) FROM steps WHERE step_type = ?", (USER_INPUT_STEP,)).fetchone()
+    return count
+
+
+def copy_conversation(home: str | Path, source_id: str, *, prompts: int | None = None, copy_id: str | None = None) -> str:
+    """Copy a conversation under a new id, or ``copy_id``, and return the id. With ``prompts``, keep only its first prompts.
+
+    The source is only read; SQLite's backup gives a consistent copy while the CLI writes to it.
     """
-    chats = session.path.parent
-    copy = chats / f"session-copy-{copy_id[:8]}.jsonl"
+    source = conversation_path(home, source_id)
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    copy_id = copy_id or str(uuid.uuid4())
+    target = conversation_path(home, copy_id)
     try:
-        with session.path.open("rb") as source, open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
-            for line in source:
-                if not line.endswith(b"\n"):
-                    break
-                # The header and the metadata updates name the session, and they are short. A message that
-                # quotes the id is left as it is.
-                if len(line) < 65536 and session.provider_id.encode() in line:
-                    record = json.loads(line)
-                    for holder in (record, record.get("$set")):
-                        if isinstance(holder, dict) and holder.get("sessionId") == session.provider_id:
-                            holder["sessionId"] = copy_id
-                    line = json.dumps(record, ensure_ascii=False).encode() + b"\n"
-                target.write(line)
+        # Private like the CLI's own conversation files; SQLite gives its -wal and -shm files the same mode.
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as src, closing(sqlite3.connect(target)) as dst:
+            checked(src).backup(dst)
+            if prompts is not None:
+                starts = [idx for (idx,) in dst.execute(
+                    "SELECT idx FROM steps WHERE step_type = ? ORDER BY idx", (USER_INPUT_STEP,))]
+                if not 0 < prompts < len(starts):
+                    raise ValueError("The conversation has no prompt to cut the copy before.")
+                dst.execute("DELETE FROM steps WHERE idx >= ?", (starts[prompts],))
+                dst.execute("DELETE FROM executor_metadata WHERE idx >= ?", (prompts,))
+            # The conversation id is stored only here; the CLI loads a conversation by its file name and this row.
+            dst.execute("UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?", (copy_id, str(uuid.uuid4())))
+            dst.commit()
+        brain = store_dir(home) / "brain"
+        if (brain / source_id).is_dir():
+            shutil.copytree(brain / source_id, brain / copy_id, symlinks=True)
     except BaseException:
-        copy.unlink(missing_ok=True)
+        remove_copy_files(home, copy_id)
         raise
-    return [copy, chats / copy_id, chats.parent / "tool-outputs" / f"session-{copy_id}"]
+    return copy_id
 
 
-def read_transcript(session: Session, *, max_bytes: int, max_line_bytes: int, max_records: int):
-    stamp = regular_stamp(session.path)
-    if stamp[2] > max_bytes:
-        raise ValueError("Gemini transcript exceeds the import limit.")
-    identity = {"sessionId": session.provider_id, "kind": "main",
-                "projectHash": hashlib.sha256(session.cwd.encode()).hexdigest()}
-    messages = OrderedDict()
-    summary = None
-    for index, (event, _, _) in enumerate(pinned_records(
-        session.path, stamp, max_line_bytes=max_line_bytes, max_records=max_records,
-    )):
-        if index == 0 and any(event.get(k) != v for k, v in identity.items()):
-            raise ValueError("Gemini transcript changed identity.")
-        if "$rewindTo" in event:
-            summary = None
-            rewind = event["$rewindTo"]
-            if not isinstance(rewind, str):
-                raise ValueError("Invalid Gemini rewind target.")
-            if rewind in messages:
-                while messages.popitem()[0] != rewind:
-                    pass
-            else:
-                messages.clear()
-        elif "$patch" in event:
-            patch = event["$patch"]
-            if not isinstance(patch, dict) or any(
-                not isinstance(patch.get(k, []), list) for k in ("updates", "orderIds", "removeIds")
-            ):
-                raise ValueError("Invalid Gemini message patch.")
-            for update in (patch, *patch.get("updates", [])):
-                key = update.get("id") if isinstance(update, dict) else None
-                if isinstance(key, str) and key in messages and "content" in update:
-                    if messages[key][1] != update["content"]:
-                        summary = None
-                    messages[key] = (messages[key][0], update["content"])
-            if patch.get("removeIds") or patch.get("orderIds"):
-                summary = None
-            for key in patch.get("removeIds", []):
-                if isinstance(key, str):
-                    messages.pop(key, None)
-            for key in patch.get("orderIds", []):
-                if isinstance(key, str) and key in messages:
-                    messages.move_to_end(key)
-        else:
-            metadata = event.get("$set", event)
-            if not isinstance(metadata, dict) or not isinstance(metadata.get("messages", []), list):
-                raise ValueError("Invalid Gemini session metadata.")
-            if any(k in metadata and metadata[k] != v for k, v in identity.items()):
-                raise ValueError("Gemini transcript changed identity.")
-            if "$set" in event and "messages" in metadata:
-                messages.clear()
-                summary = None
-            for row in metadata.get("messages", [event]):
-                if isinstance(row, dict) and isinstance(row.get("id"), str):
-                    value = row.get("type"), row.get("content")
-                    if row["id"] in messages and messages[row["id"]] != value:
-                        summary = None
-                    messages[row["id"]] = value
-            if "summary" in metadata and ("$set" in event or "sessionId" in metadata):
-                summary = metadata["summary"] if isinstance(metadata["summary"], str) else None
-
-    return summary, messages.values()
-
-
-def public_messages(session: Session, *, max_bytes: int, max_line_bytes: int, max_records: int):
-    _, rows = read_transcript(session, max_bytes=max_bytes, max_line_bytes=max_line_bytes, max_records=max_records)
-    yield from public_message_rows(rows)
-
-
-def public_message_rows(rows):
-    for role, content in rows:
-        if role not in ("user", "gemini"):
-            continue
-        if isinstance(content, list):
-            content = "".join(p["text"] for p in content if isinstance(p, dict)
-                              and isinstance(p.get("text"), str) and not p.get("thought"))
-        if not isinstance(content, str) or not content.strip():
-            continue
-        if role == "user" and content.lstrip().startswith(("<session_context>", "<hook_context>")):
-            continue
-        yield ("assistant", content) if role == "gemini" else ("user", user_prompt_text(content))
+def remove_copy_files(home: str | Path, copy_id: str) -> None:
+    """Remove what copy_conversation wrote. `agy conversations clean` removes a copy the CLI ran but leaves its
+    directory under brain/, which this also removes."""
+    path = conversation_path(home, copy_id)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    shutil.rmtree(store_dir(home) / "brain" / copy_id, ignore_errors=True)

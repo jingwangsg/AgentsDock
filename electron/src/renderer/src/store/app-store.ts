@@ -2439,7 +2439,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const current = get()
     if (current.switchingProfileId) return
     const source = current.sessions.find(session => session.id === sessionId)
-    if (source?.backend === 'gemini') { set({ error: t('gemini.forkUnavailable') }); return }
     if (source?.backend === 'opencode') { set({ error: t('opencode.forkUnavailable') }); return }
     if ((current.activeSessionIds.has(sessionId) || current.turnAdmissionTokens[sessionId])
       && !completedPrefixForkAvailable(current.health, source?.backend)) {

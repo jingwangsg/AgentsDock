@@ -80,11 +80,11 @@ export function runtimeModelLockReason(catalog: RuntimeCatalog | null | undefine
 
 export function runtimeSelectionError(health: Health | null | undefined, catalog: RuntimeCatalog | null | undefined, backend: Backend, model?: string | null): string | null {
   if (backend === 'gemini') {
-    if (!geminiBackendSupported(health)) return 'Update this AgentsServer to use Gemini CLI.'
+    if (!geminiBackendSupported(health)) return 'Update this AgentsServer to use Antigravity.'
     const runtime = catalog?.backends.gemini
     const diagnostic = runtimeDiagnosticFor(health, catalog, backend)
-    if (diagnostic && (!diagnostic.available || diagnostic.status !== 'ready')) return diagnostic.message || diagnostic.action || 'Gemini CLI is unavailable on this server.'
-    if (!runtime?.available || !runtime.models.some(option => option.value)) return 'Gemini CLI model availability has not been confirmed on this server.'
+    if (diagnostic && (!diagnostic.available || diagnostic.status !== 'ready')) return diagnostic.message || diagnostic.action || 'Antigravity is unavailable on this server.'
+    if (!runtime?.available || !runtime.models.some(option => option.value)) return 'Antigravity model availability has not been confirmed on this server.'
     if (model?.trim() && !runtime.models.some(option => option.value === model.trim())) return 'Select a Gemini model offered by this server’s NVIDIA Inference Hub account.'
   }
   if (backend === 'cursor' && !cursorBackendAvailable(health, catalog)) return cursorBackendUnavailableReason(health, catalog)

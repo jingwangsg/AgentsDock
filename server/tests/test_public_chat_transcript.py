@@ -144,6 +144,22 @@ class PublicChatTranscriptTests(unittest.TestCase):
         self.assertEqual([message["text"] for message in self.read()["messages"]],
                          ["One", "Repeated", "Different final answer", "Two", "Repeated"])
 
+    def test_streamed_text_items_are_one_message_each_and_their_result_is_not_repeated(self):
+        def delta(text, item, run="agy"):
+            return {"type": "assistant_text", "run_id": run, "delta": True, "item_id": item, "text": text}
+
+        self.write_events(
+            {"type": "turn_started", "run_id": "agy", "prompt": "Check it"},
+            delta("Let me", "gemini-text-1"), delta(" ", "gemini-text-1"), delta("check.", "gemini-text-1"),
+            {"type": "tool_started", "run_id": "agy", "tool_id": "t"},
+            delta("Done", "gemini-text-3"), delta(" now.", "gemini-text-3"),
+            {"type": "turn_finished", "run_id": "agy", "result_text": "Let me check.Done now."},
+            {"type": "turn_started", "run_id": "next", "prompt": "Next"},
+            delta("Last", "gemini-text-1", "next"),
+        )
+        self.assertEqual([message["text"] for message in self.read()["messages"]],
+                         ["Check it", "Let me check.", "Done now.", "Next", "Last"])
+
     def test_projection_controls_visible_text_and_metadata_never_spills(self):
         self.write_events(
             {"type": "turn_started", "prompt": "Internal wrapped prompt", "ts": True, "secret": "private"},

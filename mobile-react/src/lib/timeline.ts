@@ -714,10 +714,11 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
         const previous = turn.assistant.at(-1)
         if (previous?.delta === true && previous.item_id === event.item_id) {
           turn.assistant[turn.assistant.length - 1] = { ...previous, text: (previous.text ?? '') + text }
-        } else turn.assistant.push(event)
+        } else if (text.trim()) turn.assistant.push(event)
       } else if (event.backend === 'gemini' && event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
         // A truncated replay can start halfway through a native item. The terminal snapshot restores its full answer.
-        if (turn.assistant.map(part => part.text).join('') !== text) turn.assistant.splice(0, turn.assistant.length, event)
+        // Whitespace is not compared: an item never starts with a chunk of only whitespace.
+        if (turn.assistant.map(part => part.text).join('').replace(/\s+/g, '') !== text.replace(/\s+/g, '')) turn.assistant.splice(0, turn.assistant.length, event)
       } else if (text?.trim()) appendAssistant(turn, event, text, event.type === 'turn_finished')
       if (event.type === 'turn_finished') {
         if (event.stopped) {
@@ -854,23 +855,39 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
       }
     }
     if (item.assistant.some(event => event.backend === 'gemini' && event.delta === true)) {
-      let trace: TraceRow | null = null
-      for (const event of [...item.assistant, ...item.trace].sort((a, b) => a.seq - b.seq)) {
+      // Each native text item is a message, with the activity before it as its trace. As on the Mac, a message ends
+      // its trace only when activity follows it: what comes after the answer alone, such as the turn's code diff,
+      // joins the trace before the answer.
+      const segments: Array<{ trace: Event[]; messages: Event[] }> = [{ trace: [], messages: [] }]
+      let after: Event[] = []
+      for (const event of [...item.assistant, ...item.trace].sort((a, b) => activityEventSequence(a) - activityEventSequence(b) || a.seq - b.seq)) {
+        const segment = segments.at(-1)!
         if (event.type === 'assistant_text') {
-          trace = null
-          rows.push({ kind: 'message', key: `${item.key}:assistant:${event.id}`, seq: event.seq, role: 'assistant', events: [event], files: [] })
-        } else {
-          if (!trace) {
-            trace = { kind: 'trace', key: `${item.key}:trace:${event.id}`, seq: event.seq, runId: item.runId, events: [], promotedCommentaryIds: [], active: false }
-            rows.push(trace)
-          }
-          trace.events.push(event)
+          segment.trace.push(...after)
+          after = []
+          segment.messages.push(event)
+        } else if (!segment.messages.length) segment.trace.push(event)
+        else if (event.type === 'tool_started' || event.type === 'tool_finished' || isPublicCommentary(event)
+          || ((event.type === 'reasoning_summary' || event.type === 'reasoning_text') && messageText(event).trim())) {
+          segments.push({ trace: [...after, event], messages: [] })
+          after = []
+        } else after.push(event)
+      }
+      segments.at(-1)!.trace.push(...after)
+      for (const [index, segment] of segments.entries()) {
+        const open = index === segments.length - 1 && !segment.messages.length
+        if ((open && (!item.finishedAt || item.stoppedAt)) || traceHasContent(segment.trace)) {
+          rows.push({
+            kind: 'trace', key: `${item.key}:trace:${segment.trace[0]?.id ?? index}`, seq: segment.trace[0]?.seq ?? item.seq,
+            runId: item.runId, events: segment.trace, promotedCommentaryIds: [], active: open && !item.finishedAt,
+            ...(open && item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
+          })
+        }
+        for (const message of segment.messages) {
+          rows.push({ kind: 'message', key: `${item.key}:assistant:${message.id}`, seq: message.seq, role: 'assistant', events: [message], files: [] })
         }
       }
-      if (trace) {
-        trace.active = !item.finishedAt
-        if (item.stoppedAt) trace.stoppedAt = item.stoppedAt
-      } else if (item.stoppedAt) {
+      if (item.stoppedAt && segments.at(-1)!.messages.length) {
         rows.push({ kind: 'trace', key: `${item.key}:stop`, seq: item.finishedSeq ?? item.seq, runId: item.runId, events: [], promotedCommentaryIds: [], active: false, stoppedAt: item.stoppedAt })
       }
       if (mediaRow) rows.push(mediaRow)

@@ -111,6 +111,12 @@ DEPLOY_CLI_UPDATE_TIMEOUT = 3 * 60.0
 # A server's answer (409) to a CLI update while it runs another: it runs one at a time.
 CLI_UPDATE_RUNNING = "A CLI update is already running on this server."
 CLI_PRODUCT_NAMES = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor"}
+
+
+def serves_gemini(health: dict) -> bool:
+    """Whether a server offers Gemini chats, which run the Antigravity CLI: its CLI step updates that CLI too."""
+    capability = (health.get("capabilities") or {}).get("gemini_backend") or {}
+    return capability.get("available") is True and capability.get("version") == 1
 SSH_FORWARD_PROBE_TIMEOUT = 30.0
 SSH_FORWARD_PROBE_FAILURES = 3
 UPLOAD_CHUNK = 256 * 1024
@@ -2139,7 +2145,7 @@ class RemoteServerManager:
         """Update each agent CLI of one server through `run`, which installs a missing one: a log line per CLI and per result.
 
         A CLI that fails goes into `job.cli_failures` and the next one still runs, unless it would fail the same way."""
-        products = {**CLI_PRODUCT_NAMES, "gemini": "Gemini CLI"} if gemini else CLI_PRODUCT_NAMES
+        products = {**CLI_PRODUCT_NAMES, "gemini": "Antigravity CLI"} if gemini else CLI_PRODUCT_NAMES
         for backend, product in products.items():
             # The hub learns that a CLI was missing only from the server's answer, so this line says "Updating"
             # and the result line says "Installed".
@@ -2183,9 +2189,8 @@ class RemoteServerManager:
                 # The entry the deploy saved: it may carry a new token.
                 server = self.servers.get(server.id, server)
                 health = await self.probe_health(server) or {}
-                gemini = (health.get("capabilities") or {}).get("gemini_backend") or {}
                 await self._update_clis(child, lambda backend, server=server: self.update_cli(server, backend),
-                                        gemini=gemini.get("available") is True and gemini.get("version") == 1)
+                                        gemini=serves_gemini(health))
                 failures += [f"{server.name}: {failure}" for failure in child.cli_failures]
             hub = ChildDeployJob(job_id=f"{job.job_id}:hub", parent=job, label="hub")
             await self._update_clis(hub, hub_update_cli, gemini=True)
@@ -2363,7 +2368,8 @@ class RemoteServerManager:
                 # The server is up: from here a CLI that fails, or a cancel, leaves the deploy successful. The last
                 # line and the job's view state it, as a client keeps only the latest line.
                 with suppress(asyncio.CancelledError):
-                    await self._update_clis(job, lambda backend: self.update_cli(server, backend, DEPLOY_CLI_UPDATE_TIMEOUT), gemini=False)
+                    await self._update_clis(job, lambda backend: self.update_cli(server, backend, DEPLOY_CLI_UPDATE_TIMEOUT),
+                                            gemini=serves_gemini(health))
             reachable = f"AgentsServer {health.get('version') or ''} is reachable through the hub.".replace("  ", " ")
             job.progress("complete", f"{reachable} {'; '.join(job.cli_failures)}".rstrip())
             if job.cli_failures:

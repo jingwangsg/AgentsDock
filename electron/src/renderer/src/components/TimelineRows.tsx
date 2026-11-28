@@ -502,7 +502,7 @@ function TraceDisclosure({
   const backend = sessionBackend ?? events.find(event => event.backend)?.backend
   const nativeCodex = backend === 'codex'
   // Cursor's own CLI shows no thought text while it works, so its chats get Claude's disclosure too.
-  const thinkingDisclosure = backend === 'claude' || backend === 'cursor'
+  const thinkingDisclosure = backend === 'claude' || backend === 'cursor' || backend === 'gemini'
   const reasoningDisplay = useReasoningDisplay()
   const activityLive = Boolean(runActivity) && runActivity?.active !== false && !runActivity?.stoppedAt
   // The preference reveals traces only during the active turn. Completed and

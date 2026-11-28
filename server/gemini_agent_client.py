@@ -1,296 +1,385 @@
-"""Gemini CLI stream-json protocol and per-turn Inference Hub settings."""
-from contextlib import contextmanager
+"""The Antigravity CLI (`agy`) that runs AgentsServer's Gemini chats, driven over the Agent Client Protocol.
+
+Each turn starts `agy acp`, signs it in with the loopback gateway's per-run token as a Gemini API key (ACP
+`authenticate` with `gemini-api-key`, which leaves the user's own agy settings and sign-in alone) and sends
+the prompt. Model requests reach only that gateway (gemini_gateway.py); --disable-telemetry keeps the CLI's
+usage reports from going to Google as well.
+"""
+import asyncio
+from contextlib import suppress
 import json
-import os
-import stat
-import sys
+import logging
 from pathlib import Path
 import re
-import tempfile
+import subprocess
 
-from gemini_gateway import ARGON_EFFORTS, ARGON_MODEL, EFFORT_HEADER, MODEL, GatewayError
-from gemini_history import local_sessions, public_messages, session_id
+from gemini_gateway import GatewayError, HUB_MODEL_PREFIX
+import gemini_history
+from gemini_history import session_id
 
-DEFAULT_MODEL = ARGON_MODEL
+DEFAULT_MODEL = "gemini-4-argon"
 DEFAULT_PERMISSION_MODE = "full_access"
-PERMISSIONS = {"default": "default", "plan": "plan", "full_access": "yolo"}
+# AgentsDock's permission modes and the Antigravity session mode each runs in. Full access adds the CLI's own
+# --dangerously-skip-permissions, which approves every tool without asking.
+PERMISSIONS = {"default": "default", "accept_edits": "accept-edits", "plan": "plan", "full_access": "default"}
 MCP_SERVER_NAME = "agentsdock_internal_provider_9f3a2c71"
+PROTOCOL_VERSION = 1
+logger = logging.getLogger("agents-server")
 
 
 class GeminiConfigurationError(ValueError):
     """A configuration error with a public, credential-free description."""
 
 
-def read_native_settings(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding="utf-8-sig") as source:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
-                raise ValueError("invalid settings file")
-            raw = source.read(4 * 1024 * 1024 + 1)
-        # Gemini supports JSON with comments. Quotes protect URLs and literal comment markers.
-        raw = re.sub(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',
-                     lambda m: " " if m[0].startswith("/") else m[0], raw)
-        settings = json.loads(raw)
-        if not isinstance(settings, dict):
-            raise ValueError("invalid settings object")
-        return settings
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        raise GeminiConfigurationError("Gemini CLI settings could not be read. Check the native settings file.") from None
+class AcpError(RuntimeError):
+    """An ACP request the CLI answered with an error, or a connection that closed first."""
 
 
-@contextmanager
-def native_environment(env, access, mcp=None, *, cwd, effort=None):
-    if effort and (effort not in ARGON_EFFORTS or not access.get("supportsThinkingLevel")):
-        raise GeminiConfigurationError("The Gemini gateway cannot apply this reasoning level. Update the hub or select Server default.")
-    env = {
-        **env,
-        "GEMINI_CLI_AUTH_OVERRIDE": "gemini-api-key",
-        "GEMINI_API_KEY": access["accessToken"],
-        "GEMINI_API_KEY_AUTH_MECHANISM": "bearer",
-        "GOOGLE_GENAI_API_VERSION": "v1beta",
-        "GOOGLE_GENAI_USE_VERTEXAI": "false",
-        "GOOGLE_GENAI_USE_GCA": "false",
-        "GEMINI_CLI_CUSTOM_HEADERS": f"{EFFORT_HEADER}: {effort}" if effort else "",
-        "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{access['port']}",
-    }
-    native_home = Path(env.get("GEMINI_CLI_HOME") or env["HOME"])
-    native = native_home / ".gemini"
-    system_dir = "/Library/Application Support/GeminiCli" if sys.platform == "darwin" else "/etc/gemini-cli"
-    settings_paths = [Path(env.get("GEMINI_CLI_SYSTEM_SETTINGS_PATH") or Path(system_dir) / "settings.json")]
-    if Path(cwd).resolve() != native_home.resolve() or mcp:
-        settings_paths.append(Path(cwd) / ".gemini/settings.json")
-    # System and trusted workspace selections take precedence over the native
-    # user auth override. A conflicting selection could send work to Google.
-    for settings_path in settings_paths:
-        settings = read_native_settings(settings_path)
-        auth = settings.get("security", {}).get("auth", {})
-        if any(auth.get(k) not in (None, "gemini-api-key") for k in ("selectedType", "enforcedType")):
-            raise GeminiConfigurationError("Gemini settings select an authentication method incompatible with Inference Hub.")
-        if mcp and mcp[0] in settings.get("mcpServers", {}):
-            raise GeminiConfigurationError("Gemini settings already define the internal MCP server.")
-    if not mcp:
-        yield env
-        return
-
-    # 0.71 has an in-memory auth override but accepts MCP definitions only in
-    # settings files. Keep the broker bearer out of the actual user profile.
-    settings = read_native_settings(native / "settings.json")
-    servers = settings.setdefault("mcpServers", {})
-    if mcp[0] in servers:
-        raise GeminiConfigurationError("Gemini settings already define the internal MCP server.")
-    servers[mcp[0]] = mcp[1]
-    with tempfile.TemporaryDirectory(prefix="agentsdock-gemini-") as directory:
-        home = Path(directory)
-        profile = home / ".gemini"
-        profile.mkdir(mode=0o700)
-        for name in ("tmp", "history"):
-            (native / name).mkdir(parents=True, mode=0o700, exist_ok=True)
-        for name in ("tmp", "history", "projects.json", "GEMINI.md", "skills", "agents", "extensions",
-                     "policies", "commands", "trustedFolders.json", "acknowledgments", "policy_integrity.json"):
-            if (native / name).exists():
-                (profile / name).symlink_to(native / name)
-        if (native_home / ".agents").is_dir():
-            (home / ".agents").symlink_to(native_home / ".agents", target_is_directory=True)
-        if env.get("SANDBOX") == "sandbox-exec":
-            runtime = native_home / ".cache/.gemini"
-            runtime.mkdir(parents=True, mode=0o700, exist_ok=True)
-            (home / ".cache").mkdir()
-            (home / ".cache/.gemini").symlink_to(runtime, target_is_directory=True)
-        settings_path = profile / "settings.json"
-        settings_path.write_text(json.dumps(settings), encoding="utf-8")
-        settings_path.chmod(0o600)
-        yield {**env, "GEMINI_CLI_HOME": str(home)}
+def model_family(model):
+    # Chats of the earlier Gemini CLI integration stored the Hub's ids, such as gcp/google/gemini-3.1-pro-preview.
+    model = str(model or "")
+    return model.removeprefix(HUB_MODEL_PREFIX).removesuffix("-preview") if model.startswith(HUB_MODEL_PREFIX) else model
 
 
-def has_native_history(cwd, native_id):
-    # The native selector ignores first turns rewound to the setup prompt.
-    # Read the durable home, whose project markers survive the MCP overlay.
-    sessions = list(local_sessions(cwd=cwd, provider_id=native_id))
-    if len(sessions) != 1:
-        return False
-    try:
-        # Native resume has no size limit, so the file's own size is the limit here. One record
-        # holds every tool result of a model step (20 MiB seen in a 96 MiB file); 64 MiB bounds
-        # the memory for one record.
-        messages = public_messages(sessions[0], max_bytes=sessions[0].size,
-                                   max_line_bytes=64 * 1024 * 1024, max_records=100_000)
-        return any(role == "assistant" or not text.lstrip().startswith(("/", "?")) for role, text in messages)
-    except (ValueError, OSError, RecursionError):
-        return False
+def parse_models(text):
+    """`agy models` lines ("gemini-4-argon-high\tGemini 4 Argon (High)") as {family: (name, [(level, label)])}."""
+    families = {}
+    for line in text.splitlines():
+        slug, _, name = line.partition("\t")
+        match = re.fullmatch(r"(.+) \(([^()]+)\)", name.strip())
+        if not match or not slug.endswith("-" + match[2].lower()):
+            continue
+        family = slug[:-len(match[2]) - 1]
+        families.setdefault(family, (match[1], []))[1].append((match[2].lower(), match[2]))
+    return families
 
 
-def command(executable, model, permission, native_id, resume):
-    if not MODEL.fullmatch(model) or not session_id(native_id) or permission not in PERMISSIONS:
-        raise ValueError("Invalid Gemini model, permission or session identifier.")
-    return [
-        executable, "--model", model, "--approval-mode", PERMISSIONS[permission],
-        "--output-format", "stream-json", "--resume" if resume else "--session-id", native_id, "-p", "",
-    ]
+def environment(env, access):
+    return {**env, "GEMINI_API_KEY": access["accessToken"], "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{access['port']}"}
 
 
-def failure_message(native_message):
-    """Return only known public errors. Native stderr can contain the entire prompt."""
-    if "Gemini CLI is not running in a trusted directory" in native_message:
-        return "Open Gemini CLI in this workspace, choose Trust folder, then retry the turn."
-    if "The enforced authentication type is" in native_message:
-        return "The Gemini administrator's authentication policy does not allow Inference Hub."
-    if ("No previous sessions found for this project" in native_message or
-            "No sessions found for this project" in native_message or "Use --list-sessions" in native_message):
-        return "Gemini CLI could not resume this session in its original workspace."
-    for error in [GatewayError(422, budget=True), *(GatewayError(status) for status in (400, 401, 403, 422, 429, 502))]:
-        if str(error) in native_message:
-            return str(error)
-    return None
+def command(executable, permission):
+    if permission not in PERMISSIONS:
+        raise ValueError("Invalid Gemini permission mode.")
+    return [executable, "acp", "--disable-telemetry",
+            *(["--dangerously-skip-permissions"] if permission == "full_access" else [])]
 
 
-class GeminiStream:
-    """Validate one native turn and project public content in stream order."""
+class AcpConnection:
+    """JSON-RPC 2.0 over the CLI's stdio: this side's requests, and the CLI's notifications and requests in order."""
 
-    def __init__(self, native_id, secrets=()):
-        self.native_id = native_id
+    def __init__(self, proc, *, on_update=None, on_request=None):
+        self.proc = proc
+        self.on_update = on_update
+        self.on_request = on_request
+        self.pending = {}
+        self.next_id = 0
+        self.reader = asyncio.ensure_future(self.read())
+
+    async def read(self):
+        error = AcpError("Antigravity CLI closed its connection.")
+        try:
+            while line := await self.proc.stdout.readline():
+                message = json.loads(line)
+                if "method" not in message:
+                    future = self.pending.pop(message.get("id"), None)
+                    if future is not None and not future.done():
+                        future.set_result(message)
+                elif "id" in message:
+                    reply = (await self.on_request(message["method"], message.get("params") or {})
+                             if self.on_request else {"error": {"code": -32601, "message": "Method not found"}})
+                    await self.send({"jsonrpc": "2.0", "id": message["id"], **reply})
+                elif message["method"] == "session/update" and self.on_update:
+                    await self.on_update(message.get("params") or {})
+        except (ValueError, OSError) as exc:
+            # Fails the pending request, which the turn reports; the CLI is then stopped with the turn.
+            error = AcpError("Antigravity CLI sent an invalid message." if isinstance(exc, ValueError) else str(exc))
+        except Exception as exc:
+            # The type only: a failed record of an update can carry the conversation's text.
+            logger.warning("gemini update could not be recorded error_type=%s", type(exc).__name__)
+            error = AcpError("AgentsServer could not record the Antigravity CLI's output.")
+        finally:
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(error)
+            self.pending.clear()
+
+    async def send(self, message):
+        self.proc.stdin.write(json.dumps(message).encode() + b"\n")
+        await self.proc.stdin.drain()
+
+    async def request(self, method, params):
+        if self.reader.done():
+            raise AcpError("Antigravity CLI closed its connection.")
+        self.next_id += 1
+        future = asyncio.get_running_loop().create_future()
+        self.pending[self.next_id] = future
+        await self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+        reply = await future
+        if "error" in reply:
+            raise AcpError(str((reply["error"] or {}).get("message") or "Antigravity CLI rejected the request."))
+        return reply.get("result") or {}
+
+    async def notify(self, method, params):
+        await self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def start(self):
+        """Initialize, then sign in with the gateway token in GEMINI_API_KEY."""
+        await self.request("initialize", {
+            "protocolVersion": PROTOCOL_VERSION, "clientInfo": {"name": "AgentsServer", "version": "1"},
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+        })
+        await self.request("authenticate", {"methodId": "gemini-api-key"})
+
+    async def open(self, conversation, *, cwd, model, effort, permission, mcp_servers=(), directories=()):
+        """Resume ``conversation``, or start one when it is None, and set its model, thinking level and mode.
+
+        Returns the conversation's id.
+        """
+        params = {"cwd": cwd, "mcpServers": list(mcp_servers), "additionalDirectories": list(directories)}
+        if conversation:
+            await self.request("session/resume", {"sessionId": conversation, **params})
+        else:
+            conversation = session_id((await self.request("session/new", params)).get("sessionId"))
+            if not conversation:
+                raise AcpError("Antigravity CLI returned an invalid conversation id.")
+        await self.request("session/set_config_option", {"sessionId": conversation, "configId": "model", "value": model})
+        if effort:
+            await self.request("session/set_config_option",
+                               {"sessionId": conversation, "configId": "thought_level", "value": effort})
+        await self.request("session/set_mode", {"sessionId": conversation, "modeId": PERMISSIONS[permission]})
+        return conversation
+
+    async def close(self, terminate):
+        """Close stdin, on which the CLI saves the conversation and exits; ``terminate`` it when it does not."""
+        with suppress(Exception):
+            self.proc.stdin.close()
+            await asyncio.wait_for(self.proc.wait(), 10)
+        if self.proc.returncode is None:
+            await terminate(self.proc)
+        await asyncio.gather(self.reader, return_exceptions=True)
+
+
+class AcpTurn:
+    """Project one prompt's session updates as AgentsServer events, in the order the CLI sent them."""
+
+    def __init__(self, secrets=()):
         self.secrets = tuple(secret for secret in secrets if secret)
-        self.started = False
-        self.done = False
-        self.failed = False
-        self.failure = None
-        self.calls = {}
-        self.call_ids = set()
-        self.parts = []
+        self.calls = {}  # The tools that started and have not finished.
+        self.seen = set()
+        self.kinds = {}
+        self.changed = set()  # The files the turn's edits touched, as ACP locates them whatever the tool's arguments.
+        self.parts = []  # The text of each native text item.
+        self.text_block = None
         self.block = 0
-        self.suffix = ""
+        self.thought = None
+        self.text_open = False
+        self.suffix = {}
         self.size = 0
-        self.usage = {}
 
-    def text_events(self, delta="", *, end=False):
-        # A native delta can end inside a bearer. Delay just that suffix until
-        # the next delta so streamed and persisted text have identical redaction.
-        text = self.suffix + delta
-        self.suffix = ""
+    def redact(self, value):
+        text = json.dumps(value, ensure_ascii=False)
+        for secret in self.secrets:
+            text = text.replace(secret, "[redacted]")
+        return json.loads(text)
+
+    def release(self, stream, delta="", *, end=False):
+        """The stream's text that can be shown now, redacted.
+
+        A delta can end inside a bearer. Just that suffix is held until the stream's next delta, so streamed and
+        persisted text have identical redaction.
+        """
+        text = self.suffix.pop(stream, "") + delta
         for secret in self.secrets:
             text = text.replace(secret, "[redacted]")
         if not end:
             tail = max((n for secret in self.secrets for n in range(1, min(len(text) + 1, len(secret)))
                         if text.endswith(secret[:n])), default=0)
             if tail:
-                self.suffix, text = text[-tail:], text[:-tail]
-        if not text:
+                self.suffix[stream], text = text[-tail:], text[:-tail]
+        return text
+
+    def text_event(self, text):
+        if self.text_block == self.block:
+            self.parts[-1] += text
+        else:
+            self.parts.append(text)
+            self.text_block = self.block
+        return ("assistant_text", {"text": text, "delta": True, "item_id": f"gemini-text-{self.block}"})
+
+    def flush(self):
+        """End the open text or thought: what it held back, then the thought itself."""
+        events = []
+        if rest := self.release("text", end=True):
+            events.append(self.text_event(rest))
+        self.text_open = False
+        if self.thought is not None:
+            if rest := self.release("thought", end=True):
+                events.append(("reasoning_delta", {"item_id": self.thought, "delta": rest}))
+            events.append(("reasoning_done", {"item_id": self.thought}))
+            self.thought = None
+        return events
+
+    def update(self, update):
+        kind = update.get("sessionUpdate")
+        if kind in ("agent_message_chunk", "agent_thought_chunk"):
+            content = update.get("content") or {}
+            text = content.get("text") if content.get("type") == "text" else None
+            if not isinstance(text, str) or not text:
+                return []
+            self.size += len(text)
+            if self.size > 4_000_000:
+                raise ValueError("Antigravity response exceeds the output limit.")
+            if kind == "agent_thought_chunk":
+                events = [] if self.thought is not None else self.flush()
+                if self.thought is None:
+                    self.block += 1
+                    self.thought = f"gemini-thought-{self.block}"
+                delta = self.release("thought", text)
+                return events + ([("reasoning_delta", {"item_id": self.thought, "delta": delta})] if delta else [])
+            events = [] if self.text_open else self.flush()
+            if not self.text_open:
+                self.block += 1
+                self.text_open = True
+            delta = self.release("text", text)
+            return events + ([self.text_event(delta)] if delta else [])
+        if kind not in ("tool_call", "tool_call_update"):
+            # Plans, usage, commands, modes and options change nothing in the transcript.
             return []
-        self.parts.append(text)
-        return [("assistant_text", {"text": text, "delta": True, "item_id": f"gemini-text-{self.block}"})]
-
-    def consume(self, line):
-        e = json.loads(line)
-        kind = e["type"]
-        if self.done or (not self.started and kind not in ("init", "error", "result")):
-            raise ValueError("Unexpected Gemini event order.")
-        if kind == "init" and not self.started and e.get("session_id") == self.native_id:
-            self.started = True
-            return []
-        if kind == "message" and e.get("role") == "user":
-            return []
-        if kind == "message" and e.get("role") == "assistant" and e.get("delta") is True:
-            delta = e["content"]
-            if not isinstance(delta, str):
-                raise ValueError("Invalid Gemini text delta.")
-            self.size += len(delta)
-            if self.size > 2_000_000:
-                raise ValueError("Gemini response exceeds the output limit.")
-            return self.text_events(delta)
-        events = self.text_events(end=True)
-        if kind in ("tool_use", "tool_result"):
-            # Decode escapes before matching a bearer in tool inputs or output.
-            if self.secrets:
-                public = json.dumps(e, ensure_ascii=False)
-                for secret in self.secrets:
-                    public = public.replace(secret, "[redacted]")
-                e = json.loads(public)
-            call = e.get("tool_id")
-            if not isinstance(call, str) or not re.fullmatch(r"[\w.:-]{1,256}", call):
-                raise ValueError("Invalid Gemini tool identifier.")
-            self.block += 1
-            if kind == "tool_use" and call not in self.call_ids and len(self.call_ids) < 2048:
-                if not isinstance(e.get("tool_name"), str) or not isinstance(e.get("parameters"), dict):
-                    raise ValueError("Invalid Gemini tool request.")
-                tool = {"id": call, "name": e["tool_name"][:256], "input": e["parameters"]}
-                self.call_ids.add(call)
-                self.calls[call] = tool
-                return events + [("tool_started", {"tool_id": call, "tool": tool})]
-            if kind == "tool_result" and call in self.calls and e.get("status") in ("success", "error"):
-                failed = e["status"] == "error" or bool(e.get("error"))
-                output = e.get("output") or ("Gemini CLI reported a tool error." if failed else "")
-                if not isinstance(output, str):
-                    raise ValueError("Invalid Gemini tool result.")
-                return events + [("tool_finished", {
-                    "tool_id": call, "tool": self.calls.pop(call), "output": output[:12000],
-                    "exit_code": int(failed),
-                })]
-            raise ValueError("Unmatched Gemini tool event.")
-        if kind == "error" and e.get("severity") in ("warning", "error"):
-            self.failed |= e["severity"] == "error"
-            return events
-        if kind == "result" and e.get("status") in ("success", "error"):
-            self.failed |= e["status"] == "error"
-            if not self.failed and (not self.started or self.calls):
-                raise ValueError("Incomplete Gemini turn.")
-            self.done = True
-            if self.failed:
-                self.failure = failure_message(str((e.get("error") or {}).get("message", "")))
-            stats = e.get("stats") or {}
-            for target, source in (("total_tokens", "total_tokens"), ("input_tokens", "input_tokens"),
-                                   ("output_tokens", "output_tokens"), ("cached_input_tokens", "cached")):
-                if type(stats.get(source)) is int and stats[source] >= 0:
-                    self.usage[target] = stats[source]
-            return events
-        raise ValueError("Unrecognized Gemini stream event.")
+        call = update.get("toolCallId")
+        if not isinstance(call, str) or not re.fullmatch(r"[\w.:-]{1,256}", call):
+            raise ValueError("Invalid Antigravity tool identifier.")
+        events = self.flush()
+        update = self.redact(update)
+        if isinstance(update.get("kind"), str) and len(self.kinds) < 4096:
+            self.kinds[call] = update["kind"]
+        if self.kinds.get(call) in ("edit", "delete", "move"):
+            self.changed.update(location["path"] for location in update.get("locations") or ()
+                                if isinstance(location, dict) and isinstance(location.get("path"), str))
+        if call not in self.seen and len(self.seen) < 4096:
+            raw = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else update.get("args")
+            tool = {"id": call, "name": str(update.get("name") or update.get("title") or "tool")[:256],
+                    "input": raw if isinstance(raw, dict) else {}}
+            if isinstance(update.get("title"), str):
+                tool["title"] = update["title"][:1000]
+            self.seen.add(call)
+            self.calls[call] = tool
+            events.append(("tool_started", {"tool_id": call, "tool": tool}))
+        if update.get("status") in ("completed", "failed") and call in self.calls:
+            # A command's output is an object; a file read, an MCP tool or a declined action sends text.
+            raw = update.get("rawOutput")
+            output = raw if isinstance(raw, str) else raw.get("output") if isinstance(raw, dict) else None
+            raw = raw if isinstance(raw, dict) else {}
+            if not isinstance(output, str):
+                output = "".join(
+                    part["content"]["text"] for part in update.get("content") or []
+                    if isinstance(part, dict) and isinstance(part.get("content"), dict)
+                    and isinstance(part["content"].get("text"), str))
+            exit_code = raw.get("exit_code")
+            if type(exit_code) is not int:
+                exit_code = int(update["status"] == "failed")
+            events.append(("tool_finished", {"tool_id": call, "tool": self.calls.pop(call),
+                                             "output": output[:12000], "exit_code": exit_code}))
+        return events
 
 
-def install_cli():
-    """Install a new npm release beside running versions, then switch the managed launcher."""
-    import shutil
-    import subprocess
-    home = Path.home()
-    root = home / ".local/share/agentsdock-gemini-cli"
-    launcher = home / ".local/bin/gemini"
-    current = shutil.which(os.environ.get("GEMINI_BIN") or "gemini")
-    if (current and not Path(current).resolve().is_relative_to(root.resolve())) or (
-        os.path.lexists(launcher) and not (launcher.is_symlink() and launcher.resolve().is_relative_to(root.resolve()))
-    ):
-        raise RuntimeError("Update this externally managed Gemini CLI with its own package manager.")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    version = subprocess.check_output(["npm", "view", "@google/gemini-cli@latest", "version"], text=True).strip()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        raise RuntimeError("Could not determine the current Gemini CLI release.")
-    release = root / version
-    with tempfile.TemporaryDirectory(dir=root, prefix=".install-") as scratch:
-        stage = Path(scratch) / "package"
-        if not release.exists():
-            subprocess.run(["npm", "install", "--prefix", str(stage), "--no-audit", "--no-fund",
-                            "@google/gemini-cli@" + version], check=True)
-            binary = stage / "node_modules/.bin/gemini"
-            if subprocess.check_output([binary, "--version"], text=True).strip() != version:
-                raise RuntimeError("Gemini CLI installation verification failed.")
-            try:
-                stage.rename(release)
-            except OSError:
-                if not release.is_dir():
-                    raise
-        binary = release / "node_modules/.bin/gemini"
-        if subprocess.check_output([binary, "--version"], text=True).strip() != version:
-            raise RuntimeError("Gemini CLI release is incomplete.")
-        temp_link = Path(scratch) / "gemini"
-        temp_link.symlink_to(binary)
-        if os.path.lexists(launcher) and not (launcher.is_symlink() and launcher.resolve().is_relative_to(root.resolve())):
-            raise RuntimeError("The Gemini CLI launcher changed during installation.")
-        os.replace(temp_link, launcher)
-    print("Gemini CLI " + version)
+async def decline(method, params):
+    """Answer the CLI's requests where nobody can be asked: each action that needs approval is declined, as
+    `agy -p` declines what it cannot ask about."""
+    if method != "session/request_permission":
+        return {"error": {"code": -32601, "message": "Method not found"}}
+    option = next((option for option in params.get("options") or []
+                   if isinstance(option, dict) and option.get("kind") == "reject_once"), None)
+    return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}}}
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] != ["--install"]:
-        raise SystemExit(2)
-    install_cli()
+async def allow_commands(method, params):
+    """Answer a side chat's requests: it reads and runs commands but edits no file. In the default mode reading asks
+    nothing and a command asks as kind "execute"; an edit, an MCP tool and every other action are declined."""
+    tool = params.get("toolCall") if method == "session/request_permission" else None
+    option = next((option for option in params.get("options") or []
+                   if isinstance(tool, dict) and tool.get("kind") in ("read", "search", "fetch", "execute")
+                   and isinstance(option, dict) and option.get("kind") == "allow_once"), None)
+    if option is None:
+        return await decline(method, params)
+    return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}}
+
+
+def delete_conversation(executable, native_id):
+    """Delete a conversation as the CLI does, then the directory the CLI leaves of it."""
+    subprocess.run([executable, "conversations", "clean", "--yes", native_id],
+                   stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+    gemini_history.remove_copy_files(Path.home(), native_id)
+
+
+def failure_message(native_message):
+    """Return only known public errors. Native text can contain the entire prompt."""
+    if "Authentication required" in native_message:
+        return "Antigravity CLI could not sign in with the gateway's Gemini API key."
+    if "not found" in native_message.lower() and "conversation" in native_message.lower():
+        return "Antigravity CLI could not resume this conversation in its original workspace."
+    for error in [GatewayError(422, budget=True), *(GatewayError(status) for status in (400, 401, 403, 422, 429, 502))]:
+        if str(error) in native_message:
+            return str(error)
+    return None
+
+
+def history_environment(env):
+    """Listing and replaying conversations sends no model request; a closed port fails any that would."""
+    return {**env, "GEMINI_API_KEY": "history", "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:9"}
+
+
+def read_store(executable, env, cwd, operation):
+    """Run ``operation(connection)`` with a CLI started for it, from a worker thread."""
+    async def kill(proc):
+        proc.kill()
+        await proc.wait()
+
+    async def run():
+        proc = await asyncio.create_subprocess_exec(
+            *command(executable, "default"), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, cwd=cwd, env=env, limit=64 * 1024 * 1024)
+        connection = AcpConnection(proc)
+        try:
+            await asyncio.wait_for(connection.start(), 60)
+            return await asyncio.wait_for(operation(connection), 120)
+        finally:
+            await connection.close(kill)
+    return asyncio.run(run())
+
+
+async def conversations(connection):
+    """Every saved conversation (session/list): id, cwd, title and updatedAt."""
+    listed, cursor = [], None
+    for _ in range(100):
+        page = await connection.request("session/list", {"cursor": cursor} if cursor else {})
+        listed.extend(row for row in page.get("sessions") or [] if isinstance(row, dict) and session_id(row.get("sessionId")))
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+    return listed
+
+
+async def history(connection, native_id, cwd):
+    """The conversation's public user and assistant messages, replayed by session/load."""
+    rows = []
+
+    async def collect(params):
+        update = params.get("update") or {}
+        kind = update.get("sessionUpdate")
+        content = update.get("content") or {}
+        if kind not in ("user_message_chunk", "agent_message_chunk") or not isinstance(content.get("text"), str):
+            if kind in ("tool_call", "agent_thought_chunk") and rows:
+                rows[-1][2] = True  # A later chunk starts another message.
+            return
+        role = "user" if kind == "user_message_chunk" else "assistant"
+        # A prompt of this server's begins with its context; two in a row are two messages.
+        if rows and rows[-1][0] == role and not rows[-1][2] and not content["text"].startswith(
+                "[" + gemini_history.CONTEXT_LABEL):
+            rows[-1][1] += content["text"]
+        else:
+            rows.append([role, content["text"], False])
+
+    connection.on_update = collect
+    await connection.request("session/load", {"sessionId": native_id, "cwd": cwd, "mcpServers": []})
+    return [(role, text) for role, text, _ in rows]

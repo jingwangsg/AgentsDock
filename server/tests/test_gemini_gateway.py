@@ -88,6 +88,24 @@ class GeminiGatewayTests(unittest.TestCase):
         self.assertEqual((path, body, sent["Authorization"]), (PATH, native, "Bearer fixture-key"))
         self.assertFalse({"x-goog-api-key", "cookie", "x-forwarded-host"} & {k.lower() for k in sent})
 
+    def test_antigravity_api_key_and_model_name_reach_the_hub_under_its_model_id(self):
+        self.upstream.finish.set()
+        self.assertIs(self.access["supportsAntigravity"], True)
+        key = {"X-Goog-Api-Key": self.access["accessToken"]}
+        # The Hub publishes gemini-fixture; a helper model of the CLI is named with -preview.
+        for requested, forwarded in (("gemini-fixture", MODEL), ("gemini-fixture-preview", MODEL),
+                                     ("gemini-other", "gcp/google/gemini-other")):
+            with self.request(path=f"/v1beta/models/{requested}:streamGenerateContent?alt=sse", headers=key) as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+            path, sent, _ = self.upstream.calls[-1]
+            self.assertEqual((path, sent["Authorization"]),
+                             (f"/v1beta/models/{forwarded}:streamGenerateContent?alt=sse", "Bearer fixture-key"))
+            self.assertNotIn("x-goog-api-key", {name.lower() for name in sent})
+        self.assertEqual([path for path, _, _ in self.upstream.calls].count("/v1/models"), 1)
+        with self.request(path="/v1beta/models/gemini-fixture:generateContent", headers={"X-Goog-Api-Key": "wrong"}) as response:
+            self.assertEqual(response.status, 403)
+
     def test_argon_effort_changes_only_thinking_level_on_generation(self):
         self.upstream.finish.set()
         self.assertIs(self.access["supportsThinkingLevel"], True)

@@ -194,7 +194,7 @@ function responseString(value: unknown, max: number, field: string, allowWhitesp
 }
 
 function responseLabel(value: unknown, backend: Backend, providerSessionId: string): string {
-  const fallback = `${backend === 'claude' ? 'Claude' : backend === 'cursor' ? 'Cursor' : backend === 'gemini' ? 'Gemini CLI' : 'Codex'} chat ${providerSessionId.slice(0, 8)}`
+  const fallback = `${backend === 'claude' ? 'Claude' : backend === 'cursor' ? 'Cursor' : backend === 'gemini' ? 'Antigravity' : 'Codex'} chat ${providerSessionId.slice(0, 8)}`
   if (
     typeof value !== 'string'
     || value.length === 0

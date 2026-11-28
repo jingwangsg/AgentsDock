@@ -138,8 +138,8 @@ callers consult to find one. Everything else reads what the carrier says:
 A new backend implements the class and adds one entry to the map. It does not
 touch the routes, the stores or the Canvas code. The interface does not assume
 a CLI, a process or a copied session. A new backend does not subclass
-`CopiedSessionSideChat`: that class is the carrier of Cursor and Gemini, and
-the last branch of its `ask` builds the Cursor command. In the apps the Side
+`CopiedSessionSideChat`: that class is the carrier of Cursor, and the last
+branch of its `ask` builds the Cursor command. In the apps the Side
 chat button follows the server's list; the text that describes the side chat
 names the backends, so a new one is added there.
 
@@ -335,23 +335,35 @@ raises.
 
 ### The carriers today
 
-| | Codex | Claude | Cursor | Gemini |
+| | Codex | Claude | Cursor | Antigravity (Gemini chats) |
 | --- | --- | --- | --- | --- |
-| Answers with | a fork of the thread: saved for a stored side conversation, ephemeral otherwise | `/btw`; an edit request in a fork made by the print CLI | one CLI run on a copy of the session | one CLI run on a copy of the session |
-| `composer` | yes | yes | yes | no |
+| Answers with | a fork of the thread: saved for a stored side conversation, ephemeral otherwise | `/btw`; an edit request in a fork made by the print CLI | one CLI run on a copy of the session | one `agy acp` run on a copy of the conversation |
+| `composer` | yes | yes | yes | yes |
 | `side_aware` | yes | yes | no | no |
 | Keeps the conversation | yes, the fork | no, replays `history` | no | no |
-| Steps | yes | no | no | no |
+| Steps | yes | no | no | yes, from ACP's tool calls |
 | `approvals` | yes | no | no | no |
-| Edit request | the chat's sandbox and approval policy | full-access chats only | the chat's permission mode | the chat's permission mode |
-| Environment of a question's process | without the chat's coordinates | none: `/btw` runs on the chat's connection | without the chat's coordinates | the chat's |
+| Edit request | the chat's sandbox and approval policy | full-access chats only | the chat's permission mode | chats that edit without asking only (Full access, Accept edits) |
+| Environment of a question's process | without the chat's coordinates | none: `/btw` runs on the chat's connection | without the chat's coordinates | without the chat's coordinates |
 | Environment of an edit request's process | without the chat's coordinates | the chat's | the chat's | the chat's |
+
+What keeps an Antigravity question from changing files is the CLI's Default
+mode and the carrier's answers to its permission requests: reading asks
+nothing, a command asks and is allowed, an edit, an MCP tool and every other
+action asks and is declined (`gemini_agent_client.allow_commands`). The process
+runs as the chat's user in the chat's workspace without a sandbox, so a
+command can still write; Cursor's ask mode has the same limit. The copy runs
+under the workspace path with symlinks resolved, as the chat's turns do: under
+another path of it the CLI does not find the conversation and takes the
+workspace's files for files outside it. A chat started with Gemini CLI has no
+conversation in the CLI's store; its side chat answers 409 with that reason,
+and its Canvas comments start a turn.
 
 Not behind the interface yet: the side chat store finds the thread ids of
 Codex forks, which are not offered as chats to import, by the name `codex` in
 the saved state, and the approval path is Codex's own. `CopiedSessionSideChat`
-runs the Cursor copy, the Gemini copy and the Claude fork in one class and
-picks the command by the chat's backend; the Gemini part is one block of it.
+runs the Cursor copy and the Claude fork in one class and picks the command by
+the chat's backend.
 
 ### Copies of a session
 
@@ -367,15 +379,17 @@ keeps a record for both, in `side_chats.sqlite3`, reached as
 - `forget_copy(backend, copy_id)` once nothing of the copy is left on disk.
 - `provider_thread_ids()` returns the recorded copy ids of every backend
   together with the Codex fork ids. A backend's Import Chat listing leaves
-  these ids out (`local_cursor_session_candidates`).
+  these ids out (`local_cursor_session_candidates`, the Antigravity part of
+  `local_session_candidates`).
 - `recorded_copies(backend)` returns `(copy_id, cwd)` for what is still
-  recorded. At server start, `remove_leftover_cursor_copies` removes those of
-  Cursor and forgets them; `lifespan` calls it after the sweep of orphaned
-  provider processes.
+  recorded. At server start, `remove_leftover_cursor_copies` and
+  `remove_leftover_gemini_copies` remove those of Cursor and Antigravity and
+  forget them; `lifespan` calls them after the sweep of orphaned provider
+  processes.
 
 All but `provider_thread_ids()` run on the event loop's thread, which owns the
-store's connection. The Cursor branch of `CopiedSessionSideChat.ask` is the one
-caller today. Another carrier that copies a session calls `record_copy` and
+store's connection. The Cursor branch of `CopiedSessionSideChat.ask` and
+`AntigravitySideChat.ask` are the callers today. Another carrier that copies a session calls `record_copy` and
 `forget_copy` with its own backend name, leaves the ids that
 `provider_thread_ids()` returns out of its Import Chat listing, and adds the
 removal of `recorded_copies(backend)` beside Cursor's at server start.
@@ -412,13 +426,13 @@ What the interface does not do for a carrier, as the code stands:
   conversations of their own, so several carriers of one chat run at the same
   time, and beside a turn of the chat.
 - The last branch of `CopiedSessionSideChat.ask` runs the Cursor CLI for every
-  backend that is not Claude or Gemini. A new backend does not reach it,
-  because it has its own carrier class.
+  backend that is not Claude. A new backend does not reach it, because it has
+  its own carrier class.
 - Backends are still named in three places outside the map: the side chat
   store reads Codex fork ids under the name `codex`; in the desktop app,
   `SideChatPopover.tsx` keeps the Side chat button on Codex and Claude chats
   when the server lists neither; and the locale text that describes the side
-  chat names Codex, Claude and Cursor.
+  chat names Codex, Claude, Cursor and Antigravity.
 
 ## Canvas comment threads
 
@@ -462,11 +476,18 @@ Per provider:
   and transcript are only read. In any other permission mode, or with a CLI
   that cannot keep the fork in memory, the edit request starts a turn in the
   chat.
-- Gemini and Cursor: a copy of the native session that the CLI resumes and
-  that is deleted once its answer returns. A question's copy has no write
-  tools. An edit request's copy has the chat's permissions. In a mode that
-  needs approval, nobody can approve in the copy: the edit is not applied, and
-  the reply says so if the CLI says so.
+- Cursor: a copy of the native session that the CLI resumes and that is
+  deleted once its answer returns. A question's copy has no write tools. An
+  edit request's copy has the chat's permissions. In a mode that needs
+  approval, nobody can approve in the copy: the edit is not applied, and the
+  reply says so if the CLI says so.
+- Antigravity (Gemini chats): a copy of the conversation that `agy acp`
+  resumes and that is deleted (`agy conversations clean`) once its answer
+  returns. A question reads and runs commands but edits no file, as described
+  under "The carriers today". An edit request runs in a side chat only when
+  the chat edits without asking (Full access, the default, or Accept edits);
+  in the Default and Plan modes an edit asks, which a side run can only
+  decline, so the edit request starts a turn in the chat.
 
 The side chat store hands a comment to its side chat as text only, so the
 comment's mode is read from the first line of its prompt. The server builds

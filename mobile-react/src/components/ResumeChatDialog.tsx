@@ -300,7 +300,7 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
     const state = useAppStore.getState()
     const creating = resumeNeeds === 'details'
     if (creating) {
-      if (resumeBackend === 'gemini' && state.health?.capabilities?.gemini_backend?.native_resume !== true) { setResumeError('This server does not support resuming Gemini CLI sessions by ID.'); return }
+      if (resumeBackend === 'gemini' && state.health?.capabilities?.gemini_backend?.native_resume !== true) { setResumeError('This server does not support resuming Antigravity conversations by ID.'); return }
       const runtimeError = runtimeSelectionError(state.health, state.runtime, resumeBackend, null)
       if (runtimeError) { setResumeError(runtimeError); return }
     }
@@ -358,7 +358,7 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
   const resumeDisabled = !resumeId.trim() || busy || loading
   const importDisabled = busy || selected.size === 0
   const description = includeGemini
-    ? `Continue Claude Code, Codex${includeCursor ? ', Cursor CLI' : ''} or Gemini CLI chats from this server. ${includeCursor ? 'Cursor and Gemini' : 'Gemini'} imports include an initial text snapshot.`
+    ? `Continue Claude Code, Codex${includeCursor ? ', Cursor CLI' : ''} or Antigravity chats from this server. ${includeCursor ? 'Cursor and Antigravity' : 'Antigravity'} imports include an initial text snapshot.`
     : includeCursor
     ? 'Continue Claude Code, Codex or Cursor CLI chats from this server. Cursor imports a text snapshot.'
     : 'Continue Claude Code or Codex CLI chats from this server.'

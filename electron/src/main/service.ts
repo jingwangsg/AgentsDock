@@ -2027,7 +2027,7 @@ export class AppService {
           try { if (geminiBackendSupported(await probe.health())) backends.push('gemini') } finally { probe.dispose() }
         } catch (error) {
           failed = true
-          results.push(`Gemini CLI capability: ${errorText(error)}`)
+          results.push(`Antigravity capability: ${errorText(error)}`)
         }
         // A redeploy's own CLI step stops waiting for a slow CLI after 3 minutes, and the server, which runs one CLI
         // update at a time, still runs it: asked at once, every CLI here would be refused. The server stops a CLI
@@ -3105,7 +3105,7 @@ export class AppService {
       throw new Error('Cursor Import Chat requires a server with Cursor local import support.')
     }
     if (normalized.some(item => item.backend === 'gemini') && !snapshotImportSupported(this.health, 'gemini')) {
-      throw new Error('Gemini Import Chat requires a server with Gemini CLI local import support.')
+      throw new Error('Antigravity Import Chat requires a server with Antigravity local import support.')
     }
     const batchLimit = localSessionImportBatchLimit(capability)
     const results: BulkImportSessionResult[] = []

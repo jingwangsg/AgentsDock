@@ -701,7 +701,8 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=status), patch.dict(server.RUNTIME_DIAGNOSTICS, checked, clear=True), \
                     patch.object(server, "working_tmux_bin", return_value=None):
                 capability = (await server.health())["capabilities"]["side_questions"]
-            self.assertEqual(capability["backends"], ["codex", "claude", *listed])
+            # Antigravity, not checked here, stays listed as Cursor does.
+            self.assertEqual(capability["backends"], ["codex", "claude", *listed, "gemini"])
 
     async def test_an_edit_request_runs_in_a_copy_with_the_permission_flags_of_the_chats_turns(self):
         directory = self.config / "chats" / hashlib.md5(str(self.cwd).encode(), usedforsecurity=False).hexdigest()
