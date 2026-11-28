@@ -13,7 +13,8 @@ def extracted():
         "PROVIDER_TOOL_DESCRIPTION", "PROVIDER_TOOL_READ_ONLY_COMMANDS",
         "MAX_PROVIDER_STATIC_INSTRUCTIONS_CHARS", "PROVIDER_AUTHORITY_USAGE_INSTRUCTIONS",
         "CROSS_CHAT_DELIVERY_INSTRUCTIONS", "PROVIDER_THREAD_INSTRUCTION_ADDENDUM",
-        "CLAUDE_BACKGROUND_RULE_TRACKED", "CLAUDE_PROMPT_PRELUDE", "CODEX_PROMPT_PRELUDE", "CODEX_THREAD_POLICY_VERSION",
+        "CLAUDE_BACKGROUND_RULE_TRACKED", "CLAUDE_PROMPT_PRELUDE", "CODEX_PROMPT_PRELUDE", "CURSOR_PROMPT_PRELUDE",
+        "CODEX_THREAD_POLICY_VERSION",
         "provider_turn_may_read_team", "provider_tool_call_is_read_only",
         "codex_thread_instructions", "codex_thread_instruction_hash",
     }
@@ -58,7 +59,7 @@ class TeamReadDiscoveryTests(unittest.TestCase):
     def test_both_providers_get_the_same_bounded_static_read_guidance(self):
         shared = self.ns["PROVIDER_THREAD_INSTRUCTION_ADDENDUM"]
         self.assertLess(len(shared), self.ns["MAX_PROVIDER_STATIC_INSTRUCTIONS_CHARS"])
-        for name in ("CLAUDE_PROMPT_PRELUDE", "CODEX_PROMPT_PRELUDE"):
+        for name in ("CLAUDE_PROMPT_PRELUDE", "CODEX_PROMPT_PRELUDE", "CURSOR_PROMPT_PRELUDE"):
             with self.subTest(provider=name):
                 prelude = self.ns[name]
                 self.assertTrue(prelude.endswith(shared))

@@ -9,11 +9,13 @@ the new contract: static text lives once in the thread-level developer
 instructions, and per-turn blocks carry only dynamic facts.
 """
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import agent_server
+from cursor_provider_mcp import MCP_NAME
 
 AUTHORITY_PATH = Path(
     "/Users/example/.agentsdock/cross_chat_authority/"
@@ -200,51 +202,75 @@ class CompactProviderAuthorityBlockTests(unittest.TestCase):
 
 
 class ThreadInstructionTests(unittest.TestCase):
-    def thread_instructions(self) -> tuple[str, str]:
+    def thread_instructions(self) -> tuple[str, str, str]:
         session = {"id": "chat-1", "backend": agent_server.BACKEND_CODEX, "cwd": "/repo"}
-        with patch.object(
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(
+            agent_server,
+            "STATE_DIR",
+            Path(tmpdir),
+        ), patch.object(
+            agent_server.agentsdock_canvas,
+            "node_binary",
+            lambda: "/fake/node",
+        ), patch.object(
             agent_server,
             "codex_user_developer_instructions",
             return_value="",
         ):
             codex = agent_server.codex_thread_instructions("chat-1", session)
-        claude = agent_server.session_system_prompt(
-            "chat-1",
-            {"id": "chat-1", "backend": agent_server.BACKEND_CLAUDE, "cwd": "/repo"},
-            Path("/tmp/manifest.json"),
-        )
-        return codex, claude
+            claude = agent_server.session_system_prompt(
+                "chat-1",
+                {"id": "chat-1", "backend": agent_server.BACKEND_CLAUDE, "cwd": "/repo"},
+                Path("/tmp/manifest.json"),
+            )
+            cursor = agent_server.cursor_provider_instructions(
+                "chat-1",
+                {"id": "chat-1", "backend": agent_server.BACKEND_CURSOR, "cwd": "/repo"},
+                Path("/tmp/manifest.json"),
+            )
+        return codex, claude, cursor
 
     def test_static_usage_and_delivery_rules_appear_exactly_once(self) -> None:
-        codex, claude = self.thread_instructions()
+        codex, claude, cursor = self.thread_instructions()
+        cursor_usage = agent_server.PROVIDER_AUTHORITY_USAGE_INSTRUCTIONS.replace(
+            agent_server.CLAUDE_PROVIDER_MCP_TOOL_NAME,
+            f"run on MCP server {MCP_NAME}",
+        ).strip()
 
-        for instructions in (codex, claude):
-            self.assertEqual(
-                instructions.count(agent_server.PROVIDER_AUTHORITY_USAGE_INSTRUCTIONS.strip()),
-                1,
-            )
-            self.assertEqual(
-                instructions.count(agent_server.CROSS_CHAT_DELIVERY_INSTRUCTIONS.strip()),
-                1,
-            )
-            self.assertIn("run-bound AgentsDock provider tool", instructions)
-            self.assertIn("never user content", instructions)
-            self.assertNotIn("--authority-file", instructions)
-            self.assertNotIn("[AgentsDock provider authority]", instructions)
-            self.assertIn("[End delivery]", instructions)
-            self.assertIn("first leg delivered to this chat", instructions)
-            # Static text must stay generic: no concrete authority path or chat id.
-            self.assertNotIn("--chat-id chat-1", instructions)
+        for provider, instructions, expected_usage in (
+            ("codex", codex, agent_server.PROVIDER_AUTHORITY_USAGE_INSTRUCTIONS.strip()),
+            ("claude", claude, agent_server.PROVIDER_AUTHORITY_USAGE_INSTRUCTIONS.strip()),
+            ("cursor", cursor, cursor_usage),
+        ):
+            with self.subTest(provider=provider):
+                self.assertEqual(instructions.count(expected_usage), 1)
+                self.assertEqual(
+                    instructions.count(agent_server.CROSS_CHAT_DELIVERY_INSTRUCTIONS.strip()),
+                    1,
+                )
+                self.assertIn("run-bound AgentsDock provider tool", instructions)
+                self.assertIn("never user content", instructions)
+                self.assertNotIn("--authority-file", instructions)
+                self.assertNotIn("[AgentsDock provider authority]", instructions)
+                self.assertIn("[End delivery]", instructions)
+                self.assertIn("first leg delivered to this chat", instructions)
+                # Static text must stay generic: no concrete authority path or chat id.
+                self.assertNotIn("--chat-id chat-1", instructions)
 
     def test_policy_version_migrates_resumed_codex_threads(self) -> None:
         self.assertEqual(agent_server.CODEX_THREAD_POLICY_VERSION, "11")
 
     def test_static_addendum_is_format_safe(self) -> None:
-        # Both preludes are rendered with str.format, so the appended static
+        # All preludes are rendered with str.format, so the appended static
         # text must not contain literal braces.
         self.assertNotIn("{", agent_server.PROVIDER_THREAD_INSTRUCTION_ADDENDUM)
         self.assertNotIn("}", agent_server.PROVIDER_THREAD_INSTRUCTION_ADDENDUM)
         agent_server.CODEX_PROMPT_PRELUDE.format(
+            manifest_path="/tmp/manifest.json",
+            terminal_session="zd_sess_1",
+            chat_id="chat-1",
+        )
+        agent_server.CURSOR_PROMPT_PRELUDE.format(
             manifest_path="/tmp/manifest.json",
             terminal_session="zd_sess_1",
             chat_id="chat-1",
