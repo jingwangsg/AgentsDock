@@ -123,3 +123,15 @@ class GeminiRuntimeTests(unittest.IsolatedAsyncioTestCase):
             diagnostic = server.probe_runtime("gemini")
         self.assertEqual((diagnostic["status"], diagnostic["installed"]), ("error", True))
         self.assertIn("incompatible", diagnostic["message"])
+
+    def test_a_cli_that_lists_no_models_is_reported_as_the_clis_failure_not_the_hubs(self):
+        empty = lambda cmd, env=None, **kwargs: SimpleNamespace(stdout="", stderr="") if cmd[1:] == ["models"] else cli_output(cmd, env, **kwargs)
+        with (patch.object(server, "HUB_PROVIDER_INSTALL", None),
+              patch.object(server.shutil, "which", return_value="/fixture/agy"),
+              patch.object(server, "runtime_command", side_effect=empty),
+              patch.object(gemini_gateway, "credential", return_value="fixture"),
+              patch.object(gemini_gateway, "models", return_value=HUB_MODELS)):
+            diagnostic = server.probe_runtime("gemini")
+        self.assertEqual(diagnostic["status"], "error")
+        self.assertIn("incompatible", diagnostic["message"])
+        self.assertNotIn("403", diagnostic["message"])

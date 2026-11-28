@@ -167,7 +167,10 @@ class AcpTurn:
         self.secrets = tuple(secret for secret in secrets if secret)
         self.calls = {}  # The tools that started and have not finished.
         self.seen = set()
-        self.parts = []
+        self.kinds = {}
+        self.changed = set()  # The files the turn's edits touched, as ACP locates them whatever the tool's arguments.
+        self.parts = []  # The text of each native text item.
+        self.text_block = None
         self.block = 0
         self.thought = None
         self.text_open = False
@@ -197,7 +200,11 @@ class AcpTurn:
         return text
 
     def text_event(self, text):
-        self.parts.append(text)
+        if self.text_block == self.block:
+            self.parts[-1] += text
+        else:
+            self.parts.append(text)
+            self.text_block = self.block
         return ("assistant_text", {"text": text, "delta": True, "item_id": f"gemini-text-{self.block}"})
 
     def flush(self):
@@ -244,6 +251,11 @@ class AcpTurn:
             raise ValueError("Invalid Antigravity tool identifier.")
         events = self.flush()
         update = self.redact(update)
+        if isinstance(update.get("kind"), str) and len(self.kinds) < 4096:
+            self.kinds[call] = update["kind"]
+        if self.kinds.get(call) in ("edit", "delete", "move"):
+            self.changed.update(location["path"] for location in update.get("locations") or ()
+                                if isinstance(location, dict) and isinstance(location.get("path"), str))
         if call not in self.seen and len(self.seen) < 4096:
             raw = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else update.get("args")
             tool = {"id": call, "name": str(update.get("name") or update.get("title") or "tool")[:256],
@@ -254,8 +266,10 @@ class AcpTurn:
             self.calls[call] = tool
             events.append(("tool_started", {"tool_id": call, "tool": tool}))
         if update.get("status") in ("completed", "failed") and call in self.calls:
-            raw = update.get("rawOutput") if isinstance(update.get("rawOutput"), dict) else {}
-            output = raw.get("output")
+            # A command's output is an object; a file read, an MCP tool or a declined action sends text.
+            raw = update.get("rawOutput")
+            output = raw if isinstance(raw, str) else raw.get("output") if isinstance(raw, dict) else None
+            raw = raw if isinstance(raw, dict) else {}
             if not isinstance(output, str):
                 output = "".join(
                     part["content"]["text"] for part in update.get("content") or []
@@ -277,6 +291,18 @@ async def decline(method, params):
     option = next((option for option in params.get("options") or []
                    if isinstance(option, dict) and option.get("kind") == "reject_once"), None)
     return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}}}
+
+
+async def allow_commands(method, params):
+    """Answer a side chat's requests: it reads and runs commands but edits no file. In the default mode reading asks
+    nothing and a command asks as kind "execute"; an edit, an MCP tool and every other action are declined."""
+    tool = params.get("toolCall") if method == "session/request_permission" else None
+    option = next((option for option in params.get("options") or []
+                   if isinstance(tool, dict) and tool.get("kind") in ("read", "search", "fetch", "execute")
+                   and isinstance(option, dict) and option.get("kind") == "allow_once"), None)
+    if option is None:
+        return await decline(method, params)
+    return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}}
 
 
 def delete_conversation(executable, native_id):

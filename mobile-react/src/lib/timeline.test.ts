@@ -1797,3 +1797,21 @@ console.log('timeline projection regressions passed')
     assert(positions.indexOf(2) < positions.indexOf(6) && positions.indexOf(6) < positions.indexOf(8), 'Gemini tool activity stays between native text items')
   }
 }
+
+{
+  const native = { backend: 'gemini' as const, run_id: 'gemini-segments' }
+  const chunk = (seq: number, text: string, item_id: string) => event(seq, 'assistant_text', { ...native, delta: true, text, item_id })
+  const kinds = (rows: ReturnType<typeof projectTimeline>) => rows.map(row => row.kind === 'message' ? `${row.role}:${rowText(row)}` : row.kind)
+  const plain = projectTimeline([event(1, 'turn_started', { ...native, prompt: 'Hi' }), event(2, 'process_started', native),
+    chunk(3, 'Hello', 'one'), chunk(4, ' there', 'one'), event(5, 'turn_finished', { ...native, result_text: 'Hello there' })], [])
+  assert(JSON.stringify(kinds(plain)) === JSON.stringify(['user:Hi', 'assistant:Hello there']), `A Gemini answer without activity has no empty trace: ${kinds(plain)}`)
+  const rows = projectTimeline([event(1, 'turn_started', { ...native, prompt: 'Edit' }), event(2, 'process_started', native),
+    event(3, 'tool_started', { ...native, tool_id: 't', text: 'write_file' }), event(4, 'tool_finished', { ...native, tool_id: 't', text: 'write_file' }),
+    chunk(5, '\n\n', 'two'), chunk(6, 'Done', 'three'),
+    event(7, 'reasoning_summary', { ...native, phase: 'summary', text: 'Thought first', reasoning_after_seq: 2 }),
+    event(8, 'code_diff', { ...native, diff: 'diff --git a/x b/x' }), event(9, 'turn_finished', { ...native, result_text: '\n\nDone' })], [])
+  assert(JSON.stringify(kinds(rows)) === JSON.stringify(['user:Edit', 'trace', 'assistant:Done']),
+    `A whitespace chunk starts no message, and a diff after the answer joins the trace before it: ${kinds(rows)}`)
+  const trace = rows.find(row => row.kind === 'trace')
+  assert(trace?.kind === 'trace' && trace.events.map(item => item.seq).join() === '2,7,3,4,8', 'A summary sits where its first live text appeared')
+}

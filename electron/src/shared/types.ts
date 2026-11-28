@@ -582,8 +582,8 @@ export interface RuntimeBackendCatalog {
   default_model?: string | null
   default_effort?: string | null
   diagnostic?: RuntimeDiagnostic | null
-  permission_modes?: OpenCodePermissionMode[]
-  default_permission_mode?: OpenCodePermissionMode
+  permission_modes?: (OpenCodePermissionMode | 'accept_edits')[]
+  default_permission_mode?: OpenCodePermissionMode | 'accept_edits'
 }
 export interface RuntimeCatalog {
   backends: Record<string, RuntimeBackendCatalog>

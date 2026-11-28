@@ -206,6 +206,61 @@ def read_public_transcript(
     projected_digest = hashlib.sha256(b"[")
     digest = hashlib.sha256()
     consumed = 0
+    # The Antigravity runtime stores a text item as its deltas, one record each. The item being read is
+    # [run, item_id, first record, text so far]; streamed_runs are the runs with such items.
+    streamed = None
+    streamed_runs = set()
+
+    def publish(kind, event, text, videos, role="assistant"):
+        nonlocal message_count
+        run = str(event.get("run_id") or "")
+        if not isinstance(text, str):
+            text = "" if videos else None
+        if text is None or (not text.strip() and not videos):
+            return
+        # Preserve the reviewed plaintext, including indentation and
+        # leading/trailing newlines. Strip only for emptiness/dedup.
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise PublicTranscriptError("Chat history contains invalid Unicode text") from exc
+        normalized = " ".join(text.split())
+        normalized_digest = hashlib.sha256(normalized.encode("utf-8")).digest()
+        previous = outputs.get(run)
+        if kind == "turn_finished" and (
+            previous is not None and (normalized_digest in previous[0]
+                                      or normalized_digest == previous[1].digest())
+        ):
+            outputs[run] = ({normalized_digest}, hashlib.sha256(normalized.encode("utf-8")), 1)
+            return
+        if kind == "turn_finished":
+            outputs[run] = ({normalized_digest}, hashlib.sha256(normalized.encode("utf-8")), 1)
+        if kind == "assistant_text":
+            # Result receipts often repeat these complete text events.
+            if previous is None:
+                previous = (set(), hashlib.sha256(), 0)
+            if previous[2]:
+                previous[1].update(b" ")
+            previous[1].update(normalized.encode("utf-8"))
+            previous[0].add(normalized_digest)
+            outputs[run] = (previous[0], previous[1], previous[2] + 1)
+        message = {"role": role, "text": text}
+        if videos:
+            message["videos"] = videos
+        timestamp = _public_timestamp(event.get("ts"))
+        if timestamp is not None:
+            message["timestamp"] = timestamp
+        encoded_message = json.dumps(message, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if message_count:
+            projected_digest.update(b",")
+        projected_digest.update(encoded_message)
+        if message_sink is None:
+            messages.append(message)
+        else:
+            message_sink(message)
+        message_count += 1
+
     try:
         # The adapter has validated session membership; reject a linked log too.
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -259,6 +314,22 @@ def read_public_transcript(
                         videos = normalize_shared_chat_videos(event.get("shared_videos", []))
                     except ValueError as exc:
                         raise PublicTranscriptError("Chat history has invalid shared video metadata") from exc
+                if kind == "assistant_text" and event.get("delta") is True and isinstance(event.get("item_id"), str):
+                    delta = event.get("text") if isinstance(event.get("text"), str) else ""
+                    if streamed is not None and streamed[:2] == [run, event["item_id"]]:
+                        streamed[3] += delta
+                        continue
+                    if streamed is not None:
+                        publish("assistant_text", *streamed[2:], [])
+                    streamed = [run, event["item_id"], event, delta]
+                    streamed_runs.add(run)
+                    continue
+                if streamed is not None:
+                    publish("assistant_text", *streamed[2:], [])
+                    streamed = None
+                if kind == "turn_finished" and run in streamed_runs:
+                    # Its result_text repeats the run's streamed items.
+                    continue
                 if kind == "turn_started" or _is_native_followup(event):
                     outputs.pop(run, None)
                     role, text = "user", event.get("prompt")
@@ -267,52 +338,9 @@ def read_public_transcript(
                 else:
                     role = "assistant"
                     text = event.get("result_text") if kind == "turn_finished" else event.get("text")
-                if not isinstance(text, str):
-                    text = "" if videos else None
-                if text is None or (not text.strip() and not videos):
-                    continue
-                # Preserve the reviewed plaintext, including indentation and
-                # leading/trailing newlines. Strip only for emptiness/dedup.
-                try:
-                    text.encode("utf-8")
-                except UnicodeEncodeError as exc:
-                    raise PublicTranscriptError("Chat history contains invalid Unicode text") from exc
-                normalized = " ".join(text.split())
-                normalized_digest = hashlib.sha256(normalized.encode("utf-8")).digest()
-                previous = outputs.get(run)
-                if kind == "turn_finished" and (
-                    previous is not None and (normalized_digest in previous[0]
-                                              or normalized_digest == previous[1].digest())
-                ):
-                    outputs[run] = ({normalized_digest}, hashlib.sha256(normalized.encode("utf-8")), 1)
-                    continue
-                if kind == "turn_finished":
-                    outputs[run] = ({normalized_digest}, hashlib.sha256(normalized.encode("utf-8")), 1)
-                if kind == "assistant_text":
-                    # Result receipts often repeat these complete text events.
-                    if previous is None:
-                        previous = (set(), hashlib.sha256(), 0)
-                    if previous[2]:
-                        previous[1].update(b" ")
-                    previous[1].update(normalized.encode("utf-8"))
-                    previous[0].add(normalized_digest)
-                    outputs[run] = (previous[0], previous[1], previous[2] + 1)
-                message = {"role": role, "text": text}
-                if videos:
-                    message["videos"] = videos
-                timestamp = _public_timestamp(event.get("ts"))
-                if timestamp is not None:
-                    message["timestamp"] = timestamp
-                encoded_message = json.dumps(message, ensure_ascii=False, sort_keys=True,
-                    separators=(",", ":"), allow_nan=False).encode("utf-8")
-                if message_count:
-                    projected_digest.update(b",")
-                projected_digest.update(encoded_message)
-                if message_sink is None:
-                    messages.append(message)
-                else:
-                    message_sink(message)
-                message_count += 1
+                publish(kind, event, text, videos, role)
+            if streamed is not None:
+                publish("assistant_text", *streamed[2:], [])
             final = os.fstat(stream.fileno())
             # Appends are allowed, rewrites/truncation of the prefix are not.
             if final.st_size < initial.st_size or (

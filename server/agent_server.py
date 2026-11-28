@@ -38554,7 +38554,7 @@ def build_handoff_source_pack(session_id: str, detail: str = "normal", user_prom
         raise HTTPException(status_code=404, detail="source session not found")
 
     profile = digest_profile(detail)
-    events = read_events(session_id, limit=int(profile["events"]), tail=True)
+    events = list(merge_streamed_text(read_events(session_id, limit=int(profile["events"]), tail=True)))
     files = sorted(
         list_session_file_records(session_id),
         key=lambda rec: (str(rec.get("created_at") or ""), str(rec.get("filename") or "")),
@@ -52992,10 +52992,12 @@ async def import_session_history(sess: dict[str, Any], *, force: bool = False, l
         # display messages, supplies resume context. Cursor exports are rewritable
         # and lack stable event IDs; do not enable automatic history reconciliation
         # or force replay through the append-only Claude/Codex cursor machinery.
-        if await asyncio.to_thread(lambda: any(
-            event.get("type") == "history_imported" for event in iter_session_events(session_id)
-        )):
+        found = await asyncio.to_thread(lambda: {event.get("type") for event in iter_session_events(session_id)})
+        if "history_imported" in found:
             return {"imported": 0, "source_path": None, "message": f"{name} initial history already imported."}
+        if "turn_started" in found:
+            # The chat's own turns are its CLI history: importing it would show each of them twice.
+            return {"imported": 0, "source_path": None, "message": f"This chat's turns already show its {name} history."}
         try:
             source, items = await asyncio.to_thread(reader, provider_id, str(sess.get("cwd") or ""), limit)
         except (OSError, ValueError, RecursionError):
@@ -53663,6 +53665,25 @@ async def copy_fork_history(
         raise
 
 
+def merge_streamed_text(events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Each streamed text item as one assistant_text: the Antigravity runtime stores an item's text as its deltas."""
+    merged = None
+    for event in events:
+        if (merged is not None and event.get("type") == "assistant_text" and event.get("delta") is True
+                and (event.get("run_id"), event.get("item_id")) == (merged.get("run_id"), merged.get("item_id"))):
+            merged["text"] += str(event.get("text") or "")
+            continue
+        if merged is not None:
+            yield merged
+            merged = None
+        if event.get("type") == "assistant_text" and event.get("delta") is True and event.get("item_id"):
+            merged = {**event, "text": str(event.get("text") or "")}
+        else:
+            yield event
+    if merged is not None:
+        yield merged
+
+
 def build_fork_memory(
     parent: dict[str, Any],
     parent_id: str,
@@ -53697,8 +53718,9 @@ def build_fork_memory(
         and str(event.get("run_id") or "").strip()
     }
     events: deque[dict[str, Any]] = deque(maxlen=160)
-    for event in iter_session_events(parent_id):
-        event = project_provider_history_event_for_egress(event, parent_id)
+    for event in merge_streamed_text(
+        project_provider_history_event_for_egress(event, parent_id) for event in iter_session_events(parent_id)
+    ):
         run_id = str(event.get("run_id") or "").strip()
         event_type = str(event.get("type") or "")
         if (
@@ -53965,6 +53987,9 @@ def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, 
             "last_read_agent_event_seq", "last_read_agent_event_at", "manual_unread",
         )
     }
+    if public["backend"] == BACKEND_GEMINI and public["model"]:
+        # Chats of the earlier Gemini CLI integration stored the Hub's model ids; clients offer the Antigravity CLI's.
+        public["model"] = gemini_agent_client.model_family(public["model"])
     # A chat that was never rewound reports revision 0 in detail responses, so a
     # client can record a baseline and later prove its cache saw every rewind.
     if not summary:
@@ -61424,6 +61449,9 @@ def probe_runtime(backend: str) -> dict[str, Any]:
                 settings.write_text('{"modelProvider": "gemini"}', encoding="utf-8")
                 families = gemini_agent_client.parse_models(runtime_command(
                     [exe, "models"], env={**runner_env(), "HOME": home, "GEMINI_API_KEY": "catalog"}).stdout)
+            if not families:
+                # Not the Hub's answer (below): the CLI listed nothing it offers.
+                raise RuntimeError("The Antigravity CLI listed no models")
             if HUB_PROVIDER_INSTALL:
                 access = hub_provider_auth.request(HUB_PROVIDER_INSTALL, "gemini")
                 if access.get("supportsAntigravity") is not True:
@@ -71865,7 +71893,7 @@ async def run_gemini(
     stopped = False
     cwd = None
     env = None
-    memory = sess.get("memory_seed") if not sess.get("memory_seed_used") else None
+    memory = None
     resources = ExitStack()
     metadata = {"backend": BACKEND_GEMINI, "run_id": run_id, **run_event_metadata(run_id)}
 
@@ -71907,11 +71935,19 @@ async def run_gemini(
             return
         if resume and not (gemini_history.session_id(resume) and gemini_history.conversation_path(Path.home(), resume).is_file()):
             # A chat of the earlier Gemini CLI integration, or a conversation deleted from the CLI's store: the turn
-            # starts a new conversation, which gets the chat's history as memory text.
+            # starts a new conversation, which gets the chat's history as memory text. The text is kept as the chat's
+            # memory seed, as a fork's is, so that the turn after a failed one or after a rewind to this one gets it too.
             resume = native_id = None
-            memory = memory or await asyncio.to_thread(
+            seed = await asyncio.to_thread(
                 build_fork_memory, dict(sess), session_id, exclude_run_id=run_id,
                 reason="The chat's earlier conversation is not available to the Antigravity CLI.")
+            sess = {**sess, "memory_seed": seed, "memory_seed_used": False}
+            async with STORE._lock:
+                if current := STORE.sessions.get(session_id):
+                    current.update(memory_seed=seed, memory_seed_used=False)
+            await STORE.save()
+        # As for Cursor: a new conversation gets the memory seed, and a resumed one until a turn with it completed.
+        memory = sess.get("memory_seed") if not sess.get("memory_seed_used") or not resume else None
         if HUB_PROVIDER_INSTALL:
             access = await asyncio.to_thread(hub_provider_auth.request, HUB_PROVIDER_INSTALL, BACKEND_GEMINI)
         else:
@@ -72025,6 +72061,9 @@ async def run_gemini(
                     return
                 stopped = stopped or run_id in STOPPED_RUNS or session_id in STOP_REQUESTS
                 for kind, data in turn.flush():
+                    if kind == "reasoning_done" and (stopped or failure):
+                        # Interrupted: finish_reasoning_summary_stream keeps the thought as partial.
+                        continue
                     if kind in ("reasoning_delta", "reasoning_done"):
                         await gemini_reasoning_event(session_id, run_id, kind, data, metadata, completed_thoughts)
                     else:
@@ -72057,7 +72096,7 @@ async def run_gemini(
                         await STORE.save()
                 await collect_manifest(session_id, run_id, manifest, seen_artifacts=seen_artifacts, final=True)
                 if baseline is not None:
-                    await publish_turn_code_diff(session_id, run_id, BACKEND_GEMINI, cwd, baseline, changed_paths)
+                    await publish_turn_code_diff(session_id, run_id, BACKEND_GEMINI, cwd, baseline, changed_paths | turn.changed)
             finally:
                 resources.close()
                 stopped = stopped or run_id in STOPPED_RUNS
@@ -87698,8 +87737,8 @@ class CopiedSessionSideChat:
                           else resources.enter_context(gemini_gateway.open_gateway(CONFIG_ENV_FILE.parent)))
                 env = gemini_agent_client.environment(agent_runner_env(self.session_id), access)
                 add_provider_no_proxy_environment(env, "127.0.0.1")
-                # A question runs in the default mode, where each action that would ask is declined: that leaves the read
-                # tools. An edit request runs in the mode of the chat's turns.
+                # A question is a side chat's: it reads and runs commands but edits no file, in the default mode where
+                # commands and edits ask (allow_commands). An edit request runs in the mode of the chat's turns.
                 permission = (session.get("gemini_permission_mode") or gemini_agent_client.DEFAULT_PERMISSION_MODE) if edit else "default"
                 copy_id = await copy_gemini_conversation(str(session["gemini_session_id"]))
                 turn = gemini_agent_client.AcpTurn(secrets=(access["accessToken"],))
@@ -87713,7 +87752,8 @@ class CopiedSessionSideChat:
                     *gemini_agent_client.command(executable, permission),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                     cwd=cwd, env=env, limit=PROCESS_STREAM_LIMIT, start_new_session=True)
-                connection = gemini_agent_client.AcpConnection(proc, on_update=collect, on_request=gemini_agent_client.decline)
+                connection = gemini_agent_client.AcpConnection(
+                    proc, on_update=collect, on_request=gemini_agent_client.decline if edit else gemini_agent_client.allow_commands)
                 try:
                     async with asyncio.timeout(CANVAS_COMMENT_SIDE_CHAT_SECONDS):
                         await connection.start()
@@ -87727,7 +87767,8 @@ class CopiedSessionSideChat:
                         turn.flush()
                         # As for a turn of the chat: anything but a cancelled or refused prompt has answered.
                         if result.get("stopReason") not in ("cancelled", "refusal"):
-                            answer = "".join(turn.parts)
+                            # The text before a tool and the text after it are two paragraphs, as the CLI shows them.
+                            answer = "\n\n".join(part.strip() for part in turn.parts if part.strip())
                 finally:
                     await connection.close(functools.partial(terminate_process_tree, grace=CURSOR_GUARD_TEARDOWN_GRACE_SECONDS))
             except Exception as exc:
@@ -91697,6 +91738,7 @@ async def export_session(session_id: str, format: Literal["markdown", "html", "j
     if format == "jsonl":
         body = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events)
         return Response(body, media_type="application/x-ndjson", headers=headers)
+    events = list(merge_streamed_text(events))
 
     # Same event semantics as the handoff source pack, untruncated and without reasoning.
     assistant_runs = {
@@ -96235,7 +96277,8 @@ async def _fork_session_locked(
             child.update(gemini_session_id=gemini_copy_id, session_id=gemini_copy_id,
                          gemini_session_cwd=parent.get("gemini_session_cwd"),
                          gemini_lineage=[*(parent.get("gemini_lineage") or ()), parent["gemini_session_id"]][-GEMINI_LINEAGE_LIMIT:])
-        elif parent.get("gemini_session_id"):
+        elif parent.get("gemini_session_id") or parent.get("memory_seed"):
+            # Also a memory fork before its first turn: its history is still memory text.
             gemini_fork_reason = "the parent's conversation is not available to the Antigravity CLI; using bounded conversation memory"
             child["memory_seed"] = await asyncio.to_thread(build_fork_memory, parent, session_id, reason=gemini_fork_reason)
             child["memory_seed_used"] = False
@@ -96347,6 +96390,7 @@ async def _fork_session_locked(
     # point must leave the usable child in place rather than rolling it back.
     cleanup_state["provider_thread_id"] = None
     cleanup_state["child_session_id"] = None
+    cleanup_state["gemini_copy_id"] = None
     try:
         await append_event(
             session_id,
@@ -103535,7 +103579,9 @@ def canvas_comment_side_chat_available(session_id: str, prompt: str) -> bool:
                      # Last: its first call in a process runs `claude --help`, 0.07 s when measured.
                      and claude_supports_no_session_persistence()))
     if backend == BACKEND_GEMINI:
-        return bool(session.get("gemini_session_id"))
+        # A chat of the earlier Gemini CLI integration has no conversation in the Antigravity CLI's store to copy.
+        native_id = gemini_history.session_id(str(session.get("gemini_session_id") or ""))
+        return bool(native_id) and gemini_history.conversation_path(Path.home(), native_id).is_file()
     if backend == BACKEND_CURSOR:
         return bool(session.get("cursor_session_id"))
     return False  # OpenCode
