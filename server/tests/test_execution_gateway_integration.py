@@ -354,11 +354,12 @@ class ExecutionProductionControlProcessTests(unittest.IsolatedAsyncioTestCase):
         def launch(role):
             log = (root / f"{role}.log").open("wb")
             logs.append(log)
+            # Its own process group, as a launchd job has, so the teardown can end what it leaves behind.
             processes.append(subprocess.Popen([
                 sys.executable, "-B", str(SERVICE.resolve()), role,
                 "--runtime-dir", str(runtime), "--bind", "127.0.0.1",
                 "--port", str(port), "--callback-port", "0",
-            ], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT))
+            ], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
 
         try:
             launch("worker")
@@ -427,6 +428,16 @@ class ExecutionProductionControlProcessTests(unittest.IsolatedAsyncioTestCase):
                     except (TimeoutError, asyncio.TimeoutError):
                         process.kill()
                         await asyncio.to_thread(process.wait)
+                # As launchd does when a job exits, end the rest of its process group: the worker's startup
+                # runtime probe (cursor-agent, for one) outlives it and writes into TMPDIR, inside `root`.
+                # The wait ends on ProcessLookupError (group empty) or, on macOS, PermissionError (only zombies
+                # left, which write nothing). The deadline bounds it where unreaped zombies still answer (Linux).
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                    deadline = asyncio.get_running_loop().time() + 10
+                    while asyncio.get_running_loop().time() < deadline:
+                        await asyncio.sleep(0.05)
+                        os.killpg(process.pid, 0)
             for log in logs:
                 log.close()
             temporary.cleanup()
