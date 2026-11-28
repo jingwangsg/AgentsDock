@@ -19,8 +19,9 @@ MODEL = re.compile(r"gcp/google/(?:eccn-)?gemini-[A-Za-z0-9._-]{1,100}")
 ARGON_MODEL = "gcp/google/gemini-4-argon"
 ARGON_EFFORTS = ("low", "medium", "high")
 EFFORT_HEADER = "X-AgentsDock-Gemini-Effort"
-GENERATE = re.compile(r"/v1beta/models/(?P<model>" + MODEL.pattern
-                      + r"):(?P<method>streamGenerateContent|generateContent|countTokens)(?:\?alt=sse)?")
+# The Antigravity CLI names a model as the Gemini API does ("gemini-4-argon"); the Gemini CLI sent the Hub's id.
+GENERATE = re.compile(r"/v1beta/models/(?P<model>(?:gcp/google/)?(?:eccn-)?gemini-[A-Za-z0-9._-]{1,100})"
+                      r":(?P<method>streamGenerateContent|generateContent|countTokens)(?:\?alt=sse)?")
 MAX_BODY = 16 * 1024 * 1024
 
 
@@ -91,11 +92,26 @@ def models(base, token):
         raise GatewayError(502) from None
 
 
+def hub_model(name, offered):
+    """The Inference Hub id of a model named as the Gemini API names it.
+
+    The Hub publishes some models without the "-preview" the Gemini API has, such as the CLI's helper model
+    gemini-3.1-flash-lite-preview.
+    """
+    if name.startswith("gcp/google/"):
+        return name
+    for candidate in (name, name.removesuffix("-preview")):
+        if "gcp/google/" + candidate in offered:
+            return "gcp/google/" + candidate
+    return "gcp/google/" + name
+
+
 @contextmanager
 def open_gateway(config_dir):
     """Issue a temporary bearer accepted only by this loopback listener."""
     token = secrets.token_urlsafe(48)
     revoked = Event()
+    offered = []  # The Hub's model ids, read once for the first model named without its Hub prefix.
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
@@ -114,8 +130,10 @@ def open_gateway(config_dir):
             self.wfile.write(body)
 
         def dispatch(self):
-            if revoked.is_set() or "Origin" in self.headers or not hmac.compare_digest(
-                self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()
+            # The Gemini CLI sent the token as a bearer, the Antigravity CLI sends it as a Gemini API key.
+            if revoked.is_set() or "Origin" in self.headers or not (
+                hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode())
+                or hmac.compare_digest(self.headers.get("X-Goog-Api-Key", "").encode(), token.encode())
             ):
                 self.reply(403, {"error": {"code": 403, "message": "Invalid Gemini gateway session."}})
                 return
@@ -158,7 +176,13 @@ def open_gateway(config_dir):
                 return
             headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json",
                        "Accept": "text/event-stream, application/json"}
-            with httpx.stream("POST", HUB + self.path, content=body, timeout=httpx.Timeout(240, connect=10),
+            model = generate["model"]
+            if not model.startswith("gcp/google/"):
+                if not offered:
+                    offered.extend(models(HUB, key))
+                model = hub_model(model, offered)
+            target = self.path.replace(generate["model"], model, 1)
+            with httpx.stream("POST", HUB + target, content=body, timeout=httpx.Timeout(240, connect=10),
                               follow_redirects=False, headers=headers) as response:
                 if response.status_code != 200:
                     raise upstream_failure(response)
@@ -196,7 +220,7 @@ def open_gateway(config_dir):
         thread = Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         thread.start()
         try:
-            yield {"port": httpd.server_port, "accessToken": token, "supportsThinkingLevel": True}
+            yield {"port": httpd.server_port, "accessToken": token, "supportsThinkingLevel": True, "supportsAntigravity": True}
         finally:
             revoked.set()
             httpd.shutdown()
