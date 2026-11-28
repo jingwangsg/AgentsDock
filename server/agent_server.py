@@ -61509,6 +61509,14 @@ def probe_runtime(backend: str) -> dict[str, Any]:
                 raise gemini_gateway.GatewayError(403)
         except (gemini_gateway.GatewayError, hub_provider_auth.HubLoginError, gemini_agent_client.GeminiConfigurationError) as exc:
             status = getattr(exc, "status", None)
+            with RUNTIME_DIAGNOSTICS_LOCK:
+                ready = (RUNTIME_DIAGNOSTICS.get(backend) or {}).get("status") == "ready"
+            if isinstance(exc, gemini_gateway.GatewayError) and (status >= 500 or status == 429) and ready:
+                # The Hub gave no answer about the credential or its models: no connection or no reply in time (1 of 30
+                # model-list requests timed out in a measurement), a server error, or a rate limit, also as relayed by
+                # the hub's gateway to a managed server. As a check that ran out of time, it keeps the ready result
+                # (runtime_diagnostic), so turns are not refused until the next check.
+                raise RuntimeCatalogBudgetExpired() from None
             return runtime_diagnostic_payload(backend, "unauthenticated" if status == 401 else "error",
                     installed=True, authenticated=False if status == 401 else None,
                     executable=exe, version=version, message=str(exc))

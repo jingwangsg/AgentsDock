@@ -984,6 +984,19 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused.exception.status_code, 409)
         self.assertIn("Gemini CLI", str(refused.exception))
 
+    def test_a_hub_without_an_answer_keeps_a_ready_check_and_a_refusal_replaces_it(self):
+        expired = {**server.runtime_diagnostic_payload("gemini", "ready", installed=True, authenticated=True), "checked_at_epoch": 0}
+        # (the Hub's status, the last check, the check's status)
+        for status, cached, outcome in ((502, expired, "ready"), (503, expired, "ready"), (429, expired, "ready"),
+                                        (403, expired, "error"), (503, None, "error")):
+            with self.subTest(status=status, cached=bool(cached)), \
+                    patch.dict(server.RUNTIME_DIAGNOSTICS, {"gemini": cached} if cached else {}, clear=True), \
+                    patch.object(server.gemini_gateway, "credential", return_value="key"), \
+                    patch.object(server.gemini_gateway, "models", side_effect=server.gemini_gateway.GatewayError(status)):
+                self.assertEqual(server.runtime_diagnostic("gemini")["status"], outcome)
+                # Without an answer the expired check is kept as it was, not made fresh.
+                self.assertEqual(server.RUNTIME_DIAGNOSTICS.get("gemini", {}).get("checked_at_epoch") == 0, outcome == "ready")
+
     def test_the_side_chat_is_offered_unless_the_cli_is_missing(self):
         for status, offered in (("ready", True), ("error", True), ("unauthenticated", True), ("missing", False)):
             with self.subTest(status=status), patch.dict(server.RUNTIME_DIAGNOSTICS, {"gemini": {"status": status}}):

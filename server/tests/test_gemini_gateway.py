@@ -191,6 +191,21 @@ class GeminiGatewayTests(unittest.TestCase):
             self.assertEqual(response.status, 502)
             self.assertEqual(json.load(response)["error"]["type"], "gateway_error")
 
+    def test_a_hub_without_an_answer_reaches_the_model_list_as_a_server_error_also_through_the_gateway(self):
+        # The readiness check keeps a ready result on a 5xx (agent_server.probe_runtime); a refusal is a 4xx. A managed
+        # server asks the hub's gateway, which relays what the Hub gave.
+        through_gateway = f"http://127.0.0.1:{self.access['port']}"
+        self.assertEqual(gateway.models(through_gateway, self.access["accessToken"]), [MODEL])
+        with self.assertRaises(gateway.GatewayError) as refused:
+            gateway.models(through_gateway, "not-the-token")
+        self.assertEqual(refused.exception.status, 403)
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        for base, token in ((gateway.HUB, "fixture-key"), (through_gateway, self.access["accessToken"])):
+            with self.subTest(base=base), self.assertRaises(gateway.GatewayError) as failed:
+                gateway.models(base, token)
+            self.assertGreaterEqual(failed.exception.status, 500)
+
     def test_an_open_connection_cannot_send_after_revocation(self):
         with gateway.open_gateway(self.config) as grant:
             conn = self.enterContext(socket.create_connection(("127.0.0.1", grant["port"]), timeout=3))
