@@ -4,6 +4,7 @@ import errno
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -66,6 +67,29 @@ class WorkspaceGitTests(unittest.TestCase):
         self.assertEqual(self.git("show", "HEAD:file.txt"), "reviewed\n")
         self.assertEqual((self.root / "file.txt").read_text(), "later unstaged work\n")
         self.assertEqual(self.status()["staged_count"], 0)
+
+    def test_action_keeps_a_same_size_rewrite_in_the_second_of_its_index_entry_reported(self):
+        # Git compares file and index times in whole seconds, so the condition
+        # needs the wall clock: the file is recorded in the index and rewritten
+        # within one second, and the action runs in a later second.
+        self.initial(**{"other.txt": "base\n"})
+        for attempt in range(5):
+            time.sleep(1.01 - time.time() % 1)
+            self.write("notes.txt", f"old {attempt}\n")
+            recorded_second = (self.root / "notes.txt").stat().st_mtime_ns // 10**9
+            self.git("add", "notes.txt")
+            self.git("commit", "-m", f"notes {attempt}")
+            self.write("notes.txt", f"new {attempt}\n")
+            if (self.root / "notes.txt").stat().st_mtime_ns // 10**9 != recorded_second:
+                continue  # the steps ran over the second boundary
+            time.sleep(1.01 - time.time() % 1)
+            self.write("other.txt", "staged in a later second\n")
+            result = self.action("stage", paths=["other.txt"])
+            self.assertEqual([(item["path"], item["staged"], item["unstaged"]) for item in result["files"]],
+                             [("notes.txt", False, True), ("other.txt", True, False)])
+            self.assertEqual(self.git("status", "--porcelain"), " M notes.txt\nM  other.txt\n")
+            return
+        self.skipTest("the commit and the rewrite did not fit into one second in 5 attempts")
 
     def test_compare_between_commits_the_index_and_the_working_tree(self):
         self.initial(**{"file.txt": "base\n", "gone.txt": "old\n"})

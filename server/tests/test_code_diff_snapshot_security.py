@@ -406,6 +406,39 @@ class CodeDiffSnapshotTests(CodeDiffStateMixin, unittest.TestCase):
                 agent_server.delete_session_local_roots("chat")
                 self.assertFalse(agent_server.code_diffs_dir("chat").exists())
 
+    def test_same_size_rewrite_in_the_second_of_its_index_entry_is_in_the_turn_diff(self) -> None:
+        # Git compares file and index times in whole seconds, so the miss needs
+        # the wall clock: the file is recorded in the index and rewritten
+        # within one second, and the final capture starts in a later second.
+        for _attempt in range(5):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                repo = self.repository(root)
+                tracked = repo / "notes.txt"
+                time.sleep(1.01 - time.time() % 1)
+                tracked.write_text("old\n")
+                recorded_second = tracked.stat().st_mtime_ns // 10**9
+                self.git(repo, "add", "notes.txt")
+                self.git(repo, "commit", "-qm", "base")
+                with self.isolated_state(root):
+                    baseline = agent_server._capture_git_tree("chat", "turn-1", str(repo), durable=True)
+                    assert baseline is not None
+                    tracked.write_text("new\n")
+                    if tracked.stat().st_mtime_ns // 10**9 != recorded_second:
+                        continue  # the steps ran over the second boundary
+                    time.sleep(1.01 - time.time() % 1)
+                    checkpoint, metadata = agent_server._write_turn_code_diff(
+                        "chat", "turn-1", "codex", baseline, str(repo), {"notes.txt"},
+                    )
+                assert checkpoint is not None and metadata is not None
+                self.assertEqual(checkpoint["changed_files"], ["notes.txt"])
+                self.assertEqual(
+                    [(item["path"], item["additions"], item["deletions"]) for item in metadata["diff_files"]],
+                    [("notes.txt", 1, 1)],
+                )
+                return
+        self.skipTest("the commit, the baseline and the rewrite did not fit into one second in 5 attempts")
+
     def test_oversize_discovery_and_patch_leave_no_partial_or_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
