@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-11-29 — A long desktop upload no longer sends another file's bytes
+
+- A desktop upload still running 15 minutes after its file was chosen could send another file's bytes. At the next file choice, paste or upload, the expired permission to upload that file was removed, and removing it closed the file the upload was still reading. A file opened next could get the same descriptor number, and the rest of the upload came from that file, stored under the first file's name. The upload now keeps its file open until it ends; the expired permission still allows no new upload of the file. Closing the window, switching profile or server and quitting stop the upload first and then close its file, as before.
+- Checked in the built desktop app against an isolated server, with the 15-minute limit shortened to 20 seconds in a test build and uploads slowed to 256 KiB/s by a local proxy: a 12 MiB upload ran 49 s; 34 s after its file was chosen, past the 20-second limit, a second file was attached and uploaded. The server stored both files under their names with exactly their contents, and the desktop's main process held no descriptor for either file afterwards.
+- Availability: source only.
+
 ## 2026-11-29 — Uploads close their file once; the goal dialog closes when its chat changes backend; test isolation
 
 - Desktop uploads closed the uploaded file's descriptor twice. The upload body's read stream closed it when it was destroyed (Node does so even with `autoClose` off), and the code that opened the file closed it again after the upload. The second close failed with EBADF, or, if the descriptor number had been reused in between, closed another file or socket of the desktop's main process. The stream now leaves the descriptor to the code that opened it. Checked in the built desktop app against an isolated server: a 3 MB file attached through `/attach` uploaded completely (3,145,851 bytes stored), the main process held no descriptor for it afterwards, and its logs had no EBADF.
