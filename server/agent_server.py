@@ -62670,7 +62670,7 @@ def discover_runtime_backend_catalog(backend: str, *, force_runtime_probe: bool 
         default = (gemini_agent_client.DEFAULT_MODEL if gemini_agent_client.DEFAULT_MODEL in families
                    else next(iter(families), None))
         catalog = {"models": unique_runtime_options([runtime_option(family, name) for family, (name, _) in families.items()],
-                                                    families[default][0] if default else None),
+                                                    f"Server default ({families[default][0]})" if default else None),
                    "default_model": default, "efforts": [], "model_source": "NVIDIA Inference Hub",
                    # Lowest level first, as the other backends list theirs.
                    "model_efforts": {family: [runtime_option(level, label) for level, label in sorted(
