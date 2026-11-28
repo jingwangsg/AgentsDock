@@ -5057,6 +5057,58 @@ describe('Composer', () => {
     ))
   })
 
+  it.each([
+    ['while its goal dialog is open', false],
+    ['after the server withdrew its goal controls while the dialog was open', true]
+  ] as const)('does not open the new backend\'s goal dialog when a chat changes backend in place %s', async (_label, goalsWithdrawn) => {
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: {
+      preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+      turns: { send: vi.fn() },
+      gemini: { setGoal: vi.fn(), clearGoal: vi.fn() },
+      cursor: {
+        runtime: vi.fn().mockResolvedValue({ available: true, persisted_session: false, status: { type: 'idle' }, features: { goals: true }, goal: null }),
+        setGoal: vi.fn(),
+        clearGoal: vi.fn()
+      },
+      events: { on: () => () => {} }
+    } as unknown as AgentsDockAPI })
+    const capabilities = {
+      gemini_backend: { available: true, version: 1, goals: true },
+      cursor_backend: { available: true, required: false, message: '', action: null, version: 2 },
+      cursor_controls: { available: true, required: false, message: '', action: null, version: 1, features: { goals: true } }
+    }
+    const health = {
+      ok: true,
+      backends: ['cursor', 'gemini'],
+      runtimes: { cursor: { backend: 'cursor', status: 'ready', available: true, installed: true, authenticated: true, message: '' } },
+      capabilities
+    } as unknown as Health
+    useAppStore.setState({
+      activeProfileId: 'p1',
+      profileGeneration: 1,
+      selectedSessionId: 'chat-1',
+      sessions: [{ id: 'chat-1', title: 'Chat', backend: 'gemini' }],
+      health
+    })
+    const user = userEvent.setup()
+    render(<CursorComposerHarness />)
+    await user.click(await screen.findByRole('button', { name: 'Antigravity goal' }))
+    expect(await screen.findByRole('dialog', { name: 'Antigravity goal' })).toBeInTheDocument()
+    if (goalsWithdrawn) {
+      act(() => useAppStore.setState({ health: { ...health, capabilities: { ...capabilities, gemini_backend: { available: true, version: 1, goals: false } } } as unknown as Health }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Antigravity goal' })).not.toBeInTheDocument())
+    }
+
+    act(() => useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Chat', backend: 'cursor' }] }))
+
+    // hidden: true: a dialog opened by mistake hides the rest of the composer from role queries, and the next line,
+    // not this wait, should report it.
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Cursor goal', hidden: true })).toHaveLength(1))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Cursor goal' }))
+    expect(await screen.findByRole('dialog', { name: 'Cursor goal' })).toBeInTheDocument()
+  })
+
   it('hides Cursor goal controls on unsupported servers and shared chats', async () => {
     const send = vi.fn()
     Object.defineProperty(window, 'agentsDock', {

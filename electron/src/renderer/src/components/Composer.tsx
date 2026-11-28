@@ -638,7 +638,15 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const [runtimeMenuOpen, setRuntimeMenuOpen] = useState(false)
   const [runtimeMenuSection, setRuntimeMenuSection] = useState<'model' | 'reasoning' | null>(null)
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false)
-  const [goalDialogOpen, setGoalDialogOpen] = useState(false)
+  // The backend whose goal dialog is open. One state serves Claude, Cursor and Antigravity, and a chat that changes
+  // backend in place must not open the new backend's dialog: cleared during render, not in an effect, so it never shows.
+  const [goalDialogBackend, setGoalDialogBackend] = useState<Backend | null>(null)
+  if (goalDialogBackend !== null && goalDialogBackend !== session?.backend) setGoalDialogBackend(null)
+  const goalDialogOpen = goalDialogBackend !== null
+  const setGoalDialogOpen = useCallback(
+    (open: boolean) => setGoalDialogBackend(open ? session?.backend ?? null : null),
+    [session?.backend]
+  )
   const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false)
   // The @ span "Create new agent" was picked from; the new-agent dialog's confirm inserts the chip there.
   const [newAgentTrigger, setNewAgentTrigger] = useState<ChatMentionTrigger | null>(null)
@@ -1036,7 +1044,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
     setRuntimeMenuOpen(false)
     setRuntimeMenuSection(null)
     setMcpDialogOpen(false)
-    setGoalDialogOpen(false)
+    setGoalDialogBackend(null)
     setWorkingDirectoryOpen(false)
     if (!selectedId) {
       draftRef.current = ''
