@@ -406,7 +406,7 @@ test('paged history stays continuous with the live bottom under one native ancho
   assert.match(timelineProjection, /export function projectPresentableHistory/)
   assert.match(timelineProjection, /return rows\.length \? rows : null/)
   assert.match(timeline, /const matchingHistoryWindow = historyWindow\?\.profileGeneration === profileGeneration/)
-  assert.match(timeline, /projectPresentableHistory\(matchingHistoryWindow\.snapshot\.events, matchingHistoryWindow\.snapshot\.files\)/)
+  assert.match(timeline, /projectPresentableHistory\(matchingHistoryWindow\.snapshot\.events, matchingHistoryWindow\.snapshot\.files, matchingHistoryWindow\.snapshot\.session\.backend\)/)
   assert.match(timeline, /const activeHistoryWindow = matchingHistoryWindow && projectedHistoryRows/)
   assert.match(timeline, /activeHistoryWindow\.detached[\s\S]*?activeHistoryWindow\.snapshot[\s\S]*?mergeHistoryWithLiveSnapshot/)
   assert.match(timeline, /mergeHistoryWithLiveSnapshot\(activeHistoryWindow\.snapshot, liveSnapshot\)/)

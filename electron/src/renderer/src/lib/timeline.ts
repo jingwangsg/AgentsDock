@@ -2278,6 +2278,19 @@ export function isPublicCommentary(event: Event): boolean {
     && Boolean(event.text?.trim())
 }
 
+/**
+ * A server from before 2026-11-28 stored each Cursor thought as commentary,
+ * and its chats keep those events. Since then a thought has no phase and the
+ * server puts `backend` on its own Cursor commentary (the provider-retry
+ * notice). So in a Cursor chat, commentary without `backend` is a thought:
+ * this returns it without the phase, and it stays in the trace.
+ */
+export function cursorThoughtEvent(event: Event, backend: Event['backend'] | undefined): Event {
+  return backend === 'cursor' && event.type === 'reasoning_summary' && event.phase === 'commentary' && !event.backend
+    ? { ...event, phase: null }
+    : event
+}
+
 const claudeTerminalBookkeepingTypes = new Set([
   'raw_event', 'process_started', 'provider_session', 'cwd_fallback',
   'history_imported', 'backend_changed', 'artifact_error', 'session_created',

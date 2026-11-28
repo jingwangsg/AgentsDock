@@ -71672,6 +71672,9 @@ async def _run_cursor_process_impl(
         await append_event(session_id, "reasoning_summary", {
             "run_id": run_id,
             "phase": "commentary",
+            # load-bearing: a server from before 2026-11-28 stored every Cursor thought as commentary without a
+            # backend, and the apps keep such an event in the reasoning trace. The backend keeps this notice public.
+            "backend": BACKEND_CURSOR,
             "text": (
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "

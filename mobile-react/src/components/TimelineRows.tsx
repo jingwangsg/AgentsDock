@@ -10,6 +10,7 @@ import type { ChatReference, Event } from '../types'
 import type { TimelineRow } from '../lib/timeline'
 import {
   codexLifecycleSemanticKey,
+  cursorThoughtEvent,
   isCompactionCompletedEvent,
   isCompactionStartedEvent,
   isHandoffDigestEvent,
@@ -284,6 +285,7 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
   const colors = usePalette()
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const loadRunTrace = useAppStore(state => state.loadRunTrace)
+  const backend = useAppStore(state => state.snapshots[sessionId]?.session.backend ?? state.sessions.find(candidate => candidate.id === sessionId)?.backend)
   const [open, setOpen] = useRecyclingState(false, [row.key])
   const [loadedEvents, setLoadedEvents] = useState<Event[] | null>(null)
   const [nextAfter, setNextAfter] = useState(0)
@@ -395,7 +397,8 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
         || current.selectedSessionId !== sessionId
       ) return
       const nextCursor = page.next_after ?? cursor
-      const bounded = boundLoadedTraceEvents(mergeTraceEvents(loadedEvents ?? [], page.events))
+      // The page holds the events as the server stored them; the row's own went through the projection.
+      const bounded = boundLoadedTraceEvents(mergeTraceEvents(loadedEvents ?? [], page.events.map(event => cursorThoughtEvent(event, backend))))
       setLoadedEvents(bounded.events)
       setNextAfter(nextCursor)
       setDetailLimited(bounded.limited)

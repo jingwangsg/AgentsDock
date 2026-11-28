@@ -11,7 +11,7 @@ import { isImportedProviderInterruption } from '@shared/provider-origin'
 import { codexLifecycleSemanticKey, isCompactionCompletedEvent, isCompactionStartedEvent, isNativeSteerEvent } from '@shared/semantic-timeline'
 import type { ChatReference, CodeDiffFileSummary, CrossChatExchange, Event, Health, PinnedItem, QueuedTurn, WorkspaceProfileScope } from '@shared/types'
 import type { JobItem, MediaItem, MessageItem, ProgressItem, RenderTimelineItem, SystemItem } from '../lib/timeline'
-import { progressEventSequence, progressToolStartSequences, extractUnifiedDiff, isHandoffDigestEvent, isPublicCommentary, isTimelineError, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, omitTerminalClaudeFinalCommentary, summarizeStructuredToolDiff } from '../lib/timeline'
+import { progressEventSequence, progressToolStartSequences, cursorThoughtEvent, extractUnifiedDiff, isHandoffDigestEvent, isPublicCommentary, isTimelineError, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, omitTerminalClaudeFinalCommentary, summarizeStructuredToolDiff } from '../lib/timeline'
 import { parseReviewableDiff, type CodeReviewTarget } from '../lib/unified-diff'
 import { activeEmergencyAlert } from '../lib/emergency-alert'
 import { reasoningItemKey } from '../lib/timeline-reasoning-stream'
@@ -597,13 +597,13 @@ function TraceDisclosure({
     const ordering = runActivity?.toolStartSequences && loadedEvents
       ? { ...runActivity, toolStartSequences: progressToolStartSequences(merged, runActivity.toolStartSequences) }
       : runActivity
-    return normalized.filter(event => (
+    return normalized.map(event => cursorThoughtEvent(event, backend)).filter(event => (
       !promotedIds.has(event.id)
       && (runActivity?.afterSeq == null || progressEventSequence(event, ordering) > runActivity.afterSeq)
       && (runActivity?.throughSeq == null || progressEventSequence(event, ordering) <= runActivity.throughSeq)
       && (includeCommentary || !isPublicCommentary(event))
     ))
-  }, [events, includeCommentary, loadedEvents, promotedCommentaryIds, runActivity?.afterSeq, runActivity?.throughSeq, runActivity?.finalEvents, runActivity?.orderingFinalEvents, runActivity?.sourceEvents, runActivity?.toolStartSequences])
+  }, [backend, events, includeCommentary, loadedEvents, promotedCommentaryIds, runActivity?.afterSeq, runActivity?.throughSeq, runActivity?.finalEvents, runActivity?.orderingFinalEvents, runActivity?.sourceEvents, runActivity?.toolStartSequences])
   const activity = useMemo(() => buildTraceActivity(displayEvents), [displayEvents])
   // A single current activity owns the pulse. A finished tool is not still
   // running, and older summaries must not compete with a newer command.
