@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from collections import OrderedDict, deque
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -4384,8 +4385,12 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
             patch.object(agent_server, "QUEUED_TURNS", {session_id: deque([queued_goal, queued_other])}),
             patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_REQUESTS", {}),
+            patch.object(agent_server, "STEERING_WAIT_TASKS", {}),
+            patch.object(agent_server, "QUEUE_START_TASKS", {}),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-1", "action": "start"}}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=record_event)),
@@ -4419,8 +4424,12 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
         append_event_mock = AsyncMock()
         with (
             patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
             patch.object(agent_server, "QUEUED_TURNS", {session_id: deque([queued_goal])}),
             patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_REQUESTS", {}),
+            patch.object(agent_server, "STEERING_WAIT_TASKS", {}),
+            patch.object(agent_server, "QUEUE_START_TASKS", {}),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-rb", "action": "clear"}}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=OSError("disk full"))),
@@ -4434,7 +4443,7 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             )
             append_event_mock.assert_not_awaited()
 
-    async def test_terminally_discard_queued_turn_clears_matching_cursor_goal_pending_and_emits_event(self) -> None:
+    async def test_terminally_discard_queued_turn_handles_matching_rollback_and_deleting_session(self) -> None:
         session_id = "chat-cursor-discard"
         emitted: list[tuple[str, str]] = []
 
@@ -4443,6 +4452,12 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
+            patch.object(agent_server, "QUEUED_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_REQUESTS", {}),
+            patch.object(agent_server, "STEERING_WAIT_TASKS", {}),
+            patch.object(agent_server, "QUEUE_START_TASKS", {}),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-discard", "action": "start"}}),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=record_event)),
             patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
@@ -4465,6 +4480,161 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
             self.assertIn((session_id, "cursor_goal_changed"), emitted)
+
+        # Durable write failure rolls back the queue row and preserves CURSOR_GOAL_PENDING.
+        emitted.clear()
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
+            patch.object(agent_server, "QUEUED_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-rb", "action": "clear"}}),
+            patch.object(agent_server, "requeue_turn_front", new=AsyncMock()) as requeue_mock,
+            patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=OSError("disk full"))),
+            patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
+        ):
+            with self.assertRaises(OSError):
+                await agent_server.terminally_discard_queued_turn(
+                    session_id,
+                    {"queued_id": "queued-goal-rb", "prompt": "clear", "backend": agent_server.BACKEND_CURSOR},
+                    "invalid runtime",
+                )
+            requeue_mock.assert_awaited_once()
+            self.assertEqual(
+                agent_server.CURSOR_GOAL_PENDING.get(session_id),
+                {"queued_id": "queued-goal-rb", "action": "clear"},
+            )
+            self.assertEqual(emitted, [])
+
+        # Deleting sessions clear CURSOR_GOAL_PENDING without emitting cursor_goal_changed.
+        emitted.clear()
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+            patch.object(agent_server, "DELETING_SESSIONS", {session_id}),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
+            patch.object(agent_server, "QUEUED_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-del", "action": "start"}}),
+            patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
+        ):
+            await agent_server.terminally_discard_queued_turn(
+                session_id,
+                {"queued_id": "queued-goal-del", "prompt": "/goal X", "backend": agent_server.BACKEND_CURSOR},
+                "session deleting",
+            )
+            self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+            self.assertEqual(emitted, [])
+
+    async def test_pause_queued_turns_after_explicit_stop_clears_cursor_goal_pending_and_emits_event(self) -> None:
+        session_id = "chat-cursor-stop-pause"
+        emitted: list[tuple[str, str]] = []
+
+        async def record_event(sid: str, event_type: str, payload: dict[str, object]) -> None:
+            emitted.append((sid, event_type))
+
+        waiter_task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            with (
+                patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR}}),
+                patch.object(agent_server, "CURRENT_TURNS", {}),
+                patch.object(agent_server, "QUEUED_TURNS", {}),
+                patch.object(agent_server, "RUN_NOW_TURNS", {session_id: {"queued_id": "queued-goal-paused", "prompt": "/goal Pause me"}}),
+                patch.object(agent_server, "RUN_NOW_REQUESTS", {}),
+                patch.object(agent_server, "STEERING_WAIT_TASKS", {session_id: ("queued-goal-paused", 0.0, waiter_task)}),
+                patch.object(agent_server, "QUEUE_START_TASKS", {}),
+                patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-paused", "action": "start"}}),
+                patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=record_event)),
+                patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
+            ):
+                paused = await agent_server.pause_queued_turns_after_explicit_stop(session_id)
+                self.assertEqual(paused, 1)
+                self.assertTrue(agent_server.RUN_NOW_TURNS[session_id].get("_paused_after_stop"))
+                self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+                self.assertIn((session_id, "cursor_goal_changed"), emitted)
+        finally:
+            waiter_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await waiter_task
+
+    async def test_start_turn_locked_binds_queued_cursor_goal_run_id_and_reverts_on_precommit_failure(self) -> None:
+        session_id = "chat-cursor-promote-bind"
+        session = {
+            "id": session_id,
+            "backend": agent_server.BACKEND_CURSOR,
+            "cwd": "/tmp",
+            "title": "Cursor chat",
+            "created_at": "2026-11-28T00:00:00Z",
+            "updated_at": "2026-11-28T00:00:00Z",
+        }
+        launched_runs: list[str] = []
+
+        async def fake_run_cursor(sid: str, run_id: str, *_args: object, **_kwargs: object) -> None:
+            launched_runs.append(run_id)
+
+        turn_tasks: dict[str, set[asyncio.Task[object]]] = {}
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: dict(session)}),
+            patch.object(agent_server.STORE, "adopt_auto_title", new=AsyncMock(return_value=False)),
+            patch.object(agent_server.STORE, "update", new=AsyncMock()),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", set()),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
+            patch.object(agent_server, "QUEUED_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "SESSION_TURN_TASKS", turn_tasks),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-promote", "action": "clear"}}),
+            patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            patch.object(agent_server, "append_durable_event", new=AsyncMock(return_value={"type": "turn_started"})),
+            patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
+            patch.object(agent_server, "scrub_tmux_global_secret_environment"),
+            patch.object(agent_server, "run_cursor", new=fake_run_cursor),
+            patch.object(agent_server, "reconcile_provider_task_exit", new=AsyncMock()),
+            patch.object(agent_server, "discard_owned_git_baselines", new=AsyncMock()),
+        ):
+            accepted = await agent_server._start_turn_locked(
+                session_id,
+                agent_server.TurnRequest(prompt=agent_server.CURSOR_GOAL_CLEAR_PROMPT),
+                queued_id="queued-goal-promote",
+                admission_backend=agent_server.BACKEND_CURSOR,
+            )
+            run_id = str(accepted["run_id"])
+            self.assertEqual(
+                agent_server.CURSOR_GOAL_PENDING.get(session_id),
+                {"queued_id": "queued-goal-promote", "action": "clear", "run_id": run_id},
+            )
+            await asyncio.gather(*list(turn_tasks.get(session_id, ())), return_exceptions=True)
+            self.assertEqual(launched_runs, [run_id])
+
+        # Pre-commit failure after premature run_id binding reverts queued run_id (keeping queued_id)
+        # so the subsequent requeue or discard can handle CURSOR_GOAL_PENDING cleanly.
+        async def bind_prematurely_then_fail(*_args: object, **_kwargs: object) -> dict[str, object]:
+            premature_run_id = str((agent_server.CURRENT_TURNS.get(session_id) or {}).get("run_id") or "")
+            agent_server.CURSOR_GOAL_PENDING[session_id]["run_id"] = premature_run_id
+            raise OSError("disk full on turn_started")
+
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: dict(session)}),
+            patch.object(agent_server, "ACTIVE", {}),
+            patch.object(agent_server, "BUSY_SESSIONS", set()),
+            patch.object(agent_server, "CURRENT_TURNS", {}),
+            patch.object(agent_server, "QUEUED_TURNS", {}),
+            patch.object(agent_server, "RUN_NOW_TURNS", {}),
+            patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-precommit", "action": "clear"}}),
+            patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=bind_prematurely_then_fail)),
+            patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
+        ):
+            with self.assertRaises(OSError):
+                await agent_server._start_turn_locked(
+                    session_id,
+                    agent_server.TurnRequest(prompt=agent_server.CURSOR_GOAL_CLEAR_PROMPT),
+                    queued_id="queued-goal-precommit",
+                    admission_backend=agent_server.BACKEND_CURSOR,
+                )
+            self.assertEqual(
+                agent_server.CURSOR_GOAL_PENDING.get(session_id),
+                {"queued_id": "queued-goal-precommit", "action": "clear"},
+            )
 
 
 if __name__ == "__main__":

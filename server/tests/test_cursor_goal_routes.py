@@ -25,6 +25,7 @@ def load_routes():
         "cursor_cli_supports_single_turn",
         "cursor_provider_id_for_session",
         "_cursor_active_run_id_locked",
+        "_cursor_goal_queued_item_paused_locked",
         "clear_cursor_goal_pending_for_queued_turn",
         "_discard_orphaned_cursor_goal_queue_item",
         "_cursor_goal_queued_pending_alive",
@@ -86,6 +87,7 @@ def load_routes():
         "ACTIVE": {},
         "BUSY_SESSIONS": set(),
         "ACTIVE_LOCK": asyncio.Lock(),
+        "QUEUE_LOCK": asyncio.Lock(),
         "CURRENT_TURNS": {},
         "RUN_NOW_TURNS": {},
         "QUEUED_TURNS": {},
@@ -93,11 +95,23 @@ def load_routes():
         "STEERING_WAIT_TASKS": {},
         "SCHEDULED_JOB_STOP_HOLDS": set(),
         "run_queued_turn_now": AsyncMock(return_value={"ok": True}),
-        "unqueue_turn": AsyncMock(return_value={"ok": True}),
         "stop_turn": AsyncMock(return_value={"stopped": True}),
         "start_turn": AsyncMock(return_value={"run_id": "new-run"}),
         "stop_turn_endpoint": AsyncMock(return_value={"stopped": True}),
     }
+
+    async def default_unqueue(session_id: str, queued_id: str) -> dict[str, Any]:
+        items = [
+            item for item in (ns["QUEUED_TURNS"].get(session_id) or ())
+            if item.get("queued_id") != queued_id
+        ]
+        if items:
+            ns["QUEUED_TURNS"][session_id] = items
+        else:
+            ns["QUEUED_TURNS"].pop(session_id, None)
+        return {"ok": True}
+
+    ns["unqueue_turn"] = AsyncMock(side_effect=default_unqueue)
     exec(
         compile(ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])), str(source), "exec"),
         ns,
@@ -370,35 +384,141 @@ class CursorGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         deleting = await self.client.get("/api/sessions/chat/cursor/runtime")
         self.assertEqual(deleting.status_code, 404)
 
-    async def test_clear_pending_for_queued_turn_only_clears_matching_unpromoted_entry(self) -> None:
+    async def test_clear_pending_for_queued_turn_only_clears_when_no_longer_live(self) -> None:
+        self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "goal-run-1"}
         self.ns["CURSOR_GOAL_PENDING"]["chat"] = {
             "queued_id": "goal-q1",
             "run_id": "goal-run-1",
             "action": "start",
         }
-        # Already promoted (run_id set) must not be cleared by a queued_id helper call.
+        # Live promoted run (active run_id matches pending run_id) must not be cleared.
         cleared = await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1")
         self.assertFalse(cleared)
         self.assertIn("chat", self.ns["CURSOR_GOAL_PENDING"])
         self.ns["append_event"].assert_not_awaited()
+        self.ns["ACTIVE"].clear()
 
         self.ns["CURSOR_GOAL_PENDING"]["chat"] = {"queued_id": "goal-q1", "action": "clear"}
         # Already promoted into CURRENT_TURNS must not be cleared even before run_id is visible.
         self.ns["CURRENT_TURNS"]["chat"] = {"backend": "cursor", "run_id": "goal-run-1", "queued_id": "goal-q1"}
         self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
         self.assertIn("chat", self.ns["CURSOR_GOAL_PENDING"])
-        self.ns["append_event"].assert_not_awaited()
         self.ns["CURRENT_TURNS"].clear()
+
+        # Still live in QUEUED_TURNS, RUN_NOW_TURNS, STEERING_WAIT_TASKS,
+        # or another task's QUEUE_START_TASKS promotion owner must not be cleared.
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-q1"}]
+        self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+        self.ns["QUEUED_TURNS"].clear()
+
+        self.ns["RUN_NOW_TURNS"]["chat"] = {"queued_id": "goal-q1"}
+        self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+        self.ns["RUN_NOW_TURNS"].clear()
+
+        pending_task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            self.ns["STEERING_WAIT_TASKS"]["chat"] = ("goal-q1", 0.0, pending_task)
+            self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+            self.ns["STEERING_WAIT_TASKS"].clear()
+
+            setattr(pending_task, "_agentsdock_queue_promotion_owner", {"queued_id": "goal-q1"})
+            self.ns["QUEUE_START_TASKS"]["chat"] = pending_task
+            self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+            self.ns["QUEUE_START_TASKS"].clear()
+        finally:
+            pending_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await pending_task
 
         # Unrelated queued_id must not clear.
         self.assertFalse(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "other-q2"))
         self.assertIn("chat", self.ns["CURSOR_GOAL_PENDING"])
         self.ns["append_event"].assert_not_awaited()
 
-        # Matching unpromoted queued_id clears and emits cursor_goal_changed.
-        self.assertTrue(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+        # Paused item (after explicit Stop) IS cleared even if a waiter still exists.
+        waiter_task = asyncio.create_task(asyncio.sleep(10))
+        try:
+            self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-q1", "_paused_after_stop": True}]
+            self.ns["STEERING_WAIT_TASKS"]["chat"] = ("goal-q1", 0.0, waiter_task)
+            self.assertTrue(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q1"))
+            self.assertNotIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+            self.ns["append_event"].assert_awaited_once_with("chat", "cursor_goal_changed", {})
+        finally:
+            waiter_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await waiter_task
+            self.ns["QUEUED_TURNS"].clear()
+            self.ns["STEERING_WAIT_TASKS"].clear()
+
+        # Stale run_id (failed pre-commit, no longer active) is cleared when the current
+        # promotion task discards it — even while STEERING_WAIT_TASKS still holds the
+        # outer waiter task unwinding around release_waiter_fence — and deleting sessions
+        # suppress cursor_goal_changed.
+        self.ns["append_event"].reset_mock()
+        current_task = asyncio.current_task()
+        assert current_task is not None
+        outer_waiter = asyncio.create_task(asyncio.sleep(10))
+        setattr(current_task, "_agentsdock_queue_promotion_owner", {"queued_id": "goal-q2"})
+        self.ns["QUEUE_START_TASKS"]["chat"] = current_task
+        self.ns["STEERING_WAIT_TASKS"]["chat"] = ("goal-q2", 0.0, outer_waiter)
+        self.ns["CURSOR_GOAL_PENDING"]["chat"] = {
+            "queued_id": "goal-q2",
+            "run_id": "dead-precommit-run",
+            "action": "start",
+        }
+        self.ns["DELETING_SESSIONS"].add("chat")
+        try:
+            self.assertTrue(await self.ns["clear_cursor_goal_pending_for_queued_turn"]("chat", "goal-q2"))
+            self.assertNotIn("chat", self.ns["CURSOR_GOAL_PENDING"])
+            self.ns["append_event"].assert_not_awaited()
+        finally:
+            outer_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await outer_waiter
+            self.ns["DELETING_SESSIONS"].discard("chat")
+            self.ns["QUEUE_START_TASKS"].clear()
+            self.ns["STEERING_WAIT_TASKS"].clear()
+            delattr(current_task, "_agentsdock_queue_promotion_owner")
+
+    async def test_discard_orphan_preserves_pending_on_unqueue_failure_and_committed_run_now(self) -> None:
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-q1"}]
+        self.ns["CURSOR_GOAL_PENDING"]["chat"] = {"queued_id": "goal-q1", "action": "clear"}
+        self.ns["unqueue_turn"].side_effect = HTTPException(status_code=503, detail="updating")
+        await self.ns["_discard_orphaned_cursor_goal_queue_item"]("chat", "goal-q1")
+        self.assertEqual(
+            self.ns["CURSOR_GOAL_PENDING"].get("chat"),
+            {"queued_id": "goal-q1", "action": "clear"},
+        )
+        self.ns["append_event"].assert_not_awaited()
+
+        # When already committed to RUN_NOW_TURNS (e.g. client disconnected mid-Force Send),
+        # discarding orphan must not drop pending state before the turn launches.
+        self.ns["QUEUED_TURNS"].clear()
+        self.ns["RUN_NOW_TURNS"]["chat"] = {"queued_id": "goal-q1"}
+        await self.ns["_discard_orphaned_cursor_goal_queue_item"]("chat", "goal-q1")
+        self.assertEqual(
+            self.ns["CURSOR_GOAL_PENDING"].get("chat"),
+            {"queued_id": "goal-q1", "action": "clear"},
+        )
+        self.ns["append_event"].assert_not_awaited()
+
+    async def test_start_cursor_goal_turn_does_not_resurrect_after_real_admission_installed_and_cleared(self) -> None:
+        async def admit_and_clear_fast(*args, **kwargs):
+            pending_payload = kwargs["cursor_goal_pending"]
+            # Real _start_turn_locked installs CURSOR_GOAL_PENDING and marks _installed=True;
+            # simulate createGoal resolving before start_cursor_goal_turn resumes.
+            pending_payload["_installed"] = True
+            self.ns["ACTIVE"]["chat"] = {"backend": "cursor", "run_id": "fast-run"}
+            return {"run_id": "fast-run"}
+
+        self.ns["start_turn"].side_effect = admit_and_clear_fast
+        await self.ns["start_cursor_goal_turn"](
+            "chat",
+            "/goal Fast goal",
+            queue_if_busy=True,
+            pending_action="start",
+        )
         self.assertNotIn("chat", self.ns["CURSOR_GOAL_PENDING"])
-        self.ns["append_event"].assert_awaited_once_with("chat", "cursor_goal_changed", {})
 
 
 if __name__ == "__main__":

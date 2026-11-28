@@ -2990,13 +2990,20 @@ print(json.dumps({{"type": "result", "subtype": "success", "duration_ms": 5, "is
                 }
                 emitted: list[tuple[str, dict[str, object]]] = []
                 finish_calls: list[str] = []
+                lifecycle_order: list[str] = []
+                original_release = agent_server.release_turn_slot
 
                 async def record_event(_sid: str, event_type: str, payload: dict[str, object]) -> None:
                     emitted.append((event_type, dict(payload)))
 
                 async def wrapped_finish(sid: str, *, run_id: str) -> dict[str, object] | None:
                     finish_calls.append(run_id)
+                    lifecycle_order.append("finish_cursor_goal_run")
                     return await original_finish(sid, run_id=run_id)
+
+                async def wrapped_release(*args: object, **kwargs: object) -> bool:
+                    lifecycle_order.append("release_turn_slot")
+                    return await original_release(*args, **kwargs)
 
                 patches = [
                     patch.object(agent_server, "STATE_DIR", Path(tempdir.name) / "state"),
@@ -3007,6 +3014,9 @@ print(json.dumps({{"type": "result", "subtype": "success", "duration_ms": 5, "is
                     patch.object(agent_server, "STOP_REQUESTS", set()),
                     patch.object(agent_server, "STOPPED_RUNS", set()),
                     patch.object(agent_server, "resolve_cursor_executable", return_value=None),
+                    patch.object(agent_server, "record_runtime_failure"),
+                    patch.object(agent_server, "schedule_next_queued_turn"),
+                    patch.object(agent_server, "release_turn_slot", new=wrapped_release),
                     patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
                     patch.object(agent_server, "append_turn_finished_event", new=AsyncMock()),
                     patch.object(agent_server, "finish_cursor_goal_run", new=wrapped_finish),
@@ -3029,10 +3039,37 @@ print(json.dumps({{"type": "result", "subtype": "success", "duration_ms": 5, "is
                     finally:
                         agent_server.clear_cursor_goal_state(session_id)
                 self.assertEqual(finish_calls, [run_id])
+                self.assertEqual(lifecycle_order, ["finish_cursor_goal_run", "release_turn_slot"])
                 self.assertEqual(
                     [event_type for event_type, _ in emitted if event_type == "cursor_goal_changed"],
                     ["cursor_goal_changed"],
                 )
+
+    async def test_reconcile_provider_task_exit_finishes_cursor_goal_even_when_slot_already_released(self) -> None:
+        session_id = "chat-cursor-reconcile-released"
+        run_id = "run-hard-stopped-before-process"
+        emitted: list[str] = []
+
+        async def record_event(_sid: str, event_type: str, _payload: dict[str, object]) -> None:
+            emitted.append(event_type)
+
+        with (
+            patch.object(agent_server.STORE, "sessions", {session_id: {"id": session_id, "backend": agent_server.BACKEND_CURSOR, "cwd": "/tmp"}}),
+            patch.object(agent_server, "release_turn_slot", new=AsyncMock(return_value=False)),
+            patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)),
+        ):
+            agent_server.CURSOR_GOAL_PENDING[session_id] = {"run_id": run_id, "action": "start"}
+            try:
+                recovered = await agent_server.reconcile_provider_task_exit(
+                    session_id,
+                    run_id,
+                    agent_server.BACKEND_CURSOR,
+                )
+                self.assertFalse(recovered)
+                self.assertNotIn(session_id, agent_server.CURSOR_GOAL_PENDING)
+                self.assertEqual(emitted, ["cursor_goal_changed"])
+            finally:
+                agent_server.clear_cursor_goal_state(session_id)
 
 
 if __name__ == "__main__":

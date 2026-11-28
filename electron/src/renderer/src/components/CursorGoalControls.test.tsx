@@ -229,7 +229,8 @@ describe('Cursor native goals', () => {
     expect(await screen.findByText('Clearing goal in Cursor…')).toBeInTheDocument()
     expect(within(summaryBar).getByRole('button', { name: 'Clear goal and stop current work' })).toBeDisabled()
 
-    // Older servers emit only turn_unqueued when removing a queued turn; refreshing heals stale pending state.
+    // Older servers emit only turn_unqueued / turn_queue_paused when canceling or pausing
+    // a queued turn; refreshing heals stale pending state in both cases.
     runtime.mockResolvedValue(activeStopped)
     act(() => listeners.get('server:event')?.({
       profileId: 'a',
@@ -240,6 +241,17 @@ describe('Cursor native goals', () => {
       expect(screen.queryByText('Clearing goal in Cursor…')).not.toBeInTheDocument()
       expect(within(summaryBar).getByRole('button', { name: 'Continue' })).toBeEnabled()
       expect(within(summaryBar).getByRole('button', { name: 'Clear goal' })).toBeEnabled()
+    })
+
+    // Explicit Stop pausing a queued goal turn also triggers a runtime refresh.
+    const callsBeforePause = runtime.mock.calls.length
+    act(() => listeners.get('server:event')?.({
+      profileId: 'a',
+      profileGeneration: 1,
+      event: { session_id: session.id, type: 'turn_queue_paused', queued_ids: ['queued-clear-2'] }
+    }))
+    await waitFor(() => {
+      expect(runtime.mock.calls.length).toBeGreaterThan(callsBeforePause)
     })
   })
 

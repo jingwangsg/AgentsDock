@@ -18867,6 +18867,7 @@ async def enqueue_turn(
                 **cursor_goal_pending,
                 "queued_id": queued_id,
             }
+            cursor_goal_pending["_installed"] = True
     if queue_event_committed:
         await append_durable_provider_cross_chat_grant_audits(
             session_id,
@@ -25841,6 +25842,8 @@ async def pause_queued_turns_after_explicit_stop(session_id: str) -> int:
                 asyncio.create_task(
                     start_internal_delivery_after_explicit_stop(session_id)
                 )
+    for queued_id in queued_ids:
+        await clear_cursor_goal_pending_for_queued_turn(session_id, queued_id)
     return len(queued_ids)
 
 
@@ -25889,7 +25892,6 @@ async def terminally_discard_queued_turn(
         await clear_cursor_goal_pending_for_queued_turn(
             session_id,
             str(item.get("queued_id") or ""),
-            emit_event=True,
         )
         with suppress(Exception):
             await append_event(session_id, "error", {
@@ -25900,7 +25902,6 @@ async def terminally_discard_queued_turn(
         await clear_cursor_goal_pending_for_queued_turn(
             session_id,
             str(item.get("queued_id") or ""),
-            emit_event=False,
         )
     if item.get("digest_job_id"):
         with suppress(Exception):
@@ -31902,6 +31903,10 @@ async def reconcile_provider_task_exit(
         expected_run_id=run_id,
     )
     if not released:
+        if backend == BACKEND_CURSOR:
+            if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
+                with suppress(Exception):
+                    await finish_cursor_goal_run(session_id, run_id=run_id)
         RUN_METADATA.pop(run_id, None)
         STOPPED_RUNS.discard(run_id)
         return False
@@ -70618,7 +70623,6 @@ async def run_cursor_process(
         if not standalone_provider_context and not goal_cleanup_state["finished"]:
             try:
                 await finish_cursor_goal_run(session_id, run_id=run_id)
-                goal_cleanup_state["finished"] = True
             except asyncio.CancelledError:
                 if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
                     CURSOR_GOAL_PENDING.pop(session_id, None)
@@ -70663,9 +70667,13 @@ async def _run_cursor_process_impl(
             if (
                 pending_goal
                 and turn_queued_id
+                and str(current_turn.get("run_id") or "") == run_id
                 and pending_goal.get("queued_id") == turn_queued_id
             ):
-                pending_goal["run_id"] = run_id
+                CURSOR_GOAL_PENDING[session_id] = {
+                    **pending_goal,
+                    "run_id": run_id,
+                }
     requested_cwd = str(sess.get("cwd") or DEFAULT_CWD)
     cwd = existing_cwd(requested_cwd)
     diff_baseline = await capture_git_baseline(session_id, run_id, cwd)
@@ -70679,6 +70687,18 @@ async def _run_cursor_process_impl(
         error = RuntimeError(
             "no compatible cursor-agent or agent executable is available"
         )
+        if not standalone_provider_context:
+            try:
+                await finish_cursor_goal_run(session_id, run_id=run_id)
+                if goal_cleanup_state is not None:
+                    goal_cleanup_state["finished"] = True
+            except Exception:
+                logger.debug(
+                    "cursor goal pre-spawn cleanup failed session=%s run=%s",
+                    session_id,
+                    run_id,
+                    exc_info=True,
+                )
         released = await release_turn_slot(
             session_id,
             expected_run_id=run_id,
@@ -70823,6 +70843,18 @@ async def _run_cursor_process_impl(
                     record_runtime_failure(BACKEND_CURSOR, e, spawn_failure=True)
                     await append_event(session_id, "error", {"run_id": run_id, "backend": BACKEND_CURSOR, "message": provider_failure, **run_event_metadata(run_id)})
                 break
+            if not standalone_provider_context:
+                try:
+                    await finish_cursor_goal_run(session_id, run_id=run_id)
+                    if goal_cleanup_state is not None:
+                        goal_cleanup_state["finished"] = True
+                except Exception:
+                    logger.debug(
+                        "cursor goal pre-spawn cleanup failed session=%s run=%s",
+                        session_id,
+                        run_id,
+                        exc_info=True,
+                    )
             released = await release_turn_slot(
                 session_id,
                 expected_run_id=run_id,
@@ -78242,6 +78274,21 @@ async def _start_turn_locked(
                 )
             if not admitted:
                 raise HTTPException(status_code=410, detail="mailbox wake no longer has unread authorized mail")
+        if backend == BACKEND_CURSOR and provider_context_mode == "chat":
+            async with ACTIVE_LOCK:
+                if cursor_goal_pending is not None:
+                    CURSOR_GOAL_PENDING[session_id] = {
+                        **cursor_goal_pending,
+                        "run_id": run_id,
+                    }
+                    cursor_goal_pending["_installed"] = True
+                elif queued_id:
+                    pending_goal = CURSOR_GOAL_PENDING.get(session_id)
+                    if pending_goal and pending_goal.get("queued_id") == queued_id:
+                        CURSOR_GOAL_PENDING[session_id] = {
+                            **pending_goal,
+                            "run_id": run_id,
+                        }
         if backend == BACKEND_CODEX:
             assert_provider_user_message_unchanged(
                 provider_turn_payload.user_prompt,
@@ -78320,16 +78367,6 @@ async def _start_turn_locked(
                     else {}
                 ),
             )
-        if backend == BACKEND_CURSOR and provider_context_mode == "chat":
-            if cursor_goal_pending is not None:
-                CURSOR_GOAL_PENDING[session_id] = {
-                    **cursor_goal_pending,
-                    "run_id": run_id,
-                }
-            elif queued_id:
-                pending_goal = CURSOR_GOAL_PENDING.get(session_id)
-                if pending_goal and pending_goal.get("queued_id") == queued_id:
-                    pending_goal["run_id"] = run_id
         turn_task = asyncio.create_task(supervise_provider_turn_task(
             session_id,
             run_id,
@@ -78443,6 +78480,25 @@ async def _start_turn_locked(
                                 "Cross-chat delivery failed before the target provider launched.",
                             )
             if failed_run_id:
+                cleared_direct_goal_pending = False
+                async with ACTIVE_LOCK:
+                    pending_goal = CURSOR_GOAL_PENDING.get(session_id)
+                    if pending_goal and pending_goal.get("run_id") == failed_run_id:
+                        if pending_goal.get("queued_id"):
+                            CURSOR_GOAL_PENDING[session_id] = {
+                                k: v for k, v in pending_goal.items() if k != "run_id"
+                            }
+                        else:
+                            CURSOR_GOAL_PENDING.pop(session_id, None)
+                            cleared_direct_goal_pending = True
+                if (
+                    cleared_direct_goal_pending
+                    and session_id in STORE.sessions
+                    and session_id not in DELETING_SESSIONS
+                    and session_id not in DELETED_SESSION_TOMBSTONES
+                ):
+                    with suppress(BaseException):
+                        await append_event(session_id, "cursor_goal_changed", {})
                 try:
                     await revoke_cross_chat_capability(failed_run_id)
                 except BaseException as revoke_error:
@@ -94945,7 +95001,12 @@ async def finish_cursor_goal_run(
 ) -> dict[str, Any] | None:
     """Reconcile live goal overlay with authoritative ``store.db`` at turn end."""
     session = STORE.sessions.get(session_id)
-    if not session or str(session.get("backend") or DEFAULT_BACKEND) != BACKEND_CURSOR:
+    if (
+        not session
+        or session_id in DELETING_SESSIONS
+        or session_id in DELETED_SESSION_TOMBSTONES
+        or str(session.get("backend") or DEFAULT_BACKEND) != BACKEND_CURSOR
+    ):
         if (CURSOR_GOAL_PENDING.get(session_id) or {}).get("run_id") == run_id:
             CURSOR_GOAL_PENDING.pop(session_id, None)
         return None
@@ -94993,31 +95054,45 @@ def require_cursor_goal_session(session_id: str) -> dict[str, Any]:
     return session
 
 
+def _cursor_goal_queued_item_paused_locked(session_id: str, queued_id: str) -> bool:
+    run_now = RUN_NOW_TURNS.get(session_id) or {}
+    if run_now.get("queued_id") == queued_id and run_now.get("_paused_after_stop"):
+        return True
+    return any(
+        item.get("queued_id") == queued_id and item.get("_paused_after_stop")
+        for item in (QUEUED_TURNS.get(session_id) or ())
+    )
+
+
 async def clear_cursor_goal_pending_for_queued_turn(
     session_id: str,
     queued_id: str,
-    *,
-    emit_event: bool = True,
 ) -> bool:
-    """Clear queued Cursor goal pending state only if it still owns ``queued_id``."""
+    """Clear queued Cursor goal pending state only if ``queued_id`` is no longer live."""
     if not queued_id:
         return False
     cleared = False
     async with ACTIVE_LOCK:
-        promoted = CURRENT_TURNS.get(session_id) or {}
-        if promoted.get("queued_id") == queued_id:
-            return False
-        pending = CURSOR_GOAL_PENDING.get(session_id)
-        if (
-            pending
-            and pending.get("queued_id") == queued_id
-            and not pending.get("run_id")
-        ):
+        async with QUEUE_LOCK:
+            pending = CURSOR_GOAL_PENDING.get(session_id)
+            if not pending or pending.get("queued_id") != queued_id:
+                return False
+            pending_run_id = str(pending.get("run_id") or "")
+            if (
+                pending_run_id
+                and _cursor_active_run_id_locked(session_id) == pending_run_id
+            ):
+                return False
+            if _cursor_goal_queued_pending_alive(
+                session_id,
+                queued_id,
+                ignore_current_promotion_task=True,
+            ):
+                return False
             CURSOR_GOAL_PENDING.pop(session_id, None)
             cleared = True
     if (
         cleared
-        and emit_event
         and session_id in STORE.sessions
         and session_id not in DELETING_SESSIONS
         and session_id not in DELETED_SESSION_TOMBSTONES
@@ -95034,10 +95109,15 @@ async def _discard_orphaned_cursor_goal_queue_item(
     if not queued_id:
         return
     async with ACTIVE_LOCK:
-        promoted = CURRENT_TURNS.get(session_id) or {}
-        if promoted.get("queued_id") == queued_id:
-            return
-    if any(item.get("queued_id") == queued_id for item in (QUEUED_TURNS.get(session_id) or ())):
+        async with QUEUE_LOCK:
+            promoted = CURRENT_TURNS.get(session_id) or {}
+            if promoted.get("queued_id") == queued_id:
+                return
+            still_queued = any(
+                item.get("queued_id") == queued_id
+                for item in (QUEUED_TURNS.get(session_id) or ())
+            )
+    if still_queued:
         with suppress(Exception):
             await unqueue_turn(session_id, queued_id)
     await clear_cursor_goal_pending_for_queued_turn(session_id, queued_id)
@@ -95067,10 +95147,9 @@ async def start_cursor_goal_turn(
     )
     if accepted.get("queued"):
         queued_id = str(accepted.get("queued_id") or "")
-        if pending_payload and queued_id:
+        if pending_payload and queued_id and not pending_payload.get("_installed"):
             async with ACTIVE_LOCK:
-                existing = CURSOR_GOAL_PENDING.get(session_id)
-                if not existing or existing.get("queued_id") != queued_id:
+                if session_id not in CURSOR_GOAL_PENDING:
                     CURSOR_GOAL_PENDING[session_id] = {
                         **pending_payload,
                         "queued_id": queued_id,
@@ -95090,8 +95169,15 @@ async def start_cursor_goal_turn(
                     if promoted.get("queued_id") == queued_id and promoted.get("run_id"):
                         promoted_run_id = str(promoted["run_id"])
                         pending = CURSOR_GOAL_PENDING.get(session_id)
-                        if pending and pending.get("queued_id") == queued_id:
-                            pending["run_id"] = promoted_run_id
+                        if (
+                            pending
+                            and pending.get("queued_id") == queued_id
+                            and not pending.get("run_id")
+                        ):
+                            CURSOR_GOAL_PENDING[session_id] = {
+                                **pending,
+                                "run_id": promoted_run_id,
+                            }
                         return {"run_id": promoted_run_id, "queued_id": queued_id}
             await _discard_orphaned_cursor_goal_queue_item(session_id, queued_id)
             raise
@@ -95130,37 +95216,64 @@ async def start_cursor_goal_turn(
                 promoted_run_id = str(promoted["run_id"])
                 accepted = {"run_id": promoted_run_id, "queued_id": queued_id}
                 pending = CURSOR_GOAL_PENDING.get(session_id)
-                if pending and pending.get("queued_id") == queued_id:
-                    pending["run_id"] = promoted_run_id
-    elif pending_payload:
+                if (
+                    pending
+                    and pending.get("queued_id") == queued_id
+                    and not pending.get("run_id")
+                ):
+                    CURSOR_GOAL_PENDING[session_id] = {
+                        **pending,
+                        "run_id": promoted_run_id,
+                    }
+    elif pending_payload and not pending_payload.get("_installed"):
         run_id = str(accepted.get("run_id") or "")
         async with ACTIVE_LOCK:
-            if run_id and _cursor_active_run_id_locked(session_id) == run_id:
-                existing = CURSOR_GOAL_PENDING.get(session_id)
-                if not existing or existing.get("run_id") != run_id:
-                    CURSOR_GOAL_PENDING[session_id] = {
-                        **pending_payload,
-                        "run_id": run_id,
-                    }
+            if (
+                run_id
+                and _cursor_active_run_id_locked(session_id) == run_id
+                and session_id not in CURSOR_GOAL_PENDING
+            ):
+                CURSOR_GOAL_PENDING[session_id] = {
+                    **pending_payload,
+                    "run_id": run_id,
+                }
     return accepted
 
 
-def _cursor_goal_queued_pending_alive(session_id: str, queued_id: str) -> bool:
+def _cursor_goal_queued_pending_alive(
+    session_id: str,
+    queued_id: str,
+    *,
+    ignore_current_promotion_task: bool = False,
+) -> bool:
     if not queued_id:
         return False
     current = CURRENT_TURNS.get(session_id) or {}
     if current.get("queued_id") == queued_id:
         return True
+    if _cursor_goal_queued_item_paused_locked(session_id, queued_id):
+        return False
     run_now = RUN_NOW_TURNS.get(session_id) or {}
     if run_now.get("queued_id") == queued_id:
         return True
     if any(item.get("queued_id") == queued_id for item in (QUEUED_TURNS.get(session_id) or ())):
         return True
-    waiter = STEERING_WAIT_TASKS.get(session_id)
-    if waiter is not None and waiter[0] == queued_id and not waiter[2].done():
-        return True
+    current_task_owns_queued_id = False
     start_task = QUEUE_START_TASKS.get(session_id)
     if start_task is not None and not start_task.done():
+        owner_snapshot = getattr(start_task, "_agentsdock_queue_promotion_owner", None)
+        if isinstance(owner_snapshot, dict) and owner_snapshot.get("queued_id") == queued_id:
+            if ignore_current_promotion_task and start_task is asyncio.current_task():
+                current_task_owns_queued_id = True
+            else:
+                return True
+    waiter = STEERING_WAIT_TASKS.get(session_id)
+    if (
+        not current_task_owns_queued_id
+        and waiter is not None
+        and waiter[0] == queued_id
+        and not waiter[2].done()
+    ):
         return True
     return False
 
@@ -95252,24 +95365,25 @@ async def cursor_runtime_snapshot(session_id: str) -> dict[str, Any]:
     available = bool(is_cursor and cursor_controls_available())
     provider_id = cursor_provider_id_for_session(session) if is_cursor else ""
     async with ACTIVE_LOCK:
-        active_run_id = _cursor_active_run_id_locked(session_id)
-        pending = CURSOR_GOAL_PENDING.get(session_id)
-        queued_pending_alive = False
-        if pending and not pending.get("run_id"):
-            queued_pending_alive = _cursor_goal_queued_pending_alive(
-                session_id, str(pending.get("queued_id") or "")
-            )
-            if not queued_pending_alive:
-                CURSOR_GOAL_PENDING.pop(session_id, None)
-                pending = None
-        elif pending and pending.get("run_id") and active_run_id != pending.get("run_id"):
-            # Guard against any crashed/replaced turn that never reached finish_cursor_goal_run.
-            if not _cursor_goal_queued_pending_alive(
-                session_id, str(pending.get("queued_id") or "")
-            ):
-                CURSOR_GOAL_PENDING.pop(session_id, None)
-                pending = None
-        active = bool(active_run_id is not None or queued_pending_alive)
+        async with QUEUE_LOCK:
+            active_run_id = _cursor_active_run_id_locked(session_id)
+            pending = CURSOR_GOAL_PENDING.get(session_id)
+            queued_pending_alive = False
+            if pending and not pending.get("run_id"):
+                queued_pending_alive = _cursor_goal_queued_pending_alive(
+                    session_id, str(pending.get("queued_id") or "")
+                )
+                if not queued_pending_alive:
+                    CURSOR_GOAL_PENDING.pop(session_id, None)
+                    pending = None
+            elif pending and pending.get("run_id") and active_run_id != pending.get("run_id"):
+                # Guard against any crashed/replaced turn that never reached finish_cursor_goal_run.
+                if not _cursor_goal_queued_pending_alive(
+                    session_id, str(pending.get("queued_id") or "")
+                ):
+                    CURSOR_GOAL_PENDING.pop(session_id, None)
+                    pending = None
+            active = bool(active_run_id is not None or queued_pending_alive)
     if active:
         status = {"type": "active", "activeFlags": []}
     elif provider_id:
