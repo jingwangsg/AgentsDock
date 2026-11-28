@@ -2647,7 +2647,7 @@ export interface SessionSnapshot {
 export interface ReasoningSummaryStreamItem extends Omit<Partial<Event>, 'seq' | 'id' | 'session_id' | 'type' | 'run_id' | 'item_id' | 'backend' | 'phase' | 'text' | 'ts'> {
   run_id: string
   item_id: string
-  backend: 'codex'
+  backend: 'codex' | 'gemini'
   phase: 'summary' | 'reasoning'
   text: string
   ts: string

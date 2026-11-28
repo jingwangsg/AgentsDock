@@ -15,9 +15,11 @@ import httpx
 HUB = "https://inference-api.nvidia.com"
 # Captured from the server configuration before spawning any provider.
 hub_key = ""
+HUB_MODEL_PREFIX = "gcp/google/"
 MODEL = re.compile(r"gcp/google/(?:eccn-)?gemini-[A-Za-z0-9._-]{1,100}")
-# load-bearing: a remote that has not been redeployed still runs the Gemini CLI, which sends the chat's reasoning
-# level in this header. The Antigravity CLI sets thinkingLevel itself and sends no header.
+# load-bearing: a remote that has not been redeployed still runs the Gemini CLI. It sends the Hub's model ids, the
+# token as a bearer and the chat's reasoning level in this header, which the Antigravity CLI does not; the gateway
+# accepts both until every remote requires supportsAntigravity.
 ARGON_MODEL = "gcp/google/gemini-4-argon"
 ARGON_EFFORTS = ("low", "medium", "high")
 EFFORT_HEADER = "X-AgentsDock-Gemini-Effort"
@@ -100,12 +102,10 @@ def hub_model(name, offered):
     The Hub publishes some models without the "-preview" the Gemini API has, such as the CLI's helper model
     gemini-3.1-flash-lite-preview.
     """
-    if name.startswith("gcp/google/"):
-        return name
     for candidate in (name, name.removesuffix("-preview")):
-        if "gcp/google/" + candidate in offered:
-            return "gcp/google/" + candidate
-    return "gcp/google/" + name
+        if HUB_MODEL_PREFIX + candidate in offered:
+            return HUB_MODEL_PREFIX + candidate
+    return HUB_MODEL_PREFIX + name
 
 
 @contextmanager
@@ -179,7 +179,7 @@ def open_gateway(config_dir):
             headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json",
                        "Accept": "text/event-stream, application/json"}
             model = generate["model"]
-            if not model.startswith("gcp/google/"):
+            if not model.startswith(HUB_MODEL_PREFIX):
                 if not offered:
                     offered.extend(models(HUB, key))
                 model = hub_model(model, offered)

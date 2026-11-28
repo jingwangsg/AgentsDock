@@ -10,4 +10,9 @@ describe('reasoning channel validation', () => {
     expect(isReasoningSummaryStream({ ...packet, items: [item, { ...item }] })).toBe(false)
     expect(isReasoningSummaryStream({ ...packet, items: [{ ...item, phase: 'encrypted' }] })).toBe(false)
   })
+
+  it('accepts the live thoughts of an Antigravity chat and no other backend', () => {
+    expect(isReasoningSummaryStream({ ...packet, items: [{ ...item, backend: 'gemini' }] })).toBe(true)
+    expect(isReasoningSummaryStream({ ...packet, items: [{ ...item, backend: 'cursor' }] })).toBe(false)
+  })
 })

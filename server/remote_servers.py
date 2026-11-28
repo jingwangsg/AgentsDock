@@ -2070,7 +2070,7 @@ class RemoteServerManager:
         failures: list[str] = []
 
         async def update_clis(label: str, run: Callable[[str], Awaitable[tuple[str, bool]]], *, gemini: bool) -> None:
-            products = {**CLI_PRODUCT_NAMES, "gemini": "Gemini CLI"} if gemini else CLI_PRODUCT_NAMES
+            products = {**CLI_PRODUCT_NAMES, "gemini": "Antigravity CLI"} if gemini else CLI_PRODUCT_NAMES
             for backend, product in products.items():
                 # The hub learns that a CLI was missing only from the server's answer, so this line says "updating"
                 # and the result line says "installed".

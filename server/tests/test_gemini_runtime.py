@@ -34,7 +34,7 @@ class GeminiRuntimeTests(unittest.IsolatedAsyncioTestCase):
         families = {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [("low", "Low"), ("medium", "Medium")]),
                     "gemini-3.1-pro": ("Gemini 3.1 Pro", [("low", "Low"), ("high", "High")])}
         with (patch.object(store, "save", AsyncMock()),
-              patch.object(server, "RUNTIME_DIAGNOSTICS", {"gemini": {"_gemini_models": families}})):
+              patch.object(server, "RUNTIME_DIAGNOSTICS", {"gemini": {"_gemini_families": families}})):
             selected = await store.update("chat", {"model": gemini.DEFAULT_MODEL, "effort": "medium"})
             self.assertEqual(server.public_session(selected)["effort"], "medium")
             with self.assertRaises(server.HTTPException) as raised:
@@ -48,7 +48,7 @@ class GeminiRuntimeTests(unittest.IsolatedAsyncioTestCase):
         store = server.SessionStore()
         chat = {"id": "gemini-effort", "backend": "gemini", "folder": "General", "effort": "low"}
         store.sessions[chat["id"]] = chat
-        runtime = {"_gemini_models": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [("high", "High")])}, "_executable": "/fixture/agy"}
+        runtime = {"_gemini_families": {gemini.DEFAULT_MODEL: ("Gemini 4 Argon", [("high", "High")])}, "_executable": "/fixture/agy"}
         with (patch.object(server, "STORE", store), patch.object(store, "save", AsyncMock()),
               patch.object(server, "ensure_runtime_available", AsyncMock(return_value=runtime))):
             with self.assertRaises(server.HTTPException) as raised:

@@ -21,7 +21,7 @@ USER_INPUT_STEP = 14
 SCHEMA = {
     "trajectory_meta": {"trajectory_id", "cascade_id"},
     "steps": {"idx", "step_type"},
-    # One row per turn, numbered from 0.
+    # One row per prompt, numbered from 0.
     "executor_metadata": {"idx"},
 }
 
@@ -62,7 +62,7 @@ def checked(db: sqlite3.Connection) -> sqlite3.Connection:
 
 
 def prompt_count(home: str | Path, native_id: str) -> int:
-    """How many user prompts the conversation holds: the turns a copy keeps to continue after them."""
+    """How many user prompts the conversation holds."""
     path = conversation_path(home, native_id)
     if not path.is_file():
         raise FileNotFoundError(path)
@@ -71,8 +71,8 @@ def prompt_count(home: str | Path, native_id: str) -> int:
     return count
 
 
-def copy_conversation(home: str | Path, source_id: str, *, turns: int | None = None) -> str:
-    """Copy a conversation under a new id and return the id. With ``turns``, keep only its first turns.
+def copy_conversation(home: str | Path, source_id: str, *, prompts: int | None = None) -> str:
+    """Copy a conversation under a new id and return the id. With ``prompts``, keep only its first prompts.
 
     The source is only read; SQLite's backup gives a consistent copy while the CLI writes to it.
     """
@@ -86,13 +86,13 @@ def copy_conversation(home: str | Path, source_id: str, *, turns: int | None = N
         os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as src, closing(sqlite3.connect(target)) as dst:
             checked(src).backup(dst)
-            if turns is not None:
+            if prompts is not None:
                 starts = [idx for (idx,) in dst.execute(
                     "SELECT idx FROM steps WHERE step_type = ? ORDER BY idx", (USER_INPUT_STEP,))]
-                if not 0 < turns < len(starts):
-                    raise ValueError("The conversation has no turn to keep the copy before.")
-                dst.execute("DELETE FROM steps WHERE idx >= ?", (starts[turns],))
-                dst.execute("DELETE FROM executor_metadata WHERE idx >= ?", (turns,))
+                if not 0 < prompts < len(starts):
+                    raise ValueError("The conversation has no prompt to cut the copy before.")
+                dst.execute("DELETE FROM steps WHERE idx >= ?", (starts[prompts],))
+                dst.execute("DELETE FROM executor_metadata WHERE idx >= ?", (prompts,))
             # The conversation id is stored only here; the CLI loads a conversation by its file name and this row.
             dst.execute("UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?", (copy_id, str(uuid.uuid4())))
             dst.commit()
@@ -106,7 +106,8 @@ def copy_conversation(home: str | Path, source_id: str, *, turns: int | None = N
 
 
 def remove_copy_files(home: str | Path, copy_id: str) -> None:
-    """Remove what copy_conversation wrote, for a copy the CLI never ran (agy conversations clean otherwise)."""
+    """Remove what copy_conversation wrote. `agy conversations clean` removes a copy the CLI ran but leaves its
+    directory under brain/, which this also removes."""
     path = conversation_path(home, copy_id)
     for suffix in ("", "-wal", "-shm", "-journal"):
         path.with_name(path.name + suffix).unlink(missing_ok=True)

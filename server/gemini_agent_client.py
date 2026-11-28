@@ -6,11 +6,14 @@ the prompt. Model requests reach only that gateway (gemini_gateway.py); --disabl
 usage reports from going to Google as well.
 """
 import asyncio
+from contextlib import suppress
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
 
+from gemini_gateway import GatewayError, HUB_MODEL_PREFIX
 import gemini_history
 from gemini_history import session_id
 
@@ -20,9 +23,8 @@ DEFAULT_PERMISSION_MODE = "full_access"
 # --dangerously-skip-permissions, which approves every tool without asking.
 PERMISSIONS = {"default": "default", "accept_edits": "accept-edits", "plan": "plan", "full_access": "default"}
 MCP_SERVER_NAME = "agentsdock_internal_provider_9f3a2c71"
-# Chats of the earlier Gemini CLI integration stored the Inference Hub's model ids.
-LEGACY_MODEL_PREFIX = "gcp/google/"
 PROTOCOL_VERSION = 1
+logger = logging.getLogger("agents-server")
 
 
 class GeminiConfigurationError(ValueError):
@@ -34,8 +36,9 @@ class AcpError(RuntimeError):
 
 
 def model_family(model):
+    # Chats of the earlier Gemini CLI integration stored the Hub's ids, such as gcp/google/gemini-3.1-pro-preview.
     model = str(model or "")
-    return model[len(LEGACY_MODEL_PREFIX):] if model.startswith(LEGACY_MODEL_PREFIX) else model
+    return model.removeprefix(HUB_MODEL_PREFIX).removesuffix("-preview") if model.startswith(HUB_MODEL_PREFIX) else model
 
 
 def parse_models(text):
@@ -51,15 +54,6 @@ def parse_models(text):
     return families
 
 
-def models_environment(env, home):
-    """`agy models` lists the Gemini API key catalog only with this setting, so it runs in a scratch home."""
-    settings = Path(home) / ".gemini/antigravity-cli"
-    settings.mkdir(parents=True)
-    (settings / "settings.json").write_text('{"modelProvider": "gemini"}', encoding="utf-8")
-    # The value is not used: listing models sends no request.
-    return {**env, "HOME": str(home), "GEMINI_API_KEY": "catalog"}
-
-
 def environment(env, access):
     return {**env, "GEMINI_API_KEY": access["accessToken"], "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{access['port']}"}
 
@@ -69,12 +63,6 @@ def command(executable, permission):
         raise ValueError("Invalid Gemini permission mode.")
     return [executable, "acp", "--disable-telemetry",
             *(["--dangerously-skip-permissions"] if permission == "full_access" else [])]
-
-
-def mcp_server(name, command_line, env):
-    """An ACP stdio MCP server entry."""
-    return {"name": name, "command": command_line[0], "args": command_line[1:],
-            "env": [{"name": key, "value": value} for key, value in env.items()]}
 
 
 class AcpConnection:
@@ -106,6 +94,10 @@ class AcpConnection:
         except (ValueError, OSError) as exc:
             # Fails the pending request, which the turn reports; the CLI is then stopped with the turn.
             error = AcpError("Antigravity CLI sent an invalid message." if isinstance(exc, ValueError) else str(exc))
+        except Exception as exc:
+            # The type only: a failed record of an update can carry the conversation's text.
+            logger.warning("gemini update could not be recorded error_type=%s", type(exc).__name__)
+            error = AcpError("AgentsServer could not record the Antigravity CLI's output.")
         finally:
             for future in self.pending.values():
                 if not future.done():
@@ -139,13 +131,42 @@ class AcpConnection:
         })
         await self.request("authenticate", {"methodId": "gemini-api-key"})
 
+    async def open(self, conversation, *, cwd, model, effort, permission, mcp_servers=(), directories=()):
+        """Resume ``conversation``, or start one when it is None, and set its model, thinking level and mode.
+
+        Returns the conversation's id.
+        """
+        params = {"cwd": cwd, "mcpServers": list(mcp_servers), "additionalDirectories": list(directories)}
+        if conversation:
+            await self.request("session/resume", {"sessionId": conversation, **params})
+        else:
+            conversation = session_id((await self.request("session/new", params)).get("sessionId"))
+            if not conversation:
+                raise AcpError("Antigravity CLI returned an invalid conversation id.")
+        await self.request("session/set_config_option", {"sessionId": conversation, "configId": "model", "value": model})
+        if effort:
+            await self.request("session/set_config_option",
+                               {"sessionId": conversation, "configId": "thought_level", "value": effort})
+        await self.request("session/set_mode", {"sessionId": conversation, "modeId": PERMISSIONS[permission]})
+        return conversation
+
+    async def close(self, terminate):
+        """Close stdin, on which the CLI saves the conversation and exits; ``terminate`` it when it does not."""
+        with suppress(Exception):
+            self.proc.stdin.close()
+            await asyncio.wait_for(self.proc.wait(), 10)
+        if self.proc.returncode is None:
+            await terminate(self.proc)
+        await asyncio.gather(self.reader, return_exceptions=True)
+
 
 class AcpTurn:
     """Project one prompt's session updates as AgentsServer events, in the order the CLI sent them."""
 
     def __init__(self, secrets=()):
         self.secrets = tuple(secret for secret in secrets if secret)
-        self.calls = {}
+        self.calls = {}  # The tools that started and have not finished.
+        self.seen = set()
         self.parts = []
         self.block = 0
         self.thought = None
@@ -159,9 +180,12 @@ class AcpTurn:
             text = text.replace(secret, "[redacted]")
         return json.loads(text)
 
-    def held(self, stream, delta="", *, end=False):
-        # A delta can end inside a bearer. Delay just that suffix until the stream's next delta so streamed
-        # and persisted text have identical redaction.
+    def release(self, stream, delta="", *, end=False):
+        """The stream's text that can be shown now, redacted.
+
+        A delta can end inside a bearer. Just that suffix is held until the stream's next delta, so streamed and
+        persisted text have identical redaction.
+        """
         text = self.suffix.pop(stream, "") + delta
         for secret in self.secrets:
             text = text.replace(secret, "[redacted]")
@@ -179,11 +203,11 @@ class AcpTurn:
     def flush(self):
         """End the open text or thought: what it held back, then the thought itself."""
         events = []
-        if rest := self.held("text", end=True):
+        if rest := self.release("text", end=True):
             events.append(self.text_event(rest))
         self.text_open = False
         if self.thought is not None:
-            if rest := self.held("thought", end=True):
+            if rest := self.release("thought", end=True):
                 events.append(("reasoning_delta", {"item_id": self.thought, "delta": rest}))
             events.append(("reasoning_done", {"item_id": self.thought}))
             self.thought = None
@@ -204,13 +228,13 @@ class AcpTurn:
                 if self.thought is None:
                     self.block += 1
                     self.thought = f"gemini-thought-{self.block}"
-                delta = self.held("thought", text)
+                delta = self.release("thought", text)
                 return events + ([("reasoning_delta", {"item_id": self.thought, "delta": delta})] if delta else [])
             events = [] if self.text_open else self.flush()
             if not self.text_open:
                 self.block += 1
                 self.text_open = True
-            delta = self.held("text", text)
+            delta = self.release("text", text)
             return events + ([self.text_event(delta)] if delta else [])
         if kind not in ("tool_call", "tool_call_update"):
             # Plans, usage, commands, modes and options change nothing in the transcript.
@@ -220,17 +244,16 @@ class AcpTurn:
             raise ValueError("Invalid Antigravity tool identifier.")
         events = self.flush()
         update = self.redact(update)
-        if call not in self.calls and len(self.calls) < 4096:
+        if call not in self.seen and len(self.seen) < 4096:
             raw = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else update.get("args")
             tool = {"id": call, "name": str(update.get("name") or update.get("title") or "tool")[:256],
                     "input": raw if isinstance(raw, dict) else {}}
             if isinstance(update.get("title"), str):
                 tool["title"] = update["title"][:1000]
-            self.block += 1
+            self.seen.add(call)
             self.calls[call] = tool
             events.append(("tool_started", {"tool_id": call, "tool": tool}))
-        status = update.get("status")
-        if status in ("completed", "failed") and isinstance(self.calls.get(call), dict):
+        if update.get("status") in ("completed", "failed") and call in self.calls:
             raw = update.get("rawOutput") if isinstance(update.get("rawOutput"), dict) else {}
             output = raw.get("output")
             if not isinstance(output, str):
@@ -240,17 +263,10 @@ class AcpTurn:
                     and isinstance(part["content"].get("text"), str))
             exit_code = raw.get("exit_code")
             if type(exit_code) is not int:
-                exit_code = int(status == "failed")
-            tool = self.calls.pop(call)
-            self.calls[call] = None
-            events.append(("tool_finished", {"tool_id": call, "tool": tool, "output": output[:12000], "exit_code": exit_code}))
+                exit_code = int(update["status"] == "failed")
+            events.append(("tool_finished", {"tool_id": call, "tool": self.calls.pop(call),
+                                             "output": output[:12000], "exit_code": exit_code}))
         return events
-
-    def open_calls(self):
-        return {call: tool for call, tool in self.calls.items() if tool is not None}
-
-    def finish(self):
-        return self.flush()
 
 
 async def decline(method, params):
@@ -263,25 +279,15 @@ async def decline(method, params):
     return {"result": {"outcome": {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}}}
 
 
-def delete_conversation(executable, env, native_id):
-    """Delete a conversation as the CLI does, with the files a copy of it adds."""
-    subprocess.run([executable, "conversations", "clean", "--yes", native_id], env=env, cwd=env.get("HOME"),
+def delete_conversation(executable, native_id):
+    """Delete a conversation as the CLI does, then the directory the CLI leaves of it."""
+    subprocess.run([executable, "conversations", "clean", "--yes", native_id],
                    stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
-    gemini_history.remove_copy_files(env.get("HOME") or Path.home(), native_id)
-
-
-def usage(result):
-    """AgentsServer's usage fields from the prompt result."""
-    stats = result.get("usage") or {}
-    return {target: stats[source] for target, source in (
-        ("total_tokens", "totalTokens"), ("input_tokens", "inputTokens"),
-        ("output_tokens", "outputTokens"), ("cached_input_tokens", "cachedReadTokens"),
-    ) if type(stats.get(source)) is int and stats[source] >= 0}
+    gemini_history.remove_copy_files(Path.home(), native_id)
 
 
 def failure_message(native_message):
     """Return only known public errors. Native text can contain the entire prompt."""
-    from gemini_gateway import GatewayError
     if "Authentication required" in native_message:
         return "Antigravity CLI could not sign in with the gateway's Gemini API key."
     if "not found" in native_message.lower() and "conversation" in native_message.lower():
@@ -299,22 +305,20 @@ def history_environment(env):
 
 def read_store(executable, env, cwd, operation):
     """Run ``operation(connection)`` with a CLI started for it, from a worker thread."""
+    async def kill(proc):
+        proc.kill()
+        await proc.wait()
+
     async def run():
         proc = await asyncio.create_subprocess_exec(
-            executable, "acp", "--disable-telemetry", stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, cwd=cwd, env=env, limit=64 * 1024 * 1024)
+            *command(executable, "default"), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, cwd=cwd, env=env, limit=64 * 1024 * 1024)
         connection = AcpConnection(proc)
         try:
             await asyncio.wait_for(connection.start(), 60)
             return await asyncio.wait_for(operation(connection), 120)
         finally:
-            proc.stdin.close()
-            try:
-                await asyncio.wait_for(proc.wait(), 10)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-            await asyncio.gather(connection.reader, return_exceptions=True)
+            await connection.close(kill)
     return asyncio.run(run())
 
 
@@ -343,7 +347,9 @@ async def history(connection, native_id, cwd):
                 rows[-1][2] = True  # A later chunk starts another message.
             return
         role = "user" if kind == "user_message_chunk" else "assistant"
-        if rows and rows[-1][0] == role and not rows[-1][2]:
+        # A prompt of this server's begins with its context; two in a row are two messages.
+        if rows and rows[-1][0] == role and not rows[-1][2] and not content["text"].startswith(
+                "[" + gemini_history.CONTEXT_LABEL):
             rows[-1][1] += content["text"]
         else:
             rows.append([role, content["text"], False])
