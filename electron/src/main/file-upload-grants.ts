@@ -12,6 +12,7 @@ export interface AdmittedUploadFile {
   readonly canonicalPath: string
   readonly fd: number
   readonly byteSize: number
+  // The caller closes it when its operation ends; the registry does so only at teardown.
   close(): void
 }
 
@@ -309,12 +310,17 @@ export class FileUploadGrantRegistry {
 
   revokeRenderer(rendererId: number): void {
     for (const [path, grant] of this.grants) {
-      if (grant.rendererId === rendererId) this.releaseGrant(path, grant)
+      if (grant.rendererId !== rendererId) continue
+      closeHeldDescriptors(grant)
+      this.releaseGrant(path, grant)
     }
   }
 
   clear(): void {
-    for (const [path, grant] of this.grants) this.releaseGrant(path, grant)
+    for (const [path, grant] of this.grants) {
+      closeHeldDescriptors(grant)
+      this.releaseGrant(path, grant)
+    }
   }
 
   private canonicalRegularFile(pathValue: string): {
@@ -373,16 +379,24 @@ export class FileUploadGrantRegistry {
     for (const grant of oldest) this.releaseGrant(grant.requestedPath, grant)
   }
 
+  // load-bearing: release leaves held descriptors to their owners. Closing
+  // one here frees its number while its upload still reads from it; the
+  // next file opened takes the number, and the server stores that file's
+  // bytes under the first file's name.
   private releaseGrant(path: string, grant: FileUploadGrant): void {
     if (this.grants.get(path) !== grant) return
     this.grants.delete(path)
     if (grant.cleanupTimer) clearTimeout(grant.cleanupTimer)
     grant.cleanupTimer = null
-    for (const admitted of [...grant.activeAdmissions]) admitted.close()
-    grant.activeAdmissions.clear()
     try { grant.cleanup?.() } catch { /* best-effort cleanup of a private staged file */ }
     grant.cleanup = null
   }
+}
+
+// Teardown only: revokeRenderer and clear run after the service has aborted
+// the file operations using these descriptors, so none is still being read.
+function closeHeldDescriptors(grant: FileUploadGrant): void {
+  for (const admitted of [...grant.activeAdmissions]) admitted.close()
 }
 
 function positiveInteger(value: number | undefined, fallback: number): number {

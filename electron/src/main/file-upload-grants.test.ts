@@ -1,13 +1,20 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { fstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FileUploadGrantRegistry } from './file-upload-grants'
+import { AgentServerClient } from './server-client'
 
 const roots: string[] = []
 const scope = { profileId: 'profile-a', profileGeneration: 7, rendererId: 41 }
 
+// setup.ts's safe default, which the upload test replaces.
+const defaultFetch = globalThis.fetch
+
 afterEach(() => {
+  vi.stubGlobal('fetch', defaultFetch)
+  vi.useRealTimers()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
@@ -236,6 +243,83 @@ describe('FileUploadGrantRegistry', () => {
     expect(admitPaths(grants, [second], { ...scope, rendererId: 42 })).toEqual([realpathSync(second)])
     grants.clear()
     expect(() => grants.admit([second], { ...scope, rendererId: 42 }, 'chat-a')).toThrow(/choose this file again/i)
+  })
+
+  it('keeps an upload\'s descriptor when its grant expires mid-upload, so the next file chosen cannot take its number', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentsdock-upload-grant-'))
+    roots.push(root)
+    const size = 5 * 64 * 1024 // five 64 KiB reads, so the upload still reads the file after its grant expires
+    const first = join(root, 'a.bin')
+    const second = join(root, 'b.bin')
+    writeFileSync(first, Buffer.alloc(size, 'A'))
+    writeFileSync(second, Buffer.alloc(size, 'B'))
+    let now = 1_000
+    const grants = new FileUploadGrantRegistry({ now: () => now, ttlMs: 100 })
+    grants.registerFreshSelection([first], scope)
+    const [admitted] = grants.admit([first], scope, 'chat-a')
+
+    let resumeBody!: () => void
+    const bodyResumed = new Promise<void>(resolve => { resumeBody = resolve })
+    let fileReadStarted!: () => void
+    const fileReading = new Promise<void>(resolve => { fileReadStarted = resolve })
+    let received = Buffer.alloc(0)
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init: RequestInit = {}) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of init.body as unknown as Readable) {
+        chunks.push(chunk as Buffer)
+        // The multipart head, then the file's first read: the upload is under way.
+        if (chunks.length === 2) {
+          fileReadStarted()
+          await bodyResumed
+        }
+      }
+      received = Buffer.concat(chunks)
+      return new Response(JSON.stringify({ file: { id: 'file-a', filename: 'a.bin' } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }))
+    const client = new AgentServerClient('http://example.test:7850', 'secret', { timeoutSignal: () => new AbortController().signal })
+    const sent = client.uploadOpened('chat-a', { fd: admitted.fd, byteSize: size, filename: 'a.bin' })
+    await fileReading
+    // The grant expires mid-upload. A new descriptor gets the lowest free
+    // number, which would be the upload's if releasing the grant had closed it.
+    now += 100
+    grants.registerFreshSelection([second], scope)
+    const [next] = grants.admit([second], scope, 'chat-a')
+    expect(next.fd).not.toBe(admitted.fd)
+    resumeBody()
+    await sent
+    next.close()
+    admitted.close() // as the upload's owner does when the upload ends
+
+    const head = received.indexOf('\r\n\r\n') + 4
+    expect(received.subarray(head, head + size).equals(readFileSync(first))).toBe(true)
+    expect(() => fstatSync(admitted.fd)).toThrow(/EBADF/)
+    expect(() => grants.admit([first], scope, 'chat-a')).toThrow(/choose this file again/i)
+  })
+
+  it('leaves a held descriptor to its owner when its grant is evicted or its staged file expires, and closes it at teardown', () => {
+    vi.useFakeTimers()
+    const { first, second } = fixture()
+    const grants = new FileUploadGrantRegistry({ now: () => 1_000, ttlMs: 100, maxEntries: 1 })
+    const firstCleanup = vi.fn()
+    const secondCleanup = vi.fn()
+    grants.registerManaged(first, scope, firstCleanup)
+    const [evicted] = grants.admit([first], scope, 'chat-a')
+    grants.registerManaged(second, scope, secondCleanup) // evicts the first: one entry at most
+    const [expired] = grants.admit([second], scope, 'chat-a')
+    vi.advanceTimersByTime(100) // the staged file's timer
+    expect(firstCleanup).toHaveBeenCalledOnce()
+    expect(secondCleanup).toHaveBeenCalledOnce()
+    expect(readFileSync(evicted.fd, 'utf8')).toBe('first')
+    expect(readFileSync(expired.fd, 'utf8')).toBe('second')
+    evicted.close()
+    expired.close()
+    expect(() => fstatSync(evicted.fd)).toThrow(/EBADF/)
+    expect(() => fstatSync(expired.fd)).toThrow(/EBADF/)
+
+    grants.registerFreshSelection([first], scope)
+    const [held] = grants.admit([first], scope, 'chat-a')
+    grants.clear()
+    expect(() => fstatSync(held.fd)).toThrow(/EBADF/)
   })
 
   it('cleans managed staged files on release and expiry', () => {
