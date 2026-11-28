@@ -235,7 +235,7 @@ function ScopedArtifactFileViewer({ request, connection, modalPadding, onClose }
   }, [connection, file, pinBusy, pinFile, pinned, removePin, request.sessionId])
 
   const loadText = useCallback(async (limit: number): Promise<LoadedFileText> => {
-    if (!file || (kind !== 'text' && kind !== 'markdown')) throw new Error('No text file is selected.')
+    if (!file || (kind !== 'text' && kind !== 'markdown' && kind !== 'html')) throw new Error('No text file is selected.')
     return loadBoundedArtifactText(file, limit, connection)
   }, [connection, file, kind])
   const loadPDF = useCallback(async (): Promise<string> => {
@@ -484,13 +484,13 @@ function ArtifactPreview({ file, kind, layout, connection, workspacePath, worksp
   const preview = <FilePreview
     name={file.filename}
     contentType={file.content_type}
-    size={kind === 'text' || kind === 'markdown' ? undefined : file.size}
+    size={kind === 'text' || kind === 'markdown' || kind === 'html' ? undefined : file.size}
     layout={layout}
     previewURL={kind === 'image' && automaticPreviewAllowed ? liveImageURL ?? artifactURL : undefined}
     fallbackPreviewURL={kind === 'image' && automaticPreviewAllowed && liveImageURL ? artifactURL : undefined}
     imageCacheKeys={kind === 'image' ? { [artifactURL]: attachmentCacheKey(connection.sessionId, file.id) } : undefined}
     headers={connection.client.authHeaders()}
-    loadText={kind === 'text' || kind === 'markdown' ? loadText : undefined}
+    loadText={kind === 'text' || kind === 'markdown' || kind === 'html' ? loadText : undefined}
     loadLocalPreview={kind === 'pdf' && automaticPreviewAllowed ? loadPDF : undefined}
     imageViewer={kind === 'image' ? {
       onDismiss: adaptiveViewerDismissAllowed(layout, { source: 'content', kind: 'image', zoomScale: 1 }) ? onClose : undefined,
@@ -712,13 +712,14 @@ function artifactKindLabel(kind: MobileFileViewerKind): string {
   if (kind === 'video') return 'Video'
   if (kind === 'pdf') return 'PDF'
   if (kind === 'markdown') return 'Markdown'
+  if (kind === 'html') return 'HTML'
   if (kind === 'text') return 'Text'
   return 'File'
 }
 function artifactKindIcon(kind: MobileFileViewerKind) {
   if (kind === 'image') return FileImage
   if (kind === 'video') return Film
-  if (kind === 'pdf' || kind === 'markdown' || kind === 'text') return FileText
+  if (kind === 'pdf' || kind === 'markdown' || kind === 'html' || kind === 'text') return FileText
   return File
 }
 

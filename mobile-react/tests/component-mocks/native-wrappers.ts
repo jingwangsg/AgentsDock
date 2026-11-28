@@ -16,3 +16,7 @@ export const KeyboardController = { async dismiss(_options?: unknown) {} }
 export const FullWindowOverlay = 'FullWindowOverlay'
 // expo-font: the material fonts load at once.
 export async function loadAsync(_fonts: unknown) {}
+// FilePreview's Markdown, zoomable-image and editor children, as host elements.
+export const MarkdownContent = 'MarkdownContent'
+export const SwipeDismissImage = 'SwipeDismissImage'
+export const MobileCodeEditor = 'MobileCodeEditor'
