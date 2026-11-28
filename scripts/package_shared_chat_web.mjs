@@ -30,7 +30,7 @@ async function visit(path) {
   }
 }
 await visit(resolve(root, 'assets'))
-for (const backend of ['codex', 'claude', 'cursor']) {
+for (const backend of ['codex', 'claude', 'cursor', 'gemini']) {
   const name = `backend-${backend}.png`
   assets[name] = ['image/png', (await readRegular(resolve(root, name))).toString('base64')]
 }

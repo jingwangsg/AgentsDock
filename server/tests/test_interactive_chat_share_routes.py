@@ -732,6 +732,13 @@ class InteractiveShareRouteTests(unittest.TestCase):
                 self.assertEqual(self.client.get("/interactive-chat/assets/" + path).status_code, 404)
         self.assertNotIn("'unsafe-inline'", response.headers["content-security-policy"].split("script-src")[1].split(";")[0])
 
+    def test_generated_assets_include_every_backend_mark(self):
+        # The shared page loads /interactive-chat/assets/backend-<backend>.png for the chat's backend.
+        for backend in ("claude", "codex", "cursor", "gemini"):
+            response = self.client.get(f"/interactive-chat/assets/backend-{backend}.png")
+            self.assertEqual((response.status_code, response.headers["content-type"]), (200, "image/png"), backend)
+            self.assertEqual(response.content[:8], b"\x89PNG\r\n\x1a\n", backend)
+
 
 if __name__ == "__main__":
     unittest.main()
