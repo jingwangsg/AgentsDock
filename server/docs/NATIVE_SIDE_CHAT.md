@@ -356,8 +356,11 @@ command can still write; Cursor's ask mode has the same limit. The copy runs
 under the workspace path with symlinks resolved, as the chat's turns do: under
 another path of it the CLI does not find the conversation and takes the
 workspace's files for files outside it. A chat started with Gemini CLI has no
-conversation in the CLI's store; its side chat answers 409 with that reason,
-and its Canvas comments start a turn.
+conversation in the CLI's store; the carrier's `check` refuses with 409 and
+that reason. The native side question route returns the reason; the synced
+Side chat keeps only the status (`side_question_http_409`), which the apps
+show as their message that the conversation is not available yet. Its Canvas
+comments start a turn.
 
 Not behind the interface yet: the side chat store finds the thread ids of
 Codex forks, which are not offered as chats to import, by the name `codex` in
