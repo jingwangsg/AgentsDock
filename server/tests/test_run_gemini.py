@@ -1199,12 +1199,13 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
                              {"accepted": True})
         stopped.assert_awaited_once_with(self.sid, expected_run_id="r0", require_provider_turn_ready=False,
                                          pause_queued_turns_on_stop=False)
-        # The starting turn ended meanwhile and the queue started the command: nothing is left to stop.
-        with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", deferred), \
-                patch.dict(server.CURRENT_TURNS, {self.sid: {"run_id": "r1", "queued_id": "q1"}}), \
-                patch.object(server, "stop_turn", AsyncMock()) as stopped:
-            await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it"))
-        stopped.assert_not_awaited()
+        # The starting turn ended meanwhile, and the queue started the command or is about to: nothing is left to stop.
+        for current in ({self.sid: {"run_id": "r1", "queued_id": "q1"}}, {}):
+            with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", deferred), \
+                    patch.dict(server.CURRENT_TURNS, current, clear=True), \
+                    patch.object(server, "stop_turn", AsyncMock()) as stopped:
+                await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it"))
+            stopped.assert_not_awaited()
         # The running turn ended first, and the queue started the command itself.
         missing = AsyncMock(side_effect=server.HTTPException(status_code=404, detail="queued turn not found"))
         with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", missing), \

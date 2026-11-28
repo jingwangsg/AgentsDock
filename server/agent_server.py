@@ -94673,10 +94673,11 @@ async def start_gemini_goal_command(session_id: str, argument: str) -> None:
         if outcome.get("deferred"):
             # The running turn's CLI is still starting, so Force Send did not interrupt it. Stop it outright, with the
             # queue left running, so that the command runs as soon as the turn ends. Bound to that turn's run: a
-            # command the queue started meanwhile is not stopped instead.
+            # command the queue started meanwhile is not stopped instead. With no turn left running, the queue
+            # already starts the command.
             async with ACTIVE_LOCK:
                 running = CURRENT_TURNS.get(session_id) or {}
-            if running.get("queued_id") != queued_id:
+            if running and running.get("queued_id") != queued_id:
                 await stop_turn(session_id, expected_run_id=str(running.get("run_id") or "") or None,
                                 require_provider_turn_ready=False, pause_queued_turns_on_stop=False)
     except BaseException as exc:  # load-bearing: a cancelled request's command must not stay queued either
