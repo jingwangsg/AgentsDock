@@ -90,6 +90,18 @@ SERVER_KEEPALIVE_SECONDS = 75
 # slow forward.
 READ_KEEPALIVE_SECONDS = 30.0
 DEPLOY_HEALTH_WAIT_SECONDS = 120.0
+# start.sh waits up to 180 s for cold imports on shared storage; allow SSH connect time on top.
+START_REMOTE_SERVER_TIMEOUT = 240.0
+# Shown when the remote rejects the hub's own token (wording avoids client auth-error keywords so
+# desktop and mobile do not mistake a remote credential mismatch for a rejected hub token).
+REMOTE_AUTH_MISMATCH_MESSAGE = (
+    "The remote server rejected the hub's credentials. "
+    "Redeploy this server from the hub to resync."
+)
+REMOTE_AUTH_MISMATCH_WS_REASON = "remote rejected hub credentials"
+# How long a confirmed hub-to-remote token mismatch rejects repeat WebSocket handshakes
+# before accept so clients back off instead of resetting backoff on every open/1011.
+REMOTE_AUTH_MISMATCH_TTL = 15.0
 # HTTP timeout for a remote's /api/admin/runtimes/{backend}/update: the remote itself stops the CLI
 # after 10 minutes (RUNTIME_CLI_UPDATE_TIMEOUT_SECONDS), so its answer arrives before this fires.
 CLI_UPDATE_REQUEST_TIMEOUT = 11 * 60.0
@@ -963,9 +975,9 @@ async def start_remote_server(server: RemoteServer) -> None:
     )
     try:
         async with ssh_process_group(proc):
-            output, _ = await asyncio.wait_for(proc.communicate(), 120)
+            output, _ = await asyncio.wait_for(proc.communicate(), START_REMOTE_SERVER_TIMEOUT)
     except asyncio.TimeoutError:
-        raise RuntimeError("start.sh did not finish within 120s.")
+        raise RuntimeError(f"start.sh did not finish within {START_REMOTE_SERVER_TIMEOUT:g}s.")
     if proc.returncode != 0:
         raise RuntimeError(last_line(output.decode("utf-8", "replace")) or f"start.sh exited {proc.returncode}")
 
@@ -1629,6 +1641,13 @@ def swap_token_query(query: str, token: str) -> str:
     return urlencode([(key, token if key == "token" else value) for key, value in pairs])
 
 
+def has_upstream_credential(headers: list[tuple[str, str]], query: str) -> bool:
+    return (
+        any(name.lower() == "authorization" or name.lower() in TOKEN_HEADERS for name, _ in headers)
+        or any(key == "token" for key, _ in parse_qsl(query, keep_blank_values=True))
+    )
+
+
 def downstream_headers(headers: httpx.Headers) -> list[tuple[str, str]]:
     return [(name, value) for name, value in headers.multi_items() if name.lower() not in HOP_BY_HOP_HEADERS]
 
@@ -1698,6 +1717,8 @@ class RemoteServerManager:
         self.forwards: dict[str, SSHForward] = {}
         self.forward_tunnels: dict[str, Tunnel] = {}
         self.jobs: dict[str, DeployJob] = {}
+        # remote_id -> (rejected_token, monotonic deadline); invalidated immediately if the token changes.
+        self._auth_mismatch: dict[str, tuple[str, float]] = {}
         http_options: dict[str, Any] = {
             "timeout": httpx.Timeout(connect=5.0, read=None, write=None, pool=5.0),
             "trust_env": False,
@@ -1920,6 +1941,7 @@ class RemoteServerManager:
         server = self.servers.pop(remote_id, None)
         if server is None:
             raise HTTPException(status_code=404, detail="Unknown remote server.")
+        self._auth_mismatch.pop(remote_id, None)
         for tunnel in (self.tunnels.pop(remote_id, None), self.bulk_tunnels.pop(remote_id, None), self.stream_tunnels.pop(remote_id, None),
                        self.surface_tunnels.pop(remote_id, None)):
             if tunnel is not None:
@@ -1991,10 +2013,45 @@ class RemoteServerManager:
             return None
         if response.status_code != 200:
             return None
+        self.clear_auth_mismatch(server.id)
         with suppress(ValueError):
             data = response.json()
             return data if isinstance(data, dict) else None
         return None
+
+    def mark_auth_mismatch(self, server: RemoteServer) -> None:
+        self._auth_mismatch[server.id] = (server.token, time.monotonic() + REMOTE_AUTH_MISMATCH_TTL)
+
+    def clear_auth_mismatch(self, remote_id: str) -> None:
+        self._auth_mismatch.pop(remote_id, None)
+
+    def is_auth_mismatched(self, server: RemoteServer) -> bool:
+        entry = self._auth_mismatch.get(server.id)
+        if entry is None:
+            return False
+        rejected_token, until = entry
+        if rejected_token != server.token or time.monotonic() >= until:
+            self._auth_mismatch.pop(server.id, None)
+            return False
+        return True
+
+    async def remote_token_rejected(self, server: RemoteServer, *, port: int | None = None) -> bool:
+        """True when the remote rejects this entry's own token on /api/health."""
+        url = f"http://127.0.0.1:{server.local_port if port is None else port}/api/health"
+        headers = {"X-AgentsDock-Token": server.token}
+        try:
+            try:
+                response = await self.http.get(url, headers=headers, timeout=HEALTH_REQUEST_TIMEOUT)
+            except httpx.RemoteProtocolError:
+                response = await self.http.get(url, headers=headers, timeout=HEALTH_REQUEST_TIMEOUT)
+        except httpx.HTTPError:
+            return False
+        if response.status_code == 401:
+            self.mark_auth_mismatch(server)
+            return True
+        if response.status_code == 200:
+            self.clear_auth_mismatch(server.id)
+        return False
 
     # -- deploy ---------------------------------------------------------------
 
@@ -2707,6 +2764,27 @@ def register_remote_server_routes(
             return JSONResponse({"detail": {"code": "remote_timeout", "remote_id": remote_id, "message": str(exc) or "timeout"}}, status_code=504)
         except httpx.HTTPError as exc:
             return JSONResponse({"detail": {"code": "remote_proxy_error", "remote_id": remote_id, "message": str(exc) or exc.__class__.__name__}}, status_code=502)
+        if upstream.status_code == 401 and has_upstream_credential(headers, query):
+            # The client already passed hub auth and sent credentials swapped to server.token.
+            # When /api/health also rejects server.token, return 502 so clients do not treat a
+            # hub-to-remote credential mismatch as an invalid hub token; route-specific 401s
+            # still pass through.
+            health_route = request.method == "GET" and path == "api/health"
+            try:
+                mismatch = health_route or await manager.remote_token_rejected(server, port=port)
+            except BaseException:
+                await upstream.aclose()
+                raise
+            if mismatch:
+                if health_route:
+                    manager.mark_auth_mismatch(server)
+                await upstream.aclose()
+                return JSONResponse(
+                    {"detail": {"code": "remote_auth_mismatch", "remote_id": remote_id, "message": REMOTE_AUTH_MISMATCH_MESSAGE}},
+                    status_code=502,
+                )
+        elif upstream.status_code == 200 and request.method == "GET" and path == "api/health":
+            manager.clear_auth_mismatch(remote_id)
         response = StreamingResponse(upstream.aiter_raw(), status_code=upstream.status_code, background=BackgroundTask(upstream.aclose))
         response.raw_headers = [(name.encode("latin-1"), value.encode("latin-1")) for name, value in downstream_headers(upstream.headers)]
         return response
@@ -2723,6 +2801,12 @@ def register_remote_server_routes(
         protocols, echo = upstream_ws_protocols(offered_protocols(ws), server.token)
         headers = upstream_headers(ws.scope.get("headers", []), server.token, drop=WS_HANDSHAKE_HEADERS)
         query = swap_token_query(ws.url.query, server.token)
+        sent_credential = has_upstream_credential(headers, query) or echo is not None
+        # While a hub-to-remote token mismatch is cached, reject repeat handshakes before
+        # accept so clients back off instead of resetting backoff on every open/1011.
+        if sent_credential and manager.is_auth_mismatched(server):
+            await ws.close(code=1011, reason=REMOTE_AUTH_MISMATCH_WS_REASON)
+            return
         port_tunnel = PORT_TUNNEL_PATH_RE.fullmatch(path) is not None
         if port_tunnel:
             # A remote that predates flow control ignores this.
@@ -2737,8 +2821,7 @@ def register_remote_server_routes(
         try:
             upstream = await websocket_connect(url, additional_headers=headers, subprotocols=protocols or None, max_size=None, open_timeout=10)
         except websockets.exceptions.InvalidStatus as exc:
-            status = exc.response.status_code
-            await ws.close(code=1008 if status in (401, 403) else 1011, reason=f"remote returned {status}")
+            await ws.close(code=1008 if exc.response.status_code in (401, 403) else 1011, reason=f"remote returned {exc.response.status_code}")
             return
         except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException):
             await ws.close(code=1011, reason="remote server unreachable")
@@ -2792,7 +2875,13 @@ def register_remote_server_routes(
             else:
                 error = down.exception()
                 if error is None or isinstance(error, websockets.exceptions.ConnectionClosed):
-                    await ws.close(code=valid_close_code(upstream.close_code), reason=(upstream.close_reason or "")[:120])
+                    close_code = valid_close_code(upstream.close_code)
+                    close_reason = (upstream.close_reason or "")[:120]
+                    if close_code == 4401 and sent_credential and await manager.remote_token_rejected(server, port=port):
+                        close_code = 1011
+                        close_reason = REMOTE_AUTH_MISMATCH_WS_REASON
+                    with suppress(RuntimeError, WebSocketDisconnect):
+                        await ws.close(code=close_code, reason=close_reason)
                 else:
                     logger.warning("remote websocket proxy %s failed: %s", remote_id, error)
                     await ws.close(code=1011, reason="proxy error")

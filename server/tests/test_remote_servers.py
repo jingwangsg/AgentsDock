@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -260,9 +261,9 @@ def hub_hooks(**overrides):
     })
 
 
-async def hub_with_fake(tmp_path: Path, ws_authorized=lambda ws: True, hooks=None):
+async def hub_with_fake(tmp_path: Path, ws_authorized=lambda ws: True, hooks=None, upstream=None):
     hooks = hooks or hub_hooks()
-    upstream_server, upstream_task, upstream_port = await serve(fake_upstream())
+    upstream_server, upstream_task, upstream_port = await serve(upstream or fake_upstream())
     manager = rs.RemoteServerManager(tmp_path, source_dir=tmp_path, manage_tunnels=False)
     remote = make_server(local_port=upstream_port)
     manager.servers[remote.id] = remote
@@ -3078,6 +3079,126 @@ time.sleep(30)
             root.removeHandler(handler)
             root.setLevel(previous_level)
         assert not [record for record in records if "Exception in ASGI application" in record.getMessage()]
+
+    def test_http_proxy_reports_remote_auth_mismatch_as_502_and_keeps_route_401s(self) -> None:
+        # 2026-11-28: a hub holding a stale remote token relayed the remote's 401 verbatim,
+        # which made clients treat a remote credential mismatch as a bad hub token.
+        async def main() -> None:
+            expected_token = {"value": "other-" + "x" * 32}
+            health_status = {"override": None}
+            health_hits = {"count": 0}
+            upstream = FastAPI()
+
+            @upstream.get("/api/health")
+            async def health(request: Request) -> Response:
+                health_hits["count"] += 1
+                if health_status["override"] is not None:
+                    return JSONResponse({"detail": "error"}, status_code=health_status["override"])
+                if request.headers.get("x-agentsdock-token") != expected_token["value"]:
+                    return JSONResponse({"detail": "unauthorized"}, status_code=401)
+                return JSONResponse({"ok": True, "server_identity": "remote-1"})
+
+            @upstream.get("/api/sessions/{rest:path}")
+            async def sessions(request: Request, rest: str) -> Response:
+                if request.headers.get("x-agentsdock-token") != expected_token["value"]:
+                    return JSONResponse({"detail": "unauthorized"}, status_code=401)
+                return JSONResponse({"session": rest})
+
+            @upstream.get("/bearer")
+            async def bearer(request: Request) -> Response:
+                if request.headers.get("authorization") == f"Bearer {expected_token['value']}":
+                    return JSONResponse({"ok": True})
+                return JSONResponse({"detail": "unauthorized"}, status_code=401)
+
+            manager, remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, upstream=upstream)
+            base = f"http://127.0.0.1:{hub_port}/api/remote/{remote.id}"
+            client_auth_re = re.compile(r"\b(?:401|403|unauthori[sz]ed|forbidden|authentication|access token|bad token|invalid token|sign in)\b", re.I)
+            try:
+                assert not client_auth_re.search(rs.REMOTE_AUTH_MISMATCH_MESSAGE)
+                async with httpx.AsyncClient() as client:
+                    # /api/health with a swapped token maps straight to 502 without a second probe.
+                    response = await client.get(f"{base}/api/health", headers={"X-AgentsDock-Token": HUB_TOKEN})
+                    assert response.status_code == 502
+                    assert response.json() == {"detail": {"code": "remote_auth_mismatch", "remote_id": remote.id, "message": rs.REMOTE_AUTH_MISMATCH_MESSAGE}}
+                    assert health_hits["count"] == 1
+
+                    # Another route's 401 confirms via /api/health and maps to 502 too.
+                    response = await client.get(f"{base}/api/sessions/s1", headers={"X-AgentsDock-Token": HUB_TOKEN})
+                    assert response.status_code == 502
+                    assert response.json()["detail"]["code"] == "remote_auth_mismatch"
+                    assert health_hits["count"] == 2
+
+                    # A request carrying no credentials (e.g. unauthenticated hub) keeps 401 and does not probe.
+                    assert (await client.get(f"{base}/api/sessions/s1")).status_code == 401
+                    assert health_hits["count"] == 2
+
+                    # A non-401 error during the health probe leaves the route's 401 intact.
+                    health_status["override"] = 500
+                    assert (await client.get(f"{base}/api/sessions/s1", headers={"X-AgentsDock-Token": HUB_TOKEN})).status_code == 401
+                    health_status["override"] = None
+
+                    # Once the remote's token matches again, route-specific and credential-less 401s pass through.
+                    expected_token["value"] = REMOTE_TOKEN
+                    assert (await client.get(f"{base}/api/health", headers={"X-AgentsDock-Token": HUB_TOKEN})).status_code == 200
+                    assert (await client.get(f"{base}/bearer", headers={"X-AgentsDock-Token": HUB_TOKEN})).status_code == 401
+                    assert (await client.get(f"{base}/api/health")).status_code == 401
+            finally:
+                await close()
+
+        asyncio.run(main())
+
+    def test_ws_proxy_maps_remote_auth_mismatch_to_1011_and_keeps_route_4401(self) -> None:
+        async def main() -> None:
+            expected_token = {"value": "other-" + "x" * 32}
+            upstream = FastAPI()
+
+            @upstream.get("/api/health")
+            async def health(request: Request) -> Response:
+                if request.headers.get("x-agentsdock-token") != expected_token["value"]:
+                    return JSONResponse({"detail": "unauthorized"}, status_code=401)
+                return JSONResponse({"ok": True})
+
+            @upstream.websocket("/ws-4401")
+            async def ws_4401(ws: WebSocket) -> None:
+                await ws.accept()
+                await ws.close(code=4401)
+
+            manager, remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, upstream=upstream)
+            base = f"http://127.0.0.1:{hub_port}/api/remote/{remote.id}"
+            url = f"ws://127.0.0.1:{hub_port}/api/remote/{remote.id}/ws-4401"
+            client_auth_re = re.compile(r"\b(?:401|403|unauthori[sz]ed|forbidden|authentication|access token|bad token|invalid token|sign in)\b", re.I)
+            try:
+                assert not client_auth_re.search(rs.REMOTE_AUTH_MISMATCH_WS_REASON)
+                # First mismatch closes post-accept with 1011 instead of 4401 so clients do not revoke hub auth.
+                async with websocket_connect(url, additional_headers={"X-AgentsDock-Token": HUB_TOKEN}) as ws:
+                    with self.assertRaises(websockets.exceptions.ConnectionClosed) as closed:
+                        await ws.recv()
+                    assert closed.exception.rcvd.code == 1011
+                    assert closed.exception.rcvd.reason == rs.REMOTE_AUTH_MISMATCH_WS_REASON
+
+                # Repeat reconnect while mismatch is cached is rejected pre-accept so desktop clients back off.
+                with self.assertRaises(websockets.exceptions.InvalidStatus):
+                    async with websocket_connect(url, additional_headers={"X-AgentsDock-Token": HUB_TOKEN}):
+                        pass
+
+                # A credential-less WebSocket still relays 4401 even while the hub token is mismatched.
+                async with websocket_connect(url) as ws:
+                    with self.assertRaises(websockets.exceptions.ConnectionClosed) as closed:
+                        await ws.recv()
+                    assert closed.exception.rcvd.code == 4401
+
+                # Once /api/health accepts the token again, the mismatch cache clears and route 4401 passes through.
+                expected_token["value"] = REMOTE_TOKEN
+                async with httpx.AsyncClient() as client:
+                    assert (await client.get(f"{base}/api/health", headers={"X-AgentsDock-Token": HUB_TOKEN})).status_code == 200
+                async with websocket_connect(url, additional_headers={"X-AgentsDock-Token": HUB_TOKEN}) as ws:
+                    with self.assertRaises(websockets.exceptions.ConnectionClosed) as closed:
+                        await ws.recv()
+                    assert closed.exception.rcvd.code == 4401
+            finally:
+                await close()
+
+        asyncio.run(main())
 
 
 if __name__ == "__main__":
