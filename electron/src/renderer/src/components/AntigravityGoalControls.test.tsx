@@ -119,6 +119,33 @@ describe('Antigravity goals', () => {
     expect(screen.queryByText(requested)).not.toBeInTheDocument()
   })
 
+  it('drops a rejected request\'s reason when the chat changes backend and back', async () => {
+    setGoal.mockRejectedValueOnce(new Error('Enter a goal for Antigravity'))
+    const view = render(surface(session, { open: true }))
+    const dialog = screen.getByRole('dialog', { name: 'Antigravity goal' })
+    const user = userEvent.setup()
+    await user.type(within(dialog).getByRole('textbox', { name: 'Goal' }), 'clear')
+    await user.click(within(dialog).getByRole('button', { name: 'Start goal' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Enter a goal for Antigravity')
+    // The composer closes the dialog on a backend change, so a kept reason would show above the composer.
+    view.rerender(surface({ ...session, backend: 'cursor' }))
+    view.rerender(surface(session))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('leaves the dialog usable when a request returns while the chat is on another backend', async () => {
+    let answer!: () => void
+    setGoal.mockImplementationOnce(() => new Promise(resolve => { answer = () => resolve({ accepted: true }) }))
+    const view = render(surface(session, { open: true }))
+    const user = userEvent.setup()
+    await user.type(within(screen.getByRole('dialog', { name: 'Antigravity goal' })).getByRole('textbox', { name: 'Goal' }), 'Ship it.')
+    await user.click(screen.getByRole('button', { name: 'Start goal' }))
+    view.rerender(surface({ ...session, backend: 'cursor' }, { open: true }))
+    await act(async () => answer())
+    view.rerender(surface(session, { open: true }))
+    expect(within(screen.getByRole('dialog', { name: 'Antigravity goal' })).getByRole('textbox', { name: 'Goal' })).toBeEnabled()
+  })
+
   it('shows an ended goal in the dialog only, in the chosen language', () => {
     setLocale('zh-CN')
     render(surface({ ...active, gemini_goal: { ...active.gemini_goal!, status: 'achieved', ended_at: new Date().toISOString() } }, { open: true }))
