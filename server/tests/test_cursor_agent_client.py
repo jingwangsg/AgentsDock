@@ -7,6 +7,7 @@ session, request, and account values are replaced with same-shape synthetic
 fixtures.
 """
 
+import errno
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cursor_agent_client import (
     CURSOR_PERMISSION_MODES,
@@ -888,6 +890,45 @@ class CursorShellEnvironmentTests(unittest.TestCase):
                 self.assertEqual((unchanged["HOME"], unchanged["PATH"].split(":")[0]), (str(self.home), "/added/by/profile"))
                 self.assertEqual(self.seen({**env, **cursor_shell_environment(env, self.root)}), unchanged)
 
+    def test_start_up_files_that_set_nounset_and_unset_path_do_not_end_the_command(self) -> None:
+        # In the last file a login shell reads, so that no start-up file of the system runs under these options.
+        for name in (".bash_profile", ".zlogin"):
+            (self.home / name).write_text("set -eu\nunset PATH\n")
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/server/first:/usr/bin:/bin", "SHELL": shell}
+                command = subprocess.run(
+                    [cursor_shell_environment(env, self.root)["SHELL"], "-ilc", 'printf "%s\\n" "$HOME" "${PATH-unset}"'],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                # A reference to the unset PATH ended the command (zsh) or left PATH unset (bash).
+                self.assertEqual(command.stdout.splitlines(), [str(self.home), "/server/first:/usr/bin:/bin"])
+
+    def test_a_home_that_start_up_files_set_stays_when_the_server_has_none(self) -> None:
+        start_up = self.root / "start-up"
+        start_up.mkdir()
+        # What bash (BASH_ENV) and zsh (ZDOTDIR) read before a command when there is no home to look in.
+        for name in ("environment", ".zshenv"):
+            (start_up / name).write_text("export HOME=/set/by/start-up\n")
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"PATH": "/usr/bin:/bin", "SHELL": shell, "BASH_ENV": str(start_up / "environment"), "ZDOTDIR": str(start_up)}
+                command = subprocess.run(
+                    [cursor_shell_environment(env, self.root)["SHELL"], "-c", 'printf "%s" "$HOME"'],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                # Not replaced by the empty home the stand-in was started with.
+                self.assertEqual(command.stdout, "/set/by/start-up")
+
+    def test_what_follows_the_end_of_options_is_not_the_clis_command_string(self) -> None:
+        (self.root / "-c").write_text('printf "%s\\n" "$@"\n')
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": shell}
+                # After `--`, `-c` is the name of a script file and the next argument is the script's.
+                command = subprocess.run(
+                    [cursor_shell_environment(env, self.root)["SHELL"], "--", "-c", "an argument"],
+                    env=env, cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(command.stdout, "an argument\n")
+
     def test_nothing_is_changed_where_no_stand_in_can_be_the_shell_the_cli_runs(self) -> None:
         empty = self.root / "empty"
         empty.mkdir()
@@ -896,6 +937,24 @@ class CursorShellEnvironmentTests(unittest.TestCase):
         # The CLI would take a bash stand-in under this directory for zsh.
         self.assertEqual(cursor_shell_environment({"SHELL": "/bin/bash", "PATH": str(empty)}, self.root / "zsh-state"), {})
         self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["empty", "home"])
+        with self.subTest("a SHELL that names no file here, as one forwarded from another machine"):
+            # The stand-in would run nothing.
+            self.assertEqual(cursor_shell_environment({"SHELL": str(empty / "bash"), "PATH": "/usr/bin:/bin"}, self.root / "forwarded"), {})
+            self.assertFalse((self.root / "forwarded").exists())
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": self.shells[0]}
+        with self.subTest("SHELL is the stand-in already, as in a process started with a run's environment"):
+            change = cursor_shell_environment(env, self.root / "run")
+            written = Path(change["SHELL"]).read_text()
+            self.assertEqual(cursor_shell_environment({**env, **change}, self.root / "run"), {})
+            # It keeps the shell it runs, and is not made to run itself.
+            self.assertEqual(Path(change["SHELL"]).read_text(), written)
+        with self.subTest("a state directory that cannot be written"), \
+                patch.object(Path, "replace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            try:
+                self.assertEqual(cursor_shell_environment(env, self.root / "full"), {})
+            finally:
+                # No part of a stand-in is left.
+                self.assertEqual(list((self.root / "full" / "cursor-shell").iterdir()), [])
 
     def test_the_stand_in_is_one_file_that_is_written_when_its_content_is_not_there(self) -> None:
         env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": self.shells[0]}
@@ -914,6 +973,14 @@ class CursorShellEnvironmentTests(unittest.TestCase):
         script.write_text('printf "%s\\n" "$@"\n')
         argv = [str(script), "-c", "an argument"]
         self.assertEqual(subprocess.run([str(stand_in), *argv], env=env, capture_output=True, text=True).stdout, "-c\nan argument\n")
+        with self.subTest("a state directory given relative to this process's working directory"):
+            # The CLI starts SHELL from the chat's working directory, so SHELL is the full path.
+            relative = cursor_shell_environment(env, Path(os.path.relpath(self.root)))
+            self.assertEqual(relative, {"SHELL": str(self.root.resolve() / "cursor-shell" / stand_in.name)})
+        with self.subTest("a file that lost its execute bit gets it back"):
+            stand_in.chmod(0o600)
+            self.assertEqual(cursor_shell_environment(env, self.root), {"SHELL": str(stand_in)})
+            self.assertEqual(stand_in.stat().st_mode & 0o777, 0o700)
 
 
 class CursorGoalToolCallAndVersionTests(unittest.TestCase):

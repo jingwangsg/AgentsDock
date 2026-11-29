@@ -597,17 +597,18 @@ def build_cursor_cmd(
 # The body of the stand-in that cursor_shell_environment gives the CLI as its shell. The command string is the
 # argument after the option group that holds `c` (`-c`, `-ilc`), which is how the CLI calls its shell; a call
 # of any other form runs unchanged. The lines of $restore go before the command string, where they run after
-# the shell's start-up files: HOME as the stand-in was started with it, and at the end of PATH the entries it
-# was started with that the start-up files left out. The order the start-up files gave PATH is kept: what a
-# command name resolved to before, it still resolves to. `builtin` and `[[` as in the CLI's own command
-# strings: an interactive shell may have aliased or redefined the names of commands.
+# the shell's start-up files: HOME as the stand-in was started with it, if it had one, and at the end of PATH
+# the entries it was started with that the start-up files left out. The order the start-up files gave PATH is
+# kept: what a command name resolved to before, it still resolves to. `builtin` and `[[` as in the CLI's own
+# command strings: an interactive shell may have aliased or redefined the names of commands. `${name-}`: a
+# start-up file may have set `nounset` and unset PATH, and a reference to an unset name then ends the command.
 CURSOR_SHELL_STAND_IN = """\
-restore='HOME=$__agentsdock_home
-__agentsdock_path=${__agentsdock_path}:
+restore='[[ -z ${__agentsdock_home-} ]] || HOME=$__agentsdock_home
+__agentsdock_path=${__agentsdock_path-}:
 while [[ -n $__agentsdock_path ]]; do
   __agentsdock_entry=${__agentsdock_path%%:*}
   __agentsdock_path=${__agentsdock_path#*:}
-  [[ -z $__agentsdock_entry || :${PATH}: == *":${__agentsdock_entry}:"* ]] || PATH=${PATH:+${PATH}:}$__agentsdock_entry
+  [[ -z $__agentsdock_entry || :${PATH-}: == *":${__agentsdock_entry}:"* ]] || PATH=${PATH:+${PATH}:}$__agentsdock_entry
 done
 builtin export HOME PATH
 builtin unset __agentsdock_home __agentsdock_path __agentsdock_entry'
@@ -616,6 +617,7 @@ for argument do
   shift
   case $state:$argument in
   option:[-+][oO]) state=name ;;
+  option:--) state=done ;;
   option:--*) ;;
   option:-*c*) state=command ;;
   option:[-+]*) ;;
@@ -648,22 +650,31 @@ def cursor_shell_environment(env: dict[str, str], state_dir: Path) -> dict[str, 
 
     The stand-in is one file per kind of shell under ``state_dir``, written when it is not there with this
     content: no run owns it and none removes it. Nothing is changed (``{}``) where a stand-in cannot be the
-    shell the CLI would have run.
+    shell the CLI would have run, or cannot be written.
     """
     kinds = ("zsh", "bash")
-    real = env.get("SHELL") or ""
-    name = next((kind for kind in kinds if kind in real), None)
-    if name is None:
+    shell = env.get("SHELL") or ""
+    name = next((kind for kind in kinds if kind in shell), None)
+    if name:
+        # load-bearing: only a SHELL that is an executable here. One forwarded from another machine may name
+        # no file, and the stand-in would then run nothing.
+        real = shutil.which(shell, path=env.get("PATH"))
+    else:
         name, real = next(
             ((kind, found) for kind in kinds if (found := shutil.which(kind, path=env.get("PATH")))),
-            (None, ""),
+            (None, None),
         )
-    if name is None:
+    if not real:
         return {}
-    stand_in = state_dir / "cursor-shell" / name
+    # Resolved: the CLI starts SHELL from the chat's working directory, not from this process's.
+    stand_in = state_dir.resolve() / "cursor-shell" / name
     # load-bearing: the CLI reads the kind of shell off the whole path, zsh first. In a directory whose own
     # path names the other shell it would call this stand-in with that shell's arguments.
     if next(kind for kind in kinds if kind in str(stand_in)) != name:
+        return {}
+    # load-bearing: SHELL is this stand-in already, in a process that was started with a run's environment.
+    # Written in as the shell to run, the stand-in would run itself without end.
+    if Path(real).resolve() == stand_in.resolve():
         return {}
     script = (
         f"#!/bin/sh\nreal={shlex.quote(real)}\n"
@@ -671,13 +682,22 @@ def cursor_shell_environment(env: dict[str, str], state_dir: Path) -> dict[str, 
         + (f"SHELL={shlex.quote(env['SHELL'])}\n" if "SHELL" in env else "unset SHELL\n")
         + CURSOR_SHELL_STAND_IN
     )
-    stand_in.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not stand_in.is_file() or stand_in.read_text(encoding="utf-8") != script:
-        # load-bearing: replaced in one step. Another run's CLI may start this file at any moment.
-        written = stand_in.with_name(f"{name}.{uuid.uuid4().hex}")
-        written.write_text(script, encoding="utf-8")
-        written.chmod(0o700)
-        written.replace(stand_in)
+    written = stand_in.with_name(f"{name}.{uuid.uuid4().hex}")
+    try:
+        stand_in.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not stand_in.is_file() or stand_in.read_text(encoding="utf-8") != script:
+            # load-bearing: replaced in one step. Another run's CLI may start this file at any moment.
+            written.write_text(script, encoding="utf-8")
+            written.chmod(0o700)
+            written.replace(stand_in)
+        elif not stand_in.stat().st_mode & 0o100:
+            # load-bearing: by the mode, not by os.access: on a directory mounted noexec that stays false,
+            # and every run would change the file's mode again.
+            stand_in.chmod(0o700)
+    except OSError:
+        # The state directory cannot be written now (full, read-only): the CLI is started as it was.
+        written.unlink(missing_ok=True)
+        return {}
     # load-bearing: from a directory mounted noexec the CLI could not start any shell.
     return {"SHELL": str(stand_in)} if os.access(stand_in, os.X_OK) else {}
 
