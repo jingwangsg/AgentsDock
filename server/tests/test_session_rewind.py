@@ -864,7 +864,12 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         self.assertNotEqual(copy_sub_id, "agent-orig")
         self.assertEqual(interrupted[0]["description"], "Scan the server")
         self.assertEqual(interrupted[0]["kind"], "generalPurpose")
-        self.assertEqual(interrupted[0]["completed_steps"], ["Read: app.py"])
+        # S3: step text is computed freshly at prompt-build time, never persisted in sessions.json.
+        self.assertNotIn("completed_steps", interrupted[0])
+        self.assertEqual(
+            cursor_history.subagent_progress_summary(copy_sub_id, str(self.cwd))["completed_steps"],
+            ["Read: app.py"],
+        )
         self.assertEqual(sess["cursor_subagent_aliases"], {"agent-orig": copy_sub_id})
 
         # Copied store is reparented to the forked parent conversation and keeps its transcript + original intact.
@@ -891,6 +896,114 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         self.assertNotIn("cursor_interrupted_subagents", sess)
         self.assertNotIn("cursor_subagent_aliases", sess)
 
+    async def test_cursor_fork_rewinds_resumed_subagent_store_and_truncates_transcript(self) -> None:
+        """S6: T1 stopped -> T2 resumed sub-agent -> Edit T2 rewinds copied store & truncates transcript to T1."""
+        import hashlib
+        import sqlite3
+
+        roots = self.conversation("Earlier question", "Second question")
+        sess = self.cursor_chat()
+        real_cwd = str(Path(self.cwd).resolve())
+        bucket = self.config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        store_dir = bucket / "agent-resumed"
+        store_dir.mkdir(parents=True, exist_ok=True)
+
+        # Build a realistic 2-run sub-agent store (Run 0 = T1 interrupted, Run 1 = T2 resumed & completed).
+        blobs: dict[str, bytes] = {}
+
+        def add_msg(msg: dict) -> bytes:
+            raw = json.dumps(msg).encode("utf-8")
+            bid = hashlib.sha256(raw).hexdigest()
+            blobs[bid] = raw
+            return b"\x0a\x20" + bytes.fromhex(bid)
+
+        def add_root(entries: list[bytes]) -> str:
+            raw = b"".join(entries)
+            bid = hashlib.sha256(raw).hexdigest()
+            blobs[bid] = raw
+            return bid
+
+        m_sys = add_msg({"role": "system", "content": "sys"})
+        m_u1 = add_msg({"role": "user", "content": [{"type": "text", "text": "<user_query>\nRun 1 work\n</user_query>"}]})
+        m_a1 = add_msg({"role": "assistant", "content": [{"type": "tool-call", "toolName": "Read", "args": {"path": "alpha.txt"}}]})
+        t1_root = add_root([m_sys, m_u1, m_a1])
+        m_u2 = add_msg({"role": "user", "content": [{"type": "text", "text": "<user_query>\nRun 2 work\n</user_query>"}]})
+        m_a2 = add_msg({"role": "assistant", "content": [{"type": "text", "text": "Finished beta.txt"}]})
+        t2_root = add_root([m_sys, m_u1, m_a1, m_u2, m_a2])
+
+        with sqlite3.connect(store_dir / "store.db") as db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+            db.execute(
+                "INSERT INTO meta VALUES ('0', ?)",
+                (json.dumps({
+                    "agentId": "agent-resumed",
+                    "latestRootBlobId": t2_root,
+                    "subagentInfo": {
+                        "parentAgentId": "native-cursor",
+                        "rootParentAgentId": "native-cursor",
+                        "toolCallId": "call-a",
+                        "typeName": "generalPurpose",
+                    },
+                }).encode().hex(),),
+            )
+            for bid, data in blobs.items():
+                db.execute("INSERT INTO blobs VALUES (?, ?)", (bid, data))
+
+        orig_tx = (
+            cursor_history.data_root(real_cwd) / "projects" / cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / "native-cursor" / "subagents" / "agent-resumed.jsonl"
+        )
+        orig_tx.parent.mkdir(parents=True, exist_ok=True)
+        orig_tx.write_text(
+            "".join(json.dumps(row) + "\n" for row in [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nRun 1 work\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "alpha.txt"}}]}},
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nRun 2 work\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "beta.txt"}}]}},
+                {"role": "assistant", "message": {"content": [{"type": "text", "text": "Finished beta.txt"}]}},
+            ]),
+            encoding="utf-8",
+        )
+
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "first", "backend": "cursor", "prompt": "Earlier question"},
+            {"seq": 2, "type": "process_started", "run_id": "first", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": ""},
+            {"seq": 3, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-a", "name": "task", "input": {"description": "Read alpha"}}},
+            {"seq": 4, "type": "tool_finished", "run_id": "first", "backend": "cursor", "tool_id": "call-a",
+             "output": server.CURSOR_TOOL_STOPPED_OUTPUT, "exit_code": 1},
+            {"seq": 5, "type": "turn_finished", "run_id": "first", "backend": "cursor", "stopped": True},
+            {"seq": 6, "type": "turn_started", "run_id": "second", "backend": "cursor", "prompt": "Second question"},
+            {"seq": 7, "type": "process_started", "run_id": "second", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": roots[4]},
+            {"seq": 8, "type": "tool_started", "run_id": "second", "backend": "cursor",
+             "tool": {"id": "call-b", "name": "task", "input": {"description": "Continue", "resume": "agent-resumed"}}},
+            {"seq": 9, "type": "tool_finished", "run_id": "second", "backend": "cursor", "tool_id": "call-b", "exit_code": 0, "output": "ok"},
+            {"seq": 10, "type": "turn_finished", "run_id": "second", "backend": "cursor", "exit_code": 0},
+        ]
+        server.events_path("chat").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        sess["latest_event_seq"] = 10
+
+        result = await server.rewind_session("chat", self.request("second"))
+        self.assertEqual(result["provider_rewind"], "cursor_fork")
+        copy_parent_id = sess["cursor_session_id"]
+        copy_sub_id = sess["cursor_interrupted_subagents"][0]["agent_id"]
+
+        # Copied store must be rewound to t1_root (forgetting deleted T2!).
+        with sqlite3.connect(bucket / copy_sub_id / "store.db") as db:
+            meta = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+        self.assertEqual(meta["latestRootBlobId"], t1_root)
+        # Copied transcript must contain ONLY Run 0 (alpha.txt), NOT deleted T2's Run 1 (beta.txt).
+        copied_tx = (
+            cursor_history.data_root(real_cwd) / "projects" / cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / copy_parent_id / "subagents" / f"{copy_sub_id}.jsonl"
+        )
+        copied_text = copied_tx.read_text(encoding="utf-8")
+        self.assertIn("alpha.txt", copied_text)
+        self.assertNotIn("beta.txt", copied_text)
+        progress = cursor_history.subagent_progress_summary(copy_sub_id, str(self.cwd))
+        self.assertEqual(progress["completed_steps"], ["Read: alpha.txt"])
+
     async def test_cursor_fork_rolls_back_copied_subagents_when_truncation_fails(self) -> None:
         roots = self.conversation("Earlier question", "Second question")
         sess = self.cursor_chat()
@@ -908,14 +1021,91 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         sess["latest_event_seq"] = 7
         self._create_subagent_store("agent-orig", "call-a")
         stores_before = self.stores()
+        real_cwd = str(Path(self.cwd).resolve())
+        transcripts_root = (
+            cursor_history.data_root(real_cwd) / "projects" / cursor_history.project_slug(real_cwd) / "agent-transcripts"
+        )
+        tx_dirs_before = {p.name for p in transcripts_root.iterdir()} if transcripts_root.exists() else set()
 
         with patch.object(server, "truncate_session_events_sync", side_effect=OSError("disk full")), \
                 self.assertRaises(OSError):
             await server.rewind_session("chat", self.request("second"))
 
         self.assertEqual(self.stores(), stores_before)
+        tx_dirs_after = {p.name for p in transcripts_root.iterdir()} if transcripts_root.exists() else set()
+        self.assertEqual(tx_dirs_after, tx_dirs_before)
         self.assertEqual(sess["cursor_session_id"], "native-cursor")
         self.assertNotIn("cursor_subagent_aliases", sess)
+
+    async def test_copy_subagent_rollback_on_mid_copyfile_failure_and_locked_store_timeout(self) -> None:
+        """S7 + S8 + S10: mid-copy failure leaves zero files/dirs; locked store times out and never fails rewind."""
+        import shutil as _shutil
+        import sqlite3
+        import time as _time
+
+        roots = self.conversation("Earlier question", "Second question")
+        sess = self.cursor_chat()
+        store_dir, _ = self._create_subagent_store("agent-orig", "call-a")
+        real_cwd = str(Path(self.cwd).resolve())
+        transcripts_root = (
+            cursor_history.data_root(real_cwd) / "projects" / cursor_history.project_slug(real_cwd) / "agent-transcripts"
+        )
+        tx_dirs_before = {p.name for p in transcripts_root.iterdir()} if transcripts_root.exists() else set()
+
+        # S7: Fail mid-shutil.copyfile after creating partial destination file.
+        def failing_copyfile(src, dst, *args, **kwargs):
+            Path(dst).write_bytes(b"partial-jsonl")
+            raise OSError("ENOSPC")
+
+        with patch.object(cursor_history.shutil, "copyfile", side_effect=failing_copyfile), \
+                self.assertRaises(OSError):
+            cursor_history.copy_subagent_session("agent-orig", "copy-sub-fail", "copy-parent-fail", str(self.cwd))
+
+        self.assertFalse((store_dir.parent / "copy-sub-fail").exists())
+        tx_dirs_after = {p.name for p in transcripts_root.iterdir()} if transcripts_root.exists() else set()
+        self.assertEqual(tx_dirs_after, tx_dirs_before)
+
+        # S10 + S8: Exclusive lock on sub-agent store.db aborts copy_subagent_session within timeout and rewind still succeeds.
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "first", "backend": "cursor", "prompt": "Earlier question"},
+            {"seq": 2, "type": "process_started", "run_id": "first", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": ""},
+            {"seq": 3, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-a", "name": "task", "input": {"description": "Scan the server"}}},
+            {"seq": 4, "type": "turn_stopped", "run_id": "first", "backend": "cursor"},
+            {"seq": 5, "type": "turn_started", "run_id": "second", "backend": "cursor", "prompt": "Second question"},
+            {"seq": 6, "type": "process_started", "run_id": "second", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": roots[4]},
+            {"seq": 7, "type": "turn_finished", "run_id": "second", "backend": "cursor", "exit_code": 0},
+        ]
+        server.events_path("chat").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        sess["latest_event_seq"] = 7
+
+        locker = sqlite3.connect(store_dir / "store.db")
+        try:
+            locker.execute("BEGIN EXCLUSIVE")
+            locker.execute("UPDATE meta SET value = value WHERE key = '0'")
+            t0 = _time.monotonic()
+            with self.assertRaises(TimeoutError):
+                cursor_history.copy_subagent_session(
+                    "agent-orig", "copy-sub-locked", "copy-parent-locked", str(self.cwd), timeout_seconds=0.3,
+                )
+            self.assertLess(_time.monotonic() - t0, 3.0)
+            self.assertFalse((store_dir.parent / "copy-sub-locked").exists())
+
+            # Rewind must still succeed gracefully even when sub-agent copy times out (S8 + S10).
+            with patch.object(cursor_history, "SQLITE_BACKUP_TIMEOUT_SECONDS", 0.3):
+                # Re-point default on copy_subagent_session via wrapper so timeout is fast in test.
+                orig_copy_sub = cursor_history.copy_subagent_session
+                with patch.object(
+                    cursor_history,
+                    "copy_subagent_session",
+                    side_effect=lambda *a, **kw: orig_copy_sub(*a, **{**kw, "timeout_seconds": 0.3}),
+                ):
+                    result = await server.rewind_session("chat", self.request("second"))
+            self.assertEqual(result["provider_rewind"], "cursor_fork")
+            self.assertNotIn("cursor_interrupted_subagents", sess)
+        finally:
+            locker.rollback()
+            locker.close()
 
     async def test_a_standalone_run_does_not_decide_the_cursor_conversation(self) -> None:
         # A standalone run starts the CLI in a session of its own: the chat's store holds nothing of it.
