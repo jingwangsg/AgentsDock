@@ -710,6 +710,23 @@ describe('subagentsFromEvents', () => {
       expect(subagentsFromEvents(events.slice(1), 'claude')).toEqual([])
     })
 
+    it('stops a background sub-agent at a turn_finished that reports a Stop, with or without a server state', () => {
+      // A Claude background agent outlives a turn; a Cursor one runs inside the turn's CLI process.
+      const events = [
+        event(1, 'turn_started', { backend: 'cursor' }),
+        task(2, 'call-a', 'Scan in the background'), task(3, 'call-b', 'Scan with a state'),
+        returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":true}'),
+        returned(5, 'call-b', 0, '{"conversationSteps":[],"isBackground":true}'),
+        state(5, 'call-b', 'running', { subagent_name: 'Scan with a state', subagent_activity: 'Read: server/routes.py' })
+      ]
+      const running = subagentsFromEvents(events, 'cursor')
+      expect(running.map(agent => [agent.backend, agent.status])).toEqual([['cursor', 'running'], ['cursor', 'running']])
+      expect(running.find(agent => agent.id === 'call-a')?.background).toBe(true)
+      for (const stop of [event(6, 'turn_finished', { backend: 'cursor', exit_code: 143, stopped: true }), event(6, 'turn_stopped')]) {
+        expect(statuses([...events, stop])).toEqual({ 'Scan in the background': 'stopped', 'Scan with a state': 'stopped' })
+      }
+    })
+
     it('takes the steps and the answer from the server state and applies a chat event that is newer than it', () => {
       const running = state(2, 'call-a', 'running', {
         subagent_name: 'Scan the server', subagent_activity: 'Read: server/routes.py', subagent_provider_ref: 'agent-a',

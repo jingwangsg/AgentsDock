@@ -1625,8 +1625,14 @@ time at the read that found it. A record's `seq` is the seq of the chat event
 that last changed it; steps read from the transcript change `subagent_activity`
 and `subagent_log` at an unchanged `seq`. Without a readable store (another
 home directory, a removed store) the record keeps its name, state and times.
-The fold is cached per chat and re-reads only appended events and transcript
-rows; no event is written.
+A record is created at the first `tool_started` of a call; a repeated one (the
+CLI repeats a call's start after a reconnect, and a retried turn records it
+again) leaves the record as it is. The transcript of a sub-agent that has
+ended is read until one read that began after its end reached the end of the
+file, so a store the CLI wrote late, or a read that failed, is picked up by
+the next request. The fold is cached per chat, lists a working directory's
+stores once per request, and re-reads only appended events and transcript
+rows, one row at a time; no event is written.
 
 ### Synchronized side conversations
 

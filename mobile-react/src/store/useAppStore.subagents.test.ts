@@ -275,14 +275,31 @@ try {
   assert.equal(polls().length, 0)
   liveB(cursorEvent(13, 'tool_started', { tool_id: 'call-a', tool: { id: 'call-a', name: 'task', input: { description: 'Scan the server' } } }))
   assert.equal(polls().length, 1, 'a Cursor task tool starts the poll')
-  subagentRecords = [cursorState(13, 'running', 'Starting Scan the server')]
+  const starting = { subagent_kind: 'agent', subagent_log: [{ ts: timestamp, text: 'Starting Scan the server' }] }
+  subagentRecords = [cursorState(13, 'running', 'Starting Scan the server', starting)]
   polls()[0].tick()
   await flush()
-  subagentRecords = [cursorState(13, 'running', 'Read: server/routes.py')]
+  // The CLI has created the sub-agent's store: its type and id are known, at the same seq and with the same activity.
+  subagentRecords = [cursorState(13, 'running', 'Starting Scan the server', { ...starting, subagent_kind: 'generalPurpose', subagent_provider_ref: 'agent-a' })]
   polls()[0].tick()
   await flush()
   let cursorSlice = useAppStore.getState().subagentsBySession[sessionB.id]
+  assert.equal(cursorSlice?.['call-a']?.subagent_kind, 'generalPurpose', 'a type learned at the same seq replaces the placeholder')
+  assert.equal(cursorSlice?.['call-a']?.subagent_provider_ref, 'agent-a')
+  const read = { ts: timestamp, text: 'Read: server/routes.py' }
+  subagentRecords = [cursorState(13, 'running', 'Read: server/routes.py', { subagent_kind: 'generalPurpose', subagent_log: [read] })]
+  polls()[0].tick()
+  await flush()
+  cursorSlice = useAppStore.getState().subagentsBySession[sessionB.id]
   assert.equal(cursorSlice?.['call-a']?.subagent_activity, 'Read: server/routes.py', 'a step at the same seq replaces the earlier one')
+  // The same step again: the activity text is unchanged, the log is longer.
+  subagentRecords = [cursorState(13, 'running', 'Read: server/routes.py', { subagent_kind: 'generalPurpose', subagent_log: [read, { ...read, ts: '2026-09-28T12:00:05.000Z' }] })]
+  polls()[0].tick()
+  await flush()
+  cursorSlice = useAppStore.getState().subagentsBySession[sessionB.id]
+  assert.equal(cursorSlice?.['call-a']?.subagent_log?.length, 2, 'a longer log with the same activity replaces the record')
+  // An equal record, as new objects (another sub-agent's change resends the whole snapshot), writes nothing.
+  subagentRecords = [structuredClone(cursorSlice!['call-a'])]
   polls()[0].tick()
   await flush()
   assert.equal(useAppStore.getState().subagentsBySession[sessionB.id], cursorSlice, 'the same record again leaves the slice reference untouched')

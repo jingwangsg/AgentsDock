@@ -5295,9 +5295,10 @@ function withSubagentStates(
     const id = event.subagent_id
     if (!id || event.type !== 'subagent_state') continue
     const existing = (next ?? current)[id]
-    // At an equal seq another activity is newer: a Cursor sub-agent's steps come from the CLI's transcript, between
-    // the chat's own events.
-    if (existing && (existing.seq > event.seq || existing.seq === event.seq && existing.subagent_activity === event.subagent_activity)) continue
+    // A Cursor record that differs at an equal seq is newer: the sub-agent's type, id, steps and answer come from
+    // the CLI's store, between the chat's own events. The desktop's cache replaces such a row the same way.
+    if (existing && (existing.seq > event.seq || existing.seq === event.seq
+      && (event.backend !== 'cursor' || JSON.stringify(existing) === JSON.stringify(event)))) continue
     next ??= { ...current }
     next[id] = event
   }
