@@ -129,6 +129,12 @@ class ImportedOwnContentReadPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((copied[6]["prompt"], copied[6].get("provider_history_repair")), ("", "source_proven_import"))
         self.assertEqual((copied[9]["text"], copied[9].get("metadata_only")), ("", True))
         self.assertEqual((copied[10]["text"], copied[10].get("metadata_only")), (UNSEEN, None))
+        # A cloned metadata-only batch terminal in the child fork must never become a search hit.
+        self.assertTrue(copied[7].get("metadata_only"))
+        self.assertIsNone(agent_server.history_search_event_record(
+            {"type": "turn_finished", "session_id": "child-chat", **copied[7]},
+            expected_session_id="child-chat",
+        ))
 
     def test_search_and_client_egress_leave_out_hidden_rows(self):
         agent_server.prepare_claude_history_metadata_repair(PARENT)

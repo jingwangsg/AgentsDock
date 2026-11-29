@@ -1191,7 +1191,9 @@ def _append_only_records(path: Path, identity: tuple[int, int], start: int, end:
 
 
 def _prove_imported_own_content(session_id: str, provider_id: str, events: Path, root: Path,
-                                normalize_user: Callable[[dict], str | None]) -> tuple[frozenset, frozenset, frozenset]:
+                                normalize_user: Callable[[dict], str | None],
+                                normalize_full_user: Callable[[dict], str | None] | None = None,
+                                ) -> tuple[frozenset, frozenset, frozenset]:
     """Old imported copies of this chat's own content: (prompt targets, reply targets, batch companions).
 
     Two classes. An imported prompt whose hash and source timestamp match one completed native turn of
@@ -1227,6 +1229,7 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
             elif kind == "provider_session":
                 native_owners.setdefault(run, []).append(event)
             elif (kind in ("assistant_text", "reasoning_summary")
+                    and not event.get("parent_tool_use_id")
                     and (event.get("phase") in ("commentary", "final_answer")
                          or (kind == "assistant_text" and event.get("phase") is None))
                     and isinstance(event.get("provider_message_id"), str)
@@ -1252,14 +1255,29 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
                 and _timestamp(identity[2]) is not None
                 and event.get("provider_user_authored") is not True and not any(event.get(field) for field in typed)):
             # Each native hash is compared in its own form: a mailbox wake records the raw hash of its
-            # input (provider_input_sha256), a turn since provider_input_text_sha256 the normalized one.
-            prompts.append((target, identity, _dedup_key(event["prompt"])))
+            # input (provider_input_sha256), a turn since provider_input_text_sha256 the normalized one
+            # (or source_text_sha256 when a long imported prompt was trimmed for display).
+            source_hash = event.get("source_text_sha256")
+            prompts.append((target, identity, source_hash if isinstance(source_hash, str) and _DIGEST.fullmatch(source_hash)
+                            else _dedup_key(event["prompt"])))
         elif kind == "assistant_text" and (target := _assistant_target(event)) is not None:
             source = event.get("source_text_sha256")
             replies.append((target, source if isinstance(source, str) and _DIGEST.fullmatch(source)
                             else _dedup_key(event["text"]), event.get("phase")))
         if len(markers) + len(prompts) + len(replies) > MAX_TARGETS:
             raise _Unproven()
+
+    def in_window(ts: float, start_time: float, end_time: float, end_whole_second: bool) -> bool:
+        # turn_finished carries whole seconds while Claude transcripts carry milliseconds; a final
+        # reply or sub-second turn written in the same second as turn_finished belongs to that run.
+        return start_time <= ts < end_time + 1.0 if end_whole_second else start_time <= ts <= end_time
+
+    native_start_times = {
+        ts
+        for run_starts in native_starts.values()
+        for start in run_starts
+        if (ts := _timestamp(start.get("ts"))) is not None
+    }
     completed_runs = {}
     for run, run_starts in native_starts.items():
         run_ends = native_ends.get(run, ())
@@ -1271,7 +1289,8 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
         run_owners = native_owners.get(run, ())
         provider_ids = {row.get("provider_session_id") for row in (start, end, *run_owners)
                         if row.get("provider_session_id") not in (None, "")}
-        start_time, end_time = _timestamp(start.get("ts")), _timestamp(end.get("ts"))
+        end_ts = end.get("ts")
+        start_time, end_time = _timestamp(start.get("ts")), _timestamp(end_ts)
         if (provider_ids != {provider_id}
                 or start_time is None or end_time is None or start_time > end_time
                 or type(start.get("seq")) is not int or type(end.get("seq")) is not int
@@ -1279,24 +1298,32 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
                 or any(type(row.get("seq")) is not int or not start["seq"] <= row["seq"] <= end["seq"]
                        for row in run_owners)):
             continue
+        end_whole_second = isinstance(end_ts, str) and "." not in end_ts
+        # A multi-second run whose whole-second turn_finished coincides with the next turn's
+        # turn_started must not spill its prompt window into the next turn's start second;
+        # sub-second runs (start_time == end_time) and replies (uniquely bound by uuid) keep
+        # the full final second.
+        prompt_end_whole_second = end_whole_second and (
+            start_time == end_time or end_time not in native_start_times
+        )
         succeeded = end.get("exit_code") == 0 and end.get("stopped") is not True
-        completed_runs[run] = (start, end, start_time, end_time, succeeded)
+        completed_runs[run] = (start, end, start_time, end_time, end_whole_second, prompt_end_whole_second, succeeded)
     raw_prompt_runs, norm_prompt_runs = {}, {}
-    for run, (start, _end, start_time, end_time, succeeded) in completed_runs.items():
+    for run, (start, _end, start_time, end_time, _end_whole_second, prompt_end_whole_second, succeeded) in completed_runs.items():
         if start.get("purpose") == "chat_mailbox_wake":
             # Like _MailboxWakeInputs, a mailbox wake's generated input stays internal even if the
             # wake run stopped or failed; completion bounds ownership, not success.
             wake = _mailbox_wake_identity(start)
             if wake is None:
                 continue
-            raw_prompt_runs.setdefault(wake[2], []).append((run, start_time, end_time))
+            raw_prompt_runs.setdefault(wake[2], []).append((run, start_time, end_time, prompt_end_whole_second))
             text_hash = start.get("provider_input_text_sha256")
             if isinstance(text_hash, str) and _DIGEST.fullmatch(text_hash):
-                norm_prompt_runs.setdefault(text_hash, []).append((run, start_time, end_time))
+                norm_prompt_runs.setdefault(text_hash, []).append((run, start_time, end_time, prompt_end_whole_second))
         elif succeeded:
             text_hash = start.get("provider_input_text_sha256")
             if isinstance(text_hash, str) and _DIGEST.fullmatch(text_hash):
-                norm_prompt_runs.setdefault(text_hash, []).append((run, start_time, end_time))
+                norm_prompt_runs.setdefault(text_hash, []).append((run, start_time, end_time, prompt_end_whole_second))
     shown = {}
     for run, event, dedup_key in native_replies:
         mid = event["provider_message_id"]
@@ -1305,17 +1332,17 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
         info = completed_runs.get(run)
         if info is None:
             continue
-        start, end, start_time, end_time, succeeded = info
+        start, end, start_time, end_time, end_whole_second, _prompt_end_whole_second, succeeded = info
         if not succeeded or event.get("provider_session_id") not in (None, "", provider_id):
             continue
         if (event.get("phase") is None
                 and (not isinstance(end.get("result_text"), str) or _dedup_key(end["result_text"]) != dedup_key)):
             continue
         native_time = _timestamp(event.get("ts"))
-        if (native_time is None or not start_time <= native_time <= end_time
+        if (native_time is None or not in_window(native_time, start_time, end_time, end_whole_second)
                 or type(event.get("seq")) is not int or not start["seq"] < event["seq"] < end["seq"]):
             continue
-        shown[mid] = (run, event, dedup_key, start_time, end_time)
+        shown[mid] = (run, event, dedup_key, start_time, end_time, end_whole_second)
     batches = {}
     for run, found in markers.items():
         ends = terminals.get(run, [])
@@ -1353,8 +1380,8 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
         matched_runs = {
             native_run
             for runs in (raw_prompt_runs.get(raw_key, ()), norm_prompt_runs.get(text_key, ()))
-            for native_run, start_time, end_time in runs
-            if start_time <= source_time <= end_time
+            for native_run, start_time, end_time, end_whole_second in runs
+            if in_window(source_time, start_time, end_time, end_whole_second)
         }
         if len(matched_runs) != 1:
             continue
@@ -1364,7 +1391,8 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
         if text_key:
             watched_norm.add(text_key)
         watched_prompt_runs.add(native_run)
-        wanted.setdefault(batch_run, {}).setdefault(identity[0], []).append(("user", target, identity, raw_key, native_run))
+        wanted.setdefault(batch_run, {}).setdefault(identity[0], []).append(
+            ("user", target, identity, (raw_key, text_key), native_run))
     for target, text_key, imported_phase in replies:
         _kind, seq, batch_run, _digest, identity = target
         batch = batches.get(batch_run)
@@ -1374,11 +1402,11 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
         native_match = shown.get(identity[0])
         if native_match is None:
             continue
-        _native_run, native_event, native_dedup_key, start_time, end_time = native_match
+        _native_run, native_event, native_dedup_key, start_time, end_time, end_whole_second = native_match
         expected_phase = native_event.get("phase") or "final_answer"
         source_time = _timestamp(identity[2])
         if (text_key != native_dedup_key or imported_phase not in (None, expected_phase)
-                or source_time is None or not start_time <= source_time <= end_time):
+                or source_time is None or not in_window(source_time, start_time, end_time, end_whole_second)):
             continue
         reply_uuid_claims[identity[0]] = reply_uuid_claims.get(identity[0], 0) + 1
         wanted.setdefault(batch_run, {}).setdefault(identity[0], []).append(("assistant", target, identity, text_key, None))
@@ -1415,19 +1443,21 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
                         "isMeta", "isCompactSummary", "isSidechain", "provider_user_authored"))
                     and not any(record.get(field) for field in typed)):
                 text = normalize_user(record)
-                if isinstance(text, str) and text and len(text) <= MAX_LINE_BYTES:
-                    rk, nk = _text_key(text), _dedup_key(text)
-                    if rk in watched_raw or nk in watched_norm:
-                        rt = _timestamp(record.get("timestamp"))
-                        if rt is not None:
-                            matched_source_runs = {
-                                nrun
-                                for runs in (raw_prompt_runs.get(rk, ()), norm_prompt_runs.get(nk, ()))
-                                for nrun, st, et in runs
-                                if nrun in watched_prompt_runs and st <= rt <= et
-                            }
-                            for nrun in matched_source_runs:
-                                source_hits_per_prompt_run[nrun] = source_hits_per_prompt_run.get(nrun, 0) + 1
+                full_text = normalize_full_user(record) if normalize_full_user is not None else text
+                rk = _text_key(text) if isinstance(text, str) and text and len(text) <= MAX_LINE_BYTES else ""
+                nks = {_dedup_key(t) for t in (text, full_text)
+                       if isinstance(t, str) and t and len(t) <= MAX_LINE_BYTES} - {""}
+                if rk in watched_raw or not nks.isdisjoint(watched_norm):
+                    rt = _timestamp(record.get("timestamp"))
+                    if rt is not None:
+                        matched_source_runs = {
+                            nrun
+                            for runs in (raw_prompt_runs.get(rk, ()), *(norm_prompt_runs.get(nk, ()) for nk in nks))
+                            for nrun, st, et, ews in runs
+                            if nrun in watched_prompt_runs and in_window(rt, st, et, ews)
+                        }
+                        for nrun in matched_source_runs:
+                            source_hits_per_prompt_run[nrun] = source_hits_per_prompt_run.get(nrun, 0) + 1
         if last != end:
             raise _Unproven()
         found_by_batch[run] = found
@@ -1451,8 +1481,14 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
                             or prompt_run_claims.get(native_run) != 1
                             or source_hits_per_prompt_run.get(native_run) != 1):
                         continue
+                    raw_key, text_key = key
                     text = normalize_user(record)
-                    if not isinstance(text, str) or _text_key(text) != key:
+                    if not isinstance(text, str) or _text_key(text) != raw_key:
+                        continue
+                    full_text = normalize_full_user(record) if normalize_full_user is not None else text
+                    nks = {_dedup_key(t) for t in (text, full_text)
+                           if isinstance(t, str) and t and len(t) <= MAX_LINE_BYTES} - {""}
+                    if text_key and text_key not in nks:
                         continue
                     targets.add(target)
                 else:
@@ -1854,7 +1890,8 @@ class ClaudeMetadataRepairCache:
                 # Reads the event log and only the transcript's checkpoint ranges, so it also applies where
                 # the proofs above gave up on a large file.
                 prompts, replies, companions = _prove_imported_own_content(
-                    session_id, provider_id, events, root, normalize_user)
+                    session_id, provider_id, events, root, normalize_user,
+                    normalize_full_user=normalize_full_user)
                 proof = replace(proof, targets=proof.targets | prompts,
                                 assistant_replays=proof.assistant_replays | replies,
                                 companions=proof.companions | companions)

@@ -2821,6 +2821,43 @@ class OwnTurnHistorySyncTests(unittest.IsolatedAsyncioTestCase):
                   {"type": "turn_started", "run_id": "run-3", "prompt": "follow up"}])
         self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
 
+    async def test_outside_message_sharing_text_with_later_own_turn_does_not_skip_recorded_wake(self) -> None:
+        # Both with a reply barrier after wake1 and when wake1 has no reply, an external "ok" before wake1
+        # must not skip wake1 even when a trailing unrecorded wake2 shares wake1's text.
+        for wake1_has_reply in (True, False):
+            with self.subTest(wake1_has_reply=wake1_has_reply):
+                await self.asyncSetUp()
+                await self.opened_after_a_first_turn()
+                self.add([claude_record("user", "ok", "x-1"), claude_record("assistant", "Sure", "x-2")], [])
+                if wake1_has_reply:
+                    self.add(*self.wake_run("run-wake-1", "Checked mail", "a-1"))
+                else:
+                    self.add([claude_record("user", agent_server.CHAT_MAILBOX_WAKE_PROMPT, "w-1")],
+                             [mailbox_wake("run-wake-1")])
+                self.add([claude_record("user", "ok", "u-2"), claude_record("assistant", "Handled ok", "a-2")],
+                         [{"type": "turn_started", "run_id": "run-2", "prompt": "ok"},
+                          {"type": "assistant_text", "run_id": "run-2", "backend": "claude",
+                           "provider_message_id": record_id("a-2"), "text": "Handled ok"}])
+                self.add([], [mailbox_wake("run-wake-2")])
+                await self.sync()
+                self.assertEqual(self.imported(), [("turn_started", "ok"), ("assistant_text", "Sure")])
+
+    def test_outside_exchange_with_thousands_of_wake_credits_stays_fast(self) -> None:
+        # Exact LCS lookahead must avoid O(M^2 * C) scans even when thousands of repeated wake credits
+        # follow an unmatched external exchange.
+        wake_text = agent_server.CHAT_MAILBOX_WAKE_PROMPT
+        events = []
+        seq = 10
+        for idx in range(5000):
+            seq += 1
+            events.append({"seq": seq, "type": "turn_started", "prompt": wake_text})
+        items = [user("Typed outside"), assistant("Outside answer")] + [user(wake_text) for _ in range(200)]
+        with patch.object(agent_server, "history_timeline_message_keys", side_effect=fake_history_timeline_scan(events)):
+            fresh, _consumed = agent_server.reconcile_cursor_history_items(
+                "chat-scale", items, timeline_after_seq=10, timeline_through_seq=seq,
+            )
+        self.assertEqual(fresh, [user("Typed outside"), assistant("Outside answer")])
+
 
 class TurnStartSentTextHashTests(unittest.IsolatedAsyncioTestCase):
     """The sent-text hash a turn records is the hash of what the transcript reader returns for its record."""

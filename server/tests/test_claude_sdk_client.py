@@ -2364,6 +2364,28 @@ class ClaudeSDKSupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.inflight_tasks("chat-bg-listed-stop"),
                          [("resumed-stop", "local_agent", "Review")])
 
+        # release_awaiting_run also keeps the connection and adopted task alive with a running receipt.
+        rel_handle = await self.manager.start_run(
+            "chat-bg-listed-release", "Work", run_id="rel-run", options={}, configuration_key="same",
+        )
+        rel_client = self.factory.clients[-1]
+        await rel_client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "resumed-rel", "task_type": "local_agent", "description": "Review", "status": "running"},
+        ]})
+        await rel_client.emit({"type": "result", "is_error": False, "result": "waiting"})
+        for _ in range(50):
+            if rel_handle.awaiting_background_tasks:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(await self.manager.release_awaiting_run("chat-bg-listed-release", run_id="rel-run"))
+        await asyncio.wait_for(rel_handle.wait_result(), 5)
+        self.assertFalse(rel_client.disconnected)
+        self.assertTrue(rel_handle.background_tasks_kept)
+        self.assertEqual([(item["task_id"], item["task_type"], item["status"]) for item in rel_handle.background_task_receipts],
+                         [("resumed-rel", "local_agent", "running")])
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-listed-release"),
+                         [("resumed-rel", "local_agent", "Review")])
+
     async def test_awaiting_wake_grace_rearms_when_a_later_listed_task_is_dropped(self) -> None:
         # Task A dropped -> grace armed -> task B listed -> first grace expires while B runs -> task B dropped ->
         # grace must re-arm so the run still ends instead of hanging open.

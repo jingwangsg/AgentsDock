@@ -376,6 +376,86 @@ class ImportedOwnContentRepairTests(unittest.TestCase):
                     self.prepare()
                 self.assertEqual(self.hidden(), hidden)
 
+    def test_whole_second_turn_finished_covers_subsecond_final_reply_and_subsecond_wake(self):
+        # agent_server.now_iso() truncates turn_finished timestamps to whole seconds while Claude transcripts
+        # carry milliseconds: a final reply or sub-second wake written in that same second still belongs to
+        # the run, while a record in the next second (or past a fractional end timestamp) stays visible.
+        self.reply_end["ts"] = "2026-11-29T15:35:40Z"
+        self.wake1_start["ts"] = "2026-11-29T12:01:55Z"
+        self.wake1_end["ts"] = "2026-11-29T12:01:55Z"
+        self.write()
+        self.prepare()
+        self.assertEqual(self.hidden(), ALL)
+
+        # A second source wake in that same final second still invalidates unique-match proof.
+        with self.subTest("second wake in same final second stays visible"):
+            self.setUp()
+            self.wake1_start["ts"] = "2026-11-29T12:01:55Z"
+            self.wake1_end["ts"] = "2026-11-29T12:01:55Z"
+            self.batches["import_one"].append(source_record("user", "wake-one-dup", WAKE, "2026-11-29T12:01:55.800Z"))
+            self.write()
+            self.prepare()
+            self.assertEqual(self.hidden(), {12, 21, 23})
+
+        # Back-to-back wake runs sharing a whole-second boundary (wake1 finishes in the same second
+        # wake2 starts) must not collide and knock out either wake.
+        with self.subTest("back-to-back wakes sharing whole-second boundary both hide"):
+            self.setUp()
+            self.wake1_start["ts"] = "2026-11-29T12:01:54Z"
+            self.wake1_end["ts"] = "2026-11-29T12:02:00Z"
+            self.wake2_start["ts"] = "2026-11-29T12:02:00Z"
+            self.wake2_end["ts"] = "2026-11-29T12:02:10Z"
+            self.batches["import_two"][2] = source_record("user", "wake-two", WAKE, "2026-11-29T12:02:00.762Z")
+            self.wake_two = imported_row(23, "import_two", "turn_started", WAKE, self.batches["import_two"][2])
+            self.write()
+            self.prepare()
+            self.assertEqual(self.hidden(), ALL)
+
+        # Next second (.000Z) or past a fractional end timestamp must stay visible.
+        for name, end_ts in (
+            ("next whole second", "2026-11-29T15:35:39Z"),
+            ("past fractional end timestamp", "2026-11-29T15:35:40.500Z"),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                self.reply_end["ts"] = end_ts
+                self.write()
+                self.prepare()
+                self.assertEqual(self.hidden(), {10, 11, 12, 13, 23})
+
+    def test_trimmed_long_imported_prompt_matches_provider_input_text_sha256_only_on_full_text(self):
+        full_sent = "[AgentsDock delivery kind=reply leg=1/1 origin=route]\n" + ("word " * 3000) + "ending-alpha"
+        trimmed = full_sent[:12000] + "\n\n[import trimmed]"
+        full_sha = hashlib.sha256(" ".join(full_sent.split()).encode()).hexdigest()
+
+        def norm_trimmed(record):
+            text = normalize(record)
+            return trimmed if text and len(text) > 12000 else text
+
+        self.batches["import_one"][1] = source_record("user", "delivery", full_sent, "2026-11-29T12:05:00.100Z")
+        self.delivery_start["provider_input_text_sha256"] = full_sha
+        self.delivery = {
+            **imported_row(12, "import_one", "turn_started", trimmed, self.batches["import_one"][1]),
+            "source_text_sha256": full_sha,
+        }
+        self.write()
+        self.cache.prepare(CHAT, PROVIDER, self.events, self.root, norm_trimmed, normalize_full_user=normalize)
+        self.assertEqual(self.hidden(), ALL)
+
+        # Same 12,000-char prefix with a different untrimmed suffix must stay visible.
+        self.cache = repair.ClaudeMetadataRepairCache()
+        other_sent = full_sent[:-len("ending-alpha")] + "ending-beta"
+        self.batches["import_one"][1] = source_record("user", "delivery", other_sent, "2026-11-29T12:05:00.100Z")
+        self.write()
+        self.cache.prepare(CHAT, PROVIDER, self.events, self.root, norm_trimmed, normalize_full_user=normalize)
+        self.assertEqual(self.hidden(), {11, 21, 23})
+
+    def test_subagent_reasoning_summary_is_not_treated_as_a_shown_main_timeline_reply(self):
+        self.reply_native["parent_tool_use_id"] = "toolu_subagent_1"
+        self.write()
+        self.prepare()
+        self.assertEqual(self.hidden(), {10, 11, 12, 13, 23})
+
     def test_removing_the_repair_restores_the_display_and_no_data_changes(self):
         def state():
             return [(path.read_bytes(), path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_ino)
