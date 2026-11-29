@@ -433,4 +433,100 @@ for (const [terminalType, patch] of [
   assert.equal(agents[0].status, 'completed')
 }
 
+// Cursor task sub-agents
+{
+  const task = (seq: number, id: string, description: string): Event => event(seq, 'tool_started', {
+    tool: { id, name: 'task', input: { description, prompt: 'Scan it.', subagentType: { unspecified: {} } } },
+  })
+  const returned = (seq: number, id: string, exitCode: number | null, output = '{"conversationSteps":[],"isBackground":false}'): Event => (
+    event(seq, 'tool_finished', { tool_id: id, tool: { id, name: 'task' }, exit_code: exitCode, output })
+  )
+  const state = (seq: number, id: string, status: string, patch: Partial<Event> = {}): Event => event(seq, 'subagent_state', {
+    id: `subagent:chat-1:run-1:${id}`, backend: 'cursor', subagent_id: id, subagent_tool_id: id,
+    subagent_status: status, subagent_kind: 'generalPurpose', ...patch,
+  })
+  const statuses = (events: Event[]) => Object.fromEntries(
+    subagentsFromEvents(events, 'cursor').map(agent => [subagentDisplayName(agent), agent.status]),
+  )
+
+  // shows each task call as a sub-agent from the tool events alone, as an older server leaves them
+  const events = [
+    event(1, 'turn_started', { backend: 'cursor' }),
+    task(2, 'call-a', 'Scan the server'), task(3, 'call-b', 'Scan the clients'), task(4, 'call-c', 'Scan the docs'),
+    task(5, 'call-d', 'Scan in the background'), task(6, 'call-e', 'Scan the tests'),
+    returned(7, 'call-a', 0), returned(8, 'call-b', 1, 'Cursor tool did not emit a completion event.'),
+    // An intermediate status has no exit code, and a background start returns at once: both still run.
+    returned(9, 'call-c', null, 'Cursor reports that the underlying task is still running.'),
+    returned(10, 'call-d', 0, '{"conversationSteps":[],"agentId":"agent-d","isBackground":true}'),
+    // The server's record of a call that was open when its turn was stopped.
+    returned(11, 'call-e', 1, 'Cursor tool stopped before completion.'),
+  ]
+  assert.deepEqual(
+    subagentsFromEvents(events, 'cursor').map(agent => [agent.backend, agent.runId, agent.kind]),
+    Array(5).fill(['cursor', 'run-1', 'agent']),
+  )
+  assert.deepEqual(statuses(events), {
+    'Scan the server': 'completed', 'Scan the clients': 'failed', 'Scan the docs': 'starting', 'Scan in the background': 'running',
+    'Scan the tests': 'stopped',
+  })
+  matches(subagentsFromEvents(events, 'cursor').find(agent => agent.id === 'call-a'), {
+    startedAt: '2026-07-12T10:00:02Z', updatedAt: '2026-07-12T10:00:07Z', latestActivity: 'Subagent completed',
+  }, 'a returned Cursor task')
+  matches(subagentsFromEvents(events, 'cursor').find(agent => agent.id === 'call-e'), { latestActivity: 'Parent turn stopped' }, 'a call open at Stop')
+  // The sub-agents run inside the turn's CLI process: none outlives the turn, a background one included.
+  matches(statuses([...events, event(12, 'turn_finished', { backend: 'cursor', exit_code: 0 })]),
+    { 'Scan the docs': 'completed', 'Scan in the background': 'completed' }, 'a turn that ended')
+  matches(statuses([...events, event(12, 'turn_finished', { backend: 'cursor', exit_code: 143, stopped: true })]),
+    { 'Scan the server': 'completed', 'Scan the docs': 'stopped', 'Scan in the background': 'stopped' }, 'a turn that was stopped')
+  assert.deepEqual(subagentsFromEvents(events.slice(1), 'claude'), [], 'the same tool in a chat of another backend is not a sub-agent')
+
+  // stops a background sub-agent at a turn_finished that reports a Stop, with or without a server state:
+  // a Claude background agent outlives a turn, a Cursor one runs inside the turn's CLI process
+  {
+    const background = [
+      event(1, 'turn_started', { backend: 'cursor' }),
+      task(2, 'call-a', 'Scan in the background'), task(3, 'call-b', 'Scan with a state'),
+      // The reason alone marks work that was left running; a foreground sub-agent's is ..._UNSPECIFIED.
+      returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":false,"backgroundReason":"SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}'),
+      returned(5, 'call-b', 0, '{"conversationSteps":[],"isBackground":true}'),
+      state(5, 'call-b', 'running', { subagent_name: 'Scan with a state', subagent_activity: 'Read: server/routes.py' }),
+    ]
+    matches(statuses([...background.slice(0, 3), returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":false,"backgroundReason":"SUBAGENT_BACKGROUND_REASON_UNSPECIFIED"}')]),
+      { 'Scan in the background': 'completed' }, 'a foreground sub-agent that returned')
+    const stillRunning = subagentsFromEvents(background, 'cursor')
+    assert.deepEqual(stillRunning.map(agent => [agent.backend, agent.status]), [['cursor', 'running'], ['cursor', 'running']])
+    assert.equal(stillRunning.find(agent => agent.id === 'call-a')?.background, true)
+    for (const stop of [event(6, 'turn_finished', { backend: 'cursor', exit_code: 143, stopped: true }), event(6, 'turn_stopped')]) {
+      assert.deepEqual(statuses([...background, stop]), { 'Scan in the background': 'stopped', 'Scan with a state': 'stopped' })
+    }
+  }
+
+  // takes the steps and the answer from the server state and applies a chat event that is newer than it
+  const running = state(2, 'call-a', 'running', {
+    subagent_name: 'Scan the server', subagent_activity: 'Read: server/routes.py', subagent_provider_ref: 'agent-a',
+    subagent_started_at: '2026-07-12T10:00:02Z',
+    subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Starting Scan the server' }, { ts: '2026-07-12T10:00:04Z', text: 'Read: server/routes.py' }],
+  })
+  const live = [event(1, 'turn_started', { backend: 'cursor' }), task(2, 'call-a', 'Scan the server'), running]
+  const [agent, ...others] = subagentsFromEvents(live, 'cursor')
+  assert.deepEqual(others, [], 'the state and the tool call are one sub-agent')
+  matches(agent, {
+    id: 'call-a', backend: 'cursor', status: 'running', kind: 'generalPurpose', providerRef: 'agent-a', latestActivity: 'Read: server/routes.py',
+  }, 'a running Cursor sub-agent')
+  assert.deepEqual(agent.log.map(entry => entry.text), ['Starting Scan the server', 'Read: server/routes.py'])
+  // The call returned and the turn ended after the last snapshot: the chat's own events end the sub-agent.
+  assert.deepEqual(statuses([...live, returned(5, 'call-a', 0)]), { 'Scan the server': 'completed' })
+  assert.deepEqual(statuses([...live, event(5, 'turn_finished', { backend: 'cursor', stopped: true })]), { 'Scan the server': 'stopped' })
+  // A state as new as the event is the server's reading of that event, in either order of arrival: the receipt of
+  // a background start does not replace the step the state carries.
+  const receipt = returned(5, 'call-a', 0, '{"conversationSteps":[],"isBackground":true}')
+  const stepped = { ...running, seq: 5, subagent_activity: 'Grep: add_api_route' }
+  for (const ordered of [[...live, receipt, stepped], [...live, stepped, receipt]]) {
+    matches(subagentsFromEvents(ordered, 'cursor')[0], { status: 'running', latestActivity: 'Grep: add_api_route' }, 'a state as new as the receipt')
+  }
+  const answered = state(5, 'call-a', 'completed', { subagent_name: 'Scan the server', subagent_activity: 'Subagent completed', subagent_summary: 'Found two routes.' })
+  matches(subagentsFromEvents([...live, answered, returned(5, 'call-a', 0)], 'cursor')[0],
+    { status: 'completed', summary: 'Found two routes.', updatedAt: '2026-07-12T10:00:05Z' }, 'an answered Cursor sub-agent')
+}
+
 console.log('subagent parser regressions passed')

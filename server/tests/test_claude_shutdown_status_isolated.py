@@ -153,12 +153,19 @@ class ClaudeShutdownStatusTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(path=path, options=options):
                     await self.check_case(path, ClaudeSDKSupervisorClosed("supervisor was closed"), shutting_down=True, stopped=False, **options)
 
-    async def test_a_stop_that_released_the_run_keeps_its_task_receipts_running(self):
-        # A stopped run persists its live tasks as tracking_lost unless the handle was
-        # released (Stop ended it through release_awaiting_run; the tasks stay on the connection).
-        for released, tracking_lost in ((True, False), (False, True)):
-            with self.subTest(released=released):
-                env = load_probe("outer", shutting_down=False, handle=SimpleNamespace(released=released),
+    async def test_a_stop_that_leaves_the_tasks_on_the_connection_keeps_their_receipts_running(self):
+        # A stopped run persists its live tasks as tracking_lost unless its handle says the
+        # connection still tracks them (background_tasks_kept). The handles carry what the
+        # supervisor sets: a run Stop ended through release_awaiting_run is released and keeps
+        # its tasks; a run whose turn Stop interrupted keeps them without being released.
+        cases = {
+            "released": (SimpleNamespace(released=True, background_tasks_kept=True), False),
+            "interrupted, tasks kept": (SimpleNamespace(released=False, background_tasks_kept=True), False),
+            "tasks no longer tracked": (SimpleNamespace(released=False, background_tasks_kept=False), True),
+        }
+        for name, (handle, tracking_lost) in cases.items():
+            with self.subTest(name):
+                env = load_probe("outer", shutting_down=False, handle=handle,
                                  stopped_runs={"exact-current-run"})
                 await env["probe"](None)
                 self.assertEqual(env["persist_claude_background_task_receipts"].await_args.kwargs["tracking_lost"], tracking_lost)

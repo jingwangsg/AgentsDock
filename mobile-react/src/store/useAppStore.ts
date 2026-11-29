@@ -5319,7 +5319,10 @@ function withSubagentStates(
     const id = event.subagent_id
     if (!id || event.type !== 'subagent_state') continue
     const existing = (next ?? current)[id]
-    if (existing && existing.seq >= event.seq) continue
+    // A Cursor record that differs at an equal seq is newer: the sub-agent's type, id, steps and answer come from
+    // the CLI's store, between the chat's own events. The desktop's cache replaces such a row the same way.
+    if (existing && (existing.seq > event.seq || existing.seq === event.seq
+      && (event.backend !== 'cursor' || JSON.stringify(existing) === JSON.stringify(event)))) continue
     next ??= { ...current }
     next[id] = event
   }
@@ -5349,7 +5352,7 @@ useAppStore.subscribe((state, previous) => {
   const states = sessionId ? Object.values(state.subagentsBySession[sessionId] ?? {}) : []
   const owner = sessionId ? state.snapshots[sessionId]?.session.backend : undefined
   const liveChild = sessionId
-    ? subagentsFromEvents([...openChatEventsWhileActive(state) ?? [], ...states], owner === 'claude' || owner === 'codex' ? owner : undefined).some(isSubagentActive)
+    ? subagentsFromEvents([...openChatEventsWhileActive(state) ?? [], ...states], owner === 'claude' || owner === 'codex' || owner === 'cursor' ? owner : undefined).some(isSubagentActive)
     : false
   const wanted = sessionId && state.connected && liveChild ? sessionId : null
   // When a turn ends or polling stops, fetch once more: final child statuses arrive after either. The turn-end fetch

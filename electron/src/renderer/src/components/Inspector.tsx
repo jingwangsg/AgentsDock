@@ -160,7 +160,7 @@ function SubagentsSection({ sessionId }: { sessionId: string }) {
     ?? state.sessions.find(session => session.id === sessionId)?.backend
     ?? 'codex'
   ))
-  const agents = useMemo(() => ownerBackend === 'claude' || ownerBackend === 'codex'
+  const agents = useMemo(() => ownerBackend === 'claude' || ownerBackend === 'codex' || ownerBackend === 'cursor'
     ? subagentsFromEvents(events, ownerBackend) : [], [events, ownerBackend, getLocale()])
   const activeAgents = useMemo(() => agents.filter(isSubagentActive), [agents])
   const historicalAgents = useMemo(() => agents.filter(agent => !isSubagentActive(agent)), [agents])

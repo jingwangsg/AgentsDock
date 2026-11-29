@@ -1411,8 +1411,10 @@ print(json.dumps(answers[workflow]))
 
         ca = self.tmp_path / "sky-ca.pem"
         ca.write_text("ca")
+        # `ssh -G` would read the account's own ~/.ssh/config (ssh ignores HOME): no ProxyCommand here.
         with (mock.patch.object(rs, "SKY_CA_BUNDLE", ca),
               mock.patch.object(rs, "write_sky_ssh_entry", mock.AsyncMock()),
+              mock.patch.object(rs, "resolved_proxy_command", mock.AsyncMock(return_value="")),
               mock.patch.object(rs, "isolated_proxy_args", mock.AsyncMock(return_value=["-o", "ProxyCommand=x"])) as isolated):
             route = asyncio.run(rs.ssh_route("oci@sky-cluster"))
             isolated.assert_awaited_once_with("sky-cluster")
@@ -1454,6 +1456,8 @@ with open({str(calls)!r}, "a") as out:
         ca.write_text("ca")
         self.enterContext(mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}))
         self.enterContext(mock.patch.object(rs, "SKY_CA_BUNDLE", ca))
+        # `ssh -G` would read the account's own ~/.ssh/config (ssh ignores HOME): no ProxyCommand here.
+        self.enterContext(mock.patch.object(rs, "resolved_proxy_command", mock.AsyncMock(return_value="")))
         isolated = self.enterContext(mock.patch.object(rs, "isolated_proxy_args", mock.AsyncMock(side_effect=[[], ["-o", "ProxyCommand=x"]])))
 
         route = asyncio.run(rs.ssh_route("oci@new-cluster"))

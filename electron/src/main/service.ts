@@ -4257,6 +4257,9 @@ export class AppService {
       if (JOB_REFRESH_EVENT_TYPES.has(event.type) && !isImportedProviderControlMetadata(event)) void this.refreshJobs(scope)
       if (event.type === 'turn_started' || event.type === 'turn_finished' || event.type === 'turn_stopped') {
         this.syncSubagentPolling(scope, sessionId, lease)
+        // A Cursor sub-agent's steps and answer are in no stream event: the poll that ends with the turn
+        // leaves the last ones unread.
+        if (event.type !== 'turn_started' && event.backend === 'cursor') this.scheduleSubagentSnapshotRefresh(scope, sessionId, lease)
       }
     }, (connected, error) => {
       if (!this.isCurrentTimeline(scope, sessionId, lease)) return
@@ -7312,7 +7315,7 @@ export class AppService {
     lease: number
   ): Promise<void> {
     const session = this.cache.snapshot(scope.namespace, sessionId)?.session
-    if (session?.backend !== 'codex' && session?.backend !== 'claude') return
+    if (session?.backend !== 'codex' && session?.backend !== 'claude' && session?.backend !== 'cursor') return
     const subagents = await this.fetchSubagentSnapshot(scope, sessionId)
     if (!subagents || !this.isCurrentTimeline(scope, sessionId, lease)) return
     const persistable = persistableSubagentSnapshotEvents(subagents, sessionId)
@@ -7343,10 +7346,11 @@ export class AppService {
   }
 
   /**
-   * Children that started before a reconnect (Claude) and server-side
-   * reconciliation (Codex) reach the renderer only through the snapshot
-   * endpoint, so poll it while the open chat's run is live. The projector's
-   * ordering guard keeps a late snapshot from regressing streamed state.
+   * Children that started before a reconnect (Claude), server-side
+   * reconciliation (Codex) and a sub-agent's steps (Cursor) reach the renderer
+   * only through the snapshot endpoint, so poll it while the open chat's run
+   * is live. The projector's ordering guard keeps a late snapshot from
+   * regressing streamed state.
    */
   private syncSubagentPolling(scope: ConnectionScope, sessionId: string, lease: number): void {
     if (!this.sessionRunActive(sessionId)) {
