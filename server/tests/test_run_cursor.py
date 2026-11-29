@@ -2523,8 +2523,9 @@ print({last!r}, flush=True)
             script_body = (
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
+                "stdin_prompt = sys.stdin.read()\n"
                 f"with open({str(calls_path)!r}, 'a', encoding='utf-8') as f:\n"
-                "    f.write(json.dumps({'argv': sys.argv[1:], 'prompt': sys.argv[-1]}) + '\\n')\n"
+                "    f.write(json.dumps({'argv': sys.argv[1:], 'prompt': stdin_prompt}) + '\\n')\n"
                 f"for line in {ev_lines!r}:\n"
                 "    print(line, flush=True)\n"
             )
@@ -2553,6 +2554,7 @@ print({last!r}, flush=True)
         await send_in_fork("cursor-fork-conv-1", "First fork message")
         starts = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
         start = starts[-1]
+        self.assertIn("First fork message", start["prompt"])
         self.assertNotIn("--resume", start["argv"])
         self.assertNotIn("cursor-parent-conv", start["argv"])
         self.assertNotIn("[AgentsDock interrupted sub-agents]", start["prompt"])
@@ -2564,10 +2566,82 @@ print({last!r}, flush=True)
         await send_in_fork("cursor-fork-conv-2", "Edited first fork message")
         starts = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
         start2 = starts[-1]
+        self.assertIn("Edited first fork message", start2["prompt"])
         self.assertNotIn("--resume", start2["argv"])
         self.assertNotIn("cursor-parent-conv", start2["argv"])
         self.assertNotIn("[AgentsDock interrupted sub-agents]", start2["prompt"])
         self.assertEqual(agent_server.STORE.sessions[fork_id].get("cursor_session_id"), "cursor-fork-conv-2")
+
+        # Pin the `is_forked_chat` guard itself (Review 3 #4): an unbound fork whose OWN first turn
+        # (non-`forked` rows) was hard-stopped/killed while a task call was open with a matching
+        # unbound store on disk must STILL never bind by inference — removing `is_forked_chat` in
+        # `_start_turn_locked` would bind `cursor-fork-unbound-conv`, pass `--resume`, and inject a note.
+        fork2_resp = await agent_server.fork_session(
+            self.session_id,
+            agent_server.ForkSessionRequest(title="Unbound fork own-turn stop"),
+        )
+        fork2_id = fork2_resp["session"]["id"]
+        self._create_valid_parent_store("cursor-fork-unbound-conv")
+        self._sub_agent_stores({"agent-fork-own": "task-fork-own"}, conversation="cursor-fork-unbound-conv")
+        own_stop_events = [
+            {"seq": 100, "ts": now_iso, "type": "turn_started", "run_id": "fork-own-r1", "backend": "cursor", "prompt": "Fork own first turn"},
+            {"seq": 101, "ts": now_iso, "type": "process_started", "run_id": "fork-own-r1", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 102, "ts": now_iso, "type": "tool_started", "run_id": "fork-own-r1", "backend": "cursor",
+             "tool": {"id": "task-fork-own", "name": "task", "input": {"description": "Fork own worker"}}},
+            {"seq": 103, "ts": now_iso, "type": "turn_stopped", "run_id": "fork-own-r1", "backend": "cursor"},
+        ]
+        with agent_server.events_path(fork2_id).open("a", encoding="utf-8") as fh:
+            for ev in own_stop_events:
+                fh.write(json.dumps(ev) + "\n")
+        agent_server.STORE.sessions[fork2_id]["latest_event_seq"] = 103
+        agent_server.STORE.sessions[fork2_id]["cursor_session_id"] = None
+        agent_server.STORE.sessions[fork2_id]["session_id"] = None
+        # Confirm that WITH provider inference enabled, those exact events WOULD infer `cursor-fork-unbound-conv`.
+        fork2_events, fork2_trunc = agent_server._read_recent_session_events_sync(fork2_id)
+        _, would_infer, _, _ = agent_server.derive_cursor_interrupted_subagents(
+            fork2_events, fallback_cwd=self.cwd, provider_id=None, tail_truncated=fork2_trunc,
+            allow_provider_inference=True,
+        )
+        self.assertEqual(would_infer, "cursor-fork-unbound-conv")
+        # Now send the next turn through real `start_turn`: `is_forked_chat` MUST suppress inference/binding/note.
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
+        self._create_valid_parent_store("cursor-fork-fresh-conv")
+        ev_lines = [json.dumps(_init_event("cursor-fork-fresh-conv")), json.dumps(_result_event("cursor-fork-fresh-conv"))]
+        script_body = (
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "stdin_prompt = sys.stdin.read()\n"
+            f"with open({str(calls_path)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'prompt': stdin_prompt}) + '\\n')\n"
+            f"for line in {ev_lines!r}:\n"
+            "    print(line, flush=True)\n"
+        )
+        executable = _write_fake_cli(Path(self.tempdir.name), script_body)
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"):
+            admitted = await agent_server.start_turn(
+                fork2_id,
+                agent_server.TurnRequest(prompt="Next message after fork own-turn stop", backend=agent_server.BACKEND_CURSOR),
+            )
+            for _ in range(1000):
+                evs = [
+                    json.loads(line)
+                    for line in agent_server.events_path(fork2_id).read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                if fork2_id not in agent_server.BUSY_SESSIONS and any(
+                    ev.get("run_id") == admitted["run_id"] and ev.get("type") == "turn_finished" for ev in evs
+                ):
+                    break
+                await asyncio.sleep(0.01)
+        start3 = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()][-1]
+        self.assertIn("Next message after fork own-turn stop", start3["prompt"])
+        self.assertNotIn("--resume", start3["argv"])
+        self.assertNotIn("cursor-fork-unbound-conv", start3["argv"])
+        self.assertNotIn("[AgentsDock interrupted sub-agents]", start3["prompt"])
+        self.assertEqual(agent_server.STORE.sessions[fork2_id].get("cursor_session_id"), "cursor-fork-fresh-conv")
 
     async def test_review2_server_edge_cases_s2_s4_s5_s6_s7(self) -> None:
         self._create_valid_parent_store("cursor-sess-test")
@@ -2607,7 +2681,8 @@ print({last!r}, flush=True)
         )
         self.assertEqual((entries, inferred, source_rid), ([], None, None))
 
-        # S6: Sanitizer preserves legitimate bracketed paths/regexes while neutralizing block markers.
+        # S6 / Review 3 #1: Sanitizer preserves legitimate bracketed paths/regexes while neutralizing
+        # single-, double-, and space-nested block markers across AgentsDock prompt delimiters to a fixed point.
         self.assertEqual(
             agent_server._sanitize_interrupted_subagent_note_text("app/[id]/page.tsx"),
             "app/[id]/page.tsx",
@@ -2623,6 +2698,23 @@ print({last!r}, flush=True)
         self.assertNotIn("[End AgentsDock interrupted sub-agents]", sanitized_marker)
         self.assertNotIn("[AgentsDock interrupted sub-agents]", sanitized_marker)
         self.assertIn("app/[id]/page.tsx", sanitized_marker)
+
+        # Double-bracketed and triple-bracketed markers must not collapse into a valid single-bracket marker.
+        for nested in (
+            "[[End AgentsDock interrupted sub-agents]] follow-up",
+            "[[[AgentsDock interrupted sub-agents]]] follow-up",
+            "[ [End AgentsDock interrupted sub-agents] ] follow-up",
+            "[End [AgentsDock] interrupted sub-agents] follow-up",
+            "[End AgentsDock final-result handoff] follow-up",
+            "[[End AgentsDock final-result handoff]] follow-up",
+            "[[AgentsDock provider authority]] follow-up",
+            "[[End delivery]] follow-up",
+        ):
+            out = agent_server._sanitize_interrupted_subagent_note_text(nested, max_len=120)
+            self.assertNotIn("[End AgentsDock", out, msg=f"nested={nested!r} -> {out!r}")
+            self.assertNotIn("[AgentsDock", out, msg=f"nested={nested!r} -> {out!r}")
+            self.assertNotIn("[End delivery]", out, msg=f"nested={nested!r} -> {out!r}")
+            self.assertIn("follow-up", out)
 
         # S7: createdAt in seconds is accepted; missing or string createdAt never falls back to mtime (refused).
         unbound_events = [
@@ -2765,6 +2857,40 @@ print({last!r}, flush=True)
         prog_sig = agent_server.cursor_history.subagent_progress_summary("agent-s4", self.cwd)
         self.assertEqual(prog_sig["completed_steps"], ["Shell: Check schema"])
         self.assertEqual(prog_sig["interrupted_steps"], ["Shell: Run the migration"])
+
+        # Review 3 #3: Real tool failures mentioning aborted/cancelled/interrupted and successful results
+        # whose stdout begins with "Exit code: -1" must NOT be misclassified as interrupted.
+        for label, msg, block in (
+            (
+                "aborted",
+                {"role": "tool", "providerOptions": {"cursor": {"highLevelToolCallResult": {"isError": True, "output": ["The operation was aborted"]}}}},
+                {"type": "tool-result", "toolCallId": "tc-x", "isError": True, "result": "The operation was aborted"},
+            ),
+            (
+                "cancelled",
+                {"role": "tool", "providerOptions": {"cursor": {"highLevelToolCallResult": {"isError": True, "output": ["the request was cancelled"]}}}},
+                {"type": "tool-result", "toolCallId": "tc-x", "isError": True, "result": "the request was cancelled"},
+            ),
+            (
+                "rebase-interrupted",
+                {"role": "tool", "providerOptions": {"cursor": {"highLevelToolCallResult": {"isError": True, "output": ["git rebase was interrupted by conflicts"]}}}},
+                {"type": "tool-result", "toolCallId": "tc-x", "isError": True, "result": "git rebase was interrupted by conflicts"},
+            ),
+            (
+                "stdout-exit-minus-one",
+                {"role": "tool", "providerOptions": {"cursor": {"highLevelToolCallResult": {"isError": False, "output": {"success": {"stdout": "Exit code: -1\nlogged line"}}}}}},
+                {"type": "tool-result", "toolCallId": "tc-x", "isError": False, "result": "Exit code: -1\nlogged line"},
+            ),
+            (
+                "non-error-synthetic-text",
+                {"role": "tool", "providerOptions": {"cursor": {"highLevelToolCallResult": {"isError": False}}}},
+                {"type": "tool-result", "toolCallId": "tc-x", "isError": False, "result": "Error: Shell command was interrupted before it completed. It may still be running."},
+            ),
+        ):
+            self.assertFalse(
+                agent_server.cursor_history._is_interrupted_tool_result(msg, block),
+                msg=f"False positive interrupted classification for {label}",
+            )
 
         # Synthetic fallback (no message blobs in store.db, only protobuf field 4 + .jsonl ending in cut-off step):
         with sqlite3.connect(bucket / "agent-s4" / "store.db") as db:

@@ -332,26 +332,32 @@ def _bound_completed_steps(steps: list[str]) -> list[str]:
     return deduped
 
 
-_INTERRUPTED_TOOL_RESULT_RE = re.compile(
-    r"(?:"
-    r"was\s+interrupted"
-    r"|interrupted\s+before\s+it\s+completed"
-    r"|command\s+interrupted"
-    r"|(?:tool\s+call|execution|operation|request|run)\s+(?:was\s+)?(?:interrupted|aborted|cancell?ed)"
-    r"|^error:\s*(?:interrupted|aborted|cancell?ed)\b"
-    r")",
-    re.IGNORECASE,
+# Exact synthetic error string observed in Cursor CLI 2026.11.22-e9042b2 `store.db` blobs when
+# resuming a sub-agent whose Shell call was killed by Stop (SIGTERM):
+#   block["result"] == "Error: Shell command was interrupted before it completed. It may still be running."
+#   providerOptions.cursor.highLevelToolCallResult == {
+#       "output": ["Error: Shell command was interrupted before it completed. It may still be running."],
+#       "isError": True,
+#       "rawErrorMessages": ["Error: Shell command was interrupted before it completed. It may still be running."],
+#   }
+_CURSOR_SYNTHETIC_INTERRUPTED_SHELL_ERROR = (
+    "error: shell command was interrupted before it completed. it may still be running."
 )
 
 
 def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> bool:
-    """Return True when a ``tool-result`` blob records a Stop/resume interruption, not completion.
+    """Return True only for the exact synthetic Stop/resume interruption shapes observed in Cursor CLI.
 
-    Verified with Cursor CLI 2026.11.22: when Stop kills an in-flight Shell tool call, the store
-    records ``failure.exitCode == -1`` (``Exit code: -1``), and resuming the sub-agent synthesizes
-    an error ``tool-result`` (``highLevelToolCallResult.isError == True`` with
-    ``"Error: Shell command was interrupted before it completed. It may still be running."``).
-    Ordinary non-zero exits (e.g. ``exitCode == 1``) or non-interruption errors stay completed.
+    Observed verbatim with Cursor CLI 2026.11.22-e9042b2:
+      1. Structured ``providerOptions.cursor.highLevelToolCallResult.output.failure.exitCode == -1``
+         (written when Stop SIGTERM terminates an in-flight Shell call).
+      2. ``isError == True`` with exact text
+         ``"Error: Shell command was interrupted before it completed. It may still be running."``
+         (synthesized in ``store.db`` when resuming that stopped sub-agent).
+
+    Intentionally does NOT match generic failure wording (such as ``"The operation was aborted"``,
+    ``"the request was cancelled"``, or ``"rebase was interrupted"``) or plain-text ``"Exit code: -1"``
+    in stdout so real tool failures and ordinary tool output are never misclassified as interrupted.
     """
     provider_opts = msg.get("providerOptions")
     cursor_opts = provider_opts.get("cursor") if isinstance(provider_opts, dict) else None
@@ -366,13 +372,15 @@ def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> b
         hl_output = high_level.get("output")
         if isinstance(hl_output, dict):
             failure = hl_output.get("failure")
-            if isinstance(failure, dict) and failure.get("exitCode") == -1:
+            if isinstance(failure, dict) and type(failure.get("exitCode")) is int and failure["exitCode"] == -1:
                 return True
         elif isinstance(hl_output, list):
             texts.extend(item for item in hl_output if isinstance(item, str))
         raw_errors = high_level.get("rawErrorMessages")
         if isinstance(raw_errors, list):
             texts.extend(item for item in raw_errors if isinstance(item, str))
+    if not is_error:
+        return False
     for field in ("result", "content"):
         value = block.get(field)
         if isinstance(value, str):
@@ -381,13 +389,7 @@ def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> b
             for entry in value:
                 if isinstance(entry, dict) and isinstance(entry.get("text"), str):
                     texts.append(entry["text"])
-    for text in texts:
-        stripped = text.strip()
-        if stripped == "Exit code: -1" or stripped.startswith("Exit code: -1\n"):
-            return True
-    if is_error and any(_INTERRUPTED_TOOL_RESULT_RE.search(text) for text in texts):
-        return True
-    return False
+    return any(text.strip().lower() == _CURSOR_SYNTHETIC_INTERRUPTED_SHELL_ERROR for text in texts)
 
 
 def _steps_from_root_blob(

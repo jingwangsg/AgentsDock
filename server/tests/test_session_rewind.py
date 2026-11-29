@@ -1173,9 +1173,10 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         return store_dir
 
     async def test_copy_session_and_subagent_copy_succeed_under_concurrent_writer_and_large_store(self) -> None:
-        # S3: copy_session (for Edit / side questions) and copy_subagent_session (single-step pages=-1)
-        # must succeed swiftly under a frequent concurrent writer and on a multi-MB store without timing out.
-        import hashlib
+        # S3 / Review 3 #4: copy_session (for Edit / side questions) and copy_subagent_session (single-step pages=-1)
+        # must succeed swiftly under a frequent concurrent writer on a ~50 MB store without restarting/timing out.
+        # On a ~50 MB store (~12,800 pages) with a 2 ms writer, a chunked 100-page backup restarts repeatedly and
+        # times out (>2 s / TimeoutError), whereas single-step backup completes in ~0.1-0.3 s.
         import sqlite3
         import threading
         import time as _time
@@ -1183,10 +1184,10 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         roots = self.conversation("Earlier question", "Second question")
         self.cursor_chat()
         parent_db = cursor_history.session_directory("native-cursor", str(self.cwd))[0] / "store.db"
+        chunk = b"P" * (256 * 1024)
         with sqlite3.connect(parent_db) as db:
-            # Pad to ~16 MB (~4000 SQLite pages) so a chunked 100-page backup would restart repeatedly under a writer.
-            chunk = b"P" * (256 * 1024)
-            for idx in range(64):
+            # Pad to ~50 MB (~12,800 SQLite pages) so a 100-page chunked backup cannot finish between 2 ms commits.
+            for idx in range(200):
                 db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (f"pad-{idx:03d}", chunk))
             db.commit()
 
@@ -1194,8 +1195,7 @@ class CursorRewindTests(CursorFixture, RewindFixture):
             ("Run 1 prompt", "Run 1 reply"),
         ])
         with sqlite3.connect(sub_dir / "store.db") as db:
-            chunk = b"S" * (256 * 1024)
-            for idx in range(32):
+            for idx in range(200):
                 db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (f"subpad-{idx:03d}", chunk))
             db.commit()
 
@@ -1214,7 +1214,7 @@ class CursorRewindTests(CursorFixture, RewindFixture):
                         writer_commits[0] += 1
                     except sqlite3.OperationalError:
                         pass
-                    _time.sleep(0.005)
+                    _time.sleep(0.002)
             finally:
                 conn.close()
 
@@ -1229,7 +1229,7 @@ class CursorRewindTests(CursorFixture, RewindFixture):
             stop.set()
             t_parent.join(timeout=2.0)
         self.assertTrue((copied[0] / "store.db").is_file())
-        self.assertLess(dt, 4.0)
+        self.assertLess(dt, 1.5)
         self.assertGreater(writer_commits[0], 0)
 
         stop.clear()
@@ -1240,14 +1240,15 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         try:
             t0 = _time.monotonic()
             sub_copied = cursor_history.copy_subagent_session(
-                "agent-big", "copy-concurrent-sub", "copy-concurrent-parent", str(self.cwd), timeout_seconds=2.0,
+                "agent-big", "copy-concurrent-sub", "copy-concurrent-parent", str(self.cwd), timeout_seconds=1.5,
             )
             dt_sub = _time.monotonic() - t0
         finally:
             stop.set()
             t_sub.join(timeout=2.0)
         self.assertTrue((sub_copied[0] / "store.db").is_file())
-        self.assertLess(dt_sub, 2.0)
+        self.assertLess(dt_sub, 1.5)
+        self.assertGreater(writer_commits[0], 0)
 
     async def test_rewind_skips_subagent_on_ambiguous_prompt_and_dedups_repeated_tool_started(self) -> None:
         # S8a: Removed run shares identical prompt text with kept run -> rewind boundary cannot be determined ->

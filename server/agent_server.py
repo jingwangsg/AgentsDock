@@ -34378,7 +34378,20 @@ def _subagent_run_ended_in_transcript(transcript: Path, run_index: int | None) -
 
 
 _CURSOR_INTERRUPTED_NOTE_MARKER_RE = re.compile(
-    r"\[\s*((?:end\s+)?agentsdock\s+interrupted\s+sub-agents)\s*\]",
+    r"\[\s*("
+    r"(?:end\s+)?agentsdock\b[^\[\]]*"
+    r"|end\s+(?:"
+    r"delivery"
+    r"|interrupted\s+message"
+    r"|steering\s+message"
+    r"|source\s+user\s+instruction"
+    r"|relayed\s+content"
+    r"|per-chat\s+system\s+instructions"
+    r"|fork\s+memory\s+context"
+    r"|selected\s+skill\s+instructions"
+    r"|current\s+user\s+request\s+for\s+selected\s+skill"
+    r")"
+    r")\s*\]",
     re.IGNORECASE,
 )
 
@@ -34386,9 +34399,10 @@ _CURSOR_INTERRUPTED_NOTE_MARKER_RE = re.compile(
 def _sanitize_interrupted_subagent_note_text(value: object, *, max_len: int = 120) -> str:
     """Bound and sanitize text placed inside the `[AgentsDock interrupted sub-agents]` block.
 
-    Collapses newlines/control characters and strips brackets from the block's own delimiter
-    marker strings so legitimate bracketed text (e.g. `app/[id]/page.tsx`, regexes) stays intact
-    while step text can never close or imitate the server-written block delimiters.
+    Collapses newlines/control characters and strips brackets from AgentsDock prompt block
+    markers until a fixed point (neutralizing nested/double-bracketed forms like
+    `[[End AgentsDock interrupted sub-agents]]` as well as other AgentsDock block markers)
+    while leaving legitimate bracketed text (e.g. `app/[id]/page.tsx`, regexes) intact.
     """
     if not isinstance(value, str):
         return ""
@@ -34397,7 +34411,12 @@ def _sanitize_interrupted_subagent_note_text(value: object, *, max_len: int = 12
         for ch in value
     )
     cleaned = " ".join(cleaned.split())
-    cleaned = _CURSOR_INTERRUPTED_NOTE_MARKER_RE.sub(r"\1", cleaned)
+    while True:
+        updated = _CURSOR_INTERRUPTED_NOTE_MARKER_RE.sub(lambda match: match.group(1).strip(), cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = " ".join(cleaned.split())
     return cleaned[:max_len].strip()
 
 
