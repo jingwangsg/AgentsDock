@@ -984,6 +984,13 @@ export class AgentServerClient {
   reorderRemoteServers(ids: string[]): Promise<void> {
     return this.privilegedNativeRequest('/api/admin/remote-servers/order', { method: 'PUT', body: JSON.stringify({ ids }) }, undefined, 204)
   }
+  /**
+   * Update & redeploy all as one hub job that restarts the hub first (a hub with `update_all_hub_first`). Without
+   * `force` the servers whose work it would stop come back instead of a job; `id` null and no name: the hub.
+   */
+  startHubUpdateAll(force: boolean): Promise<{ job_id: string } | { running: Array<{ id: string | null; name?: string; running: number | null }> }> {
+    return this.privilegedNativeRequest('/api/admin/remote-servers/update-all', { method: 'POST', body: JSON.stringify({ force, hub_first: true }) })
+  }
   /** The hub restarts itself through launchd; a Mac mirroring it cannot reach that Mac's launchctl. */
   restartHub(): Promise<{ restarting: boolean }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers/hub/restart', { method: 'POST' })
@@ -3668,6 +3675,7 @@ function isPrivilegedNativeControlTarget(
   }
   if (path === '/api/admin/remote-servers/deploy') return !target.search && method === 'POST'
   if (path === '/api/admin/remote-servers/hub/restart') return !target.search && method === 'POST'
+  if (path === '/api/admin/remote-servers/update-all') return !target.search && method === 'POST'
   if (path === '/api/admin/remote-servers/order') return !target.search && method === 'PUT'
   if (/^\/api\/admin\/remote-servers\/[A-Za-z0-9_-]{1,128}$/.test(path)) return !target.search && (method === 'DELETE' || method === 'PATCH')
   if (/^\/api\/admin\/remote-servers\/[A-Za-z0-9_-]{1,128}\/redeploy$/.test(path)) return !target.search && method === 'POST'

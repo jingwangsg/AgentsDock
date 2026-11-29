@@ -22,6 +22,12 @@ let runningJobId: string | null = null
 // What the hub's deploy job reports of its CLI step; a hub without that step sends no such field.
 let redeployCliFailures: string[] | undefined
 const updateAllRequests: boolean[] = []
+// A hub that restarts first in its update-all job (`update_all_hub_first`): whether each request asked for that
+// order, the polls of its job, and whether the restarted hub has lost the job.
+let hubRestartsFirst = false
+const updateAllHubFirst: boolean[] = []
+let firstJobPolls = 0
+let firstJobForgotten = false
 const instances: Record<string, string> = { hub: 'hub-instance-1', r1: 'r1-instance-1', direct: 'direct-instance-1' }
 // Health answers the hub's old instance id this many more times: the stopping process still answers.
 let staleHubInstanceAnswers = 0
@@ -36,6 +42,13 @@ const removeRequests: string[] = []
 let hubRemotes: string[] | null = null
 let holdListing: Promise<void> | null = null
 let failNextListing = false
+// The hub is in a restart: it takes the next registry request's connection and answers nothing.
+let dropNextListing = false
+// The polls of two more jobs. "job-lossy": one poll is lost and one meets a proxy's 502 while a remote installs.
+// "job-silent": nothing answers after the first poll; at its first unanswered poll the test's clock jumps.
+let lossyJobPolls = 0
+let silentJobPolls = 0
+const realNow = Date.now
 let listings = 0
 // The SSH host the hub lists for a remote (its id unless moved), the bodies of the moves it received, and how
 // the move's job ends: with `hold` it runs until cancelled.
@@ -68,7 +81,9 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
     if (requiredToken && target.key !== 'direct' && presented !== requiredToken) return reply(401, { detail: 'invalid token' })
     if (target.path === '/api/health') {
       if (healthDown.has(target.key)) return reply(502, { detail: 'remote_unreachable' })
-      const capabilities = target.key === 'hub' && hubRemotes ? { capabilities: { remote_servers_v1: { available: true, ids: hubRemotes, hidden: hubRemotes.filter(id => hiddenRemotes.has(id)), names: hubRemotes.map(id => remoteNames[id] ?? id) } } } : {}
+      const capabilities = target.key === 'hub' && hubRemotes ? { capabilities: { remote_servers_v1: { available: true, ids: hubRemotes, hidden: hubRemotes.filter(id => hiddenRemotes.has(id)), names: hubRemotes.map(id => remoteNames[id] ?? id) } } }
+        // Without `available`, so nothing reconciles the profiles this part of the test set up.
+        : target.key === 'hub' && hubRestartsFirst ? { capabilities: { remote_servers_v1: { update_all_hub_first: true } } } : {}
       let instance = instances[target.key]
       if (target.key === 'hub' && staleHubInstanceAnswers > 0) { staleHubInstanceAnswers -= 1; instance = staleHubInstance }
       return reply(200, { ok: true, server_identity: identities[target.key], server_instance_id: instance, server_version: 'hub-identity-test', api_contract_version: 8, active_sessions: [], active: running[target.key] ?? [], ...capabilities })
@@ -76,6 +91,10 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
     if (request.method === 'GET' && target.path === '/api/admin/remote-servers') {
       const listed = (hubRemotes ?? []).map(id => ({ id, name: remoteNames[id] ?? id, ssh_host: sshHosts[id] ?? id, install_dir: '', remote_port: 0, local_port: 0, created_at: '2026-09-30T10:00:00Z', proxy_path: `/api/remote/${id}`, tunnel: null, hidden: hiddenRemotes.has(id) }))
       listings += 1
+      if (dropNextListing) {
+        dropNextListing = false
+        return void request.socket.destroy()
+      }
       if (failNextListing) {
         failNextListing = false
         return reply(500, { detail: 'registry unavailable' })
@@ -146,14 +165,43 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
       let body = ''
       request.on('data', chunk => { body += chunk })
       request.on('end', () => {
-        const force = Boolean((JSON.parse(body || '{}') as { force?: boolean }).force)
+        const { force = false, hub_first: hubFirst = false } = JSON.parse(body || '{}') as { force?: boolean; hub_first?: boolean }
         updateAllRequests.push(force)
+        updateAllHubFirst.push(hubFirst)
         const busy = [{ id: null, running: (running.hub ?? []).length }, { id: 'r1', name: 'r1', running: (running.r1 ?? []).length }]
           .filter(server => server.running !== 0 || (server.id !== null && backgroundWork.has(server.id)))
         if (!force && busy.length) return reply(200, { running: busy })
-        reply(202, { job_id: 'job-all' })
+        reply(202, { job_id: hubRestartsFirst ? 'job-first' : 'job-all' })
       })
       return
+    }
+    if (target.path === '/api/admin/remote-servers/deploy/job-first') {
+      // The process that asked for the restart answers once, the next poll finds nothing listening, and the
+      // process started then answers with the same job, continued.
+      const restartLine = { phase: 'hub-restart', message: 'Restarting the hub…' }
+      firstJobPolls += 1
+      if (firstJobPolls === 1) return reply(200, { job_id: 'job-first', phase: 'hub-restart', done: false, error: null, server: null, restarting: false, results: {}, log: [restartLine] })
+      if (firstJobPolls === 2) return void request.socket.destroy()
+      if (firstJobForgotten) return reply(404, { detail: 'Unknown deployment job.' })
+      return reply(200, {
+        job_id: 'job-first', phase: 'cli', done: true, error: null, server: null, restarting: false, results: { hub: [], r1: [] },
+        log: [restartLine, { phase: 'hub-restart', message: 'The hub restarted.' }, { phase: 'install', message: 'r1: Installing', server: 'r1' }, { phase: 'cli', message: 'hub: Codex 9.9', server: 'hub' }],
+      })
+    }
+    if (target.path === '/api/admin/remote-servers/deploy/job-lossy') {
+      const installing = { phase: 'install', message: 'r1: Installing', server: 'r1' }
+      lossyJobPolls += 1
+      if (lossyJobPolls === 2) return void request.socket.destroy()
+      if (lossyJobPolls === 3) return reply(502, { detail: 'Bad Gateway' })
+      const done = lossyJobPolls > 3
+      return reply(200, { job_id: 'job-lossy', phase: done ? 'complete' : 'install', done, error: null, server: null, log: [installing, ...(done ? [{ phase: 'complete', message: 'r1: Finished.', server: 'r1' }] : [])] })
+    }
+    if (target.path === '/api/admin/remote-servers/deploy/job-silent') {
+      silentJobPolls += 1
+      if (silentJobPolls === 1) return reply(200, { job_id: 'job-silent', phase: 'install', done: false, error: null, server: null, log: [{ phase: 'install', message: 'r1: Installing', server: 'r1' }] })
+      // A phone that was suspended: more than the two minutes have passed when its next poll is sent.
+      if (silentJobPolls === 2) Date.now = () => realNow() + 500_000
+      return void request.socket.destroy()
     }
     if (target.path === '/api/admin/remote-servers/deploy/job-all') {
       // The hub restarts as the job's last step: health reports the old instance once more, then the new one.
@@ -327,7 +375,7 @@ try {
   assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', true, () => undefined), { redeployed: true, running: 0, cliFailures: undefined })
   assert.deepEqual(redeployForced, [true, false, true])
   // Update & redeploy all gets the same answer from the hub.
-  assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(false, () => undefined), { running: [{ id: 'r1', name: 'r1', running: 0 }], failures: null })
+  assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(false, () => undefined), { running: [{ id: 'r1', name: 'r1', running: 0 }], failures: null, hubFirst: false })
   // A hub from before `deploy_waits` knows only the running chats.
   hubReportsDeployWaits = false
   assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', false, () => undefined), { redeployed: true, running: 0, cliFailures: undefined })
@@ -343,12 +391,62 @@ try {
   // its own name; with force it follows the job and resolves only once the hub answers as a new instance.
   running.hub = ['chat-on-hub']
   assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(false, () => undefined),
-    { running: [{ id: null, name: 'hub', running: 1 }, { id: 'r1', name: 'r1', running: 1 }], failures: null })
+    { running: [{ id: null, name: 'hub', running: 1 }, { id: 'r1', name: 'r1', running: 1 }], failures: null, hubFirst: false })
   const updateAllProgress: string[] = []
-  assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(true, entry => updateAllProgress.push(entry.message)), { running: [], failures: null })
+  assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(true, entry => updateAllProgress.push(entry.message)), { running: [], failures: null, hubFirst: false })
   assert.deepEqual(updateAllRequests, [false, false, true])
   assert.deepEqual(updateAllProgress, ['r1: Uploading', 'Restarting the hub…'])
   assert.equal(staleHubInstanceAnswers, 0, 'the store must poll past the stopping process\'s answer')
+  // A hub that restarts first in its job says so in its health: the answer to the question carries it, every
+  // request asks for that order, and the job is followed under one id through the restart in its middle.
+  hubRestartsFirst = true
+  assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(false, () => undefined),
+    { running: [{ id: null, name: 'hub', running: 1 }, { id: 'r1', name: 'r1', running: 1 }], failures: null, hubFirst: true })
+  const hubFirstProgress: Array<[string | undefined, string]> = []
+  assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(true, entry => hubFirstProgress.push([entry.server, entry.message])), { running: [], failures: null, hubFirst: true })
+  assert.deepEqual(updateAllHubFirst, [true, true, true, true, true], 'an earlier hub ignores the field, so it is always sent')
+  assert.deepEqual(hubFirstProgress, [[undefined, 'Restarting the hub…'], [undefined, 'The hub restarted.'], ['r1', 'r1: Installing'], ['hub', 'hub: Codex 9.9']])
+  assert.equal(firstJobPolls, 3, 'the poll nothing answered must be retried under the same job id')
+  // Followed only after the restart (another device started it): still an update that restarted the hub. The
+  // sheet opens while the hub is in that restart, so its first question gets no answer and is asked again.
+  runningJobId = 'job-first'
+  dropNextListing = true
+  const listingsBefore = listings
+  assert.deepEqual(await useAppStore.getState().followRunningHubJob(() => undefined), { failures: null, restarted: true })
+  assert.equal(listings - listingsBefore, 2, 'the question the restarting hub did not answer must be asked again')
+  // An error in place of the list (a proxy in front of the restarting hub) is asked again too.
+  failNextListing = true
+  assert.deepEqual(await useAppStore.getState().followRunningHubJob(() => undefined), { failures: null, restarted: true })
+  // A poll that is lost, and one that meets an error, while a remote installs: the job goes on, so does the follow.
+  runningJobId = 'job-lossy'
+  const lossy: string[] = []
+  assert.deepEqual(await useAppStore.getState().followRunningHubJob(entry => lossy.push(entry.message)), { failures: null, restarted: false })
+  assert.deepEqual(lossy, ['r1: Installing', 'r1: Finished.'])
+  assert.equal(lossyJobPolls, 4)
+  // Nothing answers any more. The five minutes (as long as the hub may take to go on with its job) end with a
+  // poll sent after them: the suspended app asks once more before it gives up, and says that the job may still
+  // be running.
+  runningJobId = 'job-silent'
+  try {
+    await assert.rejects(useAppStore.getState().followRunningHubJob(() => undefined),
+      /^Error: The hub has not answered for 5 minutes \(.+\)\. Its job may still be running: open Servers again to follow it\.$/)
+  } finally {
+    Date.now = realNow
+  }
+  assert.equal(silentJobPolls, 3, 'one answered poll, one unanswered before the five minutes and one after them')
+  runningJobId = null
+  // A hub whose health cannot be read is not asked to start anything: the question would have to guess the order.
+  healthDown.add('hub')
+  const requestsBefore = updateAllRequests.length
+  await assert.rejects(useAppStore.getState().updateAndRedeployAll(false, () => undefined))
+  assert.equal(updateAllRequests.length, requestsBefore)
+  healthDown.delete('hub')
+  // The restarted hub does not have the job: its 404 ends the follow.
+  firstJobPolls = 0
+  firstJobForgotten = true
+  await assert.rejects(useAppStore.getState().updateAndRedeployAll(true, () => undefined), /Unknown deployment job/)
+  assert.equal(firstJobPolls, 3)
+  hubRestartsFirst = false
   // The Servers sheet opening while the hub runs a job (this app's own after the sheet closed or the app
   // restarted, or one another device started) follows it the same way, through the hub's restart.
   assert.equal(await useAppStore.getState().followRunningHubJob(() => undefined), null, 'a hub that runs no job has nothing to follow')

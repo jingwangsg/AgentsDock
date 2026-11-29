@@ -2796,6 +2796,21 @@ describe('AgentServerClient live stream', () => {
     expect(calls[0].headers['x-agentsdock-token']).toBe('chat-secret')
   })
 
+  it("starts the hub's update job with the restart first", async () => {
+    const calls: Array<{ method: string; url: string; body: string }> = []
+    await withLocalHTTPServer(async (request, response) => {
+      calls.push({ method: request.method ?? '', url: request.url ?? '', body: await incomingBody(request) })
+      response.statusCode = 202
+      response.setHeader('Content-Type', 'application/json')
+      response.end(JSON.stringify({ job_id: 'job-3' }))
+    }, async baseURL => {
+      const client = new AgentServerClient(baseURL, 'chat-secret')
+      await expect(client.startHubUpdateAll(true)).resolves.toEqual({ job_id: 'job-3' })
+    })
+
+    expect(calls).toEqual([{ method: 'POST', url: '/api/admin/remote-servers/update-all', body: '{"force":true,"hub_first":true}' }])
+  })
+
   it('starts a remote redeploy through the hub admin route, with whether the user confirmed that its chats stop', async () => {
     const calls: Array<{ method: string; url: string; body: string }> = []
     await withLocalHTTPServer(async (request, response) => {

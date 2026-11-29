@@ -180,6 +180,13 @@ let pendingJobsRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let quickCreateSessionInFlight: { scope: ConnectionScope; promise: Promise<boolean> } | null = null
 /** The hub job `deployHubRemoteServer` or `moveHubRemote` is currently polling, if any; lets cancelHubDeploy reach both the poll loop and the server-side job. */
 let hubDeployInFlight: { client: AgentServerClient; jobId: string; cancelled: boolean } | null = null
+/**
+ * How long a hub that does not answer is asked again: for a job's poll, and for the question which job it runs.
+ * A hub that restarts for its Update & redeploy all goes on with the job when it is ready within 300 s of the
+ * request (UPDATE_ALL_READY_SECONDS in server/remote_servers.py). This window begins with the first request that
+ * got no answer, at the earliest 5 s after that request, so it covers every job the hub goes on with.
+ */
+const HUB_NO_ANSWER_MS = 300_000
 /** The one poll loop of `followRunningHubJob`, however often the Servers sheet opens while the hub's job runs. */
 let hubJobFollow: {
   listeners: Set<(entry: RemoteServerDeployLogEntry) => void>
@@ -890,7 +897,7 @@ interface AppState {
    * `force` it changes nothing and resolves to the servers that have some (`running` null: could not be
    * checked); otherwise it resolves once the hub is back, with the steps that failed.
    */
-  updateAndRedeployAll(force: boolean, onProgress: (entry: RemoteServerDeployLogEntry) => void): Promise<{ running: Array<ServerRunningChats & { name: string }>; failures: string | null }>
+  updateAndRedeployAll(force: boolean, onProgress: (entry: RemoteServerDeployLogEntry) => void): Promise<{ running: Array<ServerRunningChats & { name: string }>; failures: string | null; hubFirst: boolean }>
   /**
    * The Servers sheet opening: follows the deploy or Update & redeploy all the hub already runs (started on
    * another device, or by this app before the sheet closed or the app restarted) to its end, as
@@ -1347,12 +1354,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (hubDeployInFlight) throw new Error('A remote server deployment is already running.')
     const client = new AgentServerClient(normalizeServerURL(hub.serverURL), await loadProfileToken(hub.id, hub.credentialVersion))
     try {
-      const before = await hubInstanceId(client)
+      // One answer for both: the instance the job starts in, and whether this hub restarts first in its job.
+      // The question to the user says which comes first, so a hub whose health cannot be read is not asked to
+      // start anything: the error shows instead of a question that may name the wrong order.
+      const health = await client.health()
+      const hubFirst = health.capabilities?.remote_servers_v1?.update_all_hub_first === true
       const started = await client.startHubUpdateAll(force)
-      if ('running' in started) return { running: started.running.map(server => ({ ...server, name: server.name ?? hub.name })), failures: null }
-      const { failures } = await followHubJobThroughRestart(client, started.job_id, before, onProgress)
+      if ('running' in started) return { running: started.running.map(server => ({ ...server, name: server.name ?? hub.name })), failures: null, hubFirst }
+      const { failures } = await followHubJobThroughRestart(client, started.job_id, health.server_instance_id ?? null, onProgress)
       void get().probeInactiveProfiles()
-      return { running: [], failures }
+      return { running: [], failures, hubFirst }
     } finally {
       client.dispose()
     }
@@ -1375,7 +1386,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!hub) return null
       const client = new AgentServerClient(normalizeServerURL(hub.serverURL), await loadProfileToken(hub.id, hub.credentialVersion))
       try {
-        const jobId = await client.remoteServers().then(list => list.running_job_id, () => null)
+        // A hub that does not answer may be in the restart that begins its Update & redeploy all, and the job
+        // is there again when the hub is: the question is repeated for HUB_NO_ANSWER_MS, by the rule of the
+        // job's polls (followHubJob). A hub that answers 404, or does not come back, has no job to follow.
+        let jobId: string | null | undefined
+        const askUntil = Date.now() + HUB_NO_ANSWER_MS
+        for (;;) {
+          try {
+            jobId = (await client.remoteServers()).running_job_id
+            break
+          } catch (error) {
+            if ((error instanceof ServerError && error.status === 404) || Date.now() > askUntil) return null
+            await new Promise(resolve => setTimeout(resolve, 1_500))
+          }
+        }
         if (!jobId) return null
         const result = await followHubJobThroughRestart(client, jobId, await hubInstanceId(client), entry => {
           follow.log.push(entry)
@@ -4690,8 +4714,28 @@ async function followHubJob(
   onProgress: (entry: RemoteServerDeployLogEntry) => void,
 ): Promise<RemoteServerDeployJob> {
   let seen = 0
+  let unansweredUntil = 0
   for (;;) {
-    const job = await client.remoteDeployStatus(jobId)
+    const sent = Date.now()
+    let job: RemoteServerDeployJob
+    try {
+      job = await client.remoteDeployStatus(jobId)
+    } catch (error) {
+      // A poll without an answer is not the job's end. A hub with `update_all_hub_first` restarts in the middle of
+      // its Update & redeploy all, about 5 s after the request, and its new process goes on with the job under
+      // this id; and on a phone a single request is lost now and then. The poll is repeated for
+      // HUB_NO_ANSWER_MS, in every phase. Only the hub's 404 ends the follow at once: that hub does not have the
+      // job. The window ends when a poll sent after it gets no answer either, so an app that was suspended
+      // through it asks once more.
+      if (error instanceof ServerError && error.status === 404) throw error
+      unansweredUntil ||= sent + HUB_NO_ANSWER_MS
+      if (sent > unansweredUntil) {
+        throw new Error(`The hub has not answered for ${HUB_NO_ANSWER_MS / 60_000} minutes (${errorMessage(error)}). Its job may still be running: open Servers again to follow it.`)
+      }
+      await new Promise(resolve => setTimeout(resolve, 1_500))
+      continue
+    }
+    unansweredUntil = 0
     for (const entry of job.log.slice(seen)) onProgress(entry)
     seen = job.log.length
     if (job.done) return job
@@ -4705,8 +4749,9 @@ function hubInstanceId(client: AgentServerClient): Promise<string | null> {
 }
 
 /**
- * Follows a hub job to its end, and one that ends with the hub's restart (Update & redeploy all) until the hub
- * answers as a new instance. `before`: the hub's instance id while the job ran.
+ * Follows a hub job to its end, and one that ends with the hub's restart (Update & redeploy all on a hub that
+ * restarts last) until the hub answers as a new instance. `before`: the hub's instance id while the job ran.
+ * `restarted`: the job restarted the hub, at its end or, on a hub that restarts first, before its remotes' redeploys.
  */
 async function followHubJobThroughRestart(
   client: AgentServerClient,
@@ -4715,9 +4760,15 @@ async function followHubJobThroughRestart(
   onProgress: (entry: RemoteServerDeployLogEntry) => void,
 ): Promise<{ failures: string | null; restarted: boolean }> {
   let lastPhase = ''
+  let hubFirst = false
   let job: RemoteServerDeployJob | null = null
   try {
-    job = await followHubJob(client, jobId, entry => { lastPhase = entry.phase; onProgress(entry) })
+    job = await followHubJob(client, jobId, entry => {
+      lastPhase = entry.phase
+      // The log is read from its first line, so a job followed only after the restart shows it too.
+      hubFirst ||= entry.phase === 'hub-restart'
+      onProgress(entry)
+    })
   } catch (error) {
     // The hub kickstarts itself a few seconds after its job finishes; on a slow link the poll that would
     // have read the finished job can arrive after the stop. The restart line was already seen, so wait.
@@ -4735,7 +4786,7 @@ async function followHubJobThroughRestart(
     }
     return { failures: job?.error ?? null, restarted: true }
   }
-  return { failures: job.error, restarted: false }
+  return { failures: job.error, restarted: hubFirst }
 }
 
 async function probeServerHealth(serverURL: string, token: string): Promise<Health> {

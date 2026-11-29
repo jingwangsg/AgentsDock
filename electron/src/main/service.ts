@@ -236,6 +236,13 @@ const CLI_UPDATE_RUNNING = 'A CLI update is already running on this server.'
 /** How long Update & redeploy all keeps asking a server that answers so: the server stops a CLI itself after 10 minutes. */
 const CLI_UPDATE_RUNNING_WAIT_MS = 11 * 60_000
 const CLI_UPDATE_RUNNING_RETRY_MS = 5_000
+/**
+ * How long a hub that does not answer is asked again: for a job's poll, and for the question which job it runs.
+ * A hub that restarts for its Update & redeploy all goes on with the job when it is ready within 300 s of the
+ * request (UPDATE_ALL_READY_SECONDS in server/remote_servers.py). This window begins with the first request that
+ * got no answer, at the earliest 5 s after that request, so it covers every job the hub goes on with.
+ */
+const HUB_NO_ANSWER_MS = 300_000
 const INITIAL_SEMANTIC_ITEM_LIMIT = 48
 const DELTA_EVENT_LIMIT = 480
 const HISTORY_PAGE_SEMANTIC_ITEM_LIMIT = 120
@@ -462,11 +469,15 @@ export class AppService {
   /** The one poll loop of `followRunningHubJob`, however often Settings → Servers opens while the hub's job runs. */
   private hubJobFollow: {
     listeners: Set<(value: ServerSetupProgress) => void>
+    /** What a caller that joins gets first: the latest line about no single server, and each row's latest line or result. */
     latest: ServerSetupProgress | null
+    rows: Map<string, ServerSetupProgress>
     result: Promise<{ failures: string | null } | null>
   } | null = null
   /** The renderer disables the button during a run, but another window, or this one after a reload, does not. */
   private updatingAll = false
+  /** The hub's job of this app's own Update & redeploy all, on a hub that runs it as one job: a server list opened again follows it. */
+  private updatingAllJobId: string | null = null
   /** Same reason as `updatingAll`: a second `kickstart -k` would stop the server the first one started. */
   private restartingHub = false
   private pendingProfileAuthorityNamespaces = new Map<string, string[]>()
@@ -1810,20 +1821,89 @@ export class AppService {
     }
   }
 
-  /** Follows a hub deploy job to its end, forwarding its log. */
+  /** Follows a hub deploy job to its end, forwarding its log; `onPoll` gets every answer after its new lines. */
   private async followHubJob(
     client: AgentServerClient,
     jobId: string,
-    onProgress: (value: ServerSetupProgress) => void
+    onProgress: (value: ServerSetupProgress & { server?: string; label?: string }) => void,
+    onPoll?: (job: RemoteServerDeployJob) => void
   ): Promise<RemoteServerDeployJob> {
     let seen = 0
+    let unansweredUntil = 0
     for (;;) {
-      const job: RemoteServerDeployJob = await client.remoteDeployStatus(jobId)
-      for (const entry of job.log.slice(seen)) onProgress({ phase: entry.phase as ServerSetupProgress['phase'], message: entry.message })
+      const sent = Date.now()
+      let job: RemoteServerDeployJob
+      try {
+        job = await client.remoteDeployStatus(jobId)
+      } catch (error) {
+        // A poll without an answer is not the job's end. A hub with `update_all_hub_first` restarts in the middle of
+        // its Update & redeploy all, about 5 s after the request, and its new process goes on with the job under
+        // this id; and any single request can be lost. The poll is repeated for HUB_NO_ANSWER_MS, in every phase.
+        // Only the hub's 404 ends the follow at once: that hub does not have the job. The window ends when a poll
+        // sent after it gets no answer either, so a Mac that slept through it asks once more.
+        if (error instanceof ServerError && error.status === 404) throw error
+        unansweredUntil ||= sent + HUB_NO_ANSWER_MS
+        if (sent > unansweredUntil) throw new Error(t('hub.jobNoAnswer', { minutes: HUB_NO_ANSWER_MS / 60_000, error: errorText(error) }))
+        await new Promise(resolve => setTimeout(resolve, 1_000))
+        continue
+      }
+      unansweredUntil = 0
+      for (const entry of job.log.slice(seen)) {
+        onProgress({ phase: entry.phase as ServerSetupProgress['phase'], message: entry.message, server: entry.server, label: entry.label })
+      }
       seen = job.log.length
+      onPoll?.(job)
       if (job.done) return job
       await new Promise(resolve => setTimeout(resolve, 1_000))
     }
+  }
+
+  /**
+   * Follows a hub job and reports its servers row by row. An Update & redeploy all names each line's server by its
+   * remote id ("hub": the hub itself) and each finished server in the job's `results`: `onRow` gets a server's
+   * lines, without the hub's label for it (the row shows the name), and its result as soon as the hub has it, so
+   * the user sees which server still holds the job. A line about no single server, and every line of another
+   * kind of job, goes to `onLine`. `ownRun`: the hub's row shows the update from its start.
+   */
+  private async followHubJobRows(
+    hub: PublicServerProfile,
+    client: AgentServerClient,
+    jobId: string,
+    ownRun: boolean,
+    onRow: (row: ServerSetupProgress & { profileId: string }) => void,
+    onLine: (line: ServerSetupProgress) => void = () => undefined
+  ): Promise<RemoteServerDeployJob> {
+    // Each row that showed a line, with the server it stands for in the job's results.
+    const rows = new Map<string, string>(ownRun ? [[hub.id, 'hub']] : [])
+    const cliResults = new Map<string, string[]>()
+    const reported = new Set<string>()
+    const job = await this.followHubJob(client, jobId, ({ server, label, ...line }) => {
+      const profile = server === 'hub' ? hub : this.settings.listProfiles().find(candidate => hubRemoteId(hub.serverUrl, candidate.serverUrl) === server)
+      // No profile: a remote this app has no row for (a hidden one, or one removed since).
+      if (!server || !profile) return onLine(line)
+      rows.set(profile.id, server)
+      const message = label !== undefined && line.message.startsWith(`${label}: `) ? line.message.slice(label.length + 2) : line.message
+      onRow({ ...line, message, profileId: profile.id })
+      // "Updating Codex…" announces a CLI; the line after it is the CLI's version or its failure. The hub's
+      // "cli" phase is not one of a setup's phases, which the progress type lists.
+      const phase: string = line.phase
+      if (phase === 'cli' && !message.endsWith('…')) cliResults.set(profile.id, [...cliResults.get(profile.id) ?? [], message])
+    }, polled => {
+      for (const [profileId, server] of rows) {
+        const failures = polled.results?.[server]
+        if (!failures || reported.has(server)) continue
+        reported.add(server)
+        onRow({ phase: 'complete', profileId, finished: { failed: failures.length > 0 }, message: (failures.length ? failures : cliResults.get(profileId) ?? []).join(' · ') })
+      }
+    })
+    const shown = new Set(rows.values())
+    const unshown = Object.entries(job.results ?? {}).some(([server, failures]) => failures.length && !shown.has(server))
+    for (const [profileId, server] of rows) {
+      // No result: the job ended before this server did (a cancelled update, a hub that did not restart). And a
+      // failure on a remote without a row here shows on the hub's row, as the job's whole error.
+      if (!reported.has(server) || (unshown && profileId === hub.id)) onRow({ phase: 'complete', profileId, finished: { failed: true }, message: job.error ?? '' })
+    }
+    return job
   }
 
   /** Stops the poll loop in `deployRemoteServerViaHub` and asks the hub to cancel the job. Silently a no-op with nothing running. */
@@ -1971,19 +2051,20 @@ export class AppService {
 
   /**
    * Settings → Servers opening: follows the deploy or Update & redeploy all the hub already runs (one a phone
-   * started, or this app before its window reloaded) to its end, through the hub restart that ends an
-   * update-all. Null when the hub runs none or cannot be asked, and for a job this app is running itself.
+   * started, or this app before its window reloaded) to its end, through the hub restart that begins or ends
+   * an update-all. Null when the hub runs none or cannot be asked, and for a job this app is running itself.
    */
   async followRunningHubJob(onProgress: (value: ServerSetupProgress) => void): Promise<{ failures: string | null } | null> {
     const joined = this.hubJobFollow
     if (joined) {
       // Settings opened again while the job runs: no second poll loop (each answer carries the whole log); this
-      // caller starts from the latest line.
+      // caller starts from the latest line and from each row as it is now.
       if (joined.latest) onProgress(joined.latest)
+      for (const row of joined.rows.values()) onProgress(row)
       joined.listeners.add(onProgress)
       return joined.result
     }
-    const follow: NonNullable<AppService['hubJobFollow']> = { listeners: new Set([onProgress]), latest: null, result: Promise.resolve(null) }
+    const follow: NonNullable<AppService['hubJobFollow']> = { listeners: new Set([onProgress]), latest: null, rows: new Map(), result: Promise.resolve(null) }
     // Set before the first await, so a second caller in the same tick joins.
     this.hubJobFollow = follow
     follow.result = (async () => {
@@ -1991,18 +2072,37 @@ export class AppService {
       if (!hub) return null
       const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
       try {
-        const jobId = await client.listRemoteServers().then(list => list.running_job_id, () => null)
-        // This app's own Update & redeploy all (one hub job per remote), add or move shows its progress itself.
-        // Following one of its jobs here too would end the list's busy state with that job, mid-sequence.
-        if (!jobId || this.updatingAll || this.remoteDeploy?.jobId === jobId) return null
+        // A hub that does not answer may be in the restart that begins its Update & redeploy all, and the job
+        // is there again when the hub is: the question is repeated for HUB_NO_ANSWER_MS, by the rule of the
+        // job's polls (followHubJob). A hub that answers 404, or does not come back, has no job to follow.
+        let jobId: string | null | undefined
+        const askUntil = Date.now() + HUB_NO_ANSWER_MS
+        for (;;) {
+          try {
+            jobId = (await client.listRemoteServers()).running_job_id
+            break
+          } catch (error) {
+            if ((error instanceof ServerError && error.status === 404) || Date.now() > askUntil) return null
+            await new Promise(resolve => setTimeout(resolve, 1_000))
+          }
+        }
+        // This app's own add or move shows its job's lines in its own form, and its own Update & redeploy all
+        // against a hub without the hub's job runs one hub job per remote: following one of those here too
+        // would end the list's busy state with that job, mid-sequence. Its own update on a hub that runs it as
+        // one job is followed like any other: the list that started it may have been closed since.
+        if (!jobId || (this.updatingAll && this.updatingAllJobId !== jobId) || this.remoteDeploy?.jobId === jobId) return null
         const previous = await hubInstanceId(client)
         let lastPhase = ''
         let job: RemoteServerDeployJob | null = null
+        const tell = (value: ServerSetupProgress): void => { for (const listener of follow.listeners) listener(value) }
         try {
-          job = await this.followHubJob(client, jobId, value => {
-            lastPhase = value.phase
-            follow.latest = value
-            for (const listener of follow.listeners) listener(value)
+          job = await this.followHubJobRows(hub, client, jobId, false, row => {
+            follow.rows.set(row.profileId, row)
+            tell(row)
+          }, line => {
+            lastPhase = line.phase
+            follow.latest = line
+            tell(line)
           })
         } catch (error) {
           // The hub restarts itself a few seconds after its update-all job finishes: the poll that would have read
@@ -2034,11 +2134,18 @@ export class AppService {
     if (this.remoteDeploy) throw new Error('A remote server deployment is already running.')
     this.restartingHub = true
     try {
-      if (!force) {
-        const probe = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
-        const running = await probe.health().then(health => health.active?.length ?? 0, () => null)
+      const probe = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
+      try {
+        // Another device's deploy or update may have every remote in the middle of its install. The hub knows;
+        // the flags above do not, and this Mac's launchctl does not ask the hub. The sentence says what the hub
+        // answers to a restart asked of it. A hub that does not answer runs no job.
+        if (await probe.listRemoteServers().then(list => list.running_job_id, () => null)) throw new Error(t('hub.restartJobRunning'))
+        if (!force) {
+          const running = await probe.health().then(health => health.active?.length ?? 0, () => null)
+          if (running !== 0) return { restarted: false, running }
+        }
+      } finally {
         probe.dispose()
-        if (running !== 0) return { restarted: false, running }
       }
       await this.restartHubAndAwaitNewInstance(hub)
     } finally {
@@ -2080,9 +2187,9 @@ export class AppService {
 
   /**
    * Server list "Update & redeploy all": launchd restarts the hub on the server code on disk, the hub redeploys
-   * each of its remotes from it, and Claude Code and Codex update on all of them. The restarts stop running
-   * chats and background work, so without `force` it stops at the servers that have some and returns them with
-   * their running chats (0: a remote with background work only; null: could not be checked).
+   * its remotes from it, and the CLIs update on all of them. The restarts stop running chats and background
+   * work, so without `force` it stops at the servers that have some and returns them with their running chats
+   * (0: a remote with background work only; null: could not be checked).
    */
   async updateAndRedeployAll(
     force: boolean,
@@ -2096,6 +2203,26 @@ export class AppService {
     if (this.remoteDeploy) throw new Error('A remote server deployment is already running.')
     this.updatingAll = true
     try {
+      const hubClient = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
+      try {
+        if ((await hubClient.health().catch(() => null))?.capabilities?.remote_servers_v1?.update_all_hub_first) {
+          // The hub runs the whole update as one job: it restarts, and its new process redeploys the remotes
+          // (those that cannot share a home at the same time) and updates the CLIs on all of them. The job also
+          // ends when this app stops following it, and a server list opened again follows it. The steps below are
+          // for a hub from before that job: this app restarts it and redeploys one remote at a time.
+          const started = await hubClient.startHubUpdateAll(force)
+          if ('running' in started) return started.running.map(server => ({ name: server.name ?? hub.name, running: server.running }))
+          this.updatingAllJobId = started.job_id
+          onProgress({ profileId: hub.id, step: 'restart' })
+          await this.followHubJobRows(hub, hubClient, started.job_id, true, row => onProgress(row.finished
+            ? { profileId: row.profileId, step: 'done', failed: row.finished.failed, message: row.message }
+            : { profileId: row.profileId, step: 'redeploy', message: row.message }))
+          this.requestInactiveProfileHealthSweep()
+          return []
+        }
+      } finally {
+        hubClient.dispose()
+      }
       const remotes = this.settings.listProfiles().filter(profile => isHubRemoteUrl(hub.serverUrl, profile.serverUrl))
       if (!force) {
         const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
@@ -2173,6 +2300,7 @@ export class AppService {
       return []
     } finally {
       this.updatingAll = false
+      this.updatingAllJobId = null
     }
   }
 

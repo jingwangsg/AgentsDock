@@ -2292,6 +2292,10 @@ export interface ServerSetupCapabilities {
 export interface ServerSetupProgress {
   phase: 'connect' | 'download' | 'runtime' | 'install' | 'service' | 'health' | 'diagnostics' | 'complete'
   message: string
+  /** A followed Update & redeploy all redeploys the hub's remotes at once: the profile of the server this line is about. */
+  profileId?: string
+  /** With `profileId`: that server has ended, and `message` is its result (its CLI versions, or what failed). */
+  finished?: { failed: boolean }
 }
 
 /**
@@ -2352,6 +2356,10 @@ export interface RemoteServerDeployLogEntry {
   phase: string
   message: string
   at: string
+  /** An Update & redeploy all line about one server: the remote's id on the hub, or "hub". */
+  server?: string
+  /** With `server`: the hub's name for it, which the message starts with (`<label>: `). */
+  label?: string
 }
 
 export interface RemoteServerDeployJob {
@@ -2365,6 +2373,8 @@ export interface RemoteServerDeployJob {
   restarting?: boolean
   /** What a deploy's CLI step could not do although the server is deployed, one sentence each. Absent from a hub without that step. */
   cli_failures?: string[]
+  /** Update & redeploy all: what failed on each server that has finished (none: an empty list), by remote id and "hub". */
+  results?: Record<string, string[]>
 }
 
 export interface RemoteServersCapability {
@@ -2379,6 +2389,11 @@ export interface RemoteServersCapability {
   hidden?: string[]
   /** The remotes' names in `ids` order; absent from a hub older than hub-kept names. */
   names?: string[]
+  /**
+   * The hub runs Update & redeploy all as one job that restarts it first: the process launchd starts then redeploys
+   * every remote at once, under the same job id. Absent from a hub that restarts last in its job.
+   */
+  update_all_hub_first?: boolean
 }
 
 export interface ServerSetupDiagnostics {

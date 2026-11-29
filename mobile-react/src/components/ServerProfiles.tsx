@@ -24,6 +24,7 @@ import {
   requiresIdentityResetConfirmation,
   serverProfileHost,
   unreadCountLabel,
+  withDeployProgress,
   type RemoteDeployProgressEntry,
   type ServerConnectionTestResult,
   type ServerProfileConnectionState,
@@ -90,7 +91,8 @@ export interface ServerProfilesManagerProps extends CommonServerProfileProps {
   onRenameRemote: (profileId: string, name: string) => Promise<void>
   onUpdateCli: (profileId: string, backend: Backend) => Promise<string>
   /** Settings → Servers "Update & redeploy all" on the hub, as on the desktop; resolves to the servers with running chats when `force` is false and some have any. */
-  onUpdateAll?: (force: boolean, onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<{ running: Array<ServerRunningChats & { name: string }>; failures: string | null }>
+  /** `hubFirst`: the hub restarts before it redeploys its remotes; an earlier hub restarts last. */
+  onUpdateAll?: (force: boolean, onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<{ running: Array<ServerRunningChats & { name: string }>; failures: string | null; hubFirst: boolean }>
   /** Follows the deploy or Update & redeploy all the hub already runs when this list opens; resolves to null when it runs none. */
   onFollowRunningJob?: (onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<{ failures: string | null; restarted: boolean } | null>
 }
@@ -451,11 +453,12 @@ export function ServerProfilesManager({
     setUpdateAllLog([])
     setUpdateAll({ working: true, text: 'Updating…' })
     try {
-      const { running, failures } = await onUpdateAll(force, entry => setUpdateAllLog(current => [...current.slice(-5), entry]))
+      const { running, failures, hubFirst } = await onUpdateAll(force, entry => setUpdateAllLog(current => withDeployProgress(current, entry)))
       if (running.length) {
         setUpdateAll(null)
         const servers = running.map(server => `${server.name} (${server.running === null ? "couldn't check" : server.running === 0 ? 'background work' : server.running})`).join(', ')
-        Alert.alert('Update & redeploy all?', `Running chats and background work will stop on: ${servers}.`, [
+        const order = hubFirst ? 'The hub restarts first, then the remote servers are redeployed.' : 'The remote servers are redeployed first, then the hub restarts.'
+        Alert.alert('Update & redeploy all?', `Running chats and background work will stop on: ${servers}. ${order}`, [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Update anyway', style: 'destructive', onPress: () => { void runUpdateAll(true) } },
         ])
@@ -474,7 +477,7 @@ export function ServerProfilesManager({
     void onFollowRunningJob(entry => {
       if (!open) return
       setUpdateAll({ working: true, text: 'A deployment or update is running on the hub.' })
-      setUpdateAllLog(current => [...current.slice(-5), entry])
+      setUpdateAllLog(current => withDeployProgress(current, entry))
     }).then(result => {
       if (!open || !result) return
       // One server's deploy that ended well leaves no status line, so its progress lines go too.
@@ -602,10 +605,10 @@ export function ServerProfilesManager({
       {hubAvailable ? <SecondaryButton icon={Plus} label="Add server" disabled={Boolean(busy) || deployBusy || Boolean(updateAll?.working)} onPress={openDeploy} /> : null}
     </View>
     {hubAvailable && onUpdateAll ? <View style={styles.updateAll}>
-      <SecondaryButton icon={RotateCw} label="Update & redeploy all" accessibilityLabel="Redeploy every remote server from the hub, update the supported CLIs on each server, then restart the hub" busy={Boolean(updateAll?.working)} disabled={Boolean(busy) || deployBusy || redeploying || Boolean(updateAll?.working)} onPress={() => { void runUpdateAll(false) }} />
+      <SecondaryButton icon={RotateCw} label="Update & redeploy all" accessibilityLabel="Restart the hub, redeploy every remote server from it, and update the supported CLIs on each server" busy={Boolean(updateAll?.working)} disabled={Boolean(busy) || deployBusy || redeploying || Boolean(updateAll?.working)} onPress={() => { void runUpdateAll(false) }} />
       {updateAll ? <Text accessibilityRole={updateAll.failed ? 'alert' : undefined} style={[styles.help, { color: updateAll.failed ? colors.red : colors.muted }]}>{updateAll.text}</Text> : null}
       {updateAllLog.length ? <View style={styles.deployLog}>
-        {updateAllLog.map((entry, index) => <Text key={`${entry.phase}-${index}`} style={[styles.deployLogLine, { color: colors.muted }]} numberOfLines={2}>{entry.message}</Text>)}
+        {updateAllLog.map((entry, index) => <Text key={`${entry.phase}-${index}`} style={[styles.deployLogLine, { color: entry.phase === 'failed' ? colors.red : colors.muted }]} numberOfLines={2}>{entry.message}</Text>)}
       </View> : null}
     </View> : null}
 
