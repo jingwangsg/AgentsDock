@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-11-29 — Server tests run without the account's home
+
+- The server's test suite read the account's provider data and ran the CLIs installed in its home. It read ~/.codex/auth.json, ~/.codex/config.toml (whose settings changed server defaults in the tests), ~/.claude.json, the Claude and Codex transcripts and ~/.cursor/chats; wrote under ~/.cursor/chats and ~/.sky; and started the Sky, Claude, Codex and Cursor CLIs installed there with the real home, so Sky went online with the account's login. The test package now sets HOME to a new temporary directory before any server module loads, unsets the variables that name provider directories (CODEX_HOME, CODEX_SESSIONS_ROOT, CLAUDE_CONFIG_DIR, CLAUDE_PROJECTS_ROOT, the Cursor and XDG directories, the agent working directory), and removes the home's directories from PATH, except the test interpreter's own. Two remote-server tests asked `ssh -G` for a host, which reads the account's ~/.ssh/config whatever HOME is; they now fix that answer.
+- Two Cursor goal queue tests passed only because the Claude and Cursor CLIs were installed in the account's home. They now stub the CLI check, as other tests do; without those CLIs they failed.
+- Checked with the full suite (6,795 tests in 8 shards) and an audit hook that recorded every file access and process start under the account's home: none in the test process or its Python children, no CLI from the home started, and no child started with the real HOME. The remaining runs of the real `ssh` read only temporary config files given with `-F`. Not checked: CI, which runs the suite with `uv run` from a checkout inside HOME.
+- Availability: source only (tests).
+
 ## 2026-11-29 — A CLI check that gets no answer no longer reports the CLI as incompatible
 
 - Before a Cursor turn starts, the server runs four commands of the Cursor CLI (`--help`, `about`, `--version`, `status`) when its last check is older than 60 s, each with a 6-second limit. On a host under heavy load one of them did not answer in time (measured: `--help` took 4.4 to 5 s at load averages between 56 and 178 on 10 cores, and `about` exceeded 6 s). The server read a `--help` without an answer as a CLI that has none of the required flags: "Cursor CLI … is installed but is incompatible … Missing required flags:" followed by all ten. It stored that for 60 s and refused every Cursor turn in that time. `about`, `--version` and `status` without an answer ended the same way with other texts.
