@@ -44,7 +44,7 @@ class CodexSubagentIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.ns = {
             "Any": object, "CodexAppServerManager": object, "re": re, "asyncio": asyncio,
             "OrderedDict": OrderedDict,
-            "STORE": self.store, "BACKEND_CODEX": "codex",
+            "STORE": self.store, "BACKEND_CODEX": "codex", "BACKEND_CURSOR": "cursor",
             "SUBAGENT_SNAPSHOT_TEXT_LIMIT": 200, "SUBAGENT_SNAPSHOT_LOG_LIMIT": 8,
             "SUBAGENT_SNAPSHOT_STATE_LIMIT": 64, "CODEX_SUBAGENT_RECONCILE_LIMIT": 32,
             "CODEX_SUBAGENT_INDEX_LOCK": threading.RLock(),
