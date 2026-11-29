@@ -52394,6 +52394,13 @@ def history_item_cursor_digest(item: dict[str, Any]) -> str:
             # Legacy text-only cursors safely mismatch the first identified
             # boundary row; never discard a newly appended repeated reply.
             identity = ["assistant", "claude", origin["session_id"].lower(), origin["event_id"].lower()]
+    if (
+        item.get("kind") == "user"
+        and item.get("provider_user_authored") is True
+        and isinstance(runtime_origin, dict)
+        and runtime_origin.get("provider") == "claude"
+    ):
+        identity = ["user", "claude_user_authored", identity[1]]
     if (item.get("kind") == "user" and item.get("provider_runtime_context") in ("subagent_notification", "turn_aborted", "provider_notice")
         and item.get("provider_user_authored") is not True and isinstance(runtime_origin, dict)
         and runtime_origin.get("provider") == "codex" and runtime_origin.get("kind") == item["provider_runtime_context"]
@@ -53145,8 +53152,6 @@ def history_message_match_details(
     if kind != "assistant":
         if metadata.get("provider_user_authored") is True:
             details["provider_user_authored"] = True
-        if metadata.get("provider_generated") is True:
-            details["provider_generated"] = True
         if details["backend"] in ("", BACKEND_CLAUDE):
             origin = normalized_history_provider_origin(raw_origin) or {}
             if origin or details["backend"] == BACKEND_CLAUDE:
@@ -53350,6 +53355,14 @@ def history_timeline_message_keys(
                         if pid:
                             credit["provider_session_id"] = pid.lower()
                 elif event_type in {"turn_finished", "turn_stopped"}:
+                    if not credit.get("provider_session_id") and event.get("backend") in (None, "", BACKEND_CLAUDE):
+                        pid = (normalized_history_provider_origin({
+                            "provider": "claude",
+                            "session_id": event.get("provider_session_id"),
+                        }) or {}).get("session_id")
+                        if pid:
+                            credit["backend"] = credit.get("backend") or BACKEND_CLAUDE
+                            credit["provider_session_id"] = pid.lower()
                     end_ts = timestamp_from_iso(event.get("ts"))
                     if end_ts is not None:
                         credit["end_ts"] = end_ts

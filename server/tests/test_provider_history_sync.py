@@ -2928,6 +2928,40 @@ class OwnTurnHistorySyncTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(imported_user.get("provider_user_authored"))
 
+        with self.subTest("cross_cursor_human_after_replyless_wake_is_not_dropped"):
+            await self.asyncSetUp()
+            await self.opened_after_a_first_turn()
+            # Pass 1: a reply-less/stopped mailbox wake commits to the durable cursor.
+            self.add(
+                [claude_record("user", wake_text, "u-wake-pass1", timestamp="2026-11-29T12:00:00.200Z")],
+                [
+                    {**mailbox_wake("run-wake-pass1"), "backend": "claude", "ts": "2026-11-29T12:00:00Z"},
+                    {"type": "provider_session", "run_id": "run-wake-pass1", "backend": "claude",
+                     "provider_session_id": CLAUDE_SESSION, "ts": "2026-11-29T12:00:00Z"},
+                    {"type": "turn_stopped", "run_id": "run-wake-pass1", "backend": "claude",
+                     "ts": "2026-11-29T12:00:01Z"},
+                ],
+            )
+            await self.sync()
+            self.assertEqual(self.imported(), [])
+            # Pass 2: human types identical wake text with clientUserMessageId after the committed cursor.
+            self.add([
+                claude_record(
+                    "user", wake_text, "u-human-pass2",
+                    timestamp="2026-11-29T12:02:00.000Z", clientUserMessageId="human-msg-2",
+                ),
+                claude_record("assistant", "Human follow-up answer", "a-human-pass2", timestamp="2026-11-29T12:02:02.000Z"),
+            ], [])
+            await self.sync()
+            self.assertEqual(self.imported(), [
+                ("turn_started", wake_text),
+                ("assistant_text", "Human follow-up answer"),
+            ])
+            imported_user = next(
+                payload for batch in self.batches for etype, payload in batch if etype == "turn_started"
+            )
+            self.assertTrue(imported_user.get("provider_user_authored"))
+
 
 class TurnStartSentTextHashTests(unittest.IsolatedAsyncioTestCase):
     """The sent-text hash a turn records is the hash of what the transcript reader returns for its record."""
