@@ -1,5 +1,15 @@
 # Public development log
 
+## 2026-11-30 — History sync no longer imports AgentsDock's own turns as messages added outside the chat
+
+- Opening a chat catches its timeline up with messages added to the provider transcript outside AgentsDock (in the provider's own CLI or on another machine). Two kinds of AgentsDock's own content came back as such messages.
+- Turns whose timeline shows other text than the provider was sent. A mailbox wake shows no input while the provider receives the wake instruction; a cross-chat delivery shows its body while the provider receives it in its envelope. The sync compared provider records with the timeline's text only, so the provider's record of such a turn never matched and was imported as a new message from the user: the wake instruction appeared as a "You" message. The server now records, for every turn whose shown text differs from what it sent, the hash of the sent text (`provider_input_text_sha256`), and the sync counts the provider's record of that text as the turn's own. Mailbox wakes recorded before this change carry the hash of their one-line instruction and match the same way.
+- A reply Claude was writing when a message was sent into the running turn. The timeline shows the sent message first, the transcript records it after that reply, and the sync, which matches in order, imported the reply a second time. A provider record whose Claude record id the timeline already shows now matches in either order.
+- A reply Claude wrote while no run was open, for example when a background task woke it right after its run ended, is still imported: the timeline had never shown it.
+- Tests reproduce each case and fail on the previous code: mailbox wakes recorded with either hash, after a server restart that reloads the sync cursor, without a cursor, and after compaction; a delivery shown as its body; a reply recorded after a message sent meanwhile. They also pin that messages added in the provider's own CLI and a reply written outside a run are still imported, and that a Canvas comment turn, whose provider record history sync reads back as the shown comment, still matches. Checked by replaying one affected chat's recorded sync, read-only, with its real transcript and timeline: the previous code produced the ten rows that sync had imported, this change keeps only the one reply that had never been shown. Not run: a live mailbox wake or a delivery on a test server.
+- Rows imported earlier are unchanged; their handling is decided separately. The apps are unchanged.
+- Availability: source only.
+
 ## 2026-11-29 — Desktop: a mailbox wake no longer shows an empty "You" row in Cursor, Antigravity and OpenCode chats
 
 - A turn that the server starts because peer mail arrived has no user text: its `turn_started` has an empty prompt and the server's wake marker. The desktop timeline left that input out only for Codex and Claude chats (the rule dates from when only those two had mailbox wakes), so every wake of a Cursor, Antigravity or OpenCode chat drew an empty bordered row above the agent's work. The rule now applies to every backend; the phone already made no such distinction.

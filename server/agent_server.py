@@ -52469,6 +52469,8 @@ def history_message_match_details(
 def history_messages_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if left["key"][0] != right["key"][0]:
         return False
+    if left.get("sent_key") == right["key"] or right.get("sent_key") == left["key"]:
+        return True
     claude = BACKEND_CLAUDE in (left.get("backend"), right.get("backend"))
     if claude and left["key"][0] == "assistant":
         if any(side.get("backend") not in (None, "", BACKEND_CLAUDE) for side in (left, right)):
@@ -52498,6 +52500,8 @@ def history_message_match_tokens(details: dict[str, Any]) -> list[tuple[str, ...
         tokens.insert(0, (kind, "claude_id", details["message_id"]))
     if details.get("canonical_key", ("", ""))[1]:
         tokens.append((kind, "claude_clean", details["canonical_key"][1]))
+    if details.get("sent_key"):
+        tokens.append((kind, "text", details["sent_key"][1]))
     return tokens
 
 
@@ -52646,6 +52650,12 @@ def history_timeline_message_keys(
                 metadata["provider_session_id"] = metadata.get("provider_session_id") or provider_runs[run_id]
             details = history_message_match_details(key[0], text, metadata)
             details.update(seq=raw_seq, run_id=run_id)
+            sent = event.get("provider_input_text_sha256") or event.get("provider_input_sha256")
+            if key[0] == "user" and history_dedup_key("user", "", source_text_sha256=sent)[1]:
+                # The provider holds the text this turn was sent, which the timeline can show differently (a mailbox
+                # wake as nothing, a delivery as its body): either text is the turn's. Mailbox wakes recorded before
+                # provider_input_text_sha256 carry the hash of their raw one-line instruction, which is the same.
+                details["sent_key"] = ("user", sent)
             if details.get("message_id") and details.get("canonical_key"):
                 # Hash block joins incrementally: retaining complete text for
                 # every ownership credit would undo the scanner's memory cap.
@@ -52749,8 +52759,13 @@ def reconcile_cursor_history_items(
     last_owned_credit = max((index for index, owner in enumerate(owners) if owner), default=-1)
     timeline_index = 0
     consumed_seq = after_seq
+    consumed_out_of_order: set[int] = set()
     for index, details in enumerate(item_details):
         while timeline_index < len(credits):
+            if timeline_index in consumed_out_of_order:
+                consumed_seq = timeline_messages[timeline_index][0]
+                timeline_index += 1
+                continue
             if history_messages_match(details, credits[timeline_index]):
                 consumed_seq = timeline_messages[timeline_index][0]
                 timeline_index += 1
@@ -52758,6 +52773,15 @@ def reconcile_cursor_history_items(
             if timeline_index < last_owned_credit and not any(owner > index for owner in owners[timeline_index]):
                 timeline_index += 1
                 continue
+            # The CLI can record a message Claude was writing after one the timeline shows ahead of it (a message
+            # sent meanwhile): the same Claude record id is the same message in either order.
+            later = next((position for position in range(timeline_index + 1, len(credits))
+                          if position not in consumed_out_of_order and details.get("message_id")
+                          and credits[position].get("message_id") == details["message_id"]
+                          and history_messages_match(details, credits[position])), None)
+            if later is not None:
+                consumed_out_of_order.add(later)
+                break
             fresh.append(items[index])
             break
         else:
@@ -79005,6 +79029,10 @@ async def _start_turn_locked(
                if is_async_route_message(delivery_record or {}) else {}),
             "backend": backend,
             "prompt": display_prompt,
+            # History sync matches the provider's record of this turn by the text it was sent, which the timeline
+            # does not hold when it shows other text (a mailbox wake shows none, a delivery its body).
+            **({"provider_input_text_sha256": history_dedup_key("user", req.prompt)[1]}
+               if display_prompt != req.prompt else {}),
             "file_ids": display_file_ids if display_file_ids is not None else req.file_ids,
             "chat_references": chat_reference_dicts(req.chat_references),
             "team_references": team_reference_dicts(req.team_references),
