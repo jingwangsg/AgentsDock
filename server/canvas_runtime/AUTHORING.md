@@ -34,9 +34,26 @@ summary.
    available for content the SDK does not cover. Do not create helper files or
    import packages, local modules or network resources; the preview has no
    network access.
-5. Run the check command given in the system prompt on the saved file and fix
-   every reported error. For later changes, read and edit the same file;
-   preserve existing state keys and user choices.
+5. Run the check command given in the system prompt on the saved file, and
+   again after every later change. It compiles the Canvas and then runs its
+   code: it renders the first page and the pages its selects, buttons and
+   checkboxes lead to. An `error` line is a defect the reader would see: an
+   exception or an endless loop (the app shows the error text, or stops
+   answering, instead of the Canvas), or a formula shown as source (KaTeX
+   rejects it, or a JavaScript string took its backslash). Fix every error,
+   and each `warning` unless it is what you meant. One warning is a `$…$`
+   formula in plain text, which the page shows as typed: write a formula
+   with `tex`, and put TeX or shell source that is meant to be read as
+   source in `Code`. A `note:` line says what the check could not render, at
+   worst the whole Canvas although the first line says `OK`: look at that
+   part yourself. The check uses each control once, so it does not cover
+   combinations of controls. It does not run effects, timers or the drawing
+   of charts, does not type into inputs, hover or use the keyboard, and does
+   not load the state an earlier version saved. An exception on a path taken
+   only where the page lacks something the Canvas asks it for
+   (`window.someApi ? … : …`) ends as a note, not as an error. Hand over the
+   link only when the check reports no error. For later changes, read and
+   edit the same file; preserve existing state keys and user choices.
 6. End with a short conclusion and a Markdown link to the absolute
    `.canvas.tsx` path. AgentsDock associates the artifact with this chat and
    opens its preview beside it. Do not duplicate the whole report in the chat.
@@ -57,6 +74,11 @@ destinations from the same data.
 
 During preview, click through the diagram links and verify that each subpage
 opens under the matching node name.
+
+`computeDAGLayout` takes a graph without cycles and throws for any other, which
+leaves the reader with the error instead of the Canvas. For a flow with a
+feedback loop, lay out the forward edges only and draw the feedback edge on top
+afterwards, between the positions the layout returned.
 
 ## Paper-style subpages
 
@@ -112,7 +134,7 @@ opening a source file or reading another page.
 
 ## Components and design
 
-The SDK includes Markdown, Stack, Row, Grid, H1/H2/H3, Text,
+The SDK includes Markdown, tex, Stack, Row, Grid, H1/H2/H3, Text,
 Card/CardHeader/CardBody, Table, LineChart, BarChart, PieChart, Callout, Stat,
 Pill, DiffView/DiffStats, TodoList, UsageBar, form controls and
 computeDAGLayout. Exact signatures are in the declarations.
@@ -127,6 +149,56 @@ report in one summary table with value, unit and source. Use Callout only for
 a caveat the reader must not miss, Pill only for a status word in a row, and
 Stat only when the user asked for a dashboard of live metrics. Add a chart
 where a trend or distribution is the finding.
+
+Outside Markdown, write text that holds formulas with the `tex` tag, wherever
+a component or your own HTML element takes content: `Text`, headings, `Table`
+cells, `CardHeader`, `Stat`, `Pill`, `Callout`, the node and edge labels of a
+diagram. `` tex`编码器 $f_\theta$ 输出 $z$` `` is one label with text and two
+formulas, typeset as in Markdown; `$$…$$` is a display formula on a line of its
+own. Never spell a symbol as plain text (`f_θ`, `x_t^2`). The tag reads its
+template raw, so each backslash is written once. A quoted or template string
+is not raw: there `\theta` becomes a tab and `heta`, so in a Markdown source
+write each TeX backslash twice (`$\\theta$`) or pass the source as
+`` String.raw`…` ``. An SVG `<text>` and chart labels hold plain text only:
+draw the boxes and labels of a diagram as HTML elements over an SVG that holds
+the edges.
+
+```tsx
+import { Table, tex, useHostTheme } from '@zed/canvas';
+
+const NODES = [
+  { id: 'encoder', x: 0, y: 44, label: tex`编码器 $f_\theta$ 输出 $z$` },
+  { id: 'decoder', x: 210, y: 0, label: tex`Decoder $g_\phi$` },
+  { id: 'loss', x: 420, y: 44, label: tex`$$\mathcal{L} = \lVert x - \hat{x} \rVert^2$$` },
+];
+
+export default function Method() {
+  const theme = useHostTheme();
+  const edge = { stroke: theme.text.tertiary, markerEnd: 'url(#arrow)' };
+  return (
+    <>
+      <div style={{ overflowX: 'auto' }}>
+        <div style={{ position: 'relative', width: 570, height: 92 }}>
+          <svg width={570} height={92} style={{ position: 'absolute', left: 0, top: 0 }}>
+            <marker id="arrow" viewBox="0 0 10 10" refX={9} refY={5} markerWidth={7} markerHeight={7} orient="auto">
+              <path d="M0 1L10 5L0 9z" fill={theme.text.tertiary} />
+            </marker>
+            <line x1={150} y1={56} x2={210} y2={36} {...edge} />
+            <line x1={360} y1={36} x2={420} y2={56} {...edge} />
+          </svg>
+          {NODES.map(node => (
+            <div key={node.id} data-canvas-id={node.id} style={{ position: 'absolute', left: node.x, top: node.y, width: 150, height: 48, display: 'grid', placeItems: 'center', border: `1px solid ${theme.stroke.primary}`, borderRadius: 6 }}>
+              {node.label}
+            </div>
+          ))}
+          <div style={{ position: 'absolute', left: 162, top: 22, fontSize: 12, color: theme.text.secondary }}>{tex`$z = f_\theta(x)$`}</div>
+        </div>
+      </div>
+      <Table headers={['Symbol', 'Meaning']} rows={[[tex`$f_\theta$`, 'encoder'], [tex`$z$`, tex`code of size $d$`]]} />
+    </>
+  );
+}
+```
 
 Use `useHostTheme()` for colors: `theme.text.primary`, `theme.text.secondary`,
 `theme.bg.editor`, `theme.stroke.primary`, `theme.accent.primary`,

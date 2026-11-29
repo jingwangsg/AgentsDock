@@ -1062,6 +1062,42 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         self.assertIn("Read: part3.py", [e["text"] for e in by_name["Continue after edit"]["subagent_log"]])
         self.assertEqual(by_name["Continue after edit"]["subagent_summary"], "All three parts finished.")
 
+    def test_stream_ceiling_stopped_foreground_and_background_tasks_stay_stopped_when_resumed_in_same_run(self) -> None:
+        self.sub_agent("agent-fg", "call-fg", [
+            self.prompt("Foreground worker", "2:21"),
+            self.step(("Read", {"path": "a.py"})),
+            self.prompt("Finish foreground", "2:22"),
+            self.step(text="Foreground finished."),
+        ], parent="parent-1")
+        self.sub_agent("agent-bg", "call-bg", [
+            self.prompt("Background worker", "2:21"),
+            self.step(("Read", {"path": "b.py"})),
+        ], parent="parent-1")
+
+        self.start_task("call-fg", "Foreground worker", run_id="run-1")
+        self.start_task("call-bg", "Background worker", run_id="run-1")
+        self.add(
+            "tool_finished",
+            run_id="run-1",
+            tool_id="call-bg",
+            exit_code=0,
+            output=json.dumps({"agentId": "agent-bg", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}),
+        )
+        # Stream ceiling ended Start 1 of run-1 and emitted CURSOR_TOOL_STOPPED_OUTPUT for both tasks.
+        self.add("tool_finished", run_id="run-1", tool_id="call-fg", exit_code=1, output=agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+        self.add("tool_finished", run_id="run-1", tool_id="call-bg", exit_code=1, output=agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+        # Start 2 of the same run resumes agent-fg and finishes cleanly.
+        self.start_task("call-fg-resume", "Finish foreground", run_id="run-1", resume="agent-fg")
+        self.add("tool_finished", run_id="run-1", tool_id="call-fg-resume", exit_code=0, output="done")
+        self.add("turn_finished", run_id="run-1", backend="cursor", exit_code=0)
+
+        by_name = self.states()
+        self.assertEqual(by_name["Foreground worker"]["subagent_status"], "stopped")
+        self.assertEqual(by_name["Background worker"]["subagent_status"], "stopped")
+        self.assertEqual(by_name["Finish foreground"]["subagent_status"], "completed")
+        self.assertEqual(by_name["Foreground worker"]["subagent_run_index"], 0)
+        self.assertEqual(by_name["Finish foreground"]["subagent_run_index"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

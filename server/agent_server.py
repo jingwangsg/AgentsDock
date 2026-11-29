@@ -1265,28 +1265,55 @@ OPENCODE_MAX_TOOL_CALLS = max(
     32,
     int(agentsdock_setting("OPENCODE_MAX_TOOL_CALLS", "4096")),
 )
+# Runaway-stream ceilings per CLI start (against the 6 h turn budget).
+# Measured on Cursor CLI 2026.11.22:
+# - gemini-4-neon-xhigh multi-tool burst: 0.95 MiB/min (342 MiB over 6 h); editToolCall/completed embeds
+#   both beforeFullFileContent and afterFullFileContent (~227 KiB per tiny edit on a 100 KiB file, up to
+#   696 KiB per edit on a 324 KiB file; sustained edit capture 0.27 MiB/min = 97 MiB over 6 h).
+# - claude-sonnet-5-thinking-high: 16.5 chars per thinking/delta (~319 lines/min, 54.5 KiB/min = 19 MiB
+#   over 6 h). Cursor excludes reasoning_delta from stream_event_count (still counted in stream_bytes) so
+#   event counts reflect complete events (~10-15k max over 6 h at CURSOR_MAX_TOOL_CALLS=4096).
+# 100,000 events and 512 MiB stay comfortably above normal 6 h turns while still catching runaway floods.
 OPENCODE_MAX_STREAM_EVENTS = max(
-    100,
-    int(agentsdock_setting("OPENCODE_MAX_STREAM_EVENTS", "20000")),
+    20_000,
+    int(agentsdock_setting("OPENCODE_MAX_STREAM_EVENTS", "100000")),
 )
 OPENCODE_MAX_STREAM_BYTES = max(
-    1_000_000,
-    int(agentsdock_setting("OPENCODE_MAX_STREAM_BYTES", str(64 * 1024 * 1024))),
+    64 * 1024 * 1024,
+    int(agentsdock_setting("OPENCODE_MAX_STREAM_BYTES", str(512 * 1024 * 1024))),
 )
 OPENCODE_PROMPT_POLICY_VERSION = "1"
 CURSOR_MAX_STREAM_EVENTS = max(
-    100,
-    int(agentsdock_setting("CURSOR_MAX_STREAM_EVENTS", "20000")),
+    20_000,
+    int(agentsdock_setting("CURSOR_MAX_STREAM_EVENTS", "100000")),
 )
 CURSOR_MAX_STREAM_BYTES = max(
-    16 * 1024 * 1024,
+    32 * 1024 * 1024,
     int(
         agentsdock_setting(
             "CURSOR_MAX_STREAM_BYTES",
+            str(512 * 1024 * 1024),
+        )
+    ),
+)
+# Per-start cap on durable assistant_text bytes appended to the event log.
+# Kept near the former 32 MiB stream ceiling so raising CURSOR_MAX_STREAM_BYTES to 512 MiB
+# for large editToolCall payloads cannot let a runaway assistant-text flood write 512 MiB+ per start.
+CURSOR_MAX_ASSISTANT_TEXT_BYTES = max(
+    16 * 1024 * 1024,
+    int(
+        agentsdock_setting(
+            "CURSOR_MAX_ASSISTANT_TEXT_BYTES",
             str(32 * 1024 * 1024),
         )
     ),
 )
+CURSOR_STREAM_CEILING_CONTINUABLE_KINDS = frozenset({
+    "bytes",
+    "events",
+    "tool_calls",
+    "line_bytes",
+})
 STOP_GRACE_SECONDS = float(agentsdock_setting("STOP_GRACE_SECONDS", "2.0"))
 PROCESS_STREAM_LIMIT = int(agentsdock_setting("PROCESS_STREAM_LIMIT", str(16 * 1024 * 1024)))
 CODEX_APP_SERVER_JSONL_LIMIT_BYTES = max(
@@ -2158,6 +2185,25 @@ CURSOR_PROVIDER_RETRY_PROMPTS = frozenset((
     CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT,
     CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT,
 ))
+CURSOR_STREAM_CEILING_CONTINUE_PREFIX = "[AgentsDock stream ceiling continue]"
+CURSOR_STREAM_CEILING_CONTINUE_SUFFIX = "[End AgentsDock stream ceiling continue]"
+
+
+def is_cursor_provider_retry_prompt(
+    text: str,
+    *,
+    include_bare_go_on: bool,
+) -> bool:
+    """Whether a stored Cursor prompt is a server-injected retry or stream-ceiling continue."""
+    stripped = text.strip()
+    if stripped in CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS:
+        return True
+    if include_bare_go_on and stripped == CURSOR_PROVIDER_RETRY_PROMPT:
+        return True
+    return (
+        stripped.startswith(CURSOR_STREAM_CEILING_CONTINUE_PREFIX)
+        and stripped.endswith(CURSOR_STREAM_CEILING_CONTINUE_SUFFIX)
+    )
 # The output recorded for a tool call that was open when its turn was stopped. The subagent snapshot reads it
 # to tell a stopped `task` call from a failed one.
 CURSOR_TOOL_STOPPED_OUTPUT = "Cursor tool stopped before completion."
@@ -34477,6 +34523,113 @@ def _sanitize_interrupted_subagent_note_text(value: object, *, max_len: int = 12
     return cleaned[:max_len].strip()
 
 
+async def format_cursor_interrupted_subagents_note(
+    interrupted_subagents: list[dict[str, Any]],
+    note_cwd: str,
+    *,
+    session_id: str,
+    in_turn_continue: bool = False,
+    interrupted_by_send_now: bool = False,
+) -> str:
+    """Format the `[AgentsDock interrupted sub-agents]` block with fresh store progress."""
+    if not interrupted_subagents:
+        return ""
+    progress_by_agent: dict[str, dict[str, Any]] = {}
+    try:
+        def _load_interrupted_progress() -> dict[str, dict[str, Any]]:
+            loaded: dict[str, dict[str, Any]] = {}
+            for item in interrupted_subagents:
+                aid = str(item.get("agent_id") or "").strip()
+                if aid:
+                    loaded[aid] = cursor_history.subagent_progress_summary(aid, note_cwd)
+            return loaded
+
+        progress_by_agent = await asyncio.to_thread(_load_interrupted_progress)
+    except Exception as exc:
+        logger.warning(
+            "cursor interrupted sub-agent progress read skipped session=%s error_type=%s",
+            session_id,
+            type(exc).__name__,
+        )
+    has_progress = False
+    bullet_lines: list[str] = []
+    for subagent in interrupted_subagents:
+        aid = str(subagent.get("agent_id") or "").strip()
+        if not aid:
+            continue
+        progress = progress_by_agent.get(aid) or {}
+        progress_parts: list[str] = []
+        completed = progress.get("completed_steps")
+        if isinstance(completed, list):
+            clean_completed = [
+                clean for step in completed
+                if (clean := _sanitize_interrupted_subagent_note_text(step))
+            ]
+            if clean_completed:
+                progress_parts.append("completed: " + ", ".join(clean_completed))
+        interrupted_steps = progress.get("interrupted_steps")
+        if isinstance(interrupted_steps, list):
+            clean_interrupted = [
+                clean for step in interrupted_steps
+                if (clean := _sanitize_interrupted_subagent_note_text(step))
+            ]
+            if clean_interrupted:
+                progress_parts.append("interrupted during: " + "; ".join(clean_interrupted))
+        if progress_parts:
+            has_progress = True
+        progress_suffix = f" ({'; '.join(progress_parts)})" if progress_parts else ""
+        safe_desc = _sanitize_interrupted_subagent_note_text(subagent.get("description")) or "Sub-agent"
+        safe_kind = _sanitize_interrupted_subagent_note_text(subagent.get("kind"), max_len=48)
+        bullet_lines.append(
+            f"- {safe_desc}"
+            f"{' (' + safe_kind + ')' if safe_kind else ''}: agent ID {aid}"
+            f"{progress_suffix}\n"
+        )
+    if not bullet_lines:
+        return ""
+    progress_guidance = (
+        " Do not repeat steps listed as completed."
+        if has_progress
+        else ""
+    )
+    if in_turn_continue:
+        return (
+            "[AgentsDock interrupted sub-agents]\n"
+            "The previous Cursor CLI process in this turn was ended while these sub-agents were still running. "
+            "They ended with it and returned nothing:\n"
+            + "".join(bullet_lines)
+            + "Each one still has the context of its work so far. Continue that work by calling the Task tool "
+            "with `resume` set to the agent ID and a prompt that says what remains; a command it was running "
+            f"when it was interrupted did not finish.{progress_guidance}\n"
+            "[End AgentsDock interrupted sub-agents]"
+        )
+    if interrupted_by_send_now:
+        return (
+            "\n\n[AgentsDock interrupted sub-agents]\n"
+            "The message above was sent with Send now, which interrupted the running turn while these "
+            "sub-agents were still in progress. They ended with that turn and returned nothing:\n"
+            + "".join(bullet_lines)
+            + "Each one still has the context of its work so far. Unless the message above cancels, "
+            "stops, or replaces that work with a different direction, continue each one alongside "
+            "handling the message above by calling the Task tool with `resume` set to the agent ID and "
+            "a prompt that says what remains; a command it was running when it was interrupted did not "
+            f"finish.{progress_guidance} If the message cancels that work or redirects you away from it, "
+            "leave them stopped.\n"
+            "[End AgentsDock interrupted sub-agents]\n"
+        )
+    return (
+        "\n\n[AgentsDock interrupted sub-agents]\n"
+        "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
+        "They ended with it and returned nothing:\n"
+        + "".join(bullet_lines)
+        + "Each one still has the context of its work so far. If the message above still calls for that work, "
+        "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
+        f"remains; a command it was running when it was interrupted did not finish.{progress_guidance} If the message asks for "
+        "something else, leave them as they are.\n"
+        "[End AgentsDock interrupted sub-agents]\n"
+    )
+
+
 def _parse_event_timestamp_ms(value: object) -> int | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -34726,11 +34879,11 @@ def derive_cursor_interrupted_subagents(
     target_clean = bool(target_info and target_info["clean_success"])
     if target_clean:
         return [], run_provider_id, None, {}
-    cut_off = [
-        entry for entry in target_calls.values()
-        if entry["state"] in {"open", "background"}
-    ]
-    if not cut_off:
+    has_cut_off = any(
+        entry["state"] in {"open", "background"}
+        for entry in target_calls.values()
+    )
+    if not has_cut_off:
         return [], run_provider_id, None, {}
 
     stores = cursor_history.subagent_transcripts(
@@ -34741,17 +34894,21 @@ def derive_cursor_interrupted_subagents(
     if not stores:
         return [], run_provider_id, None, {}
 
-    resolved: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
-    for entry in cut_off:
+    resolved_all: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+    for entry in target_calls.values():
         found = None
         for lookup_key in (entry["resume"], entry["raw_resume"], entry["call_id"]):
             if lookup_key and lookup_key in stores:
                 found = stores[lookup_key]
                 break
         if found is not None:
-            resolved.append((entry, found[0], found[1]))
+            resolved_all.append((entry, found[0], found[1]))
 
-    if not resolved:
+    resolved_cut_off = [
+        item for item in resolved_all
+        if item[0]["state"] in {"open", "background"}
+    ]
+    if not resolved_cut_off:
         return [], run_provider_id, None, {}
 
     if not run_provider_id:
@@ -34765,7 +34922,7 @@ def derive_cursor_interrupted_subagents(
         if run_started_ms is None:
             return [], None, None, {}
         roots: set[str] = set()
-        for _, store, _ in resolved:
+        for _, store, _ in resolved_cut_off:
             root_parent = str(store.get("root_parent_id") or "").strip()
             if not root_parent:
                 continue
@@ -34782,14 +34939,23 @@ def derive_cursor_interrupted_subagents(
 
     by_agent_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
     kept_runs_by_agent: dict[str, int] = {}
-    for entry, store, transcript in resolved:
+    for entry, store, transcript in resolved_all:
         if store.get("root_parent_id") != run_provider_id:
+            continue
+        agent_id = str(store["id"])
+        # A later in-turn continue (e.g. after a stream ceiling) can resume and cleanly
+        # finish an earlier cut-off sub-agent in the same run_id; drop it instead of
+        # re-offering it on the next turn.
+        if entry["state"] == "closed":
+            by_agent_id.pop(agent_id, None)
+            kept_runs_by_agent.pop(agent_id, None)
             continue
         if entry["state"] == "background":
             check_run_index = None if tail_truncated else entry["run_index"]
             if _subagent_run_ended_in_transcript(transcript, check_run_index):
+                by_agent_id.pop(agent_id, None)
+                kept_runs_by_agent.pop(agent_id, None)
                 continue
-        agent_id = str(store["id"])
         tool_input = entry["tool"].get("input") if isinstance(entry["tool"].get("input"), dict) else {}
         by_agent_id[agent_id] = {
             "agent_id": agent_id,
@@ -39162,12 +39328,19 @@ def history_search_event_record(
         or str(event.get("session_id") or "").strip()
     )
     if projection_session_id:
-        event = project_legacy_imported_provider_event(
+        projected = project_legacy_imported_provider_event(
             event,
             projection_session_id,
         )
-        if event.get(TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD):
+        # A row a history proof turned into metadata is no search hit either: a hidden import
+        # batch's terminal would otherwise stay findable by its generic replay notice.
+        if projected.get(TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD) or (
+            projected is not event and projected.get("metadata_only") is True
+        ):
             return None
+        event = projected
+    if event.get("imported") is True and event.get("metadata_only") is True:
+        return None
     event_type = str(event.get("type") or "")
     if event_type == "turn_steered" and not is_native_steer_event(event):
         return None
@@ -39287,9 +39460,10 @@ def sync_history_search_index(
     for session_id in target_session_ids & active_session_ids:
         repair_projection = session_id in HISTORY_SEARCH_REPAIR_DIRTY
         if repair_projection:
-            # Refresh an evicted proof only for a repair explicitly requested
-            # by a chat read. Ordinary global indexing never discovers logs.
+            # Refresh an evicted proof for a repair explicitly requested by a chat read.
+            # Ordinary global indexing never scans Codex log directories.
             prepare_codex_goal_history_repair(session_id)
+            prepare_claude_history_metadata_repair(session_id)
         path = events_path(session_id)
         if not path.exists():
             connection.execute("DELETE FROM history_search WHERE session_id = ?", (session_id,))
@@ -39313,6 +39487,7 @@ def sync_history_search_index(
 
         indexed_sessions += 1
         internal_run_ids = fork_internal_run_ids(session_id)
+        claude_repair_prepared = repair_projection
         pending: list[tuple[str, str, str, int, str | None, str]] = []
         committed_offset = offset
         with path.open("rb") as source:
@@ -39332,6 +39507,20 @@ def sync_history_search_index(
                     event = json.loads(raw_line.decode("utf-8", "replace"))
                     if not event_files_belong_to_session(event, session_id):
                         continue
+                    if (
+                        not claude_repair_prepared
+                        and (event.get("imported") is True or str(event.get("run_id") or "").startswith("import_"))
+                    ):
+                        # load-bearing: Claude proofs read only the exact source_path stored in this
+                        # chat's own import checkpoints (no directory discovery). Preparing once on
+                        # the first imported row aligns a cold index build with read paths without
+                        # touching chats that have no imports.
+                        prepare_claude_history_metadata_repair(session_id)
+                        claude_repair_prepared = True
+                        if offset == 0:
+                            # This pass is already indexing from byte 0 with the prepared proof;
+                            # clear the rebuild flag it just raised to avoid a duplicate pass.
+                            HISTORY_SEARCH_REPAIR_DIRTY.discard(session_id)
                     record = history_search_event_record(
                         event,
                         internal_run_ids,
@@ -51910,7 +52099,7 @@ def cursor_history_event_item(event: dict[str, Any], *, for_preview: bool = Fals
             )
             if match is None:
                 continue
-            if match[1].strip() in CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS:
+            if is_cursor_provider_retry_prompt(match[1], include_bare_go_on=False):
                 continue
             text = cursor_import_user_preview(match[1]) if for_preview else match[1]
             text = strip_agentsdock_generated_user_text(text, provider_history=True)
@@ -52956,6 +53145,8 @@ def history_message_match_details(
 def history_messages_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if left["key"][0] != right["key"][0]:
         return False
+    if left.get("sent_key") == right["key"] or right.get("sent_key") == left["key"]:
+        return True
     claude = BACKEND_CLAUDE in (left.get("backend"), right.get("backend"))
     if claude and left["key"][0] == "assistant":
         if any(side.get("backend") not in (None, "", BACKEND_CLAUDE) for side in (left, right)):
@@ -52985,6 +53176,8 @@ def history_message_match_tokens(details: dict[str, Any]) -> list[tuple[str, ...
         tokens.insert(0, (kind, "claude_id", details["message_id"]))
     if details.get("canonical_key", ("", ""))[1]:
         tokens.append((kind, "claude_clean", details["canonical_key"][1]))
+    if details.get("sent_key"):
+        tokens.append((kind, "text", details["sent_key"][1]))
     return tokens
 
 
@@ -53133,6 +53326,12 @@ def history_timeline_message_keys(
                 metadata["provider_session_id"] = metadata.get("provider_session_id") or provider_runs[run_id]
             details = history_message_match_details(key[0], text, metadata)
             details.update(seq=raw_seq, run_id=run_id)
+            sent = event.get("provider_input_text_sha256") or event.get("provider_input_sha256")
+            if key[0] == "user" and history_dedup_key("user", "", source_text_sha256=sent)[1]:
+                # The provider holds the text this turn was sent, which the timeline can show differently (a mailbox
+                # wake as nothing, a delivery as its body): either text is the turn's. Mailbox wakes recorded before
+                # provider_input_text_sha256 carry the hash of their raw one-line instruction, which is the same.
+                details["sent_key"] = ("user", sent)
             if details.get("message_id") and details.get("canonical_key"):
                 # Hash block joins incrementally: retaining complete text for
                 # every ownership credit would undo the scanner's memory cap.
@@ -53221,34 +53420,154 @@ def reconcile_cursor_history_items(
         message_details=message_details,
     )
 
+    from bisect import bisect_left
+
     fresh: list[dict[str, str]] = []
     item_details = [
         history_message_match_details(item.get("kind", ""), item.get("text", ""), item, provider_item=True)
         for item in items
     ]
     credits = [message_details.get(seq, {"key": key}) for seq, key in timeline_messages]
-    # Which provider items in this delta could consume each credit. A credit none of
-    # them consumes while a later credit is consumed has no transcript counterpart at
-    # all (a subagent's progress text, a prompt Claude never received): skip it rather
-    # than let it block every credit after it, which re-imported whole conversations.
-    # A trailing unconsumed credit may still be owned by the next delta and is kept.
-    owners = [[index for index, details in enumerate(item_details) if history_messages_match(details, credit)] for credit in credits]
-    last_owned_credit = max((index for index, owner in enumerate(owners) if owner), default=-1)
+    # Lazily populated on the first mismatch: a token index over credits, each credit's last
+    # matching item index (for O(1) unrecorded-credit skips), and backward Patience DP
+    # suffix_best[i] where suffix_best[i][k - 1] is the largest credit index j admitting an
+    # order-preserving matching of size k between items[i:] and credits[j:]. Exact LCS lookahead
+    # skips a shared-text credit only when skipping strictly increases total matched credits.
+    credit_tokens: dict[tuple[str, ...], list[int]] | None = None
+    last_item_for_credit: list[int] | None = None
+    suffix_best: list[list[int]] | None = None
+
+    def ensure_alignment_index() -> None:
+        nonlocal credit_tokens, last_item_for_credit, suffix_best
+        if suffix_best is not None:
+            return
+        tokens: dict[tuple[str, ...], list[int]] = {}
+        for pos, credit in enumerate(credits):
+            for token in history_message_match_tokens(credit):
+                tokens.setdefault(token, []).append(pos)
+        credit_tokens = tokens
+        profile_matches: dict[tuple[Any, ...], list[int]] = {}
+        matching_credits: list[list[int]] = []
+        item_profiles: list[tuple[Any, ...]] = []
+        for details in item_details:
+            msg_id = details.get("message_id")
+            has_credit_id = bool(msg_id and (details["key"][0], "claude_id", msg_id) in tokens)
+            profile = (
+                details["key"],
+                details.get("backend"),
+                msg_id if has_credit_id else bool(msg_id),
+                details.get("provider_session_id") if details.get("backend") == BACKEND_CLAUDE else "",
+                details.get("sent_key"),
+            )
+            item_profiles.append(profile)
+            matched = profile_matches.get(profile)
+            if matched is None:
+                candidate_positions: set[int] = set()
+                for token in history_message_match_tokens(details):
+                    positions = tokens.get(token)
+                    if positions:
+                        candidate_positions.update(positions)
+                matched = [
+                    pos for pos in sorted(candidate_positions)
+                    if history_messages_match(details, credits[pos])
+                ]
+                profile_matches[profile] = matched
+            matching_credits.append(matched)
+        last_item = [-1] * len(credits)
+        seen_profiles: set[tuple[Any, ...]] = set()
+        for i in range(len(item_details) - 1, -1, -1):
+            profile = item_profiles[i]
+            if profile in seen_profiles:
+                continue
+            seen_profiles.add(profile)
+            for pos in matching_credits[i]:
+                if i > last_item[pos]:
+                    last_item[pos] = i
+        last_item_for_credit = last_item
+        table: list[list[int]] = [[] for _ in range(len(item_details) + 1)]
+        best: list[int] = []
+        for i in range(len(item_details) - 1, -1, -1):
+            positions = matching_credits[i]
+            if positions:
+                for k in range(len(best), -1, -1):
+                    bound = len(credits) if k == 0 else best[k - 1]
+                    idx = bisect_left(positions, bound) - 1
+                    if idx < 0:
+                        continue
+                    candidate = positions[idx]
+                    if k == len(best):
+                        best.append(candidate)
+                    elif candidate > best[k]:
+                        best[k] = candidate
+            table[i] = list(best)
+        suffix_best = table
+
+    def lcs(item_pos: int, credit_pos: int) -> int:
+        row = suffix_best[item_pos]
+        lo, hi = 0, len(row)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if row[mid] >= credit_pos:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
     timeline_index = 0
     consumed_seq = after_seq
+    consumed_out_of_order: set[int] = set()
     for index, details in enumerate(item_details):
         while timeline_index < len(credits):
+            if timeline_index in consumed_out_of_order:
+                consumed_seq = timeline_messages[timeline_index][0]
+                timeline_index += 1
+                continue
             if history_messages_match(details, credits[timeline_index]):
                 consumed_seq = timeline_messages[timeline_index][0]
                 timeline_index += 1
                 break
-            if timeline_index < last_owned_credit and not any(owner > index for owner in owners[timeline_index]):
+            ensure_alignment_index()
+            # 1. No matching item ahead at all while a later credit still matches items[index:]:
+            # skip this unrecorded credit (e.g. subagent progress text) in O(1).
+            if (
+                last_item_for_credit[timeline_index] <= index
+                and suffix_best[index]
+                and suffix_best[index][0] > timeline_index
+            ):
                 timeline_index += 1
                 continue
+            # 2. The CLI can record a message Claude was writing after one the timeline shows ahead of it (a
+            # message sent meanwhile): consume a later credit with the same Claude record id out of order
+            # before deciding whether to skip the current credit.
+            if details.get("message_id"):
+                later = next(
+                    (
+                        position
+                        for position in credit_tokens.get((details["key"][0], "claude_id", details["message_id"]), ())
+                        if position > timeline_index
+                        and position not in consumed_out_of_order
+                        and credits[position].get("message_id") == details["message_id"]
+                        and history_messages_match(details, credits[position])
+                    ),
+                    None,
+                )
+                if later is not None:
+                    consumed_out_of_order.add(later)
+                    break
+            # 3. Skip a shared-text credit (such as a mailbox wake that never reached the CLI) only when
+            # skipping strictly increases the maximum order-preserving credits matchable in items[index:].
+            if lcs(index, timeline_index + 1) > lcs(index + 1, timeline_index):
+                timeline_index += 1
+                continue
+            # 4. Otherwise wait; items[index] is unmatched and imported.
             fresh.append(items[index])
             break
         else:
             fresh.append(items[index])
+
+    while timeline_index < len(credits) and timeline_index in consumed_out_of_order:
+        consumed_seq = timeline_messages[timeline_index][0]
+        timeline_index += 1
 
     if timeline_index == len(timeline_messages):
         # Every credit in the window was consumed or skipped as having no transcript counterpart.
@@ -54515,6 +54834,10 @@ async def copy_fork_history(
     stored_parent_events = source_events if source_events is not None else await asyncio.to_thread(
         lambda: list(iter_session_events(parent_id))
     )
+    # load-bearing: the projection below reads only cached proofs. Without one (after a restart, or
+    # evicted) the parent's hidden imported rows would be copied as visible rows into the child, whose
+    # copy has no import checkpoint to hide them again. The caller holds the parent's lifecycle lock.
+    await asyncio.to_thread(prepare_provider_history_metadata_repair, parent_id, wait_for_slot=False)
     parent_events = [
         # Internal clone keeps the hidden-boundary marker durable so the
         # child's semantic index omits this empty provider-only turn while
@@ -71825,6 +72148,264 @@ async def run_cursor_process(
                 )
 
 
+class BoundedStreamLineReader:
+    """Read newline-delimited bytes from an asyncio.StreamReader without losing sync on lines > limit.
+
+    Normal lines (<= limit bytes) return ``(raw_bytes, len(raw_bytes), b"", b"", has_newline)``.
+    Lines exceeding ``limit`` retain only bounded ``head`` and rolling ``tail`` slices, drain the
+    remainder up to ``'\\n'`` (or ``max_drain_bytes`` / EOF) in 64 KiB chunks, and return
+    ``(None, total_bytes, head, tail, has_newline)``. State stays on the instance so
+    ``asyncio.wait_for`` timeouts never lose already-read bytes.
+    """
+
+    def __init__(
+        self,
+        stream: asyncio.StreamReader,
+        *,
+        limit: int,
+        head_bytes: int = 64 * 1024,
+        tail_bytes: int = 4 * 1024,
+        chunk_bytes: int = 64 * 1024,
+    ) -> None:
+        self._stream = stream
+        self._limit = max(1, int(limit))
+        self._head_bytes = max(256, int(head_bytes))
+        self._tail_bytes = max(256, int(tail_bytes))
+        self._chunk_bytes = max(1024, int(chunk_bytes))
+        self._buf = bytearray()
+        self._oversized = False
+        self._oversized_bytes = 0
+        self._oversized_head = bytearray()
+        self._oversized_tail = bytearray()
+
+    def _finish_oversized(self, *, has_newline: bool) -> tuple[bytes | None, int, bytes, bytes, bool]:
+        total = self._oversized_bytes
+        head = bytes(self._oversized_head)
+        tail = bytes(self._oversized_tail)
+        self._oversized = False
+        self._oversized_bytes = 0
+        self._oversized_head.clear()
+        self._oversized_tail.clear()
+        return None, total, head, tail, has_newline
+
+    def _append_oversized(self, data: bytes | bytearray | memoryview) -> None:
+        if not data:
+            return
+        self._oversized_bytes += len(data)
+        if len(self._oversized_head) < self._head_bytes:
+            need = self._head_bytes - len(self._oversized_head)
+            self._oversized_head.extend(data[:need])
+        if len(data) >= self._tail_bytes:
+            self._oversized_tail = bytearray(data[-self._tail_bytes:])
+        else:
+            self._oversized_tail.extend(data)
+            overflow = len(self._oversized_tail) - self._tail_bytes
+            if overflow > 0:
+                del self._oversized_tail[:overflow]
+
+    async def readline(
+        self,
+        *,
+        max_drain_bytes: int | None = None,
+    ) -> tuple[bytes | None, int, bytes, bytes, bool]:
+        while True:
+            if not self._oversized:
+                nl = self._buf.find(b"\n")
+                if nl != -1:
+                    line_len = nl + 1
+                    if line_len <= self._limit:
+                        raw = bytes(self._buf[:line_len])
+                        del self._buf[:line_len]
+                        return raw, line_len, b"", b"", True
+                    self._oversized = True
+                    self._append_oversized(memoryview(self._buf)[:line_len])
+                    del self._buf[:line_len]
+                    return self._finish_oversized(has_newline=True)
+                if len(self._buf) > self._limit:
+                    self._oversized = True
+                    self._append_oversized(self._buf)
+                    self._buf.clear()
+                    if max_drain_bytes is not None and self._oversized_bytes > max_drain_bytes:
+                        return self._finish_oversized(has_newline=False)
+            elif max_drain_bytes is not None and self._oversized_bytes > max_drain_bytes:
+                return self._finish_oversized(has_newline=False)
+
+            read_size = self._chunk_bytes
+            if self._oversized and max_drain_bytes is not None:
+                read_size = min(self._chunk_bytes, max(1, max_drain_bytes + 1 - self._oversized_bytes))
+            chunk = await self._stream.read(read_size)
+            if not chunk:
+                if self._oversized:
+                    return self._finish_oversized(has_newline=False)
+                if not self._buf:
+                    return b"", 0, b"", b"", False
+                if len(self._buf) <= self._limit:
+                    raw = bytes(self._buf)
+                    self._buf.clear()
+                    return raw, len(raw), b"", b"", False
+                self._oversized = True
+                self._append_oversized(self._buf)
+                self._buf.clear()
+                return self._finish_oversized(has_newline=False)
+
+            if self._oversized:
+                nl = chunk.find(b"\n")
+                if nl != -1:
+                    self._append_oversized(memoryview(chunk)[: nl + 1])
+                    self._buf.extend(memoryview(chunk)[nl + 1 :])
+                    return self._finish_oversized(has_newline=True)
+                self._append_oversized(chunk)
+                if max_drain_bytes is not None and self._oversized_bytes > max_drain_bytes:
+                    return self._finish_oversized(has_newline=False)
+            else:
+                self._buf.extend(chunk)
+
+
+def _extract_json_string_field(text: str, key: str) -> str | None:
+    """Decode one JSON string property from a bounded prefix/suffix slice without full parsing."""
+    match = re.search(rf'"{re.escape(key)}"\s*:\s*"', text)
+    if match is None:
+        return None
+    quote_pos = match.end() - 1
+    try:
+        value, _ = json.JSONDecoder().raw_decode(text, quote_pos)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _parse_oversized_cursor_line_metadata(head: bytes, tail: bytes) -> dict[str, Any]:
+    """Extract identifying metadata from a Cursor stream-json line that exceeded PROCESS_STREAM_LIMIT."""
+    head_text = head.decode("utf-8", "replace").lstrip()
+    tail_text = tail.decode("utf-8", "replace")
+    if not head_text.startswith("{"):
+        return {
+            "is_json": False,
+            "event_type": None,
+            "subtype": None,
+            "call_id": None,
+            "tool_name": None,
+            "path": None,
+            "session_id": None,
+            "has_background_reason": False,
+        }
+    tool_call_match = re.search(r'"tool_call"\s*:\s*\{', head_text)
+    header_slice = head_text[: tool_call_match.start()] if tool_call_match is not None else head_text[:1024]
+    event_type = _extract_json_string_field(header_slice, "type")
+    subtype = _extract_json_string_field(header_slice, "subtype")
+    call_id = _extract_json_string_field(header_slice, "call_id")
+    tool_name: str | None = None
+    path_value: str | None = None
+    if tool_call_match is not None:
+        tool_region = head_text[tool_call_match.end() : tool_call_match.end() + 4096]
+        tool_key_match = re.search(r'"([A-Za-z][A-Za-z0-9_]*)ToolCall"\s*:\s*\{', tool_region)
+        if tool_key_match is not None:
+            tool_name = tool_key_match.group(1)
+            args_region = tool_region[tool_key_match.end() :]
+            args_match = re.search(r'"args"\s*:\s*\{', args_region)
+            if args_match is not None:
+                # Search only before large content fields so file content cannot spoof a path.
+                after_args = args_region[args_match.end() :]
+                payload_cut = re.search(
+                    r'"(?:streamContent|content|new_string|old_string|beforeFullFileContent|afterFullFileContent|diffString|result)"\s*:',
+                    after_args,
+                )
+                path_slice = after_args[: payload_cut.start()] if payload_cut is not None else after_args[:2048]
+                for path_key in ("path", "file_path", "target_file"):
+                    candidate = _extract_json_string_field(path_slice, path_key)
+                    if candidate:
+                        path_value = candidate
+                        break
+    session_id = _extract_json_string_field(tail_text, "session_id") or _extract_json_string_field(header_slice, "session_id")
+    has_background_reason = bool(re.search(r'"(?:backgroundReason|isBackground)"\s*:', tail_text))
+    return {
+        "is_json": True,
+        "event_type": event_type,
+        "subtype": subtype,
+        "call_id": call_id,
+        "tool_name": tool_name,
+        "path": path_value,
+        "session_id": session_id,
+        "has_background_reason": has_background_reason,
+    }
+
+
+def _cursor_tool_target_path(tool: dict[str, Any] | None) -> str | None:
+    if not isinstance(tool, dict):
+        return None
+    tool_input = tool.get("input")
+    if not isinstance(tool_input, dict):
+        return None
+    for key in ("path", "file_path", "target_file"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+async def build_cursor_stream_ceiling_continue_prompt(
+    *,
+    stream_ceiling_kind: str,
+    stream_ceiling_detail: str,
+    interrupted_tools: list[dict[str, Any]],
+    interrupted_subagents: list[dict[str, Any]],
+    interrupted_background_commands: int,
+    cwd: str,
+    session_id: str,
+) -> str:
+    """Compose the truthful in-turn continue prompt sent to the next Cursor CLI start after a stream ceiling."""
+    safe_detail = _sanitize_interrupted_subagent_note_text(stream_ceiling_detail, max_len=360) or "stream ceiling"
+    if stream_ceiling_kind == "line_bytes":
+        lead = (
+            f"AgentsDock ended the previous Cursor CLI process because a single stdout JSON line exceeded the "
+            f"per-start {safe_detail}. Continue the task from the current conversation state. "
+            "If the edit or file write already took effect on disk, inspect the file instead of redoing it, "
+            "and avoid rewriting very large files in a single edit or write call (use smaller targeted edits or a script instead)."
+        )
+    else:
+        lead = (
+            f"AgentsDock ended the previous Cursor CLI process because this process start reached the "
+            f"per-start {safe_detail}. Continue the task from the current conversation state."
+        )
+    sections = [CURSOR_STREAM_CEILING_CONTINUE_PREFIX, lead]
+    if interrupted_tools:
+        tool_lines: list[str] = []
+        for tool in interrupted_tools[:20]:
+            safe_name = _sanitize_interrupted_subagent_note_text(tool.get("name"), max_len=64) or "tool"
+            tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+            raw_target = (
+                _cursor_tool_target_path(tool)
+                or (tool_input.get("description") if isinstance(tool_input.get("description"), str) else None)
+                or (tool_input.get("command") if isinstance(tool_input.get("command"), str) else None)
+            )
+            safe_target = _sanitize_interrupted_subagent_note_text(raw_target, max_len=120)
+            tool_lines.append(f"- {safe_name} ({safe_target})" if safe_target else f"- {safe_name}")
+        extra = len(interrupted_tools) - len(tool_lines)
+        if extra > 0:
+            tool_lines.append(f"- ... and {extra} more interrupted tool call{'s' if extra != 1 else ''}")
+        sections.append(
+            "These tool calls were still open when the previous process was ended and did not return a completion event "
+            "(check their state before repeating side effects):\n" + "\n".join(tool_lines)
+        )
+    if interrupted_background_commands > 0:
+        sections.append(
+            f"{interrupted_background_commands} background shell command"
+            f"{'s were' if interrupted_background_commands != 1 else ' was'} still running when the previous process "
+            "was ended and terminated with it."
+        )
+    if interrupted_subagents:
+        subagent_note = await format_cursor_interrupted_subagents_note(
+            interrupted_subagents,
+            cwd,
+            session_id=session_id,
+            in_turn_continue=True,
+        )
+        if subagent_note:
+            sections.append(subagent_note)
+    sections.append(CURSOR_STREAM_CEILING_CONTINUE_SUFFIX)
+    return "\n\n".join(sections)
+
+
 async def _run_cursor_process_impl(
     session_id: str,
     run_id: str,
@@ -71842,6 +72423,7 @@ async def _run_cursor_process_impl(
         CURSOR_ANSI_ESCAPE_RE,
         CursorEventParseError,
         build_cursor_cmd,
+        canonical_cursor_session_id,
         cursor_approval_request_text,
         cursor_shell_environment,
         normalize_cursor_stream_event,
@@ -71980,15 +72562,17 @@ async def _run_cursor_process_impl(
     retries, retry_waited = 0, 0
     # Consecutive response-cutoff retries sent on an advancing conversation root (escalates to smaller chunks).
     cutoff_retries = 0
-    # The continues in a row after an idle end that made no progress. Counted apart from the retries: each has
-    # its own limit, and each notice and error names its own count.
-    continues = 0
+    # The continues in a row after an idle end (without progress) and after a per-start stream ceiling are
+    # counted apart from each other and from RESOURCE_EXHAUSTED retries: each has its own limit, notice, and error.
+    idle_continues = 0
+    ceiling_continues = 0
     # What the starts before the current one took: how many of text_parts, and how much of the absolute turn
     # timeout, their waits included.
     retried_text_parts, retried_seconds = 0, 0.0
     cli_ran = provider_session_emitted = False
-    # The sub-agents that a Stop of this turn cut off, and whether the conversation holds this turn's prompt: the
-    # first set the chat's record for the next message, the second clears a record whose note the prompt carried.
+    # The sub-agents that a Stop, shutdown, or stream ceiling cut off, and whether the conversation holds this
+    # turn's prompt: the first set the chat's record for the next message, the second clears a record whose note
+    # the prompt carried.
     interrupted_subagents: list[dict[str, str]] = []
     prompt_stored = False
     # One pass is one start of the CLI; each pass after the first is a retry after the model provider returned
@@ -72134,8 +72718,18 @@ async def _run_cursor_process_impl(
             return
 
         stdin_task: asyncio.Task[None] | None = None
+        interrupted_subagents = []
+        stream_lines = 0
         stream_event_count = 0
         stream_bytes = 0
+        persisted_assistant_text_bytes = 0
+        stream_ceiling_kind: str | None = None
+        stream_ceiling_detail: str | None = None
+        rejected_ceiling_tool: dict[str, Any] | None = None
+        stdout_reader = BoundedStreamLineReader(
+            proc.stdout,  # type: ignore[arg-type]
+            limit=PROCESS_STREAM_LIMIT,
+        )
         provider_id: str | None = sess.get("cursor_session_id")
         started_monotonic = time.monotonic()
         last_event_monotonic = started_monotonic
@@ -72285,9 +72879,10 @@ async def _run_cursor_process_impl(
                         idle_remaining,
                     ),
                 )
+                remaining_stream_bytes = max(0, CURSOR_MAX_STREAM_BYTES - stream_bytes)
                 try:
-                    raw = await asyncio.wait_for(
-                        proc.stdout.readline(),  # type: ignore[union-attr]
+                    raw, line_bytes, oversized_head, oversized_tail, line_has_newline = await asyncio.wait_for(
+                        stdout_reader.readline(max_drain_bytes=remaining_stream_bytes),
                         timeout=wait_seconds,
                     )
                 except asyncio.TimeoutError:
@@ -72354,7 +72949,7 @@ async def _run_cursor_process_impl(
                         await terminate_process_tree(proc)
                         break
                     continue
-                if not raw:
+                if raw is not None and not raw:
                     if (
                         model_response_started_monotonic is not None
                         and not tool_calls
@@ -72365,38 +72960,174 @@ async def _run_cursor_process_impl(
                         )
                         model_response_started_monotonic = None
                     break
-                stream_event_count += 1
-                stream_bytes += len(raw)
-                if (
-                    stream_event_count > CURSOR_MAX_STREAM_EVENTS
-                    or stream_bytes > CURSOR_MAX_STREAM_BYTES
-                ):
-                    stream_error = (
-                        "Cursor exceeded the bounded per-turn stream ceiling "
-                        f"({CURSOR_MAX_STREAM_EVENTS} events / "
-                        f"{CURSOR_MAX_STREAM_BYTES} bytes)."
-                    )
-                    await terminate_process_tree(proc)
-                    break
+                stream_lines += 1
+                stream_bytes += line_bytes
                 event_monotonic = time.monotonic()
                 last_event_monotonic = event_monotonic
                 idle_warning_emitted = False
+                if raw is None:
+                    # Single stdout line exceeded PROCESS_STREAM_LIMIT. BoundedStreamLineReader already
+                    # drained it in 64 KiB chunks without buffering the full payload in memory.
+                    stream_event_count += 1
+                    oversized_meta = _parse_oversized_cursor_line_metadata(
+                        oversized_head,
+                        oversized_tail,
+                    )
+                    oversized_session_id = canonical_cursor_session_id(oversized_meta.get("session_id"))
+                    if (
+                        provider_started
+                        and oversized_session_id
+                        and oversized_session_id != provider_id
+                    ):
+                        stream_error = (
+                            "Cursor changed session_id within one provider turn."
+                        )
+                        await terminate_process_tree(proc)
+                        break
+                    oversized_call_id = str(oversized_meta.get("call_id") or "").strip()
+                    oversized_tool_name = str(oversized_meta.get("tool_name") or "").strip()
+                    existing_tool = tool_calls.get(oversized_call_id) if oversized_call_id else None
+                    resolved_tool_name = (
+                        str(existing_tool.get("name") or "").strip()
+                        if existing_tool is not None
+                        else oversized_tool_name
+                    )
+                    # Skip oversized non-task/non-background tool_call/completed lines in place so the
+                    # live CLI process continues cleanly (e.g. editToolCall/completed on a >7.4 MiB file
+                    # that embeds both beforeFullFileContent and afterFullFileContent).
+                    if (
+                        line_has_newline
+                        and provider_started
+                        and oversized_meta.get("is_json")
+                        and oversized_meta.get("event_type") == "tool_call"
+                        and oversized_meta.get("subtype") == "completed"
+                        and oversized_call_id
+                        and resolved_tool_name not in {"", "task", "await", "createGoal", "updateGoal"}
+                        and not oversized_meta.get("has_background_reason")
+                    ):
+                        if (
+                            oversized_call_id not in finished_tool_ids
+                            and len(finished_tool_ids) >= CURSOR_MAX_TOOL_CALLS
+                        ):
+                            stream_ceiling_kind = "tool_calls"
+                            stream_ceiling_detail = (
+                                f"completed tool-call ceiling ({len(finished_tool_ids) + 1} tool calls; "
+                                f"limit {CURSOR_MAX_TOOL_CALLS} tool calls)"
+                            )
+                            stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                            await terminate_process_tree(proc)
+                            break
+                        if oversized_call_id not in finished_tool_ids:
+                            finished_tool_ids.add(oversized_call_id)
+                            tool = existing_tool
+                            raw_path = oversized_meta.get("path") or _cursor_tool_target_path(tool)
+                            if tool is None:
+                                tool_input = {"path": raw_path[:512]} if isinstance(raw_path, str) and raw_path else {}
+                                tool = {
+                                    "id": oversized_call_id,
+                                    "name": resolved_tool_name[:240],
+                                    "input": tool_input,
+                                }
+                                changed_paths.update(tool_changed_paths(tool))
+                            safe_path = _sanitize_interrupted_subagent_note_text(raw_path, max_len=240) if raw_path else ""
+                            path_note = f" for {safe_path}" if safe_path else ""
+                            await append_event(session_id, "tool_finished", {
+                                "run_id": run_id,
+                                "tool_id": oversized_call_id,
+                                "tool": tool,
+                                "output": (
+                                    f"Result omitted: Cursor stream line exceeded the {PROCESS_STREAM_LIMIT} "
+                                    f"byte single-line limit ({line_bytes} bytes){path_note}."
+                                ),
+                                "exit_code": None,
+                            })
+                            tool_calls.pop(oversized_call_id, None)
+                            model_response_started_monotonic = (
+                                event_monotonic if not tool_calls else None
+                            )
+                            logger.warning(
+                                "Cursor oversized stream line omitted session=%s run=%s bytes=%d limit=%d kind=tool_finished tool=%s",
+                                session_id,
+                                run_id,
+                                line_bytes,
+                                PROCESS_STREAM_LIMIT,
+                                resolved_tool_name[:64],
+                            )
+                        if stream_bytes > CURSOR_MAX_STREAM_BYTES:
+                            stream_ceiling_kind = "bytes"
+                            stream_ceiling_detail = (
+                                f"stream byte ceiling ({stream_bytes} bytes; limit {CURSOR_MAX_STREAM_BYTES} bytes)"
+                            )
+                            stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                            await terminate_process_tree(proc)
+                            break
+                        if stream_event_count > CURSOR_MAX_STREAM_EVENTS:
+                            stream_ceiling_kind = "events"
+                            stream_ceiling_detail = (
+                                f"stream event ceiling ({stream_event_count} events; limit {CURSOR_MAX_STREAM_EVENTS} events)"
+                            )
+                            stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                            await terminate_process_tree(proc)
+                            break
+                        continue
+                    # Unskippable oversized line (tool_call/started, assistant, result, task, pre-init,
+                    # non-JSON, or truncated at EOF / byte limit): end this start cleanly with the file
+                    # path (from the line header or active open tool) and continue in a new process.
+                    fallback_path = oversized_meta.get("path")
+                    if not fallback_path:
+                        for open_tool in reversed(list(tool_calls.values())):
+                            candidate = _cursor_tool_target_path(open_tool)
+                            if candidate:
+                                fallback_path = candidate
+                                break
+                    safe_oversized_path = (
+                        _sanitize_interrupted_subagent_note_text(fallback_path, max_len=240)
+                        if isinstance(fallback_path, str) and fallback_path
+                        else ""
+                    )
+                    path_note = f" (file: {safe_oversized_path})" if safe_oversized_path else ""
+                    stream_ceiling_kind = "line_bytes"
+                    stream_ceiling_detail = (
+                        f"single-line stream ceiling ({line_bytes} bytes; limit {PROCESS_STREAM_LIMIT} bytes){path_note}"
+                    )
+                    stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                    await terminate_process_tree(proc)
+                    break
+                if stream_bytes > CURSOR_MAX_STREAM_BYTES:
+                    stream_ceiling_kind = "bytes"
+                    stream_ceiling_detail = (
+                        f"stream byte ceiling ({stream_bytes} bytes; limit {CURSOR_MAX_STREAM_BYTES} bytes)"
+                    )
                 decoded = raw.decode("utf-8", "replace").rstrip("\r\n")
                 if hub_token:
                     decoded = decoded.replace(hub_token, "[REDACTED]")
                 line = decoded.strip()
                 if not line.startswith("{"):
                     if cursor_approval_request_text(line):
+                        stream_ceiling_kind = None
+                        stream_ceiling_detail = None
                         stream_error = (
                             "Cursor requested interactive approval, which is not "
                             "supported by the headless backend."
                         )
                         await terminate_process_tree(proc)
                         break
+                    stream_event_count += 1
+                    if stream_ceiling_kind is None and stream_event_count > CURSOR_MAX_STREAM_EVENTS:
+                        stream_ceiling_kind = "events"
+                        stream_ceiling_detail = (
+                            f"stream event ceiling ({stream_event_count} events; limit {CURSOR_MAX_STREAM_EVENTS} events)"
+                        )
+                    if stream_ceiling_kind is not None:
+                        stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                        await terminate_process_tree(proc)
+                        break
                     continue
                 try:
                     normalized = normalize_cursor_stream_event(line)
                 except CursorEventParseError as exc:
+                    stream_ceiling_kind = None
+                    stream_ceiling_detail = None
                     await append_event(session_id, "raw_event", {
                         "run_id": run_id,
                         "backend": BACKEND_CURSOR,
@@ -72415,13 +73146,27 @@ async def _run_cursor_process_impl(
                     )
                     await terminate_process_tree(proc)
                     break
+                kind = normalized["kind"] if normalized is not None else None
+                # Token-sized thinking deltas collapse into one buffered reasoning block and are
+                # bounded by stream_bytes; count only non-delta lines (including unprojected JSON
+                # lines like "user" echoes) toward CURSOR_MAX_STREAM_EVENTS.
+                if kind != "reasoning_delta":
+                    stream_event_count += 1
+                    if stream_ceiling_kind is None and stream_event_count > CURSOR_MAX_STREAM_EVENTS:
+                        stream_ceiling_kind = "events"
+                        stream_ceiling_detail = (
+                            f"stream event ceiling ({stream_event_count} events; limit {CURSOR_MAX_STREAM_EVENTS} events)"
+                        )
                 if normalized is None:
+                    if stream_ceiling_kind is not None:
+                        stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                        await terminate_process_tree(proc)
+                        break
                     continue
                 await append_active_stdout(
                     session_id,
                     cursor_live_event_summary(normalized),
                 )
-                kind = normalized["kind"]
                 event_provider_id = str(
                     normalized.get("session_id") or ""
                 ).strip()
@@ -72429,6 +73174,8 @@ async def _run_cursor_process_impl(
                     provider_started
                     and event_provider_id != provider_id
                 ):
+                    stream_ceiling_kind = None
+                    stream_ceiling_detail = None
                     stream_error = (
                         "Cursor changed session_id within one provider turn."
                     )
@@ -72436,6 +73183,8 @@ async def _run_cursor_process_impl(
                     break
                 if kind == "session_started":
                     if provider_id and event_provider_id != provider_id:
+                        stream_ceiling_kind = None
+                        stream_ceiling_detail = None
                         stream_error = (
                             "Cursor resume initialized a different session_id "
                             "than the admitted provider session."
@@ -72450,6 +73199,8 @@ async def _run_cursor_process_impl(
                         if owned.get("run_id") == run_id and mcp_owner:
                             owned["provider_tools_ready"].set()
                 elif not provider_started:
+                    stream_ceiling_kind = None
+                    stream_ceiling_detail = None
                     stream_error = (
                         "Cursor emitted provider activity before session "
                         "initialization."
@@ -72466,6 +73217,17 @@ async def _run_cursor_process_impl(
                         CURSOR_TEXT_EVENT_MAX_CHARS,
                     )
                     if text:
+                        text_bytes = len(text.encode("utf-8"))
+                        if persisted_assistant_text_bytes + text_bytes > CURSOR_MAX_ASSISTANT_TEXT_BYTES:
+                            stream_ceiling_kind = "assistant_text"
+                            stream_ceiling_detail = (
+                                f"assistant text ceiling ({persisted_assistant_text_bytes + text_bytes} bytes; "
+                                f"limit {CURSOR_MAX_ASSISTANT_TEXT_BYTES} bytes)"
+                            )
+                            stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                            await terminate_process_tree(proc)
+                            break
+                        persisted_assistant_text_bytes += text_bytes
                         max_interrupted_response_seconds = 0.0
                         model_response_started_monotonic = event_monotonic
                         remaining_text_chars = max(
@@ -72488,16 +73250,6 @@ async def _run_cursor_process_impl(
                 elif kind == "tool_started":
                     await flush_cursor_reasoning()
                     call_id = str(normalized["call_id"])
-                    if (
-                        call_id not in started_tool_ids
-                        and len(started_tool_ids) >= CURSOR_MAX_TOOL_CALLS
-                    ):
-                        stream_error = (
-                            "Cursor exceeded the bounded per-turn tool-call "
-                            f"ceiling ({CURSOR_MAX_TOOL_CALLS})."
-                        )
-                        await terminate_process_tree(proc)
-                        break
                     bounded_args = bounded_codex_interaction_value(
                         normalized.get("args") or {},
                         remaining=CODEX_APP_SERVER_TOOL_OUTPUT_MAX_CHARS,
@@ -72511,6 +73263,19 @@ async def _run_cursor_process_impl(
                             else {"value": bounded_args}
                         ),
                     }
+                    if (
+                        call_id not in started_tool_ids
+                        and len(started_tool_ids) >= CURSOR_MAX_TOOL_CALLS
+                    ):
+                        rejected_ceiling_tool = tool
+                        stream_ceiling_kind = "tool_calls"
+                        stream_ceiling_detail = (
+                            f"tool-call ceiling ({len(started_tool_ids) + 1} tool calls; "
+                            f"limit {CURSOR_MAX_TOOL_CALLS} tool calls)"
+                        )
+                        stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                        await terminate_process_tree(proc)
+                        break
                     # load-bearing: tool_calls holds the open calls, which the idle limit above and the end of the
                     # start read. The CLI writes a `started` line for every such update it receives, without
                     # checking the call: one that arrives for a call that has ended must not open it again.
@@ -72534,10 +73299,12 @@ async def _run_cursor_process_impl(
                         and call_id not in finished_tool_ids
                         and len(finished_tool_ids) >= CURSOR_MAX_TOOL_CALLS
                     ):
-                        stream_error = (
-                            "Cursor exceeded the bounded per-turn completed "
-                            f"tool-call ceiling ({CURSOR_MAX_TOOL_CALLS})."
+                        stream_ceiling_kind = "tool_calls"
+                        stream_ceiling_detail = (
+                            f"completed tool-call ceiling ({len(finished_tool_ids) + 1} tool calls; "
+                            f"limit {CURSOR_MAX_TOOL_CALLS} tool calls)"
                         )
+                        stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
                         await terminate_process_tree(proc)
                         break
                     if call_id and call_id not in finished_tool_ids:
@@ -72615,6 +73382,8 @@ async def _run_cursor_process_impl(
                                 result=normalized.get("result"),
                             )
                         if kind == "tool_confirmation_required":
+                            stream_ceiling_kind = None
+                            stream_ceiling_detail = None
                             stream_error = (
                                 "Cursor requested confirmation for a tool action, "
                                 "which is not supported by the headless backend."
@@ -72647,6 +73416,10 @@ async def _run_cursor_process_impl(
                         if not tool_calls:
                             model_response_started_monotonic = event_monotonic
                 elif kind == "turn_finished":
+                    # The CLI already reached its terminal result on this line; do not treat
+                    # a byte/event ceiling crossed on the result line itself as a ceiling failure.
+                    stream_ceiling_kind = None
+                    stream_ceiling_detail = None
                     terminal_event_seen = True
                     turn_is_error = bool(normalized.get("is_error"))
                     if (
@@ -72680,6 +73453,12 @@ async def _run_cursor_process_impl(
                             proc,
                             grace=CURSOR_GUARD_TEARDOWN_GRACE_SECONDS,
                         )
+                    break
+                # End this start AFTER handling the crossing line (so completed tools, text,
+                # and thinking deltas on the crossing line are preserved before restart).
+                if stream_ceiling_kind is not None:
+                    stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
+                    await terminate_process_tree(proc)
                     break
         except Exception as e:
             stream_error = (
@@ -72718,49 +73497,71 @@ async def _run_cursor_process_impl(
                     run_id,
                     concise_error_message(exc),
                 )
+            logger.info(
+                "Cursor stream ended session=%s run=%s lines=%d events=%d bytes=%d ceiling=%s",
+                session_id,
+                run_id,
+                stream_lines,
+                stream_event_count,
+                stream_bytes,
+                stream_ceiling_kind or "none",
+            )
 
         stderr_diagnostic = cursor_stderr_diagnostic(stderr_bytes)
         stopped = run_id in STOPPED_RUNS
+        ceiling_terminated = stream_ceiling_kind is not None
+        stream_ceiling_ended = stream_ceiling_kind in CURSOR_STREAM_CEILING_CONTINUABLE_KINDS
         outstanding_tools = list(tool_calls.items())
-        if (stopped or SERVER_SHUTTING_DOWN) and not standalone_provider_context:
-            # A Stop or server shutdown ends the CLI and, inside it, the sub-agents that were still running: those a
-            # `task` call waited for and those a call had left in the background. Each keeps its store, and a later turn
-            # can resume it by the id the store names (measured with 2026.11.22: the same id, store and transcript).
-            # One whose store the CLI had not created yet has nothing to resume and is left out. So is one that
-            # a `resume` named from another conversation in this directory: its store names the conversation that
-            # started it, and the CLI resumes it only from there. Kept by id, so that two calls on one sub-agent
-            # list it once. Identity fields only; progress steps are read freshly when building the next turn's note.
+        active_background_subagents = [
+            (task_id, tool)
+            for task_id, tool in background_subagents.items()
+            if task_id in background_tasks
+        ]
+        start_interrupted_subagents: list[dict[str, str]] = []
+        collected_task_call_ids: set[str] = set()
+        if (stopped or SERVER_SHUTTING_DOWN or ceiling_terminated) and (not standalone_provider_context or stream_ceiling_ended):
+            # A Stop, server shutdown, or stream ceiling ends the CLI and, inside it, the sub-agents that were still
+            # running: those a `task` call waited for and those a call had left in the background. Each keeps its store,
+            # and a later turn (or an in-turn stream-ceiling continue) can resume it by the id the store names (measured
+            # with 2026.11.22: the same id, store and transcript). One whose store the CLI had not created yet has
+            # nothing to resume and is left out. So is one that a `resume` named from another conversation in this
+            # directory: its store names the conversation that started it, and the CLI resumes it only from there. Kept
+            # by id, so that two calls on one sub-agent list it once. Identity fields only; progress steps are read
+            # freshly when building the note.
             cut_off = [
-                (str(tool["input"].get("resume") or call_id), tool)
+                (str(tool["input"].get("resume") or call_id), tool, call_id)
                 for call_id, tool in outstanding_tools if tool["name"] == "task"
-            ] + [(task_id, tool) for task_id, tool in background_subagents.items() if task_id in background_tasks]
+            ] + [(task_id, tool, str(tool.get("id") or "")) for task_id, tool in active_background_subagents]
 
-            def _collect_interrupted_subagents() -> list[dict[str, Any]]:
+            def _collect_interrupted_subagents() -> tuple[list[dict[str, Any]], set[str]]:
                 if not cut_off:
-                    return []
+                    return [], set()
                 found_stores = cursor_history.subagent_transcripts(
                     cwd,
                     {},
                     preferred_root_parent_id=provider_id,
                 )
                 collected: OrderedDict[str, dict[str, Any]] = OrderedDict()
-                for key, tool in cut_off:
+                matched_call_ids: set[str] = set()
+                for key, tool, call_id in cut_off:
                     if key not in found_stores:
                         continue
                     store, _transcript = found_stores[key]
                     if store.get("root_parent_id") != provider_id:
                         continue
                     agent_id = str(store["id"])
+                    if call_id:
+                        matched_call_ids.add(call_id)
                     collected[agent_id] = {
                         "agent_id": agent_id,
                         "description": compact_subagent_text(tool["input"].get("description")),
                         "kind": compact_subagent_text(store.get("type_name")),
                     }
-                return list(collected.values())
+                return list(collected.values()), matched_call_ids
 
             if cut_off:
                 try:
-                    interrupted_subagents = await asyncio.to_thread(_collect_interrupted_subagents)
+                    start_interrupted_subagents, collected_task_call_ids = await asyncio.to_thread(_collect_interrupted_subagents)
                 except Exception as exc:
                     logger.warning(
                         "cursor interrupted sub-agent collection skipped session=%s run=%s error_type=%s",
@@ -72768,11 +73569,14 @@ async def _run_cursor_process_impl(
                         run_id,
                         type(exc).__name__,
                     )
-                    interrupted_subagents = []
+                    start_interrupted_subagents, collected_task_call_ids = [], set()
+        if not standalone_provider_context:
+            interrupted_subagents = start_interrupted_subagents
+        emitted_stopped_tool_ids: set[str] = set()
         if outstanding_tools:
             unfinished_reason = (
                 CURSOR_TOOL_STOPPED_OUTPUT
-                if stopped
+                if (stopped or ceiling_terminated)
                 else CURSOR_TOOL_UNFINISHED_OUTPUT
             )
             for call_id, tool in outstanding_tools:
@@ -72783,7 +73587,21 @@ async def _run_cursor_process_impl(
                     "output": unfinished_reason,
                     "exit_code": 1,
                 })
+                emitted_stopped_tool_ids.add(call_id)
                 tool_calls.pop(call_id, None)
+        if ceiling_terminated and active_background_subagents:
+            for _task_id, tool in active_background_subagents:
+                tool_id = str(tool.get("id") or "")
+                if not tool_id or tool_id in emitted_stopped_tool_ids:
+                    continue
+                await append_event(session_id, "tool_finished", {
+                    "run_id": run_id,
+                    "tool_id": tool_id,
+                    "tool": tool,
+                    "output": CURSOR_TOOL_STOPPED_OUTPUT,
+                    "exit_code": 1,
+                })
+                emitted_stopped_tool_ids.add(tool_id)
         protocol_error: str | None = None
         if not stopped and not timeout_error and not stream_error and not turn_is_error:
             if terminal_exit_forced:
@@ -72838,10 +73656,14 @@ async def _run_cursor_process_impl(
             and not usage_limit_hint
             and max_interrupted_response_seconds >= CURSOR_RESPONSE_CUTOFF_SECONDS
         )
-        # A start that added a tool call or text made progress: the count of retries in a row begins again.
+        # A start that added a tool call or text made progress: retries and idle_continues begin again.
+        # Do not reset ceiling_continues when this start ended on a stream ceiling, or a runaway start that
+        # emits tool calls or text before hitting the ceiling would continue indefinitely.
         if started_tool_ids or finished_tool_ids or len(text_parts) > retried_text_parts:
             retries, retry_waited = 0, 0
-            continues = 0
+            idle_continues = 0
+            if not stream_ceiling_ended:
+                ceiling_continues = 0
             # The model answered the turn's prompt, so the conversation holds it.
             prompt_stored = True
         # The conversation's root before and after this start tells what the start stored. A conversation that had
@@ -72849,7 +73671,7 @@ async def _run_cursor_process_impl(
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
         # named one.
         root_before = conversation_root
-        if (resource_exhausted or idle_ended) and provider_id:
+        if (resource_exhausted or idle_ended or (stream_ceiling_ended and provider_started)) and provider_id:
             try:
                 conversation_root = await asyncio.to_thread(
                     cursor_history.latest_root_blob_id if root_before else cursor_history.new_session_root_blob_id,
@@ -72869,16 +73691,28 @@ async def _run_cursor_process_impl(
             and None not in (root_before, conversation_root) and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
             else None
         )
-        # A start that the idle limit ended is continued without a wait, on the same terms: the conversation
-        # could be read, and the count of continues in a row without progress allows it
-        # (CURSOR_IDLE_CONTINUE_LIMIT). The error of a turn that is not continued says how often it was.
+        # Idle continues and stream-ceiling continues each keep their own counter against
+        # CURSOR_IDLE_CONTINUE_LIMIT. A stream-ceiling continue additionally requires session init and an
+        # advanced conversation root (so we resume stored progress instead of replaying a giant start).
         if idle_ended and not stopped:
-            if None not in (root_before, conversation_root) and continues < CURSOR_IDLE_CONTINUE_LIMIT:
+            if None not in (root_before, conversation_root) and idle_continues < CURSOR_IDLE_CONTINUE_LIMIT:
                 retry_wait = 0
-            elif continues:
+            elif idle_continues and timeout_error:
                 timeout_error += (
-                    f" The turn had already been continued automatically {continues} time{'s' if continues > 1 else ''} "
-                    "in a row without progress."
+                    f" The turn had already been continued automatically {idle_continues} "
+                    f"time{'s' if idle_continues > 1 else ''} in a row without progress."
+                )
+        elif stream_ceiling_ended and provider_started and not stopped:
+            if (
+                None not in (root_before, conversation_root)
+                and conversation_root != root_before
+                and ceiling_continues < CURSOR_IDLE_CONTINUE_LIMIT
+            ):
+                retry_wait = 0
+            elif ceiling_continues and stream_error:
+                stream_error += (
+                    f" The turn had already been continued automatically {ceiling_continues} "
+                    f"time{'s' if ceiling_continues > 1 else ''} in a row."
                 )
         cursor_auth_signal = bool(
             not stopped
@@ -72911,13 +73745,28 @@ async def _run_cursor_process_impl(
                 "server network and Cursor credentials, then click Recheck CLIs."
             )
         # The CLI stores a turn's prompt before anything else of the turn, so a root that moved means the
-        # conversation holds what this start was given: the retry resumes it and either tells it to go on
-        # or, after a long response cutoff, asks it to split large outputs into smaller tool calls (and into
-        # smaller pieces still after a second consecutive cutoff). With the root unmoved nothing was stored,
-        # and the retry is given the same prompt again.
+        # conversation holds what this start was given: the retry resumes it with "go on", a cutoff guidance
+        # prompt, or (after a stream ceiling) a truthful continue prompt naming the ceiling, open tools, and
+        # interrupted sub-agents. With the root unmoved nothing was stored, and the retry resends the prompt.
         if retry_wait is not None:
             if conversation_root != root_before:
-                if response_cutoff:
+                if stream_ceiling_ended:
+                    interrupted_tools_for_prompt = [
+                        tool for call_id, tool in outstanding_tools if call_id not in collected_task_call_ids
+                    ]
+                    if rejected_ceiling_tool is not None:
+                        interrupted_tools_for_prompt.append(rejected_ceiling_tool)
+                    interrupted_bg_commands = len(background_tasks - set(background_subagents.keys()))
+                    next_retry_prompt = await build_cursor_stream_ceiling_continue_prompt(
+                        stream_ceiling_kind=stream_ceiling_kind or "bytes",
+                        stream_ceiling_detail=stream_ceiling_detail or "stream ceiling",
+                        interrupted_tools=interrupted_tools_for_prompt,
+                        interrupted_subagents=start_interrupted_subagents,
+                        interrupted_background_commands=interrupted_bg_commands,
+                        cwd=cwd,
+                        session_id=session_id,
+                    )
+                elif response_cutoff:
                     next_retry_prompt = (
                         CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT
                         if cutoff_retries >= 1
@@ -72985,7 +73834,7 @@ async def _run_cursor_process_impl(
                 "exit_code": proc.returncode,
                 **run_event_metadata(run_id),
             })
-        elif stream_error and not stopped:
+        elif stream_error and not stopped and retry_wait is None:
             await append_event(session_id, "error", {"run_id": run_id, "message": f"Cursor stream failed: {stream_error}", **run_event_metadata(run_id)})
         elif protocol_error and not stopped:
             await append_event(session_id, "error", {
@@ -73110,8 +73959,12 @@ async def _run_cursor_process_impl(
             "text": (
                 f"Cursor produced no output for {CURSOR_IDLE_TIMEOUT_SECONDS:g} seconds while no tool call was running, and its "
                 "process was ended. The turn continues automatically in a new process. "
-                f"This is continue {continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
+                f"This is continue {idle_continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
                 if idle_ended else
+                f"Cursor reached the per-start {stream_ceiling_detail}, and its process was ended. "
+                "The turn continues automatically in a new process. "
+                f"This is continue {ceiling_continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row."
+                if stream_ceiling_ended else
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint}{cutoff_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
@@ -73156,7 +74009,9 @@ async def _run_cursor_process_impl(
             rewind_record = {"cursor_root_blob_id": conversation_root}
         retried_text_parts = len(text_parts)
         if idle_ended:
-            continues += 1
+            idle_continues += 1
+        elif stream_ceiling_ended:
+            ceiling_continues += 1
         else:
             retries, retry_waited = retries + 1, retry_waited + retry_wait
     await collect_manifest(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts, final=True)
@@ -74312,6 +75167,7 @@ async def run_opencode(
     accumulated_text_chars = 0
     stream_event_count = 0
     stream_bytes = 0
+    stream_ceiling_kind: str | None = None
     provider_id: str | None = resumed_provider_id or None
     started_monotonic = time.monotonic()
     last_event_monotonic = started_monotonic
@@ -74599,14 +75455,19 @@ async def run_opencode(
                 break
             stream_event_count += 1
             stream_bytes += len(raw)
-            if (
-                stream_event_count > OPENCODE_MAX_STREAM_EVENTS
-                or stream_bytes > OPENCODE_MAX_STREAM_BYTES
-            ):
+            if stream_bytes > OPENCODE_MAX_STREAM_BYTES:
+                stream_ceiling_kind = "bytes"
                 stream_error = (
-                    "OpenCode exceeded the bounded per-turn stream ceiling "
-                    f"({OPENCODE_MAX_STREAM_EVENTS} events / "
-                    f"{OPENCODE_MAX_STREAM_BYTES} bytes)."
+                    "OpenCode exceeded the bounded per-turn stream byte ceiling "
+                    f"({stream_bytes} bytes; limit {OPENCODE_MAX_STREAM_BYTES} bytes)."
+                )
+                await terminate_process_tree(proc)
+                break
+            if stream_event_count > OPENCODE_MAX_STREAM_EVENTS:
+                stream_ceiling_kind = "events"
+                stream_error = (
+                    "OpenCode exceeded the bounded per-turn stream event ceiling "
+                    f"({stream_event_count} events; limit {OPENCODE_MAX_STREAM_EVENTS} events)."
                 )
                 await terminate_process_tree(proc)
                 break
@@ -74953,6 +75814,14 @@ async def run_opencode(
                 run_id,
                 concise_error_message(exc),
             )
+        logger.info(
+            "OpenCode stream ended session=%s run=%s events=%d bytes=%d ceiling=%s",
+            session_id,
+            run_id,
+            stream_event_count,
+            stream_bytes,
+            stream_ceiling_kind or "none",
+        )
 
     stderr_diagnostic = opencode_stderr_diagnostic(
         redact_opencode_private_text(stderr_bytes.decode("utf-8", "replace"))
@@ -79521,135 +80390,59 @@ async def _start_turn_locked(
                     )
         if interrupted_subagents:
             note_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
-            progress_by_agent: dict[str, dict[str, Any]] = {}
-            try:
-                def _load_interrupted_progress() -> dict[str, dict[str, Any]]:
-                    loaded: dict[str, dict[str, Any]] = {}
-                    for item in interrupted_subagents:
-                        aid = str(item.get("agent_id") or "").strip()
-                        if aid:
-                            loaded[aid] = cursor_history.subagent_progress_summary(aid, note_cwd)
-                    return loaded
-
-                progress_by_agent = await asyncio.to_thread(_load_interrupted_progress)
-            except Exception as exc:
-                logger.warning(
-                    "cursor interrupted sub-agent progress read skipped session=%s error_type=%s",
-                    session_id,
-                    type(exc).__name__,
-                )
-            has_progress = False
-            bullet_lines: list[str] = []
-            for subagent in interrupted_subagents:
-                aid = str(subagent.get("agent_id") or "").strip()
-                if not aid:
-                    continue
-                progress = progress_by_agent.get(aid) or {}
-                progress_parts: list[str] = []
-                completed = progress.get("completed_steps")
-                if isinstance(completed, list):
-                    clean_completed = [
-                        clean for step in completed
-                        if (clean := _sanitize_interrupted_subagent_note_text(step))
-                    ]
-                    if clean_completed:
-                        progress_parts.append("completed: " + ", ".join(clean_completed))
-                interrupted_steps = progress.get("interrupted_steps")
-                if isinstance(interrupted_steps, list):
-                    clean_interrupted = [
-                        clean for step in interrupted_steps
-                        if (clean := _sanitize_interrupted_subagent_note_text(step))
-                    ]
-                    if clean_interrupted:
-                        progress_parts.append("interrupted during: " + "; ".join(clean_interrupted))
-                if progress_parts:
-                    has_progress = True
-                progress_suffix = f" ({'; '.join(progress_parts)})" if progress_parts else ""
-                safe_desc = _sanitize_interrupted_subagent_note_text(subagent.get("description")) or "Sub-agent"
-                safe_kind = _sanitize_interrupted_subagent_note_text(subagent.get("kind"), max_len=48)
-                bullet_lines.append(
-                    f"- {safe_desc}"
-                    f"{' (' + safe_kind + ')' if safe_kind else ''}: agent ID {aid}"
-                    f"{progress_suffix}\n"
-                )
-            if bullet_lines:
-                progress_guidance = (
-                    " Do not repeat steps listed as completed."
-                    if has_progress
-                    else ""
-                )
-                interrupted_by_send_now = False
-                if (
-                    not is_cursor_goal_control
-                    and server_steer_interrupted_run_id
-                    and interrupted_subagents_source_run_id
-                ):
-                    if server_steer_interrupted_run_id == interrupted_subagents_source_run_id:
-                        interrupted_by_send_now = True
-                    else:
-                        if recent_events is None:
-                            try:
-                                recent_events, _ = await asyncio.to_thread(
-                                    _read_recent_session_events_sync, session_id,
-                                )
-                            except Exception as exc:
-                                logger.warning(
-                                    "cursor send-now chain read skipped session=%s error_type=%s",
-                                    session_id,
-                                    type(exc).__name__,
-                                )
-                                recent_events = []
-                        # Walk consecutive user Send-now turn_started links back so a second
-                        # Send now arriving before the first Send-now turn stored its prompt
-                        # still treats the interrupted turn's sub-agents as interrupted by Send now.
-                        steer_parent_by_run: dict[str, str] = {}
-                        for ev in recent_events:
-                            if ev.get("type") != "turn_started":
-                                continue
-                            ev_run_id = str(ev.get("run_id") or "").strip()
-                            parent_id = str(ev.get("steer_interrupted_run_id") or "").strip()
-                            if (
-                                not ev_run_id
-                                or not parent_id
-                                or ev.get("purpose") is not None
-                                or ev_run_id in CURSOR_GOAL_CONTROL_RUN_IDS
-                            ):
-                                continue
-                            steer_parent_by_run[ev_run_id] = parent_id
-                        cur_run_id: str | None = server_steer_interrupted_run_id
-                        visited: set[str] = set()
-                        while cur_run_id and cur_run_id not in visited:
-                            visited.add(cur_run_id)
-                            if cur_run_id == interrupted_subagents_source_run_id:
-                                interrupted_by_send_now = True
-                                break
-                            cur_run_id = steer_parent_by_run.get(cur_run_id)
-                if interrupted_by_send_now:
-                    provider_authority_context += (
-                        "\n\n[AgentsDock interrupted sub-agents]\n"
-                        "The message above was sent with Send now, which interrupted the running turn while these "
-                        "sub-agents were still in progress. They ended with that turn and returned nothing:\n"
-                        + "".join(bullet_lines)
-                        + "Each one still has the context of its work so far. Unless the message above cancels, "
-                        "stops, or replaces that work with a different direction, continue each one alongside "
-                        "handling the message above by calling the Task tool with `resume` set to the agent ID and "
-                        "a prompt that says what remains; a command it was running when it was interrupted did not "
-                        f"finish.{progress_guidance} If the message cancels that work or redirects you away from it, "
-                        "leave them stopped.\n"
-                        "[End AgentsDock interrupted sub-agents]\n"
-                    )
+            interrupted_by_send_now = False
+            if (
+                not is_cursor_goal_control
+                and server_steer_interrupted_run_id
+                and interrupted_subagents_source_run_id
+            ):
+                if server_steer_interrupted_run_id == interrupted_subagents_source_run_id:
+                    interrupted_by_send_now = True
                 else:
-                    provider_authority_context += (
-                        "\n\n[AgentsDock interrupted sub-agents]\n"
-                        "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
-                        "They ended with it and returned nothing:\n"
-                        + "".join(bullet_lines)
-                        + "Each one still has the context of its work so far. If the message above still calls for that work, "
-                        "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
-                        f"remains; a command it was running when it was interrupted did not finish.{progress_guidance} If the message asks for "
-                        "something else, leave them as they are.\n"
-                        "[End AgentsDock interrupted sub-agents]\n"
-                    )
+                    if recent_events is None:
+                        try:
+                            recent_events, _ = await asyncio.to_thread(
+                                _read_recent_session_events_sync, session_id,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "cursor send-now chain read skipped session=%s error_type=%s",
+                                session_id,
+                                type(exc).__name__,
+                            )
+                            recent_events = []
+                    # Walk consecutive user Send-now turn_started links back so a second
+                    # Send now arriving before the first Send-now turn stored its prompt
+                    # still treats the interrupted turn's sub-agents as interrupted by Send now.
+                    steer_parent_by_run: dict[str, str] = {}
+                    for ev in recent_events:
+                        if ev.get("type") != "turn_started":
+                            continue
+                        ev_run_id = str(ev.get("run_id") or "").strip()
+                        parent_id = str(ev.get("steer_interrupted_run_id") or "").strip()
+                        if (
+                            not ev_run_id
+                            or not parent_id
+                            or ev.get("purpose") is not None
+                            or ev_run_id in CURSOR_GOAL_CONTROL_RUN_IDS
+                        ):
+                            continue
+                        steer_parent_by_run[ev_run_id] = parent_id
+                    cur_run_id: str | None = server_steer_interrupted_run_id
+                    visited: set[str] = set()
+                    while cur_run_id and cur_run_id not in visited:
+                        visited.add(cur_run_id)
+                        if cur_run_id == interrupted_subagents_source_run_id:
+                            interrupted_by_send_now = True
+                            break
+                        cur_run_id = steer_parent_by_run.get(cur_run_id)
+            provider_authority_context += await format_cursor_interrupted_subagents_note(
+                interrupted_subagents,
+                note_cwd,
+                session_id=session_id,
+                in_turn_continue=False,
+                interrupted_by_send_now=interrupted_by_send_now,
+            )
         provider_runtime_env = await provider_authority_runtime_env(
             run_id,
             authority_path,
@@ -79709,6 +80502,10 @@ async def _start_turn_locked(
                if is_async_route_message(delivery_record or {}) else {}),
             "backend": backend,
             "prompt": display_prompt,
+            # History sync matches the provider's record of this turn by the text it was sent, which the timeline
+            # does not hold when it shows other text (a mailbox wake shows none, a delivery its body).
+            **({"provider_input_text_sha256": history_dedup_key("user", req.prompt)[1]}
+               if display_prompt != req.prompt else {}),
             "file_ids": display_file_ids if display_file_ids is not None else req.file_ids,
             "chat_references": chat_reference_dicts(req.chat_references),
             "team_references": team_reference_dicts(req.team_references),
@@ -99741,7 +100538,7 @@ async def cursor_rewind_root(
         )
         # What a retry gave the CLI after the model provider returned RESOURCE_EXHAUSTED is a stored prompt of
         # the retried turn, not a turn of its own (a turn's own prompt carries the envelope matched below).
-        stored = [entry for entry in stored if entry[0].strip() not in CURSOR_PROVIDER_RETRY_PROMPTS]
+        stored = [entry for entry in stored if not is_cursor_provider_retry_prompt(entry[0], include_bare_go_on=True)]
     except Exception as exc:
         logger.warning("session rewind: cursor store unusable session=%s error_type=%s", session_id, type(exc).__name__)
         raise HTTPException(status_code=409, detail={

@@ -1364,7 +1364,13 @@ class CursorRewindTests(CursorFixture, RewindFixture):
     async def test_the_prompt_a_retry_gave_the_cli_is_not_counted_as_a_turn_of_the_chat(self) -> None:
         # The second turn was retried on its conversation: the store holds one prompt more than the chat has
         # turns. No turn has a recorded root, so each is placed by its prompt.
-        for index, retry_prompt in enumerate(sorted(server.CURSOR_PROVIDER_RETRY_PROMPTS)):
+        stream_ceiling_prompt = (
+            f"{server.CURSOR_STREAM_CEILING_CONTINUE_PREFIX}\n"
+            "AgentsDock ended the previous Cursor CLI process because this process start reached the per-start "
+            "stream byte ceiling (536870913 bytes; limit 536870912 bytes).\n"
+            f"{server.CURSOR_STREAM_CEILING_CONTINUE_SUFFIX}"
+        )
+        for index, retry_prompt in enumerate((*sorted(server.CURSOR_PROVIDER_RETRY_PROMPTS), stream_ceiling_prompt)):
             for variant_idx, stored_prompt in enumerate((retry_prompt, f"\n{retry_prompt}\n")):
                 with self.subTest(retry_prompt=retry_prompt[:24], stripped=bool(variant_idx)):
                     provider_id = f"native-cursor-retry-{index}-{variant_idx}"
