@@ -238,7 +238,10 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       const agent = agents.get(toolKeys.get(toolAlias(backend, runId, String(event.tool_id || tool?.id || ''))) || '')
       // No exit code: the CLI reported an intermediate status of a call that is still open.
       if (agent && ACTIVE_STATUSES.has(agent.status) && event.exit_code != null && event.seq > (cursorStateSeqs.get(agent.key) ?? -1)) {
-        if (event.exit_code === 0 && parseRawEvent(event.output).isBackground === true) {
+        // A call that left its work running names the reason; `isBackground` alone is false for work moved there later.
+        const receipt = parseRawEvent(event.output)
+        const reason = receipt.backgroundReason
+        if (event.exit_code === 0 && (receipt.isBackground === true || (typeof reason === 'string' && reason !== '' && !reason.endsWith('_UNSPECIFIED')))) {
           // Started with run_in_background: the call returns at once, and the sub-agent ends with its turn at the latest.
           agent.background = true
           agent.status = 'running'

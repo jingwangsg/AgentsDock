@@ -759,10 +759,13 @@ describe('subagentsFromEvents', () => {
       const events = [
         event(1, 'turn_started', { backend: 'cursor' }),
         task(2, 'call-a', 'Scan in the background'), task(3, 'call-b', 'Scan with a state'),
-        returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":true}'),
+        // The reason alone marks work that was left running; a foreground sub-agent's is ..._UNSPECIFIED.
+        returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":false,"backgroundReason":"SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}'),
         returned(5, 'call-b', 0, '{"conversationSteps":[],"isBackground":true}'),
         state(5, 'call-b', 'running', { subagent_name: 'Scan with a state', subagent_activity: 'Read: server/routes.py' })
       ]
+      expect(statuses([...events.slice(0, 3), returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":false,"backgroundReason":"SUBAGENT_BACKGROUND_REASON_UNSPECIFIED"}')]))
+        .toMatchObject({ 'Scan in the background': 'completed' })
       const running = subagentsFromEvents(events, 'cursor')
       expect(running.map(agent => [agent.backend, agent.status])).toEqual([['cursor', 'running'], ['cursor', 'running']])
       expect(running.find(agent => agent.id === 'call-a')?.background).toBe(true)

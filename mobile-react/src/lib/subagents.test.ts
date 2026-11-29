@@ -486,10 +486,13 @@ for (const [terminalType, patch] of [
     const background = [
       event(1, 'turn_started', { backend: 'cursor' }),
       task(2, 'call-a', 'Scan in the background'), task(3, 'call-b', 'Scan with a state'),
-      returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":true}'),
+      // The reason alone marks work that was left running; a foreground sub-agent's is ..._UNSPECIFIED.
+      returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":false,"backgroundReason":"SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}'),
       returned(5, 'call-b', 0, '{"conversationSteps":[],"isBackground":true}'),
       state(5, 'call-b', 'running', { subagent_name: 'Scan with a state', subagent_activity: 'Read: server/routes.py' }),
     ]
+    matches(statuses([...background.slice(0, 3), returned(4, 'call-a', 0, '{"conversationSteps":[],"isBackground":false,"backgroundReason":"SUBAGENT_BACKGROUND_REASON_UNSPECIFIED"}')]),
+      { 'Scan in the background': 'completed' }, 'a foreground sub-agent that returned')
     const stillRunning = subagentsFromEvents(background, 'cursor')
     assert.deepEqual(stillRunning.map(agent => [agent.backend, agent.status]), [['cursor', 'running'], ['cursor', 'running']])
     assert.equal(stillRunning.find(agent => agent.id === 'call-a')?.background, true)

@@ -34246,7 +34246,13 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             receipt = json.loads(str(event.get("output") or ""))
                         except ValueError:
                             receipt = None
-                        if exit_code == 0 and isinstance(receipt, dict) and receipt.get("isBackground") is True:
+                        # As normalize_cursor_stream_event reads it: a call that left its work running names the
+                        # reason, and `isBackground` alone is false for work moved to the background later.
+                        reason = receipt.get("backgroundReason") if isinstance(receipt, dict) else None
+                        if exit_code == 0 and isinstance(receipt, dict) and (
+                            receipt.get("isBackground") is True
+                            or (isinstance(reason, str) and bool(reason) and not reason.endswith("_UNSPECIFIED"))
+                        ):
                             # A sub-agent started with run_in_background: the call returns at once, and the CLI
                             # keeps the turn open until the sub-agent has ended.
                             state["background"] = True

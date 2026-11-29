@@ -759,11 +759,20 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         receipt = {"conversationSteps": [], "agentId": "agent-a", "isBackground": True, "durationMs": "212"}
         self.start_task("call-a", "Ends by itself")
         self.start_task("call-b", "Ends with the turn")
+        self.start_task("call-c", "Ran in the foreground")
         self.finish_task("call-a", receipt)
-        self.finish_task("call-b", {**receipt, "agentId": "agent-b"})
+        # The reason alone marks work that was left running; a foreground sub-agent's is ..._UNSPECIFIED.
+        self.finish_task("call-b", {
+            **receipt, "agentId": "agent-b", "isBackground": False, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_QUEUED_FOLLOW_UP",
+        })
+        self.finish_task("call-c", {
+            **receipt, "agentId": "agent-c", "isBackground": False, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_UNSPECIFIED",
+        })
         transcript = self.sub_agent("agent-a", "call-a", [self.step(("Shell", {"description": "Wait"}))])
 
-        self.assertEqual({state["subagent_status"] for state in self.states().values()}, {"running"})
+        self.assertEqual({name: state["subagent_status"] for name, state in self.states().items()}, {
+            "Ends by itself": "running", "Ends with the turn": "running", "Ran in the foreground": "completed",
+        })
 
         with transcript.open("a") as rows:
             rows.write(json.dumps(self.step(text="Waited.")) + "\n" + json.dumps({"type": "turn_ended", "status": "success"}) + "\n")
