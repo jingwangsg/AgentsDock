@@ -25557,8 +25557,9 @@ async def _run_queued_turn_now_once(
             else 0
         )
         if live_background_tasks:
-            # Interrupting would kill the agents and shells the process still
-            # tracks; the message waits for the turn instead (Stop ends them).
+            # The message waits for the turn instead: an interrupt the process
+            # does not answer in time retires it (hard_terminalize_on_timeout),
+            # and the agents and shells it still tracks with it.
             logger.info(
                 "Claude Force Send left the turn running: %d live background task(s) "
                 "session=%s queued_id=%s",
@@ -25605,7 +25606,7 @@ async def _run_queued_turn_now_once(
                     f"Claude is still running {live_background_tasks} background "
                     "task(s) (agents or shells) in this chat. Send now did not "
                     "interrupt them; this message stays queued until the turn "
-                    "ends. Press Stop to end them."
+                    "ends."
                 )
             elif stop_result.get("run_already_released"):
                 message = (
@@ -33859,12 +33860,14 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                         event.get("tasks"), run_id=run_id,
                         provider_session_id=event.get("provider_session_id"),
                     ):
+                        _, previous = find(run_id, receipt["task_id"], receipt.get("tool_use_id", ""))
                         # A background shell is not a subagent: the chat header's
                         # background-activity chip lists it, as its task frames
-                        # are skipped below.
-                        if receipt["task_type"] == "local_bash":
+                        # are skipped below. A run that adopts a shell an earlier
+                        # run started sees only its end, with no task type; an
+                        # agent in that position already has its state.
+                        if receipt["task_type"] == "local_bash" or (previous is None and receipt["task_type"] == "unknown"):
                             continue
-                        _, previous = find(run_id, receipt["task_id"], receipt.get("tool_use_id", ""))
                         state = ensure(
                             event, task_id=receipt["task_id"],
                             tool_id=receipt.get("tool_use_id", ""),
@@ -55411,9 +55414,12 @@ async def evict_failed_idle_claude_context_sample(
     provider response. Remove only the manager instance that issued this
     sample. The caller owns the session lifecycle lock, so this helper must
     never leave a late eviction task that could race a replacement turn.
+    A process that still runs background agents or shells is kept: retiring
+    it would end them, and its actor is free again once the SDK's own
+    control-request timeout ends the sample.
     """
 
-    if globals().get("CLAUDE_SDK_MANAGER") is not manager:
+    if globals().get("CLAUDE_SDK_MANAGER") is not manager or claude_live_background_task_count(session_id):
         return
     evict = getattr(manager, "evict", None)
     if not callable(evict):
@@ -55568,10 +55574,14 @@ async def refresh_idle_claude_context_usage(session_id: str) -> bool:
                     None if completed.cancelled() else completed.exception()
                 )
             )
+            kept = claude_live_background_task_count(session_id)
             await evict_failed_idle_claude_context_sample(session_id, manager)
             raise HTTPException(
                 status_code=504,
-                detail="Claude context sampling timed out; the idle SDK client was reset",
+                detail="Claude context sampling timed out; " + (
+                    "the SDK client still runs background tasks and was kept" if kept
+                    else "the idle SDK client was reset"
+                ),
             )
         if sample_task.cancelled():
             await evict_failed_idle_claude_context_sample(session_id, manager)
@@ -55829,7 +55839,9 @@ async def sample_claude_context_usage(
             )
         )
         evict = getattr(manager, "evict", None)
-        if callable(evict):
+        # A run released for a queued message leaves its agents and shells on
+        # the process; retiring it for a slow sample would end them.
+        if callable(evict) and not claude_live_background_task_count(session_id):
             eviction_task = asyncio.create_task(
                 evict(session_id, force=True)
             )
@@ -58596,6 +58608,7 @@ async def claude_sdk_manager() -> ClaudeSDKSupervisorManager:
                 control_timeout_seconds=CLAUDE_MCP_CONTROL_TIMEOUT_SECONDS,
                 usage_observer=observe_claude_provider_usage,
                 awaiting_observer=release_waiting_claude_run,
+                unowned_task_observer=record_unowned_claude_task_end,
             )
             CLAUDE_SDK_MANAGER = manager
         return manager
@@ -58729,12 +58742,54 @@ async def release_waiting_claude_run(session_id: str, run_id: str | None = None)
     return released
 
 
+async def record_unowned_claude_task_end(session_id: str, message: Any) -> None:
+    """Record that a Claude background agent ended while no run was open.
+
+    A run's consumer records task frames as raw events, which the subagent
+    snapshot folds. An agent that outlives a stopped or released run can end
+    with no consumer; its row would then show it running for good. The event
+    names the run the agent started in, under which clients list it.
+    """
+
+    raw = claude_sdk_subagent_lifecycle_raw(message)
+    if raw is None:
+        return
+    history_revision = (STORE.sessions.get(session_id) or {}).get("history_revision")
+    # The supervisor reports each frame from a task of its own. The lifecycle
+    # lock keeps two frames of one task in order and this append apart from a
+    # rewind or deletion of the chat.
+    async with session_lifecycle_lock(session_id):
+        session = STORE.sessions.get(session_id)
+        if (
+            session is None
+            or session_id in DELETING_SESSIONS
+            or session_id in DELETED_SESSION_TOMBSTONES
+            # A rewind removed the turn that started this task; its rows must
+            # not return after the tombstone.
+            or session.get("history_revision") != history_revision
+        ):
+            return
+        snapshot = await asyncio.to_thread(build_claude_subagent_snapshot, session_id, SUBAGENT_SNAPSHOT_STATE_LIMIT)
+        owner_run_id = next((
+            str(state.get("run_id") or "") for state in snapshot["subagents"]
+            if state.get("subagent_id") == raw["task_id"]
+        ), None)
+        # None: a shell or workflow, which has no row.
+        if owner_run_id is not None:
+            await append_event(session_id, "raw_event", {
+                "run_id": owner_run_id,
+                "backend": BACKEND_CLAUDE,
+                "raw": json.dumps(raw, separators=(",", ":")),
+            })
+
+
 def claude_live_background_task_count(session_id: str) -> int:
     """Agents and shells the chat's Claude process still tracks.
 
-    Interrupting or disconnecting that process ends them. Paths a message or
-    housekeeping can trigger check this and leave the process alone; only an
-    explicit Stop, Delete, Rewind or Reload may end them.
+    Disconnecting that process ends them. Stop, and paths a message or
+    housekeeping can trigger, leave the process alone; only an explicit
+    Delete, Rewind or Reload may end them, and post_background_activity_stop
+    ends one.
     """
 
     manager = CLAUDE_SDK_MANAGER
@@ -58830,13 +58885,14 @@ async def stop_idle_claude_background_subagents(
     *,
     emit_event: bool,
 ) -> dict[str, Any]:
-    """Retire one idle Claude supervisor when its children remain active.
+    """Fence a stopped Claude chat's children that its process no longer tracks.
 
-    A chat-scoped SDK process may legitimately stay connected after its parent
-    ResultMessage. Explicit Stop is stronger: if the durable snapshot still
-    has live background children, retire only this chat's supervisor and add
-    a durable fence so those historical child states cannot block a later
-    managed update.
+    A chat-scoped SDK process stays connected after its parent ResultMessage,
+    and Stop ends a turn, not the agents and shells that process still runs
+    (Claude Code's Esc; each has its own stop). Children the durable snapshot
+    still shows as active while the process tracks none are historical: retire
+    only this chat's supervisor and add a durable fence so those states cannot
+    block a later managed update.
     """
 
     result = empty_subagent_stop_result()
@@ -58855,6 +58911,8 @@ async def stop_idle_claude_background_subagents(
             result["errors"].append(concise_error_message(exc))
             result["fence_committed"] = False
             return result
+    if loaded and claude_live_background_task_count(session_id):
+        return result
     try:
         snapshot = await asyncio.to_thread(
             build_claude_subagent_snapshot,
@@ -68300,7 +68358,7 @@ async def run_claude_sdk(
                 return False
             if claude_live_background_task_count(session_id):
                 # Retiring the process would kill the agents and shells it
-                # still tracks; wait instead (Stop ends them).
+                # still tracks; wait instead.
                 if not live_tasks_deferred_timeout_logged:
                     live_tasks_deferred_timeout_logged = True
                     logger.warning(
@@ -69494,11 +69552,11 @@ async def run_claude_sdk(
             if current_run_id not in receipts_persisted_run_ids:
                 await persist_claude_background_task_receipts(
                     session_id, current_run_id, provider_id, current_handle,
-                    # Stop can end a run by release instead of an interrupt (the
-                    # model had answered; only background tasks kept the run
-                    # open). Those tasks stay on the connection, not lost.
+                    # Stop ends a run and leaves its background tasks running
+                    # on the connection (an interrupt, or a release when the
+                    # model had already answered): they are not lost.
                     tracking_lost=(
-                        stopped and not getattr(current_handle, "released", False)
+                        stopped and not getattr(current_handle, "background_tasks_kept", False)
                     ) or retire_supervisor,
                 )
         except asyncio.CancelledError as exc:
@@ -86289,7 +86347,8 @@ async def health() -> dict[str, Any]:
             "provider_usage": {"available": bool(AGENT_TOKEN), "version": 1, "backends": ["codex", "claude"]},
             "side_questions": side_questions.capability(
                 backend for backend, carrier_type in SIDE_CHAT_CARRIERS.items() if carrier_type.composer and carrier_type.usable()),
-            "background_activity_v1": {"available": True},
+            # claude_tasks: a Claude chat lists its agents too, and each item can be stopped.
+            "background_activity_v1": {"available": True, "claude_tasks": True},
             "codex_auth_v1": codex_auth.capability(available=bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC),
             "codex_provider_v1": {"available": bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC, "wire_api": "responses", "per_chat": True, "per_chat_models": True, "model_discovery": True, "model_compatibility": True},
             **team_mail_hints,
@@ -96463,15 +96522,18 @@ async def _post_codex_shell_command_locked(
 @app.get("/api/sessions/{session_id}/background-activity")
 async def get_background_activity(session_id: str) -> dict[str, Any]:
     """What keeps running for a chat outside its turn: its Codex background
-    terminals, or the shells its Claude process still runs in the background."""
+    terminals, or the agents and shells its Claude process still runs."""
     session = STORE.sessions.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Chat not found")
     if session.get("backend") == BACKEND_CLAUDE:
-        # Shells only: agents have their own subagent rows, as in a Codex chat.
-        # Listed only; post_background_activity_stop refuses them.
+        # Agents too, beside their subagent rows: Stop ends a turn and leaves
+        # them running, so this list is where each one is stopped.
         tasks = CLAUDE_SDK_MANAGER.inflight_tasks(session_id) if CLAUDE_SDK_MANAGER is not None else []
-        return {"items": [{"id": task_id, "command": description} for task_id, task_type, description in tasks if task_type == "local_bash"]}
+        return {"items": [
+            {"id": task_id, "command": description, **({"kind": "agent"} if task_type == "local_agent" else {})}
+            for task_id, task_type, description in tasks
+        ]}
     loaded = loaded_codex_thread(session)
     try:
         terminals = await loaded[0].list_background_terminals(loaded[1]) if loaded else []
@@ -96487,8 +96549,12 @@ async def post_background_activity_stop(session_id: str, body: BackgroundActivit
     if session is None:
         raise HTTPException(status_code=404, detail="Chat not found")
     if session.get("backend") == BACKEND_CLAUDE:
-        # The SDK has no call that ends one task.
-        return {"stopped": False}
+        try:
+            # Claude Code's per-task stop; the turn and the other tasks go on.
+            return {"stopped": CLAUDE_SDK_MANAGER is not None and await CLAUDE_SDK_MANAGER.stop_task(session_id, body.id)}
+        except Exception:
+            # The process was retired since the list was read.
+            return {"stopped": False}
     loaded = loaded_codex_thread(session)
     try:
         # Codex scopes the process id to this thread.
@@ -103732,7 +103798,8 @@ async def stop_turn(
                 # The model already answered; only its background agents and
                 # shells keep this run open. End the run with that answer and
                 # leave them running, as the CLI does once a turn is over. An
-                # SDK interrupt makes the CLI kill them (task killedBy: parent).
+                # interrupt has no turn to end there, and the CLI answers it
+                # with no Result.
                 try:
                     claude_run_released = await asyncio.wait_for(
                         CLAUDE_SDK_MANAGER.release_awaiting_run(

@@ -1,8 +1,9 @@
 """A Claude run that only background tasks keep open is released, not interrupted.
 
-Interrupting the CLI kills its background agents and shells. A user message sent
-while the model is idle, and Stop pressed in that state, therefore end the run
-with the model's own Result and leave the tasks alive for the next run.
+The model has already answered, so an interrupt has no turn to end and the CLI
+sends no Result for it. A user message sent while the model is idle, and Stop
+pressed in that state, therefore end the run with the model's own Result and
+leave the tasks alive for the next run.
 """
 import asyncio
 import unittest
@@ -115,10 +116,8 @@ class ReleaseForQueuedTurnTests(unittest.IsolatedAsyncioTestCase):
 class StopReleasesWaitingRunTests(unittest.IsolatedAsyncioTestCase):
     """Stop on a Claude run that only background tasks keep open releases it.
 
-    The model already answered; an SDK interrupt would make the CLI kill its
-    background agents (task killedBy: parent). Stop ends the run with that
-    answer instead and skips the post-Stop fence that evicts the chat process
-    while children are still running.
+    The model already answered, so there is no turn for an interrupt to end.
+    Stop ends the run with that answer instead and skips the post-Stop fence.
     """
 
     async def stop(

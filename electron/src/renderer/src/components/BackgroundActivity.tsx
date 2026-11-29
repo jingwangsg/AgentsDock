@@ -9,11 +9,13 @@ import { useAppStore } from '../store/app-store'
 // Codex has no push when a background terminal exits, and a Claude task starts mid-turn without one; listed items, and a running Claude turn, are re-checked on this interval.
 const RECHECK_MS = 15_000
 
-/** Header chip for what keeps running for a chat outside its turn: Codex background terminals, or Claude's background shells (its agents have subagent rows). */
+/** Header chip for what keeps running for a chat outside its turn: Codex background terminals, or Claude's background agents and shells. Stop ends a Claude turn and leaves those running, so each is stopped here. */
 export function BackgroundActivityButton({ session }: { session: Session }) {
   useLocale()
   const isClaude = session.backend === 'claude'
   const available = useAppStore(state => (session.backend === 'codex' || isClaude) && state.health?.capabilities?.background_activity_v1?.available === true)
+  // An older server lists a Claude chat's shells only and cannot stop one.
+  const claudeTasks = useAppStore(state => state.health?.capabilities?.background_activity_v1?.claude_tasks === true)
   const profileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const serverIdentity = useAppStore(state => state.profiles.find(profile => profile.id === state.activeProfileId)?.serverIdentity ?? null)
@@ -57,7 +59,7 @@ export function BackgroundActivityButton({ session }: { session: Session }) {
   }
 
   if (!items.length) return null
-  const title = t(isClaude ? 'backgroundActivity.shellsTitle' : 'backgroundActivity.title')
+  const title = t(!isClaude ? 'backgroundActivity.title' : claudeTasks ? 'backgroundActivity.tasksTitle' : 'backgroundActivity.shellsTitle')
   const label = t('backgroundActivity.count', { count: items.length })
   return <Popover.Root onOpenChange={open => { if (!open) { setConfirmId(null); setError(null) } }}>
     <Popover.Trigger asChild>
@@ -69,9 +71,8 @@ export function BackgroundActivityButton({ session }: { session: Session }) {
       <Popover.Content className="menu-content background-activity-menu" side="bottom" align="end" sideOffset={8} collisionPadding={12}>
         <div className="menu-label">{title}</div>
         {items.map(item => <div className="background-activity-item" key={item.id}>
-          <code title={item.command}>{item.command || item.id}</code>
-          {/* The Claude SDK has no call that ends one task. */}
-          {!isClaude && <button type="button" className={confirmId === item.id ? 'danger-button compact' : 'quiet-button'} disabled={stopping !== null}
+          <code title={item.command}>{item.kind === 'agent' && `${t('backgroundActivity.agent')} · `}{item.command || item.id}</code>
+          {(!isClaude || claudeTasks) && <button type="button" className={confirmId === item.id ? 'danger-button compact' : 'quiet-button'} disabled={stopping !== null}
             aria-label={t('backgroundActivity.stopLabel', { title: item.command || item.id })} onClick={() => void stop(item)}>
             {stopping === item.id ? <LoaderCircle className="spin" size={12} /> : t(confirmId === item.id ? 'backgroundActivity.confirmStop' : 'backgroundActivity.stop')}
           </button>}

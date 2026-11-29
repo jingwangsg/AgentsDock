@@ -216,6 +216,8 @@ class ClaudeSDKClientProtocol(Protocol):
 
     async def interrupt(self) -> None: ...
 
+    async def stop_task(self, task_id: str) -> None: ...
+
     async def send_queued_now(self) -> dict[str, Any]: ...
 
     async def switch_model_and_effort(self, model: str | None, effort: str | None) -> None: ...
@@ -663,6 +665,17 @@ def default_claude_sdk_client_factory(options: Any) -> ClaudeSDKClientProtocol:
                 message = _parse_claude_sdk_message(data)
                 if message is not None:
                     yield message
+
+        async def interrupt(self) -> None:
+            # Claude Code's Esc ends the turn and leaves the background agents
+            # it started running; each has its own stop (here: stop_task). The
+            # SDK's plain interrupt also ends them, because the CLI assumes an
+            # SDK host has no stop for one task. This field asks for the Esc
+            # behaviour (measured, CLI 2.1.332); a CLI that does not read it
+            # ends the agents as before. Background shells survive either way.
+            if self._query is None:
+                raise ClaudeSDKSupervisorClosed("Claude SDK client is not connected")
+            await self._query._send_control_request({"subtype": "interrupt", "spare_background_tasks": True})
 
         async def send_queued_now(self) -> dict[str, Any]:
             # Claude Code's Send now for messages already queued at the CLI.
@@ -1240,6 +1253,7 @@ class ClaudeSDKRunHandle:
         self._interrupt_requested = False
         self._awaiting_background_tasks = False
         self._released = False
+        self._background_tasks_kept = False
         self._deferred_result: Any = None
         self._awaiting_wake_grace_armed = False
         # The Result the CLI sent before taking an injected follow-up.
@@ -1269,6 +1283,13 @@ class ClaudeSDKRunHandle:
         background tasks stay tracked on this connection for the next run."""
 
         return self._released
+
+    @property
+    def background_tasks_kept(self) -> bool:
+        """The run ended while the connection keeps tracking its background tasks for
+        the next run: it was released, or interrupted (the CLI leaves them running)."""
+
+        return self._background_tasks_kept
 
     @property
     def awaiting_background_tasks(self) -> bool:
@@ -1482,6 +1503,7 @@ class ClaudeSDKRunHandle:
         # run on the same connection; their receipts stay "running", not lost.
         if not keep_background_tracking:
             self._lose_background_tracking()
+        self._background_tasks_kept = keep_background_tracking
         self._terminal.set_result(terminal)
         self._messages.put_nowait(_RUN_END)
 
@@ -1558,6 +1580,14 @@ class _Interrupt:
     run_id: str | None
     response: asyncio.Future[bool]
     keep_follow_up: bool = False
+
+
+@dataclass
+class _StopTask:
+    """Ask the CLI to end one background task it tracks (Claude Code's per-task stop)."""
+
+    task_id: str
+    response: asyncio.Future[bool]
 
 
 @dataclass
@@ -1662,6 +1692,7 @@ class ClaudeSDKSupervisor:
         control_timeout_seconds: float = 15.0,
         usage_observer: Callable[[str, str, Any], Awaitable[None]] | None = None,
         awaiting_observer: Callable[[str, str], Awaitable[None]] | None = None,
+        unowned_task_observer: Callable[[str, Any], Awaitable[None]] | None = None,
     ) -> None:
         clean_chat_id = str(chat_id or "").strip()
         if not clean_chat_id:
@@ -1681,6 +1712,7 @@ class ClaudeSDKSupervisor:
         self._is_result_message = is_result_message
         self._usage_observer = usage_observer
         self._awaiting_observer = awaiting_observer
+        self._unowned_task_observer = unowned_task_observer
         if connect_timeout_seconds <= 0:
             raise ValueError("connect_timeout_seconds must be positive")
         self._connect_timeout_seconds = float(connect_timeout_seconds)
@@ -1767,9 +1799,9 @@ class ClaudeSDKSupervisor:
         """Agents/shells the CLI still tracks on this connection.
 
         They outlive the run that started them, and disconnecting the process
-        kills them. Housekeeping and configuration changes leave such a
-        process alone; only an explicit Stop, Delete, Rewind or Reload ends
-        them.
+        kills them. Housekeeping, configuration changes and Stop leave such a
+        process alone; only an explicit Delete, Rewind or Reload ends them, and
+        stop_task ends one.
         """
         return len(self._inflight_tasks)
 
@@ -1873,6 +1905,20 @@ class ClaudeSDKSupervisor:
         response: asyncio.Future[bool] = loop.create_future()
         assert self._commands is not None
         await self._commands.put(_Interrupt(run_id=run_id, response=response, keep_follow_up=keep_follow_up))
+        return await asyncio.shield(response)
+
+    async def stop_task(self, task_id: str) -> bool:
+        """End one agent or shell the CLI still tracks on this connection.
+
+        The other tasks and a running turn are left alone, with or without a
+        run open. Returns False when the task is not tracked or the request
+        could not be delivered.
+        """
+
+        loop = self._ensure_actor()
+        response: asyncio.Future[bool] = loop.create_future()
+        assert self._commands is not None
+        await self._commands.put(_StopTask(task_id=task_id, response=response))
         return await asyncio.shield(response)
 
     async def steer(self, *, run_id: str, prompt: str, deliver_now: bool = True) -> bool:
@@ -2817,6 +2863,13 @@ class ClaudeSDKSupervisor:
         except Exception:
             logger.debug("Claude awaiting-background observer failed", exc_info=True)
 
+    async def _notify_unowned_task_end(self, message: Any) -> None:
+        assert self._unowned_task_observer is not None
+        try:
+            await self._unowned_task_observer(self.chat_id, message)
+        except Exception:
+            logger.debug("Claude unowned-task observer failed", exc_info=True)
+
     async def _handle_release_awaiting(self, command: _ReleaseAwaiting) -> None:
         active = self._active_run
         if (
@@ -2857,6 +2910,16 @@ class ClaudeSDKSupervisor:
                         f"Claude SDK client for {self.chat_id} is not connected"
                     )
                 )
+            return
+        if active._awaiting_background_tasks and active._deferred_result is not None and not active._unconfirmed_steer_ids:
+            # The model's Result arrived just before this interrupt: only
+            # background tasks keep the run open, and the CLI sends no Result
+            # for an interrupt of an idle model. End the run with that answer,
+            # as release_awaiting_run does; waiting would end in the caller's
+            # timeout, which evicts the process and the tasks with it.
+            await self._end_active_run(active, active._deferred_result, keep_background_tracking=True)
+            if not command.response.done():
+                command.response.set_result(not command.keep_follow_up)
             return
         active._background_reconciliation_aborted = True
         active._interrupt_requested = True
@@ -2899,6 +2962,19 @@ class ClaudeSDKSupervisor:
         self._last_used_at = time.monotonic()
         if not command.response.done():
             command.response.set_result(active._follow_up_kept if command.keep_follow_up else True)
+
+    async def _handle_stop_task(self, command: _StopTask) -> None:
+        client = self._client
+        stopped = False
+        if command.task_id in self._inflight_tasks and client is not None and self._connected:
+            try:
+                # The CLI reports the end as task frames, which update the ledger.
+                await self._deliver_query_bounded(client.stop_task(command.task_id), run_id=command.task_id)
+                stopped = True
+            except Exception as exc:
+                logger.warning("Claude did not stop task %s of chat %s: %s", command.task_id, self.chat_id, exc)
+        if not command.response.done():
+            command.response.set_result(stopped)
 
     async def _handle_get_context_usage(
         self,
@@ -3358,6 +3434,10 @@ class ClaudeSDKSupervisor:
         subtype, task_id, task_type, status, description = _task_lifecycle_fields(
             command.message
         )
+        task_ended = bool(task_id) and (
+            subtype == "task_notification"
+            or (subtype == "task_updated" and status in _TERMINAL_TASK_STATUSES)
+        )
         if subtype == "background_tasks_changed":
             # The CLI's snapshot is its ledger. A task it no longer lists ended
             # without a task_notification (seen 2026-10-07: a background shell
@@ -3375,10 +3455,7 @@ class ClaudeSDKSupervisor:
             }
             for ended in self._inflight_tasks.keys() - listed:
                 del self._inflight_tasks[ended]
-        elif task_id and (
-            subtype == "task_notification"
-            or (subtype == "task_updated" and status in _TERMINAL_TASK_STATUSES)
-        ):
+        elif task_ended:
             self._inflight_tasks.pop(task_id, None)
         elif subtype == "init":
             data = _message_field(command.message, "data", {})
@@ -3387,6 +3464,14 @@ class ClaudeSDKSupervisor:
             )
             self._cli_reads_send_now = isinstance(capabilities, list) and "interrupt_send_now_v1" in capabilities
         active = self._active_run
+        if (task_ended and self._unowned_task_observer is not None
+                and (active is None or active.done or not active.acknowledged)):
+            # No run receives this frame (an unacknowledged one takes no task
+            # frame), so nothing would record that the task ended: an agent
+            # that outlived a stopped run would be shown as running for good.
+            # Off the actor: the observer reads and appends to the chat's
+            # event log, behind locks whose holders may be closing this actor.
+            asyncio.create_task(self._notify_unowned_task_end(command.message))
         if active is None or active.done:
             # A finished background task's notification, or the turn's first
             # frames, mean Claude works on a turn no run owns until its Result.
@@ -3481,7 +3566,18 @@ class ClaudeSDKSupervisor:
                     )
                 active._result_after_steer = command.message
                 return
-            if had_inflight_tasks and not forced_run_end:
+            # A turn this server interrupted ends alone: the CLI leaves the
+            # agents and shells it tracks running (see the client's interrupt),
+            # so they stay on this connection for the next run, as after a
+            # release. A goal clear still retires the connection after its
+            # receipt, below, and so does an error that is not the interrupt's
+            # own abort (it only coincided with the Stop).
+            interrupted_alone = (
+                had_inflight_tasks and active._interrupt_requested and self._pending_goal_clear is None
+                and (not forced_run_end
+                     or str(_message_field(command.message, "terminal_reason") or "") in _ABORTED_RESULT_REASONS)
+            )
+            if had_inflight_tasks and not forced_run_end and not interrupted_alone:
                 active._awaiting_background_tasks = True
                 active._awaiting_wake_grace_armed = False
                 active._deferred_result = command.message
@@ -3490,9 +3586,10 @@ class ClaudeSDKSupervisor:
                     # on this same queue (release_awaiting_run).
                     asyncio.create_task(self._notify_awaiting(active.run_id))
                 return
-            await self._end_active_run(active, command.message)
-            if had_inflight_tasks and forced_run_end:
-                # An interrupted/error response can strand provider-side task
+            await self._end_active_run(active, command.message, keep_background_tracking=interrupted_alone)
+            if had_inflight_tasks and forced_run_end and not interrupted_alone:
+                # An error response, an abort this server did not ask for, or
+                # the abort before a goal clear can strand provider-side task
                 # frames after this logical run has ended. Retire only this
                 # chat's connection so those late frames cannot cross the next
                 # query's replay-ACK boundary and terminate a fresh run.
@@ -3634,6 +3731,8 @@ class ClaudeSDKSupervisor:
                     await self._handle_start(command)
                 elif isinstance(command, _Interrupt):
                     await self._handle_interrupt(command)
+                elif isinstance(command, _StopTask):
+                    await self._handle_stop_task(command)
                 elif isinstance(command, _ReleaseAwaiting):
                     await self._handle_release_awaiting(command)
                 elif isinstance(command, _Steer):
@@ -3713,6 +3812,7 @@ class ClaudeSDKSupervisorManager:
         control_timeout_seconds: float = 15.0,
         usage_observer: Callable[[str, str, Any], Awaitable[None]] | None = None,
         awaiting_observer: Callable[[str, str], Awaitable[None]] | None = None,
+        unowned_task_observer: Callable[[str, Any], Awaitable[None]] | None = None,
     ) -> None:
         if max_clients < 1:
             raise ValueError("max_clients must be positive")
@@ -3722,6 +3822,7 @@ class ClaudeSDKSupervisorManager:
         self._is_result_message = is_result_message
         self._usage_observer = usage_observer
         self._awaiting_observer = awaiting_observer
+        self._unowned_task_observer = unowned_task_observer
         self._max_clients = int(max_clients)
         self._idle_ttl_seconds = idle_ttl_seconds
         if connect_timeout_seconds <= 0:
@@ -3821,11 +3922,11 @@ class ClaudeSDKSupervisorManager:
                 )
             if supervisor.inflight_task_count:
                 # Replacing the process would kill the agents and shells it
-                # still tracks. Report it instead; Stop ends them explicitly.
+                # still tracks. Report it instead; each one has its own stop.
                 raise ClaudeSDKConfigurationConflict(
                     f"{supervisor.inflight_task_count} background task(s) are still "
                     "running on this chat's Claude process; the new directory, "
-                    "permission mode or runtime applies after they finish or after Stop."
+                    "permission mode or runtime applies after they finish or are stopped."
                 )
             self._supervisors.pop(chat_id, None)
             old_to_close = supervisor
@@ -3844,6 +3945,7 @@ class ClaudeSDKSupervisorManager:
                 control_timeout_seconds=self._control_timeout_seconds,
                 usage_observer=self._usage_observer,
                 awaiting_observer=self._awaiting_observer,
+                unowned_task_observer=self._unowned_task_observer,
             )
             self._supervisors[chat_id] = supervisor
         else:
@@ -3977,6 +4079,17 @@ class ClaudeSDKSupervisorManager:
         if supervisor is None:
             return False
         return await supervisor.interrupt(run_id=run_id)
+
+    async def stop_task(self, chat_id: str, task_id: str) -> bool:
+        """End one background task of a chat's live connection; see the supervisor."""
+
+        self._bind_loop()
+        assert self._lock is not None
+        async with self._lock:
+            supervisor = self._supervisors.get(str(chat_id))
+        if supervisor is None or supervisor.closed or not supervisor.connected:
+            return False
+        return await supervisor.stop_task(task_id)
 
     async def steer(self, chat_id: str, *, run_id: str, prompt: str, deliver_now: bool = True) -> bool:
         """Inject a follow-up into a chat's active run without interrupting it; see the supervisor."""

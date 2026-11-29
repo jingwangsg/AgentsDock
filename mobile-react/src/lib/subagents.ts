@@ -304,6 +304,17 @@ export function subagentsFromEvents(events: readonly Event[], ownerBackend?: Sub
           agent.summary = compactText(raw.summary)
           note(agent, event.ts, raw.summary || `Subagent ${subagentStatusLabel(agent.status)}`)
         }
+      } else if (raw.type === 'system' && subtype === 'task_updated' && taskId) {
+        // An agent stopped on its own (the CLI's stop_task), or ended by an older CLI, can end with this frame alone.
+        const agent = agents.get(taskKeys.get(taskAlias('claude', taskId, runId)) || claudeTaskKeys.get(taskId) || '')
+        const patch = asRecord(raw.patch)
+        if (agent && patch.status) {
+          const nextStatus = normalizedStatus(patch.status)
+          if (!ACTIVE_STATUSES.has(agent.status) && ACTIVE_STATUSES.has(nextStatus)) continue
+          agent.status = nextStatus
+          agent.summary = compactText(patch.summary) || agent.summary
+          note(agent, event.ts, patch.summary || `Subagent ${subagentStatusLabel(agent.status)}`)
+        }
       } else if (parentToolId) {
         const agent = agents.get(toolKeys.get(toolAlias('claude', runId, parentToolId)) || '')
         if (agent && ACTIVE_STATUSES.has(agent.status)) note(agent, event.ts, childActivity(raw))
@@ -320,8 +331,9 @@ export function subagentsFromEvents(events: readonly Event[], ownerBackend?: Sub
         ) continue
         const parentStopped = event.type === 'turn_stopped' || (event.type === 'turn_finished' && event.stopped === true)
         const parentFailed = event.type === 'error' || (event.exit_code != null && event.exit_code !== 0)
-        // A background agent outlives a turn that ended normally; only a stop or an error takes it down.
-        if (agent.background === true && !parentStopped && !parentFailed) continue
+        // A background agent outlives its turn, also one the user stopped (Stop ends the turn alone, as Claude Code's Esc);
+        // only a hard stop, which retires the chat's process, or an error takes it down.
+        if (agent.background === true && event.type !== 'turn_stopped' && !parentFailed) continue
         agent.status = parentStopped ? 'stopped' : parentFailed ? 'failed' : 'completed'
         note(agent, event.ts, agent.status === 'stopped'
           ? 'Parent turn stopped'
