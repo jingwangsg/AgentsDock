@@ -1194,11 +1194,12 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         deferred = AsyncMock(return_value={"ok": False, "deferred": True})
         with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", deferred), \
                 patch.dict(server.CURRENT_TURNS, {self.sid: {"run_id": "r0"}}), \
+                patch.dict(server.QUEUED_TURNS, {self.sid: [{"queued_id": "q1"}]}), \
                 patch.object(server, "stop_turn", AsyncMock(return_value={"ok": True})) as stopped:
             self.assertEqual(await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it")),
                              {"accepted": True})
         stopped.assert_awaited_once_with(self.sid, expected_run_id="r0", require_provider_turn_ready=False,
-                                         pause_queued_turns_on_stop=False)
+                                         cascade_claude_subagents=False, pause_queued_turns_on_stop=False)
         # The starting turn ended meanwhile, and the queue started the command or is about to: nothing is left to stop.
         for current in ({self.sid: {"run_id": "r1", "queued_id": "q1"}}, {}):
             with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", deferred), \
