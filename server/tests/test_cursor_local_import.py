@@ -319,6 +319,18 @@ class CursorDiscoveryTests(CursorFixture, unittest.TestCase):
         self.assertTrue(server.cursor_history_event_item(event)["text"].startswith("[AgentsDock provider instructions]"))
         self.assertEqual(before, [path.read_bytes() for path in paths])
 
+    def test_cutoff_retry_prompts_are_omitted_from_native_import_while_user_go_on_is_kept(self):
+        for retry_prompt in sorted(server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS):
+            with self.subTest(retry_prompt=retry_prompt[:24]):
+                event = text_event("user", f"<user_query>\n{retry_prompt}\n</user_query>")
+                self.assertIsNone(server.cursor_history_event_item(event))
+                self.assertIsNone(server.cursor_history_event_item(event, for_preview=True))
+        for user_text in ("go on", "Please continue with section 2"):
+            with self.subTest(user_text=user_text):
+                real_event = text_event("user", f"<user_query>\n{user_text}\n</user_query>")
+                self.assertEqual(server.cursor_history_event_item(real_event)["text"], user_text)
+                self.assertEqual(server.cursor_history_event_item(real_event, for_preview=True)["text"], user_text)
+
     def test_preview_uses_real_prompt_after_length_delimited_memory(self):
         prompt = "[Current user prompt]\nThis marker is part of my example"
         wrapped = cursor_provider_envelope(prompt, memory="Context with [Current user prompt] inside it")

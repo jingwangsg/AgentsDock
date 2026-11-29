@@ -168,6 +168,9 @@ if "write" in step:
     pathlib.Path(step["write"]).write_text("changed\\n")
 init = {"type": "system", "subtype": "init", "session_id": SESSION, "cwd": ".", "model": "Auto"}
 for event in [*([init] if step.get("init", True) else []), *step.get("events", [])]:
+    if isinstance(event, dict) and list(event.keys()) == ["advance"]:
+        print(f"ADVANCE_CLOCK {event['advance']}", flush=True)
+        continue
     print(json.dumps(event), flush=True)
 time.sleep(step.get("hang", 0))
 sys.stderr.write(step.get("stderr", ""))
@@ -1318,6 +1321,379 @@ sys.exit(7)
         ])
         self.assertIn(f"after 0 seconds of waiting.{named} Try again later", events[-1]["message"])
         self.assertNotIn("account-7", json.dumps(events))
+
+    @contextmanager
+    def _stepped_clock(self, *, freeze: bool = True):
+        """Extend _retry_clock so fake CLI lines `ADVANCE_CLOCK <seconds>` advance agent_server's monotonic
+        clock without real wall-clock sleeps. With freeze=True (default), wall-clock drift is removed so
+        measured interrupted_response_s values are exact."""
+        import cursor_agent_client
+        with self._retry_clock() as skipped:
+            original_approval = cursor_agent_client.cursor_approval_request_text
+
+            def check_line(line: str) -> bool:
+                if line.startswith("ADVANCE_CLOCK "):
+                    skipped[0] += float(line.split()[1])
+                    return False
+                return original_approval(line)
+
+            base = time.monotonic()
+            monotonic_fn = (lambda: base + skipped[0]) if freeze else agent_server.time.monotonic
+            with (
+                patch.object(cursor_agent_client, "cursor_approval_request_text", check_line),
+                patch.object(agent_server.time, "monotonic", monotonic_fn),
+            ):
+                yield skipped
+
+    async def test_a_long_unfinished_response_before_resource_exhausted_retries_with_split_output_guidance(self) -> None:
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Planning a large write."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        reconnecting = {"type": "connection", "subtype": "reconnecting", "session_id": "cursor-sess-test", "attempt": 1}
+        retry_start = {"type": "retry", "subtype": "starting", "session_id": "cursor-sess-test", "attempt": 1}
+        retry_resume = {"type": "retry", "subtype": "resuming", "session_id": "cursor-sess-test", "attempt": 1}
+        reconnected = {"type": "connection", "subtype": "reconnected", "session_id": "cursor-sess-test"}
+        assistant_msg = {
+            "type": "assistant",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Starting the file."}]},
+        }
+        bg_shell = self._call(
+            "shellToolCall", "bg-dev",
+            {"success": {"shellId": "bg-dev-1", "backgroundReason": "BACKGROUND_REASON_EXPLICIT"}},
+        )
+        cutoff_notice = (
+            "Cursor's model provider returned RESOURCE_EXHAUSTED. "
+            "The previous response ran without finishing before the provider cut it off; "
+            "the retry asks Cursor to split large outputs into smaller tool calls. "
+            "The turn is retried in 30 seconds. "
+            "This is retry 1 of at most 8 in a row without progress."
+        )
+        done = {"events": [_result_event("Done.")], "root": "root-2"}
+        for case, step in (
+            # No tools at all: thinking, long silent wait, CLI reconnect, second long wait, then RESOURCE_EXHAUSTED.
+            ("no tools", {
+                "events": [thinking_delta, {"advance": 250}, thinking_done, reconnecting, retry_start, retry_resume, reconnected, thinking_delta, {"advance": 250}, thinking_done],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # An earlier read tool ran before the long unfinished response (as when a turn reads instructions, then stalls writing).
+            ("after earlier tool", {
+                "events": [*TOOL_CALL, thinking_delta, {"advance": 250}, thinking_done],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # An earlier assistant text message restarts the timer rather than disabling cutoff detection.
+            ("after assistant text", {
+                "events": [{"advance": 10}, assistant_msg, {"advance": 250}],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # A reconnect replays a completed tool's start line after a cutoff: the duplicate must not wipe the cutoff signal.
+            ("replayed completed tool on reconnect", {
+                "events": [*TOOL_CALL, thinking_delta, {"advance": 250}, thinking_done, reconnecting, retry_start, retry_resume, reconnected, TOOL_CALL[0]],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # Cutoff reported via a logical error result line (breaks out before EOF, so turn_finished must measure it).
+            ("error result line", {
+                "events": [thinking_delta, {"advance": 250}, thinking_done, _result_event("RetriableError: [resource_exhausted] Error", is_error=True)],
+                "root": "root-1",
+            }),
+            # Fast first reconnect followed by a long unfinished response restarted at reconnected (without retry_resuming).
+            ("long attempt after reconnected", {
+                "events": [reconnecting, retry_start, reconnected, {"advance": 250}],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # Fast first reconnect followed by a long unfinished response restarted at retry_resuming (without reconnected).
+            ("long attempt after retry_resuming", {
+                "events": [reconnecting, retry_start, retry_resume, {"advance": 250}],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # R2: a real cutoff while a background shell stays alive must still be detected.
+            ("while background task is alive", {
+                "events": [*bg_shell, thinking_delta, {"advance": 250}, thinking_done, reconnecting, retry_start, retry_resume, reconnected, {"advance": 250}],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+        ):
+            with self.subTest(case=case), self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+                self.session.pop("cursor_session_id", None)
+                events = await self._run_script(self._retried_cli(step, done), run_id=f"run-cutoff-{case}")
+                self.assertEqual(self._notices(events), [cutoff_notice])
+                starts = self._cli_starts()
+                self.assertEqual(starts[1]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+                self.assertNotIn(agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT, json.dumps(events))
+                self.assertFalse(events[-1]["is_error"])
+                log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+                self.assertEqual(len(log_lines), 1)
+                self.assertIn("retry_prompt=cutoff", log_lines[0])
+                self.assertIn("interrupted_response_s=250.0", log_lines[0])
+
+    async def test_cutoff_retry_prompt_selection_excludes_usage_limits_long_tools_background_waits_idle_ends_and_resets_after_progress(self) -> None:
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Working."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        reconnecting = {"type": "connection", "subtype": "reconnecting", "session_id": "cursor-sess-test", "attempt": 1}
+        retry_start = {"type": "retry", "subtype": "starting", "session_id": "cursor-sess-test", "attempt": 1}
+        retry_resume = {"type": "retry", "subtype": "resuming", "session_id": "cursor-sess-test", "attempt": 1}
+        reconnected = {"type": "connection", "subtype": "reconnected", "session_id": "cursor-sess-test"}
+        assistant_msg = {
+            "type": "assistant",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Progress made."}]},
+        }
+        bg_shell = self._call(
+            "shellToolCall", "bg-work",
+            {"success": {"shellId": "bg-1", "backgroundReason": "BACKGROUND_REASON_EXPLICIT"}},
+        )
+        task_notification = {"type": "system", "subtype": "task_notification", "session_id": "cursor-sess-test", "task_id": "bg-1"}
+        bg_timeout = {"type": "system", "subtype": "background_shell_timeout", "session_id": "cursor-sess-test", "aborted_count": 1, "timeout_ms": 250000}
+        usage_limit = {"exit": 1, "stderr": "RetriableError: [resource_exhausted] You have hit your usage limit secret-envelope-marker\n"}
+        done = {"events": [_result_event("Done.")], "root": "root-3"}
+
+        # 1. Usage/rate-limit marker keeps bare "go on" even after a long wait; log keeps prompt and envelope private.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run_script(
+                self._retried_cli({"events": [thinking_delta, {"advance": 250}, thinking_done], "root": "root-1", **usage_limit}, done),
+                prompt="private-user-prompt-token",
+                run_id="run-cutoff-usage-limit",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertIn("usage or rate limit", self._notices(events)[0])
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+            log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+            self.assertEqual(len(log_lines), 1)
+            self.assertIn("retry_prompt=go_on", log_lines[0])
+            self.assertNotIn("private-user-prompt-token", log_lines[0])
+            self.assertNotIn("secret-envelope-marker", log_lines[0])
+
+        # 2a. Time spent inside an open tool call that is still open at EOF is not counted as an unfinished model response.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [TOOL_CALL[0], {"advance": 250}], "root": "root-1", **EXHAUSTED}, done),
+                run_id="run-cutoff-open-tool-eof",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 2b. A reconnect while a tool call is open must not record the tool's duration as an interrupted model response.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [TOOL_CALL[0], {"advance": 250}, reconnecting, retry_start, retry_resume, reconnected, TOOL_CALL[1]], "root": "root-1", **EXHAUSTED},
+                    done,
+                ),
+                run_id="run-cutoff-open-tool-reconnect",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 3a. A reconnect-recorded cutoff is cleared once the model delivers a new tool call before a later fast failure.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [thinking_delta, {"advance": 250}, thinking_done, reconnecting, retry_start, retry_resume, reconnected, *TOOL_CALL], "root": "root-1", **EXHAUSTED},
+                    done,
+                ),
+                run_id="run-cutoff-reset-after-tool",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 3b. A reconnect-recorded cutoff is cleared once the model delivers assistant text before a later fast failure.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [thinking_delta, {"advance": 250}, thinking_done, reconnecting, retry_start, retry_resume, reconnected, assistant_msg], "root": "root-1", **EXHAUSTED},
+                    done,
+                ),
+                run_id="run-cutoff-reset-after-text",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 3c. Delivering assistant text restarts the model request timer so two sub-threshold intervals do not sum past 180s.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [{"advance": 150}, assistant_msg, {"advance": 50}], "root": "root-1", **EXHAUSTED},
+                    done,
+                ),
+                run_id="run-cutoff-text-restarts-timer",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+            log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+            self.assertEqual(len(log_lines), 1)
+            self.assertIn("interrupted_response_s=50.0", log_lines[0])
+
+        # 4. R1: waiting silently for a background task after assistant_text is discarded when task_notification
+        # or background_shell_timeout arrives, so a fast RESOURCE_EXHAUSTED on the next request stays on "go on".
+        for bg_case, wake_event in (("task_notification", task_notification), ("background_shell_timeout", bg_timeout)):
+            with self.subTest(bg_case=bg_case), self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+                self.session.pop("cursor_session_id", None)
+                events = await self._run_script(
+                    self._retried_cli(
+                        {"events": [*bg_shell, assistant_msg, {"advance": 250}, wake_event], "root": "root-1", **EXHAUSTED},
+                        done,
+                    ),
+                    run_id=f"run-cutoff-bg-wait-{bg_case}",
+                )
+                self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+                self.assertNotIn("split large outputs", self._notices(events)[0])
+                log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+                self.assertEqual(len(log_lines), 1)
+                self.assertIn("retry_prompt=go_on", log_lines[0])
+                self.assertIn("interrupted_response_s=0.0", log_lines[0])
+
+        # 5. An idle_ended continue after an earlier long reconnect must not send the RESOURCE_EXHAUSTED cutoff prompt.
+        with self._stepped_clock(freeze=False), self._idle_limit_after_init(0.5):
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [{"advance": 250}, reconnecting, retry_start, retry_resume, reconnected], "root": "root-1", "hang": 10},
+                    done,
+                ),
+                run_id="run-cutoff-idle-continue",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertEqual(self._notices(events), [self.CONTINUED.format(1)])
+
+        # 6. When nothing was stored in the conversation on Start 1, the original prompt is resent and logged as resend_original.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [thinking_delta, {"advance": 250}, thinking_done], **EXHAUSTED}, done),
+                run_id="run-cutoff-unmoved-root",
+            )
+            starts = self._cli_starts()
+            self.assertEqual(starts[1]["prompt"], starts[0]["prompt"])
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+            log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+            self.assertEqual(len(log_lines), 1)
+            self.assertIn("retry_prompt=resend_original", log_lines[0])
+
+    async def test_consecutive_cutoffs_escalate_to_smaller_chunks_keep_notice_consistent_on_unmoved_root_and_report_cutoff_on_exhaustion(self) -> None:
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Working."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        done = {"events": [_result_event("Done.")], "root": "root-5"}
+
+        # 1. R6 + R7(1): First cutoff sends CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT; a fast unmoved-root failure
+        # resends it with a matching notice; a second cutoff escalates to CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT;
+        # a fast unmoved-root failure resends the smaller-pieces prompt with a matching notice; progress + fast failure
+        # returns to "go on" and resets cutoff_retries so a later cutoff starts again at the first cutoff prompt.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [thinking_delta, {"advance": 250}, thinking_done], "root": "root-1", **EXHAUSTED},
+                    # Unmoved root + fast failure while delivering the 1st cutoff prompt: resend + consistent notice.
+                    {"events": [], **EXHAUSTED},
+                    # 2nd consecutive cutoff on an advancing root -> escalate to smaller chunks.
+                    {"events": [thinking_delta, {"advance": 250}, thinking_done], "root": "root-2", **EXHAUSTED},
+                    # Unmoved root + fast failure while delivering the smaller-chunks prompt: resend + consistent notice.
+                    {"events": [], **EXHAUSTED},
+                    # Progress with a tool call, then a fast error -> back to "go on" and reset cutoff_retries to 0.
+                    {"events": [*TOOL_CALL], "root": "root-3", **EXHAUSTED},
+                    # A later cutoff after the non-cutoff retry starts back at the first cutoff prompt (not smaller).
+                    {"events": [thinking_delta, {"advance": 250}, thinking_done], "root": "root-4", **EXHAUSTED},
+                    done,
+                ),
+                run_id="run-cutoff-escalation",
+            )
+            starts = self._cli_starts()
+            self.assertEqual(starts[1]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+            self.assertEqual(starts[2]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+            self.assertEqual(starts[3]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT)
+            self.assertEqual(starts[4]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT)
+            self.assertEqual(starts[5]["prompt"], "go on")
+            self.assertEqual(starts[6]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+            notices = self._notices(events)
+            self.assertIn("provider cut it off; the retry asks Cursor to split large outputs into smaller tool calls.", notices[0])
+            self.assertIn("The retry resends the request for Cursor to split large outputs into smaller tool calls.", notices[1])
+            self.assertNotIn("provider cut it off", notices[1])
+            self.assertIn("provider cut it off again; the retry asks Cursor to use smaller sequential edits.", notices[2])
+            self.assertIn("The retry resends the request for Cursor to split large outputs into smaller sequential edits.", notices[3])
+            self.assertNotIn("provider cut it off", notices[3])
+            self.assertNotIn("split large outputs", notices[4])
+            self.assertIn("provider cut it off; the retry asks Cursor to split large outputs into smaller tool calls.", notices[5])
+            self.assertNotIn("cut it off again", notices[5])
+            self.assertFalse(events[-1]["is_error"])
+            log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+            self.assertEqual(
+                [re.search(r"retry_prompt=(\S+)", line).group(1) for line in log_lines],
+                ["cutoff", "cutoff", "cutoff_smaller", "cutoff_smaller", "go_on", "cutoff"],
+            )
+
+        # 2. R7(2): Exhausting all retries on cutoffs produces a final error explaining the responses were cut off
+        # and asking for smaller steps (not "Try again later, or select another available model"), and logs retry_prompt=none.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            steps = [
+                {"events": [{"advance": 250}], "root": f"root-{idx}", **EXHAUSTED}
+                for idx in range(1, len(agent_server.CURSOR_PROVIDER_RETRY_WAITS_SECONDS) + 2)
+            ]
+            events = await self._run_script(self._retried_cli(*steps), run_id="run-cutoff-exhausted")
+            self.assertTrue(events[-1]["is_error"])
+            error_events = [event for event in events if event["type"] == "error"]
+            self.assertEqual(len(error_events), 1)
+            self.assertIn("cut off before completing", error_events[0]["message"])
+            self.assertIn("smaller steps", error_events[0]["message"])
+            self.assertNotIn("select another available model", error_events[0]["message"])
+            starts = self._cli_starts()
+            self.assertEqual(len(starts), len(agent_server.CURSOR_PROVIDER_RETRY_WAITS_SECONDS) + 1)
+            self.assertEqual(starts[1]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+            for idx in range(2, len(starts)):
+                self.assertEqual(starts[idx]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT)
+            log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+            self.assertEqual(len(log_lines), len(starts))
+            self.assertIn("retry_prompt=none", log_lines[-1])
+            self.assertIn("interrupted_response_s=250.0", log_lines[-1])
+
+        # 3. Exhausting retries after one cutoff followed by 8 fast unmoved-root failures (nothing stored) must not
+        # misreport the final fast exhaustion as a response cutoff.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            steps = [
+                {"events": [{"advance": 250}], "root": "root-1", **EXHAUSTED},
+                *({"events": [], **EXHAUSTED} for _ in range(len(agent_server.CURSOR_PROVIDER_RETRY_WAITS_SECONDS))),
+            ]
+            events = await self._run_script(self._retried_cli(*steps), run_id="run-cutoff-then-fast-exhausted")
+            self.assertTrue(events[-1]["is_error"])
+            error_events = [event for event in events if event["type"] == "error"]
+            self.assertEqual(len(error_events), 1)
+            self.assertIn("Try again later, or select another available model", error_events[0]["message"])
+            self.assertNotIn("cut off before completing", error_events[0]["message"])
+            log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+            self.assertEqual(len(log_lines), len(steps))
+            self.assertIn("retry_prompt=none", log_lines[-1])
+            self.assertIn("interrupted_response_s=0.0", log_lines[-1])
+
+        # 4. A single non-retriable RESOURCE_EXHAUSTED failure after a long cutoff uses the cutoff error message.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            non_retriable = {"exit": 1, "stderr": "NonRetriableError: [resource_exhausted] Error\n"}
+            events = await self._run_script(
+                self._retried_cli({"events": [{"advance": 250}], "root": "root-1", **non_retriable}),
+                run_id="run-cutoff-non-retriable",
+            )
+            self.assertTrue(events[-1]["is_error"])
+            self.assertEqual(len(self._cli_starts()), 1)
+            error_events = [event for event in events if event["type"] == "error"]
+            self.assertEqual(len(error_events), 1)
+            self.assertIn("cut off before completing", error_events[0]["message"])
+            self.assertIn("smaller steps", error_events[0]["message"])
+            self.assertNotIn("Wait briefly and try again", error_events[0]["message"])
+            log_lines = [line for line in logs.output if "Cursor RESOURCE_EXHAUSTED" in line]
+            self.assertEqual(len(log_lines), 1)
+            self.assertIn("retry_prompt=none", log_lines[0])
+            self.assertIn("interrupted_response_s=250.0", log_lines[0])
 
     async def test_other_failures_are_not_retried(self) -> None:
         bound = {"cursor_session_id": "cursor-sess-test", "session_id": "cursor-sess-test"}
