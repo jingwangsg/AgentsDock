@@ -891,8 +891,14 @@ button.run-activity-summary:hover { color: #d3d0c9; background: #252525; }
 .subagent-rows-summary > svg { flex: 0 0 auto; color: #6e6b72; transition: transform .14s ease; }
 .subagent-rows.open > .subagent-rows-summary > svg:first-child { transform: rotate(90deg); }
 .subagent-rows-list { margin: 1px 0 2px 9px; padding: 0 0 0 7px; border-left: 1px solid #30302e; list-style: none; }
-.subagent-row-toggle { width: 100%; display: grid; grid-template-columns: 12px minmax(0, max-content) max-content max-content; align-items: center; column-gap: 6px; row-gap: 1px; padding: 3px 4px; color: #aaa7a0; background: transparent; border: 0; border-radius: 4px; font-size: 11px; text-align: left; }
+.subagent-row.focused > .subagent-row-head { background: color-mix(in srgb, #6ba6e8 16%, transparent); border-radius: 4px; }
+.subagent-row-head { display: flex; align-items: flex-start; gap: 6px; }
+.subagent-row-toggle { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: 12px minmax(0, max-content) max-content max-content; align-items: center; column-gap: 6px; row-gap: 1px; padding: 3px 4px; color: #aaa7a0; background: transparent; border: 0; border-radius: 4px; font-size: 11px; text-align: left; }
 .subagent-row-toggle:hover { color: #d3d0c9; background: #222; }
+.subagent-row-continuation { flex: 0 0 auto; margin-top: 2px; padding: 1px 6px; color: #9fc5ea; background: #1e2833; border: 1px solid #2e4054; border-radius: 4px; font-size: 10px; line-height: 1.4; white-space: nowrap; }
+.subagent-row-continuation:hover { color: #c7e0f7; background: #243343; border-color: #415c7a; }
+.subagent-row-continuation.resumed { color: #9ec8a4; background: #1c2920; border-color: #2d4635; }
+.subagent-row-continuation.resumed:hover { color: #c1e5c6; background: #223528; border-color: #3d6348; }
 .subagent-row-status { display: inline-flex; justify-content: center; align-items: center; color: #77736d; }
 .subagent-row-status .activity-ring { width: 9px; height: 9px; border-color: #918b83; border-top-color: transparent; }
 .subagent-row.completed .subagent-row-status { color: var(--green); }

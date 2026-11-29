@@ -31,6 +31,18 @@ export interface SubagentActivity {
   providerRef?: string
   /** Launched with run_in_background, or seen as a CLI task: the Agent tool's return is a launch receipt, not completion. */
   background?: boolean
+  /** Earlier call in the same Cursor sub-agent continuation chain. */
+  resumedFromKey?: string
+  resumedFromRunId?: string
+  /** Later call that resumed this Cursor sub-agent. */
+  resumedByKey?: string
+  resumedByRunId?: string
+  resumedByStatus?: SubagentStatus
+  /** 1-based index and total runs in a Cursor sub-agent continuation chain. */
+  continuationIndex?: number
+  continuationTotal?: number
+  /** Number of runs merged into this consolidated view (Inspector). */
+  runCount?: number
   log: SubagentLogEntry[]
 }
 
@@ -208,6 +220,10 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
         updatedAt: event.ts
       })
       if (input.run_in_background === true) agent.background = true
+      if (isCursorTaskTool) {
+        const resumedRef = cleanIdentityText(input.resume)
+        if (resumedRef && !agent.providerRef) agent.providerRef = resumedRef
+      }
       if (!agentStartSeqs.has(agent.key)) agentStartSeqs.set(agent.key, event.seq)
       toolKeys.set(alias, key)
       if (!authoritativeKeys.has(agent.key)) note(agent, event.ts, t('timeline.subagent.starting', { name: agent.name }))
@@ -367,7 +383,104 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
   }
 
   for (const agent of agents.values()) agent.seq = agentStartSeqs.get(agent.key) ?? agent.seq
+  linkCursorContinuations(agents.values())
   return [...agents.values()].sort((a, b) => {
+    const active = Number(ACTIVE_STATUSES.has(b.status)) - Number(ACTIVE_STATUSES.has(a.status))
+    return active || Date.parse(b.startedAt || '0') - Date.parse(a.startedAt || '0')
+  })
+}
+
+function compareSubagentChronology(a: SubagentActivity, b: SubagentActivity): number {
+  const seqDiff = (a.seq ?? 0) - (b.seq ?? 0)
+  if (seqDiff !== 0) return seqDiff
+  return Date.parse(a.startedAt || '0') - Date.parse(b.startedAt || '0')
+}
+
+function linkCursorContinuations(agents: Iterable<SubagentActivity>): void {
+  const byRef = new Map<string, SubagentActivity[]>()
+  for (const agent of agents) {
+    if (agent.backend !== 'cursor' || !agent.providerRef) continue
+    const group = byRef.get(agent.providerRef)
+    if (group) group.push(agent)
+    else byRef.set(agent.providerRef, [agent])
+  }
+  for (const chain of byRef.values()) {
+    if (chain.length < 2) continue
+    chain.sort(compareSubagentChronology)
+    for (let i = 0; i < chain.length; i += 1) {
+      const current = chain[i]
+      current.continuationIndex = i + 1
+      current.continuationTotal = chain.length
+      if (i > 0) {
+        current.resumedFromKey = chain[i - 1].key
+        current.resumedFromRunId = chain[i - 1].runId
+      }
+      if (i + 1 < chain.length) {
+        current.resumedByKey = chain[i + 1].key
+        current.resumedByRunId = chain[i + 1].runId
+        current.resumedByStatus = chain[i + 1].status
+      }
+    }
+  }
+}
+
+/**
+ * Merge Cursor sub-agent calls that share a native `providerRef` (resumed across turns) into one
+ * logical record for session-wide summaries such as the Inspector, combining their logs chronologically.
+ */
+export function consolidateSubagents(agents: SubagentActivity[]): SubagentActivity[] {
+  const grouped = new Map<string, SubagentActivity[]>()
+  const passthrough: SubagentActivity[] = []
+  for (const agent of agents) {
+    if (agent.backend === 'cursor' && agent.providerRef) {
+      const group = grouped.get(agent.providerRef)
+      if (group) group.push(agent)
+      else grouped.set(agent.providerRef, [agent])
+    } else {
+      passthrough.push(agent)
+    }
+  }
+  const merged: SubagentActivity[] = [...passthrough]
+  for (const [providerRef, chain] of grouped) {
+    if (chain.length === 1) {
+      merged.push(chain[0])
+      continue
+    }
+    const ordered = [...chain].sort(compareSubagentChronology)
+    const first = ordered[0]
+    const latest = ordered[ordered.length - 1]
+    const combinedLog: SubagentLogEntry[] = []
+    for (let i = 0; i < ordered.length; i += 1) {
+      const run = ordered[i]
+      const separator = i === 0
+        ? t('timeline.subagent.runSeparator', { index: i + 1 })
+        : t('timeline.subagent.runSeparatorResumed', { index: i + 1 })
+      combinedLog.push({ ts: run.startedAt, text: separator })
+      for (const entry of run.log) combinedLog.push(entry)
+    }
+    const summary = [...ordered].reverse().find(item => item.summary)?.summary
+    merged.push({
+      ...latest,
+      key: `cursor:provider:${providerRef}`,
+      seq: first.seq,
+      name: cleanIdentityText(latest.name) || first.name,
+      task: latest.task || first.task,
+      kind: latest.kind || first.kind,
+      startedAt: first.startedAt,
+      updatedAt: latest.updatedAt,
+      summary,
+      resumedFromKey: undefined,
+      resumedFromRunId: undefined,
+      resumedByKey: undefined,
+      resumedByRunId: undefined,
+      resumedByStatus: undefined,
+      continuationIndex: ordered.length,
+      continuationTotal: ordered.length,
+      runCount: ordered.length,
+      log: combinedLog.slice(-LOG_LIMIT)
+    })
+  }
+  return merged.sort((a, b) => {
     const active = Number(ACTIVE_STATUSES.has(b.status)) - Number(ACTIVE_STATUSES.has(a.status))
     return active || Date.parse(b.startedAt || '0') - Date.parse(a.startedAt || '0')
   })
@@ -431,12 +544,22 @@ export function subagentStatusLabel(status: SubagentStatus): string {
 
 export function subagentLogText(agent: SubagentActivity): string {
   const task = subagentTaskLabel(agent)
+  const continuationLine = agent.runCount && agent.runCount > 1
+    ? t('timeline.subagent.consolidatedRuns', { count: agent.runCount })
+    : agent.continuationTotal && agent.continuationTotal > 1 && agent.continuationIndex
+      ? agent.resumedFromKey
+        ? t('timeline.subagent.resumedFromTurn', { index: agent.continuationIndex, total: agent.continuationTotal })
+        : agent.resumedByKey
+          ? t('timeline.subagent.resumedInLaterTurn', { index: agent.continuationIndex, total: agent.continuationTotal })
+          : ''
+      : ''
   const header = [
     subagentDisplayName(agent),
     agent.nickname && agent.nickname !== subagentDisplayName(agent) ? agent.nickname : '',
     agent.path && agent.path !== subagentDisplayName(agent) ? t('timeline.subagent.path', { path: agent.path }) : '',
     task && task !== agent.name && task !== agent.path ? t('timeline.subagent.task', { task }) : '',
     `${agent.backend} · ${agent.kind || 'subagent'} · ${subagentStatusLabel(agent.status)}`,
+    continuationLine,
     agent.providerRef ? `Provider: ${agent.providerRef}` : ''
   ].filter(Boolean)
   return [...header, '', ...agent.log.map(entry => `${formatLogTime(entry.ts)}  ${entry.text}`)].join('\n')

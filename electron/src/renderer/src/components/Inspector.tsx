@@ -11,7 +11,7 @@ import { trackEvent } from '../lib/analytics'
 import { saveAgentFile } from '../lib/file-actions'
 import { formatBytes } from '../lib/format'
 import { filePinHasExplicitOwner, pinnedItemsForSession } from '../lib/pinned-items'
-import { isSubagentActive, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsFromEvents, type SubagentActivity } from '../lib/subagents'
+import { consolidateSubagents, isSubagentActive, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsFromEvents, type SubagentActivity } from '../lib/subagents'
 import { requestOpenAgentFile, requestOpenWorkspacePath, workspacePathForAgentFile } from '../lib/workspace-file-links'
 import { useAppStore } from '../store/app-store'
 import { LazyVideoThumbnail, MediaPreviewDialog } from './MediaGrid'
@@ -161,7 +161,7 @@ function SubagentsSection({ sessionId }: { sessionId: string }) {
     ?? 'codex'
   ))
   const agents = useMemo(() => ownerBackend === 'claude' || ownerBackend === 'codex' || ownerBackend === 'cursor'
-    ? subagentsFromEvents(events, ownerBackend) : [], [events, ownerBackend, getLocale()])
+    ? consolidateSubagents(subagentsFromEvents(events, ownerBackend)) : [], [events, ownerBackend, getLocale()])
   const activeAgents = useMemo(() => agents.filter(isSubagentActive), [agents])
   const historicalAgents = useMemo(() => agents.filter(agent => !isSubagentActive(agent)), [agents])
   const activeCount = activeAgents.length
@@ -208,7 +208,7 @@ function SubagentList({ agents, onSelect, history = false }: { agents: SubagentA
   useLocale()
   return <div className={`subagent-list${history ? ' subagent-history-list' : ''}`}>{agents.map(agent => <button key={agent.key} onClick={() => onSelect(agent)}>
     <span className={`subagent-state ${agent.status}`} />
-    <div><strong>{subagentDisplayName(agent)}</strong><small>{agent.backend === 'claude' ? 'Claude' : 'Codex'} · {subagentStatusLabel(agent.status)} · {subagentElapsed(agent.startedAt, agent.updatedAt, isSubagentActive(agent))}</small><code>{subagentDetailText(agent)}</code></div>
+    <div><strong>{subagentDisplayName(agent)}</strong><small>{agent.backend === 'claude' ? 'Claude' : agent.backend === 'cursor' ? 'Cursor' : 'Codex'} · {subagentStatusLabel(agent.status)}{agent.runCount && agent.runCount > 1 ? ` · ${t('ui.inspector.subagentRuns', { count: agent.runCount })}` : ''} · {subagentElapsed(agent.startedAt, agent.updatedAt, isSubagentActive(agent))}</small><code>{subagentDetailText(agent)}</code></div>
   </button>)}</div>
 }
 

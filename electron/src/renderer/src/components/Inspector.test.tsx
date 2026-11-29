@@ -900,6 +900,39 @@ describe('Inspector', () => {
     expect(view.container.querySelector('.subagents-section')).not.toBeInTheDocument()
   })
 
+  it('consolidates resumed Cursor sub-agents into one Cursor record with combined log', () => {
+    const session = { id: 'chat-1', title: 'Cursor chat', backend: 'cursor' as const }
+    useAppStore.setState({
+      sessions: [session],
+      snapshots: {
+        'chat-1': {
+          session,
+          events: [
+            { id: 's1', seq: 1, session_id: 'chat-1', run_id: 'run-1', type: 'subagent_state', ts: '2026-07-12T10:00:02Z', backend: 'cursor',
+              subagent_id: 'call-1', subagent_tool_id: 'call-1', subagent_name: 'Scan server', subagent_kind: 'generalPurpose',
+              subagent_status: 'stopped', subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a',
+              subagent_started_at: '2026-07-12T10:00:01Z', subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Read: a.py' }] },
+            { id: 's2', seq: 2, session_id: 'chat-1', run_id: 'run-2', type: 'subagent_state', ts: '2026-07-12T10:00:10Z', backend: 'cursor',
+              subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Continue server scan', subagent_kind: 'generalPurpose',
+              subagent_status: 'completed', subagent_activity: 'Subagent completed', subagent_summary: 'Done', subagent_provider_ref: 'agent-a',
+              subagent_started_at: '2026-07-12T10:00:06Z', subagent_log: [{ ts: '2026-07-12T10:00:09Z', text: 'Read: b.py' }] }
+          ],
+          queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: 2, filesTotal: 0, cachedAt: 1
+        }
+      }
+    })
+
+    render(<Inspector />)
+    fireEvent.click(screen.getByRole('button', { name: /Subagents 0 active/i }))
+    // Consolidated into 1 history record (not 2) and labeled Cursor (not Codex).
+    fireEvent.click(screen.getByRole('button', { name: /History 1 records/i }))
+    expect(screen.getByText(/Cursor · completed · 2 runs/)).toBeInTheDocument()
+    expect(screen.queryByText(/Codex ·/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('Continue server scan'))
+    expect(screen.getByText(/Read: a\.py/)).toBeInTheDocument()
+    expect(screen.getByText(/Read: b\.py/)).toBeInTheDocument()
+  })
+
 })
 
 function jobsAccessHealth(): Health {

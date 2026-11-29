@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { setLocale } from '@shared/i18n'
 import type { Event } from '@shared/types'
-import { isSubagentActive, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsFromEvents } from './subagents'
+import { consolidateSubagents, isSubagentActive, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsForRun, subagentsFromEvents } from './subagents'
 afterEach(() => setLocale('en'))
 
 const event = (seq: number, type: string, patch: Partial<Event> = {}): Event => ({
@@ -803,6 +803,64 @@ describe('subagentsFromEvents', () => {
       const answered = state(5, 'call-a', 'completed', { subagent_name: 'Scan the server', subagent_activity: 'Subagent completed', subagent_summary: 'Found two routes.' })
       const [done] = subagentsFromEvents([...live, answered, returned(5, 'call-a', 0)], 'cursor')
       expect(done).toMatchObject({ status: 'completed', summary: 'Found two routes.', updatedAt: '2026-07-12T10:00:05Z' })
+    })
+
+    it('links resumed Cursor sub-agents across turns and consolidates them for session-wide summaries', () => {
+      const events = [
+        event(1, 'turn_started', { run_id: 'run-1', backend: 'cursor' }),
+        event(2, 'tool_started', { run_id: 'run-1', backend: 'cursor', tool: { id: 'call-1', name: 'task', input: { description: 'Scan server' } } }),
+        event(3, 'subagent_state', {
+          run_id: 'run-1', backend: 'cursor', subagent_id: 'call-1', subagent_tool_id: 'call-1',
+          subagent_name: 'Scan server', subagent_kind: 'generalPurpose', subagent_status: 'stopped',
+          subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a',
+          subagent_started_at: '2026-07-12T10:00:02Z',
+          subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Starting Scan server' }, { ts: '2026-07-12T10:00:03Z', text: 'Read: a.py' }]
+        }),
+        event(4, 'turn_finished', { run_id: 'run-1', backend: 'cursor', stopped: true }),
+        event(5, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+        // Immediately on tool_started (before any 5s snapshot), input.resume links the two runs.
+        event(6, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-2', name: 'task', input: { description: 'Continue server scan', resume: 'agent-a' } } })
+      ]
+      const midResume = subagentsFromEvents(events, 'cursor')
+      const run1Live = midResume.find(a => a.runId === 'run-1')!
+      const run2Live = midResume.find(a => a.runId === 'run-2')!
+      expect(run2Live.providerRef).toBe('agent-a')
+      expect(run1Live).toMatchObject({ status: 'stopped', resumedByKey: run2Live.key, resumedByStatus: 'starting', continuationIndex: 1, continuationTotal: 2 })
+      expect(run2Live).toMatchObject({ status: 'starting', resumedFromKey: run1Live.key, continuationIndex: 2, continuationTotal: 2 })
+      expect(consolidateSubagents(midResume)).toHaveLength(1)
+      expect(consolidateSubagents(midResume)[0]).toMatchObject({ key: 'cursor:provider:agent-a', status: 'starting', runCount: 2 })
+
+      const completedEvents = [
+        ...events,
+        event(7, 'subagent_state', {
+          run_id: 'run-2', backend: 'cursor', subagent_id: 'call-2', subagent_tool_id: 'call-2',
+          subagent_name: 'Continue server scan', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+          subagent_activity: 'Subagent completed', subagent_summary: 'All routes scanned.',
+          subagent_provider_ref: 'agent-a', subagent_started_at: '2026-07-12T10:00:06Z',
+          subagent_log: [{ ts: '2026-07-12T10:00:06Z', text: 'Starting Continue server scan' }, { ts: '2026-07-12T10:00:07Z', text: 'Read: b.py' }]
+        }),
+        event(8, 'turn_finished', { run_id: 'run-2', backend: 'cursor', exit_code: 0 })
+      ]
+      const perTurn1 = subagentsForRun(completedEvents, 'cursor', 'run-1')
+      const perTurn2 = subagentsForRun(completedEvents, 'cursor', 'run-2')
+      expect(perTurn1).toHaveLength(1)
+      expect(perTurn1[0]).toMatchObject({ status: 'stopped', resumedByKey: perTurn2[0].key, resumedByStatus: 'completed' })
+      expect(perTurn2).toHaveLength(1)
+      expect(perTurn2[0]).toMatchObject({ status: 'completed', resumedFromKey: perTurn1[0].key, summary: 'All routes scanned.' })
+      expect(subagentLogText(perTurn2[0])).toContain('Run 2 of 2 · Resumed from an earlier turn')
+
+      const consolidated = consolidateSubagents(subagentsFromEvents(completedEvents, 'cursor'))
+      expect(consolidated).toHaveLength(1)
+      expect(consolidated[0]).toMatchObject({
+        key: 'cursor:provider:agent-a', backend: 'cursor', status: 'completed',
+        runCount: 2, summary: 'All routes scanned.', startedAt: '2026-07-12T10:00:02Z'
+      })
+      const combinedText = subagentLogText(consolidated[0])
+      expect(combinedText).toContain('2 runs (resumed)')
+      expect(combinedText).toContain('--- Run 1 ---')
+      expect(combinedText).toContain('Read: a.py')
+      expect(combinedText).toContain('--- Run 2 (resumed) ---')
+      expect(combinedText).toContain('Read: b.py')
     })
   })
 })

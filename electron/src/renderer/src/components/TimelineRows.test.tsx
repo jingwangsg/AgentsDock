@@ -4700,6 +4700,48 @@ describe('timeline pin state', () => {
       expect(rows[1]).toHaveClass('stopped')
       expect(within(rows[1] as HTMLElement).getByText('Parent turn stopped')).toBeInTheDocument()
     })
+
+    it('links a stopped Cursor sub-agent row to its resuming row across turns while keeping turn summaries truthful', () => {
+      const cursor = { id: 'chat-1', title: 'Chat', backend: 'cursor' as const }
+      const thought1: Event = { id: 't1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 1, type: 'reasoning_summary', ts: '2026-07-10T14:29:00Z', text: 'Turn 1.' }
+      const thought2: Event = { id: 't2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 5, type: 'reasoning_summary', ts: '2026-07-10T14:30:00Z', text: 'Turn 2.' }
+      useAppStore.setState({
+        sessions: [cursor],
+        snapshots: {
+          'chat-1': {
+            session: cursor,
+            events: [
+              thought1,
+              { id: 'c1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 2, type: 'tool_started', ts: '2026-07-10T14:29:01Z', tool: { id: 'call-1', name: 'task', input: { description: 'Scan server' } } },
+              { id: 's1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 3, type: 'subagent_state', ts: '2026-07-10T14:29:10Z', subagent_id: 'call-1', subagent_tool_id: 'call-1', subagent_name: 'Scan server', subagent_kind: 'generalPurpose', subagent_status: 'stopped', subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a', subagent_started_at: '2026-07-10T14:29:01Z' },
+              { id: 'e1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 4, type: 'turn_finished', ts: '2026-07-10T14:29:10Z', stopped: true },
+              thought2,
+              { id: 'c2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 6, type: 'tool_started', ts: '2026-07-10T14:30:01Z', tool: { id: 'call-2', name: 'task', input: { description: 'Continue server scan', resume: 'agent-a' } } },
+              { id: 's2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 7, type: 'subagent_state', ts: '2026-07-10T14:30:20Z', subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Continue server scan', subagent_kind: 'generalPurpose', subagent_status: 'completed', subagent_activity: 'Subagent completed', subagent_summary: 'All done.', subagent_provider_ref: 'agent-a', subagent_started_at: '2026-07-10T14:30:01Z' },
+              { id: 'e2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 8, type: 'turn_finished', ts: '2026-07-10T14:30:20Z', exit_code: 0 }
+            ],
+            queuedTurns: [], files: [], hasMoreEvents: false, filesTotal: 0, cachedAt: 1
+          }
+        }
+      })
+      const turn1: ProgressItem = { kind: 'progress', id: 'p-1', key: 'turn:run-1:activity', seq: 1, backend: 'cursor', startedAt: '2026-07-10T14:29:00Z', stoppedAt: '2026-07-10T14:29:10Z', active: false, events: [thought1] }
+      const turn2: ProgressItem = { kind: 'progress', id: 'p-2', key: 'turn:run-2:activity', seq: 5, backend: 'cursor', startedAt: '2026-07-10T14:30:00Z', finishedAt: '2026-07-10T14:30:20Z', active: false, events: [thought2] }
+      const { container } = render(<>{row(turn1)}{row(turn2)}</>)
+
+      // Both turn summaries remain truthful to their own runs.
+      const turn1Summary = screen.getByRole('button', { name: '1 subagent · 1 stopped' })
+      const turn2Summary = screen.getByRole('button', { name: '1 subagent · 1 completed' })
+      expect(turn1Summary).toHaveAttribute('aria-expanded', 'false')
+      expect(turn2Summary).toHaveAttribute('aria-expanded', 'false')
+
+      // Expanding Turn 1 shows the jump button to Turn 2's completed continuation; clicking it expands Turn 2.
+      fireEvent.click(turn1Summary)
+      const jumpToResumed = screen.getByRole('button', { name: /Resumed · completed/ })
+      fireEvent.click(jumpToResumed)
+      expect(turn2Summary).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByRole('button', { name: /Resumed 2\/2/ })).toBeInTheDocument()
+      expect(container.querySelector('.subagent-row.completed.focused')).not.toBeNull()
+    })
   })
 })
 

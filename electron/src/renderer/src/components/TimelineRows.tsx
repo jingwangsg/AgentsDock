@@ -830,12 +830,40 @@ const SUBAGENT_SUMMARY_ORDER: SubagentStatus[] = ['running', 'completed', 'faile
 function SubagentRows({ agents, now, runLive }: { agents: SubagentActivity[]; now: number; runLive: boolean }) {
   const anyActive = agents.some(isSubagentActive)
   const [open, setOpen] = useState(anyActive)
+  const [focusedKey, setFocusedKey] = useState<string | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
   // A finished child stays listed while its turn continues, as in the CLI;
   // only the turn's own end folds the list into the summary line.
   useEffect(() => {
     if (anyActive) setOpen(true)
     else if (!runLive) setOpen(false)
   }, [anyActive, runLive])
+  useEffect(() => {
+    let highlightTimer: number | undefined
+    const onFocus = (raw: globalThis.Event) => {
+      const targetKey = (raw as CustomEvent<{ key?: string }>).detail?.key
+      if (!targetKey || !agents.some(agent => agent.key === targetKey)) return
+      setOpen(true)
+      setFocusedKey(targetKey)
+      window.clearTimeout(highlightTimer)
+      highlightTimer = window.setTimeout(() => setFocusedKey(current => current === targetKey ? null : current), 1800)
+      window.requestAnimationFrame(() => {
+        const rows = rootRef.current?.querySelectorAll<HTMLElement>('[data-subagent-key]')
+        if (!rows) return
+        for (const el of rows) {
+          if (el.dataset.subagentKey === targetKey) {
+            el.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+            break
+          }
+        }
+      })
+    }
+    window.addEventListener('agentsdock:focus-subagent', onFocus)
+    return () => {
+      window.clearTimeout(highlightTimer)
+      window.removeEventListener('agentsdock:focus-subagent', onFocus)
+    }
+  }, [agents])
   const counts = new Map<SubagentStatus, number>()
   for (const agent of agents) {
     const status = isSubagentActive(agent) ? 'running' : agent.status
@@ -846,19 +874,23 @@ function SubagentRows({ agents, now, runLive }: { agents: SubagentActivity[]; no
     ...SUBAGENT_SUMMARY_ORDER.filter(status => counts.has(status))
       .map(status => t('timeline.subagents.statusCount', { count: counts.get(status)!, status: subagentStatusLabel(status) }))
   ].join(' · ')
-  return <div className={`subagent-rows${open ? ' open' : ''}`}>
+  return <div ref={rootRef} className={`subagent-rows${open ? ' open' : ''}`}>
     <button type="button" className="subagent-rows-summary" aria-expanded={open} onClick={() => setOpen(value => !value)}>
       <ChevronRight size={12} aria-hidden="true" /><Bot size={12} aria-hidden="true" /><span>{summary}</span>
     </button>
     {open && <ul className="subagent-rows-list" aria-label={t('timeline.subagents.title')}>
-      {agents.map(agent => <SubagentRow key={agent.key} agent={agent} now={now} />)}
+      {agents.map(agent => <SubagentRow key={agent.key} agent={agent} now={now} focused={focusedKey === agent.key} />)}
     </ul>}
   </div>
 }
 
 const SUBAGENT_LOG_PREVIEW_LINES = 20
 
-function SubagentRow({ agent, now }: { agent: SubagentActivity; now: number }) {
+function focusSubagentRow(key: string): void {
+  window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail: { key } }))
+}
+
+function SubagentRow({ agent, now, focused = false }: { agent: SubagentActivity; now: number; focused?: boolean }) {
   const [logOpen, setLogOpen] = useState(false)
   const [showAll, setShowAll] = useState(false)
   const active = isSubagentActive(agent)
@@ -868,19 +900,39 @@ function SubagentRow({ agent, now }: { agent: SubagentActivity; now: number }) {
   const detail = active ? agent.latestActivity : agent.summary || agent.latestActivity
   const logLines = logOpen ? subagentLogText(agent).split('\n') : []
   const hiddenLines = showAll ? 0 : Math.max(0, logLines.length - SUBAGENT_LOG_PREVIEW_LINES)
-  return <li className={`subagent-row ${agent.status}${logOpen ? ' open' : ''}`}>
-    <button type="button" className="subagent-row-toggle" aria-expanded={logOpen} onClick={() => { setLogOpen(value => !value); setShowAll(false) }}>
-      <span className="subagent-row-status" title={subagentStatusLabel(agent.status)}>
-        {active ? <span className="activity-ring" aria-hidden="true" />
-          : agent.status === 'completed' ? <Check size={12} aria-hidden="true" />
-            : agent.status === 'failed' ? <X size={12} aria-hidden="true" />
-              : <Square size={10} aria-hidden="true" />}
-      </span>
-      <strong>{subagentDisplayName(agent)}</strong>
-      {agent.kind && <small className="subagent-row-kind">{agent.kind}</small>}
-      <span className="subagent-row-elapsed">{elapsed}</span>
-      {detail && <span className="subagent-row-detail">{detail}</span>}
-    </button>
+  const showResumedFrom = Boolean(agent.resumedFromKey)
+  const showResumedBy = Boolean(agent.resumedByKey)
+  return <li data-subagent-key={agent.key} className={`subagent-row ${agent.status}${logOpen ? ' open' : ''}${focused ? ' focused' : ''}`}>
+    <div className="subagent-row-head">
+      <button type="button" className="subagent-row-toggle" aria-expanded={logOpen} onClick={() => { setLogOpen(value => !value); setShowAll(false) }}>
+        <span className="subagent-row-status" title={subagentStatusLabel(agent.status)}>
+          {active ? <span className="activity-ring" aria-hidden="true" />
+            : agent.status === 'completed' ? <Check size={12} aria-hidden="true" />
+              : agent.status === 'failed' ? <X size={12} aria-hidden="true" />
+                : <Square size={10} aria-hidden="true" />}
+        </span>
+        <strong>{subagentDisplayName(agent)}</strong>
+        {agent.kind && <small className="subagent-row-kind">{agent.kind}</small>}
+        <span className="subagent-row-elapsed">{elapsed}</span>
+        {detail && <span className="subagent-row-detail">{detail}</span>}
+      </button>
+      {showResumedBy && <button
+        type="button"
+        className="subagent-row-continuation"
+        title={t('timeline.subagent.jumpToResumed')}
+        onClick={() => focusSubagentRow(agent.resumedByKey!)}
+      >
+        {t('timeline.subagent.resumedWithStatus', { status: subagentStatusLabel(agent.resumedByStatus || 'running') })} ↗
+      </button>}
+      {!showResumedBy && showResumedFrom && <button
+        type="button"
+        className="subagent-row-continuation resumed"
+        title={t('timeline.subagent.jumpToEarlier')}
+        onClick={() => focusSubagentRow(agent.resumedFromKey!)}
+      >
+        {t('timeline.subagent.resumedBadge')}{agent.continuationTotal && agent.continuationTotal > 1 ? ` ${agent.continuationIndex}/${agent.continuationTotal}` : ''}
+      </button>}
+    </div>
     {logOpen && <>
       {hiddenLines > 0 && <button type="button" className="subagent-row-log-more" onClick={() => setShowAll(true)}>{t('timeline.subagents.showAllLog', { count: logLines.length })}</button>}
       <pre className="subagent-row-log">{logLines.slice(hiddenLines).join('\n')}</pre>

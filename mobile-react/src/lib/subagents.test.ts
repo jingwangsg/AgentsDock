@@ -1,7 +1,7 @@
 // Ported from electron/src/renderer/src/lib/subagents.test.ts (English locale cases).
 import assert from 'node:assert/strict'
 import type { Event } from '../types'
-import { isSubagentActive, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsFromEvents } from './subagents'
+import { consolidateSubagents, isSubagentActive, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsFromEvents } from './subagents'
 
 const event = (seq: number, type: string, patch: Partial<Event> = {}): Event => ({
   seq,
@@ -527,6 +527,35 @@ for (const [terminalType, patch] of [
   const answered = state(5, 'call-a', 'completed', { subagent_name: 'Scan the server', subagent_activity: 'Subagent completed', subagent_summary: 'Found two routes.' })
   matches(subagentsFromEvents([...live, answered, returned(5, 'call-a', 0)], 'cursor')[0],
     { status: 'completed', summary: 'Found two routes.', updatedAt: '2026-07-12T10:00:05Z' }, 'an answered Cursor sub-agent')
+
+  // links resumed Cursor sub-agents across turns and consolidates them cleanly
+  {
+    const chained = [
+      event(1, 'turn_started', { run_id: 'run-1', backend: 'cursor' }),
+      event(2, 'tool_started', { run_id: 'run-1', backend: 'cursor', tool: { id: 'call-1', name: 'task', input: { description: 'Scan server' } } }),
+      event(3, 'subagent_state', {
+        run_id: 'run-1', backend: 'cursor', subagent_id: 'call-1', subagent_tool_id: 'call-1',
+        subagent_name: 'Scan server', subagent_kind: 'generalPurpose', subagent_status: 'stopped',
+        subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a',
+        subagent_started_at: '2026-07-12T10:00:02Z',
+        subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Read: a.py' }],
+      }),
+      event(4, 'turn_finished', { run_id: 'run-1', backend: 'cursor', stopped: true }),
+      event(5, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+      event(6, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-2', name: 'task', input: { description: 'Continue server scan', resume: 'agent-a' } } }),
+    ]
+    const mid = subagentsFromEvents(chained, 'cursor')
+    const r1 = mid.find(a => a.runId === 'run-1')!
+    const r2 = mid.find(a => a.runId === 'run-2')!
+    matches(r1, { status: 'stopped', resumedByKey: r2.key, resumedByStatus: 'starting', continuationIndex: 1, continuationTotal: 2 }, 'run 1 linked before snapshot')
+    matches(r2, { status: 'starting', providerRef: 'agent-a', resumedFromKey: r1.key, continuationIndex: 2, continuationTotal: 2 }, 'run 2 linked from input.resume')
+    assert.ok(subagentLogText(r2).includes('Run 2 of 2 · Resumed from an earlier turn'))
+    const merged = consolidateSubagents(mid)
+    assert.equal(merged.length, 1)
+    matches(merged[0], { key: 'cursor:provider:agent-a', status: 'starting', runCount: 2 }, 'consolidated cursor subagent')
+    assert.ok(subagentLogText(merged[0]).includes('2 runs (resumed)'))
+    assert.ok(subagentLogText(merged[0]).includes('--- Run 2 (resumed) ---'))
+  }
 }
 
 console.log('subagent parser regressions passed')

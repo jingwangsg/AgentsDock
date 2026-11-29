@@ -79,6 +79,15 @@ function SubagentRow({ agent, now }: { agent: SubagentActivity; now: number }) {
         <View style={styles.headline}>
           <Text style={[styles.name, { color: colors.text }]} numberOfLines={1}>{name}</Text>
           {agent.kind ? <Text style={[styles.kind, { color: colors.muted, borderColor: colors.border }]} numberOfLines={1}>{agent.kind}</Text> : null}
+          {agent.resumedFromKey ? (
+            <Text style={[styles.badge, { color: colors.blue, borderColor: colors.border }]} numberOfLines={1}>
+              {agent.continuationTotal && agent.continuationTotal > 1 ? `Resumed ${agent.continuationIndex}/${agent.continuationTotal}` : 'Resumed'}
+            </Text>
+          ) : agent.resumedByKey ? (
+            <Text style={[styles.badge, { color: colors.muted, borderColor: colors.border }]} numberOfLines={1}>
+              {`Resumed · ${subagentStatusLabel(agent.resumedByStatus || 'running')}`}
+            </Text>
+          ) : null}
           <Text style={[styles.elapsed, { color: colors.muted }]}>{elapsed}</Text>
         </View>
         {detail ? <Text style={[styles.detail, { color: colors.muted }]} numberOfLines={logOpen ? undefined : 1}>{detail}</Text> : null}
@@ -104,6 +113,7 @@ const styles = StyleSheet.create({
   headline: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   name: { fontSize: 12, fontWeight: '700', flexShrink: 1 },
   kind: { fontSize: 10, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: StyleSheet.hairlineWidth, maxWidth: 120 },
+  badge: { fontSize: 10, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: StyleSheet.hairlineWidth, maxWidth: 130 },
   elapsed: { fontSize: 12, fontVariant: ['tabular-nums'], marginLeft: 'auto' },
   detail: { fontSize: 12 },
   log: { paddingHorizontal: 12, paddingBottom: 8, paddingLeft: 40, gap: 4 },
