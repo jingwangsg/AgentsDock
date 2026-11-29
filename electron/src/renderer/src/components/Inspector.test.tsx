@@ -933,6 +933,46 @@ describe('Inspector', () => {
     expect(screen.getByText(/Read: b\.py/)).toBeInTheDocument()
   })
 
+  it('excludes idle gaps from consolidated elapsed time and keeps an open OutputPanel live when resumed (C4, C6)', () => {
+    const session = { id: 'chat-1', title: 'Cursor chat', backend: 'cursor' as const }
+    const run1Event: Event = {
+      id: 's1', seq: 1, session_id: 'chat-1', run_id: 'run-1', type: 'subagent_state', ts: '2026-07-12T10:00:30Z', backend: 'cursor',
+      subagent_id: 'call-1', subagent_tool_id: 'call-1', subagent_name: 'Scan server', subagent_kind: 'generalPurpose',
+      subagent_status: 'stopped', subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a', subagent_run_index: 0,
+      subagent_started_at: '2026-07-12T10:00:00Z', subagent_log: [{ ts: '2026-07-12T10:00:10Z', text: 'Read: a.py' }]
+    }
+    useAppStore.setState({
+      sessions: [session],
+      snapshots: {
+        'chat-1': { session, events: [run1Event], queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: 1, filesTotal: 0, cachedAt: 1 }
+      }
+    })
+    render(<Inspector />)
+    fireEvent.click(screen.getByRole('button', { name: /Subagents 0 active/i }))
+    fireEvent.click(screen.getByRole('button', { name: /History 1 records/i }))
+    // Open the OutputPanel on the single Run 1 record (key = cursor:run-1:subagent:call-1).
+    fireEvent.click(screen.getByText('Scan server'))
+    expect(screen.getByText(/Read: a\.py/)).toBeInTheDocument()
+
+    // Next morning, Turn 2 resumes agent-a for 60s -> consolidated key changes to cursor:provider:agent-a.
+    const run2Event: Event = {
+      id: 's2', seq: 2, session_id: 'chat-1', run_id: 'run-2', type: 'subagent_state', ts: '2026-07-13T09:01:00Z', backend: 'cursor',
+      subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Continue server scan', subagent_kind: 'generalPurpose',
+      subagent_status: 'completed', subagent_activity: 'Subagent completed', subagent_summary: 'Done', subagent_provider_ref: 'agent-a', subagent_run_index: 1,
+      subagent_started_at: '2026-07-13T09:00:00Z', subagent_log: [{ ts: '2026-07-13T09:00:30Z', text: 'Read: b.py' }]
+    }
+    act(() => {
+      useAppStore.setState({
+        snapshots: {
+          'chat-1': { session, events: [run1Event, run2Event], queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: 2, filesTotal: 0, cachedAt: 2 }
+        }
+      })
+    })
+    // Open OutputPanel stays live and shows Run 2's log, while elapsed time is 1m 30s (not 23h 1m).
+    expect(screen.getByText(/Read: b\.py/)).toBeInTheDocument()
+    expect(screen.getByText(/Cursor · completed · 2 runs · 1m 30s/)).toBeInTheDocument()
+  })
+
 })
 
 function jobsAccessHealth(): Health {

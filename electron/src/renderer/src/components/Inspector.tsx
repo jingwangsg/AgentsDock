@@ -11,7 +11,7 @@ import { trackEvent } from '../lib/analytics'
 import { saveAgentFile } from '../lib/file-actions'
 import { formatBytes } from '../lib/format'
 import { filePinHasExplicitOwner, pinnedItemsForSession } from '../lib/pinned-items'
-import { consolidateSubagents, isSubagentActive, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsFromEvents, type SubagentActivity } from '../lib/subagents'
+import { consolidateSubagents, isSubagentActive, subagentActiveElapsedMs, subagentDetailText, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsFromEvents, type SubagentActivity } from '../lib/subagents'
 import { requestOpenAgentFile, requestOpenWorkspacePath, workspacePathForAgentFile } from '../lib/workspace-file-links'
 import { useAppStore } from '../store/app-store'
 import { LazyVideoThumbnail, MediaPreviewDialog } from './MediaGrid'
@@ -168,7 +168,13 @@ function SubagentsSection({ sessionId }: { sessionId: string }) {
   const [open, setOpen] = useState(activeCount > 0)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [output, setOutput] = useState<ReturnType<typeof subagentsFromEvents>[number] | null>(null)
-  const selectedOutput = output && (agents.find(agent => agent.key === output.key) || output)
+  const selectedOutput = output && (
+    agents.find(agent => agent.key === output.key)
+    || (output.backend === 'cursor' && output.providerRef
+      ? agents.find(agent => agent.backend === 'cursor' && agent.providerRef === output.providerRef)
+      : undefined)
+    || output
+  )
   const [, setClock] = useState(0)
 
   useEffect(() => {
@@ -208,15 +214,14 @@ function SubagentList({ agents, onSelect, history = false }: { agents: SubagentA
   useLocale()
   return <div className={`subagent-list${history ? ' subagent-history-list' : ''}`}>{agents.map(agent => <button key={agent.key} onClick={() => onSelect(agent)}>
     <span className={`subagent-state ${agent.status}`} />
-    <div><strong>{subagentDisplayName(agent)}</strong><small>{agent.backend === 'claude' ? 'Claude' : agent.backend === 'cursor' ? 'Cursor' : 'Codex'} · {subagentStatusLabel(agent.status)}{agent.runCount && agent.runCount > 1 ? ` · ${t('ui.inspector.subagentRuns', { count: agent.runCount })}` : ''} · {subagentElapsed(agent.startedAt, agent.updatedAt, isSubagentActive(agent))}</small><code>{subagentDetailText(agent)}</code></div>
+    <div><strong>{subagentDisplayName(agent)}</strong><small>{agent.backend === 'claude' ? 'Claude' : agent.backend === 'cursor' ? 'Cursor' : 'Codex'} · {subagentStatusLabel(agent.status)}{agent.runCount && agent.runCount > 1 ? ` · ${t('ui.inspector.subagentRuns', { count: agent.runCount })}` : ''} · {subagentElapsed(agent)}</small><code>{subagentDetailText(agent)}</code></div>
   </button>)}</div>
 }
 
-function subagentElapsed(startedAt: string, updatedAt: string, active: boolean): string {
-  const start = Date.parse(startedAt)
-  const end = active ? Date.now() : Date.parse(updatedAt)
-  if (!Number.isFinite(start) || !Number.isFinite(end)) return 'live'
-  const seconds = Math.max(0, Math.round((end - start) / 1000))
+function subagentElapsed(agent: SubagentActivity): string {
+  const activeMs = subagentActiveElapsedMs(agent)
+  if (activeMs == null) return 'live'
+  const seconds = Math.max(0, Math.round(activeMs / 1000))
   if (seconds < 60) return t("ui.Inspector.subagentElapsed.s_5307d20", { "seconds": String(seconds) })
   if (seconds < 3600) return t("ui.Inspector.subagentElapsed.m_s_c452161", { "minutes": String(Math.floor(seconds / 60)), "seconds": String(seconds % 60) })
   return t("ui.Inspector.subagentElapsed.h_m_425dc6c", { "hours": String(Math.floor(seconds / 3600)), "minutes": String(Math.floor((seconds % 3600) / 60)) })

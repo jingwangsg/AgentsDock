@@ -1145,6 +1145,8 @@
   "timeline.subagent.resumedWithStatus": "Resumed · {status}",
   "timeline.subagent.resumedFromTurn": "Run {index} of {total} · Resumed from an earlier turn",
   "timeline.subagent.resumedInLaterTurn": "Run {index} of {total} · Resumed in a later turn",
+  "timeline.subagent.resumedEarlierInTurn": "Run {index} of {total} · Resumed earlier in this turn",
+  "timeline.subagent.resumedLaterInTurn": "Run {index} of {total} · Resumed later in this turn",
   "timeline.subagent.consolidatedRuns": "{count} runs (resumed)",
   "timeline.subagent.runSeparator": "--- Run {index} ---",
   "timeline.subagent.runSeparatorResumed": "--- Run {index} (resumed) ---",

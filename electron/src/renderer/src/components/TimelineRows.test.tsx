@@ -4742,6 +4742,103 @@ describe('timeline pin state', () => {
       expect(screen.getByRole('button', { name: /Resumed 2\/2/ })).toBeInTheDocument()
       expect(container.querySelector('.subagent-row.completed.focused')).not.toBeNull()
     })
+
+    it('clears the jump highlight after 1.8 s even when live events arrive during the window and moves focus to the target toggle (C1)', () => {
+      vi.useFakeTimers()
+      try {
+        const cursor = { id: 'chat-1', title: 'Chat', backend: 'cursor' as const }
+        const thought1: Event = { id: 't1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 1, type: 'reasoning_summary', ts: '2026-07-10T14:29:00Z', text: 'Turn 1.' }
+        const thought2: Event = { id: 't2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 5, type: 'reasoning_summary', ts: '2026-07-10T14:30:00Z', text: 'Turn 2.' }
+        const baseEvents: Event[] = [
+          thought1,
+          { id: 'c1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 2, type: 'tool_started', ts: '2026-07-10T14:29:01Z', tool: { id: 'call-1', name: 'task', input: { description: 'Scan server' } } },
+          { id: 's1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 3, type: 'subagent_state', ts: '2026-07-10T14:29:10Z', subagent_id: 'call-1', subagent_tool_id: 'call-1', subagent_name: 'Scan server', subagent_kind: 'generalPurpose', subagent_status: 'stopped', subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a', subagent_run_index: 0, subagent_started_at: '2026-07-10T14:29:01Z' },
+          { id: 'e1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 4, type: 'turn_finished', ts: '2026-07-10T14:29:10Z', stopped: true },
+          thought2,
+          { id: 'c2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 6, type: 'tool_started', ts: '2026-07-10T14:30:01Z', tool: { id: 'call-2', name: 'task', input: { description: 'Continue server scan', resume: 'agent-a' } } },
+          { id: 's2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 7, type: 'subagent_state', ts: '2026-07-10T14:30:20Z', subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Continue server scan', subagent_kind: 'generalPurpose', subagent_status: 'completed', subagent_activity: 'Subagent completed', subagent_summary: 'All done.', subagent_provider_ref: 'agent-a', subagent_run_index: 1, subagent_started_at: '2026-07-10T14:30:01Z' },
+          { id: 'e2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 8, type: 'turn_finished', ts: '2026-07-10T14:30:20Z', exit_code: 0 }
+        ]
+        useAppStore.setState({
+          sessions: [cursor],
+          snapshots: {
+            'chat-1': { session: cursor, events: baseEvents, queuedTurns: [], files: [], hasMoreEvents: false, filesTotal: 0, cachedAt: 1 }
+          }
+        })
+        const turn1: ProgressItem = { kind: 'progress', id: 'p-1', key: 'turn:run-1:activity', seq: 1, backend: 'cursor', startedAt: '2026-07-10T14:29:00Z', stoppedAt: '2026-07-10T14:29:10Z', active: false, events: [thought1] }
+        const turn2: ProgressItem = { kind: 'progress', id: 'p-2', key: 'turn:run-2:activity', seq: 5, backend: 'cursor', startedAt: '2026-07-10T14:30:00Z', finishedAt: '2026-07-10T14:30:20Z', active: false, events: [thought2] }
+        const { container } = render(<>{row(turn1)}{row(turn2)}</>)
+
+        fireEvent.click(screen.getByRole('button', { name: '1 subagent · 1 stopped' }))
+        fireEvent.click(screen.getByRole('button', { name: /Resumed · completed/ }))
+        const targetRow = container.querySelector('.subagent-row.completed.focused')
+        expect(targetRow).not.toBeNull()
+        // Keyboard focus moves from the jump pill to the target row's toggle button.
+        expect(document.activeElement).toBe(targetRow!.querySelector('.subagent-row-toggle'))
+
+        // At +0.5s an unrelated live event replaces the snapshot's events array.
+        act(() => { vi.advanceTimersByTime(500) })
+        act(() => {
+          useAppStore.setState({
+            snapshots: {
+              'chat-1': {
+                session: cursor,
+                events: [...baseEvents, { id: 'live-9', session_id: 'chat-1', run_id: 'run-3', backend: 'cursor', seq: 9, type: 'turn_started', ts: '2026-07-10T14:31:00Z' }],
+                queuedTurns: [], files: [], hasMoreEvents: false, filesTotal: 0, cachedAt: 2
+              }
+            }
+          })
+        })
+        expect(container.querySelector('.subagent-row.completed.focused')).not.toBeNull()
+        // After the remaining 1.3s, the highlight clears cleanly.
+        act(() => { vi.advanceTimersByTime(1350) })
+        expect(container.querySelector('.subagent-row.completed.focused')).toBeNull()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('renders both pills on a 3-run middle row, static badges for unloaded targets, and honors pending focus on late mount (C2, C7, C8)', () => {
+      const cursor = { id: 'chat-1', title: 'Chat', backend: 'cursor' as const }
+      const thought2: Event = { id: 't2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 5, type: 'reasoning_summary', ts: '2026-07-10T14:30:00Z', text: 'Turn 2.' }
+      const thought3: Event = { id: 't3', session_id: 'chat-1', run_id: 'run-3', backend: 'cursor', seq: 9, type: 'reasoning_summary', ts: '2026-07-10T14:31:00Z', text: 'Turn 3.' }
+      // Turn 1 is NOT loaded in the timeline window (only its subagent_state arrived via snapshot); Turn 2 and Turn 3 ARE loaded.
+      useAppStore.setState({
+        sessions: [cursor],
+        snapshots: {
+          'chat-1': {
+            session: cursor,
+            events: [
+              { id: 's1', session_id: 'chat-1', run_id: 'run-1', backend: 'cursor', seq: 3, type: 'subagent_state', ts: '2026-07-10T14:29:10Z', subagent_id: 'call-1', subagent_tool_id: 'call-1', subagent_name: 'Scan 1', subagent_kind: 'generalPurpose', subagent_status: 'stopped', subagent_provider_ref: 'agent-3', subagent_run_index: 0, subagent_started_at: '2026-07-10T14:29:01Z' },
+              thought2,
+              { id: 's2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 7, type: 'subagent_state', ts: '2026-07-10T14:30:10Z', subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Scan 2', subagent_kind: 'generalPurpose', subagent_status: 'stopped', subagent_provider_ref: 'agent-3', subagent_run_index: 1, subagent_started_at: '2026-07-10T14:30:01Z' },
+              { id: 'e2', session_id: 'chat-1', run_id: 'run-2', backend: 'cursor', seq: 8, type: 'turn_finished', ts: '2026-07-10T14:30:10Z', stopped: true },
+              thought3,
+              { id: 's3', session_id: 'chat-1', run_id: 'run-3', backend: 'cursor', seq: 11, type: 'subagent_state', ts: '2026-07-10T14:31:10Z', subagent_id: 'call-3', subagent_tool_id: 'call-3', subagent_name: 'Scan 3', subagent_kind: 'generalPurpose', subagent_status: 'completed', subagent_provider_ref: 'agent-3', subagent_run_index: 2, subagent_started_at: '2026-07-10T14:31:01Z' },
+              { id: 'e3', session_id: 'chat-1', run_id: 'run-3', backend: 'cursor', seq: 12, type: 'turn_finished', ts: '2026-07-10T14:31:10Z', exit_code: 0 }
+            ],
+            queuedTurns: [], files: [], hasMoreEvents: true, filesTotal: 0, cachedAt: 1
+          }
+        }
+      })
+      const turn2: ProgressItem = { kind: 'progress', id: 'p-2', key: 'turn:run-2:activity', seq: 5, backend: 'cursor', startedAt: '2026-07-10T14:30:00Z', stoppedAt: '2026-07-10T14:30:10Z', active: false, events: [thought2] }
+      const turn3: ProgressItem = { kind: 'progress', id: 'p-3', key: 'turn:run-3:activity', seq: 9, backend: 'cursor', startedAt: '2026-07-10T14:31:00Z', finishedAt: '2026-07-10T14:31:10Z', active: false, events: [thought3] }
+
+      // Render ONLY Turn 2 first (simulating Turn 3 unmounted/virtualized).
+      const view = render(<>{row(turn2)}</>)
+      fireEvent.click(screen.getByRole('button', { name: '1 subagent · 1 stopped' }))
+
+      // Middle row shows BOTH badges: non-interactive "Resumed 2/3" (Turn 1 unloaded) AND clickable "Resumed · completed ↗" (Turn 3 loaded).
+      expect(screen.queryByRole('button', { name: /Resumed 2\/3/ })).toBeNull()
+      expect(screen.getByText('Resumed 2/3').tagName).toBe('SPAN')
+      const jumpToTurn3 = screen.getByRole('button', { name: /Resumed · completed/ })
+
+      // Clicking the jump button while Turn 3 is unmounted stores pending focus; mounting Turn 3 afterwards opens and highlights it.
+      fireEvent.click(jumpToTurn3)
+      view.rerender(<>{row(turn2)}{row(turn3)}</>)
+      expect(screen.getByRole('button', { name: '1 subagent · 1 completed' })).toHaveAttribute('aria-expanded', 'true')
+      expect(view.container.querySelector('.subagent-row.completed.focused')).not.toBeNull()
+    })
   })
 })
 

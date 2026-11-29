@@ -62,3 +62,34 @@ test('after the turn the rows fold into a summary and open to each answer and en
   assert.match(texts(), /Found two routes\./)
   assert.match(texts(), /Parent turn stopped/)
 })
+
+test('a 3-run Cursor middle row renders both continuation badges and includes them in accessibilityLabel (C7, C8)', async () => {
+  await mount(
+    [
+      event(1, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+      event(2, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-2', name: 'task', input: { description: 'Middle pass', resume: 'agent-3' } } }),
+      event(4, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-3', name: 'task', input: { description: 'Final pass', resume: 'agent-3' } } }),
+      event(6, 'turn_finished', { run_id: 'run-2', backend: 'cursor', exit_code: 0 }),
+    ],
+    [
+      // Run 1 aged out; server subagent_run_index still identifies call-2 as 2/3 and call-3 as 3/3.
+      state(3, 'call-2', 'Middle pass', 'stopped', {
+        run_id: 'run-2', ts: '2026-07-10T14:29:12Z', subagent_started_at: '2026-07-10T14:29:02Z',
+        subagent_provider_ref: 'agent-3', subagent_run_index: 1, subagent_activity: 'Interrupted',
+      }),
+      state(5, 'call-3', 'Final pass', 'completed', {
+        run_id: 'run-2', ts: '2026-07-10T14:29:22Z', subagent_started_at: '2026-07-10T14:29:15Z',
+        subagent_provider_ref: 'agent-3', subagent_run_index: 2, subagent_summary: 'All done.',
+      }),
+    ],
+    false,
+  )
+  await act(async () => { tree!.root.findByProps({ accessibilityLabel: '2 subagents · 1 completed · 1 stopped' }).props.onPress() })
+  const rendered = texts()
+  assert.match(rendered, /Middle pass.*Resumed 2\/3.*Resumed · completed/)
+  assert.match(rendered, /Final pass.*Resumed 3\/3/)
+  assert.deepEqual(labels().slice(1), [
+    'Middle pass, stopped, Resumed 2/3, Resumed · completed, 10s',
+    'Final pass, completed, Resumed 3/3, 7s',
+  ])
+})

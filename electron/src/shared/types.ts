@@ -1285,6 +1285,7 @@ export interface Event extends SharedChatAttribution {
   subagent_summary?: string | null
   subagent_started_at?: string | null
   subagent_provider_ref?: string | null
+  subagent_run_index?: number | null
   subagent_log?: Array<{ ts: string; text: string }> | null
   file?: AgentFile | null
   artifact?: AgentFile | null

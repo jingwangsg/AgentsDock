@@ -524,4 +524,35 @@ describe('Timeline search navigation', () => {
 
     expect(screen.getByTestId('timeline-virtuoso')).not.toBe(scroller)
   })
+
+  it('scrolls Virtuoso to the target turn when agentsdock:focus-subagent is dispatched (C2)', () => {
+    const cursorSession: Session = { id: SESSION_ID, title: 'Cursor chat', backend: 'cursor' }
+    const events: Event[] = [
+      { id: 'u1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 1, type: 'user_message', ts: '2026-08-26T10:00:01Z', prompt: 'Turn 1' },
+      { id: 'r1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 2, type: 'reasoning_summary', ts: '2026-08-26T10:00:02Z', text: 'Working 1' },
+      { id: 'f1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 3, type: 'turn_finished', ts: '2026-08-26T10:00:03Z', stopped: true },
+      { id: 'u2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 4, type: 'user_message', ts: '2026-08-26T10:01:01Z', prompt: 'Turn 2' },
+      { id: 'a2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 5, type: 'assistant_text', ts: '2026-08-26T10:01:02Z', text: 'Long intervening answer' },
+      { id: 'u3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 6, type: 'user_message', ts: '2026-08-26T10:02:01Z', prompt: 'Turn 3' },
+      { id: 'r3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 7, type: 'reasoning_summary', ts: '2026-08-26T10:02:02Z', text: 'Working 3' },
+      { id: 'f3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 8, type: 'turn_finished', ts: '2026-08-26T10:02:03Z', exit_code: 0 }
+    ]
+    useAppStore.setState({
+      sessions: [cursorSession],
+      snapshots: { [SESSION_ID]: { ...snapshot(events), session: cursorSession } }
+    })
+    render(<Timeline />)
+    virtuosoHarness.scrollToIndex.mockClear()
+
+    const detail = { sessionId: SESSION_ID, key: 'cursor:run-1:subagent:call-1', runId: 'run-1', seq: 2, scrolledByTimeline: false }
+    act(() => {
+      window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail }))
+    })
+    expect(detail.scrolledByTimeline).toBe(true)
+    expect(virtuosoHarness.scrollToIndex).toHaveBeenCalledWith(expect.objectContaining({
+      index: expect.any(Number),
+      align: 'center',
+      behavior: 'smooth'
+    }))
+  })
 })

@@ -965,10 +965,54 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       const eventId = typeof detail === 'string' ? detail : detail?.eventId
       if (eventId) void openPinnedEvent(eventId, typeof detail === 'string' ? undefined : detail.query)
     }
+    const focusSubagent = (event: Event) => {
+      if (!timelineEventTargetsSession(event, sessionId, focused)) return
+      const detail = (event as CustomEvent<{ key?: string; runId?: string; seq?: number; scrolledByTimeline?: boolean }>).detail
+      if (!detail?.key) return
+      const cleanRunId = detail.runId?.trim()
+      const seq = detail.seq
+      let targetIndex = -1
+      if (cleanRunId) {
+        if (seq != null && seq > 0) {
+          targetIndex = projected.current.findIndex(item => (
+            item.kind === 'progress'
+            && item.events.some(ev => ev.run_id?.trim() === cleanRunId)
+            && (item.afterSeq == null || seq > item.afterSeq)
+            && (item.throughSeq == null || seq <= item.throughSeq)
+          ))
+        }
+        if (targetIndex < 0) {
+          targetIndex = projected.current.findIndex(item => (
+            item.kind === 'progress' && item.events.some(ev => ev.run_id?.trim() === cleanRunId)
+          ))
+        }
+        if (targetIndex < 0) {
+          targetIndex = projected.current.findIndex(item => (
+            timelineEvents(item).some(ev => ev.run_id?.trim() === cleanRunId)
+          ))
+        }
+      }
+      if (targetIndex < 0 && seq != null && seq > 0) {
+        targetIndex = projected.current.findIndex(item => {
+          const [start, end] = timelineItemSequenceRange(item)
+          return start <= seq && seq <= end
+        })
+      }
+      if (targetIndex >= 0) {
+        cancelSavedViewRestore()
+        detail.scrolledByTimeline = true
+        scrollToLoadedIndex(targetIndex, 'smooth')
+      }
+    }
     window.addEventListener('agentsdock:find-in-chat', openSearch)
     window.addEventListener('agentsdock:find-event', findEvent)
-    return () => { window.removeEventListener('agentsdock:find-in-chat', openSearch); window.removeEventListener('agentsdock:find-event', findEvent) }
-  }, [focused, openPinnedEvent, sessionId])
+    window.addEventListener('agentsdock:focus-subagent', focusSubagent)
+    return () => {
+      window.removeEventListener('agentsdock:find-in-chat', openSearch)
+      window.removeEventListener('agentsdock:find-event', findEvent)
+      window.removeEventListener('agentsdock:focus-subagent', focusSubagent)
+    }
+  }, [cancelSavedViewRestore, focused, openPinnedEvent, scrollToLoadedIndex, sessionId])
 
   useEffect(() => {
     const openHistoryResult = (event: Event) => {

@@ -1145,6 +1145,8 @@
   "timeline.subagent.resumedWithStatus": "已恢复 · {status}",
   "timeline.subagent.resumedFromTurn": "第 {index}/{total} 次运行 · 续接自此前轮次",
   "timeline.subagent.resumedInLaterTurn": "第 {index}/{total} 次运行 · 已在后续轮次恢复",
+  "timeline.subagent.resumedEarlierInTurn": "第 {index}/{total} 次运行 · 续接自本轮此前调用",
+  "timeline.subagent.resumedLaterInTurn": "第 {index}/{total} 次运行 · 已在本轮后续恢复",
   "timeline.subagent.consolidatedRuns": "{count} 次运行（已恢复）",
   "timeline.subagent.runSeparator": "--- 第 {index} 次运行 ---",
   "timeline.subagent.runSeparatorResumed": "--- 第 {index} 次运行（已恢复） ---",
