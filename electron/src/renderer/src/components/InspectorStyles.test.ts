@@ -33,4 +33,12 @@ describe('inspector media card styles', () => {
     expect(actions).not.toMatch(/position:\s*absolute;/)
     expect(actionButton).toMatch(/flex:\s*0 0 20px;/)
   })
+
+  it('gives subagent row grid a flexible trailing track so long details do not crush title or stretch kind', () => {
+    const toggle = declarations('.subagent-row-toggle')
+    const detail = declarations('.subagent-row-detail')
+
+    expect(toggle).toMatch(/grid-template-columns:\s*12px minmax\(0,\s*max-content\) max-content max-content minmax\(0,\s*1fr\);/)
+    expect(detail).toMatch(/grid-column:\s*2 \/ -1;/)
+  })
 })

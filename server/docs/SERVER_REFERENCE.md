@@ -1676,19 +1676,35 @@ minute as the run before it, and a `resume` call that the CLI refused, which
 still counts as a run for the calls after it. A transcript without such prompt
 rows is listed whole by every call on its sub-agent.
 
-**Sub-agents interrupted by Stop or Send now.** Both end the CLI and, inside
-it, every sub-agent that was still running. When such a turn of the chat's own
-conversation ends, the runner lists the sub-agents it cut off: the `task`
-calls that were still open, and the calls whose sub-agent ran in the
-background and had not been reported as ended. Each is kept with the id its
-store names, the call's description and the store's type, in the chat's
-private field `cursor_interrupted_subagents` (not part of the public
-session). A call whose store the CLI had not created yet, and a sub-agent
-that had returned or failed before the interrupt, are not listed. Nor is a
-sub-agent whose store names another conversation than the turn's (a `resume`
+**Sub-agents interrupted by Stop, Send now, forced Stop, or server shutdown/crash.**
+Both Stop and Send now end the CLI process and, inside it, every sub-agent that
+was still running. Measured with Cursor CLI 2026.11.22 (both `-p` and the hidden
+`acp` subcommand): sub-agents always execute in-process and abort on `SIGTERM` /
+`session/cancel`, so keeping a sub-agent alive across Stop is a CLI architectural
+boundary. When an interrupted turn of the chat's own conversation ends — via
+normal Stop or Send now, a graceful server shutdown (`SERVER_SHUTTING_DOWN`,
+recorded immediately if the runner unwinds before exit, or at next startup),
+a forced Stop that hard-terminalizes the active slot (including stale-ACTIVE
+cleanup before releasing the stopping slot), or crash/SIGKILL/SIGTERM recovery
+at server startup (`recover_abandoned_turns_after_start`, which also infers and
+binds an unbound first-turn `cursor_session_id` via
+`cursor_history.find_session`) — the
+server derives the cut-off sub-agents: the `task` calls that were still open, and
+the calls whose sub-agent ran in the background and had not ended in its
+transcript or turn. Each is kept with the id its store names, the call's
+description, the store's type, and bounded progress metadata (`completed_steps`
+from completed `tool_use` entries in the sub-agent's latest JSONL transcript run,
+and `interrupted_step` from pending in-flight `tool-call` entries in protobuf
+field 4 of the sub-agent `store.db`'s `latestRootBlobId` blob) in the chat's
+private field `cursor_interrupted_subagents` (not part of the public session). A
+call whose store the CLI had not created yet, and a sub-agent that had returned,
+failed, or finished in the background before the interrupt, are not listed. Nor
+is a sub-agent whose store names another conversation than the turn's (a `resume`
 can name a sub-agent of another chat in the same directory); a sub-agent that
-two calls name is listed once. The field is set before the turn releases the
-chat, so a message sent with Send now finds it.
+two calls name is listed once. A late runner unwinding after a hard-terminalized
+forced Stop is guarded so it cannot overwrite newer interrupted-sub-agent state.
+The field is set before the turn releases the chat, so a message sent with Send
+now finds it.
 
 The next turn that the user sends in the chat's own conversation (no
 `purpose`, context mode `chat`) gets one more block in the server-written part
@@ -1698,11 +1714,14 @@ block:
 ```text
 [AgentsDock interrupted sub-agents]
 An earlier turn of this conversation was interrupted while these sub-agents were still running. They ended with it and returned nothing:
-- <description> (<type>): agent ID <id>
-Each one still has the context of its work so far. If the message above still calls for that work, continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what remains; a command it was running when it was interrupted did not finish. If the message asks for something else, leave them as they are.
+- <description> (<type>): agent ID <id> (completed: <steps>; interrupted during: <step>)
+Each one still has the context of its work so far. If the message above still calls for that work, continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what remains; a command it was running when it was interrupted did not finish. Do not repeat steps listed as completed. If the message asks for something else, leave them as they are.
 [End AgentsDock interrupted sub-agents]
 ```
 
+The parenthetical progress clause and the `"Do not repeat steps listed as
+completed."` sentence are appended only when `completed_steps` or
+`interrupted_step` were captured (otherwise the note keeps its shorter form).
 A sub-agent without a description is listed as "Sub-agent", one without a
 type without the parentheses. The model decides whether to resume. The
 timeline's `turn_started.prompt` holds the user's own text; the block is in no
@@ -1720,19 +1739,27 @@ further CLI starts of the same turn and change nothing. A turn that carried
 the block and is itself interrupted with sub-agents running replaces the field
 with its own list.
 
-The CLI resumes a sub-agent only from the conversation that started it: a
-`resume` from a copy is answered with "its conversation state is no longer
-available" (its store names the parent conversation's id). A rewind that
-moves the chat to a copy of its conversation or to a new one therefore removes
-the field, and the message after an Edit carries no block. A rewind that
-leaves the conversation as it is (the removed turns never reached the CLI)
-leaves the field. A fork's new chat starts without it. The field is removed
-as well whenever the chat's conversation id changes outside a rewind: the CLI
-reported another conversation than the chat resumed, or a stored id that
-cannot be passed to `--resume` was reset when the sessions were loaded. A turn
-that binds the chat to its first conversation does so before it writes its own
-list. Accepted boundary: a forced Stop that ends the runner, and a server that
-stops while a turn runs, record nothing.
+**Edit / `cursor_fork` native sub-agent preservation.** The CLI resumes a
+sub-agent only from the conversation whose id matches the sub-agent store's
+`subagentInfo.parentAgentId` / `rootParentAgentId`: a `resume` of an original
+sub-agent from a forked conversation is refused with "its conversation state is
+no longer available". When `rewind_session` forks the Cursor conversation
+(`cursor_fork`), the server derives any interrupted sub-agents remaining in the
+kept event prefix, copies each sub-agent's `store.db` (via SQLite backup),
+optional `meta.json`, and JSONL transcript to a fresh UUID under the copied
+parent (`cursor_history.copy_subagent_session`, updating `agentId`,
+`subagentInfo.parentAgentId`, and `subagentInfo.rootParentAgentId`, with full
+rollback on failure), records the copied IDs in `cursor_interrupted_subagents`,
+and stores the old-to-new ID mapping in the chat's private
+`cursor_subagent_aliases` field so `/subagents` resolves earlier calls to the
+active copied store (`preferred_root_parent_id`) across multi-resume and Edit.
+A rewind to before the interrupted turn (`cursor_reset`) or a conversation id
+change outside a rewind (CLI reported a different conversation, or an unusable
+stored id was reset at startup) drops both `cursor_interrupted_subagents` and
+`cursor_subagent_aliases`. A rewind that leaves the conversation as it is (the
+removed turns never reached the CLI) keeps them. A fork's new chat starts
+without them. A turn that binds the chat to its first conversation does so
+before it writes its own list.
 
 ### Synchronized side conversations
 

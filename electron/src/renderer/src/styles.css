@@ -893,7 +893,7 @@ button.run-activity-summary:hover { color: #d3d0c9; background: #252525; }
 .subagent-rows-list { margin: 1px 0 2px 9px; padding: 0 0 0 7px; border-left: 1px solid #30302e; list-style: none; }
 .subagent-row.focused > .subagent-row-head { background: color-mix(in srgb, #6ba6e8 16%, transparent); border-radius: 4px; }
 .subagent-row-head { display: flex; align-items: flex-start; gap: 6px; }
-.subagent-row-toggle { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: 12px minmax(0, max-content) max-content max-content; align-items: center; column-gap: 6px; row-gap: 1px; padding: 3px 4px; color: #aaa7a0; background: transparent; border: 0; border-radius: 4px; font-size: 11px; text-align: left; }
+.subagent-row-toggle { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: 12px minmax(0, max-content) max-content max-content minmax(0, 1fr); align-items: center; column-gap: 6px; row-gap: 1px; padding: 3px 4px; color: #aaa7a0; background: transparent; border: 0; border-radius: 4px; font-size: 11px; text-align: left; }
 .subagent-row-toggle:hover { color: #d3d0c9; background: #222; }
 .subagent-row-continuation { flex: 0 0 auto; margin-top: 2px; padding: 1px 6px; color: #9fc5ea; background: #1e2833; border: 1px solid #2e4054; border-radius: 4px; font-size: 10px; line-height: 1.4; white-space: nowrap; }
 .subagent-row-continuation:hover { color: #c7e0f7; background: #243343; border-color: #415c7a; }
