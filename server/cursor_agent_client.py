@@ -19,7 +19,12 @@ draining; this module deliberately contains no process lifecycle state.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
+import shutil
+import uuid
+from pathlib import Path
 from typing import Any, Iterator
 
 
@@ -587,6 +592,94 @@ def build_cursor_cmd(
         cmd.append("--single-turn")
     cmd += cursor_permission_flags(str(sess.get("cursor_permission_mode") or "default"))
     return cmd
+
+
+# The body of the stand-in that cursor_shell_environment gives the CLI as its shell. The command string is the
+# argument after the option group that holds `c` (`-c`, `-ilc`), which is how the CLI calls its shell; a call
+# of any other form runs unchanged. The lines of $restore go before the command string, where they run after
+# the shell's start-up files: HOME as the stand-in was started with it, and at the end of PATH the entries it
+# was started with that the start-up files left out. The order the start-up files gave PATH is kept: what a
+# command name resolved to before, it still resolves to. `builtin` and `[[` as in the CLI's own command
+# strings: an interactive shell may have aliased or redefined the names of commands.
+CURSOR_SHELL_STAND_IN = """\
+restore='HOME=$__agentsdock_home
+__agentsdock_path=${__agentsdock_path}:
+while [[ -n $__agentsdock_path ]]; do
+  __agentsdock_entry=${__agentsdock_path%%:*}
+  __agentsdock_path=${__agentsdock_path#*:}
+  [[ -z $__agentsdock_entry || :${PATH}: == *":${__agentsdock_entry}:"* ]] || PATH=${PATH:+${PATH}:}$__agentsdock_entry
+done
+builtin export HOME PATH
+builtin unset __agentsdock_home __agentsdock_path __agentsdock_entry'
+state=option
+for argument do
+  shift
+  case $state:$argument in
+  option:[-+][oO]) state=name ;;
+  option:--*) ;;
+  option:-*c*) state=command ;;
+  option:[-+]*) ;;
+  name:*) state=option ;;
+  command:[-+]*) state=done ;;
+  command:*)
+    state=done
+    __agentsdock_home=$HOME __agentsdock_path=$PATH
+    export __agentsdock_home __agentsdock_path
+    argument="$restore
+$argument" ;;
+  *) state=done ;;
+  esac
+  set -- "$@" "$argument"
+done
+exec "$real" "$@"
+"""
+
+
+def cursor_shell_environment(env: dict[str, str], state_dir: Path) -> dict[str, str]:
+    """Return the environment change that keeps a Cursor run's HOME and PATH entries through its shells'
+    start-up files.
+
+    The CLI (observed on 2026.11.22) runs every tool command and every hook in a shell whose state it first
+    takes from an interactive login shell (``-ilc``). A start-up file that sets HOME or PATH there replaces
+    what the server passed, for every command and hook of the run: a hook then looks for its files under
+    another home. The CLI takes its shell from SHELL when that names zsh or bash, and otherwise runs the first
+    of zsh and bash on PATH. It is given a stand-in of that name as SHELL, which runs that same shell: the
+    start-up files still run, and what they add stays.
+
+    The stand-in is one file per kind of shell under ``state_dir``, written when it is not there with this
+    content: no run owns it and none removes it. Nothing is changed (``{}``) where a stand-in cannot be the
+    shell the CLI would have run.
+    """
+    kinds = ("zsh", "bash")
+    real = env.get("SHELL") or ""
+    name = next((kind for kind in kinds if kind in real), None)
+    if name is None:
+        name, real = next(
+            ((kind, found) for kind in kinds if (found := shutil.which(kind, path=env.get("PATH")))),
+            (None, ""),
+        )
+    if name is None:
+        return {}
+    stand_in = state_dir / "cursor-shell" / name
+    # load-bearing: the CLI reads the kind of shell off the whole path, zsh first. In a directory whose own
+    # path names the other shell it would call this stand-in with that shell's arguments.
+    if next(kind for kind in kinds if kind in str(stand_in)) != name:
+        return {}
+    script = (
+        f"#!/bin/sh\nreal={shlex.quote(real)}\n"
+        # The shell and its commands get SHELL as the server passed it, not this file.
+        + (f"SHELL={shlex.quote(env['SHELL'])}\n" if "SHELL" in env else "unset SHELL\n")
+        + CURSOR_SHELL_STAND_IN
+    )
+    stand_in.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not stand_in.is_file() or stand_in.read_text(encoding="utf-8") != script:
+        # load-bearing: replaced in one step. Another run's CLI may start this file at any moment.
+        written = stand_in.with_name(f"{name}.{uuid.uuid4().hex}")
+        written.write_text(script, encoding="utf-8")
+        written.chmod(0o700)
+        written.replace(stand_in)
+    # load-bearing: from a directory mounted noexec the CLI could not start any shell.
+    return {"SHELL": str(stand_in)} if os.access(stand_in, os.X_OK) else {}
 
 
 def parse_cursor_auth_status(

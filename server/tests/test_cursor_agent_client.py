@@ -8,7 +8,13 @@ fixtures.
 """
 
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from cursor_agent_client import (
     CURSOR_PERMISSION_MODES,
@@ -16,6 +22,7 @@ from cursor_agent_client import (
     build_cursor_cmd,
     cursor_account_is_free_tier,
     cursor_permission_flags,
+    cursor_shell_environment,
     normalize_cursor_stream_event,
     parse_cursor_account_tier,
     parse_cursor_auth_status,
@@ -812,6 +819,101 @@ class BuildCursorCmdTests(unittest.TestCase):
         self.assertNotIn("--single-turn", cmd_default)
         cmd_single = build_cursor_cmd({"_cursor_single_turn": True}, cursor_bin="agent")
         self.assertIn("--single-turn", cmd_single)
+
+
+# Python source for a fake CLI: the environment one of its commands sees. As the real CLI (2026.11.22), it takes
+# its shell from SHELL when that names zsh or bash and otherwise the first of the two on PATH, takes the state
+# of that shell from an interactive login shell, and runs each tool command and each hook in a shell that is
+# given this state.
+FAKE_CLI_COMMAND_ENVIRONMENT = r"""
+import os, shutil, subprocess
+def command_environment():
+    shell = os.environ.get("SHELL", "")
+    if "zsh" not in shell and "bash" not in shell:
+        shell = shutil.which("zsh") or shutil.which("bash")
+    flags = ["-o", "extendedglob"] if "zsh" in shell else ["-O", "extglob"]
+    run = lambda *argv: subprocess.run([shell, *flags, *argv], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
+    state = run("-ilc", "export -p")
+    return dict(zip(("HOME", "PATH", "SHELL"), run("-c", state + '\nprintf "%s\\n" "$HOME" "$PATH" "$SHELL"', "--").splitlines()))
+"""
+# A login shell's start-up file as on an image that sets its own environment there, for bash and for zsh.
+IMAGE_START_UP_FILES = {".bash_profile": "export HOME=/image-home\nexport PATH=/usr/bin:/bin\n",
+                        ".zprofile": "export HOME=/image-home\nexport PATH=/usr/bin:/bin\n"}
+
+
+class CursorShellEnvironmentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cursor-stand-in-")))
+        if "zsh" in str(self.root) or "bash" in str(self.root):
+            self.skipTest("the temporary directory's random name spells a shell, where no stand-in is used")
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.shells = [found for kind in ("zsh", "bash") if (found := shutil.which(kind))]
+
+    def start_up(self, text: str) -> None:
+        for name in IMAGE_START_UP_FILES:
+            (self.home / name).write_text(text)
+
+    def seen(self, env: dict[str, str]) -> dict[str, str]:
+        """What a command of a CLI started with this environment sees."""
+        source = FAKE_CLI_COMMAND_ENVIRONMENT + "import json\nprint(json.dumps(command_environment()))"
+        return json.loads(subprocess.run([sys.executable, "-c", source], env=env, capture_output=True, text=True, check=True).stdout)
+
+    def test_a_command_keeps_the_servers_home_and_path_entries_that_a_login_shell_replaced(self) -> None:
+        self.start_up(IMAGE_START_UP_FILES[".bash_profile"])
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/server/first:/usr/bin::/bin:/server/last", "SHELL": shell}
+                # Without the stand-in the command has the image's home and has lost the server's entries.
+                self.assertEqual(self.seen(env), {"HOME": "/image-home", "PATH": "/usr/bin:/bin", "SHELL": shell})
+                # With it: the server's home, and its entries after those of the start-up files. SHELL is the
+                # server's, not the stand-in.
+                self.assertEqual(self.seen({**env, **cursor_shell_environment(env, self.root)}), {
+                    "HOME": str(self.home), "PATH": "/usr/bin:/bin:/server/first:/server/last", "SHELL": shell})
+        # SHELL names neither kind: the CLI runs the first of the two on PATH, and so does the stand-in.
+        found = os.path.dirname(self.shells[0])
+        env = {"HOME": str(self.home), "PATH": f"/server/first:{found}:/usr/bin:/bin", "SHELL": "/bin/sh"}
+        change = cursor_shell_environment(env, self.root)
+        self.assertEqual(Path(change["SHELL"]).name, Path(self.shells[0]).name)
+        self.assertEqual(self.seen({**env, **change}), {
+            "HOME": str(self.home), "PATH": ":".join(dict.fromkeys(["/usr/bin", "/bin", "/server/first", found])), "SHELL": "/bin/sh"})
+
+    def test_start_up_files_that_keep_what_the_server_passed_leave_a_command_as_it_was(self) -> None:
+        # As a profile that puts a tool of the user's first: the order it gives PATH decides what a name runs.
+        self.start_up("export PATH=/added/by/profile:$PATH\n")
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/server/first:/usr/bin:/bin", "SHELL": shell}
+                unchanged = self.seen(env)
+                self.assertEqual((unchanged["HOME"], unchanged["PATH"].split(":")[0]), (str(self.home), "/added/by/profile"))
+                self.assertEqual(self.seen({**env, **cursor_shell_environment(env, self.root)}), unchanged)
+
+    def test_nothing_is_changed_where_no_stand_in_can_be_the_shell_the_cli_runs(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+        # Neither kind of shell: the CLI runs its commands without one of them.
+        self.assertEqual(cursor_shell_environment({"SHELL": "/bin/sh", "PATH": str(empty)}, self.root), {})
+        # The CLI would take a bash stand-in under this directory for zsh.
+        self.assertEqual(cursor_shell_environment({"SHELL": "/bin/bash", "PATH": str(empty)}, self.root / "zsh-state"), {})
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["empty", "home"])
+
+    def test_the_stand_in_is_one_file_that_is_written_when_its_content_is_not_there(self) -> None:
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": self.shells[0]}
+        stand_in = Path(cursor_shell_environment(env, self.root)["SHELL"])
+        written = stand_in.stat().st_ino, stand_in.read_text()
+        # A second run starts the same file: nothing is written.
+        self.assertEqual(cursor_shell_environment(env, self.root), {"SHELL": str(stand_in)})
+        self.assertEqual((stand_in.stat().st_ino, stand_in.read_text()), written)
+        # Content of another server version is replaced, in the same place.
+        stand_in.write_text("#!/bin/sh\n")
+        cursor_shell_environment(env, self.root)
+        self.assertEqual(stand_in.read_text(), written[1])
+        self.assertEqual([path.name for path in stand_in.parent.iterdir()], [stand_in.name])
+        # A call that is not the CLI's form, here a script file with arguments, runs as the shell alone runs it.
+        script = self.root / "script"
+        script.write_text('printf "%s\\n" "$@"\n')
+        argv = [str(script), "-c", "an argument"]
+        self.assertEqual(subprocess.run([str(stand_in), *argv], env=env, capture_output=True, text=True).stdout, "-c\nan argument\n")
 
 
 class CursorGoalToolCallAndVersionTests(unittest.TestCase):
