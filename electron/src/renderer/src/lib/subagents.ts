@@ -31,6 +31,32 @@ export interface SubagentActivity {
   providerRef?: string
   /** Launched with run_in_background, or seen as a CLI task: the Agent tool's return is a launch receipt, not completion. */
   background?: boolean
+  /** Earlier call in the same Cursor sub-agent continuation chain. */
+  resumedFromKey?: string
+  resumedFromRunId?: string
+  resumedFromSeq?: number
+  resumedFromLoaded?: boolean
+  /** Later call that resumed this Cursor sub-agent. */
+  resumedByKey?: string
+  resumedByRunId?: string
+  resumedBySeq?: number
+  resumedByLoaded?: boolean
+  resumedByStatus?: SubagentStatus
+  /** 0-based run index reported by the server for this sub-agent call. */
+  serverRunIndex?: number
+  /** True when this call resumed an earlier run (even if exact N/M numbering is unavailable). */
+  resumed?: boolean
+  /** 1-based index and total runs in a Cursor sub-agent continuation chain. */
+  continuationIndex?: number
+  continuationTotal?: number
+  /** Number of runs merged into this consolidated view (Inspector). */
+  runCount?: number
+  /** True on a consolidated Inspector entry when multiple runs were merged without a known total count. */
+  consolidatedResumed?: boolean
+  /** Sum of active milliseconds across prior runs in a consolidated chain (excludes idle gaps). */
+  priorActiveMs?: number
+  /** Start timestamp of the latest run in a consolidated chain. */
+  latestStartedAt?: string
   log: SubagentLogEntry[]
 }
 
@@ -65,6 +91,10 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
   // 5 s snapshot poll. So a chat event newer than the latest state received (its seq, by agent key) is applied.
   const cursorStateSeqs = new Map<string, number>()
   const agentStartSeqs = new Map<string, number>()
+  const confirmedProviderRefs = new Set<string>()
+  const requestedResumeRefs = new Map<string, string>()
+  const spawnedTaskKeys = new Set<string>()
+  const loadedRunIds = new Set<string>()
 
   const ensure = (key: string, seed: Omit<SubagentActivity, 'key' | 'log' | 'seq'>): SubagentActivity => {
     const current = agents.get(key)
@@ -91,6 +121,10 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
     const startSeq = agentStartSeqs.get(previousKey)
     agentStartSeqs.delete(previousKey)
     if (startSeq != null) agentStartSeqs.set(key, startSeq)
+    const requestedRef = requestedResumeRefs.get(previousKey)
+    requestedResumeRefs.delete(previousKey)
+    if (requestedRef) requestedResumeRefs.set(key, requestedRef)
+    if (spawnedTaskKeys.delete(previousKey)) spawnedTaskKeys.add(key)
     for (const [alias, mappedKey] of taskKeys) {
       if (mappedKey === previousKey) taskKeys.set(alias, key)
     }
@@ -109,6 +143,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
 
   for (const event of orderedEvents) {
     const runId = String(event.run_id || '')
+    if (runId && event.type !== 'subagent_state') loadedRunIds.add(runId)
     if (event.backend && event.backend !== 'claude' && event.backend !== 'codex' && event.backend !== 'cursor') {
       if (runId) unsupportedRuns.add(runId)
       continue
@@ -181,7 +216,14 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       agent.startedAt = event.subagent_started_at || agent.startedAt
       agent.updatedAt = event.ts
       agent.summary = event.subagent_summary || agent.summary
-      agent.providerRef = event.subagent_provider_ref || agent.providerRef
+      const providerRef = cleanIdentityText(event.subagent_provider_ref)
+      if (providerRef) {
+        agent.providerRef = providerRef
+        confirmedProviderRefs.add(providerRef)
+      }
+      if (typeof event.subagent_run_index === 'number' && Number.isInteger(event.subagent_run_index) && event.subagent_run_index >= 0) {
+        agent.serverRunIndex = event.subagent_run_index
+      }
       if (event.subagent_log?.length) agent.log = event.subagent_log.slice(-LOG_LIMIT)
       authoritativeKeys.add(key)
       if (backend === 'cursor') cursorStateSeqs.set(key, event.seq)
@@ -208,6 +250,11 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
         updatedAt: event.ts
       })
       if (input.run_in_background === true) agent.background = true
+      if (isCursorTaskTool) {
+        const resumedRef = cleanIdentityText(input.resume)
+        if (resumedRef) requestedResumeRefs.set(agent.key, resumedRef)
+        else spawnedTaskKeys.add(agent.key)
+      }
       if (!agentStartSeqs.has(agent.key)) agentStartSeqs.set(agent.key, event.seq)
       toolKeys.set(alias, key)
       if (!authoritativeKeys.has(agent.key)) note(agent, event.ts, t('timeline.subagent.starting', { name: agent.name }))
@@ -366,11 +413,206 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
     }
   }
 
-  for (const agent of agents.values()) agent.seq = agentStartSeqs.get(agent.key) ?? agent.seq
+  for (const agent of agents.values()) {
+    agent.seq = agentStartSeqs.get(agent.key) ?? agent.seq
+    if (agent.backend === 'cursor' && !agent.providerRef && agent.status !== 'failed') {
+      const requested = requestedResumeRefs.get(agent.key)
+      if (requested && confirmedProviderRefs.has(requested)) agent.providerRef = requested
+    }
+  }
+  linkCursorContinuations(agents.values(), loadedRunIds, spawnedTaskKeys, requestedResumeRefs)
   return [...agents.values()].sort((a, b) => {
     const active = Number(ACTIVE_STATUSES.has(b.status)) - Number(ACTIVE_STATUSES.has(a.status))
     return active || Date.parse(b.startedAt || '0') - Date.parse(a.startedAt || '0')
   })
+}
+
+function compareSubagentChronology(a: SubagentActivity, b: SubagentActivity): number {
+  if (a.serverRunIndex != null && b.serverRunIndex != null && a.serverRunIndex !== b.serverRunIndex) {
+    return a.serverRunIndex - b.serverRunIndex
+  }
+  const seqDiff = (a.seq ?? 0) - (b.seq ?? 0)
+  if (seqDiff !== 0) return seqDiff
+  return Date.parse(a.startedAt || '0') - Date.parse(b.startedAt || '0')
+}
+
+function linkCursorContinuations(
+  agents: Iterable<SubagentActivity>,
+  loadedRunIds: ReadonlySet<string>,
+  spawnedTaskKeys: ReadonlySet<string>,
+  requestedResumeRefs: ReadonlyMap<string, string>,
+): void {
+  const byRef = new Map<string, SubagentActivity[]>()
+  for (const agent of agents) {
+    if (agent.backend !== 'cursor' || !agent.providerRef) continue
+    const group = byRef.get(agent.providerRef)
+    if (group) group.push(agent)
+    else byRef.set(agent.providerRef, [agent])
+  }
+  for (const chain of byRef.values()) {
+    chain.sort(compareSubagentChronology)
+    const allIndexed = chain.every(item => item.serverRunIndex != null)
+    // Without serverRunIndex, N/M numbering is only provably exact when the chain begins at an
+    // initial spawn `task` call (no `input.resume`) and any indexed items agree with 0-based order.
+    const completeFromSpawn = !allIndexed
+      && chain.length >= 2
+      && spawnedTaskKeys.has(chain[0].key)
+      && chain.every((item, idx) => item.serverRunIndex == null || item.serverRunIndex === idx)
+
+    let indices: Array<number | undefined>
+    let total: number | undefined
+    if (allIndexed) {
+      let prev = 0
+      indices = chain.map(item => {
+        const resolved = Math.max(item.serverRunIndex! + 1, prev + 1)
+        prev = resolved
+        return resolved
+      })
+      total = prev >= 2 ? prev : undefined
+    } else if (completeFromSpawn) {
+      indices = chain.map((_, idx) => idx + 1)
+      total = chain.length
+    } else {
+      // Partial unindexed or mixed chain: never fabricate a run number for an item lacking
+      // serverRunIndex. An item with serverRunIndex gets N/M only when the chain's latest item
+      // also carries serverRunIndex (so total is known).
+      const last = chain[chain.length - 1]
+      const knownTotal = last.serverRunIndex != null && last.serverRunIndex + 1 >= 2
+        ? last.serverRunIndex + 1
+        : undefined
+      total = knownTotal
+      indices = chain.map(item => (
+        knownTotal != null && item.serverRunIndex != null ? item.serverRunIndex + 1 : undefined
+      ))
+    }
+
+    const hasContinuation = chain.length >= 2
+      || (total != null && total >= 2)
+      || chain.some(item => requestedResumeRefs.has(item.key) || (item.serverRunIndex != null && item.serverRunIndex > 0))
+    if (!hasContinuation) continue
+
+    for (let i = 0; i < chain.length; i += 1) {
+      const current = chain[i]
+      const idx = indices[i]
+      if (idx != null && total != null && total >= 2) {
+        current.continuationIndex = idx
+        current.continuationTotal = total
+      }
+      if (
+        i > 0
+        || (idx != null && idx > 1)
+        || (current.serverRunIndex != null && current.serverRunIndex > 0)
+        || requestedResumeRefs.has(current.key)
+      ) {
+        current.resumed = true
+      }
+      if (i > 0) {
+        current.resumedFromKey = chain[i - 1].key
+        current.resumedFromRunId = chain[i - 1].runId
+        current.resumedFromSeq = chain[i - 1].seq
+        current.resumedFromLoaded = Boolean(chain[i - 1].runId && loadedRunIds.has(chain[i - 1].runId))
+      }
+      if (i + 1 < chain.length) {
+        current.resumedByKey = chain[i + 1].key
+        current.resumedByRunId = chain[i + 1].runId
+        current.resumedBySeq = chain[i + 1].seq
+        current.resumedByLoaded = Boolean(chain[i + 1].runId && loadedRunIds.has(chain[i + 1].runId))
+        current.resumedByStatus = chain[i + 1].status
+      }
+    }
+  }
+}
+
+/**
+ * Merge Cursor sub-agent calls that share a native `providerRef` (resumed across turns) into one
+ * logical record for session-wide summaries such as the Inspector, combining their logs chronologically.
+ */
+export function consolidateSubagents(agents: SubagentActivity[]): SubagentActivity[] {
+  const grouped = new Map<string, SubagentActivity[]>()
+  const passthrough: SubagentActivity[] = []
+  for (const agent of agents) {
+    if (agent.backend === 'cursor' && agent.providerRef) {
+      const group = grouped.get(agent.providerRef)
+      if (group) group.push(agent)
+      else grouped.set(agent.providerRef, [agent])
+    } else {
+      passthrough.push(agent)
+    }
+  }
+  const merged: SubagentActivity[] = [...passthrough]
+  for (const [providerRef, chain] of grouped) {
+    if (chain.length === 1) {
+      merged.push(chain[0])
+      continue
+    }
+    const ordered = [...chain].sort(compareSubagentChronology)
+    const first = ordered[0]
+    const latest = ordered[ordered.length - 1]
+    const knownTotal = latest.continuationTotal
+      ?? (latest.serverRunIndex != null && latest.serverRunIndex + 1 >= 2 ? latest.serverRunIndex + 1 : undefined)
+    const combinedLog: SubagentLogEntry[] = []
+    let priorActiveMs = 0
+    for (let i = 0; i < ordered.length; i += 1) {
+      const run = ordered[i]
+      const runNumber = run.continuationIndex ?? (run.serverRunIndex != null ? run.serverRunIndex + 1 : undefined)
+      const separator = runNumber != null
+        ? runNumber === 1
+          ? t('timeline.subagent.runSeparator', { index: runNumber })
+          : t('timeline.subagent.runSeparatorResumed', { index: runNumber })
+        : run.resumed || i > 0
+          ? t('timeline.subagent.runSeparatorResumedUnnumbered')
+          : t('timeline.subagent.runSeparatorUnnumbered')
+      combinedLog.push({ ts: run.startedAt, text: separator })
+      for (const entry of run.log.slice(-LOG_LIMIT)) combinedLog.push(entry)
+      if (i < ordered.length - 1) {
+        const start = Date.parse(run.startedAt)
+        const end = Date.parse(run.updatedAt)
+        if (Number.isFinite(start) && Number.isFinite(end)) priorActiveMs += Math.max(0, end - start)
+      }
+    }
+    const summary = [...ordered].reverse().find(item => item.summary)?.summary
+    merged.push({
+      ...latest,
+      key: `cursor:provider:${providerRef}`,
+      seq: first.seq,
+      name: cleanIdentityText(latest.name) || first.name,
+      task: latest.task || first.task,
+      kind: latest.kind || first.kind,
+      startedAt: first.startedAt,
+      updatedAt: latest.updatedAt,
+      latestStartedAt: latest.startedAt,
+      priorActiveMs,
+      summary,
+      resumedFromKey: undefined,
+      resumedFromRunId: undefined,
+      resumedFromSeq: undefined,
+      resumedFromLoaded: undefined,
+      resumedByKey: undefined,
+      resumedByRunId: undefined,
+      resumedBySeq: undefined,
+      resumedByLoaded: undefined,
+      resumedByStatus: undefined,
+      resumed: true,
+      continuationIndex: knownTotal,
+      continuationTotal: knownTotal,
+      runCount: knownTotal,
+      consolidatedResumed: knownTotal == null ? true : undefined,
+      log: combinedLog
+    })
+  }
+  return merged.sort((a, b) => {
+    const active = Number(ACTIVE_STATUSES.has(b.status)) - Number(ACTIVE_STATUSES.has(a.status))
+    return active || Date.parse(b.startedAt || '0') - Date.parse(a.startedAt || '0')
+  })
+}
+
+export function subagentActiveElapsedMs(agent: SubagentActivity, now = Date.now()): number | null {
+  const start = Date.parse(agent.latestStartedAt || agent.startedAt)
+  const end = isSubagentActive(agent) ? now : Date.parse(agent.updatedAt)
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    return agent.priorActiveMs != null ? agent.priorActiveMs : null
+  }
+  return (agent.priorActiveMs ?? 0) + Math.max(0, end - start)
 }
 
 const EMPTY_SUBAGENTS: SubagentActivity[] = []
@@ -431,12 +673,46 @@ export function subagentStatusLabel(status: SubagentStatus): string {
 
 export function subagentLogText(agent: SubagentActivity): string {
   const task = subagentTaskLabel(agent)
+  const continuationLine = agent.runCount && agent.runCount > 1
+    ? t('timeline.subagent.consolidatedRuns', { count: agent.runCount })
+    : agent.consolidatedResumed
+      ? t('timeline.subagent.consolidatedResumed')
+      : agent.continuationTotal && agent.continuationTotal > 1 && agent.continuationIndex
+        ? agent.resumedFromKey || agent.continuationIndex > 1
+          ? t(
+              agent.resumedFromRunId && agent.resumedFromRunId === agent.runId
+                ? 'timeline.subagent.resumedEarlierInTurn'
+                : 'timeline.subagent.resumedFromTurn',
+              { index: agent.continuationIndex, total: agent.continuationTotal }
+            )
+          : agent.resumedByKey
+            ? t(
+                agent.resumedByRunId && agent.resumedByRunId === agent.runId
+                  ? 'timeline.subagent.resumedLaterInTurn'
+                  : 'timeline.subagent.resumedInLaterTurn',
+                { index: agent.continuationIndex, total: agent.continuationTotal }
+              )
+            : ''
+        : agent.resumed || agent.resumedFromKey
+          ? t(
+              agent.resumedFromRunId && agent.resumedFromRunId === agent.runId
+                ? 'timeline.subagent.resumedEarlierInTurnUnnumbered'
+                : 'timeline.subagent.resumedFromTurnUnnumbered'
+            )
+          : agent.resumedByKey
+            ? t(
+                agent.resumedByRunId && agent.resumedByRunId === agent.runId
+                  ? 'timeline.subagent.resumedLaterInTurnUnnumbered'
+                  : 'timeline.subagent.resumedInLaterTurnUnnumbered'
+              )
+            : ''
   const header = [
     subagentDisplayName(agent),
     agent.nickname && agent.nickname !== subagentDisplayName(agent) ? agent.nickname : '',
     agent.path && agent.path !== subagentDisplayName(agent) ? t('timeline.subagent.path', { path: agent.path }) : '',
     task && task !== agent.name && task !== agent.path ? t('timeline.subagent.task', { task }) : '',
     `${agent.backend} · ${agent.kind || 'subagent'} · ${subagentStatusLabel(agent.status)}`,
+    continuationLine,
     agent.providerRef ? `Provider: ${agent.providerRef}` : ''
   ].filter(Boolean)
   return [...header, '', ...agent.log.map(entry => `${formatLogTime(entry.ts)}  ${entry.text}`)].join('\n')

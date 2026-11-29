@@ -61,11 +61,21 @@ function SubagentRow({ agent, now }: { agent: SubagentActivity; now: number }) {
   const name = subagentDisplayName(agent)
   const logLines = logOpen ? subagentLogText(agent).split('\n') : []
   const hiddenLines = showAll ? 0 : Math.max(0, logLines.length - LOG_PREVIEW_LINES)
+  const showResumedFrom = Boolean(agent.resumed || agent.resumedFromKey || (agent.continuationIndex != null && agent.continuationIndex > 1))
+  const resumedFromLabel = showResumedFrom
+    ? (agent.continuationTotal && agent.continuationTotal > 1 && agent.continuationIndex
+        ? `Resumed ${agent.continuationIndex}/${agent.continuationTotal}`
+        : 'Resumed')
+    : null
+  const resumedByLabel = agent.resumedByKey
+    ? `Resumed · ${subagentStatusLabel(agent.resumedByStatus || 'running')}`
+    : null
+  const accessibilityLabel = [name, subagentStatusLabel(agent.status), resumedFromLabel, resumedByLabel, elapsed].filter(Boolean).join(', ')
   return <View style={[styles.row, { borderTopColor: colors.borderSoft }]}>
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ expanded: logOpen }}
-      accessibilityLabel={`${name}, ${subagentStatusLabel(agent.status)}, ${elapsed}`}
+      accessibilityLabel={accessibilityLabel}
       onPress={() => { setLogOpen(value => !value); setShowAll(false) }}
       style={styles.rowToggle}
     >
@@ -79,6 +89,16 @@ function SubagentRow({ agent, now }: { agent: SubagentActivity; now: number }) {
         <View style={styles.headline}>
           <Text style={[styles.name, { color: colors.text }]} numberOfLines={1}>{name}</Text>
           {agent.kind ? <Text style={[styles.kind, { color: colors.muted, borderColor: colors.border }]} numberOfLines={1}>{agent.kind}</Text> : null}
+          {resumedFromLabel ? (
+            <Text style={[styles.badge, { color: colors.blue, borderColor: colors.border }]} numberOfLines={1}>
+              {resumedFromLabel}
+            </Text>
+          ) : null}
+          {resumedByLabel ? (
+            <Text style={[styles.badge, { color: colors.muted, borderColor: colors.border }]} numberOfLines={1}>
+              {resumedByLabel}
+            </Text>
+          ) : null}
           <Text style={[styles.elapsed, { color: colors.muted }]}>{elapsed}</Text>
         </View>
         {detail ? <Text style={[styles.detail, { color: colors.muted }]} numberOfLines={logOpen ? undefined : 1}>{detail}</Text> : null}
@@ -101,9 +121,10 @@ const styles = StyleSheet.create({
   rowToggle: { paddingHorizontal: 12, paddingVertical: 6, flexDirection: 'row', alignItems: 'flex-start', gap: 8 },
   status: { width: 20, height: 18, alignItems: 'center', justifyContent: 'center' },
   body: { flex: 1, gap: 2 },
-  headline: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  headline: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 6, rowGap: 3 },
   name: { fontSize: 12, fontWeight: '700', flexShrink: 1 },
   kind: { fontSize: 10, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: StyleSheet.hairlineWidth, maxWidth: 120 },
+  badge: { fontSize: 10, paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: StyleSheet.hairlineWidth, maxWidth: 130 },
   elapsed: { fontSize: 12, fontVariant: ['tabular-nums'], marginLeft: 'auto' },
   detail: { fontSize: 12 },
   log: { paddingHorizontal: 12, paddingBottom: 8, paddingLeft: 40, gap: 4 },
