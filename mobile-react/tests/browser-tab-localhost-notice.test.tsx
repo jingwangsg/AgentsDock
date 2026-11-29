@@ -4,14 +4,15 @@ import React from 'react'
 import { act, create } from 'react-test-renderer'
 import { Platform } from 'react-native'
 import { BrowserView } from '../src/components/BrowserView'
-import { setRouteResult } from './component-mocks/browser-tab'
-import { resetComponentStore, setTestClient } from './component-mocks/app-store'
+import { injectedScripts, releaseCalls, resetBrowserTabMock, setRouteHandler, setRouteResult } from './component-mocks/browser-tab'
+import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import type { Surface } from '../src/types'
 
 const NOTICE = "This phone's web view cannot reach the server's localhost; localhost here is the phone."
 let tree: ReturnType<typeof create> | null = null
 const noticeShown = async (os: 'ios' | 'android', routed: boolean, url: string) => {
   Platform.OS = os
+  resetBrowserTabMock()
   setRouteResult(routed)
   resetComponentStore()
   setTestClient({ url: (path: string) => `http://192.168.1.20:8787${path}`, authHeaders: () => ({}) } as never)
@@ -22,7 +23,14 @@ const noticeShown = async (os: 'ios' | 'android', routed: boolean, url: string) 
   return shown
 }
 
-afterEach(() => { Platform.OS = 'ios' })
+afterEach(async () => {
+  if (tree) {
+    await act(async () => { tree!.unmount() })
+    tree = null
+  }
+  Platform.OS = 'ios'
+  resetBrowserTabMock()
+})
 
 test('an iOS tab says localhost is the phone for 127.x and [::1], which WebKit loads past the proxy', async () => {
   assert.equal(await noticeShown('ios', true, 'http://127.0.0.1:8080/'), true)
@@ -40,4 +48,61 @@ test('an Android tab shows the notice only when the page cannot be routed, as be
   assert.equal(await noticeShown('android', true, 'http://[::1]:8080/'), false)
   assert.equal(await noticeShown('android', false, 'http://127.0.0.1:8080/'), true)
   assert.equal(await noticeShown('android', false, 'http://localhost:8080/'), true)
+})
+
+test('disconnecting or toggling allHosts resets routing to pending so the WebView waits for proxy setup', async () => {
+  Platform.OS = 'android'
+  resetBrowserTabMock()
+  resetComponentStore({ updateSurface: async () => undefined } as never)
+  setTestClient({ url: (path: string) => `http://192.168.1.20:8787${path}`, authHeaders: () => ({}) } as never)
+  await act(async () => { tree = create(<BrowserView surface={{ id: 'browser_1', kind: 'browser', url: 'https://example.com/' } as Surface} />) })
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
+
+  // Disconnecting releases proxy routing and unmounts the WebView immediately.
+  await act(async () => { useAppStore.setState({ connected: false }) })
+  assert.equal(releaseCalls.length, 1)
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
+
+  // Reconnecting with a pending route keeps the WebView unmounted until routing completes.
+  let resolveRoute!: (value: boolean) => void
+  setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
+  await act(async () => { useAppStore.setState({ connected: true }) })
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
+  await act(async () => { resolveRoute(true) })
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
+
+  // Toggling allHosts also returns to pending until the updated proxy route is installed.
+  setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
+  await act(async () => {
+    useAppStore.setState({
+      health: { ok: true, capabilities: { browser_tunnel_hosts_v1: { available: true, version: 1 } } } as never,
+    })
+  })
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
+  await act(async () => { resolveRoute(true) })
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
+})
+
+test('navigating updates the localhost notice and re-submitting the initial URL navigates the WebView', async () => {
+  Platform.OS = 'ios'
+  resetBrowserTabMock()
+  setRouteResult(true)
+  resetComponentStore({ updateSurface: async () => undefined } as never)
+  setTestClient({ url: (path: string) => `http://192.168.1.20:8787${path}`, authHeaders: () => ({}) } as never)
+  const initialUrl = 'https://example.com/'
+  await act(async () => { tree = create(<BrowserView surface={{ id: 'browser_1', kind: 'browser', url: initialUrl } as Surface} />) })
+  const hasNotice = () => tree!.root.findAll(node => node.type === 'Text' && node.props.children === NOTICE).length > 0
+  assert.equal(hasNotice(), false)
+
+  const webView = tree!.root.find(node => node.type === 'WebView')
+  await act(async () => {
+    webView.props.onNavigationStateChange({ url: 'http://127.0.0.1:8080/app', loading: false, canGoBack: true, canGoForward: false })
+  })
+  assert.equal(hasNotice(), true, 'navigating to 127.0.0.1 on iOS shows the notice')
+
+  const input = tree!.root.find(node => node.props.testID === 'browser-address')
+  await act(async () => { input.props.onChangeText(initialUrl) })
+  await act(async () => { input.props.onSubmitEditing() })
+  assert.deepEqual(injectedScripts, [`window.location.href = ${JSON.stringify(initialUrl)}; true;`])
+  assert.equal(hasNotice(), false, 'returning to example.com clears the notice')
 })

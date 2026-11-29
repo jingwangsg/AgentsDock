@@ -384,6 +384,50 @@ struct LoopbackSocksProxyTests {
       check(id == "C82A50EC-B270-8AAE-B642-7E9F0C459051", id)
     }
 
+    run("close(completion:) waits until the port is released so a replacement proxy reliably rebinds it") { server in
+      var oldProxy: LoopbackSocksProxy?
+      let (initial, previous) = startProxy(server, allHosts: true)
+      oldProxy = initial
+      // Queue work ahead of close() on the old proxy's serial queue to force the async stop race.
+      oldProxy!.queue.async { Thread.sleep(forTimeInterval: 0.1) }
+      let done = DispatchSemaphore(value: 0)
+      var rebound: UInt16?
+      let next = LoopbackSocksProxy()
+      oldProxy!.close {
+        next.start(port: previous) { port in
+          rebound = port
+          done.signal()
+        }
+      }
+      // Drop the caller's strong reference right away, as routeAsync replaces routes[profile].
+      oldProxy = nil
+      check(done.wait(timeout: .now() + 5) == .success, "replacement bind timed out")
+      check(rebound == previous, "expected rebind on \(previous), got \(String(describing: rebound))")
+      next.close()
+    }
+
+    run("zero-length NMETHODS and zero-length domain name fail immediately without hanging") { server in
+      let (proxy, port) = startProxy(server, allHosts: true)
+      let startNoMethods = Date()
+      let c1 = Socket.connect(port)
+      c1.write([5, 0])
+      check(c1.read(2) == [5, 0xFF], "NMETHODS=0 answered 05 FF")
+      check(c1.readToEnd().isEmpty, "NMETHODS=0 closes connection")
+      check(Date().timeIntervalSince(startNoMethods) < 2.0, "NMETHODS=0 should not hang")
+      c1.close()
+
+      let startEmptyDomain = Date()
+      let c2 = Socket.connect(port)
+      c2.write([5, 1, 0])
+      check(c2.read(2) == [5, 0], "method reply")
+      c2.write([5, 1, 0, 3, 0, 0, 80])
+      check(c2.readToEnd().isEmpty, "zero-length domain closes connection")
+      check(Date().timeIntervalSince(startEmptyDomain) < 2.0, "zero-length domain should not hang")
+      check(server.next(within: 1) == nil, "no tunnel opened for empty domain")
+      c2.close()
+      proxy.close()
+    }
+
     print(failures == 0 ? "all passed" : "\(failures) failed")
     exit(failures == 0 ? 0 : 1)
   }

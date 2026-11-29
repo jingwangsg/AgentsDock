@@ -13,7 +13,11 @@ export function surfaceSubline(surface: Surface, shellCwd?: string | null): stri
     return parts.slice(-2).join(' / ') || 'Terminal'
   }
   if (!surface.url) return 'Browser'
-  return new URL(surface.url).host || surface.url
+  try {
+    return new URL(surface.url).host || surface.url
+  } catch {
+    return surface.url
+  }
 }
 
 /**
@@ -38,14 +42,35 @@ export async function promptSurfaceRename(
   return name === surface.name ? null : { name }
 }
 
+function validWebURL(candidate: string): string | null {
+  try {
+    const parsed = new URL(candidate)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname ? candidate : null
+  } catch {
+    return null
+  }
+}
+
 /** Turns what was typed into the address bar into a page to load: a URL, a bare host, or a web search. */
 export function browserAddressURL(raw: string): string | null {
   const value = raw.trim()
   if (!value) return null
-  if (/^https?:\/\//i.test(value)) return value
-  if (/^(localhost|127\.0\.0\.1|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/\S*)?$/i.test(value)) return `http://${value}`
-  if (/^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/i.test(value)) return `https://${value}`
-  // Other schemes (file:, javascript:, …) are not web pages.
-  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null
+  if (/^https?:\/\//i.test(value)) {
+    if (/^https?:\/\/(?:\s|\/)/i.test(value)) return null
+    return validWebURL(value)
+  }
+  if (!/\s/.test(value)) {
+    if (/^(?:\[[0-9a-f:.]+\]|(?:[\w-]+\.)*localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]\S*)?$/i.test(value)) {
+      return validWebURL(`http://${value}`)
+    }
+    if (/^[\w-]+:[1-9]\d*(?:[/?#]\S*)?$/i.test(value)) {
+      return validWebURL(`http://${value}`)
+    }
+    if (/^[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]\S*)?$/i.test(value)) {
+      return validWebURL(`https://${value}`)
+    }
+    // Other schemes (file:, javascript:, …) are not web pages.
+    if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null
+  }
   return `https://duckduckgo.com/?q=${encodeURIComponent(value)}`
 }

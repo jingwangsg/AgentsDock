@@ -54,6 +54,8 @@ export function TerminalView({ terminal, tmux = false, active = true, onClose }:
   const colors = usePalette()
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
+  const validationRevision = useAppStore(state => state.validationRevision)
+  void validationRevision
   const connected = useAppStore(state => state.connected)
   const connecting = useAppStore(state => state.connecting)
   const switchingProfileId = useAppStore(state => state.switchingProfileId)
@@ -246,7 +248,7 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
         setFindResults({ index: event.index, count: event.count })
         return
       case 'font-size':
-        setFontZoom(event.fontSize - baseFontSize)
+        if (Number.isFinite(event.fontSize)) setFontZoom(clampTerminalFontSize(event.fontSize) - baseFontSize)
         return
       case 'command':
         if (event.command === 'find') setFindRequest(request => request + 1)
@@ -260,6 +262,7 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
     }
   }
   const ended = status === 'Exited' || status === 'Error'
+  const activeWindow = windows.find(window => window.active) ?? windows[0]
   return <View ref={rootRef} collapsable={false} style={[styles.root, { backgroundColor: colors.background, borderColor: colors.border, paddingBottom: keyboardOverlap }]}>
     <View
       collapsable={false}
@@ -275,7 +278,7 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
         <IconButton icon={ChevronRight} size={14} label="Next window" onPress={() => void action('next-window')} />
         <IconButton icon={Columns2} size={14} label="Split right" onPress={() => void action('split-right')} />
         <IconButton icon={Rows2} size={14} label="Split down" onPress={() => void action('split-down')} />
-        <IconButton icon={Trash2} size={14} label="Close terminal window" onPress={() => void action('kill-window')} /></> : null}
+        <IconButton icon={Trash2} size={14} label="Close terminal window" disabled={windows.length <= 1 || !activeWindow} onPress={() => void action('kill-window', activeWindow ? String(activeWindow.index) : undefined)} /></> : null}
         <IconButton icon={ClipboardCopy} size={14} label="Copy selection or terminal buffer" onPress={() => void copy()} />
         <IconButton icon={ClipboardPaste} size={14} label="Paste" onPress={() => void paste()} />
         <IconButton icon={TextCursor} size={14} label={selecting ? 'Done selecting text' : 'Select text'} testID="terminal-select-text" selected={selecting} onPress={toggleSelecting} />
@@ -327,13 +330,17 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
           const value = event.nativeEvent
           setStatus(value.status)
           setStatusMessage(value.message ?? '')
-          // A reconnect's reason is stale once the terminal is back.
-          if (value.message || value.status === 'Connected') setNotice(value.message ?? '')
+          // A reconnect's reason is stale once the terminal is back or exited.
+          if (value.message || value.status === 'Connected' || value.status === 'Exited') setNotice(value.message ?? '')
           if (standalone && value.status === 'Exited') exitedTerminals.add(terminal.id)
           if (value.status === 'Connected' && tmux) void refresh()
         }}
         onModifiers={setModifiers}
         onPageEvent={pageEvent}
+        onRendererRestart={() => {
+          setSelecting(false)
+          setFindResults(null)
+        }}
       />
       {ended ? <View testID="terminal-ended" style={[styles.ended, { backgroundColor: colors.raised, borderColor: colors.border }]}>
         <Text style={[styles.endedText, { color: colors.text }]} numberOfLines={3}>{status === 'Exited' ? 'The shell exited.' : statusMessage || 'Terminal connection failed.'}</Text>

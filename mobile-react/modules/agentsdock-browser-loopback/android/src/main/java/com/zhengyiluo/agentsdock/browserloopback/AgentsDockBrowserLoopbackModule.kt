@@ -40,21 +40,40 @@ class AgentsDockBrowserLoopbackModule : Module() {
       // Expo runs route and release one at a time, in call order, on its AsyncFunctionQueue thread, and
       // BrowserView releases a tab before it routes the next.
       synchronized(proxy) {
-        proxy.route = TunnelRoute(tabId, tunnelPrefix, token, allHosts)
-        // Chromium hands a SOCKS5 proxy the host name unresolved (its bare socks:// is SOCKS5 too), so
-        // names only the server's network knows are never looked up on the phone.
-        val rules = ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:${proxy.start()}")
-        val config = if (allHosts) {
-          // Chromium's implicit "<-loopback>" bypass would otherwise send localhost pages to the phone itself.
-          rules.removeImplicitRules().apply { directHosts.forEach { addBypassRule(it) } }.build()
-        } else {
-          // No removeImplicitRules() here: its "<-loopback>" rule evaluates to "exclude" for loopback
-          // URLs, and in reverse-bypass mode Chromium's ProxyHostMatchingRules::Matches turns an
-          // exclude into a direct connection, so localhost would skip the proxy. The explicit rules
-          // already name every loopback host, and explicit matches are checked before the implicit ones.
-          rules.apply { LOOPBACK_RULES.forEach { addBypassRule(it) } }.setReverseBypassEnabled(true).build()
+        val nextRoute = TunnelRoute(tabId, tunnelPrefix, token, allHosts)
+        val config = try {
+          // Chromium hands a SOCKS5 proxy the host name unresolved (its bare socks:// is SOCKS5 too), so
+          // names only the server's network knows are never looked up on the phone.
+          val rules = ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:${proxy.start()}")
+          if (allHosts) {
+            // Chromium's implicit "<-loopback>" bypass would otherwise send localhost pages to the phone itself.
+            rules.removeImplicitRules().apply { directHosts.forEach { addBypassRule(it) } }.build()
+          } else {
+            // No removeImplicitRules() here: its "<-loopback>" rule evaluates to "exclude" for loopback
+            // URLs, and in reverse-bypass mode Chromium's ProxyHostMatchingRules::Matches turns an
+            // exclude into a direct connection, so localhost would skip the proxy. The explicit rules
+            // already name every loopback host, and explicit matches are checked before the implicit ones.
+            rules.apply { LOOPBACK_RULES.forEach { addBypassRule(it) } }.setReverseBypassEnabled(true).build()
+          }
+        } catch (t: Throwable) {
+          if (proxy.route == null) proxy.stop()
+          promise.reject("PROXY_OVERRIDE_FAILED", t.message ?: "Failed to configure WebView proxy override", t)
+          return@AsyncFunction
         }
-        main.post { ProxyController.getInstance().setProxyOverride(config, Runnable::run) { promise.resolve(true) } }
+        proxy.route = nextRoute
+        main.post {
+          try {
+            ProxyController.getInstance().setProxyOverride(config, Runnable::run) { promise.resolve(true) }
+          } catch (t: Throwable) {
+            synchronized(proxy) {
+              if (proxy.route === nextRoute) {
+                proxy.route = null
+                proxy.stop()
+              }
+            }
+            promise.reject("PROXY_OVERRIDE_FAILED", t.message ?: "Failed to set WebView proxy override", t)
+          }
+        }
       }
     }
 
@@ -66,10 +85,31 @@ class AgentsDockBrowserLoopbackModule : Module() {
         }
         proxy.route = null
         proxy.stop()
-        main.post { ProxyController.getInstance().clearProxyOverride(Runnable::run) { promise.resolve(null) } }
+        main.post {
+          try {
+            ProxyController.getInstance().clearProxyOverride(Runnable::run) { promise.resolve(null) }
+          } catch (_: Throwable) {
+            promise.resolve(null)
+          }
+        }
       }
     }
 
-    OnDestroy { proxy.stop() }
+    OnDestroy {
+      val hadRoute = synchronized(proxy) {
+        val active = proxy.route != null
+        proxy.route = null
+        proxy.stop()
+        active
+      }
+      if (hadRoute && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+        main.post {
+          try {
+            ProxyController.getInstance().clearProxyOverride(Runnable::run) {}
+          } catch (_: Throwable) {
+          }
+        }
+      }
+    }
   }
 }

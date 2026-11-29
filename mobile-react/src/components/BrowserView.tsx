@@ -37,6 +37,7 @@ export function BrowserView({ surface }: { surface: Surface }) {
   const view = useRef<WebView>(null)
   // Later navigation changes `uri`; the web view reloads only when it changes.
   const [uri, setUri] = useState(surface.url ?? '')
+  const [currentUrl, setCurrentUrl] = useState(surface.url ?? '')
   const [address, setAddress] = useState(surface.url ?? '')
   const [history, setHistory] = useState({ canGoBack: false, canGoForward: false })
   // Pages load through the selected server's network, its localhost included as on the desktop;
@@ -46,7 +47,9 @@ export function BrowserView({ surface }: { surface: Surface }) {
   const [routing, setRouting] = useState<'pending' | 'routed' | 'unavailable'>('pending')
   // A new connection (another address of the server) is unvalidated until its health check: route once it is.
   const connected = useAppStore(state => state.connected)
+  const validationRevision = useAppStore(state => state.validationRevision)
   useEffect(() => {
+    setRouting('pending')
     if (!connected || !client.isValidated) return
     let current = true
     const tunnel = new URL(client.url(`/api/sessions/${encodeURIComponent(surface.id)}/ports/`))
@@ -64,10 +67,11 @@ export function BrowserView({ surface }: { surface: Surface }) {
       current = false
       void releaseBrowserRouting(webViewProfile)
     }
-  }, [webViewProfile, allHosts, connected])
+  }, [webViewProfile, allHosts, connected, validationRevision])
   const navigated = (state: WebViewNavigation) => {
     setHistory({ canGoBack: state.canGoBack, canGoForward: state.canGoForward })
     if (!state.url || state.url === 'about:blank') return
+    setCurrentUrl(state.url)
     setAddress(state.url)
     if (!state.loading && state.url !== surface.url) void updateSurface(surface.id, { url: state.url }, profileGeneration)
   }
@@ -83,11 +87,18 @@ export function BrowserView({ surface }: { surface: Surface }) {
   }
   const submit = () => {
     const next = browserAddressURL(address)
-    if (next) setUri(next)
+    if (!next) return
+    if (next === uri && currentUrl !== next) {
+      view.current?.injectJavaScript(`window.location.href = ${JSON.stringify(next)}; true;`)
+    } else {
+      setUri(next)
+    }
+    setCurrentUrl(next)
   }
   // An unrouted page loads from the phone, so its localhost is the phone's. On iOS the loopback addresses always
   // are: WebKit sends 127.x and [::1] past any proxy, and only the name localhost reaches the server.
-  const loopbackHost = /^https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:|\/|$)/i.exec(uri)?.[1]
+  const displayedUrl = currentUrl || uri
+  const loopbackHost = /^https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:|\/|\?|#|$)/i.exec(displayedUrl)?.[1]
   const localhostOnPhone = loopbackHost !== undefined && (routing === 'unavailable' || (Platform.OS === 'ios' && loopbackHost.toLowerCase() !== 'localhost'))
   return <View style={styles.root}>
     <View style={[styles.toolbar, { borderColor: colors.border, backgroundColor: colors.background }]}>

@@ -176,8 +176,24 @@ await useAppStore.getState().refreshSurfaces()
 assert.deepEqual(useAppStore.getState().surfaces, stored)
 assert.equal(useAppStore.getState().error, null)
 
+// Background session selection can preserve the active surface tab (MT-2).
+useAppStore.setState({ surfaces: [surface({ id: 'term_keep' }), surface({ id: 'browser_keep', kind: 'browser' })], selectedSurfaceId: 'term_keep', sessions: chats, selectedSessionId: 'chat-old' })
+void useAppStore.getState().selectSession('chat-new', undefined, { preserveSurface: true }).catch(() => undefined)
+assert.equal(useAppStore.getState().selectedSessionId, 'chat-new')
+assert.equal(useAppStore.getState().selectedSurfaceId, 'term_keep')
+
+// A stale refreshSurfaces response does not overwrite a newer local mutation (EB-8).
+let resolveStaleRefresh!: (items: Surface[]) => void
+client.listSurfaces = () => new Promise<Surface[]>(resolve => { resolveStaleRefresh = resolve })
+const staleRefresh = useAppStore.getState().refreshSurfaces()
+await useAppStore.getState().removeSurface('term_keep')
+assert.equal(useAppStore.getState().surfaces.some(item => item.id === 'term_keep'), false)
+resolveStaleRefresh([surface({ id: 'term_keep' }), surface({ id: 'browser_keep', kind: 'browser' })])
+await staleRefresh
+assert.equal(useAppStore.getState().surfaces.some(item => item.id === 'term_keep'), false, 'stale refresh must not resurrect deleted surface')
+
 // Another server's tabs are not this one's: switching profiles starts with none.
-useAppStore.getState().selectSurface('browser_1')
+useAppStore.getState().selectSurface('browser_keep')
 assert.equal(await useAppStore.getState().switchServerProfile('other'), true)
 assert.deepEqual(useAppStore.getState().surfaces, [])
 assert.equal(useAppStore.getState().selectedSurfaceId, null)

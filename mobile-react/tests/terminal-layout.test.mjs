@@ -51,8 +51,10 @@ test('android draws the system monospace font and iOS bundles the same font, loa
   assert.match(iosFont, /export const TERMINAL_FONT_FACE = `@font-face\{font-family:\$\{TERMINAL_FONT_FAMILY\};src:url\("data:font\/ttf;base64,[A-Za-z0-9+/=]{100000,}"\) format\("truetype"\)\}`/)
   assert.match(nativeTerminal, /<style>\$\{css\}\\n\$\{TERMINAL_FONT_FACE\}\$\{promptFont\}\\n\$\{textSizeAdjust\}html,body,#terminal\{/)
   assert.match(nativeTerminal, /const textSizeAdjust = Platform\.OS === 'ios' \? 'html\{-webkit-text-size-adjust:100%\}' : ''/)
-  // xterm.js measures its cell once, when it opens: a page started before the font loaded keeps a fallback's width.
-  assert.match(nativeTerminal, /const page = TERMINAL_FONT_FACE \? `document\.fonts\.load\('1em \$\{TERMINAL_FONT_FAMILY\}'\)\.finally\(function\(\)\{\$\{script\}\}\)` : script/)
+  // xterm.js measures its cell once, when it opens: a page started before bundled fonts loaded keeps a fallback's width or missing powerline glyphs.
+  assert.match(nativeTerminal, /TERMINAL_FONT_FACE \? \[`document\.fonts\.load\('1em \$\{TERMINAL_FONT_FAMILY\}'\)`\] : \[\]/)
+  assert.match(nativeTerminal, /document\.fonts\.load\('1em "\$\{PROMPT_GLYPH_FONT_FAMILY\}"','\\\\uE0B0'\)/)
+  assert.match(nativeTerminal, /const page = `Promise\.allSettled\(\[\$\{fontLoads\.join\(','\)\}\]\)\.finally\(function\(\)\{\$\{script\}\}\)`/)
 })
 
 test('iOS loads the terminal page over http, which WebKit lets open a ws:// socket', () => {
@@ -130,8 +132,8 @@ test('the mobile terminal keeps the desktop\'s replay and report rules byte for 
   const replay = desktop('electron/src/renderer/src/lib/terminal-replay.ts')
   const client = desktop('electron/src/main/server-client.ts')
   const surface = desktop('electron/src/renderer/src/components/TerminalSurface.tsx')
-  assert.ok(line(replay, 'TRAILING_SEQUENCE') && line(client, 'TERMINAL_REPORTS') && block(surface))
-  assert.equal(line(terminalProtocol, 'TRAILING_SEQUENCE'), line(replay, 'TRAILING_SEQUENCE'))
+  assert.ok(line(replay, 'SEQUENCE_AT') && line(client, 'TERMINAL_REPORTS') && block(surface))
+  assert.equal(line(terminalProtocol, 'SEQUENCE_AT'), line(replay, 'SEQUENCE_AT'))
   assert.equal(line(terminalProtocol, 'TERMINAL_REPORTS'), line(client, 'TERMINAL_REPORTS'))
   assert.equal(block(terminalPage), block(surface))
   for (const name of ['TERMINAL_ACK_BYTES', 'TERMINAL_ACK_IDLE_MS', 'TERMINAL_INPUT_FRAME_BYTES', 'TERMINAL_PENDING_INPUT_BYTES']) {
@@ -161,4 +163,28 @@ test('Android keeps the terminal status wording of build 78', () => {
   assert.match(nativeTerminal, /RESTARTING_RENDERER = Platform\.OS === 'android' \? 'Restarting Android terminal renderer…' : 'Restarting terminal renderer…'/)
   assert.match(nativeTerminal, /message: event\.nativeEvent\.description \|\| LOAD_FAILED/)
   assert.match(nativeTerminal, /message: RESTARTING_RENDERER/)
+})
+
+test('mobile terminal fixes cover validation reactivity, copy selection, renderer restart, theme sync, font preload, keys, resize, pinch NaN, and kill-window target', () => {
+  assert.match(source, /useAppStore\(state => state\.validationRevision\)/)
+  assert.match(source, /disabled=\{windows\.length <= 1 \|\| !activeWindow\} onPress=\{\(\) => void action\('kill-window', activeWindow \? String\(activeWindow\.index\) : undefined\)\}/)
+  assert.match(source, /if \(Number\.isFinite\(event\.fontSize\)\) setFontZoom\(clampTerminalFontSize\(event\.fontSize\) - baseFontSize\)/)
+  assert.match(source, /if \(value\.message \|\| value\.status === 'Connected' \|\| value\.status === 'Exited'\) setNotice\(value\.message \?\? ''\)/)
+  assert.match(source, /onRendererRestart=\{\(\) => \{/)
+  assert.match(nativeTerminal, /restart: async \(\) => pageReadyRef\.current \? call\('restart'\) : restartRendererRef\.current\(\)/)
+  assert.match(nativeTerminal, /onModifiers\?\.\(\{ ctrl: false, alt: false \}\)/)
+  assert.match(nativeTerminal, /onRendererRestart\?\.\(\)/)
+  assert.match(nativeTerminal, /Promise\.allSettled\(\[\$\{fontLoads\.join\(','\)\}\]\)\.finally/)
+  assert.match(nativeTerminal, /PROMPT_GLYPH_FONT_FAMILY/)
+  assert.match(terminalPage, /selectLayer\.style\.display !== 'none' \? \(window\.getSelection\(\)\?\.toString\(\) \?\? ''\) : ''/)
+  assert.match(terminalPage, /document\.body\.style\.background = options\.background/)
+  assert.match(terminalPage, /host\.style\.background = options\.background/)
+  assert.match(terminalPage, /document\.fonts\?\.addEventListener\?\.\('loadingdone', \(\) => term\.clearTextureAtlas\(\)\)/)
+  assert.match(terminalPage, /else if \(text === '\/' \|\| text === '-'\) out = '\\x1f'/)
+  assert.match(terminalPage, /else if \(text === '\?'\) out = '\\x7f'/)
+  assert.match(terminalPage, /if \(name === 'home' \|\| name === 'end'\)/)
+  assert.match(terminalPage, /if \(name === 'pageup' \|\| name === 'pagedown'\)/)
+  assert.match(terminalPage, /if \(name === 'backtab'\)/)
+  assert.match(terminalPage, /term\.onResize\(\(\{ cols, rows \}\) => \{\s*if \(!outOfSight\(\)\) link\.resize\(cols, rows\)\s*\}\)/)
+  assert.match(terminalPage, /const startDistance = fingerDistance\(event\.touches\)\s*if \(startDistance > 0\)/)
 })

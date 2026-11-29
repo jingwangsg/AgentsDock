@@ -238,6 +238,8 @@ export interface AgentServerClientOptions {
   onServerError?: (error: ServerError) => void
   /** Called synchronously when a request or a stream loses its connection, before any retry. */
   onConnectionLost?: () => void
+  /** Called synchronously whenever client validation is granted or revoked. */
+  onValidationChange?: () => void
   /**
    * Consulted before every request, stream connection, URL and credential header: while it returns false nothing goes
    * to this client's address, health checks included. A second address is open only while its proof holds.
@@ -257,6 +259,7 @@ export class AgentServerClient {
   private readonly onAuthorizationFailure?: (error: ServerError | WebSocketConnectionError) => void
   private readonly onServerError?: (error: ServerError) => void
   private readonly onConnectionLost?: () => void
+  private readonly onValidationChange?: () => void
   private readonly addressOpen?: () => boolean
   private readonly uploadStallTimeoutMs: number
   private readonly uploadResponseTimeoutMs: number
@@ -273,6 +276,7 @@ export class AgentServerClient {
     this.onAuthorizationFailure = options.onAuthorizationFailure
     this.onServerError = options.onServerError
     this.onConnectionLost = options.onConnectionLost
+    this.onValidationChange = options.onValidationChange
     this.addressOpen = options.addressOpen
     this.uploadStallTimeoutMs = options.uploadStallTimeoutMs ?? UPLOAD_STALL_TIMEOUT_MS
     this.uploadResponseTimeoutMs = options.uploadResponseTimeoutMs ?? UPLOAD_RESPONSE_TIMEOUT_MS
@@ -302,6 +306,7 @@ export class AgentServerClient {
     this.assertActive()
     if (this.validated) return
     this.validated = true
+    this.reportValidationChange()
   }
 
   /** Return a validation-required client to health-only mode and stop authenticated work. */
@@ -1672,6 +1677,11 @@ export class AgentServerClient {
     this.validationRevisionValue += 1
     this.stopCurrentScope(new AgentServerClientUnvalidatedError())
     this.scopeController = new AbortController()
+    this.reportValidationChange()
+  }
+
+  private reportValidationChange(): void {
+    try { this.onValidationChange?.() } catch { /* preserve validation state transition */ }
   }
 
   private reportAuthorizationFailure(error: ServerError | WebSocketConnectionError): void {
