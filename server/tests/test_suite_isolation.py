@@ -1,11 +1,13 @@
-"""The test process does not use the AgentsServer state under the account's real home."""
+"""The test process does not use the account's real home: its AgentsServer state, provider homes and CLIs."""
 
 import os
 import pwd
+import sys
 import unittest
 from pathlib import Path
 
 import server_instances
+from tests import HOME_VARIABLES
 
 
 class SuiteIsolationTests(unittest.TestCase):
@@ -16,12 +18,11 @@ class SuiteIsolationTests(unittest.TestCase):
         self.assertNotEqual(registry.root, real_home / ".config/agents-server-manager")
         self.assertTrue(registry.is_empty())
 
-    def test_home_provider_variables_and_path_lead_away_from_the_real_home(self):
-        # The provider homes, their credentials and transcripts, and the CLIs installed there.
-        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    def test_home_variables_and_path_do_not_point_into_the_real_home(self):
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()  # not Path.home(): a test may change HOME
         self.assertFalse(Path.home().resolve().is_relative_to(real_home))
-        for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR",
-                     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        for name in HOME_VARIABLES:
             self.assertNotIn(name, os.environ)
         for entry in os.environ["PATH"].split(os.pathsep):
-            self.assertFalse(Path(entry).resolve().is_relative_to(real_home), entry)
+            if entry != os.path.dirname(sys.executable):
+                self.assertFalse(Path(entry).resolve().is_relative_to(real_home), entry)
