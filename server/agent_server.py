@@ -97908,6 +97908,23 @@ REWIND_ADMISSION_RETRY_ATTEMPTS = max(1, int(agentsdock_setting("REWIND_ADMISSIO
 REWIND_ADMISSION_RETRY_SECONDS = max(0.0, float(agentsdock_setting("REWIND_ADMISSION_RETRY_SECONDS", "2")))
 
 
+def ensure_rewind_removes_no_delivery_rows(removed: list[dict[str, Any]]) -> None:
+    """Refuse a rewind whose removed rows hold a delivery that ran as a turn (REWIND_FOREIGN_IDENTITY_KEYS)."""
+    if any(
+        str(event.get(key) or "").strip()
+        for event in removed
+        if not is_chat_mailbox_row(event)
+        for key in REWIND_FOREIGN_IDENTITY_KEYS
+    ):
+        raise HTTPException(status_code=409, detail={
+            "code": "rewind_cross_chat_history",
+            "message": (
+                "Turns after that point hold a direct cross-chat delivery, an ask/wait exchange or a Team Network "
+                "delivery, whose records refer to those turns. They cannot be rewound."
+            ),
+        })
+
+
 async def persist_event_log_floor(session_id: str, sess: dict[str, Any]) -> None:
     """Save the durable sequence floor before a log rewrite; sessions.json is the normal restart seed."""
     durable_high_water = await asyncio.to_thread(repair_event_log_tail, events_path(session_id))
@@ -98201,19 +98218,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             and (event.get("type") in {"turn_started", "turn_unqueued"} or is_native_steer_event(event))
         ))
         removed = events[target_index:]
-        if any(
-            str(event.get(key) or "").strip()
-            for event in removed
-            if not is_chat_mailbox_row(event)
-            for key in REWIND_FOREIGN_IDENTITY_KEYS
-        ):
-            raise HTTPException(status_code=409, detail={
-                "code": "rewind_cross_chat_history",
-                "message": (
-                    "Turns after that point hold a direct cross-chat delivery, an ask/wait exchange or a Team Network "
-                    "delivery, whose records refer to those turns. They cannot be rewound."
-                ),
-            })
+        ensure_rewind_removes_no_delivery_rows(removed)
 
         provider_rewind: str | None = None
         claude_provider_id: str | None = None
@@ -98478,7 +98483,10 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     })
                 provider_rewind = "codex_fork"
 
-        async with event_delivery_lock(session_id):
+        # From the truncation on, the rewind runs to its end even if the request is cancelled: the rows are
+        # gone, and without the tombstone and the rows recorded after it the apps would keep showing them, a
+        # queued message would run again after a restart, and unread mail would stay hidden (mail_card_rewound).
+        async def rewind_to_its_end() -> dict[str, Any]:
             async def perform_rewind() -> dict[str, Any]:
                 nonlocal usage_signal, removed_mail_cards
                 cursor_copy: list[Path] = []
@@ -98652,146 +98660,149 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     await CLAUDE_SDK_MANAGER.evict(session_id, force=True)
                 return summary
 
-            summary = await finish_despite_caller_cancellation(perform_rewind())
+            async with event_delivery_lock(session_id):
+                summary = await perform_rewind()
 
-        if provider_rewind == "codex_fork":
-            # The chat now owns the fork. Unload the source thread so its
-            # rollout writer lock is free for other Codex clients instead of
-            # being held until this app-server process retires.
-            source_manager = existing_codex_app_server_manager_for_thread(codex_thread_id)
-            if source_manager is not None and source_manager.is_thread_loaded(codex_thread_id):
-                with suppress(Exception):
-                    await evict_codex_app_server_thread(source_manager, codex_thread_id, reinsert_on_failure=False)
+            if provider_rewind == "codex_fork":
+                # The chat now owns the fork. Unload the source thread so its
+                # rollout writer lock is free for other Codex clients instead of
+                # being held until this app-server process retires.
+                source_manager = existing_codex_app_server_manager_for_thread(codex_thread_id)
+                if source_manager is not None and source_manager.is_thread_loaded(codex_thread_id):
+                    with suppress(Exception):
+                        await evict_codex_app_server_thread(source_manager, codex_thread_id, reinsert_on_failure=False)
 
-        # Outputs follow the history: canvases return to the last kept turn's
-        # snapshot and files the removed turns published are deleted. Uploads
-        # stay; they are the user's inputs and an edited turn may resend them.
-        kept_turn_run_ids = [str(event.get("run_id") or "") for event in prefix if event.get("type") == "turn_started"]
-        removed_turn_run_ids = [str(event.get("run_id") or "") for event in removed if event.get("type") == "turn_started"]
-        removed_artifacts = [
-            event["artifact"] for event in removed
-            if event.get("type") == "artifact_created" and isinstance(event.get("artifact"), dict)
-            and str(event.get("session_id") or session_id) == session_id
-        ]
-        try:
-            canvases = await asyncio.to_thread(
-                restore_session_canvases_sync, session_id, kept_turn_run_ids, removed_turn_run_ids,
-            )
-        except Exception:
-            logger.warning("rewound chat canvases could not be restored session=%s", session_id, exc_info=True)
-            canvases = {"restored": [], "removed": []}
-        await asyncio.to_thread(remove_artifact_records, removed_artifacts)
-        outputs_reverted = {
-            "canvases": len(canvases["restored"]) + len(canvases["removed"]),
-            "artifacts": sum(
-                1 for record in removed_artifacts
-                if re.fullmatch(r"art_[0-9a-f]{16}", str(record.get("id") or ""))
-            ),
-        }
+            # Outputs follow the history: canvases return to the last kept turn's
+            # snapshot and files the removed turns published are deleted. Uploads
+            # stay; they are the user's inputs and an edited turn may resend them.
+            kept_turn_run_ids = [str(event.get("run_id") or "") for event in prefix if event.get("type") == "turn_started"]
+            removed_turn_run_ids = [str(event.get("run_id") or "") for event in removed if event.get("type") == "turn_started"]
+            removed_artifacts = [
+                event["artifact"] for event in removed
+                if event.get("type") == "artifact_created" and isinstance(event.get("artifact"), dict)
+                and str(event.get("session_id") or session_id) == session_id
+            ]
+            try:
+                canvases = await asyncio.to_thread(
+                    restore_session_canvases_sync, session_id, kept_turn_run_ids, removed_turn_run_ids,
+                )
+            except Exception:
+                logger.warning("rewound chat canvases could not be restored session=%s", session_id, exc_info=True)
+                canvases = {"restored": [], "removed": []}
+            await asyncio.to_thread(remove_artifact_records, removed_artifacts)
+            outputs_reverted = {
+                "canvases": len(canvases["restored"]) + len(canvases["removed"]),
+                "artifacts": sum(
+                    1 for record in removed_artifacts
+                    if re.fullmatch(r"art_[0-9a-f]{16}", str(record.get("id") or ""))
+                ),
+            }
 
-        def remove_run_files() -> None:
-            for run_id in summary["removed_run_ids"]:
-                for path in (
-                    code_diffs_dir(session_id) / f"{safe_name(run_id)}.patch",
-                    code_diffs_dir(session_id) / f"{safe_name(run_id)}.json",
-                    checkpoints_dir(session_id) / safe_name(run_id),
-                ):
-                    with suppress(OSError):
-                        path.unlink()
-                shutil.rmtree(canvas_checkpoints_dir(session_id) / safe_name(run_id), ignore_errors=True)
+            def remove_run_files() -> None:
+                for run_id in summary["removed_run_ids"]:
+                    for path in (
+                        code_diffs_dir(session_id) / f"{safe_name(run_id)}.patch",
+                        code_diffs_dir(session_id) / f"{safe_name(run_id)}.json",
+                        checkpoints_dir(session_id) / safe_name(run_id),
+                    ):
+                        with suppress(OSError):
+                            path.unlink()
+                    shutil.rmtree(canvas_checkpoints_dir(session_id) / safe_name(run_id), ignore_errors=True)
 
-        await asyncio.to_thread(remove_run_files)
-        removed_event_ids = set(summary["removed_event_ids"])
-        try:
-            async with timeline_pin_lock(session_id):
-                state = await timeline_pin_file_call(read_timeline_pin_state_sync, session_id)
-                stale_pins = [
-                    item_id for item_id, pin in state["pins"].items()
-                    if pin.get("kind") == "message" and str(pin.get("eventId") or "") in removed_event_ids
-                ]
-                if stale_pins:
-                    for item_id in stale_pins:
-                        state["pins"].pop(item_id, None)
-                    state["revision"] = int(state["revision"]) + 1
-                    state["updated_at"] = now_iso()
-                    await timeline_pin_file_call(write_timeline_pin_state_sync, session_id, state)
-                    await notify_timeline_pins_changed(session_id, state)
-        except TimelinePinStorageError as exc:
-            logger.warning("rewound chat pins could not be pruned session=%s: %s", session_id, exc)
-        # Mail the agent read in the removed turns stays read, as their commands stay run: the mailbox does not
-        # deliver it again, and the agent's conversation no longer holds it. The tombstone says how many.
-        # A receipt an earlier rewind recorded again is of a turn that rewind removed, and was counted then.
-        read_mail_removed = len({
-            str(row.get("cross_chat_envelope_id") or "") for row in summary["removed_mail_rows"]
-            if row.get("type") == "chat_conversation_message_read" and row.get("target_session_id") == session_id
-            and not row.get("restored_by_rewind")
-        })
-        # Every rewind advances the chat's history revision and stamps it on the
-        # tombstone, so a client can prove its cache saw every rewind the server made.
-        sess["history_revision"] = int(sess.get("history_revision") or 0) + 1
-        await append_event(session_id, "history_rewound", {
-            "from_seq": before_seq,
-            "through_seq": summary["through_seq"],
-            "to_run_id": req.to_run_id,
-            "removed_events": summary["removed_events"],
-            "provider_rewind": provider_rewind,
-            "outputs_reverted": outputs_reverted,
-            "read_mail_removed": read_mail_removed,
-            "history_revision": sess["history_revision"],
-        })
-        if provider_rewind in {"gemini_reset", "gemini_fork"} and sess.get("gemini_goal") != gemini_goal_before:
-            # For the clients, and for a later rewind, which takes the goal from the rows it keeps.
-            await append_event(session_id, "gemini_goal_changed", {
-                "goal": sess.get("gemini_goal"),
-                # The copy still carries a goal the next turn ends: an edit after this row finds it again.
-                **({"cancel_pending": True} if sess.get("gemini_goal_cancel_pending") else {}),
+            await asyncio.to_thread(remove_run_files)
+            removed_event_ids = set(summary["removed_event_ids"])
+            try:
+                async with timeline_pin_lock(session_id):
+                    state = await timeline_pin_file_call(read_timeline_pin_state_sync, session_id)
+                    stale_pins = [
+                        item_id for item_id, pin in state["pins"].items()
+                        if pin.get("kind") == "message" and str(pin.get("eventId") or "") in removed_event_ids
+                    ]
+                    if stale_pins:
+                        for item_id in stale_pins:
+                            state["pins"].pop(item_id, None)
+                        state["revision"] = int(state["revision"]) + 1
+                        state["updated_at"] = now_iso()
+                        await timeline_pin_file_call(write_timeline_pin_state_sync, session_id, state)
+                        await notify_timeline_pins_changed(session_id, state)
+            except TimelinePinStorageError as exc:
+                logger.warning("rewound chat pins could not be pruned session=%s: %s", session_id, exc)
+            # Mail the agent read in the removed turns stays read, as their commands stay run: the mailbox does not
+            # deliver it again, and the agent's conversation no longer holds it. The tombstone says how many.
+            # A receipt an earlier rewind recorded again is of a turn that rewind removed, and was counted then.
+            read_mail_removed = len({
+                str(row.get("cross_chat_envelope_id") or "") for row in summary["removed_mail_rows"]
+                if row.get("type") == "chat_conversation_message_read" and row.get("target_session_id") == session_id
+                and not row.get("restored_by_rewind")
             })
-        for queued_id in orphaned_queued_ids:
-            await append_durable_event(session_id, "turn_unqueued", {
-                "queued_id": queued_id,
-                "message": "Queued message removed together with the rewound turn it had become.",
+            # Every rewind advances the chat's history revision and stamps it on the
+            # tombstone, so a client can prove its cache saw every rewind the server made.
+            sess["history_revision"] = int(sess.get("history_revision") or 0) + 1
+            await append_event(session_id, "history_rewound", {
+                "from_seq": before_seq,
+                "through_seq": summary["through_seq"],
+                "to_run_id": req.to_run_id,
+                "removed_events": summary["removed_events"],
+                "provider_rewind": provider_rewind,
+                "outputs_reverted": outputs_reverted,
+                "read_mail_removed": read_mail_removed,
+                "history_revision": sess["history_revision"],
             })
-        # The mailbox ledger is not rewound, and its rows are not conversation, so two kinds are recorded
-        # again as they were: the card of mail that is still unread in this chat's inbox, and a receipt
-        # (read, cancelled, deleted, failed) of a card that stays, which would otherwise show a state the
-        # ledger has left. Every other removed card is gone for good (mail_card_rewound).
-        unread_cards_kept = False
-        for row in summary["removed_mail_rows"]:
-            message_id = str(row.get("cross_chat_envelope_id") or "")
-            # Serialized with a cancellation or deletion of this message, which appends a row of its own.
-            async with cross_chat_lifecycle_lock(message_id):
-                card_removed = message_id in removed_mail_cards
-                if card_removed:
-                    stored = (
-                        await CROSS_CHAT.mailbox_envelopes(message_id=message_id)
-                        if row.get("type") in CHAT_MAILBOX_CARD_EVENT_TYPES and row.get("target_session_id") == session_id
-                        else []
-                    )
-                    if not stored or stored[0].get("read_at") or stored[0].get("excluded_reason") or stored[0].get("status") != "stored":
-                        continue
-                # Dated now, like any row: the chat's own dates follow its newest row, and the message's
-                # times (created_at, received_at, read_at) are fields of the row. Marked for read_mail_removed.
-                await append_durable_event(session_id, str(row["type"]), {
-                    **{key: value for key, value in row.items() if key not in {"seq", "id", "session_id", "type", "ts"}},
-                    "restored_by_rewind": True,
+            if provider_rewind in {"gemini_reset", "gemini_fork"} and sess.get("gemini_goal") != gemini_goal_before:
+                # For the clients, and for a later rewind, which takes the goal from the rows it keeps.
+                await append_event(session_id, "gemini_goal_changed", {
+                    "goal": sess.get("gemini_goal"),
+                    # The copy still carries a goal the next turn ends: an edit after this row finds it again.
+                    **({"cancel_pending": True} if sess.get("gemini_goal_cancel_pending") else {}),
                 })
-                if card_removed:
-                    removed_mail_cards.discard(message_id)
-                    sess["rewound_mail_ids"].remove(message_id)
-                    unread_cards_kept = True
-        if unread_cards_kept:
-            await STORE.save(durable=True)
-        if usage_signal is not None:
-            await broadcast_provider_runtime_changed(session_id, usage_signal)
-        return {
-            "ok": True,
-            "from_seq": before_seq,
-            "through_seq": summary["through_seq"],
-            "removed_events": summary["removed_events"],
-            "provider_rewind": provider_rewind,
-            "read_mail_removed": read_mail_removed,
-            "session": public_session(sess),
-        }
+            for queued_id in orphaned_queued_ids:
+                await append_durable_event(session_id, "turn_unqueued", {
+                    "queued_id": queued_id,
+                    "message": "Queued message removed together with the rewound turn it had become.",
+                })
+            # The mailbox ledger is not rewound, and its rows are not conversation, so two kinds are recorded
+            # again as they were: the card of mail that is still unread in this chat's inbox, and a receipt
+            # (read, cancelled, deleted, failed) of a card that stays, which would otherwise show a state the
+            # ledger has left. Every other removed card is gone for good (mail_card_rewound).
+            unread_cards_kept = False
+            for row in summary["removed_mail_rows"]:
+                message_id = str(row.get("cross_chat_envelope_id") or "")
+                # Serialized with a cancellation or deletion of this message, which appends a row of its own.
+                async with cross_chat_lifecycle_lock(message_id):
+                    card_removed = message_id in removed_mail_cards
+                    if card_removed:
+                        stored = (
+                            await CROSS_CHAT.mailbox_envelopes(message_id=message_id)
+                            if row.get("type") in CHAT_MAILBOX_CARD_EVENT_TYPES and row.get("target_session_id") == session_id
+                            else []
+                        )
+                        if not stored or stored[0].get("read_at") or stored[0].get("excluded_reason") or stored[0].get("status") != "stored":
+                            continue
+                    # Dated now, like any row: the chat's own dates follow its newest row, and the message's
+                    # times (created_at, received_at, read_at) are fields of the row. Marked for read_mail_removed.
+                    await append_durable_event(session_id, str(row["type"]), {
+                        **{key: value for key, value in row.items() if key not in {"seq", "id", "session_id", "type", "ts"}},
+                        "restored_by_rewind": True,
+                    })
+                    if card_removed:
+                        removed_mail_cards.discard(message_id)
+                        sess["rewound_mail_ids"].remove(message_id)
+                        unread_cards_kept = True
+            if unread_cards_kept:
+                await STORE.save(durable=True)
+            if usage_signal is not None:
+                await broadcast_provider_runtime_changed(session_id, usage_signal)
+            return {
+                "ok": True,
+                "from_seq": before_seq,
+                "through_seq": summary["through_seq"],
+                "removed_events": summary["removed_events"],
+                "provider_rewind": provider_rewind,
+                "read_mail_removed": read_mail_removed,
+                "session": public_session(sess),
+            }
+
+        return await finish_despite_caller_cancellation(rewind_to_its_end())
 
 
 def stale_import_rows(session_id: str, created: float) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -98899,18 +98910,20 @@ async def session_checkpoint_restore(session_id: str, run_id: str) -> AsyncItera
         if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
             raise workspace_http_error(404, "checkpoint_not_found", "This turn has no restorable workspace checkpoint.")
         backend = str(sess.get("backend") or DEFAULT_BACKEND).lower()
-        if backend in (BACKEND_CURSOR, BACKEND_GEMINI):
-            # The app rewinds the chat to this run once the files are restored, and a Cursor or Antigravity rewind
-            # can be refused by design. Answer that refusal here, before a file changes; the rewind decides again
-            # under its own lock, since the store can change between the two requests.
-            events = await asyncio.to_thread(lambda: list(iter_session_events(session_id)))
-            target_index = next((
-                index for index, event in enumerate(events)
-                if event.get("type") == "turn_started" and str(event.get("run_id") or "") == run_id
-            ), None)
-            if target_index is not None and backend == BACKEND_CURSOR:
+        # The app rewinds the chat to this run once the files are restored, and that rewind can be refused by
+        # design: over the rows it would remove, and for a Cursor or Antigravity conversation. Answer that
+        # refusal here, before a file changes; the rewind decides again under its own lock, since the rows and
+        # the store can change between the two requests.
+        events = await asyncio.to_thread(lambda: list(iter_session_events(session_id)))
+        target_index = next((
+            index for index, event in enumerate(events)
+            if event.get("type") == "turn_started" and str(event.get("run_id") or "") == run_id
+        ), None)
+        if target_index is not None:
+            ensure_rewind_removes_no_delivery_rows(events[target_index:])
+            if backend == BACKEND_CURSOR:
                 await cursor_rewind_root(session_id, sess, events, target_index)
-            elif target_index is not None:
+            elif backend == BACKEND_GEMINI:
                 await gemini_rewind_prompts(session_id, sess, events, target_index)
         yield commit, checkpoint_objects_dir(session_id)
         await append_event(session_id, "workspace_checkpoint_restored", {

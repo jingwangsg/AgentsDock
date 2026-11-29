@@ -109,6 +109,20 @@ class RewindFixture(unittest.IsolatedAsyncioTestCase):
         await server.STORE.save_provider_session(session_id, thread_id, server.BACKEND_CODEX, codex_instruction_hash="policy-hash")
         return thread_id, "policy-hash"
 
+    async def rewind_with_the_caller_cancelled_after_the_truncation(self, request) -> None:
+        truncate = server.truncate_session_events_sync
+        loop = asyncio.get_running_loop()
+
+        def truncate_then_cancel_the_caller(*args, **kwargs):
+            summary = truncate(*args, **kwargs)
+            loop.call_soon_threadsafe(caller.cancel)
+            return summary
+
+        with patch.object(server, "truncate_session_events_sync", truncate_then_cancel_the_caller):
+            caller = asyncio.create_task(server.rewind_session("chat", request))
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+
     async def assertRewindRejected(self, request, status: int, code: str | None = None):
         with self.assertRaises(server.HTTPException) as raised:
             await server.rewind_session("chat", request)
@@ -709,7 +723,7 @@ class CursorRewindTests(CursorFixture, RewindFixture):
 
     async def test_a_cancelled_cursor_rewind_still_clears_the_cached_goal(self) -> None:
         self.cursor_chat_with_a_cached_goal()
-        # The caller goes away while the rewind prunes the chat's pins, after the part that finishes regardless.
+        # The rewind itself is cancelled (a server that shuts down) while it prunes the chat's pins, after the timeline was cut.
         with patch.object(server, "timeline_pin_file_call", AsyncMock(side_effect=asyncio.CancelledError)), \
                 self.assertRaises(asyncio.CancelledError):
             await server.rewind_session("chat", self.request("third"))
@@ -1137,6 +1151,25 @@ class CheckpointRestoreGuardTests(RewindFixture):
         recorded = self.stored_events()[-1]
         self.assertEqual((recorded["type"], recorded["run_id"], recorded["checkpoint_commit"]), ("workspace_checkpoint_restored", "second", "c" * 40))
 
+    async def test_restore_is_refused_before_a_file_changes_when_the_rewind_would_remove_a_delivery(self) -> None:
+        # The app rewinds to the restored turn next; that rewind refuses rows of a delivery that ran in the chat.
+        for backend in ("claude", "codex", "cursor", "gemini"):
+            with self.subTest(backend=backend):
+                self.chat(backend)
+                path = server.events_path("chat")
+                path.write_text(path.read_text(encoding="utf-8").replace(
+                    '"run_id": "third", "ts": "2026-09-08T10:04:00Z"',
+                    '"run_id": "third", "ts": "2026-09-08T10:04:00Z", "secure_peer_envelope_id": "env-1"'), encoding="utf-8")
+                server.checkpoints_dir("chat").mkdir(parents=True, exist_ok=True)
+                (server.checkpoints_dir("chat") / "second").write_text("c" * 40)
+                before = self.stored_events()
+                with self.assertRaises(server.HTTPException) as refused:
+                    async with server.session_checkpoint_restore("chat", "second"):
+                        self.fail("the restore started")
+                # The answer the rewind itself gives.
+                self.assertEqual((refused.exception.status_code, refused.exception.detail["code"]), (409, "rewind_cross_chat_history"))
+                self.assertEqual(self.stored_events(), before)
+
     async def test_guard_does_not_record_a_failed_restore(self) -> None:
         self.chat()
         server.checkpoints_dir("chat").mkdir(parents=True)
@@ -1290,6 +1323,14 @@ class RewindEditTests(RewindFixture):
         self.assertEqual([event["type"] for event in stored[-2:]], ["history_rewound", "turn_unqueued"])
         self.assertEqual(stored[-1]["queued_id"], "queued-1")
         # The restart scan must not rebuild it as pending.
+        self.assertEqual(server.scan_queued_turns_from_events([("chat", sess)]), {})
+        # Nor when the request was cancelled once the rows were gone.
+        sess = self.chat(latest_event_seq=11)
+        server.EVENT_SEQ_CACHE.clear()
+        server.events_path("chat").write_text("".join(json.dumps({"session_id": "chat", **event}) + "\n" for event in events), encoding="utf-8")
+        with self.claude_transcript():
+            await self.rewind_with_the_caller_cancelled_after_the_truncation(rewind_request(expected_latest_seq=11))
+        self.assertEqual([event["type"] for event in self.stored_events()[-2:]], ["history_rewound", "turn_unqueued"])
         self.assertEqual(server.scan_queued_turns_from_events([("chat", sess)]), {})
 
     async def test_claude_rewind_refuses_a_cutoff_behind_a_compaction(self) -> None:
@@ -1839,6 +1880,31 @@ class MailboxRewindTests(RewindFixture):
         self.assertEqual(await self.read("chat", "peer", "after-rewind"), [self.UNREAD])
         self.assertEqual(self.mail_rows()[-2:], [("received", self.UNREAD), ("read", self.UNREAD)])
         self.assertEqual(await self.unread(), [])
+
+    async def test_a_caller_that_goes_away_after_the_truncation_does_not_leave_mail_hidden(self) -> None:
+        sess = await self.mailed_chat()
+        with self.claude_transcript():
+            await self.rewind_with_the_caller_cancelled_after_the_truncation(self.request())
+        # The rows are gone, so what follows their removal is done as well: the tombstone the apps drop them on,
+        # the unread card, and the receipts of the two cards that stay.
+        stored = self.stored_events()
+        tombstone = next(event for event in stored if event["type"] == "history_rewound")
+        self.assertEqual((tombstone["from_seq"], tombstone["read_mail_removed"]), (10, 2))
+        self.assertEqual([(event["type"].removeprefix("chat_conversation_message_"), event["cross_chat_envelope_id"])
+                          for event in stored if event["seq"] > tombstone["seq"]],
+                         [("read", self.SENT_BEFORE_READ_AFTER), ("read", self.RECEIVED_BEFORE_READ_AFTER), ("received", self.UNREAD)])
+        self.assertEqual(sess["rewound_mail_ids"], [self.RECEIVED_AND_READ_AFTER, self.SENT_AFTER, self.SENT_AFTER_TO_ANOTHER_SERVER])
+        # The agent's read of the unread message is recorded on its card.
+        self.assertEqual(await self.read("chat", "peer", "after-rewind"), [self.UNREAD])
+        self.assertEqual(self.mail_rows()[-1], ("read", self.UNREAD))
+
+    async def test_restore_checkpoint_is_not_refused_over_mail_rows(self) -> None:
+        await self.mailed_chat()
+        server.checkpoints_dir("chat").mkdir(parents=True)
+        (server.checkpoints_dir("chat") / "third").write_text("c" * 40)
+        async with server.session_checkpoint_restore("chat", "third") as (commit, _objects_dir):
+            self.assertEqual(commit, "c" * 40)
+        self.assertEqual(self.stored_events()[-1]["type"], "workspace_checkpoint_restored")
 
     async def test_a_later_rewind_does_not_count_the_read_mail_of_an_earlier_one_again(self) -> None:
         sess = await self.mailed_chat()

@@ -192,12 +192,18 @@ The timeline then follows the ledger:
   as a card of its own. The other chat's timeline is not affected.
 - A mailbox wake turn in the removed range is not run again.
 
+From the removal of the rows on, the rewind runs to its end even when its
+request is cancelled: the rewind marker, the rows recorded again and the saved
+ids are written in any case. A request cancelled before that leaves the chat
+unchanged.
+
 The rewind is still refused with `409 rewind_cross_chat_history` when the
 removed range holds rows of a direct cross-chat delivery, an ask/wait exchange
 or a Team Network delivery. Each of these runs as a turn of its target chat,
 and startup recovery settles an unsettled one from that chat's rows: without
 them a direct delivery is submitted again, and an exchange leg or a Team
-Network delivery is recorded as failed.
+Network delivery is recorded as failed. Restore checkpoint, which the app
+follows with this rewind, answers the same refusal before it changes a file.
 
 ## Durability and presentation
 
