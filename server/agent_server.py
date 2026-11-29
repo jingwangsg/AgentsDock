@@ -2105,7 +2105,7 @@ You are operating through AgentsDock, backed by AgentsServer.
 - Check installed skills and project playbooks before claiming a specialized environment or remote path is unavailable.
 - If an incidental cleanup or optional clause makes a compound command fail, immediately retry the still-safe requested operation without that clause.
 - Keep the main chat focused; delegate bounded noisy exploration and return summaries instead of dumping large logs or tool output into the thread.
-- Avoid overly large single tool calls (such as writing an entire long file in one `Write` call), which can hit model-provider streaming timeouts; write a compact skeleton or initial section first, then add remaining sections incrementally with follow-up edits.
+- When writing or rewriting a long file (over ~300 lines or ~15 KB), avoid putting the entire file in one tool call, which can hit model-provider streaming timeouts; write a compact skeleton or initial section first, then add remaining sections incrementally in follow-up edits of roughly 200-300 lines (~10-20 KB) each.
 - Preserve user work; avoid destructive actions without authorization; continue until complete or blocked.
 """ + PROVIDER_THREAD_INSTRUCTION_ADDENDUM
 
@@ -2123,24 +2123,39 @@ CURSOR_PROVIDER_RETRY_WAITS_SECONDS = (30, 60, 120, 240, 300, 300, 300, 300)
 # user message in a new turn after the failed one. That is not used here: the request was for a wait and for
 # the turn not to end.
 CURSOR_PROVIDER_RETRY_PROMPT = "go on"
-# Measured on Cursor CLI 2026.11.22 (e.g. gemini-4-neon-xhigh): a single response whose streaming output
-# (such as a large Write tool call) runs past 290 s without finishing is cut off by the provider, retried
-# 3 times internally (~21 min total), and reported as RetriableError: [resource_exhausted]. Because the
-# detector tracks a single uninterrupted attempt (reset at each internal CLI reconnect), 180 s stays
-# cleanly above fast 429s and 60-120 s transient provider-busy/proxy timeouts while leaving >110 s of
-# headroom below the 290 s streaming cutoff (and still catching 3-4 min cutoffs across any Cursor model).
+# Measured on Cursor CLI 2026.11.22 with gemini-4-neon-xhigh (the only model captured): five cutoffs hit
+# 290.027-290.090 s of silence after the last stream line, with total unfinished response durations of
+# 303-338 s (shortest cut 304.4 s; longest completed response observed 167.4 s). The CLI retries three
+# times internally (~21m 45s total) and exits with RetriableError: [resource_exhausted]. Because the timer
+# measures one uninterrupted model request (reset at each internal CLI reconnect), 180 s leaves >124 s of
+# margin below the shortest measured cut while keeping failures under 180 s on bare "go on" (lower only if
+# real RESOURCE_EXHAUSTED logs show a shorter cutoff on another model).
 CURSOR_RESPONSE_CUTOFF_SECONDS = 180.0
+# Sized conservatively from arm B on the same CLI/model, where 26-39 KB edit calls completed in 64-100 s
+# (~0.4 KB/s; 290 s is near ~115 KB at that rate). The first cutoff retry asks for <= ~200-300 lines
+# (~10-20 KB) per call; a second consecutive cutoff asks for <= ~80-100 lines (~4-6 KB).
 CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT = (
     "Your previous response was cut off by the model provider before it completed, "
     "which typically happens when a single response or tool call (such as a large Write) "
     "exceeds the streaming timeout. Continue the task, but split any large file write or "
-    "output into multiple smaller sequential tool calls (for example, write a compact "
-    "skeleton or initial section first, then add the remaining sections incrementally "
-    "with follow-up edits)."
+    "output into multiple smaller sequential tool calls of at most ~200-300 lines (~10-20 KB) "
+    "each (write a compact skeleton or initial section first, then add the remaining sections "
+    "incrementally with follow-up edits)."
 )
+CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT = (
+    "Your previous response was cut off again by the model provider before it completed. "
+    "Your last write or output chunk was still too large for the streaming timeout. "
+    "Continue the task using much smaller sequential tool calls — keep each edit or write "
+    "under ~80-100 lines (~4-6 KB) and add one small section at a time."
+)
+CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS = frozenset((
+    CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT,
+    CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT,
+))
 CURSOR_PROVIDER_RETRY_PROMPTS = frozenset((
     CURSOR_PROVIDER_RETRY_PROMPT,
     CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT,
+    CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT,
 ))
 # The output recorded for a tool call that was open when its turn was stopped. The subagent snapshot reads it
 # to tell a stopped `task` call from a failed one.
@@ -51407,6 +51422,8 @@ def cursor_history_event_item(event: dict[str, Any], *, for_preview: bool = Fals
             )
             if match is None:
                 continue
+            if match[1].strip() in CURSOR_PROVIDER_RETRY_PROMPTS:
+                continue
             text = cursor_import_user_preview(match[1]) if for_preview else match[1]
             text = strip_agentsdock_generated_user_text(text, provider_history=True)
         parts.append(text)
@@ -71463,6 +71480,8 @@ async def _run_cursor_process_impl(
     conversation_root = rewind_record.get("cursor_root_blob_id", None if sess.get("cursor_session_id") else "")
     # The retries in a row that made no progress, and the seconds waited before them.
     retries, retry_waited = 0, 0
+    # Consecutive response-cutoff retries sent on an advancing conversation root (escalates to smaller chunks).
+    cutoff_retries = 0
     # The continues in a row after an idle end that made no progress. Counted apart from the retries: each has
     # its own limit, and each notice and error names its own count.
     continues = 0
@@ -71624,9 +71643,11 @@ async def _run_cursor_process_impl(
         last_event_monotonic = started_monotonic
         deadline_clock_checked_monotonic = started_monotonic
         deadline_clock_was_paused = False
-        # Wall-clock tracking of unfinished model responses (excluding time spent
-        # in open tool calls, background work, or CLI reconnect backoff). Reset
-        # whenever the model delivers assistant text or finishes streaming a tool call.
+        # Wall-clock tracking of one uninterrupted model request (excluding time spent
+        # in open tool calls or CLI reconnect backoff, and independent of whether
+        # background tasks are alive). Reset on assistant text or non-replayed tool_started,
+        # and restarted when a request begins or resumes (init, last tool result, task
+        # notification, background shell timeout, or reconnect resume).
         model_response_started_monotonic: float | None = None
         max_interrupted_response_seconds = 0.0
         provider_started = False
@@ -71839,7 +71860,6 @@ async def _run_cursor_process_impl(
                     if (
                         model_response_started_monotonic is not None
                         and not tool_calls
-                        and not background_tasks
                     ):
                         max_interrupted_response_seconds = max(
                             max_interrupted_response_seconds,
@@ -71949,7 +71969,9 @@ async def _run_cursor_process_impl(
                     )
                     if text:
                         max_interrupted_response_seconds = 0.0
-                        model_response_started_monotonic = event_monotonic
+                        model_response_started_monotonic = (
+                            None if tool_calls else event_monotonic
+                        )
                         remaining_text_chars = max(
                             0,
                             CURSOR_ACCUMULATED_TEXT_MAX_CHARS
@@ -72103,17 +72125,15 @@ async def _run_cursor_process_impl(
                             )
                             await terminate_process_tree(proc)
                             break
-                        if not tool_calls and not background_tasks:
-                            model_response_started_monotonic = event_monotonic
-                        else:
-                            model_response_started_monotonic = None
+                        model_response_started_monotonic = (
+                            event_monotonic if not tool_calls else None
+                        )
                 elif kind == "background_task_notice":
                     background_tasks.discard(normalized.get("task_id"))
-                    if (
-                        not tool_calls
-                        and not background_tasks
-                        and model_response_started_monotonic is None
-                    ):
+                    if not tool_calls:
+                        model_response_started_monotonic = event_monotonic
+                elif kind == "background_task_timeout":
+                    if not tool_calls:
                         model_response_started_monotonic = event_monotonic
                 elif kind == "provider_status":
                     provider_status = normalized.get("status")
@@ -72121,7 +72141,6 @@ async def _run_cursor_process_impl(
                         if (
                             model_response_started_monotonic is not None
                             and not tool_calls
-                            and not background_tasks
                         ):
                             max_interrupted_response_seconds = max(
                                 max_interrupted_response_seconds,
@@ -72129,7 +72148,7 @@ async def _run_cursor_process_impl(
                             )
                         model_response_started_monotonic = None
                     elif provider_status in {"reconnected", "retry_resuming"}:
-                        if not tool_calls and not background_tasks:
+                        if not tool_calls:
                             model_response_started_monotonic = event_monotonic
                 elif kind == "turn_finished":
                     terminal_event_seen = True
@@ -72138,7 +72157,6 @@ async def _run_cursor_process_impl(
                         turn_is_error
                         and model_response_started_monotonic is not None
                         and not tool_calls
-                        and not background_tasks
                     ):
                         max_interrupted_response_seconds = max(
                             max_interrupted_response_seconds,
@@ -72370,17 +72388,69 @@ async def _run_cursor_process_impl(
                 "Cursor could not validate the failed provider request. Check the "
                 "server network and Cursor credentials, then click Recheck CLIs."
             )
+        # The CLI stores a turn's prompt before anything else of the turn, so a root that moved means the
+        # conversation holds what this start was given: the retry resumes it and either tells it to go on
+        # or, after a long response cutoff, asks it to split large outputs into smaller tool calls (and into
+        # smaller pieces still after a second consecutive cutoff). With the root unmoved nothing was stored,
+        # and the retry is given the same prompt again.
+        if retry_wait is not None:
+            if conversation_root != root_before:
+                if response_cutoff:
+                    next_retry_prompt = (
+                        CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT
+                        if cutoff_retries >= 1
+                        else CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT
+                    )
+                else:
+                    next_retry_prompt = CURSOR_PROVIDER_RETRY_PROMPT
+            else:
+                next_retry_prompt = provider_prompt
+        else:
+            next_retry_prompt = None
+        if resource_exhausted:
+            if next_retry_prompt is None:
+                retry_prompt_kind = "none"
+            elif next_retry_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
+                retry_prompt_kind = "cutoff_smaller"
+            elif next_retry_prompt == CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT:
+                retry_prompt_kind = "cutoff"
+            elif next_retry_prompt == CURSOR_PROVIDER_RETRY_PROMPT:
+                retry_prompt_kind = "go_on"
+            else:
+                retry_prompt_kind = "resend_original"
+            logger.info(
+                "Cursor RESOURCE_EXHAUSTED session=%s run=%s interrupted_response_s=%.1f retry_prompt=%s",
+                session_id,
+                run_id,
+                max_interrupted_response_seconds,
+                retry_prompt_kind,
+            )
         provider_failure = auth_message
         if resource_exhausted:
-            provider_failure = (
-                "Cursor's model provider returned RESOURCE_EXHAUSTED. Wait briefly and try again. "
-                "If it recurs, select another available model in this chat."
-            )
             if retries == len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS):
+                if (response_cutoff or cutoff_retries > 0) and not usage_limit_hint:
+                    provider_failure = (
+                        f"Cursor's model provider kept returning RESOURCE_EXHAUSTED: {retries} retries in a row made no "
+                        f"progress, after {retry_waited:g} seconds of waiting. The responses were cut off before "
+                        "completing, likely because a single output or file write was too long for the streaming "
+                        "timeout. Ask for the task in smaller steps."
+                    )
+                else:
+                    provider_failure = (
+                        f"Cursor's model provider kept returning RESOURCE_EXHAUSTED: {retries} retries in a row made no "
+                        f"progress, after {retry_waited:g} seconds of waiting.{usage_limit_hint} Try again later, or select "
+                        "another available model in this chat."
+                    )
+            elif response_cutoff:
                 provider_failure = (
-                    f"Cursor's model provider kept returning RESOURCE_EXHAUSTED: {retries} retries in a row made no "
-                    f"progress, after {retry_waited:g} seconds of waiting.{usage_limit_hint} Try again later, or select "
-                    "another available model in this chat."
+                    "Cursor's model provider returned RESOURCE_EXHAUSTED after the response was cut off before "
+                    "completing, likely because a single output or file write was too long for the streaming "
+                    "timeout. Ask for the task in smaller steps."
+                )
+            else:
+                provider_failure = (
+                    "Cursor's model provider returned RESOURCE_EXHAUSTED. Wait briefly and try again. "
+                    "If it recurs, select another available model in this chat."
                 )
         elif turn_is_error and not provider_failure:
             provider_failure = cursor_logical_failure_message(result_text)
@@ -72491,25 +72561,22 @@ async def _run_cursor_process_impl(
                 })
         if retry_wait is None:
             break
-        # The CLI stores a turn's prompt before anything else of the turn, so a root that moved means the
-        # conversation holds what this start was given: the retry resumes it and either tells it to go on
-        # or, after a long response cutoff, asks it to split large outputs into smaller tool calls. With
-        # the root unmoved nothing was stored, and the retry is given the same prompt again.
-        next_retry_prompt = (
-            (
-                CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT
+        if next_retry_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
+            cutoff_hint = (
+                " The previous response ran without finishing before the provider cut it off again; "
+                "the retry asks Cursor to use smaller sequential edits."
                 if response_cutoff
-                else CURSOR_PROVIDER_RETRY_PROMPT
+                else " The retry resends the request for Cursor to split large outputs into smaller sequential edits."
             )
-            if conversation_root != root_before
-            else provider_prompt
-        )
-        cutoff_hint = (
-            " The previous response ran without finishing before the provider cut it off; "
-            "the retry asks Cursor to split large outputs into smaller tool calls."
-            if response_cutoff and next_retry_prompt == CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT
-            else ""
-        )
+        elif next_retry_prompt == CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT:
+            cutoff_hint = (
+                " The previous response ran without finishing before the provider cut it off; "
+                "the retry asks Cursor to split large outputs into smaller tool calls."
+                if response_cutoff
+                else " The retry resends the request for Cursor to split large outputs into smaller tool calls."
+            )
+        else:
+            cutoff_hint = ""
         # The notice of the wait, as public commentary in the middle of the turn. The Claude API error notice is
         # shown the same way; there the CLI wrote the text, here the server did.
         await append_event(session_id, "reasoning_summary", {
@@ -72560,6 +72627,8 @@ async def _run_cursor_process_impl(
         if conversation_root != root_before:
             sess = {**sess, "cursor_session_id": provider_id}
             runner_sess["cursor_session_id"] = provider_id
+            cutoff_retries = cutoff_retries + 1 if response_cutoff else 0
+        assert next_retry_prompt is not None
         provider_prompt = next_retry_prompt
         if not standalone_provider_context:
             rewind_record = {"cursor_root_blob_id": conversation_root}

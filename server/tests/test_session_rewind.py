@@ -821,10 +821,7 @@ class CursorRewindTests(CursorFixture, RewindFixture):
     async def test_the_prompt_a_retry_gave_the_cli_is_not_counted_as_a_turn_of_the_chat(self) -> None:
         # The second turn was retried on its conversation: the store holds one prompt more than the chat has
         # turns. No turn has a recorded root, so each is placed by its prompt.
-        for index, retry_prompt in enumerate((
-            server.CURSOR_PROVIDER_RETRY_PROMPT,
-            server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT,
-        )):
+        for index, retry_prompt in enumerate(sorted(server.CURSOR_PROVIDER_RETRY_PROMPTS)):
             with self.subTest(retry_prompt=retry_prompt[:24]):
                 provider_id = f"native-cursor-retry-{index}"
                 directory, _transcript = self.fixture(provider_id)

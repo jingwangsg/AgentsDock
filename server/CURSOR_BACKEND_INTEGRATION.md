@@ -80,9 +80,11 @@ Each turn launches the exact admitted executable in print mode with
   tool call or text the turn fails, and its error says how often it was
   continued. A start that ended with RESOURCE_EXHAUSTED is retried the same
   way, after a wait, up to 8 times in a row; when the start waited past the
-  response-cutoff threshold on an unfinished model response without a usage or
+  response-cutoff threshold on an unfinished model request without a usage or
   rate-limit marker, the retry tells Cursor that the previous response was cut
-  off and asks it to split large writes or tool calls into smaller steps;
+  off and asks it to split large writes or tool calls into smaller steps (and
+  asks for smaller pieces still on a second consecutive cutoff), and each
+  RESOURCE_EXHAUSTED end logs the measured duration and chosen retry prompt;
 - treats unknown schema, approval requests, missing init/result events,
   logical `is_error`, nonzero exits, and timeout/stop conditions explicitly;
 - bounds assistant/reasoning/tool payloads and aggregate in-memory tool/text
