@@ -61125,8 +61125,9 @@ def opencode_executable_resolution(
 
     path = runner_env().get("PATH")
     first_installed: str | None = None
-    first_missing: tuple[str, ...] | None = ()
-    first_error = ""
+    reported_missing: tuple[str, ...] | None = ()
+    reported_error = ""
+    probed: set[str] = set()
     for candidate in opencode_executable_candidates():
         resolved = shutil.which(candidate, path=path)
         if not resolved:
@@ -61135,16 +61136,26 @@ def opencode_executable_resolution(
             resolved = str(Path(resolved).resolve())
         except OSError:
             continue
+        if resolved in probed:
+            # `opencode` on PATH is often the installer's ~/.opencode/bin file;
+            # a second probe of one file only doubles the wait.
+            continue
+        probed.add(resolved)
         compatible, missing, error = opencode_cli_compatibility(resolved)
         if compatible:
             return resolved, first_installed or resolved, (), ""
         if first_installed is None:
             first_installed = resolved
-            first_missing = missing
-            first_error = error
+            reported_missing = missing
+            reported_error = error
+        elif missing is None and reported_missing is not None:
+            # Another candidate's answer does not stand for one that gave
+            # none: that one may be the CLI in use.
+            reported_missing = None
+            reported_error = error
         if OPENCODE_BIN_OVERRIDE:
             break
-    return None, first_installed, first_missing, first_error
+    return None, first_installed, reported_missing, reported_error
 
 
 def resolve_opencode_executable(*, require_compatible: bool = True) -> str | None:
@@ -61234,8 +61245,9 @@ def cursor_executable_resolution(
 
     path = runner_env().get("PATH")
     first_installed: str | None = None
-    first_missing: tuple[str, ...] | None = ()
-    first_error = ""
+    reported_missing: tuple[str, ...] | None = ()
+    reported_error = ""
+    probed: set[str] = set()
     for candidate in cursor_executable_candidates():
         resolved = shutil.which(candidate, path=path)
         if not resolved:
@@ -61247,16 +61259,26 @@ def cursor_executable_resolution(
             resolved = str(Path(resolved).resolve())
         except OSError:
             continue
+        if resolved in probed:
+            # The official install links `cursor-agent` and `agent` to one
+            # file; a second probe of it only doubles the wait.
+            continue
+        probed.add(resolved)
         compatible, missing, error = cursor_cli_compatibility(resolved)
         if compatible:
             return resolved, first_installed or resolved, (), ""
         if first_installed is None:
             first_installed = resolved
-            first_missing = missing
-            first_error = error
+            reported_missing = missing
+            reported_error = error
+        elif missing is None and reported_missing is not None:
+            # Another candidate's answer does not stand for one that gave
+            # none: that one may be the CLI in use.
+            reported_missing = None
+            reported_error = error
         if CURSOR_BIN_OVERRIDE:
             break
-    return None, first_installed, first_missing, first_error
+    return None, first_installed, reported_missing, reported_error
 
 
 def resolve_cursor_executable(*, require_compatible: bool = True) -> str | None:

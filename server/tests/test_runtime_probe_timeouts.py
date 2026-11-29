@@ -384,23 +384,23 @@ class RuntimeProbeTimeoutTests(unittest.TestCase):
         failures = {}
 
         def command(args, **_kwargs):
-            failure = failures.get(" ".join(args[1:]))
+            other = answers.get(args[0])  # Another executable's own answers, keyed by its path; it never fails.
+            failure = None if other else failures.get(" ".join(args[1:]))
             if failure == "timeout":
                 raise subprocess.TimeoutExpired(args, 6.0)
             if failure:
                 raise failure
-            return completed(args, answers[" ".join(args[1:])])
+            return completed(args, (other or answers)[" ".join(args[1:])])
 
         self.enterContext(patch.object(agent_server, "runtime_command", side_effect=command))
         self.enterContext(patch.object(agent_server, f"{backend}_executable_candidates", return_value=(str(cli),)))
-        return cli, failures
+        return cli, failures, answers
 
     def cursor_cli(self):
-        answers = {
+        return self.fake_cli("cursor", {
             "--help": "-p --print --output-format stream-json --resume --model --trust --force --mode plan --list-models",
             "about": "About Cursor CLI", "--version": "2026.11.22-e9042b2", "status": "Logged in as user@example.com",
-        }
-        return (*self.fake_cli("cursor", answers), answers)
+        })
 
     def opencode_cli(self):
         return self.fake_cli("opencode", {
@@ -494,7 +494,7 @@ class RuntimeProbeTimeoutTests(unittest.TestCase):
                 self.assertEqual(agent_server.runtime_diagnostic("cursor", force=True)["status"], "error")
 
     def test_opencode_probe_without_an_answer_keeps_a_verified_ready_result(self):
-        cli, failures = self.opencode_cli()
+        cli, failures, _answers = self.opencode_cli()
         ready = agent_server.runtime_diagnostic("opencode", force=True)
         self.assertEqual((ready["status"], ready["_executable"]), ("ready", str(cli)))
         for command in ("run --help", "--version"):
@@ -507,7 +507,7 @@ class RuntimeProbeTimeoutTests(unittest.TestCase):
                 self.assertEqual(agent_server.RUNTIME_DIAGNOSTICS["opencode"], ready)
 
     def test_opencode_probe_without_an_answer_and_no_verified_file_is_unchecked(self):
-        cli, failures = self.opencode_cli()
+        cli, failures, _answers = self.opencode_cli()
         unchecked = (
             "OpenCode could not be checked: `opencode` did not answer within 6 seconds. "
             "No result was read from the CLI; the check runs again on the next attempt."
@@ -540,6 +540,61 @@ class RuntimeProbeTimeoutTests(unittest.TestCase):
                 agent_server.record_runtime_success(backend)
                 ready = dict(agent_server.RUNTIME_DIAGNOSTICS[backend])
                 self.assertEqual(agent_server.runtime_diagnostic(backend, force=True), ready)
+
+    def test_candidates_that_resolve_to_one_file_are_probed_once(self):
+        # The official installs link two launcher names to one file.
+        for backend, unanswered in (("cursor", "--help"), ("opencode", "run --help")):
+            with self.subTest(backend=backend):
+                cli, failures, _answers = self.cursor_cli() if backend == "cursor" else self.opencode_cli()
+                launchers = [cli.with_name(name) for name in ("first-launcher", "second-launcher")]
+                for launcher in launchers:
+                    launcher.symlink_to(cli)
+                self.enterContext(patch.object(
+                    agent_server, f"{backend}_executable_candidates", return_value=tuple(map(str, launchers)),
+                ))
+                self.enterContext(patch.object(agent_server, f"{backend.upper()}_BIN_OVERRIDE", ""))
+                failures[unanswered] = "timeout"
+                self.assertEqual(agent_server.runtime_diagnostic(backend, force=True)["status"], "unknown")
+                self.assertEqual(
+                    [call.args[0] for call in agent_server.runtime_command.call_args_list],
+                    [[str(cli), *unanswered.split()]],
+                )
+
+    def cli_behind_a_legacy_candidate(self, backend):
+        """The first candidate is an old CLI whose help lacks required flags; the second is the CLI in use."""
+        cli, failures, answers = self.cursor_cli() if backend == "cursor" else self.opencode_cli()
+        legacy = cli.with_name("legacy")
+        legacy.write_text("old")
+        legacy.chmod(0o755)
+        answers[str(legacy)] = {
+            "--help": "-p --print --output-format", "run --help": "opencode run --format", "--version": "2025.01.01",
+        }
+        self.enterContext(patch.object(
+            agent_server, f"{backend}_executable_candidates", return_value=(str(legacy), str(cli)),
+        ))
+        self.enterContext(patch.object(agent_server, f"{backend.upper()}_BIN_OVERRIDE", ""))
+        return cli, failures
+
+    def test_unanswered_cli_behind_an_incompatible_candidate_keeps_the_ready_result(self):
+        for backend, unanswered in (("cursor", "--help"), ("opencode", "run --help")):
+            with self.subTest(backend=backend):
+                cli, failures = self.cli_behind_a_legacy_candidate(backend)
+                ready = agent_server.runtime_diagnostic(backend, force=True)
+                self.assertEqual((ready["status"], ready["_executable"]), ("ready", str(cli)))
+                failures[unanswered] = "timeout"
+                self.assertEqual(agent_server.runtime_diagnostic(backend, force=True), ready)
+                # Nothing was stored: the first candidate's "incompatible" must not replace the result for 60 s.
+                self.assertEqual(agent_server.RUNTIME_DIAGNOSTICS[backend], ready)
+
+    def test_unanswered_cli_behind_an_incompatible_candidate_is_unchecked_without_an_earlier_result(self):
+        for backend, unanswered, name in (("cursor", "--help", "Cursor"), ("opencode", "run --help", "OpenCode")):
+            with self.subTest(backend=backend):
+                cli, failures = self.cli_behind_a_legacy_candidate(backend)
+                failures[unanswered] = "timeout"
+                result = agent_server.runtime_diagnostic(backend, force=True)
+                self.assertEqual(result["status"], "unknown")
+                self.assertIn(f"{name} could not be checked: `{cli.name}` did not answer within 6 seconds.", result["message"])
+                self.assertNotIn(backend, agent_server.RUNTIME_DIAGNOSTICS)
 
 
 # Stand-in for the Claude CLI in SDK stream-json mode: answers the SDK's
