@@ -32,9 +32,10 @@ IDLE_WAIT_SECONDS = 600
 # reaped (sweep_orphaned_provider_children). Session list writes its shutdown had not flushed yet are lost.
 STOP_WAIT_SECONDS = 130
 # How long the state lock may stay held after that SIGKILL before the deploy fails. The kernel releases it as
-# the process goes: 10 ms measured for a 400 MB server with its state on a local disk (2026-11-29). The rest is
-# room for a loaded host and for a state directory on network storage, which was not measured.
-KILL_WAIT_SECONDS = 10
+# the process goes: 10 ms measured for a 400 MB server with its state on a local disk (2026-11-29). 20 s is room
+# for a loaded host and for a state directory on network storage (Lustre, NFS), where the release goes through
+# the storage's lock service and was not measured. The lock is looked at every 0.1 s, so the usual case costs none of it.
+KILL_WAIT_SECONDS = 20
 
 
 def state_locked(lock_path):
@@ -53,9 +54,14 @@ def state_locked(lock_path):
 
 def state_owner(lock_path):
     if sys.platform == "darwin":
-        owners = subprocess.run(
-            ["/usr/sbin/lsof", "-nP", "-t", "--", str(lock_path)], capture_output=True, text=True, check=True, timeout=5,
-        ).stdout.split()
+        found = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-t", "--", str(lock_path)], capture_output=True, text=True, check=False, timeout=5,
+        )
+        # lsof exits 1 without any output when no process has the file open: no owner, not a failed lookup
+        # (a server that exited since the last look at the lock). A lookup that failed prints its reason.
+        if found.returncode and (found.returncode != 1 or found.stdout.strip() or found.stderr.strip()):
+            found.check_returncode()
+        owners = found.stdout.split()
     else:
         # A shared install may have the same port in several network namespaces.
         # Restrict the PID lookup to AgentsServer processes with this exact inode open.
@@ -185,18 +191,22 @@ def stop_when_idle(port, state, token, new_port, force=False):
                             if not state_locked(state_lock):
                                 return
                             time.sleep(1)
+                        if not state_locked(state_lock):  # it exited during the last second
+                            return
                         try:
                             signal_server(signal.SIGKILL)
                         except (RuntimeError, ProcessLookupError):
                             if state_locked(state_lock):
                                 raise
                             return  # it exited by itself between the last look and the signal
-                        for _ in range(KILL_WAIT_SECONDS * 10):
-                            if not state_locked(state_lock):
-                                print(f"[AgentsDock setup] The server did not stop within {STOP_WAIT_SECONDS} s and was ended", flush=True)
-                                return
+                        ended_by = time.monotonic() + KILL_WAIT_SECONDS
+                        # The lock is looked at after every pause, the last one included, before the deploy fails.
+                        while state_locked(state_lock):
+                            if time.monotonic() >= ended_by:
+                                raise RuntimeError("The server process could not be stopped; leaving its installation in place.")
                             time.sleep(0.1)
-                        raise RuntimeError("The server process could not be stopped; leaving its installation in place.")
+                        print(f"[AgentsDock setup] The server did not stop within {STOP_WAIT_SECONDS} s and was ended", flush=True)
+                        return
                 finally:
                     restore_status(status, journal)
             if time.monotonic() >= deadline:

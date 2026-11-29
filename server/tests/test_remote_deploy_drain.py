@@ -195,6 +195,53 @@ class RemoteDeployDrainTests(unittest.TestCase):
         self.assertIsNone(self.server.poll())
         self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
 
+    def test_a_server_that_exits_in_the_last_second_of_the_wait_is_not_ended(self):
+        # The last look inside the wait finds the lock held; the server exits during the second that follows.
+        (self.state / "slow-stop").write_text("0.4")
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 1):
+            output = self.stop_in_process()
+        self.assertEqual(self.server.wait(timeout=10), 0)
+        self.assertNotIn("was ended", output)
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_a_server_that_exits_between_the_last_look_and_the_kill_lets_the_deploy_go_on(self):
+        (self.state / "ignore-stop").touch()
+        owner = remote_deploy_drain.state_owner
+
+        def exits_first(lock):
+            # After the wait every look found the lock held; the process is gone when its owner is checked for the kill.
+            if (self.state / "stopped").exists():
+                self.server.kill()
+                self.server.wait(timeout=10)
+            return owner(lock)
+
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 1), mock.patch.object(remote_deploy_drain, "state_owner", exits_first):
+            output = self.stop_in_process()
+        # Nothing was left to end, and the lock is free: the deploy goes on.
+        self.assertNotIn("was ended", output)
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_a_state_lock_nobody_holds_has_no_owner_on_macos(self):
+        # lsof exits 1 without output when no process has the file open: no owner, not a failed lookup.
+        def lsof(returncode, stdout="", stderr=""):
+            def run(command, check=False, **options):
+                if check and returncode:
+                    raise subprocess.CalledProcessError(returncode, command, stdout, stderr)
+                return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+            return mock.patch.object(remote_deploy_drain.subprocess, "run", run)
+
+        lock = self.state / ".server-process.lock"
+        with mock.patch.object(remote_deploy_drain.sys, "platform", "darwin"):
+            with lsof(1), self.assertRaises(RuntimeError) as none:
+                remote_deploy_drain.state_owner(lock)
+            self.assertIn("Could not identify the process", str(none.exception))
+            with lsof(0, "4242\n"):
+                self.assertEqual(remote_deploy_drain.state_owner(lock), 4242)
+            # A lookup that failed is still an error: a message from lsof, or another exit status.
+            for failed in (lsof(1, stderr="lsof: status error on the lock: No such file or directory\n"), lsof(2)):
+                with failed, self.assertRaises(subprocess.CalledProcessError):
+                    remote_deploy_drain.state_owner(lock)
+
     def test_a_server_that_stops_within_the_wait_is_not_ended(self):
         (self.state / "slow-stop").write_text("2")
         with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 8):
