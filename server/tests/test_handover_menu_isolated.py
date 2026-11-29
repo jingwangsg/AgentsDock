@@ -139,13 +139,24 @@ class HandoverMenuIsolatedTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(".canvas.tsx", initial["default_template"])
         self.assertIn("do not archive until I reply", initial["default_template"])
 
+        with self.assertRaises(HTTPException) as blank:
+            await agent_server.put_handover_template(
+                agent_server.HandoverTemplateRequest(template="   ")
+            )
+        self.assertEqual(blank.exception.status_code, 422)
+
         with self.assertRaises(HTTPException) as missing:
             await agent_server.put_handover_template(
                 agent_server.HandoverTemplateRequest(template="Missing chat token {{session_id}}")
             )
         self.assertEqual(missing.exception.status_code, 422)
 
-        custom = "Handover {{chat}} ({{session_id}}) and copy oversized files to s3://example-bucket/handover/{{session_id}}/"
+        with self.assertRaises(ValueError):
+            agent_server.HandoverTemplateRequest(
+                template="{{chat}} " + ("x" * agent_server.MAX_HANDOVER_TEMPLATE_CHARS)
+            )
+
+        custom = "Handover {{chat}} ({{session_id}}) and copy oversized files to artifacts/handover/{{session_id}}/"
         saved = await agent_server.put_handover_template(
             agent_server.HandoverTemplateRequest(template=custom)
         )
@@ -153,11 +164,47 @@ class HandoverMenuIsolatedTests(unittest.IsolatedAsyncioTestCase):
         reloaded = await agent_server.get_handover_template()
         self.assertEqual(reloaded["template"], custom)
 
+        # Corrupted on-disk state (NUL byte or exceeding max length) falls back safely to default
+        agent_server.handover_template_file().write_text(
+            json.dumps({"template": "{{chat}}\x00bad", "updated_at": "2026-11-30T00:00:00Z"}),
+            encoding="utf-8",
+        )
+        self.assertIsNone(agent_server.read_handover_template_state()["template"])
+        agent_server.handover_template_file().write_text(
+            json.dumps({
+                "template": "{{chat}} " + ("x" * agent_server.MAX_HANDOVER_TEMPLATE_CHARS),
+                "updated_at": "2026-11-30T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        self.assertIsNone(agent_server.read_handover_template_state()["template"])
+
         reset = await agent_server.put_handover_template(
             agent_server.HandoverTemplateRequest(template=None)
         )
         self.assertIsNone(reset["template"])
         self.assertIsNone((await agent_server.get_handover_template())["template"])
+
+        # HTTP 401 auth enforcement when AGENT_TOKEN is set
+        from fastapi.testclient import TestClient
+
+        with patch.object(agent_server, "AGENT_TOKEN", "secret-handover-token"):
+            with TestClient(agent_server.app) as http_client:
+                self.assertEqual(http_client.get("/api/preferences/handover-template").status_code, 401)
+                self.assertEqual(
+                    http_client.put(
+                        "/api/preferences/handover-template",
+                        json={"template": "Take over {{chat}}"},
+                    ).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    http_client.get(
+                        "/api/preferences/handover-template",
+                        headers={"Authorization": "Bearer secret-handover-token"},
+                    ).status_code,
+                    200,
+                )
 
         features = agent_server.cross_chat_handoffs_capability()["features"]
         self.assertTrue(features["handover_template"])
@@ -338,7 +385,37 @@ class HandoverMenuIsolatedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(emitted[0][2]["handover_and_archive"])
         self.assertEqual(emitted[0][2]["target_session_id"], "sess_source0000000000")
 
-        # 5. Unarchiving the source chat revokes handover_and_archive on the owner route!
+        # Archiving clears handover_and_archive immediately on the owner route
+        routes_after_archive = agent_server.provider_cross_chat_routes(agent_server.STORE.sessions["sess_target0000000000"])
+        source_route_after_archive = next(r for r in routes_after_archive if r["route_id"] == forward["route_id"])
+        self.assertNotIn("handover_and_archive", source_route_after_archive)
+
+        # Retrying archive on an already-archived target during a mail wake is refused (403) and emits no duplicate event
+        with patch.object(agent_server, "append_durable_event", AsyncMock(side_effect=capture_event)):
+            with self.assertRaises(HTTPException) as exc_retry_wake:
+                await agent_server.apply_provider_chat_action(
+                    agent_server.ProviderChatActionRequest(action="archive", route_id=forward["route_id"]),
+                    _fake_request(wake_token),
+                )
+        self.assertEqual(exc_retry_wake.exception.status_code, 403)
+        self.assertEqual(len(emitted), 1)
+
+        # Retrying archive on an already-archived target during a user turn is idempotent and does NOT emit a duplicate event
+        user_token_retry = await self._issue(
+            "sess_target0000000000",
+            "run_user_retry_archive",
+            user_turn=True,
+            handover_archive_allowed=True,
+        )
+        with patch.object(agent_server, "append_durable_event", AsyncMock(side_effect=capture_event)):
+            retry_res = await agent_server.apply_provider_chat_action(
+                agent_server.ProviderChatActionRequest(action="archive", route_id=forward["route_id"]),
+                _fake_request(user_token_retry),
+            )
+        self.assertTrue(retry_res["ok"])
+        self.assertEqual(len(emitted), 1)
+
+        # 5. Unarchiving the source chat keeps handover_and_archive cleared!
         await agent_server.update_session(
             "sess_source0000000000",
             agent_server.UpdateSessionRequest(archived=False),

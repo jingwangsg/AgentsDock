@@ -366,10 +366,16 @@ export function insertNewAgentChatReference(
 
 export const HANDOVER_CHAT_PLACEHOLDER = '{{chat}}'
 export const HANDOVER_SESSION_ID_PLACEHOLDER = '{{session_id}}'
+export const MAX_HANDOVER_TEMPLATE_CHARS = 8000
 export const DEFAULT_HANDOVER_TEMPLATE = 'All context from {{chat}} (session {{session_id}}) is handed over to you. Ask it as many rounds of questions as you need. Its Canvas (.canvas.tsx source files), Markdown documents, and other key files must also be handed over: have it send them to you as attachments, place any Canvas files into your Canvas directory and confirm they open, and republish key files in your chat. Before archiving, verify the full list of its Canvas files and published outputs so nothing is missing. If anything is too large or cannot be transferred, ask me how to handle it first and do not archive until I reply. Once you have everything and verified it, archive that chat and take over completely.'
 
-export function validateHandoverTemplate(template: string): { ok: true; value: string } | { ok: false; reason: 'missing_chat_placeholder' } {
+export function validateHandoverTemplate(
+  template: string
+): { ok: true; value: string } | { ok: false; reason: 'missing_chat_placeholder' | 'too_long' } {
   const trimmed = template.trim()
+  if (trimmed.length > MAX_HANDOVER_TEMPLATE_CHARS) {
+    return { ok: false, reason: 'too_long' }
+  }
   if (!trimmed.includes(HANDOVER_CHAT_PLACEHOLDER)) {
     return { ok: false, reason: 'missing_chat_placeholder' }
   }

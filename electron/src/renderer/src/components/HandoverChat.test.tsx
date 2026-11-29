@@ -359,7 +359,7 @@ describe('Chat menu Handover to… (Desktop)', () => {
   })
 
   it('uses custom server handover template with {{chat}} and {{session_id}} and validates/saves/resets in settings', async () => {
-    const customTemplate = 'Take over {{chat}} and mirror oversized outputs to s3://example-bucket/handover/{{session_id}}/'
+    const customTemplate = 'Take over {{chat}} and mirror oversized outputs to artifacts/handover/{{session_id}}/'
     const { sendTurn, setHandoverTemplate } = setupMocks({
       handoverTemplate: vi.fn().mockResolvedValue({
         template: customTemplate,
@@ -382,6 +382,11 @@ describe('Chat menu Handover to… (Desktop)', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/\{\{chat\}\}/)
     expect(setHandoverTemplate).not.toHaveBeenCalled()
 
+    fireEvent.change(editor, { target: { value: `{{chat}} ${'a'.repeat(8000)}` } })
+    await user.click(screen.getByRole('button', { name: 'Save template' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/8000/)
+    expect(setHandoverTemplate).not.toHaveBeenCalled()
+
     const edited = 'Please absorb {{chat}} ({{session_id}}) and verify artifacts before archiving.'
     await user.clear(editor)
     fireEvent.change(editor, { target: { value: edited } })
@@ -398,7 +403,7 @@ describe('Chat menu Handover to… (Desktop)', () => {
     await user.click(await screen.findByRole('option', { name: /Idle Target/ }))
     await waitFor(() => expect(sendTurn).toHaveBeenCalledTimes(1))
     expect(sendTurn.mock.calls[0][0].prompt).toBe(
-      `Take over @Source Chat and mirror oversized outputs to s3://example-bucket/handover/${sourceSession.id}/`
+      `Take over @Source Chat and mirror oversized outputs to artifacts/handover/${sourceSession.id}/`
     )
     expect(sendTurn.mock.calls[0][0].chatReferences).toEqual([{
       session_id: sourceSession.id,
@@ -409,6 +414,68 @@ describe('Chat menu Handover to… (Desktop)', () => {
       grant_intent: true,
       handover_archive: true
     }])
+  })
+
+  it('resets HandoverTemplateSettings state on server switch even when new server read fails, and HandoverChatDialog surfaces non-404 template load errors without flashing max-references', async () => {
+    const serverATemplate = 'Server A template {{chat}}'
+    const readMock = vi.fn()
+      .mockResolvedValueOnce({
+        template: serverATemplate,
+        default_template: DEFAULT_HANDOVER_TEMPLATE,
+        placeholders: ['{{chat}}', '{{session_id}}'],
+        updated_at: '2026-11-30T00:00:00Z',
+        supported: true
+      })
+      .mockRejectedValueOnce(new Error('Server B unavailable'))
+    const { sendTurn } = setupMocks({ handoverTemplate: readMock })
+    const user = userEvent.setup()
+
+    const { rerender } = render(
+      <HandoverTemplateSettings connected profileId="profile-a" profileGeneration={1} />
+    )
+    const editor = await screen.findByLabelText('Handover message template')
+    await waitFor(() => expect(editor).toHaveValue(serverATemplate))
+
+    // Switch to Server B while connected stays true -> old Server A template clears even though Server B GET fails
+    rerender(<HandoverTemplateSettings connected profileId="profile-b" profileGeneration={2} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Server B unavailable/)
+    expect(screen.getByLabelText('Handover message template')).not.toHaveValue(serverATemplate)
+
+    // HandoverChatDialog surfaces non-404 template read failure and does not silently fall back to default
+    const failDialogRead = vi.fn().mockRejectedValue(new Error('503 backend down'))
+    setupMocks({ handoverTemplate: failDialogRead })
+    const dialogView = render(<HandoverChatDialog />)
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('agentsdock:handover-chat', { detail: sourceSession }))
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent(/503 backend down/)
+    await user.click(await screen.findByRole('option', { name: /Idle Target/ }))
+    await waitFor(() => expect(failDialogRead).toHaveBeenCalledTimes(2))
+    expect(sendTurn).not.toHaveBeenCalled()
+    dialogView.unmount()
+
+    // While sending a handover in HandoverChatDialog, ChatMentionPalette must NOT flash "Maximum 5 chat references reached"
+    let resolveSend!: (value: unknown) => void
+    const pendingSend = new Promise(resolve => { resolveSend = resolve })
+    setupMocks({
+      sendTurn: vi.fn().mockReturnValue(pendingSend),
+      handoverTemplate: vi.fn().mockResolvedValue({
+        template: null,
+        default_template: DEFAULT_HANDOVER_TEMPLATE,
+        placeholders: ['{{chat}}', '{{session_id}}'],
+        updated_at: null,
+        supported: true
+      })
+    })
+    render(<HandoverChatDialog />)
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('agentsdock:handover-chat', { detail: sourceSession }))
+    })
+    await user.click(await screen.findByRole('option', { name: /Idle Target/ }))
+    expect(screen.getByText(/Sending handover to/)).toBeInTheDocument()
+    expect(screen.queryByText(/Maximum 5 chats/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/remove a chat reference/i)).not.toBeInTheDocument()
+    resolveSend({ run_id: 'run_done', queued: false })
   })
 
   it('shows Handover & archive badge on marked active chat and cancels via Sidebar and ChatHeader menus', async () => {

@@ -715,19 +715,23 @@ describe('buildHandoverMessage', () => {
     expect(currentRouteHintReference(zh.prompt, zh.reference)).toBe(true)
   })
 
-  it('validates {{chat}} placeholder and enforces whitespace boundaries on custom templates', () => {
-    expect(validateHandoverTemplate('Take over {{chat}} and copy large files to s3://example-bucket/handover/{{session_id}}/')).toEqual({
+  it('validates {{chat}} placeholder, length limit, and enforces whitespace boundaries on custom templates', () => {
+    expect(validateHandoverTemplate('Take over {{chat}} and copy large files to artifacts/handover/{{session_id}}/')).toEqual({
       ok: true,
-      value: 'Take over {{chat}} and copy large files to s3://example-bucket/handover/{{session_id}}/'
+      value: 'Take over {{chat}} and copy large files to artifacts/handover/{{session_id}}/'
     })
     expect(validateHandoverTemplate('No placeholder here')).toEqual({
       ok: false,
       reason: 'missing_chat_placeholder'
     })
+    expect(validateHandoverTemplate(`{{chat}} ${'a'.repeat(8000)}`)).toEqual({
+      ok: false,
+      reason: 'too_long'
+    })
 
     const source = { id: 'sess_1111111111111111', title: 'Alpha' }
-    const tight = buildHandoverMessage(source, 'from{{chat}}to s3://example-bucket/handover/{{session_id}}/')
-    expect(tight.prompt).toBe('from @Alpha to s3://example-bucket/handover/sess_1111111111111111/')
+    const tight = buildHandoverMessage(source, 'from{{chat}}to artifacts/handover/{{session_id}}/')
+    expect(tight.prompt).toBe('from @Alpha to artifacts/handover/sess_1111111111111111/')
     expect(validChatReferences(tight.prompt, [tight.reference], 'sess_2222222222222222')).toEqual([tight.reference])
 
     const missingFallback = buildHandoverMessage(source, 'fallback without placeholder {{session_id}}')

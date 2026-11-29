@@ -169,7 +169,7 @@ class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_new_agent_handover_notice_uses_shared_template_and_supports_cancel_revocation(self) -> None:
         custom_template = (
             "Absorb {{chat}} ({{session_id}}), mirror oversized outputs to "
-            "s3://example-bucket/handover/{{session_id}}/, verify artifacts, then archive."
+            "artifacts/handover/{{session_id}}/, verify artifacts, then archive."
         )
         await agent_server.put_handover_template(
             agent_server.HandoverTemplateRequest(template=custom_template)
@@ -244,7 +244,7 @@ class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(forward["route_id"], notice)
         self.assertIn("First evaluate whether this agent has actually completed", notice)
         self.assertIn("do NOT archive", notice)
-        self.assertIn("s3://example-bucket/handover/sess_worker0000000000/", notice)
+        self.assertIn("artifacts/handover/sess_worker0000000000/", notice)
         self.assertIn("@Research Worker", notice)
 
         # User cancels handover & archive via PATCH /api/sessions/{id} { handover_and_archive: False }
@@ -360,6 +360,141 @@ class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[0][1], agent_server.CHAT_MAILBOX_WAKE_PROMPT)
         self.assertIsNotNone(captured[0][2])
         self.assertTrue(forward["handover_and_archive"])
+
+    async def test_queued_turn_routes_block_respects_live_handover_revocation_and_owner_lifecycle_broadcasts(self) -> None:
+        ref = agent_server.ChatReference(
+            session_id="sess_worker0000000000",
+            display_title_snapshot="New agent",
+            source_text_start=0,
+            source_text_end=10,
+            action="route",
+            grant_intent=True,
+            handover_archive=True,
+            handover_archive_mode="new_agent",
+        )
+        await agent_server.persist_provider_cross_chat_pair_grants(
+            "sess_main000000000000",
+            ["sess_worker0000000000"],
+            admission_id="grant_admission_" + "e" * 32,
+            event_type="turn_started",
+            handover_archive_targets={"sess_worker0000000000": "new_agent"},
+        )
+        for sid in ("sess_main000000000000", "sess_worker0000000000"):
+            agent_server.STORE.sessions[sid].pop(agent_server.PENDING_PROVIDER_CROSS_CHAT_GRANT_KEY, None)
+
+        # Capture a frozen snapshot while handover_and_archive is still active (simulating a queued turn)
+        frozen_snapshot = agent_server.provider_cross_chat_route_snapshot_for_authority(
+            "sess_main000000000000",
+            agent_server.provider_cross_chat_routes(agent_server.STORE.sessions["sess_main000000000000"]),
+        )
+        listed_before = await agent_server.list_sessions(summary=True)
+        by_id_before = {item["id"]: item for item in listed_before["sessions"]}
+        self.assertTrue(by_id_before["sess_worker0000000000"]["handover_and_archive"])
+        self.assertFalse(by_id_before["sess_plain00000000000"]["handover_and_archive"])
+
+        # User clicks Cancel handover & archive before the queued turn starts
+        await agent_server.update_session(
+            "sess_worker0000000000",
+            agent_server.UpdateSessionRequest(handover_and_archive=False),
+        )
+        prompt = "@New agent run the check"
+        block = agent_server.chat_reference_routes_block(
+            "sess_main000000000000",
+            prompt,
+            [ref],
+            snapshot=frozen_snapshot,
+            live=True,
+        )
+        self.assertNotIn("handover_and_archive=true", block)
+
+        # Guest revocation clears source_handover_archive_allowed too
+        await self._issue(
+            "sess_main000000000000",
+            "run_guest_revoke",
+            user_turn=True,
+            handover_archive_allowed=True,
+        )
+        cap_record = next(
+            rec for rec in agent_server.CROSS_CHAT_CAPABILITIES.values()
+            if rec.get("source_run_id") == "run_guest_revoke"
+        )
+        self.assertTrue(cap_record["source_handover_archive_allowed"])
+        await agent_server.revoke_run_chat_routes_for_guest("sess_main000000000000", "run_guest_revoke")
+        self.assertFalse(cap_record["source_handover_archive_allowed"])
+
+        # Re-mark handover_and_archive and archive the OWNER chat:
+        # target summary must be broadcast and unarchiving owner must NOT restore the flag!
+        await agent_server.persist_provider_cross_chat_pair_grants(
+            "sess_main000000000000",
+            ["sess_worker0000000000"],
+            admission_id="grant_admission_" + "f" * 32,
+            event_type="turn_started",
+            handover_archive_targets={"sess_worker0000000000": "new_agent"},
+        )
+        for sid in ("sess_main000000000000", "sess_worker0000000000"):
+            agent_server.STORE.sessions[sid].pop(agent_server.PENDING_PROVIDER_CROSS_CHAT_GRANT_KEY, None)
+        self.assertTrue(
+            agent_server.public_session(agent_server.STORE.sessions["sess_worker0000000000"], summary=True)[
+                "handover_and_archive"
+            ]
+        )
+
+        broadcast_ids: list[str] = []
+
+        async def record_broadcast(sess: dict) -> None:
+            broadcast_ids.append(str(sess.get("id") or ""))
+
+        with patch.object(agent_server, "broadcast_session_summary", AsyncMock(side_effect=record_broadcast)):
+            await agent_server.update_session(
+                "sess_main000000000000",
+                agent_server.UpdateSessionRequest(archived=True),
+            )
+        self.assertIn("sess_worker0000000000", broadcast_ids)
+        self.assertFalse(
+            agent_server.public_session(agent_server.STORE.sessions["sess_worker0000000000"], summary=True)[
+                "handover_and_archive"
+            ]
+        )
+        await agent_server.update_session(
+            "sess_main000000000000",
+            agent_server.UpdateSessionRequest(archived=False),
+        )
+        self.assertFalse(
+            agent_server.public_session(agent_server.STORE.sessions["sess_worker0000000000"], summary=True)[
+                "handover_and_archive"
+            ]
+        )
+
+        # Deleting a handover route also broadcasts session_summary to the affected target
+        await agent_server.persist_provider_cross_chat_pair_grants(
+            "sess_main000000000000",
+            ["sess_worker0000000000"],
+            admission_id="grant_admission_" + "9" * 32,
+            event_type="turn_started",
+            handover_archive_targets={"sess_worker0000000000": "new_agent"},
+        )
+        for sid in ("sess_main000000000000", "sess_worker0000000000"):
+            agent_server.STORE.sessions[sid].pop(agent_server.PENDING_PROVIDER_CROSS_CHAT_GRANT_KEY, None)
+        main_route = next(
+            r for r in agent_server.provider_cross_chat_routes(agent_server.STORE.sessions["sess_main000000000000"])
+            if r["target_session_id"] == "sess_worker0000000000"
+        )
+        broadcast_ids.clear()
+        with (
+            patch.object(agent_server, "broadcast_session_summary", AsyncMock(side_effect=record_broadcast)),
+            patch.object(agent_server, "append_agent_handoff_route_audit", AsyncMock()),
+        ):
+            await agent_server.delete_agent_handoff_route(
+                "sess_main000000000000",
+                main_route["route_id"],
+                expected_revision=main_route["revision"],
+            )
+        self.assertIn("sess_worker0000000000", broadcast_ids)
+        self.assertFalse(
+            agent_server.public_session(agent_server.STORE.sessions["sess_worker0000000000"], summary=True)[
+                "handover_and_archive"
+            ]
+        )
 
 
 if __name__ == "__main__":

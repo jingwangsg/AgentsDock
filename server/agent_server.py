@@ -9367,6 +9367,8 @@ async def commit_durable_provider_cross_chat_reference_grants(
 
     if not mutation or mutation.get("committed") is not True:
         return
+    handover_target_ids: list[str] = []
+    saved = False
     async with STORE._lock:
         source = STORE.sessions.get(source_session_id)
         if source is None:
@@ -9390,32 +9392,37 @@ async def commit_durable_provider_cross_chat_reference_grants(
                         and participant_pending.get("admission_source_session_id") == source_session_id):
                     session.pop(PENDING_PROVIDER_CROSS_CHAT_GRANT_KEY, None)
         commit_error: BaseException | None = None
-        handover_targets = [
-            STORE.sessions[tid]
+        handover_target_ids = list(dict.fromkeys(
+            tid
             for _kind, after in (mutation.get("changes") or [])
             if isinstance(after, dict)
             and after.get("handover_and_archive") is True
             and (tid := str(after.get("target_session_id") or "")) in STORE.sessions
-        ]
+        ))
         for _attempt in range(3):
             try:
                 await STORE.save(durable=True)
-                for target_sess in handover_targets:
-                    await broadcast_session_summary(target_sess)
-                return
+                saved = True
+                break
             except BaseException as exc:
                 commit_error = exc
                 await asyncio.sleep(0)
-        # The admission event is already fsynced. Keep the route exposed in
-        # memory; the persisted marker will be finalized from that exact event
-        # on restart, and any later successful session save also converges it.
-        logger.error(
-            "durable cross-chat grant commit marker could not be persisted "
-            "source=%s admission=%s error=%s",
-            source_session_id,
-            mutation.get("admission_id"),
-            concise_error_message(commit_error),
-        )
+        if not saved:
+            # The admission event is already fsynced. Keep the route exposed in
+            # memory; the persisted marker will be finalized from that exact event
+            # on restart, and any later successful session save also converges it.
+            logger.error(
+                "durable cross-chat grant commit marker could not be persisted "
+                "source=%s admission=%s error=%s",
+                source_session_id,
+                mutation.get("admission_id"),
+                concise_error_message(commit_error),
+            )
+    if saved:
+        for target_id in handover_target_ids:
+            target_sess = STORE.sessions.get(target_id)
+            if target_sess is not None:
+                await broadcast_session_summary(target_sess)
 
 
 async def settle_provider_cross_chat_reciprocal_effect(
@@ -19341,14 +19348,22 @@ def chat_reference_routes_block(
     ]
     if not chips:
         return ""
-    # The snapshot keeps an archived peer readable; it is no longer a route to send on.
-    routes = [route for route in snapshot
-              if provider_cross_chat_route_availability(session_id, str(route.get("target_session_id") or ""))[0]]
-    if live:
-        routes += [
+    # Prefer live route state when available so revocations (e.g. Cancel handover & archive
+    # while a turn was queued) override a frozen snapshot or queued chip metadata.
+    live_routes = (
+        [
             live_route for route in provider_cross_chat_routes(STORE.sessions.get(session_id))
             if (live_route := live_provider_cross_chat_route(session_id, route)) is not None
         ]
+        if live
+        else []
+    )
+    # The snapshot keeps an archived peer readable; it is no longer a route to send on.
+    snapshot_routes = [
+        route for route in snapshot
+        if provider_cross_chat_route_availability(session_id, str(route.get("target_session_id") or ""))[0]
+    ]
+    routes = [*live_routes, *snapshot_routes]
     encoded = prompt.encode("utf-16-le")
     lines: list[str] = []
     for chip in sorted(chips, key=lambda chip: chip.source_text_start):
@@ -19364,10 +19379,9 @@ def chat_reference_routes_block(
         label = json.dumps(marker, ensure_ascii=False)
         handover_marker = (
             " handover_and_archive=true"
-            if route is not None and (
-                (route.get("handover_and_archive") is True and route.get("handover_and_archive_mode") == "new_agent")
-                or (chip.handover_archive is True and chip.handover_archive_mode == "new_agent")
-            )
+            if route is not None
+            and route.get("handover_and_archive") is True
+            and route.get("handover_and_archive_mode") == "new_agent"
             else ""
         )
         found = (
@@ -22402,6 +22416,7 @@ async def revoke_run_chat_routes_for_guest(session_id: str, run_id: str) -> None
         for capability in CROSS_CHAT_CAPABILITIES.values():
             if capability.get("source_session_id") == session_id and capability.get("source_run_id") == run_id:
                 capability["source_is_user_turn"] = False
+                capability["source_handover_archive_allowed"] = False
                 capability["actions"].discard("agent_cross_chat_routes")
 
 
@@ -55117,6 +55132,41 @@ def validate_session_subagent_limit(sess: dict[str, Any], value: Any) -> None:
         raise HTTPException(status_code=409, detail=control["message"])
 
 
+def active_handover_and_archive_target_ids() -> set[str]:
+    """Return the set of active target session IDs with a live handover_and_archive route."""
+    targets: set[str] = set()
+    for owner_id, owner in STORE.sessions.items():
+        if (
+            owner.get("archived")
+            or owner_id in DELETING_SESSIONS
+            or owner_id in DELETED_SESSION_TOMBSTONES
+        ):
+            continue
+        raw_routes = owner.get("provider_cross_chat_routes")
+        if not isinstance(raw_routes, list) or not any(
+            isinstance(raw, dict) and raw.get("handover_and_archive") is True
+            for raw in raw_routes
+        ):
+            continue
+        for route in provider_cross_chat_routes(owner):
+            if route.get("handover_and_archive") is not True:
+                continue
+            target_id = str(route.get("target_session_id") or "")
+            if (
+                not target_id
+                or target_id == owner_id
+                or target_id in DELETING_SESSIONS
+                or target_id in DELETED_SESSION_TOMBSTONES
+            ):
+                continue
+            target = STORE.sessions.get(target_id)
+            if not target or target.get("archived"):
+                continue
+            if not provider_cross_chat_route_id_is_revoked(owner, str(route.get("route_id") or "")):
+                targets.add(target_id)
+    return targets
+
+
 def session_handover_and_archive_owner_id(session_id: str) -> str | None:
     """Return the active owner chat holding a live handover_and_archive route to this chat, if any."""
     target = STORE.sessions.get(session_id)
@@ -55136,7 +55186,12 @@ def session_handover_and_archive_owner_id(session_id: str) -> str | None:
         ):
             continue
         raw_routes = owner.get("provider_cross_chat_routes")
-        if not raw_routes:
+        if not isinstance(raw_routes, list) or not any(
+            isinstance(raw, dict)
+            and raw.get("target_session_id") == session_id
+            and raw.get("handover_and_archive") is True
+            for raw in raw_routes
+        ):
             continue
         for route in provider_cross_chat_routes(owner):
             if (
@@ -55148,7 +55203,12 @@ def session_handover_and_archive_owner_id(session_id: str) -> str | None:
     return None
 
 
-def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, Any]:
+def public_session(
+    sess: dict[str, Any],
+    *,
+    summary: bool = False,
+    handover_target_ids: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     detail_fields = () if summary else (
         "auto_title_enabled",
         "system_prompt", "session_id", "claude_session_id", "codex_thread_id",
@@ -55178,7 +55238,12 @@ def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, 
     if public["backend"] == BACKEND_GEMINI and public["model"]:
         # Chats of the earlier Gemini CLI integration stored the Hub's model ids; clients offer the Antigravity CLI's.
         public["model"] = gemini_agent_client.model_family(public["model"])
-    public["handover_and_archive"] = session_handover_and_archive_owner_id(str(sess.get("id") or "")) is not None
+    sid = str(sess.get("id") or "")
+    public["handover_and_archive"] = (
+        sid in handover_target_ids
+        if handover_target_ids is not None
+        else session_handover_and_archive_owner_id(sid) is not None
+    )
     if public["backend"] == BACKEND_GEMINI and (not summary or "gemini_goal" in sess):
         # Also in the list row (the chat on screen takes each change from its gemini_goal_changed events); as for
         # subagent_limit, only a stored value, including a stored None that clears it.
@@ -93462,7 +93527,7 @@ HANDOVER_TEMPLATE_LOCK = asyncio.Lock()
 
 class HandoverTemplateRequest(BaseModel):
     model_config = {"extra": "forbid"}
-    template: str | None = None
+    template: str | None = Field(default=None, max_length=MAX_HANDOVER_TEMPLATE_CHARS)
 
 
 def handover_template_file() -> Path:
@@ -93479,10 +93544,16 @@ def read_handover_template_state() -> dict[str, Any]:
         return {"template": None, "updated_at": None}
     template = raw.get("template")
     updated_at = raw.get("updated_at")
-    if not isinstance(template, str) or not template.strip() or HANDOVER_CHAT_PLACEHOLDER not in template:
+    if (
+        not isinstance(template, str)
+        or "\x00" in template
+        or not template.strip()
+        or len(template.strip()) > MAX_HANDOVER_TEMPLATE_CHARS
+        or HANDOVER_CHAT_PLACEHOLDER not in template
+    ):
         return {"template": None, "updated_at": None}
     return {
-        "template": template,
+        "template": template.strip(),
         "updated_at": str(updated_at) if isinstance(updated_at, str) and updated_at.strip() else None,
     }
 
@@ -93494,7 +93565,10 @@ def validate_handover_template(template: str | None) -> str | None:
         raise HTTPException(status_code=422, detail="Handover template cannot contain null bytes.")
     trimmed = template.strip()
     if not trimmed:
-        return None
+        raise HTTPException(
+            status_code=422,
+            detail="Handover template cannot be empty; send null to reset to default.",
+        )
     if len(trimmed) > MAX_HANDOVER_TEMPLATE_CHARS:
         raise HTTPException(
             status_code=422,
@@ -93662,8 +93736,9 @@ async def tail_session_process_log(session_id: str, path: str, lines: int = 200)
 
 async def list_sessions(summary: bool = False) -> dict[str, Any]:
     await STORE.ensure_sort_orders()
+    handover_target_ids = active_handover_and_archive_target_ids()
     sessions = [
-        public_session(session, summary=summary)
+        public_session(session, summary=summary, handover_target_ids=handover_target_ids)
         for session in sorted_sessions(list(STORE.sessions.values()))
         if not session.get("_fork_initializing")
     ]
@@ -94843,12 +94918,48 @@ async def revoke_handover_and_archive_for_target(target_session_id: str) -> bool
     return changed
 
 
+async def revoke_handover_and_archive_for_owner(owner_session_id: str) -> list[str]:
+    """Clear durable handover_and_archive authorization on outgoing routes owned by this chat."""
+    affected_targets: list[str] = []
+    async with STORE._lock:
+        owner = STORE.sessions.get(owner_session_id)
+        if not owner:
+            return []
+        routes = owner.get("provider_cross_chat_routes")
+        if not isinstance(routes, list):
+            return []
+        timestamp = now_iso()
+        updated: list[dict[str, Any]] = []
+        owner_changed = False
+        for route in routes:
+            if isinstance(route, dict) and route.get("handover_and_archive") is True:
+                target_id = str(route.get("target_session_id") or "")
+                if target_id:
+                    affected_targets.append(target_id)
+                cleaned = {
+                    key: value
+                    for key, value in route.items()
+                    if key not in {"handover_and_archive", "handover_and_archive_mode"}
+                }
+                cleaned["updated_at"] = timestamp
+                updated.append(cleaned)
+                owner_changed = True
+            else:
+                updated.append(route)
+        if owner_changed:
+            owner["provider_cross_chat_routes"] = updated
+            owner["updated_at"] = timestamp
+            await STORE.save(durable=True)
+    return list(dict.fromkeys(affected_targets))
+
+
 @app.patch("/api/sessions/{session_id}")
 async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]:
     ensure_session_not_initializing(session_id)
     patch = req.model_dump(exclude_unset=True)
     cancel_handover_and_archive = False
     revoked_handover = False
+    owner_revoked_handover_targets: list[str] = []
     if SESSION_LIFECYCLE_UPDATE_FIELDS.intersection(patch):
         async with session_lifecycle_lock(session_id):
             current = STORE.sessions.get(session_id)
@@ -94921,8 +95032,10 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
                     ) from exc
             was_archived = bool(current.get("archived"))
             sess = await STORE.update(session_id, patch) if patch else current
-            if cancel_handover_and_archive or (req.archived is False and was_archived):
+            if cancel_handover_and_archive or req.archived is True or (req.archived is False and was_archived):
                 revoked_handover = await revoke_handover_and_archive_for_target(session_id)
+            if req.archived is True:
+                owner_revoked_handover_targets = await revoke_handover_and_archive_for_owner(session_id)
             if (
                 previous_opencode_provider_id
                 and "opencode_permission_mode" in patch
@@ -95006,6 +95119,10 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
             await remember_folder(sess.get("folder"))
         # Other devices' chat lists show a chat's new place or cleared handover badge now instead of at their next list poll.
         await broadcast_session_summary(sess)
+    for target_id in owner_revoked_handover_targets:
+        target_sess = STORE.sessions.get(target_id)
+        if target_sess is not None and target_id != session_id:
+            await broadcast_session_summary(target_sess)
     return {"session": public_session(sess)}
 
 
@@ -98891,6 +99008,14 @@ async def delete_session(session_id: str) -> dict[str, Any]:
             with suppress(Exception):
                 await asyncio.to_thread(kill_terminal_session, session_id)
             async def finish_committed_delete() -> dict[str, Any]:
+                owner_session = STORE.sessions.get(session_id)
+                owner_handover_target_ids = list(dict.fromkeys(
+                    str(route.get("target_session_id") or "")
+                    for route in provider_cross_chat_routes(owner_session)
+                    if route.get("handover_and_archive") is True
+                    and str(route.get("target_session_id") or "")
+                    and not provider_cross_chat_route_id_is_revoked(owner_session, str(route.get("route_id") or ""))
+                ))
                 async with event_delivery_lock(session_id):
                     committed_deleted = await STORE.delete(session_id)
                     clear_cursor_goal_state(session_id)
@@ -98913,6 +99038,10 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                 )
                 if committed_deleted:
                     await broadcast_committed_emergency_removal(session_id)
+                    for target_id in owner_handover_target_ids:
+                        target_sess = STORE.sessions.get(target_id)
+                        if target_sess is not None:
+                            await broadcast_session_summary(target_sess)
                 committed_deleted_jobs = await JOBS.delete_for_session(
                     session_id
                 )
@@ -101491,6 +101620,10 @@ async def delete_agent_handoff_route(
                 "agent_handoff_route_deleted",
                 member,
             )
+            if member.get("handover_and_archive") is True:
+                target_sess = STORE.sessions.get(str(member.get("target_session_id") or ""))
+                if target_sess is not None:
+                    await broadcast_session_summary(target_sess)
     return {
         "ok": True,
         "deleted": deleted_route is not None,
@@ -101898,7 +102031,7 @@ async def read_provider_chat_mailbox(req: ChatMailboxReadRequest, request: Reque
             handover_notice = build_new_agent_handover_archive_notice(
                 handover_route,
                 req.source_session_id,
-                str(handover_route.get("title") or mail_chat_title(req.source_session_id)),
+                str(handover_route.get("title") or mail_chat_title(req.source_session_id) or req.source_session_id),
             )
         else:
             route_id = str(handover_route.get("route_id") or "")
@@ -102009,9 +102142,11 @@ async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Re
             if live is None or "instruction" not in set(live.get("actions") or []):
                 raise HTTPException(status_code=403, detail="agent handoff route is no longer authorized")
             target_session_id = str(live.get("target_session_id") or "")
+        target_already_archived = bool((STORE.sessions.get(target_session_id) or {}).get("archived"))
         handover_authorized_archive = (
             req.action == "archive"
             and req.route_id is not None
+            and not target_already_archived
             and live is not None
             and live.get("handover_and_archive") is True
             and capability.get("source_handover_archive_allowed") is True
@@ -102098,8 +102233,11 @@ async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Re
         # The menu's own patches; moving a chat into a folder also takes it out of the archive.
         patch = {"pin": {"pinned": True}, "unpin": {"pinned": False}, "archive": {"archived": True},
                  "unarchive": {"archived": False}, "move": {"folder": folder, "archived": False}}[req.action]
+        already_archived = req.action == "archive" and (
+            target_already_archived or bool((STORE.sessions.get(target_session_id) or {}).get("archived"))
+        )
         session = (await update_session(target_session_id, UpdateSessionRequest(**patch)))["session"]
-        if req.action == "archive" and req.route_id is not None:
+        if req.action == "archive" and req.route_id is not None and not already_archived:
             archived_title = str(session.get("title") or "Untitled chat")
             handover_flag = bool((live or {}).get("handover_and_archive") is True)
             try:

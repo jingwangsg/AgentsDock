@@ -122,7 +122,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
   const [handoverSendingTarget, setHandoverSendingTarget] = useState<string | null>(null)
   const [handoverNotice, setHandoverNotice] = useState<{ id: number; message: string } | null>(null)
   const [handoverCustomTemplate, setHandoverCustomTemplate] = useState<string | null>(null)
-  const handoverTemplateLoadRef = useRef<Promise<string | null> | null>(null)
+  const handoverTemplateLoadRef = useRef<Promise<{ ok: true; value: string | null } | { ok: false; error: string }> | null>(null)
   const handoverSendingRef = useRef(false)
   const handoverNoticeCounter = useRef(0)
   const { promptText, textPromptDialog } = useTextPrompt()
@@ -196,6 +196,34 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
     [handoverSource, sessions],
   )
 
+  const loadHandoverTemplate = useCallback((scope: ProfileScope): Promise<{ ok: true; value: string | null } | { ok: false; error: string }> => {
+    if (typeof client.handoverTemplate !== 'function') {
+      if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(null)
+      const resolved = Promise.resolve<{ ok: true; value: string | null }>({ ok: true, value: null })
+      handoverTemplateLoadRef.current = resolved
+      return resolved
+    }
+    const promise = client.handoverTemplate().then(pref => {
+      const value = pref?.template?.trim() || null
+      if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(value)
+      return { ok: true as const, value }
+    }).catch(error => {
+      const status = (error as { status?: number })?.status
+      if (status === 404 || status === 405 || status === 501) {
+        if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(null)
+        return { ok: true as const, value: null }
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      if (profileScopeIsCurrent(scope)) {
+        setHandoverCustomTemplate(null)
+        setHandoverError(`Could not load the server handover template (${message}). Try again or check your server connection.`)
+      }
+      return { ok: false as const, error: message }
+    })
+    handoverTemplateLoadRef.current = promise
+    return promise
+  }, [])
+
   const openHandoverPicker = useCallback((session: Session) => {
     if (handoverSendingRef.current || !sessionScopeIsCurrent(profileScope, session.id)) return
     dismissSearchKeyboard()
@@ -212,21 +240,8 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
     setHandoverQuery('')
     setHandoverError(null)
     setHandoverSendingTarget(null)
-    const scope = profileScope
-    if (typeof client.handoverTemplate === 'function') {
-      handoverTemplateLoadRef.current = client.handoverTemplate().then(pref => {
-        const value = pref?.template?.trim() || null
-        if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(value)
-        return value
-      }).catch(() => {
-        if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(null)
-        return null
-      })
-    } else {
-      setHandoverCustomTemplate(null)
-      handoverTemplateLoadRef.current = null
-    }
-  }, [profileScope])
+    void loadHandoverTemplate(profileScope)
+  }, [dismissSearchKeyboard, loadHandoverTemplate, profileScope])
 
   const closeHandoverPicker = useCallback(() => {
     if (handoverSendingRef.current) return
@@ -248,13 +263,23 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
     setHandoverError(null)
     state.clearError?.()
     void (async () => {
-      const activeCustomTemplate = handoverTemplateLoadRef.current
+      let templateResult = handoverTemplateLoadRef.current
         ? await handoverTemplateLoadRef.current
-        : handoverCustomTemplate
+        : { ok: true as const, value: handoverCustomTemplate }
+      if (!templateResult.ok) {
+        templateResult = await loadHandoverTemplate(scope)
+      }
       if (!profileScopeIsCurrent(scope)) {
         handoverSendingRef.current = false
         return
       }
+      if (!templateResult.ok) {
+        handoverSendingRef.current = false
+        setHandoverSendingTarget(null)
+        setHandoverError(`Could not load the server handover template (${templateResult.error}). Try again or check your server connection.`)
+        return
+      }
+      const activeCustomTemplate = templateResult.value
       let handover: { prompt: string; reference: ReturnType<typeof buildHandoverMessage>['reference'] }
       try {
         const handoverArchiveSupported = state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
@@ -296,7 +321,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
       setHandoverError(storeError || `Could not send handover message to “${target.title}”.`)
     })()
     return false
-  }, [handoverCustomTemplate, handoverSource, profileScope])
+  }, [handoverCustomTemplate, handoverSource, loadHandoverTemplate, profileScope])
 
   const selectCrossServerHandoverTarget = useCallback((server: CrossServerChats, _chat: ChatSearchTarget): boolean => {
     const serverName = server.name || server.server_identity

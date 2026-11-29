@@ -3696,7 +3696,7 @@ export function ChatMentionPalette({
             >{revoking ? t("ui.Composer.revoking_1a36f21") : t("ui.Composer.revoke_87e6d00")}</button>
           </div>
         })}
-        {maximumReferencesSelected && <div className="chat-mention-empty" role="status"><span><strong>{t('ui.composer.maximumChats', { count: MAX_CHAT_REFERENCES })}</strong><small>{t("ui.Composer.ChatMentionPalette.remove_a_chat_reference_before_selecting_a_3e5b219")}</small></span></div>}
+        {!handoverMode && maximumReferencesSelected && <div className="chat-mention-empty" role="status"><span><strong>{t('ui.composer.maximumChats', { count: MAX_CHAT_REFERENCES })}</strong><small>{t("ui.Composer.ChatMentionPalette.remove_a_chat_reference_before_selecting_a_3e5b219")}</small></span></div>}
         {!handoverMode && localSupported && remainingNewRouteCapacity === 0 && <div className="chat-mention-empty" role="status"><span><strong>{t("ui.Composer.ChatMentionPalette.route_access_limit_reached_c3ab676")}</strong><small>{t("ui.Composer.ChatMentionPalette.granted_chats_remain_available_revoke_a_ro_d9c4c32")}</small></span></div>}
         {!candidates.length && !detachedGrants.length && (handoverMode || !grantsLoading) && <div className="chat-mention-empty"><span><strong>{t("ui.Composer.ChatMentionPalette.no_matching_chats_27e7713")}</strong><small>{t("ui.Composer.ChatMentionPalette.try_a_title_folder_or_session_id_50d6f13")}</small></span></div>}
         {!handoverMode && localSupported && grantsLoading && <div className="chat-mention-grant-status"><LoaderCircle className="spin" size={13} />{" "}{t("ui.Composer.ChatMentionPalette.refreshing_granted_routes_3e0e5e6")}</div>}

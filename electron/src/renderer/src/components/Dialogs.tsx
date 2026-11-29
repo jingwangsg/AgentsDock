@@ -16,7 +16,7 @@ import { opencodeBackendAvailable, opencodeBackendUnavailableReason, chatBackend
 import { trackEvent } from '../lib/analytics'
 import { colorThemeOptions, readAppearance, readColorThemes, setAppearanceMode, setColorTheme, type AppearanceMode, type ColorThemeChoice, type ResolvedAppearance } from '../lib/appearance'
 import { t, useLanguagePreference, type LanguagePreference } from '../lib/i18n'
-import { buildHandoverMessage, canonicalizeLocalRouteHints, chatMentionTrigger, chatReferenceDisplayText, currentRouteHintReference, insertChatReference, parseStoredChatReferences, reconcileChatReferences, routeHintMentionsAvailable, supportedCrossChatActions, supportedCrossChatTargetBackends, validChatReferences, validateHandoverTemplate, type ChatMentionTrigger } from '../lib/chat-references'
+import { buildHandoverMessage, canonicalizeLocalRouteHints, chatMentionTrigger, chatReferenceDisplayText, currentRouteHintReference, insertChatReference, MAX_HANDOVER_TEMPLATE_CHARS, parseStoredChatReferences, reconcileChatReferences, routeHintMentionsAvailable, supportedCrossChatActions, supportedCrossChatTargetBackends, validChatReferences, validateHandoverTemplate, type ChatMentionTrigger } from '../lib/chat-references'
 import { atomicReferenceKeyAction } from '../lib/composer-reference-keys'
 import { atomicComposerReferenceCaret, insertTeamReference, orderedComposerReferenceSpans, parseStoredTeamReferences, reconcileTeamReferences, teamMentionTrigger, teamMessagesAvailable, teamReferenceText, validComposerReferences, validTeamReferences, type TeamMentionTrigger } from '../lib/team-references'
 import { backendLabel, formatTime, runtimeLabel } from '../lib/format'
@@ -1207,24 +1207,30 @@ export function HandoverChatDialog() {
   const [feedbackError, setFeedbackError] = useState<string | null>(null)
   const [sendingTarget, setSendingTarget] = useState<string | null>(null)
   const [customTemplate, setCustomTemplate] = useState<string | null>(null)
-  const templateLoadRef = useRef<Promise<string | null> | null>(null)
+  const templateLoadRef = useRef<Promise<{ ok: true; value: string | null } | { ok: false; error: string }> | null>(null)
   const sendingRef = useRef(false)
   const scopeKeyRef = useRef(`${activeProfileId}:${profileGeneration}`)
   scopeKeyRef.current = `${activeProfileId}:${profileGeneration}`
 
-  const loadCustomTemplate = useCallback((capturedScope: string): Promise<string | null> => {
+  const loadCustomTemplate = useCallback((capturedScope: string): Promise<{ ok: true; value: string | null } | { ok: false; error: string }> => {
     const read = window.agentsDock.preferences?.handoverTemplate
     if (typeof read !== 'function') {
       setCustomTemplate(null)
-      return Promise.resolve(null)
+      const resolved = Promise.resolve<{ ok: true; value: string | null }>({ ok: true, value: null })
+      templateLoadRef.current = resolved
+      return resolved
     }
     const promise = read().then(pref => {
       const value = pref?.template?.trim() || null
       if (scopeKeyRef.current === capturedScope) setCustomTemplate(value)
-      return value
-    }).catch(() => {
-      if (scopeKeyRef.current === capturedScope) setCustomTemplate(null)
-      return null
+      return { ok: true as const, value }
+    }).catch(error => {
+      const message = error instanceof Error ? error.message : String(error)
+      if (scopeKeyRef.current === capturedScope) {
+        setCustomTemplate(null)
+        setFeedbackError(t('ui.handover.templateLoadFailed', { error: message }))
+      }
+      return { ok: false as const, error: message }
     })
     templateLoadRef.current = promise
     return promise
@@ -1305,11 +1311,23 @@ export function HandoverChatDialog() {
     setSendingTarget(targetTitle)
     setFeedbackError(null)
     state.setError(null)
-    const activeCustomTemplate = templateLoadRef.current ? await templateLoadRef.current : customTemplate
+    let templateResult = templateLoadRef.current
+      ? await templateLoadRef.current
+      : { ok: true as const, value: customTemplate }
+    if (!templateResult.ok) {
+      templateResult = await loadCustomTemplate(capturedScope)
+    }
     if (scopeKeyRef.current !== capturedScope) {
       sendingRef.current = false
       return
     }
+    if (!templateResult.ok) {
+      sendingRef.current = false
+      setSendingTarget(null)
+      setFeedbackError(t('ui.handover.templateLoadFailed', { error: templateResult.error }))
+      return
+    }
+    const activeCustomTemplate = templateResult.value
     let handover: { prompt: string; reference: ChatReference }
     try {
       const handoverArchiveSupported = state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
@@ -1349,7 +1367,7 @@ export function HandoverChatDialog() {
     const storeError = useAppStore.getState().error
     if (storeError) useAppStore.getState().setError(null)
     setFeedbackError(storeError || t('ui.handover.failed', { target: targetTitle }))
-  }, [customTemplate, source, supportedTargetBackends])
+  }, [customTemplate, loadCustomTemplate, source, supportedTargetBackends])
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'ArrowDown' && candidates.length) {
@@ -1493,21 +1511,20 @@ export function HandoverTemplateSettings({ connected, profileId, profileGenerati
     setStatusMessage(null)
     setErrorMessage(null)
     setSaving(false)
+    setStoredTemplate(null)
+    setDraft(localeDefault)
     if (!connected) {
       setLoading(false)
       setSupported(false)
-      setStoredTemplate(null)
-      setDraft(localeDefault)
       return
     }
     const read = window.agentsDock.preferences?.handoverTemplate
     if (typeof read !== 'function') {
       setSupported(false)
       setLoading(false)
-      setStoredTemplate(null)
-      setDraft(localeDefault)
       return
     }
+    setSupported(true)
     setLoading(true)
     void read().then(pref => {
       if (request !== requestRef.current) return
@@ -1529,7 +1546,11 @@ export function HandoverTemplateSettings({ connected, profileId, profileGenerati
     if (!supported || saving) return
     const check = validateHandoverTemplate(draft)
     if (!check.ok) {
-      setErrorMessage(t('ui.handover.templateMissingChat'))
+      setErrorMessage(
+        check.reason === 'too_long'
+          ? t('ui.handover.templateTooLong', { max: MAX_HANDOVER_TEMPLATE_CHARS })
+          : t('ui.handover.templateMissingChat')
+      )
       setStatusMessage(null)
       return
     }

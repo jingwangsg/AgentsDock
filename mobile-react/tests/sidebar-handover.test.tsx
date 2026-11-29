@@ -6,6 +6,7 @@ import { AccessibilityInfo, Alert } from './component-mocks/react-native'
 import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import { Sidebar } from '../src/components/Sidebar'
 import { NewAgentSheet } from '../src/components/NewAgentSheet'
+import { HandoverTemplateSettings } from '../src/components/HandoverTemplateSettings'
 import { buildHandoverMessage, DEFAULT_HANDOVER_TEMPLATE, validateHandoverTemplate, validChatReferences } from '../src/lib/chat-references'
 import type { Health, NewAgentSettings, Session } from '../src/types'
 
@@ -79,11 +80,12 @@ test('buildHandoverMessage creates a valid structured durable-route @ reference 
   assert.deepEqual(validChatReferences(prompt, [reference], idleTarget.id), [reference])
   assert.deepEqual(validateHandoverTemplate('Take over {{chat}} ({{session_id}})'), { ok: true, value: 'Take over {{chat}} ({{session_id}})' })
   assert.deepEqual(validateHandoverTemplate('No chat token'), { ok: false, reason: 'missing_chat_placeholder' })
+  assert.deepEqual(validateHandoverTemplate(`{{chat}} ${'a'.repeat(8000)}`), { ok: false, reason: 'too_long' })
   const custom = buildHandoverMessage(
     { id: sourceChat.id, title: 'Design Notes' },
-    'from{{chat}}to s3://example-bucket/handover/{{session_id}}/',
+    'from{{chat}}to artifacts/handover/{{session_id}}/',
   )
-  assert.equal(custom.prompt, `from @Design Notes to s3://example-bucket/handover/${sourceChat.id}/`)
+  assert.equal(custom.prompt, `from @Design Notes to artifacts/handover/${sourceChat.id}/`)
   assert.deepEqual(validChatReferences(custom.prompt, [custom.reference], idleTarget.id), [custom.reference])
   assert.throws(() => buildHandoverMessage({ id: sourceChat.id, title: '@invalid' }), /beginning with @/i)
 })
@@ -92,7 +94,7 @@ test('Sidebar Handover to… works for a non-selected chat, excludes source, ref
   const sentCalls: Array<{ steer: boolean; generation: number | undefined; targetId: string | undefined; options: Record<string, unknown> | undefined }> = []
   setTestClient({
     handoverTemplate: async () => ({
-      template: 'Take over {{chat}} and copy large files to s3://example-bucket/handover/{{session_id}}/',
+      template: 'Take over {{chat}} and copy large files to artifacts/handover/{{session_id}}/',
       default_template: DEFAULT_HANDOVER_TEMPLATE,
       placeholders: ['{{chat}}', '{{session_id}}'],
       updated_at: '2026-11-30T00:00:00Z',
@@ -213,7 +215,7 @@ test('Sidebar Handover to… works for a non-selected chat, excludes source, ref
   assert.equal(sentCalls[0].targetId, idleTarget.id)
   assert.equal(sentCalls[0].options?.consumeComposer, false)
   assert.equal(sentCalls[0].options?.allowBackgroundSession, true)
-  assert.equal(sentCalls[0].options?.promptOverride, `Take over @Source Chat and copy large files to s3://example-bucket/handover/${sourceChat.id}/`)
+  assert.equal(sentCalls[0].options?.promptOverride, `Take over @Source Chat and copy large files to artifacts/handover/${sourceChat.id}/`)
   assert.deepEqual(sentCalls[0].options?.chatReferences, [{
     session_id: sourceChat.id,
     display_title_snapshot: 'Source Chat',
@@ -340,4 +342,154 @@ test('Sidebar shows Handover & archive badge and Cancel handover & archive actio
     menu.props.onPressAction({ nativeEvent: { event: 'cancel-handover-archive' } })
   })
   assert.deepEqual(updates, [{ id: markedChat.id, patch: { handover_and_archive: false } }])
+})
+
+test('HandoverTemplateSettings resets across profile switches, clears saving if switched mid-save, and distinguishes too_long validation', async () => {
+  const serverATemplate = 'Server A custom {{chat}} ({{session_id}})'
+  let resolveSaveA!: (value: unknown) => void
+  const saveAPromise = new Promise(resolve => { resolveSaveA = resolve })
+
+  setTestClient({
+    handoverTemplate: async () => ({
+      template: serverATemplate,
+      default_template: DEFAULT_HANDOVER_TEMPLATE,
+      placeholders: ['{{chat}}', '{{session_id}}'],
+      updated_at: '2026-11-30T00:00:00Z',
+    }),
+    setHandoverTemplate: () => saveAPromise as Promise<never>,
+  })
+  resetComponentStore({
+    activeProfileId: 'profile-a',
+    profileGeneration: 1,
+    switchingProfileId: null,
+    connected: true,
+    connecting: false,
+    workspaceAdopting: false,
+  })
+
+  await act(async () => {
+    tree = create(<HandoverTemplateSettings visible />)
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(findByTestID('settings-handover-template').props.value, serverATemplate)
+
+  // Too-long draft shows character limit message, not missing {{chat}} message
+  await act(async () => {
+    findByTestID('settings-handover-template').props.onChangeText(`{{chat}} ${'z'.repeat(8000)}`)
+  })
+  await act(async () => {
+    findByTestID('settings-handover-template-save').props.onPress()
+  })
+  assert.match(textContent(findByTestID('settings-handover-template-error')), /8000/)
+
+  // Start an in-flight save on Server A, then switch to Server B whose GET fails
+  await act(async () => {
+    findByTestID('settings-handover-template').props.onChangeText('Server A edited {{chat}}')
+  })
+  await act(async () => {
+    findByTestID('settings-handover-template-save').props.onPress()
+  })
+  assert.match(textContent(findByTestID('settings-handover-template-save')), /Saving/)
+
+  setTestClient({
+    handoverTemplate: async () => {
+      throw Object.assign(new Error('Server B unreachable'), { status: 503 })
+    },
+    setHandoverTemplate: async () => ({
+      template: null,
+      default_template: DEFAULT_HANDOVER_TEMPLATE,
+      placeholders: ['{{chat}}', '{{session_id}}'],
+      updated_at: null,
+    }),
+  })
+  await act(async () => {
+    useAppStore.setState({ activeProfileId: 'profile-b', profileGeneration: 2 })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+
+  // Saving state must be cleared and Server A's template must NOT leak into Server B
+  assert.match(textContent(findByTestID('settings-handover-template-save')), /Save template/)
+  assert.equal(findByTestID('settings-handover-template').props.value, DEFAULT_HANDOVER_TEMPLATE)
+  assert.match(textContent(findByTestID('settings-handover-template-error')), /Server B unreachable/)
+
+  // Late resolution of Server A's save must be ignored completely
+  await act(async () => {
+    resolveSaveA({
+      template: 'Server A edited {{chat}}',
+      default_template: DEFAULT_HANDOVER_TEMPLATE,
+      placeholders: ['{{chat}}', '{{session_id}}'],
+      updated_at: '2026-11-30T00:01:00Z',
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(findByTestID('settings-handover-template').props.value, DEFAULT_HANDOVER_TEMPLATE)
+})
+
+test('Sidebar Handover to… surfaces non-404 template load error instead of silently sending default', async () => {
+  const sentCalls: unknown[] = []
+  let readAttempts = 0
+  setTestClient({
+    handoverTemplate: async () => {
+      readAttempts += 1
+      throw Object.assign(new Error('503 template read failed'), { status: 503 })
+    },
+    crossServerChats: async () => ({ create_chats: false, servers: [] }),
+  })
+  resetComponentStore({
+    activeProfileId: 'profile-a',
+    profileGeneration: 1,
+    switchingProfileId: null,
+    serverConfigured: true,
+    serverURL: 'http://127.0.0.1:7850',
+    connected: true,
+    connecting: false,
+    workspaceAdopting: false,
+    health,
+    runtime: null,
+    sessions: [openChat, sourceChat, idleTarget],
+    selectedSessionId: openChat.id,
+    activeSessionIds: new Set(),
+    surfaces: [],
+    folderOrder: ['General'],
+    collapsedFolders: [],
+    searchResults: [],
+    clearSearch: () => {},
+    search: async () => {},
+    clearError: () => {},
+    sendPrompt: async (...args: unknown[]) => {
+      sentCalls.push(args)
+      return true
+    },
+  } as never)
+
+  await act(async () => {
+    tree = create(<Sidebar
+      profiles={[]}
+      activeProfileId="profile-a"
+      onSwitchServer={async () => true}
+      onSetupServer={() => {}}
+      onManageServers={() => {}}
+      onSettings={() => {}}
+      onTeamNetwork={() => {}}
+      onNewChat={() => {}}
+      onResumeChat={() => {}}
+      onNewChatIn={() => {}}
+      onNewSurfaceIn={() => {}}
+    />)
+  })
+
+  const sourceMenu = tree!.root.findAll(node => node.props.testID === `chat-actions-${sourceChat.id}` && typeof node.props.onPressAction === 'function')[0]
+  await act(async () => {
+    sourceMenu.props.onPressAction({ nativeEvent: { event: 'handover' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.match(textContent(findByTestID('chat-handover-error')), /503 template read failed/)
+
+  await act(async () => {
+    findByTestID(`chat-target-${idleTarget.id}`).props.onPress()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(readAttempts, 2)
+  assert.equal(sentCalls.length, 0)
+  assert.match(textContent(findByTestID('chat-handover-error')), /503 template read failed/)
 })
