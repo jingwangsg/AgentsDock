@@ -1073,6 +1073,7 @@ export interface Event {
   subagent_summary?: string | null
   subagent_started_at?: string | null
   subagent_provider_ref?: string | null
+  subagent_run_index?: number | null
   subagent_title?: string | null
   subagent_nickname?: string | null
   subagent_path?: string | null

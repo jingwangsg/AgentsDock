@@ -14,7 +14,7 @@ const wake = (patch: Partial<Event> = {}): Event => event(1, 'turn_started', {
 })
 
 describe('native quiet mailbox wake', () => {
-  it.each(['codex', 'claude'] as const)('keeps %s live work and results without a fake You input, cold and appended', backend => {
+  it.each(['codex', 'claude', 'cursor', 'gemini', 'opencode'] as const)('keeps %s live work and results without a fake You input, cold and appended', backend => {
     const records = [wake({ backend }),
       event(2, 'reasoning_summary', { backend, text: 'Checking the mailbox', phase: 'commentary' })]
     clearTimelineProjectionCache()
