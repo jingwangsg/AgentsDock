@@ -3547,7 +3547,24 @@ class ClaudeSDKSupervisor:
                 return
             if active._acknowledge(command.message):
                 self._cancel_ack_timeout()
+                if (
+                    active._pre_ack_interrupt_spared_background
+                    and self._client is not None
+                    and self._connected
+                ):
+                    try:
+                        await self._client.interrupt()
+                    except Exception:
+                        pass
                 return
+            if (
+                not _message_field(command.message, "parent_tool_use_id")
+                and (
+                    subtype == "task_notification"
+                    or _message_type(command.message) in {"assistant", "assistantmessage"}
+                )
+            ):
+                self._unowned_turn_open = True
             if (
                 active._pre_ack_interrupt_spared_background
                 and not self._unowned_turn_open

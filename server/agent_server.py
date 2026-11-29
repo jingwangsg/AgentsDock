@@ -35063,7 +35063,7 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         and event.get("backend") in (None, "", BACKEND_CURSOR)
                     ):
                         ev_provider_id = str(
-                            event.get("provider_session_id") or event.get("session_id") or ""
+                            event.get("provider_session_id") or ""
                         ).strip()
                         if ev_provider_id:
                             owned_root_parent_ids.add(ev_provider_id)
@@ -73198,10 +73198,10 @@ async def _run_cursor_process_impl(
                     )
                     oversized_result_outcome = oversized_meta.get("result_outcome")
                     # Oversized confirmation request must fail closed just like normal-sized
-                    # needsConfirmation (never omitted as finished and never auto-continued).
+                    # needsConfirmation (never omitted as finished and never auto-continued,
+                    # even when truncated by remaining_stream_bytes or EOF without a newline).
                     if (
-                        line_has_newline
-                        and provider_started
+                        provider_started
                         and oversized_meta.get("is_json")
                         and oversized_meta.get("event_type") == "tool_call"
                         and oversized_meta.get("subtype") == "completed"

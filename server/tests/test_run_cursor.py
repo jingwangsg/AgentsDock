@@ -5770,6 +5770,36 @@ time.sleep(60)
                 self.assertEqual(fin[0]["output"], agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
                 self.assertNotIn("Result omitted:", fin[0]["output"])
 
+        # 2e. Oversized needsConfirmation exceeding CURSOR_MAX_STREAM_BYTES (line_has_newline=False) STILL fails closed.
+        agent_server.CURSOR_MAX_STREAM_BYTES = 4096
+        try:
+            with self._stepped_clock():
+                self.session.pop("cursor_session_id", None)
+                events = await self._run_script(
+                    self._retried_cli({
+                        "events": [
+                            {"type": "tool_call", "subtype": "started", "call_id": "call-confirm-trunc", "session_id": "cursor-sess-test",
+                             "tool_call": {"shellToolCall": {"args": {"command": "gh pr merge"}}}},
+                            {"type": "tool_call", "subtype": "completed", "call_id": "call-confirm-trunc", "session_id": "cursor-sess-test",
+                             "tool_call": {"shellToolCall": {
+                                 "args": {"command": "gh pr merge"},
+                                 "result": {"needsConfirmation": {"message": "Approve merge", "details": "T" * 10000}},
+                             }}},
+                        ],
+                        "root": "root-confirm-trunc",
+                    }),
+                    run_id="run-oversized-needs-confirmation-truncated",
+                )
+            self.assertTrue(events[-1]["is_error"])
+            self.assertEqual(len(self._cli_starts()), 1)
+            trunc_fin = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-confirm-trunc"]
+            self.assertEqual(len(trunc_fin), 1)
+            self.assertEqual(trunc_fin[0]["exit_code"], 1)
+            self.assertIn("requires confirmation", trunc_fin[0]["output"])
+            self.assertNotIn("Result omitted:", trunc_fin[0]["output"])
+        finally:
+            agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+
     async def test_derive_cursor_interrupted_subagents_drops_subagent_completed_during_in_turn_continue(self) -> None:
         big_msg = {
             "type": "assistant",

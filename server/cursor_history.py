@@ -731,20 +731,21 @@ def subagent_progress_summary(
                     connection.close()
             except (OSError, ValueError, RecursionError, sqlite3.Error):
                 pass
-        if not verified_parent:
-            if expected_parent is None:
-                return empty
+        if expected_parent is not None:
             expected_tx = (
                 data_dir / "projects" / project_slug(real_cwd)
                 / "agent-transcripts" / expected_parent / "subagents" / f"{subagent_id}.jsonl"
             )
-            if resolved_transcript is None:
+            if resolved_transcript is not None:
+                if not safe_path(resolved_transcript, data_dir) or resolved_transcript.resolve() != expected_tx.resolve():
+                    return empty
+            elif not verified_parent:
                 if safe_path(expected_tx, data_dir) and expected_tx.is_file():
                     resolved_transcript = expected_tx
                 else:
                     return empty
-            elif not safe_path(resolved_transcript, data_dir) or resolved_transcript.resolve() != expected_tx.resolve():
-                return empty
+        elif not verified_parent:
+            return empty
         if not has_blob_steps:
             jsonl_interrupted: list[str] = []
             completed_steps = (
@@ -926,7 +927,7 @@ def _root_blob_user_query_runs(
             "SELECT data FROM blobs WHERE id = ?",
             (root_data[offset + 2:offset + 34].hex(),),
         ).fetchone()
-        if not msg_row:
+        if not msg_row or not isinstance(msg_row[0], (bytes, bytearray, str)):
             return None
         message = json.loads(msg_row[0])
         if not isinstance(message, dict) or message.get("role") != "user":
