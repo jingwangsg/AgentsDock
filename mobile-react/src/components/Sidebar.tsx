@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AccessibilityInfo, Image, Platform, Pressable, StyleSheet, View } from 'react-native'
+import { AccessibilityInfo, Image, Platform, Pressable, StyleSheet, View, useWindowDimensions } from 'react-native'
 import * as Clipboard from 'expo-clipboard'
 import DraggableFlatList, { ScaleDecorator, type DragEndParams } from 'react-native-draggable-flatlist'
 import { MenuView, type MenuAction, type MenuComponentRef } from './material/MenuView'
-import { Bell, ChevronDown, ChevronRight, FolderPlus, Globe, Network, Plus, RefreshCw, Search, Server, Settings, Terminal, GripVertical, Undo2 } from 'lucide-react-native'
+import { Bell, CheckCircle2, ChevronDown, ChevronRight, FolderPlus, Globe, Network, Plus, RefreshCw, Search, Server, Settings, Terminal, GripVertical, Undo2, X } from 'lucide-react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { client, noteUserScroll, useAppStore } from '../store/useAppStore'
 import { Alert } from '../lib/alert'
 import { radius, usePalette } from '../theme'
-import type { Backend, Session, Surface, SurfaceKind, TimelineSearchResult } from '../types'
+import type { Backend, ChatSearchTarget, CrossServerChats, Session, Surface, SurfaceKind, TimelineSearchResult } from '../types'
+import { buildHandoverMessage, routeHintMentionsAvailable, supportedCrossChatTargetBackends } from '../lib/chat-references'
 import { backendLabel, formatChatDateTime, isUnread, runtimeSummary } from '../lib/format'
 import { sidebarVisibleSessions, compareSessions, orderedSessionSections, providerSessionId, resolveSidebarDrop, sessionSection, sharesFolderOrder, sidebarFolderOrder } from '../lib/session-order'
 import { folderIsWithin, folderOrderAfterRename, folderOwnName, folderParent, folderPath, folderPathIn, folderSegments, renamedFolder, reorderFolderList } from '../lib/folders'
@@ -23,10 +24,14 @@ import { sidebarContentResult } from '../lib/sidebar-search'
 import { isWelcomeSession } from '../lib/welcome-session'
 import { Text, TextInput } from './AppText'
 import { BackendMark } from './BackendMark'
+import { ChatTargetPicker, useCrossServerTargets } from './Composer'
 import { useTextPrompt, type TextPromptOptions } from './TextPromptDialog'
 import { IconButton } from './ui'
 import { ServerProfileSelector, type ServerProfileListItem } from './ServerProfiles'
 import { TEAM_NETWORK_UI_ENABLED } from '../lib/team-network-ui'
+
+const EMPTY_HANDOVER_REFERENCES: readonly never[] = []
+const HANDOVER_NOTICE_TIMEOUT_MS = 4_500
 
 type FolderStatusKind = 'waiting' | 'running' | 'unread'
 /** Pixels a subfolder's header and rows are indented for each level below the top level. */
@@ -79,6 +84,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
 }) {
   const colors = usePalette()
   const insets = useSafeAreaInsets()
+  const { width } = useWindowDimensions()
   const needsServerSetup = useAppStore(state => isServerSetupRequired({ serverConfigured: state.serverConfigured, serverURL: state.serverURL }))
   const sessions = useAppStore(state => state.sessions)
   const selected = useAppStore(state => state.selectedSessionId)
@@ -110,6 +116,15 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
   const setCollapsedFolders = useAppStore(state => state.setCollapsedFolders)
   const [query, setQuery] = useState('')
   const [openingSearchResultId, setOpeningSearchResultId] = useState<string | null>(null)
+  const [handoverSource, setHandoverSource] = useState<Session | null>(null)
+  const [handoverQuery, setHandoverQuery] = useState('')
+  const [handoverError, setHandoverError] = useState<string | null>(null)
+  const [handoverSendingTarget, setHandoverSendingTarget] = useState<string | null>(null)
+  const [handoverNotice, setHandoverNotice] = useState<{ id: number; message: string } | null>(null)
+  const [handoverCustomTemplate, setHandoverCustomTemplate] = useState<string | null>(null)
+  const handoverTemplateLoadRef = useRef<Promise<{ ok: true; value: string | null } | { ok: false; error: string }> | null>(null)
+  const handoverSendingRef = useRef(false)
+  const handoverNoticeCounter = useRef(0)
   const { promptText, textPromptDialog } = useTextPrompt()
   const waitingSessionCount = useMemo(() => sessions.filter(sessionNeedsProviderInteraction).length, [sessions])
   const profileScope = useMemo<ProfileScope>(() => ({ activeProfileId, profileGeneration }), [activeProfileId, profileGeneration])
@@ -158,7 +173,161 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
   useEffect(() => {
     openingSearchResult.current = false
     setOpeningSearchResultId(null)
+    handoverSendingRef.current = false
+    setHandoverSource(null)
+    setHandoverQuery('')
+    setHandoverError(null)
+    setHandoverSendingTarget(null)
+    setHandoverNotice(null)
+    setHandoverCustomTemplate(null)
+    handoverTemplateLoadRef.current = null
   }, [profileScope])
+
+  useEffect(() => {
+    if (!handoverNotice) return
+    const timer = setTimeout(() => setHandoverNotice(current => current?.id === handoverNotice.id ? null : current), HANDOVER_NOTICE_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [handoverNotice])
+
+  const supportedHandoverBackends = useMemo(() => supportedCrossChatTargetBackends(health), [health])
+  const crossServerTargets = useCrossServerTargets(Boolean(handoverSource), handoverSource?.id ?? '', null, false)
+  const liveHandoverSource = useMemo(
+    () => handoverSource ? sessions.find(session => session.id === handoverSource.id) ?? handoverSource : null,
+    [handoverSource, sessions],
+  )
+
+  const loadHandoverTemplate = useCallback((scope: ProfileScope): Promise<{ ok: true; value: string | null } | { ok: false; error: string }> => {
+    if (typeof client.handoverTemplate !== 'function') {
+      if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(null)
+      const resolved = Promise.resolve<{ ok: true; value: string | null }>({ ok: true, value: null })
+      handoverTemplateLoadRef.current = resolved
+      return resolved
+    }
+    const promise = client.handoverTemplate().then(pref => {
+      const value = pref?.template?.trim() || null
+      if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(value)
+      return { ok: true as const, value }
+    }).catch(error => {
+      const status = (error as { status?: number })?.status
+      if (status === 404 || status === 405 || status === 501) {
+        if (profileScopeIsCurrent(scope)) setHandoverCustomTemplate(null)
+        return { ok: true as const, value: null }
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      if (profileScopeIsCurrent(scope)) {
+        setHandoverCustomTemplate(null)
+        setHandoverError(`Could not load the server handover template (${message}). Try again or check your server connection.`)
+      }
+      return { ok: false as const, error: message }
+    })
+    handoverTemplateLoadRef.current = promise
+    return promise
+  }, [])
+
+  const openHandoverPicker = useCallback((session: Session) => {
+    if (handoverSendingRef.current || !sessionScopeIsCurrent(profileScope, session.id)) return
+    dismissSearchKeyboard()
+    if (!routeHintMentionsAvailable(useAppStore.getState().health)) {
+      Alert.alert('Handover unavailable', 'Handover requires AgentsServer v7 in default-deny mode. Update AgentsServer and try again.')
+      return
+    }
+    const targetBackends = supportedCrossChatTargetBackends(useAppStore.getState().health)
+    if (!targetBackends.includes(session.backend)) {
+      Alert.alert('Handover unavailable', 'This chat cannot be handed over on the active server.')
+      return
+    }
+    setHandoverSource(session)
+    setHandoverQuery('')
+    setHandoverError(null)
+    setHandoverSendingTarget(null)
+    void loadHandoverTemplate(profileScope)
+  }, [dismissSearchKeyboard, loadHandoverTemplate, profileScope])
+
+  const closeHandoverPicker = useCallback(() => {
+    if (handoverSendingRef.current) return
+    setHandoverSource(null)
+    setHandoverError(null)
+  }, [])
+
+  const selectHandoverTarget = useCallback((target: Session): boolean => {
+    if (handoverSendingRef.current || !handoverSource) return false
+    const scope = profileScope
+    const state = useAppStore.getState()
+    const currentSource = state.sessions.find(session => session.id === handoverSource.id)
+    if (!currentSource || currentSource.archived) {
+      setHandoverError('This chat cannot be handed over right now.')
+      return false
+    }
+    handoverSendingRef.current = true
+    setHandoverSendingTarget(target.title)
+    setHandoverError(null)
+    state.clearError?.()
+    void (async () => {
+      let templateResult = handoverTemplateLoadRef.current
+        ? await handoverTemplateLoadRef.current
+        : { ok: true as const, value: handoverCustomTemplate }
+      if (!templateResult.ok) {
+        templateResult = await loadHandoverTemplate(scope)
+      }
+      if (!profileScopeIsCurrent(scope)) {
+        handoverSendingRef.current = false
+        return
+      }
+      if (!templateResult.ok) {
+        handoverSendingRef.current = false
+        setHandoverSendingTarget(null)
+        setHandoverError(`Could not load the server handover template (${templateResult.error}). Try again or check your server connection.`)
+        return
+      }
+      const activeCustomTemplate = templateResult.value
+      let handover: { prompt: string; reference: ReturnType<typeof buildHandoverMessage>['reference'] }
+      try {
+        const handoverArchiveSupported = state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
+        handover = buildHandoverMessage(
+          currentSource,
+          activeCustomTemplate || undefined,
+          { handoverArchive: handoverArchiveSupported },
+        )
+      } catch (error) {
+        handoverSendingRef.current = false
+        setHandoverSendingTarget(null)
+        setHandoverError(error instanceof Error ? error.message : String(error))
+        return
+      }
+      let acceptedQueued = false
+      const accepted = await state.sendPrompt(false, scope.profileGeneration, target.id, {
+        promptOverride: handover.prompt,
+        consumeComposer: false,
+        allowBackgroundSession: true,
+        chatReferences: [handover.reference],
+        onAccepted: ({ queued }) => { acceptedQueued = queued },
+      })
+      handoverSendingRef.current = false
+      if (!profileScopeIsCurrent(scope)) return
+      setHandoverSendingTarget(null)
+      if (accepted) {
+        const message = acceptedQueued
+          ? `Handover message queued for “${target.title}”.`
+          : `Handover message sent to “${target.title}”.`
+        handoverNoticeCounter.current += 1
+        setHandoverSource(null)
+        setHandoverError(null)
+        setHandoverNotice({ id: handoverNoticeCounter.current, message })
+        AccessibilityInfo.announceForAccessibility(message)
+        return
+      }
+      const storeError = useAppStore.getState().error
+      if (storeError) useAppStore.getState().clearError?.()
+      setHandoverError(storeError || `Could not send handover message to “${target.title}”.`)
+    })()
+    return false
+  }, [handoverCustomTemplate, handoverSource, loadHandoverTemplate, profileScope])
+
+  const selectCrossServerHandoverTarget = useCallback((server: CrossServerChats, _chat: ChatSearchTarget): boolean => {
+    const serverName = server.name || server.server_identity
+    setHandoverError(`Handover to a chat on another server (“${serverName}”) is not supported yet. Choose a chat on this server so it can receive the handover and archive the source chat.`)
+    return false
+  }, [])
 
   const retrySearch = useCallback(() => {
     const clean = serverSearchQuery(query)
@@ -529,6 +698,11 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
           style={({ pressed }) => [styles.searchRetry, { borderColor: colors.red, opacity: pressed ? 0.6 : 1 }]}
         ><Text style={[styles.searchRetryText, { color: colors.red }]}>Retry</Text></Pressable>
       </View> : null}
+      {handoverNotice ? <View testID="sidebar-handover-notice" accessibilityRole="alert" style={[styles.handoverNotice, { backgroundColor: colors.raised, borderColor: colors.border }]}>
+        <CheckCircle2 size={15} color={colors.green} />
+        <Text style={[styles.handoverNoticeText, { color: colors.text }]}>{handoverNotice.message}</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel="Dismiss handover notice" onPress={() => setHandoverNotice(null)} hitSlop={8}><X size={14} color={colors.muted} /></Pressable>
+      </View> : null}
       <DraggableFlatList
         pointerEvents={workspaceAdopting ? 'none' : 'auto'}
         data={listData}
@@ -603,6 +777,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
             canMoveDown={Boolean(nextId)}
             onMoveUp={() => { if (previousId && sessionScopeIsCurrent(profileScope, item.session.id)) void reorder(item.session.id, previousId, 'before', profileScope.profileGeneration) }}
             onMoveDown={() => { if (nextId && sessionScopeIsCurrent(profileScope, item.session.id)) void reorder(item.session.id, nextId, 'after', profileScope.profileGeneration) }}
+            onHandover={() => openHandoverPicker(item.session)}
             onDismissKeyboard={dismissSearchKeyboard}
             onLift={openMenu => lift(openMenu, drag)}
             onDragStart={drag}
@@ -625,6 +800,29 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
         <Text style={{ color: colors.muted, fontSize: 10 }}>{active.size} active</Text>
       </View>
       {textPromptDialog}
+      <ChatTargetPicker
+        visible={Boolean(handoverSource)}
+        mode="handover"
+        sourceTitle={liveHandoverSource?.title || handoverSource?.title || ''}
+        errorNotice={handoverError}
+        sendingTarget={handoverSendingTarget}
+        crossServer={crossServerTargets}
+        width={width}
+        query={handoverQuery}
+        sourceSessionId={handoverSource?.id ?? ''}
+        supportedTargetBackends={supportedHandoverBackends}
+        references={EMPTY_HANDOVER_REFERENCES}
+        requestReplySupported={false}
+        referenceLimitReached={false}
+        newAgentSupported={false}
+        onQueryChange={value => { setHandoverQuery(value); setHandoverError(null) }}
+        onTeamNetwork={() => {}}
+        onSelect={selectHandoverTarget}
+        onSelectCrossServer={selectCrossServerHandoverTarget}
+        onCreateNewAgent={() => false}
+        onClose={closeHandoverPicker}
+        onDidDismiss={() => {}}
+      />
     </View>
   )
 }
@@ -721,7 +919,7 @@ function FolderHeader({ item, status, profileScope, collapsed, backends, geminiE
   return <View style={styles.folderHeaderShell}>{header}<MenuView ref={menu} testID={`folder-actions-${item.folder}`} title={item.title} actions={actions} onPressAction={event => runAction(event.nativeEvent.event)} style={styles.menuAnchor}><View style={styles.menuAnchorContent} /></MenuView></View>
 }
 
-function SessionRow({ session, profileScope, selected, running, searchSnippet, opening, folders, canMoveUp, canMoveDown, onMoveUp, onMoveDown, onDismissKeyboard, onLift, onDragStart, onPress, promptText }: {
+function SessionRow({ session, profileScope, selected, running, searchSnippet, opening, folders, canMoveUp, canMoveDown, onMoveUp, onMoveDown, onHandover, onDismissKeyboard, onLift, onDragStart, onPress, promptText }: {
   session: Session
   profileScope: ProfileScope
   selected: boolean
@@ -733,6 +931,7 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
   canMoveDown: boolean
   onMoveUp: () => void
   onMoveDown: () => void
+  onHandover: () => void
   onDragStart: () => void
   onDismissKeyboard: () => void
   onLift: (openMenu: () => void) => void
@@ -815,6 +1014,8 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
         if (sessionScopeIsCurrent(scope, session.id)) Alert.alert('Could not copy session ID', cause instanceof Error ? cause.message : String(cause))
       }
     })()
+    else if (id === 'handover') onHandover()
+    else if (id === 'cancel-handover-archive') void update(session.id, { handover_and_archive: false }, profileScope.profileGeneration)
     else if (id === 'fork') void fork(session.id, profileScope.profileGeneration)
     else if (id === 'reload-history') confirmReloadHistory()
     else if (id === 'move-up') onMoveUp()
@@ -834,6 +1035,8 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
     { id: 'rename', title: 'Rename Chat', image: 'pencil' },
     { id: 'copy-session-id', title: 'Copy Session ID', image: 'doc.on.doc' },
     { id: 'primary-actions', title: '', displayInline: true, subactions: [
+      ...(!session.archived ? [{ id: 'handover', title: 'Handover to…', image: 'arrowshape.turn.up.right' } satisfies MenuAction] : []),
+      ...(!session.archived && session.handover_and_archive ? [{ id: 'cancel-handover-archive', title: 'Cancel handover & archive', image: 'archivebox' } satisfies MenuAction] : []),
       { id: 'fork', title: 'Fork Chat', image: 'arrow.triangle.branch' } satisfies MenuAction,
       ...(reloadable ? [{ id: 'reload-history', title: 'Reload History…', image: 'clock.arrow.circlepath' } satisfies MenuAction] : []),
       { id: 'move-up', title: 'Move Up', image: 'arrow.up', attributes: { disabled: !canMoveUp } },
@@ -868,7 +1071,14 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
       {selected ? <View pointerEvents="none" style={[styles.selectedIndicator, { backgroundColor: colors.blue }]} /> : null}
       <View style={styles.backendStatus}>{welcome ? <Image source={require('../../assets/icon.png')} resizeMode="contain" style={{ width: 22, height: 22, borderRadius: 5 }} /> : <BackendMark backend={session.backend} size={22} />}</View>
       <View style={styles.sessionText}>
-        <Text style={[styles.sessionTitle, { color: colors.text }]} numberOfLines={1}>{session.title}</Text>
+        <View style={styles.sessionTitleRow}>
+          <Text style={[styles.sessionTitle, { color: colors.text, flexShrink: 1 }]} numberOfLines={1}>{session.title}</Text>
+          {!session.archived && session.handover_and_archive ? (
+            <View testID={`chat-handover-badge-${session.id}`} style={[styles.handoverBadge, { backgroundColor: colors.raised, borderColor: colors.border }]}>
+              <Text style={[styles.handoverBadgeText, { color: colors.blue }]}>Handover & archive</Text>
+            </View>
+          ) : null}
+        </View>
         <View style={styles.sessionMetaRow}>
           <Text style={[styles.sessionMeta, { color: unread ? colors.blue : colors.muted }]} numberOfLines={1}>
             {welcome ? 'Local setup guide' : (searchSnippet || (waiting ? `${runtimeSummary(session, runtime)} · waiting for you` : running ? `${runtimeSummary(session, runtime)} · running` : unread ? `${runtimeSummary(session, runtime)} · new` : runtimeSummary(session, runtime)))}
@@ -982,6 +1192,11 @@ const styles = StyleSheet.create({
   searchErrorText: { flex: 1, fontSize: 11.5, fontWeight: '600' },
   searchRetry: { minWidth: 64, minHeight: 44, paddingHorizontal: 10, borderWidth: StyleSheet.hairlineWidth, borderRadius: 7, alignItems: 'center', justifyContent: 'center' },
   searchRetryText: { fontSize: 11.5, fontWeight: '800' },
+  handoverNotice: { minHeight: 38, marginHorizontal: 10, marginBottom: 8, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  handoverNoticeText: { flex: 1, fontSize: 12, fontWeight: '600' },
+  sessionTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  handoverBadge: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: StyleSheet.hairlineWidth },
+  handoverBadgeText: { fontSize: 10, fontWeight: '700' },
   listContainer: { flex: 1 },
   list: { paddingHorizontal: 6, paddingBottom: 24 },
   folderHeaderShell: { minHeight: 44, flexDirection: 'row', alignItems: 'stretch' },

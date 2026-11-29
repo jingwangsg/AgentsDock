@@ -1,5 +1,5 @@
 import type { ProviderUsageScope, ProviderUsageSnapshot, UsageBackend } from './provider-usage'
-import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, RuntimeCliUpdate, ServerRunningChats, Surface, UpdateSurfaceInput } from './types'
+import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, HandoverTemplatePreference, RuntimeCliUpdate, ServerRunningChats, Surface, UpdateSurfaceInput } from './types'
 import type { CanvasHostTheme } from './canvas'
 import type { ChatOutputsSummary } from './chat-outputs'
 import type { OpenInZedRequest } from './ssh-host-alias'
@@ -731,6 +731,8 @@ export interface AgentsDockAPI {
     set<T>(key: string, value: T): Promise<void>
     getScoped<T>(scope: WorkspaceProfileScope, key: string, fallback: T): Promise<T>
     setScoped<T>(scope: WorkspaceProfileScope, key: string, value: T): Promise<void>
+    handoverTemplate(): Promise<HandoverTemplatePreference>
+    setHandoverTemplate(template: string | null): Promise<HandoverTemplatePreference>
   }
   native: {
     // True only when AGENTSDOCK_DISABLE_ANALYTICS=1 is set in the process

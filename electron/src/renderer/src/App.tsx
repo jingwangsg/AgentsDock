@@ -12,7 +12,7 @@ import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent
 } from 'react'
-import { LoaderCircle, RotateCcw, Siren, X } from 'lucide-react'
+import { CheckCircle2, LoaderCircle, RotateCcw, Siren, X } from 'lucide-react'
 import type { AppUpdateStatus, FileSaveProgress } from '@shared/types'
 import { normalizeSecurePeerJoinTarget } from '@shared/secure-peer'
 import { openInZedInput } from '@shared/ssh-host-alias'
@@ -985,6 +985,7 @@ export function App() {
           <button type="button" disabled={retryingStorage} onClick={() => { void retryStorage() }}>{t('storage.retrySaving')}</button>
         </div>}
         <UpdateNotice />
+        <StatusNotice />
         <FileSaveNotices />
       </div>
       <Dialogs key={`dialogs:${activeRenderKey}`} />
@@ -1178,4 +1179,46 @@ function FileSaveNotices() {
   return Object.values(saves).map(save => <div key={save.saveId} className="update-toast file-save-notice"><span>{save.total
     ? t('fileDownload.progress', { name: save.name, written: formatBytes(save.written), total: formatBytes(save.total), percent: Math.floor(save.written / save.total * 100) })
     : t('fileDownload.progressWithoutTotal', { name: save.name, written: formatBytes(save.written) })}</span></div>)
+}
+
+const STATUS_NOTICE_TIMEOUT_MS = 4_500
+
+function StatusNotice() {
+  useLocale()
+  const activeProfileId = useAppStore(state => state.activeProfileId)
+  const profileGeneration = useAppStore(state => state.profileGeneration)
+  const [notice, setNotice] = useState<{ id: number; message: string } | null>(null)
+  const counterRef = useRef(0)
+
+  useEffect(() => {
+    const show = (event: Event) => {
+      const message = (event as CustomEvent<{ message?: string }>).detail?.message?.trim()
+      if (!message) return
+      counterRef.current += 1
+      setNotice({ id: counterRef.current, message })
+    }
+    window.addEventListener('agentsdock:status-notice', show)
+    return () => window.removeEventListener('agentsdock:status-notice', show)
+  }, [])
+
+  useEffect(() => { setNotice(null) }, [activeProfileId, profileGeneration])
+
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(current => current?.id === notice.id ? null : current), STATUS_NOTICE_TIMEOUT_MS)
+    return () => window.clearTimeout(timer)
+  }, [notice])
+
+  if (!notice) return null
+  return <aside className="update-toast status-notice-toast" role="status" aria-live="polite">
+    <CheckCircle2 size={16} aria-hidden="true" />
+    <div><span>{notice.message}</span></div>
+    <button
+      type="button"
+      className="icon-button"
+      aria-label={t('ui.handover.dismissNotice')}
+      title={t('ui.handover.dismissNotice')}
+      onClick={() => setNotice(null)}
+    ><X size={14} /></button>
+  </aside>
 }

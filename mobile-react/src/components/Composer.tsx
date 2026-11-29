@@ -1028,9 +1028,16 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
           source_text_end: newAgentReference.source_text_end,
           action: 'route' as const,
         }
+        const handoverArchiveSupported = useAppStore.getState().health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
         newAgentReplacement = otherServer
           ? { ...createdReference, target_kind: 'cross_server' as const, target_server_identity: settings.server_identity! }
-          : { ...createdReference, grant_intent: true as const }
+          : {
+              ...createdReference,
+              grant_intent: true as const,
+              ...(settings.handover_and_archive === true && handoverArchiveSupported
+                ? { handover_archive: true as const, handover_archive_mode: 'new_agent' as const }
+                : {}),
+            }
         outgoingReferences = outgoingReferences.map(reference => reference === newAgentReference ? newAgentReplacement! : reference)
         // Recorded before the connection check: the chat exists now, so a retry pairs or
         // grants it instead of creating a second one.
@@ -1553,6 +1560,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
         folder={sourceSession.folder?.trim() || 'General'}
         defaultCwd={health?.default_cwd?.trim() || ''}
         runtime={runtime}
+        handoverArchiveSupported={health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true}
         onCancel={() => {
           // Like a cancelled picker: focus and caret return to the composer once the sheet is gone.
           restoreInputAfterPickerRef.current = true
@@ -1727,7 +1735,7 @@ function ChatReferenceShelf({ sessionId, references, referenceSupported, onChang
  * The hub's chat list as the @ picker and the new-agent sheet show it, read from the hub each time `open`
  * turns true. `pasted` is a paste waiting for the list; each paste is a new object and starts a new read.
  */
-export function useCrossServerTargets(open: boolean, sourceSessionId: string, pasted: object | null): CrossServerTargets | null {
+export function useCrossServerTargets(open: boolean, sourceSessionId: string, pasted: object | null, requireSelected = true): CrossServerTargets | null {
   const profileId = useAppStore(state => state.activeProfileId)
   const generation = useAppStore(state => state.profileGeneration)
   const connected = useAppStore(state => state.connected && !state.connecting && !state.switchingProfileId && !state.workspaceAdopting)
@@ -1746,11 +1754,14 @@ export function useCrossServerTargets(open: boolean, sourceSessionId: string, pa
       .then(snapshot => {
         // Outside the picker guard: these titles name chats everywhere, not just here.
         useAppStore.getState().rememberRemoteChatTitles(snapshot.servers)
-        if (current && remoteComposerScopeIsCurrent(profileId, generation, sourceSessionId)) setCrossServerSnapshot({ key: crossServerKey, servers: snapshot.servers, createChats: snapshot.create_chats === true })
+        const scopeCurrent = requireSelected
+          ? remoteComposerScopeIsCurrent(profileId, generation, sourceSessionId)
+          : sidebarTargetScopeIsCurrent(profileId, generation, sourceSessionId)
+        if (current && scopeCurrent) setCrossServerSnapshot({ key: crossServerKey, servers: snapshot.servers, createChats: snapshot.create_chats === true })
       })
       .catch(() => undefined)
     return () => { current = false }
-  }, [open, pasted, sourceSessionId, profileId, generation, connected, validationRevision, crossServerKey, crossServerMailAvailable])
+  }, [open, pasted, sourceSessionId, profileId, generation, connected, validationRevision, crossServerKey, crossServerMailAvailable, requireSelected])
   return useMemo<CrossServerTargets | null>(() => {
     if (!crossServerMailAvailable || crossServerSnapshot?.key !== crossServerKey) return null
     const local = crossServerSnapshot.servers.find(server => server.server_identity === serverIdentity)
@@ -1759,8 +1770,12 @@ export function useCrossServerTargets(open: boolean, sourceSessionId: string, pa
   }, [crossServerKey, crossServerMailAvailable, crossServerSnapshot, serverIdentity])
 }
 
-export function ChatTargetPicker({ visible, crossServer, width, query, sourceSessionId, supportedTargetBackends, references, requestReplySupported, referenceLimitReached, newAgentSupported, onQueryChange, onTeamNetwork, onSelect, onSelectCrossServer, onCreateNewAgent, onClose, onDidDismiss }: {
+export function ChatTargetPicker({ visible, mode = 'mention', sourceTitle, errorNotice, sendingTarget, crossServer, width, query, sourceSessionId, supportedTargetBackends, references, requestReplySupported, referenceLimitReached, newAgentSupported, onQueryChange, onTeamNetwork, onSelect, onSelectCrossServer, onCreateNewAgent, onClose, onDidDismiss }: {
   visible: boolean
+  mode?: 'mention' | 'handover'
+  sourceTitle?: string
+  errorNotice?: string | null
+  sendingTarget?: string | null
   /** The hub's list from useCrossServerTargets: null until it answers, or when this server cannot pair. */
   crossServer: CrossServerTargets | null
   width: number
@@ -1781,26 +1796,27 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
 }) {
   const colors = usePalette()
   const tablet = width >= 720
+  const handoverMode = mode === 'handover'
   const searchInputRef = useRef<TextInput>(null)
-  const routeSnapshot = useAppStore(state => visible ? state.agentRoutesBySession?.[sourceSessionId] : undefined)
+  const routeSnapshot = useAppStore(state => visible && !handoverMode ? state.agentRoutesBySession?.[sourceSessionId] : undefined)
   const routes = routeSnapshot?.routes ?? EMPTY_ROUTES
-  const loading = useAppStore(state => visible && (state.agentRouteLoadingSessionIds?.has(sourceSessionId) ?? false))
-  const error = useAppStore(state => visible ? state.agentRouteErrorsBySession?.[sourceSessionId] : undefined)
-  const revoking = useAppStore(state => visible ? state.revokingAgentRouteIds ?? EMPTY_ROUTE_IDS : EMPTY_ROUTE_IDS)
+  const loading = useAppStore(state => visible && !handoverMode && (state.agentRouteLoadingSessionIds?.has(sourceSessionId) ?? false))
+  const error = useAppStore(state => visible && !handoverMode ? state.agentRouteErrorsBySession?.[sourceSessionId] : undefined)
+  const revoking = useAppStore(state => visible && !handoverMode ? state.revokingAgentRouteIds ?? EMPTY_ROUTE_IDS : EMPTY_ROUTE_IDS)
   const profileId = useAppStore(state => state.activeProfileId)
   const generation = useAppStore(state => state.profileGeneration)
   const connected = useAppStore(state => state.connected && !state.connecting && !state.switchingProfileId && !state.workspaceAdopting)
   const revokedInFlight = useRef(new Map<string, symbol>())
   const selected = useRef(false)
   const validationRevision = client.validationRevision
-  const actionScopeKey = useAppStore(state => composerActionScopeKey(state, sourceSessionId))
+  const actionScopeKey = useAppStore(state => handoverMode ? sidebarTargetActionScopeKey(state, sourceSessionId) : composerActionScopeKey(state, sourceSessionId))
   useEffect(() => {
     selected.current = false
     revokedInFlight.current.clear()
-    if (visible && connected && client.isValidated) void useAppStore.getState().refreshAgentRoutes(sourceSessionId, generation)
+    if (visible && !handoverMode && connected && client.isValidated) void useAppStore.getState().refreshAgentRoutes(sourceSessionId, generation)
     return () => { revokedInFlight.current.clear() }
-  }, [visible, sourceSessionId, profileId, generation, connected, validationRevision, actionScopeKey])
-  const grantByTarget = useMemo(() => new Map(routes.map(route => [route.target_session_id, route])), [routes])
+  }, [visible, handoverMode, sourceSessionId, profileId, generation, connected, validationRevision, actionScopeKey])
+  const grantByTarget = useMemo(() => new Map(handoverMode ? [] : routes.map(route => [route.target_session_id, route])), [handoverMode, routes])
   const revoke = async (route: AgentCrossChatRoute) => {
     if (revokedInFlight.current.has(route.route_id) || !remoteComposerScopeIsCurrent(profileId, generation, sourceSessionId) || composerActionScopeKey(useAppStore.getState(), sourceSessionId) !== actionScopeKey) return
     const token = Symbol()
@@ -1824,7 +1840,7 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
   const activeSessionIds = useAppStore.getState().activeSessionIds
   const queuedCount = (targetId: string) => useAppStore.getState().snapshots[targetId]?.queuedTurns.filter(isUserQueuedTurn).length ?? 0
   const needle = query.trim().toLocaleLowerCase()
-  const detachedGrants = routes.filter(route => !targets.some(target => target.kind === 'local' && target.id === route.target_session_id)
+  const detachedGrants = handoverMode ? EMPTY_ROUTES : routes.filter(route => !targets.some(target => target.kind === 'local' && target.id === route.target_session_id)
     && (!needle || [route.alias, route.target.title, route.target_session_id].some(value => value?.toLocaleLowerCase().includes(needle))))
   const routeRevokeButton = (route: AgentCrossChatRoute) => {
     const busy = revoking.has(`${sourceSessionId}:${route.route_id}`)
@@ -1844,8 +1860,8 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
       <View style={[styles.targetPickerPanel, tablet && styles.targetPickerPanelTablet]}>
         <View style={[styles.targetPickerHeader, { borderColor: colors.border }]}>
           <View style={styles.targetPickerHeading}>
-            <Text style={[styles.targetPickerTitle, { color: colors.text }]}>Reference another chat</Text>
-            <Text style={[styles.targetPickerSubtitle, { color: colors.muted }]}>Choose a chat. New access is granted when you send.</Text>
+            <Text style={[styles.targetPickerTitle, { color: colors.text }]}>{handoverMode ? `Handover “${sourceTitle || sourceSessionId}” to…` : 'Reference another chat'}</Text>
+            <Text style={[styles.targetPickerSubtitle, { color: colors.muted }]}>{handoverMode ? 'Choose a chat. Idle chats start immediately; running chats queue it.' : 'Choose a chat. New access is granted when you send.'}</Text>
           </View>
           <SheetCloseButton onPress={onClose} label="Close chat picker" testID="chat-target-picker-close" />
         </View>
@@ -1857,6 +1873,7 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
             accessibilityLabel="Search target chats"
             value={query}
             onChangeText={onQueryChange}
+            editable={!sendingTarget}
             returnKeyType="search"
             submitBehavior="blurAndSubmit"
             onSubmitEditing={dismissAppKeyboard}
@@ -1865,10 +1882,12 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
             style={[styles.targetSearchInput, { color: colors.text }]}
           />
         </View>
-        {referenceLimitReached ? <View accessibilityRole="alert" testID="chat-target-reference-limit" style={[styles.referenceWarning, styles.targetLimitWarning]}><AlertCircle size={14} color={colors.red} /><Text style={[styles.referenceWarningText, { color: colors.red }]}>Maximum {MAX_CHAT_REFERENCES} chat references reached. Remove one before adding another.</Text></View> : null}
+        {sendingTarget ? <View testID="chat-handover-sending" style={styles.routeNotice}><ActivityIndicator size="small" color={colors.blue} /><Text style={{ color: colors.muted }}>Sending handover to “{sendingTarget}”…</Text></View> : null}
+        {errorNotice ? <View accessibilityRole="alert" testID="chat-handover-error" style={[styles.referenceWarning, styles.targetLimitWarning]}><AlertCircle size={14} color={colors.red} /><Text style={[styles.referenceWarningText, { color: colors.red }]}>{errorNotice}</Text></View> : null}
+        {!handoverMode && referenceLimitReached ? <View accessibilityRole="alert" testID="chat-target-reference-limit" style={[styles.referenceWarning, styles.targetLimitWarning]}><AlertCircle size={14} color={colors.red} /><Text style={[styles.referenceWarningText, { color: colors.red }]}>Maximum {MAX_CHAT_REFERENCES} chat references reached. Remove one before adding another.</Text></View> : null}
         {loading ? <View testID="chat-routes-loading" style={styles.routeNotice}><ActivityIndicator size="small" color={colors.blue} /><Text style={{ color: colors.muted }}>Refreshing granted access…</Text></View> : null}
         {error ? <View testID="chat-routes-error" accessibilityRole="alert" style={styles.routeNotice}><Text style={{ color: colors.red, flex: 1 }}>{error}</Text><Pressable testID="chat-routes-retry" accessibilityRole="button" accessibilityLabel="Retry loading granted chat access" disabled={!connected || loading} onPress={() => { if (remoteComposerScopeIsCurrent(profileId, generation, sourceSessionId)) void useAppStore.getState().refreshAgentRoutes(sourceSessionId, generation) }} style={styles.routeRevoke}><Text style={{ color: colors.blue }}>Retry</Text></Pressable></View> : null}
-        {TEAM_NETWORK_UI_ENABLED ? <Pressable testID="chat-target-team-network" accessibilityRole="button" accessibilityLabel="Reference a server inbox with @@" onPress={onTeamNetwork} style={[styles.targetRow, { marginHorizontal: 16, backgroundColor: colors.surface, borderColor: colors.border }]}><Mail size={20} color={colors.blue} /><Text style={{ color: colors.blue }}>Servers (@@) · Team Network inbox</Text></Pressable> : null}
+        {!handoverMode && TEAM_NETWORK_UI_ENABLED ? <Pressable testID="chat-target-team-network" accessibilityRole="button" accessibilityLabel="Reference a server inbox with @@" onPress={onTeamNetwork} style={[styles.targetRow, { marginHorizontal: 16, backgroundColor: colors.surface, borderColor: colors.border }]}><Mail size={20} color={colors.blue} /><Text style={{ color: colors.blue }}>Servers (@@) · Team Network inbox</Text></Pressable> : null}
         <FlatList
           testID="chat-target-list"
           data={targets}
@@ -1878,14 +1897,17 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
           onScrollBeginDrag={dismissAppKeyboard}
           contentContainerStyle={[styles.targetList, !targets.length && styles.targetListEmpty]}
           ListEmptyComponent={<View style={styles.targetEmpty}><MessageSquareShare size={28} color={colors.muted} /><Text style={[styles.targetEmptyTitle, { color: colors.text }]}>No matching chats</Text><Text style={[styles.targetEmptyBody, { color: colors.muted }]}>Try another title, folder, backend, or chat ID.</Text></View>}
-          ListFooterComponent={<View style={{ gap: 8 }}>
+          ListFooterComponent={handoverMode ? null : <View style={{ gap: 8 }}>
             {detachedGrants.map(route => <View key={route.route_id} testID={`chat-detached-route-${route.route_id}`} style={[styles.targetRow, { borderColor: colors.border, backgroundColor: colors.surface }]}><View style={styles.targetIdentity}><Text style={[styles.targetTitle, { color: colors.text }]}>{route.target.title || route.alias || 'Unavailable chat'}</Text><Text style={[styles.targetMeta, { color: colors.muted }]}>Granted · {routeActionLabel(route)} · {route.target.available ? 'Available' : 'Target unavailable'}</Text></View>{routeRevokeButton(route)}</View>)}
             {routeSnapshot && routeCapacityReached(routes, routeSnapshot.max_routes, references) ? <Text testID="chat-route-capacity" style={{ color: colors.orange, fontSize: 12 }}>Route access limit reached. Granted chats remain available; revoke one to grant another.</Text> : null}
             {routes.length ? <Text style={{ color: colors.muted, fontSize: 12 }}>Revoke removes this chat’s granted cross-chat access. Removing a draft reference does not revoke access.</Text> : null}
           </View>}
           renderItem={({ item: candidate }) => {
             const select = (disabled: boolean, choose: () => boolean) => {
-              if (selected.current || disabled || !remoteComposerScopeIsCurrent(profileId, generation, sourceSessionId) || composerActionScopeKey(useAppStore.getState(), sourceSessionId) !== actionScopeKey) return
+              const scopeValid = handoverMode
+                ? sidebarTargetScopeIsCurrent(profileId, generation, sourceSessionId) && sidebarTargetActionScopeKey(useAppStore.getState(), sourceSessionId) === actionScopeKey
+                : remoteComposerScopeIsCurrent(profileId, generation, sourceSessionId) && composerActionScopeKey(useAppStore.getState(), sourceSessionId) === actionScopeKey
+              if (selected.current || disabled || !scopeValid) return
               selected.current = choose()
             }
             if (candidate.kind === 'new_agent') {
@@ -1910,19 +1932,21 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
             const title = (text: string) => <View style={styles.targetTitleRow}><Text style={[styles.targetTitle, styles.targetTitleText, { color: colors.text }]} numberOfLines={1}>{text}</Text>{tag ? <Text testID={`chat-target-server-${candidate.id}`} style={[styles.targetServerTag, { color: colors.muted, borderColor: colors.border }]} numberOfLines={1}>{tag}</Text> : null}</View>
             if (candidate.kind === 'remote') {
               const { server, chat } = candidate
-              const disabled = referenceLimitReached || !connected || !client.isValidated
+              const disabled = referenceLimitReached || Boolean(sendingTarget) || !connected || !client.isValidated
               const meta = [chat.folder?.trim(), backendLabel(chat.backend), tablet ? chat.id.slice(0, 8) : null].filter(Boolean).join(' · ')
               return <View style={[styles.routeRow, { backgroundColor: colors.surface, borderColor: colors.border }]}><Pressable
                 testID={`chat-target-${candidate.id}`}
                 accessibilityRole="button"
-                accessibilityLabel={`Reference ${chat.title || chat.id}${server.name ? ` on ${server.name}` : ''}. Pairs with this chat when sent`}
+                accessibilityLabel={handoverMode
+                  ? `Handover to ${chat.title || chat.id}${server.name ? ` on ${server.name}` : ''}. Another server`
+                  : `Reference ${chat.title || chat.id}${server.name ? ` on ${server.name}` : ''}. Pairs with this chat when sent`}
                 accessibilityState={{ disabled }}
                 disabled={disabled}
                 onPress={() => select(disabled, () => onSelectCrossServer(server, chat))}
                 style={({ pressed }) => [styles.targetRow, styles.routeTarget, tablet && styles.targetRowTablet, { backgroundColor: pressed ? colors.raised : colors.surface, opacity: disabled ? 0.45 : 1 }]}
               >
                 <View style={[styles.targetBackend, { backgroundColor: colors.raised }]}><BackendMark backend={chat.backend} size={22} /></View>
-                <View style={styles.targetIdentity}>{title(chat.title || chat.id)}<Text style={[styles.targetMeta, { color: colors.muted }]}>Pairs with this chat when sent</Text><Text style={[styles.targetMeta, { color: colors.muted }]} numberOfLines={1}>{meta}</Text></View>
+                <View style={styles.targetIdentity}>{title(chat.title || chat.id)}<Text style={[styles.targetMeta, { color: colors.muted }]}>{handoverMode ? 'Another server · handover unavailable' : 'Pairs with this chat when sent'}</Text><Text style={[styles.targetMeta, { color: colors.muted }]} numberOfLines={1}>{meta}</Text></View>
               </Pressable></View>
             }
             const item = candidate.session
@@ -1930,12 +1954,14 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
             const status = chatTargetStatus(item, activeSessionIds.has(item.id), count)
             const meta = [item.folder?.trim(), backendLabel(item.backend), tablet ? item.id.slice(0, 8) : null].filter(Boolean).join(' · ')
             const grant = grantByTarget.get(item.id)
-            const capacityReached = Boolean(routeSnapshot && routeCapacityReached(routes, routeSnapshot.max_routes, references, item.id))
-            const disabled = referenceLimitReached || capacityReached || !connected || !client.isValidated || Boolean(grant && revoking.has(`${sourceSessionId}:${grant.route_id}`))
+            const capacityReached = Boolean(!handoverMode && routeSnapshot && routeCapacityReached(routes, routeSnapshot.max_routes, references, item.id))
+            const disabled = referenceLimitReached || Boolean(sendingTarget) || capacityReached || !connected || !client.isValidated || Boolean(grant && revoking.has(`${sourceSessionId}:${grant.route_id}`))
             return <View style={[styles.routeRow, { backgroundColor: colors.surface, borderColor: colors.border }]}><Pressable
               testID={`chat-target-${item.id}`}
               accessibilityRole="button"
-              accessibilityLabel={`Reference ${item.title}. ${grant ? 'Granted' : 'Will grant when sent'}. ${status}`}
+              accessibilityLabel={handoverMode
+                ? `Handover to ${item.title}. ${status}`
+                : `Reference ${item.title}. ${grant ? 'Granted' : 'Will grant when sent'}. ${status}`}
               accessibilityHint={capacityReached ? 'Revoke an existing route to grant another chat.' : undefined}
               accessibilityState={{ disabled }}
               disabled={disabled}
@@ -1943,7 +1969,9 @@ export function ChatTargetPicker({ visible, crossServer, width, query, sourceSes
               style={({ pressed }) => [styles.targetRow, styles.routeTarget, tablet && styles.targetRowTablet, { backgroundColor: pressed ? colors.raised : colors.surface, opacity: disabled ? 0.45 : 1 }]}
             >
               <View style={[styles.targetBackend, { backgroundColor: colors.raised }]}><BackendMark backend={item.backend} size={22} /></View>
-              <View style={styles.targetIdentity}>{title(item.title || item.id)}<Text style={[styles.targetMeta, { color: colors.muted }]}>{grant ? `Granted · ${routeActionLabel(grant)}` : `Will grant when sent · ${requestReplySupported ? 'Send + Ask' : 'Send'}`}</Text><Text style={[styles.targetMeta, { color: colors.muted }]} numberOfLines={1}>{meta} · {status}</Text></View>
+              <View style={styles.targetIdentity}>{title(item.title || item.id)}{handoverMode
+                ? <Text style={[styles.targetMeta, { color: colors.muted }]} numberOfLines={1}>{meta} · {activeSessionIds.has(item.id) ? 'Running (will queue)' : status}</Text>
+                : <><Text style={[styles.targetMeta, { color: colors.muted }]}>{grant ? `Granted · ${routeActionLabel(grant)}` : `Will grant when sent · ${requestReplySupported ? 'Send + Ask' : 'Send'}`}</Text><Text style={[styles.targetMeta, { color: colors.muted }]} numberOfLines={1}>{meta} · {status}</Text></>}</View>
             </Pressable>{grant ? routeRevokeButton(grant) : null}</View>
           }}
         />
@@ -2421,6 +2449,27 @@ function composerActionScopeKey(state: ReturnType<typeof useAppStore.getState>, 
 function remoteComposerScopeIsCurrent(profileId: string | null, profileGeneration: number, sessionId: string): boolean {
   const state = useAppStore.getState()
   return composerScopeIsCurrent(profileId, profileGeneration, sessionId) && client.isValidated && state.connected && !state.connecting
+}
+
+function sidebarTargetScopeIsCurrent(profileId: string | null, profileGeneration: number, sessionId: string): boolean {
+  const state = useAppStore.getState()
+  return state.activeProfileId === profileId
+    && state.profileGeneration === profileGeneration
+    && !state.switchingProfileId
+    && !state.workspaceAdopting
+    && client.isValidated
+    && state.connected
+    && !state.connecting
+    && state.sessions.some(session => session.id === sessionId && !session.archived)
+}
+
+function sidebarTargetActionScopeKey(state: ReturnType<typeof useAppStore.getState>, sessionId: string): string {
+  return JSON.stringify([
+    state.activeProfileId, state.profileGeneration, sessionId,
+    client.validationRevision, client.isValidated,
+    state.health?.server_identity, state.health?.server_instance_id,
+    state.connected, state.connecting, state.switchingProfileId, state.workspaceAdopting,
+  ])
 }
 
 function errorText(error: unknown): string {

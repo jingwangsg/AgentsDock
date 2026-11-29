@@ -637,6 +637,7 @@ interface PendingServerUpdateNotice {
 interface SendPromptOptions {
   promptOverride?: string
   consumeComposer?: boolean
+  allowBackgroundSession?: boolean
   admissionToken?: string
   admittedDraft?: string
   admittedFiles?: AgentFile[]
@@ -644,6 +645,7 @@ interface SendPromptOptions {
   teamReferences?: TeamReference[]
   /** Opaque provider command chosen from the composer palette. */
   skillSelection?: ProviderCommandSelection
+  onAccepted?: (result: { queued: boolean }) => void
 }
 
 function timelinePageNextBefore(page: TimelinePage): number | null {
@@ -953,7 +955,7 @@ interface AppState {
   attachFiles(files: UploadRef[], expectedGeneration?: number, expectedSessionId?: string): Promise<void>
   removeUpload(fileId: string, expectedGeneration?: number, expectedSessionId?: string): void
   removeFailedUpload(fileUri: string, expectedGeneration?: number, expectedSessionId?: string): void
-  updateSession(sessionId: string, patch: Partial<Pick<Session, 'title' | 'folder' | 'cwd' | 'backend' | 'model' | 'effort' | 'system_prompt' | 'provider_jobs_access' | 'gemini_permission_mode' | 'pinned' | 'archived'>>, expectedGeneration?: number): Promise<boolean>
+  updateSession(sessionId: string, patch: Partial<Pick<Session, 'title' | 'folder' | 'cwd' | 'backend' | 'model' | 'effort' | 'system_prompt' | 'provider_jobs_access' | 'gemini_permission_mode' | 'pinned' | 'archived' | 'handover_and_archive'>>, expectedGeneration?: number): Promise<boolean>
   reloadProvider(sessionId: string, expectedGeneration?: number): Promise<ProviderReloadResult | null>
   createSession(input: CreateSessionInput, expectedGeneration?: number): Promise<boolean>
   quickCreateSession(expectedGeneration?: number, preset?: { folder: string; backend: Backend }): Promise<boolean>
@@ -3025,7 +3027,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const sessionId = expectedSessionId ?? get().selectedSessionId
     if (!sessionId) return false
-    if (get().selectedSessionId !== sessionId) return false
+    if (!options?.allowBackgroundSession && get().selectedSessionId !== sessionId) return false
     const consumeComposer = options?.consumeComposer !== false
     const hasAdmissionSnapshot = options?.admittedDraft !== undefined && options?.admittedFiles !== undefined
     if (consumeComposer && !hasAdmissionSnapshot && (get().uploadPending[sessionId]?.length ?? 0) > 0) return false
@@ -3035,7 +3037,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const files = consumeComposer ? options?.admittedFiles ?? get().uploads[sessionId] ?? [] : []
     if (!prompt && !files.length) return false
     const session = get().sessions.find(value => value.id === sessionId)
-    if (!session) return false
+    if (!session || (options?.allowBackgroundSession && session.archived)) return false
     if (steer && session.backend === 'gemini' && get().activeSessionIds.has(sessionId)) {
       set({ error: 'Antigravity does not support live steering. Queue the message or stop the active turn.' }); return false
     }
@@ -3046,9 +3048,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const rawPrompt = options?.promptOverride ?? originalDraft
     const leadingWhitespace = rawPrompt.length - rawPrompt.trimStart().length
-    const rawReferences = consumeComposer
-      ? options?.chatReferences ?? get().chatReferencesBySession[sessionId] ?? []
-      : []
+    const rawReferences = options?.chatReferences ?? (consumeComposer
+      ? get().chatReferencesBySession[sessionId] ?? []
+      : [])
     // The composer paired cross-server chips through the hub before this call. A server
     // that takes them gets the chip; an older one rejects their kind, so the turn carries
     // their text only. They stay in rawReferences, which must equal the composer's to
@@ -3129,7 +3131,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     sendPromptInFlight.add(inFlightKey)
     // Sending returns the selected chat to its live edge. Invalidate even a
     // first older-page request that has not published a history window yet.
-    historyPagingEpoch += 1
+    if (get().selectedSessionId === sessionId) historyPagingEpoch += 1
     let consumedDraft = false
     set(state => {
       const sendingSessionIds = new Set(state.sendingSessionIds)
@@ -3213,6 +3215,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (consumeComposer) void saveCurrentWorkspace(get)
       if (response.event && response.event.seq > locallyObservedSeq) applyLiveEvent(scope, response.event, set, get)
       const responseQueued = Boolean(response.queued || response.queued_id || response.event?.type === 'turn_queued')
+      options?.onAccepted?.({ queued: responseQueued })
       if (steer && responseQueued) {
         try {
           let queuedId = response.queued_id || response.event?.queued_id || null
@@ -3230,7 +3233,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           set({ error: errorMessage(error) })
         }
       }
-      void get().syncSelectedSession('recovery')
+      if (get().selectedSessionId === sessionId) void get().syncSelectedSession('recovery')
       return true
     } catch (error) {
       if (connectionIsCurrent(scope)) unconfirmedTurnRequests.set(unconfirmedKey, { clientRequestId, prompt, fileIds: fileIds.join('\n') })

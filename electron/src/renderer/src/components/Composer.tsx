@@ -259,7 +259,7 @@ function commitComposerSnapshot(
  * `tag` names the current server when it is not the hub; remote candidates live on other
  * servers under the hub; `new_agent` is the fixed "Create new agent" entry.
  */
-type ChatMentionCandidate =
+export type ChatMentionCandidate =
   | { kind: 'local'; id: string; session: Session; tag: string }
   | { kind: 'remote'; id: string; server: CrossServerChats; chat: ChatSearchTarget }
   | { kind: 'new_agent'; id: typeof NEW_AGENT_REFERENCE_ID }
@@ -268,7 +268,43 @@ type ChatMentionCandidate =
  * The hub's chat list for the @ picker, seen from the active server; null when it cannot pair across servers.
  * `localSessionIds` holds this server's session ids by chat id, as the hub lists them.
  */
-type CrossServerMention = { localTag: string; localSessionIds: ReadonlyMap<string, string | null | undefined>; servers: CrossServerChats[]; createChats: boolean }
+export type CrossServerMention = { localTag: string; localSessionIds: ReadonlyMap<string, string | null | undefined>; servers: CrossServerChats[]; createChats: boolean }
+
+export function useCrossServerMention(enabled: boolean, crossServerAvailable: boolean): CrossServerMention | null {
+  const activeProfileId = useAppStore(state => state.activeProfileId)
+  const profileGeneration = useAppStore(state => state.profileGeneration)
+  const serverIdentity = useAppStore(state => activeIdentity(state))
+  const [snapshot, setSnapshot] = useState<{ key: string; servers: CrossServerChats[]; createChats: boolean } | null>(null)
+  const crossServerKey = `${activeProfileId}:${profileGeneration}:${serverIdentity ?? ''}`
+  // One hub request each time the @ picker opens or a paste waits for it, never per keystroke.
+  // Until it answers (or when a server is unreachable) the picker lists this server's chats.
+  useEffect(() => {
+    if (!enabled || !crossServerAvailable) return
+    const scope = captureWorkspaceScope(useAppStore.getState())
+    if (!scope) return
+    let current = true
+    window.agentsDock.crossServer.chats(scope)
+      .then(result => {
+        // Outside the picker guard: these titles name chats everywhere, not just here.
+        useAppStore.getState().rememberRemoteChatTitles(result.servers)
+        if (current) setSnapshot({ key: crossServerKey, servers: result.servers, createChats: result.create_chats === true })
+      })
+      .catch(() => undefined)
+    return () => { current = false }
+  }, [crossServerAvailable, crossServerKey, enabled])
+  return useMemo<CrossServerMention | null>(() => {
+    if (!crossServerAvailable || snapshot?.key !== crossServerKey) return null
+    const local = snapshot.servers.find(server => server.server_identity === serverIdentity)
+    // The hub lists only servers that can pair; without this one, nothing here can.
+    if (!local) return null
+    return {
+      localTag: local.name,
+      localSessionIds: new Map(local.chats.map(chat => [chat.id, chat.provider_session_id])),
+      servers: snapshot.servers.filter(server => server !== local && !server.hidden),
+      createChats: snapshot.createChats
+    }
+  }, [crossServerAvailable, crossServerKey, snapshot, serverIdentity])
+}
 
 const remoteAgentRouteUnavailable = () => t('teamNetwork.mention.remoteRouteUnavailable')
 
@@ -623,7 +659,6 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const [mention, setMention] = useState<ChatMentionTrigger | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
   const [mentionCandidates, setMentionCandidates] = useState<ChatMentionCandidate[]>([])
-  const [crossServerSnapshot, setCrossServerSnapshot] = useState<{ key: string; servers: CrossServerChats[]; createChats: boolean } | null>(null)
   const [teamMention, setTeamMention] = useState<TeamMentionTrigger | null>(null)
   const [teamMentionIndex, setTeamMentionIndex] = useState(0)
   const [teamMentionCandidates, setTeamMentionCandidates] = useState<TeamMentionCandidate[]>([])
@@ -771,32 +806,9 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   // The new chat may run on any backend this server starts that also receives handoffs; the dialog defaults to this chat's.
   const newAgentBackends = useMemo(() => selectableChatBackends(health, catalog).filter(backend => supportedTargetBackends.includes(backend)), [healthRevision, supportedTargetBackends])
   const newAgentSupported = crossChatSupported && newAgentBackends.length > 0
-  const crossServerKey = `${activeProfileId}:${profileGeneration}:${serverIdentity ?? ''}`
   // The new-agent dialog lists the other servers too, so the request outlives the picker.
   const mentionOpen = mention !== null || newAgentTrigger !== null
-  // One hub request each time the @ picker opens or a paste waits for it, never per keystroke.
-  // Until it answers (or when a server is unreachable) the picker lists this server's chats.
-  useEffect(() => {
-    if ((!mentionOpen && !pasteAwaitingHub) || !crossServerAvailable) return
-    const scope = captureWorkspaceScope(useAppStore.getState())
-    if (!scope) return
-    let current = true
-    window.agentsDock.crossServer.chats(scope)
-      .then(snapshot => {
-        // Outside the picker guard: these titles name chats everywhere, not just here.
-        useAppStore.getState().rememberRemoteChatTitles(snapshot.servers)
-        if (current) setCrossServerSnapshot({ key: crossServerKey, servers: snapshot.servers, createChats: snapshot.create_chats === true })
-      })
-      .catch(() => undefined)
-    return () => { current = false }
-  }, [crossServerAvailable, crossServerKey, mentionOpen, pasteAwaitingHub])
-  const crossServerMention = useMemo<CrossServerMention | null>(() => {
-    if (!crossServerAvailable || crossServerSnapshot?.key !== crossServerKey) return null
-    const local = crossServerSnapshot.servers.find(server => server.server_identity === serverIdentity)
-    // The hub lists only servers that can pair; without this one, nothing here can.
-    if (!local) return null
-    return { localTag: local.name, localSessionIds: new Map(local.chats.map(chat => [chat.id, chat.provider_session_id])), servers: crossServerSnapshot.servers.filter(server => server !== local && !server.hidden), createChats: crossServerSnapshot.createChats }
-  }, [crossServerAvailable, crossServerKey, crossServerSnapshot, serverIdentity])
+  const crossServerMention = useCrossServerMention(mentionOpen || Boolean(pasteAwaitingHub), crossServerAvailable)
   const grantedTargetIds = useMemo(
     () => new Set(grantedRoutes.map(route => route.target_session_id)),
     [grantedRoutes]
@@ -1546,9 +1558,16 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
           source_text_end: newAgentReference.source_text_end,
           action: 'route' as const
         }
+        const handoverArchiveSupported = useAppStore.getState().health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
         const replacement = otherServer
           ? { ...createdReference, target_kind: 'cross_server' as const, target_server_identity: settings.server_identity! }
-          : { ...createdReference, grant_intent: true as const }
+          : {
+              ...createdReference,
+              grant_intent: true as const,
+              ...(settings.handover_and_archive === true && handoverArchiveSupported
+                ? { handover_archive: true as const, handover_archive_mode: 'new_agent' as const }
+                : {})
+            }
         outgoingReferences = outgoingReferences.map(reference => reference === newAgentReference ? replacement : reference)
         useAppStore.getState().replacePendingTurnSubmissionChatReferences(session.id, admissionToken, outgoingReferences)
         if (!composerSessionIsCurrent(activeProfileId, profileGeneration, serverIdentity, session.id, draftContextRef, mountedRef)) return
@@ -3267,7 +3286,7 @@ function composerCommandIcon(command: ComposerCommand) {
 }
 
 /** Where, on which agent and with which runtime "Create new agent" makes its chat on send; the current chat's values are the defaults, except the working directory, which starts empty. */
-function NewAgentDialog({
+export function NewAgentDialog({
   trigger,
   session,
   backends,
@@ -3289,6 +3308,7 @@ function NewAgentDialog({
   useLocale()
   const catalog = useAppStore(state => state.runtimeCatalog)
   const defaultCwd = useAppStore(state => state.health?.default_cwd?.trim() || '')
+  const handoverArchiveSupported = useAppStore(state => state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true)
   const folderListId = `new-agent-folders-${useId().replace(/:/g, '')}`
   const open = trigger !== null
   const [backend, setBackend] = useState<Backend>(session.backend)
@@ -3297,6 +3317,7 @@ function NewAgentDialog({
   const [serverIdentity, setServerIdentity] = useState<string | null>(null)
   const [folder, setFolder] = useState('')
   const [cwd, setCwd] = useState('')
+  const [handoverAndArchive, setHandoverAndArchive] = useState(false)
   // This chat's model and effort are defaults for its own backend only; another backend starts from its server defaults.
   const selectBackend = (value: Backend) => {
     setBackend(value)
@@ -3310,6 +3331,7 @@ function NewAgentDialog({
     setServerIdentity(null)
     setFolder(session.folder?.trim() || 'General')
     setCwd('')
+    setHandoverAndArchive(false)
   }, [open, backends, session.backend, session.effort, session.folder, session.id, session.model])
   // Read once per opening: the always-mounted composer must not rerender on every chat update.
   const folders = useMemo(() => {
@@ -3345,10 +3367,22 @@ function NewAgentDialog({
     <form className="dialog-form two-column-form" onSubmit={event => {
       event.preventDefault()
       const selectedEffort = backend === 'gemini' ? runtimeEffortAfterModelChange(catalog, backend, model, effort) : effort || null
-      if (trigger) onConfirm(trigger, { backend, model: model || null, effort: selectedEffort, server_identity: serverIdentity, folder: folder.trim() || 'General', cwd: cwd.trim() }, serverName)
+      if (trigger) onConfirm(trigger, {
+        backend,
+        model: model || null,
+        effort: selectedEffort,
+        server_identity: serverIdentity,
+        folder: folder.trim() || 'General',
+        cwd: cwd.trim(),
+        ...(handoverArchiveSupported && serverIdentity === null && handoverAndArchive ? { handover_and_archive: true } : {})
+      }, serverName)
     }}>
       <label><span>{t('ui.composer.newAgent.agent')}</span><select value={backend} onChange={event => selectBackend(event.target.value as Backend)}>{backends.map(option => <option value={option} key={option}>{backendLabel(option, option === 'codex' ? sourceCodexProvider : undefined)}</option>)}</select></label>
-      {servers.length > 0 && <label><span>{t('ui.composer.newAgent.server')}</span><select value={serverIdentity ?? ''} onChange={event => setServerIdentity(event.target.value || null)}>
+      {servers.length > 0 && <label><span>{t('ui.composer.newAgent.server')}</span><select value={serverIdentity ?? ''} onChange={event => {
+        const next = event.target.value || null
+        setServerIdentity(next)
+        if (next !== null) setHandoverAndArchive(false)
+      }}>
         <option value="">{localServerName ? `${t('ui.composer.newAgent.thisServer')} · ${localServerName}` : t('ui.composer.newAgent.thisServer')}</option>
         {servers.map(server => <option value={server.server_identity} key={server.server_identity}>{server.name || t('ui.composer.newAgent.hub')}</option>)}
       </select></label>}
@@ -3356,6 +3390,20 @@ function NewAgentDialog({
       <label className="span-two"><span>{t('ui.composer.newAgent.workingDirectory')}</span><input value={cwd} onChange={event => setCwd(event.target.value)} placeholder={chosenDefaultCwd || t('ui.composer.newAgent.serverDefault')} spellCheck={false} /></label>
       <label className={hasReasoning ? undefined : 'span-two'}><span>{t('ui.composer.newAgent.model')}</span><select value={model} onChange={event => selectModel(event.target.value)}>{models.map(option => <option value={option.value} key={option.value || 'default'} disabled={option.locked}>{option.label}</option>)}</select></label>
       {hasReasoning && <label><span>{t('ui.composer.newAgent.reasoning')}</span><select value={effort} onChange={event => setEffort(event.target.value)}>{efforts.map(option => <option value={option.value} key={option.value || 'default'}>{option.label}</option>)}</select></label>}
+      {handoverArchiveSupported && (
+        <label className={`span-two new-agent-checkbox-row ${serverIdentity !== null ? 'disabled' : ''}`}>
+          <input
+            type="checkbox"
+            checked={serverIdentity === null && handoverAndArchive}
+            disabled={serverIdentity !== null}
+            onChange={event => setHandoverAndArchive(event.target.checked)}
+          />
+          <span className="new-agent-checkbox-copy">
+            <strong>{t('ui.composer.newAgent.handoverAndArchive')}</strong>
+            <small>{serverIdentity !== null ? t('ui.composer.newAgent.handoverAndArchiveCrossServerUnavailable') : t('ui.composer.newAgent.handoverAndArchiveHint')}</small>
+          </span>
+        </label>
+      )}
       <footer className="span-two"><button type="button" className="quiet-button" onClick={() => onOpenChange(false)}>{t('ui.composer.newAgent.cancel')}</button><button className="primary-button">{t('ui.composer.newAgent.confirm')}</button></footer>
     </form>
   </DialogShell>
@@ -3445,8 +3493,11 @@ function MentionUnavailableNotice({ updateTitle, updateDetail }: { updateTitle: 
   </span></div>
 }
 
-function ChatMentionPalette({
+const EMPTY_ACTIVE_SESSION_IDS = new Set<string>()
+
+export function ChatMentionPalette({
   id,
+  mode = 'mention',
   mention,
   selectedId,
   selectedIndex,
@@ -3469,6 +3520,7 @@ function ChatMentionPalette({
   onRevoke
 }: {
   id: string
+  mode?: 'mention' | 'handover'
   mention: ChatMentionTrigger
   selectedId: string | null
   selectedIndex: number
@@ -3496,6 +3548,8 @@ function ChatMentionPalette({
   // must not rerender the always-mounted composer.
   const sessions = useAppStore(state => state.sessions)
   const folderOrder = useAppStore(state => state.folderOrder)
+  const activeSessionIds = useAppStore(state => mode === 'handover' ? state.activeSessionIds : EMPTY_ACTIVE_SESSION_IDS)
+  const handoverMode = mode === 'handover'
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
   const candidates = useMemo(() => {
     if (!selectedId) return []
@@ -3506,15 +3560,15 @@ function ChatMentionPalette({
     return currentMentionCandidates(mention, selectedId, supportedTargetBackends, localSupported, crossServer, newAgentSupported)
   }, [crossServer, folderOrder, localSupported, mention, newAgentSupported, selectedId, sessions, supportedTargetBackends])
   const grantByTarget = useMemo(
-    () => new Map(grantedRoutes.map(route => [route.target_session_id, route])),
-    [grantedRoutes]
+    () => new Map(handoverMode ? [] : grantedRoutes.map(route => [route.target_session_id, route])),
+    [grantedRoutes, handoverMode]
   )
   const candidateTargetIds = useMemo(
     () => new Set(candidates.flatMap(candidate => candidate.kind === 'local' ? [candidate.session.id] : [])),
     [candidates]
   )
   const query = mention.query.trim().toLocaleLowerCase()
-  const detachedGrants = (localSupported ? grantedRoutes : []).filter(route => (
+  const detachedGrants = (!handoverMode && localSupported ? grantedRoutes : []).filter(route => (
     !candidateTargetIds.has(route.target_session_id)
     && (!query || [route.alias, route.target.title, route.target_session_id]
       .some(value => value?.toLocaleLowerCase().includes(query)))
@@ -3535,7 +3589,7 @@ function ChatMentionPalette({
     optionRefs.current[selectedIndex]?.scrollIntoView?.({ block: 'nearest' })
   }, [selectedIndex])
 
-  return <div id={id} className="chat-mention-palette" role="listbox" aria-label={t("ui.Composer.ChatMentionPalette.chats_ef5b404")}>
+  return <div id={id} className={handoverMode ? 'chat-mention-palette handover-mention-palette' : 'chat-mention-palette'} role="listbox" aria-label={t("ui.Composer.ChatMentionPalette.chats_ef5b404")}>
     {!supported
       ? <MentionUnavailableNotice updateTitle={t("ui.Composer.ChatMentionPalette.server_update_required_4a5a2af")} updateDetail={t("ui.Composer.ChatMentionPalette.cross_chat_handoffs_are_unavailable_on_thi_85df9b0")} />
       : <>
@@ -3577,14 +3631,17 @@ function ChatMentionPalette({
                 className={`chat-mention-option${index === selectedIndex ? ' selected' : ''}`}
                 onMouseDown={event => event.preventDefault()}
                 onClick={() => onSelect(candidate)}
-              ><BackendMark backend={candidate.chat.backend} size={15} /><span><strong>{candidate.chat.title}</strong><small>{t('ui.composer.crossServer.willPair', { folder: candidate.chat.folder || 'General' })}</small></span>{candidate.server.name && <em className="chat-mention-server-tag">{candidate.server.name}</em>}<code>{candidate.chat.id.slice(-8)}</code>
+              ><BackendMark backend={candidate.chat.backend} size={15} /><span><strong>{candidate.chat.title}</strong><small>{handoverMode
+                ? t('ui.handover.crossServerTagHint', { folder: candidate.chat.folder || 'General' })
+                : t('ui.composer.crossServer.willPair', { folder: candidate.chat.folder || 'General' })}</small></span>{candidate.server.name && <em className="chat-mention-server-tag">{candidate.server.name}</em>}<code>{candidate.chat.id.slice(-8)}</code>
               </button>
             </div>
           }
           const grant = grantByTarget.get(candidate.session.id)
           const targetTitle = candidate.session.title
           const revoking = Boolean(selectedId && grant && revokingRouteIds.has(`${selectedId}:${grant.route_id}`))
-          const routeCapacityReached = !grant
+          const routeCapacityReached = !handoverMode
+            && !grant
             && !pendingGrantTargetIds.has(candidate.session.id)
             && remainingNewRouteCapacity !== null
             && remainingNewRouteCapacity < 1
@@ -3605,9 +3662,13 @@ function ChatMentionPalette({
               className={`chat-mention-option${index === selectedIndex ? ' selected' : ''}`}
               onMouseDown={event => event.preventDefault()}
               onClick={() => onSelect(candidate)}
-            ><BackendMark backend={candidate.session.backend} size={15} /><span><strong>{candidate.session.title}</strong><small>{grant
-                ? t("ui.Composer.granted_c214d1f", { "action": String(agentRouteActionLabel(grant)), "folder": String(candidate.session.folder || 'General') })
-                : t("ui.Composer.will_grant_when_sent_ae87824", { "action": String(requestReplySupportedForSource ? 'Send + Ask' : 'Send'), "folder": String(candidate.session.folder || 'General') })} </small></span>{candidate.tag && <em className="chat-mention-server-tag">{candidate.tag}</em>}<code>{candidate.session.id.slice(-8)}</code>
+            ><BackendMark backend={candidate.session.backend} size={15} /><span><strong>{candidate.session.title}</strong><small>{handoverMode
+                ? activeSessionIds.has(candidate.session.id)
+                  ? t('ui.handover.runningWillQueue', { folder: candidate.session.folder || 'General' })
+                  : t('ui.handover.idleMeta', { folder: candidate.session.folder || 'General', backend: backendLabel(candidate.session.backend, candidate.session.codex_provider) })
+                : grant
+                  ? t("ui.Composer.granted_c214d1f", { "action": String(agentRouteActionLabel(grant)), "folder": String(candidate.session.folder || 'General') })
+                  : t("ui.Composer.will_grant_when_sent_ae87824", { "action": String(requestReplySupportedForSource ? 'Send + Ask' : 'Send'), "folder": String(candidate.session.folder || 'General') })} </small></span>{candidate.tag && <em className="chat-mention-server-tag">{candidate.tag}</em>}<code>{candidate.session.id.slice(-8)}</code>
             </button>
             {grant && <button
               type="button"
@@ -3635,12 +3696,12 @@ function ChatMentionPalette({
             >{revoking ? t("ui.Composer.revoking_1a36f21") : t("ui.Composer.revoke_87e6d00")}</button>
           </div>
         })}
-        {maximumReferencesSelected && <div className="chat-mention-empty" role="status"><span><strong>{t('ui.composer.maximumChats', { count: MAX_CHAT_REFERENCES })}</strong><small>{t("ui.Composer.ChatMentionPalette.remove_a_chat_reference_before_selecting_a_3e5b219")}</small></span></div>}
-        {localSupported && remainingNewRouteCapacity === 0 && <div className="chat-mention-empty" role="status"><span><strong>{t("ui.Composer.ChatMentionPalette.route_access_limit_reached_c3ab676")}</strong><small>{t("ui.Composer.ChatMentionPalette.granted_chats_remain_available_revoke_a_ro_d9c4c32")}</small></span></div>}
-        {!candidates.length && !detachedGrants.length && !grantsLoading && <div className="chat-mention-empty"><span><strong>{t("ui.Composer.ChatMentionPalette.no_matching_chats_27e7713")}</strong><small>{t("ui.Composer.ChatMentionPalette.try_a_title_folder_or_session_id_50d6f13")}</small></span></div>}
-        {localSupported && grantsLoading && <div className="chat-mention-grant-status"><LoaderCircle className="spin" size={13} />{" "}{t("ui.Composer.ChatMentionPalette.refreshing_granted_routes_3e0e5e6")}</div>}
-        {localSupported && grantsError && <div className="chat-mention-grant-status error"><AlertTriangle size={13} /> {grantsError}</div>}
-        {localSupported && grantedRoutes.length > 0 && <div className="chat-mention-grant-note">{t("ui.Composer.ChatMentionPalette.revoke_removes_this_chat_s_granted_cross_c_53849c4")}</div>}
+        {!handoverMode && maximumReferencesSelected && <div className="chat-mention-empty" role="status"><span><strong>{t('ui.composer.maximumChats', { count: MAX_CHAT_REFERENCES })}</strong><small>{t("ui.Composer.ChatMentionPalette.remove_a_chat_reference_before_selecting_a_3e5b219")}</small></span></div>}
+        {!handoverMode && localSupported && remainingNewRouteCapacity === 0 && <div className="chat-mention-empty" role="status"><span><strong>{t("ui.Composer.ChatMentionPalette.route_access_limit_reached_c3ab676")}</strong><small>{t("ui.Composer.ChatMentionPalette.granted_chats_remain_available_revoke_a_ro_d9c4c32")}</small></span></div>}
+        {!candidates.length && !detachedGrants.length && (handoverMode || !grantsLoading) && <div className="chat-mention-empty"><span><strong>{t("ui.Composer.ChatMentionPalette.no_matching_chats_27e7713")}</strong><small>{t("ui.Composer.ChatMentionPalette.try_a_title_folder_or_session_id_50d6f13")}</small></span></div>}
+        {!handoverMode && localSupported && grantsLoading && <div className="chat-mention-grant-status"><LoaderCircle className="spin" size={13} />{" "}{t("ui.Composer.ChatMentionPalette.refreshing_granted_routes_3e0e5e6")}</div>}
+        {!handoverMode && localSupported && grantsError && <div className="chat-mention-grant-status error"><AlertTriangle size={13} /> {grantsError}</div>}
+        {!handoverMode && localSupported && grantedRoutes.length > 0 && <div className="chat-mention-grant-note">{t("ui.Composer.ChatMentionPalette.revoke_removes_this_chat_s_granted_cross_c_53849c4")}</div>}
       </>}
   </div>
 }

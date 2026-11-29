@@ -3,6 +3,7 @@ import type { Backend, Health, NewAgentSettings } from '@shared/types'
 import {
   agentCrossChatRoutesAvailable,
   agentCrossChatRoutesSupported,
+  buildHandoverMessage,
   canonicalizeLocalRouteHints,
   chatIdTokens,
   chatMentionAction,
@@ -11,6 +12,7 @@ import {
   chatReferenceDisplayText,
   chatReferenceText,
   currentRouteHintReference,
+  DEFAULT_HANDOVER_TEMPLATE,
   defaultCrossChatAction,
   liveChatReferenceTitle,
   insertChatReference,
@@ -25,7 +27,8 @@ import {
   securePeerReferenceMatchesRoute,
   supportedCrossChatActions,
   supportedCrossChatTargetBackends,
-  validChatReferences
+  validChatReferences,
+  validateHandoverTemplate
 } from './chat-references'
 import type { SecurePeerRemoteRoute } from '@shared/secure-peer'
 
@@ -672,5 +675,72 @@ describe('id tokens for copy and paste', () => {
     const once = insertChatReference(copied, { kind: '@', start: second.start, end: second.end, query: '' }, { id: remote, title: 'Launch renamed' }, 'route', { grantIntent: true })
     const twice = insertChatReference(once.text, { kind: '@', start: first.start, end: first.end, query: '' }, { id: local, title: 'Alpha plan' }, 'route', { grantIntent: true })
     expect(twice.text).toBe('Ask @Alpha plan and @Launch renamed now')
+  })
+})
+
+describe('buildHandoverMessage', () => {
+  it('produces a valid structured durable-route @ reference with {{chat}} and {{session_id}} in English and zh-CN', () => {
+    const source = { id: 'sess_1111111111111111', title: 'Planner 🚀' }
+    const en = buildHandoverMessage(source, DEFAULT_HANDOVER_TEMPLATE, { handoverArchive: true })
+    expect(en.prompt).toContain(`@Planner 🚀 (session ${source.id})`)
+    expect(en.prompt).toContain('.canvas.tsx')
+    expect(en.prompt).toContain('do not archive until I reply')
+    expect(en.reference).toEqual({
+      session_id: source.id,
+      display_title_snapshot: 'Planner 🚀',
+      source_text_start: 'All context from '.length,
+      source_text_end: 'All context from @Planner 🚀'.length,
+      action: 'route',
+      grant_intent: true,
+      handover_archive: true
+    })
+    expect(en.prompt.slice(en.reference.source_text_start, en.reference.source_text_end)).toBe('@Planner 🚀')
+    expect(validChatReferences(en.prompt, [en.reference], 'sess_2222222222222222')).toEqual([en.reference])
+    expect(currentRouteHintReference(en.prompt, en.reference)).toBe(true)
+
+    const zhTemplate = '{{chat}}（会话 {{session_id}}）的所有 context 全都交给你，确认无遗漏后再 archive。'
+    const zh = buildHandoverMessage({ id: source.id, title: '源会话' }, zhTemplate)
+    expect(zh.prompt).toBe(
+      `@源会话 （会话 ${source.id}）的所有 context 全都交给你，确认无遗漏后再 archive。`
+    )
+    expect(zh.reference).toEqual({
+      session_id: source.id,
+      display_title_snapshot: '源会话',
+      source_text_start: 0,
+      source_text_end: '@源会话'.length,
+      action: 'route',
+      grant_intent: true
+    })
+    expect(validChatReferences(zh.prompt, [zh.reference], 'sess_2222222222222222')).toEqual([zh.reference])
+    expect(currentRouteHintReference(zh.prompt, zh.reference)).toBe(true)
+  })
+
+  it('validates {{chat}} placeholder, length limit, and enforces whitespace boundaries on custom templates', () => {
+    expect(validateHandoverTemplate('Take over {{chat}} and copy large files to artifacts/handover/{{session_id}}/')).toEqual({
+      ok: true,
+      value: 'Take over {{chat}} and copy large files to artifacts/handover/{{session_id}}/'
+    })
+    expect(validateHandoverTemplate('No placeholder here')).toEqual({
+      ok: false,
+      reason: 'missing_chat_placeholder'
+    })
+    expect(validateHandoverTemplate(`{{chat}} ${'a'.repeat(8000)}`)).toEqual({
+      ok: false,
+      reason: 'too_long'
+    })
+
+    const source = { id: 'sess_1111111111111111', title: 'Alpha' }
+    const tight = buildHandoverMessage(source, 'from{{chat}}to artifacts/handover/{{session_id}}/')
+    expect(tight.prompt).toBe('from @Alpha to artifacts/handover/sess_1111111111111111/')
+    expect(validChatReferences(tight.prompt, [tight.reference], 'sess_2222222222222222')).toEqual([tight.reference])
+
+    const missingFallback = buildHandoverMessage(source, 'fallback without placeholder {{session_id}}')
+    expect(missingFallback.prompt).toBe('@Alpha fallback without placeholder sess_1111111111111111')
+    expect(validChatReferences(missingFallback.prompt, [missingFallback.reference], 'sess_2222222222222222')).toEqual([missingFallback.reference])
+  })
+
+  it('rejects source chats whose title begins with @', () => {
+    expect(() => buildHandoverMessage({ id: 'sess_1111111111111111', title: '@ops' }))
+      .toThrow(/beginning with @/i)
   })
 })

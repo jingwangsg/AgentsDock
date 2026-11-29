@@ -897,9 +897,10 @@ function SystemRowView({ row, fontScale }: { row: Extract<TimelineRow, { kind: '
   const routeAudit = event.type === 'agent_handoff_route_created' ? 'created'
     : event.type === 'agent_handoff_route_updated' ? 'updated'
       : event.type === 'agent_handoff_route_deleted' ? 'deleted' : null
+  const handoverArchived = event.type === 'agent_handoff_chat_archived'
   // Route aliases are protocol handles, not chat names. Keep the receipt's
   // original data intact and resolve its exact target only for presentation.
-  const routeTargetTitle = useAppStore(state => routeAudit
+  const routeTargetTitle = useAppStore(state => (routeAudit || handoverArchived)
     ? state.sessions.find(session => session.id === event.target_session_id)?.title
     : undefined)
   const [showDigest, setShowDigest] = useRecyclingState(false, [row.key])
@@ -919,14 +920,16 @@ function SystemRowView({ row, fontScale }: { row: Extract<TimelineRow, { kind: '
   const interruption = isImportedProviderInterruption(event)
   const generating = digest && !['handoff_digest_received', 'handoff_digest_sent', 'handoff_digest_error'].includes(event.type)
   const title = interruption ? 'Claude interruption'
-    : routeAudit ? ROUTE_AUDIT_COPY[routeAudit].title
-      : event.type === 'team_message_sent' ? 'Team Network'
-        : event.type === 'provider_background_task_update' ? 'Claude background task'
-          : digest ? digestStatusTitle(event) : timelineEventLabel(event.type)
+    : handoverArchived ? 'Chat archived after handover'
+      : routeAudit ? ROUTE_AUDIT_COPY[routeAudit].title
+        : event.type === 'team_message_sent' ? 'Team Network'
+          : event.type === 'provider_background_task_update' ? 'Claude background task'
+            : digest ? digestStatusTitle(event) : timelineEventLabel(event.type)
   const text = interruption ? PROVIDER_INTERRUPTION_COPY[event.provider_origin.cause]
-    : routeAudit ? `${ROUTE_AUDIT_COPY[routeAudit].verb} approved chat route to ${routeTargetTitle?.trim() || event.target_title?.trim() || 'another chat'}.`
-      : event.type === 'team_message_sent' ? teamMessageSentLabel(event)
-        : digest ? digestStatusText(event) : messageText(event) || title
+    : handoverArchived ? `Archived ${routeTargetTitle?.trim() || event.target_title?.trim() || 'another chat'}${event.handover_and_archive ? ' (handover and archive)' : ''}. You can restore it from Archived.`
+      : routeAudit ? `${ROUTE_AUDIT_COPY[routeAudit].verb} approved chat route to ${routeTargetTitle?.trim() || event.target_title?.trim() || 'another chat'}.`
+        : event.type === 'team_message_sent' ? teamMessageSentLabel(event)
+          : digest ? digestStatusText(event) : messageText(event) || title
   const digestBody = event.type === 'handoff_digest_received' ? event.digest?.trim() : ''
   const accent = error ? colors.red : digest ? colors.orange : colors.blue
   return <View style={[styles.system, { backgroundColor: error ? colors.dangerSurface : digest ? colors.amberSurface : colors.surface, borderColor: accent }]}>

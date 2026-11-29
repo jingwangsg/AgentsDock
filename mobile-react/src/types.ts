@@ -255,6 +255,14 @@ export interface CodexGoalSnapshot {
   time_budget_exhausted?: boolean
 }
 
+export interface HandoverTemplatePreference {
+  template: string | null
+  default_template: string
+  default_templates?: Record<string, string>
+  placeholders: string[]
+  updated_at: string | null
+}
+
 export interface CodexGoalsConfiguration {
   enabled: boolean
   configurable: boolean
@@ -443,6 +451,7 @@ export interface Session {
   /** Present on a chat started by one standalone scheduled-job run; names the job and the chat that scheduled it. */
   scheduled_job_run?: { job_id: string; session_id: string } | null
   archived_at?: string | null
+  handover_and_archive?: boolean | null
   sort_order?: number | null
   created_at?: string | null
   updated_at?: string | null
@@ -685,6 +694,9 @@ export interface ChatReference {
   source_text_end: number
   action: ChatReferenceAction
   grant_intent?: true
+  /** Explicit user-turn authorization for handover-and-archive on this route. */
+  handover_archive?: true
+  handover_archive_mode?: 'menu' | 'new_agent'
   /** Optional durable action ceiling for a saved scheduled route hint. */
   route_action?: AgentCrossChatRouteAction
   /**
@@ -714,6 +726,8 @@ export interface NewAgentSettings {
   folder: string
   /** Where the chat starts; '' is the chosen server's default directory. Absent in a draft saved before it could be chosen. */
   cwd?: string
+  /** When true (same server only), authorize the parent chat to take over context/artifacts and archive this agent once complete. */
+  handover_and_archive?: boolean
 }
 
 /** One chat in a server's `/api/chats/search` list. */
@@ -998,6 +1012,7 @@ export interface Event {
   handoff_action?: ChatReferenceAction | null
   source_title?: string | null
   target_title?: string | null
+  handover_and_archive?: boolean | null
   handoff_preview?: string | null
   handoff_body_chars?: number | null
   handoff_body_sha256?: string | null
@@ -1335,6 +1350,9 @@ export interface CrossChatHandoffsCapability extends ServerCapability {
     secure_peer_fifo_barriers?: boolean
     async_route_v1?: boolean
     cross_server_chat_references?: boolean
+    handover_template?: boolean
+    handover_archive_routes?: boolean
+    new_agent_handover_and_archive?: boolean
     [key: string]: JsonValue | undefined
   }
   agent_routes?: {

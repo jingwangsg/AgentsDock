@@ -11,6 +11,7 @@ export const SESSION_MUTATION_FIELDS = [
   'provider_jobs_access',
   'pinned',
   'archived',
+  'handover_and_archive',
 ] as const
 
 export type SessionMutationField = typeof SESSION_MUTATION_FIELDS[number]

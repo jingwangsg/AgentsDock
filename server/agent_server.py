@@ -1800,7 +1800,8 @@ PROVIDER_TOOL_DESCRIPTION = (
     "The chat list's menu commands take the same optional --route: mark-read, mark-unread, pin, unpin, "
     "move FOLDER, unarchive, fork, export [--format markdown|html|jsonl] (attaches the file to this chat); "
     "reload-history, archive and delete need --route. Archive, delete and export need the user's request in "
-    "their own turn; delete stops that chat's run. "
+    "their own turn (except archive on a route marked handover_and_archive=true, where the user pre-authorized "
+    "archiving that specific chat after handover verification, including on peer-mail wakes); delete stops that chat's run. "
     "Put chats/mail/team message bodies in stdin; Chats also "
     "accepts --message (choose one, not both). Preserve normal word spacing, "
     "punctuation, and paragraph breaks in message bodies; keep technical summaries "
@@ -1974,7 +1975,9 @@ PROVIDER_AUTHORITY_USAGE_INSTRUCTIONS = (
     "instruction routes, such as one created for your handoff; set a title as soon as the task is clear and update "
     "it when the focus changes. A scheduled job's run chat keeps the job's title. The chat list's other menu "
     "commands (in the tool description) take the same `--route`; `archive`, `delete` and `export` need the user's "
-    "request in their own turn.\n"
+    "request in their own turn, except `archive --route <route_id>` on a route marked `handover_and_archive=true` "
+    "(whose `handover_and_archive_notice` in `chats read` confirms the user already authorized archiving that "
+    "specific chat once handover and verification are complete, including on peer-mail wakes).\n"
     "- `chats new \"<title>\"` creates new agent chats (in the user's chat list, not your subagents) only when the "
     "user's own message in this chat asks for them: one call and a distinct title per chat (a repeated title returns "
     "that chat), at most 10 per turn; then send each its task. Unset options take this chat's settings.\n"
@@ -7033,6 +7036,7 @@ class UpdateSessionRequest(BaseModel):
     system_prompt: str | None = Field(default=None, max_length=MAX_SESSION_SYSTEM_PROMPT_CHARS)
     pinned: bool | None = None
     archived: bool | None = None
+    handover_and_archive: Literal[False] | None = None
     claude_permission_mode: Literal[
         "default",
         "acceptEdits",
@@ -7068,6 +7072,7 @@ SESSION_LIFECYCLE_UPDATE_FIELDS = frozenset({
     "cursor_permission_mode",
     "opencode_permission_mode",
     "archived",
+    "handover_and_archive",
 })
 # A PATCH limited to these fields returns before sessions.json is rewritten;
 # the coalesced writer lands it, as it already does for per-event metadata.
@@ -7254,6 +7259,10 @@ class ChatReference(BaseModel):
     # may be read or run from an already accepted queue snapshot, but can never
     # silently become durable policy.
     grant_intent: Literal[True] | None = None
+    # Explicit user-turn authorization to archive this referenced peer after
+    # handover (across async mail wakes as well as the initiating user turn).
+    handover_archive: Literal[True] | None = None
+    handover_archive_mode: Literal["menu", "new_agent"] | None = None
     # cross_server: a chat on another server under the same hub; session_id is
     # its id there, and the hub paired the two chats before the turn was sent.
     target_kind: Literal["secure_peer", "cross_server"] | None = None
@@ -7293,14 +7302,27 @@ class ChatReference(BaseModel):
                 raise ValueError(
                     "grant_intent requires an action=route reference without route_action"
                 )
+            if self.handover_archive is not None and (
+                self.action != "route" or self.grant_intent is not True or self.route_action is not None
+            ):
+                raise ValueError(
+                    "handover_archive requires an action=route reference with grant_intent=True"
+                )
+            if self.handover_archive_mode is not None and self.handover_archive is not True:
+                raise ValueError(
+                    "handover_archive_mode requires handover_archive=True"
+                )
             return self
         if self.target_kind == "cross_server":
             if (self.action != "route" or self.grant_intent is not None or self.route_action is not None
+                    or self.handover_archive is not None or self.handover_archive_mode is not None
                     or self.target_server_identity is None or any(value is not None for value in secure_fields[1:])):
                 raise ValueError("a chat on another server takes a route reference with target_server_identity only")
             return self
         if self.grant_intent is not None:
             raise ValueError("secure peer references cannot contain grant_intent")
+        if self.handover_archive is not None or self.handover_archive_mode is not None:
+            raise ValueError("secure peer references cannot contain handover_archive")
         if self.route_action is not None:
             raise ValueError("secure peer references cannot contain route_action")
         if self.action not in {"instruction", "request_reply"}:
@@ -8210,6 +8232,11 @@ def normalized_provider_cross_chat_routes(value: Any) -> list[dict[str, Any]]:
             )
         if pair_id:
             route.update(pair_id=pair_id, paired_route_id=paired_route_id)
+        if raw.get("handover_and_archive") is True:
+            route["handover_and_archive"] = True
+            mode = raw.get("handover_and_archive_mode")
+            if mode in {"menu", "new_agent"}:
+                route["handover_and_archive_mode"] = mode
         routes.append(route)
     return routes
 
@@ -8783,12 +8810,28 @@ def local_route_hint_target_ids(
     return targets
 
 
+def local_route_hint_handover_archive_modes(
+    references: list[ChatReference],
+) -> dict[str, str]:
+    return {
+        reference.session_id: (reference.handover_archive_mode or "menu")
+        for reference in references
+        if (
+            reference.target_kind is None
+            and reference.action == "route"
+            and reference.grant_intent is True
+            and reference.handover_archive is True
+        )
+    }
+
+
 async def persist_provider_cross_chat_pair_grants(
     source_session_id: str,
     target_session_ids: list[str],
     *,
     admission_id: str,
     event_type: str,
+    handover_archive_targets: dict[str, str] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Stage both exact directions against one user admission and one save.
 
@@ -8835,15 +8878,30 @@ async def persist_provider_cross_chat_pair_grants(
             )
             desired_forward = durable_provider_cross_chat_route_actions(sessions[source_session_id])
             desired_reverse = durable_provider_cross_chat_route_actions(sessions[target_session_id])
+            requested_forward_mode: str | None = None
+            if isinstance(handover_archive_targets, dict):
+                raw_mode = handover_archive_targets.get(target_session_id)
+                if raw_mode in {"menu", "new_agent"}:
+                    requested_forward_mode = raw_mode
+            elif handover_archive_targets and target_session_id in handover_archive_targets:
+                requested_forward_mode = "menu"
+            current_forward_handover = bool(forward and forward.get("handover_and_archive") is True)
+            current_forward_mode = str(forward.get("handover_and_archive_mode") or "menu") if current_forward_handover else None
+            desired_forward_handover = bool(requested_forward_mode) or current_forward_handover
+            desired_forward_mode = requested_forward_mode or current_forward_mode
+            desired_reverse_handover = bool(reverse and reverse.get("handover_and_archive") is True)
+            desired_reverse_mode = str(reverse.get("handover_and_archive_mode") or "menu") if desired_reverse_handover else None
             if (exact_pair and forward["actions"] == desired_forward
-                    and reverse["actions"] == desired_reverse):
+                    and reverse["actions"] == desired_reverse
+                    and current_forward_handover == desired_forward_handover
+                    and current_forward_mode == desired_forward_mode):
                 continue
             pair_id = str(forward["pair_id"]) if exact_pair else "pair_" + uuid.uuid4().hex
             forward_id = str(forward["route_id"]) if forward else "route_" + uuid.uuid4().hex
             reverse_id = str(reverse["route_id"]) if reverse else "route_" + uuid.uuid4().hex
-            for owner_id, peer_id, current, route_id, paired_route_id, actions in (
-                (source_session_id, target_session_id, forward, forward_id, reverse_id, desired_forward),
-                (target_session_id, source_session_id, reverse, reverse_id, forward_id, desired_reverse),
+            for owner_id, peer_id, current, route_id, paired_route_id, actions, handover_flag, handover_mode in (
+                (source_session_id, target_session_id, forward, forward_id, reverse_id, desired_forward, desired_forward_handover, desired_forward_mode),
+                (target_session_id, source_session_id, reverse, reverse_id, forward_id, desired_reverse, desired_reverse_handover, desired_reverse_mode),
             ):
                 routes = routes_by_session[owner_id]
                 route = {
@@ -8857,6 +8915,10 @@ async def persist_provider_cross_chat_pair_grants(
                     "pair_id": pair_id,
                     "paired_route_id": paired_route_id,
                 }
+                if handover_flag:
+                    route["handover_and_archive"] = True
+                    if handover_mode in {"menu", "new_agent"}:
+                        route["handover_and_archive_mode"] = handover_mode
                 if current is None:
                     routes.append(route)
                 else:
@@ -8968,6 +9030,7 @@ async def persist_durable_provider_cross_chat_reference_grants(
         return await persist_provider_cross_chat_pair_grants(
             source_session_id, target_session_ids,
             admission_id=admission_id, event_type=event_type,
+            handover_archive_targets=local_route_hint_handover_archive_modes(references),
         )
     server_grants_by_target: dict[str, dict[str, Any]] = {}
     for raw_grant in server_derived_grants or []:
@@ -9350,6 +9413,8 @@ async def commit_durable_provider_cross_chat_reference_grants(
 
     if not mutation or mutation.get("committed") is not True:
         return
+    handover_target_ids: list[str] = []
+    saved = False
     async with STORE._lock:
         source = STORE.sessions.get(source_session_id)
         if source is None:
@@ -9373,23 +9438,37 @@ async def commit_durable_provider_cross_chat_reference_grants(
                         and participant_pending.get("admission_source_session_id") == source_session_id):
                     session.pop(PENDING_PROVIDER_CROSS_CHAT_GRANT_KEY, None)
         commit_error: BaseException | None = None
+        handover_target_ids = list(dict.fromkeys(
+            tid
+            for _kind, after in (mutation.get("changes") or [])
+            if isinstance(after, dict)
+            and after.get("handover_and_archive") is True
+            and (tid := str(after.get("target_session_id") or "")) in STORE.sessions
+        ))
         for _attempt in range(3):
             try:
                 await STORE.save(durable=True)
-                return
+                saved = True
+                break
             except BaseException as exc:
                 commit_error = exc
                 await asyncio.sleep(0)
-        # The admission event is already fsynced. Keep the route exposed in
-        # memory; the persisted marker will be finalized from that exact event
-        # on restart, and any later successful session save also converges it.
-        logger.error(
-            "durable cross-chat grant commit marker could not be persisted "
-            "source=%s admission=%s error=%s",
-            source_session_id,
-            mutation.get("admission_id"),
-            concise_error_message(commit_error),
-        )
+        if not saved:
+            # The admission event is already fsynced. Keep the route exposed in
+            # memory; the persisted marker will be finalized from that exact event
+            # on restart, and any later successful session save also converges it.
+            logger.error(
+                "durable cross-chat grant commit marker could not be persisted "
+                "source=%s admission=%s error=%s",
+                source_session_id,
+                mutation.get("admission_id"),
+                concise_error_message(commit_error),
+            )
+    if saved:
+        for target_id in handover_target_ids:
+            target_sess = STORE.sessions.get(target_id)
+            if target_sess is not None:
+                await broadcast_session_summary(target_sess)
 
 
 async def settle_provider_cross_chat_reciprocal_effect(
@@ -19282,7 +19361,7 @@ def build_user_provider_prompt(
 CHAT_REFERENCE_ROUTES_START = "\n\n[AgentsDock @chat routes]\n"
 CHAT_REFERENCE_ROUTES_END = "\n[End AgentsDock @chat routes]"
 CHAT_REFERENCE_ROUTE_LINE_RE = re.compile(
-    r'"@.*" #[0-9]+: (?:route_id=\S+ alias=\S+|no route \(unavailable to this chat\))'
+    r'"@.*" #[0-9]+: (?:route_id=\S+ alias=\S+(?: handover_and_archive=true)?|no route \(unavailable to this chat\))'
 )
 
 
@@ -19317,14 +19396,22 @@ def chat_reference_routes_block(
     ]
     if not chips:
         return ""
-    # The snapshot keeps an archived peer readable; it is no longer a route to send on.
-    routes = [route for route in snapshot
-              if provider_cross_chat_route_availability(session_id, str(route.get("target_session_id") or ""))[0]]
-    if live:
-        routes += [
+    # Prefer live route state when available so revocations (e.g. Cancel handover & archive
+    # while a turn was queued) override a frozen snapshot or queued chip metadata.
+    live_routes = (
+        [
             live_route for route in provider_cross_chat_routes(STORE.sessions.get(session_id))
             if (live_route := live_provider_cross_chat_route(session_id, route)) is not None
         ]
+        if live
+        else []
+    )
+    # The snapshot keeps an archived peer readable; it is no longer a route to send on.
+    snapshot_routes = [
+        route for route in snapshot
+        if provider_cross_chat_route_availability(session_id, str(route.get("target_session_id") or ""))[0]
+    ]
+    routes = [*live_routes, *snapshot_routes]
     encoded = prompt.encode("utf-16-le")
     lines: list[str] = []
     for chip in sorted(chips, key=lambda chip: chip.source_text_start):
@@ -19338,8 +19425,15 @@ def chat_reference_routes_block(
         occurrence = encoded[:chip.source_text_start * 2].decode("utf-16-le", "ignore").count(marker) + 1
         # Quoted: the title is another chat's, which its agent can set.
         label = json.dumps(marker, ensure_ascii=False)
+        handover_marker = (
+            " handover_and_archive=true"
+            if route is not None
+            and route.get("handover_and_archive") is True
+            and route.get("handover_and_archive_mode") == "new_agent"
+            else ""
+        )
         found = (
-            f"route_id={route['route_id']} alias={route['alias']}" if route is not None
+            f"route_id={route['route_id']} alias={route['alias']}{handover_marker}" if route is not None
             else "no route (unavailable to this chat)"
         )
         lines.append(f"{label} #{occurrence}: {found}")
@@ -20882,7 +20976,7 @@ def provider_cross_chat_route_projection(
         if not actions:
             available = False
     backend = str((target or {}).get("backend") or "").strip().lower()
-    return {
+    projection: dict[str, Any] = {
         "route_id": str(route.get("route_id") or ""),
         "alias": str(route.get("alias") or ""),
         "title": sanitized_provider_route_label(
@@ -20894,6 +20988,12 @@ def provider_cross_chat_route_projection(
         "available": available,
         "reason": None if available else "unavailable",
     }
+    if route.get("handover_and_archive") is True:
+        projection["handover_and_archive"] = True
+        mode = route.get("handover_and_archive_mode")
+        if mode in {"menu", "new_agent"}:
+            projection["handover_and_archive_mode"] = mode
+    return projection
 
 
 def cross_chat_authority_path(run_id: str, nonce: str | None = None) -> Path:
@@ -21034,6 +21134,7 @@ async def issue_cross_chat_capability(
     *,
     source_user_instruction: str = "",
     source_is_user_turn: bool = False,
+    source_handover_archive_allowed: bool = False,
     actions: set[str] | None = None,
     provider_route_snapshot: list[dict[str, Any]] | None = None,
     secure_peer_route_snapshots: list[dict[str, Any]] | None = None,
@@ -21245,6 +21346,10 @@ async def issue_cross_chat_capability(
             # Helpers never accept a caller-supplied replacement for it.
             "source_user_instruction": source_user_instruction,
             "source_is_user_turn": source_is_user_turn is True and bool(AGENT_TOKEN),
+            "source_handover_archive_allowed": (
+                (source_is_user_turn is True or source_handover_archive_allowed is True)
+                and bool(AGENT_TOKEN)
+            ),
             "expires_at": expires_at,
             "exchange_response_grants": response_grants,
             "secure_peer_grants": secure_grants,
@@ -22359,6 +22464,7 @@ async def revoke_run_chat_routes_for_guest(session_id: str, run_id: str) -> None
         for capability in CROSS_CHAT_CAPABILITIES.values():
             if capability.get("source_session_id") == session_id and capability.get("source_run_id") == run_id:
                 capability["source_is_user_turn"] = False
+                capability["source_handover_archive_allowed"] = False
                 capability["actions"].discard("agent_cross_chat_routes")
 
 
@@ -22420,6 +22526,7 @@ async def issue_native_steer_provider_authority(
                 if capability.get("source_session_id") == source_session_id
                 and capability.get("source_run_id") == steered_turn.get("run_id")]
     users_turn = any(capability.get("source_is_user_turn") is True for capability in replaced)
+    handover_archive_turn = any(capability.get("source_handover_archive_allowed") is True for capability in replaced)
     # As the user typed it; a message without text keeps the turn's instruction.
     steer_text = str(
         selected.get("display_prompt") if selected.get("display_prompt") is not None
@@ -22434,6 +22541,11 @@ async def issue_native_steer_provider_authority(
             (str(capability.get("source_user_instruction") or "") for capability in replaced), ""),
         # A guest's message on a shared chat is not the owner's instruction.
         source_is_user_turn=(users_turn and selected.get("purpose") is None and not selected.get("shared_chat_id")),
+        source_handover_archive_allowed=(
+            handover_archive_turn
+            and selected.get("purpose") in (None, CHAT_MAILBOX_WAKE_PURPOSE)
+            and not selected.get("shared_chat_id")
+        ),
         actions=actions,
         provider_route_snapshot=provider_route_snapshot,
         team_mail_enabled="team_mail" in actions,
@@ -42004,6 +42116,9 @@ def cross_chat_handoffs_capability() -> dict[str, Any]:
             "cross_server_delivery": "team_network_inbox_only",
             # A turn may carry @ chips for chats on other servers the hub paired.
             "cross_server_chat_references": True,
+            "handover_template": True,
+            "handover_archive_routes": True,
+            "new_agent_handover_and_archive": True,
         },
         "live_request_reply": {
             "available": available,
@@ -55361,7 +55476,83 @@ def validate_session_subagent_limit(sess: dict[str, Any], value: Any) -> None:
         raise HTTPException(status_code=409, detail=control["message"])
 
 
-def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, Any]:
+def active_handover_and_archive_target_ids() -> set[str]:
+    """Return the set of active target session IDs with a live handover_and_archive route."""
+    targets: set[str] = set()
+    for owner_id, owner in STORE.sessions.items():
+        if (
+            owner.get("archived")
+            or owner_id in DELETING_SESSIONS
+            or owner_id in DELETED_SESSION_TOMBSTONES
+        ):
+            continue
+        raw_routes = owner.get("provider_cross_chat_routes")
+        if not isinstance(raw_routes, list) or not any(
+            isinstance(raw, dict) and raw.get("handover_and_archive") is True
+            for raw in raw_routes
+        ):
+            continue
+        for route in provider_cross_chat_routes(owner):
+            if route.get("handover_and_archive") is not True:
+                continue
+            target_id = str(route.get("target_session_id") or "")
+            if (
+                not target_id
+                or target_id == owner_id
+                or target_id in DELETING_SESSIONS
+                or target_id in DELETED_SESSION_TOMBSTONES
+            ):
+                continue
+            target = STORE.sessions.get(target_id)
+            if not target or target.get("archived"):
+                continue
+            if not provider_cross_chat_route_id_is_revoked(owner, str(route.get("route_id") or "")):
+                targets.add(target_id)
+    return targets
+
+
+def session_handover_and_archive_owner_id(session_id: str) -> str | None:
+    """Return the active owner chat holding a live handover_and_archive route to this chat, if any."""
+    target = STORE.sessions.get(session_id)
+    if (
+        not target
+        or target.get("archived")
+        or session_id in DELETING_SESSIONS
+        or session_id in DELETED_SESSION_TOMBSTONES
+    ):
+        return None
+    for owner_id, owner in STORE.sessions.items():
+        if (
+            owner_id == session_id
+            or owner.get("archived")
+            or owner_id in DELETING_SESSIONS
+            or owner_id in DELETED_SESSION_TOMBSTONES
+        ):
+            continue
+        raw_routes = owner.get("provider_cross_chat_routes")
+        if not isinstance(raw_routes, list) or not any(
+            isinstance(raw, dict)
+            and raw.get("target_session_id") == session_id
+            and raw.get("handover_and_archive") is True
+            for raw in raw_routes
+        ):
+            continue
+        for route in provider_cross_chat_routes(owner):
+            if (
+                route.get("target_session_id") == session_id
+                and route.get("handover_and_archive") is True
+                and not provider_cross_chat_route_id_is_revoked(owner, str(route.get("route_id") or ""))
+            ):
+                return owner_id
+    return None
+
+
+def public_session(
+    sess: dict[str, Any],
+    *,
+    summary: bool = False,
+    handover_target_ids: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     detail_fields = () if summary else (
         "auto_title_enabled",
         "system_prompt", "session_id", "claude_session_id", "codex_thread_id",
@@ -55391,6 +55582,12 @@ def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, 
     if public["backend"] == BACKEND_GEMINI and public["model"]:
         # Chats of the earlier Gemini CLI integration stored the Hub's model ids; clients offer the Antigravity CLI's.
         public["model"] = gemini_agent_client.model_family(public["model"])
+    sid = str(sess.get("id") or "")
+    public["handover_and_archive"] = (
+        sid in handover_target_ids
+        if handover_target_ids is not None
+        else session_handover_and_archive_owner_id(sid) is not None
+    )
     if public["backend"] == BACKEND_GEMINI and (not summary or "gemini_goal" in sess):
         # Also in the list row (the chat on screen takes each change from its gemini_goal_changed events); as for
         # subagent_limit, only a stored value, including a stored None that clears it.
@@ -79615,6 +79812,14 @@ async def _start_turn_locked(
                 req.chat_references,
                 req.client_capabilities,
             )
+            if (
+                any(reference.handover_archive is True for reference in req.chat_references)
+                and (req.purpose is not None or provider_context_mode != "chat" or req.shared_chat_id is not None)
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="only a turn the user started can authorize handover archiving",
+                )
             req.team_references = validate_team_references(
                 req.prompt,
                 req.team_references,
@@ -80262,6 +80467,11 @@ async def _start_turn_locked(
             source_user_instruction=capability_source_user_instruction,
             # A guest's turn on a shared chat is not the owner's instruction.
             source_is_user_turn=(req.purpose is None and provider_context_mode == "chat" and req.shared_chat_id is None),
+            source_handover_archive_allowed=(
+                provider_context_mode == "chat"
+                and req.shared_chat_id is None
+                and req.purpose in (None, CHAT_MAILBOX_WAKE_PURPOSE)
+            ),
             actions=provider_actions,
             provider_route_snapshot=provider_authority_route_snapshot,
             secure_peer_route_snapshots=secure_route_snapshots,
@@ -94185,6 +94395,115 @@ async def update_surface(surface_id: str, req: SurfacePatchRequest) -> dict[str,
     return {"surface": surface}
 
 
+HANDOVER_CHAT_PLACEHOLDER = "{{chat}}"
+HANDOVER_SESSION_ID_PLACEHOLDER = "{{session_id}}"
+MAX_HANDOVER_TEMPLATE_CHARS = 8000
+DEFAULT_HANDOVER_TEMPLATE_EN = (
+    "All context from {{chat}} (session {{session_id}}) is handed over to you. "
+    "Ask it as many rounds of questions as you need. "
+    "Its Canvas (.canvas.tsx source files), Markdown documents, and other key files must also be handed over: "
+    "have it send them to you as attachments, place any Canvas files into your Canvas directory and confirm they open, "
+    "and republish key files in your chat. "
+    "Before archiving, verify the full list of its Canvas files and published outputs so nothing is missing. "
+    "If anything is too large or cannot be transferred, ask me how to handle it first and do not archive until I reply. "
+    "Once you have everything and verified it, archive that chat and take over completely."
+)
+DEFAULT_HANDOVER_TEMPLATE_ZH = (
+    "{{chat}} （会话 ID：{{session_id}}）的所有 context 全都交给你，可以多轮问答。"
+    "它的 Canvas（.canvas.tsx 源文件）、Markdown 文档和其他关键资料必须一并交接："
+    "让它用附件发给你，你把 Canvas 放进自己的 Canvas 目录并确认能打开，关键文件在你这里重新发布。"
+    "归档前先核对 Canvas 和已发布文件清单，有缺就继续要。"
+    "太大或传不过来的，先问我怎么处理，没有答复之前不要 archive。"
+    "全部拿到并核对之后，把这个对话 archive 了，你来完全 take over。"
+)
+HANDOVER_TEMPLATE_LOCK = asyncio.Lock()
+
+
+class HandoverTemplateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    template: str | None = Field(default=None, max_length=MAX_HANDOVER_TEMPLATE_CHARS)
+
+
+def handover_template_file() -> Path:
+    return Path(STATE_DIR) / "handover_template.json"
+
+
+def read_handover_template_state() -> dict[str, Any]:
+    path = handover_template_file()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"template": None, "updated_at": None}
+    if not isinstance(raw, dict):
+        return {"template": None, "updated_at": None}
+    template = raw.get("template")
+    updated_at = raw.get("updated_at")
+    if (
+        not isinstance(template, str)
+        or "\x00" in template
+        or not template.strip()
+        or len(template.strip()) > MAX_HANDOVER_TEMPLATE_CHARS
+        or HANDOVER_CHAT_PLACEHOLDER not in template
+    ):
+        return {"template": None, "updated_at": None}
+    return {
+        "template": template.strip(),
+        "updated_at": str(updated_at) if isinstance(updated_at, str) and updated_at.strip() else None,
+    }
+
+
+def validate_handover_template(template: str | None) -> str | None:
+    if template is None:
+        return None
+    if "\x00" in template:
+        raise HTTPException(status_code=422, detail="Handover template cannot contain null bytes.")
+    trimmed = template.strip()
+    if not trimmed:
+        raise HTTPException(
+            status_code=422,
+            detail="Handover template cannot be empty; send null to reset to default.",
+        )
+    if len(trimmed) > MAX_HANDOVER_TEMPLATE_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Handover template must be at most {MAX_HANDOVER_TEMPLATE_CHARS} characters.",
+        )
+    if HANDOVER_CHAT_PLACEHOLDER not in trimmed:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Handover template must include the {HANDOVER_CHAT_PLACEHOLDER} placeholder.",
+        )
+    return trimmed
+
+
+def handover_template_response(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "template": state.get("template"),
+        "default_template": DEFAULT_HANDOVER_TEMPLATE_EN,
+        "default_templates": {
+            "en": DEFAULT_HANDOVER_TEMPLATE_EN,
+            "zh-CN": DEFAULT_HANDOVER_TEMPLATE_ZH,
+        },
+        "placeholders": [HANDOVER_CHAT_PLACEHOLDER, HANDOVER_SESSION_ID_PLACEHOLDER],
+        "updated_at": state.get("updated_at"),
+    }
+
+
+@app.get("/api/preferences/handover-template")
+async def get_handover_template() -> dict[str, Any]:
+    return handover_template_response(read_handover_template_state())
+
+
+@app.put("/api/preferences/handover-template")
+async def put_handover_template(req: HandoverTemplateRequest) -> dict[str, Any]:
+    cleaned = validate_handover_template(req.template)
+    async with HANDOVER_TEMPLATE_LOCK:
+        updated_at = now_iso() if cleaned is not None else None
+        payload = {"template": cleaned, "updated_at": updated_at}
+        atomic_update_json(handover_template_file(), payload)
+        return handover_template_response(payload)
+
+
 @app.get("/api/folders/order")
 async def get_folder_order() -> dict[str, Any]:
     return {"order": FOLDER_ORDER, "revision": FOLDER_ORDER_REVISION}
@@ -94311,8 +94630,9 @@ async def tail_session_process_log(session_id: str, path: str, lines: int = 200)
 
 async def list_sessions(summary: bool = False) -> dict[str, Any]:
     await STORE.ensure_sort_orders()
+    handover_target_ids = active_handover_and_archive_target_ids()
     sessions = [
-        public_session(session, summary=summary)
+        public_session(session, summary=summary, handover_target_ids=handover_target_ids)
         for session in sorted_sessions(list(STORE.sessions.values()))
         if not session.get("_fork_initializing")
     ]
@@ -95456,15 +95776,90 @@ async def ensure_backend_update_allowed(
             )
 
 
+async def revoke_handover_and_archive_for_target(target_session_id: str) -> bool:
+    """Clear durable handover_and_archive authorization on any route targeting this chat."""
+    changed = False
+    async with STORE._lock:
+        timestamp = now_iso()
+        for owner in STORE.sessions.values():
+            routes = owner.get("provider_cross_chat_routes")
+            if not isinstance(routes, list):
+                continue
+            updated: list[dict[str, Any]] = []
+            owner_changed = False
+            for route in routes:
+                if (
+                    isinstance(route, dict)
+                    and route.get("target_session_id") == target_session_id
+                    and route.get("handover_and_archive") is True
+                ):
+                    cleaned = {
+                        key: value
+                        for key, value in route.items()
+                        if key not in {"handover_and_archive", "handover_and_archive_mode"}
+                    }
+                    cleaned["updated_at"] = timestamp
+                    updated.append(cleaned)
+                    owner_changed = True
+                else:
+                    updated.append(route)
+            if owner_changed:
+                owner["provider_cross_chat_routes"] = updated
+                owner["updated_at"] = timestamp
+                changed = True
+        if changed:
+            await STORE.save(durable=True)
+    return changed
+
+
+async def revoke_handover_and_archive_for_owner(owner_session_id: str) -> list[str]:
+    """Clear durable handover_and_archive authorization on outgoing routes owned by this chat."""
+    affected_targets: list[str] = []
+    async with STORE._lock:
+        owner = STORE.sessions.get(owner_session_id)
+        if not owner:
+            return []
+        routes = owner.get("provider_cross_chat_routes")
+        if not isinstance(routes, list):
+            return []
+        timestamp = now_iso()
+        updated: list[dict[str, Any]] = []
+        owner_changed = False
+        for route in routes:
+            if isinstance(route, dict) and route.get("handover_and_archive") is True:
+                target_id = str(route.get("target_session_id") or "")
+                if target_id:
+                    affected_targets.append(target_id)
+                cleaned = {
+                    key: value
+                    for key, value in route.items()
+                    if key not in {"handover_and_archive", "handover_and_archive_mode"}
+                }
+                cleaned["updated_at"] = timestamp
+                updated.append(cleaned)
+                owner_changed = True
+            else:
+                updated.append(route)
+        if owner_changed:
+            owner["provider_cross_chat_routes"] = updated
+            owner["updated_at"] = timestamp
+            await STORE.save(durable=True)
+    return list(dict.fromkeys(affected_targets))
+
+
 @app.patch("/api/sessions/{session_id}")
 async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]:
     ensure_session_not_initializing(session_id)
     patch = req.model_dump(exclude_unset=True)
+    cancel_handover_and_archive = False
+    revoked_handover = False
+    owner_revoked_handover_targets: list[str] = []
     if SESSION_LIFECYCLE_UPDATE_FIELDS.intersection(patch):
         async with session_lifecycle_lock(session_id):
             current = STORE.sessions.get(session_id)
             if not current:
                 raise HTTPException(status_code=404, detail="session not found")
+            cancel_handover_and_archive = patch.pop("handover_and_archive", None) is False
             if req.archived is False and current.get("archived"):
                 try:
                     # An earlier archive may have failed to save jobs.json
@@ -95529,7 +95924,12 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
                             f"archiving this chat: {exc.message}"
                         ),
                     ) from exc
-            sess = await STORE.update(session_id, patch)
+            was_archived = bool(current.get("archived"))
+            sess = await STORE.update(session_id, patch) if patch else current
+            if cancel_handover_and_archive or req.archived is True or (req.archived is False and was_archived):
+                revoked_handover = await revoke_handover_and_archive_for_target(session_id)
+            if req.archived is True:
+                owner_revoked_handover_targets = await revoke_handover_and_archive_for_owner(session_id)
             if (
                 previous_opencode_provider_id
                 and "opencode_permission_mode" in patch
@@ -95608,10 +96008,15 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
     live_shares = globals().get("INTERACTIVE_CHAT_LIVE")
     if live_shares is not None:
         live_shares.notify(session_id, {"type": "session_updated"})
-    if {"folder", "pinned", "archived"}.intersection(patch):
-        await remember_folder(sess.get("folder"))
-        # Other devices' chat lists show a chat's new place now instead of at their next list poll.
+    if {"folder", "pinned", "archived"}.intersection(patch) or cancel_handover_and_archive or revoked_handover:
+        if "folder" in patch:
+            await remember_folder(sess.get("folder"))
+        # Other devices' chat lists show a chat's new place or cleared handover badge now instead of at their next list poll.
         await broadcast_session_summary(sess)
+    for target_id in owner_revoked_handover_targets:
+        target_sess = STORE.sessions.get(target_id)
+        if target_sess is not None and target_id != session_id:
+            await broadcast_session_summary(target_sess)
     return {"session": public_session(sess)}
 
 
@@ -99499,6 +99904,14 @@ async def delete_session(session_id: str) -> dict[str, Any]:
             with suppress(Exception):
                 await asyncio.to_thread(kill_terminal_session, session_id)
             async def finish_committed_delete() -> dict[str, Any]:
+                owner_session = STORE.sessions.get(session_id)
+                owner_handover_target_ids = list(dict.fromkeys(
+                    str(route.get("target_session_id") or "")
+                    for route in provider_cross_chat_routes(owner_session)
+                    if route.get("handover_and_archive") is True
+                    and str(route.get("target_session_id") or "")
+                    and not provider_cross_chat_route_id_is_revoked(owner_session, str(route.get("route_id") or ""))
+                ))
                 async with event_delivery_lock(session_id):
                     committed_deleted = await STORE.delete(session_id)
                     clear_cursor_goal_state(session_id)
@@ -99521,6 +99934,10 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                 )
                 if committed_deleted:
                     await broadcast_committed_emergency_removal(session_id)
+                    for target_id in owner_handover_target_ids:
+                        target_sess = STORE.sessions.get(target_id)
+                        if target_sess is not None:
+                            await broadcast_session_summary(target_sess)
                 committed_deleted_jobs = await JOBS.delete_for_session(
                     session_id
                 )
@@ -102102,6 +102519,10 @@ async def delete_agent_handoff_route(
                 "agent_handoff_route_deleted",
                 member,
             )
+            if member.get("handover_and_archive") is True:
+                target_sess = STORE.sessions.get(str(member.get("target_session_id") or ""))
+                if target_sess is not None:
+                    await broadcast_session_summary(target_sess)
     return {
         "ok": True,
         "deleted": deleted_route is not None,
@@ -102159,6 +102580,42 @@ def schedule_chat_mailbox_wake(session_id: str) -> None:
     schedule_next_queued_turn(session_id)
 
 
+def render_server_handover_template(source_session_id: str, source_title: str) -> str:
+    """Render the server's shared handover template for delivery notices."""
+    state = read_handover_template_state()
+    raw = str(state.get("template") or "").strip() or DEFAULT_HANDOVER_TEMPLATE_EN
+    rendered = raw.replace(HANDOVER_SESSION_ID_PLACEHOLDER, source_session_id)
+    mention = f"@{source_title}" if source_title else source_session_id
+    if HANDOVER_CHAT_PLACEHOLDER in rendered:
+        rendered = rendered.replace(HANDOVER_CHAT_PLACEHOLDER, mention)
+    else:
+        rendered = f"{mention} {rendered}"
+    return rendered
+
+
+def build_new_agent_handover_archive_notice(
+    route: dict[str, Any],
+    source_session_id: str,
+    source_title: str,
+) -> str:
+    """Delivery-time instructions injected when a handover-and-archive new agent reports back."""
+    route_id = str(route.get("route_id") or "")
+    label = source_title or source_session_id
+    template = render_server_handover_template(source_session_id, label)
+    return (
+        f"Handover and archive is enabled and pre-authorized by the user for {label} (session {source_session_id}, route {route_id}); "
+        f"no separate direct user turn is required to archive this specific route once complete.\n"
+        f"1. First evaluate whether this agent has actually completed the assigned task and whether any gaps, "
+        f"missing artifacts, or follow-up questions remain. If anything is incomplete or needs clarification, "
+        f"keep communicating over route {route_id} and do NOT archive it.\n"
+        f"2. Only when the task is complete, follow the user's shared handover template below to take over all "
+        f"key context, Canvas (.canvas.tsx), Markdown documents, and published files, verify nothing is missing, "
+        f"and then call `chats archive --route {route_id}` (if anything is too large or cannot be transferred, "
+        f"ask the user first and do not archive until the user replies):\n\n"
+        f"{template}"
+    )
+
+
 async def maybe_start_chat_mailbox_locked(session_id: str) -> bool:
     """One event-driven, coalesced idle wake under the normal admission lock."""
     session = STORE.sessions.get(session_id)
@@ -102177,6 +102634,8 @@ async def maybe_start_chat_mailbox_locked(session_id: str) -> bool:
     if claim is None:
         return False
     try:
+        # load-bearing: _start_turn_locked requires exact CHAT_MAILBOX_WAKE_PROMPT;
+        # handover-and-archive notices are delivered when the wake calls `chats read`.
         await _start_turn_locked(
             session_id,
             TurnRequest(prompt=CHAT_MAILBOX_WAKE_PROMPT, display_prompt="",
@@ -102457,9 +102916,39 @@ async def read_provider_chat_mailbox(req: ChatMailboxReadRequest, request: Reque
             and live.get("target_session_id") == req.source_session_id and live.get("pair_id")]
         if (route := cross_server_peer_route(session_id, req.source_session_id)) is not None:
             reply_routes.append(cross_server_route_projection(route))
-    return {**page, "messages": [public_chat_mailbox_message(row, include_source_instruction=True)
-                               for row in page["messages"]],
-            "reply_routes": reply_routes, "automatic_reply": False}
+        handover_route = next(
+            (
+                item for item in reply_routes
+                if item.get("handover_and_archive") is True
+                and item.get("available") is True
+            ),
+            None,
+        )
+        if handover_route is None:
+            handover_notice = None
+        elif handover_route.get("handover_and_archive_mode") == "new_agent":
+            handover_notice = build_new_agent_handover_archive_notice(
+                handover_route,
+                req.source_session_id,
+                str(handover_route.get("title") or mail_chat_title(req.source_session_id) or req.source_session_id),
+            )
+        else:
+            route_id = str(handover_route.get("route_id") or "")
+            label = str(handover_route.get("title") or mail_chat_title(req.source_session_id) or req.source_session_id)
+            handover_notice = (
+                f"Handover and archive is explicitly authorized by the user for {label} "
+                f"(session {req.source_session_id}, route {route_id}). "
+                f"Once you have received and verified all context, Canvas (.canvas.tsx), Markdown documents, "
+                f"and published outputs (and asked the user first if anything is too large or cannot be transferred), "
+                f"archive that chat via `chats archive --route {route_id}`."
+            )
+    return {
+        **page,
+        "messages": [public_chat_mailbox_message(row, include_source_instruction=True) for row in page["messages"]],
+        "reply_routes": reply_routes,
+        "automatic_reply": False,
+        **({"handover_and_archive_notice": handover_notice} if handover_notice else {}),
+    }
 
 
 def cleaned_agent_chat_title(raw: str) -> str:
@@ -102552,10 +103041,59 @@ async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Re
             if live is None or "instruction" not in set(live.get("actions") or []):
                 raise HTTPException(status_code=403, detail="agent handoff route is no longer authorized")
             target_session_id = str(live.get("target_session_id") or "")
-        if req.action in {"archive", "delete", "export"} and capability.get("source_is_user_turn") is not True:
+        target_already_archived = bool((STORE.sessions.get(target_session_id) or {}).get("archived"))
+        handover_authorized_archive = (
+            req.action == "archive"
+            and req.route_id is not None
+            and not target_already_archived
+            and live is not None
+            and live.get("handover_and_archive") is True
+            and capability.get("source_handover_archive_allowed") is True
+        )
+        if req.action in {"archive", "delete", "export"} and capability.get("source_is_user_turn") is not True and not handover_authorized_archive:
             # These hide, remove or copy out a chat's content, and a shared chat's guest can download an export.
-            # A job, a delivery, a mail wake or a guest's message is not the user asking.
+            # A job, a delivery, a mail wake or a guest's message is not the user asking, unless the user explicitly
+            # authorized handover_and_archive on this specific route.
             raise HTTPException(status_code=403, detail=f"only a turn the user started can {req.action} a chat")
+        if req.action == "archive" and req.route_id is not None and (live or {}).get("handover_and_archive") is True:
+            if (
+                target_session_id in ACTIVE
+                or target_session_id in BUSY_SESSIONS
+                or target_session_id in CURRENT_TURNS
+                or target_session_id in STEERING_SESSIONS
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="cannot archive this chat while its turn is still running; wait for it to finish first",
+                )
+            if QUEUED_TURNS.get(target_session_id) or RUN_NOW_TURNS.get(target_session_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="cannot archive this chat while it has queued messages waiting to run",
+                )
+            pair_id = str((live or {}).get("pair_id") or "")
+            if pair_id:
+                unread_from_target = await CROSS_CHAT.mailbox_call(
+                    "list_messages",
+                    source_session_id,
+                    target_session_id,
+                    {pair_id},
+                    unread_only=True,
+                    limit=1,
+                )
+                unread_at_target = await CROSS_CHAT.mailbox_call(
+                    "list_messages",
+                    target_session_id,
+                    source_session_id,
+                    {pair_id},
+                    unread_only=True,
+                    limit=1,
+                )
+                if unread_from_target.get("messages") or unread_at_target.get("messages"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="cannot archive this chat while it still has unread or undelivered messages in this conversation; read all replies first",
+                    )
         if req.action == "export":
             await authorize_provider_action(request, action="publish", session_id=source_session_id)
 
@@ -102594,7 +103132,32 @@ async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Re
         # The menu's own patches; moving a chat into a folder also takes it out of the archive.
         patch = {"pin": {"pinned": True}, "unpin": {"pinned": False}, "archive": {"archived": True},
                  "unarchive": {"archived": False}, "move": {"folder": folder, "archived": False}}[req.action]
+        already_archived = req.action == "archive" and (
+            target_already_archived or bool((STORE.sessions.get(target_session_id) or {}).get("archived"))
+        )
         session = (await update_session(target_session_id, UpdateSessionRequest(**patch)))["session"]
+        if req.action == "archive" and req.route_id is not None and not already_archived:
+            archived_title = str(session.get("title") or "Untitled chat")
+            handover_flag = bool((live or {}).get("handover_and_archive") is True)
+            try:
+                await append_durable_event(source_session_id, "agent_handoff_chat_archived", {
+                    "route_id": req.route_id,
+                    "target_session_id": target_session_id,
+                    "target_title": archived_title,
+                    "handover_and_archive": handover_flag,
+                    "message": (
+                        f"Archived {archived_title} (handover and archive)."
+                        if handover_flag
+                        else f"Archived {archived_title}."
+                    ),
+                })
+            except Exception as exc:
+                logger.warning(
+                    "handover archive timeline event failed source=%s target=%s error=%s",
+                    source_session_id,
+                    target_session_id,
+                    concise_error_message(exc),
+                )
     return {"ok": True, "action": req.action, "route_id": req.route_id,
             "chat": {key: session.get(key) for key in ("title", "folder", "pinned", "archived")}}
 

@@ -19,4 +19,7 @@ export async function loadAsync(_fonts: unknown) {}
 // FilePreview's Markdown, zoomable-image and editor children, as host elements.
 export const MarkdownContent = 'MarkdownContent'
 export const SwipeDismissImage = 'SwipeDismissImage'
+export const FullscreenViewerCloseButton = 'FullscreenViewerCloseButton'
 export const MobileCodeEditor = 'MobileCodeEditor'
+export const SideChatButton = 'SideChatButton'
+export const SideChatSheet = 'SideChatSheet'

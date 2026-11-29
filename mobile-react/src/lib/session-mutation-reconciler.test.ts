@@ -188,3 +188,30 @@ const session = (patch: Partial<Session> = {}): Session => ({
   assert.equal(merged.claude_session_id, 'claude-abc', 'provider ids missing from the summary row must be retained')
   assert.equal(reconciler.reconcileIncoming(merged, session({ title: 'Renamed elsewhere', updated_at: 'later' }), reconciler.captureRead()), merged, 'an unchanged summary row must keep the session identity')
 }
+
+{
+  // Cancel handover & archive rolls back on failure and resists stale GET /api/sessions polls.
+  const reconciler = new SessionMutationReconciler()
+  let current = session({ handover_and_archive: true, updated_at: '2026-11-30T00:00:00Z' })
+  const failedCancel = reconciler.begin(current, { handover_and_archive: false })
+  current = { ...current, handover_and_archive: false }
+  current = reconciler.fail(current, failedCancel)
+  assert.equal(current.handover_and_archive, true, 'a failed Cancel handover & archive must roll back to true')
+
+  const stalePoll = reconciler.captureRead()
+  const okCancel = reconciler.begin(current, { handover_and_archive: false })
+  current = { ...current, handover_and_archive: false }
+  current = reconciler.succeed(
+    current,
+    session({ handover_and_archive: false, updated_at: '2026-11-30T00:00:02Z' }),
+    okCancel,
+  )
+  assert.equal(current.handover_and_archive, false)
+
+  current = reconciler.reconcileIncoming(
+    current,
+    session({ handover_and_archive: true, updated_at: '2026-11-30T00:00:01Z' }),
+    stalePoll,
+  )
+  assert.equal(current.handover_and_archive, false, 'a stale session poll must not restore a canceled handover_and_archive badge')
+}
