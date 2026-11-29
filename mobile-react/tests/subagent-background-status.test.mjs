@@ -55,6 +55,24 @@ test('a background Claude agent keeps running after the user stops its turn, unt
   assert.equal(subagentsFromEvents([...stopped.slice(0, 3), event(4, 'turn_stopped', { backend: 'claude' })])[0].status, 'stopped')
 })
 
+test('a background Claude agent ends from a task_updated frame alone', () => {
+  // Stop on one agent (the CLI's stop_task) and an older CLI's interrupt report the end as a patch.
+  const tool = { id: 'tool-bg', name: 'Agent', input: { description: 'Long review', run_in_background: true } }
+  const running = [
+    event(1, 'tool_started', { backend: 'claude', tool }),
+    event(2, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_started', task_id: 'task-bg', tool_use_id: 'tool-bg', description: 'Long review', is_backgrounded: true, task_type: 'local_agent' }) }),
+    event(3, 'turn_finished', { backend: 'claude', stopped: true }),
+    // A patch without a status (the task moved to the background) changes nothing.
+    event(4, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'task-bg', patch: { is_backgrounded: true } }) }),
+  ]
+  assert.equal(subagentsFromEvents(running)[0].status, 'running')
+  const killed = event(5, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'task-bg', patch: { status: 'killed' } }) })
+  assert.equal(subagentsFromEvents([...running, killed])[0].status, 'killed')
+  // A late patch cannot make an ended agent run again.
+  const late = event(6, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'task-bg', patch: { status: 'running' } }) })
+  assert.equal(subagentsFromEvents([...running, killed, late])[0].status, 'killed')
+})
+
 test('a foreground Claude agent still completes with its tool result', () => {
   const tool = { id: 'tool-fg', name: 'Agent', input: { description: 'Quick check' } }
   const [quick] = subagentsFromEvents([

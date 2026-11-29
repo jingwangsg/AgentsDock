@@ -304,6 +304,17 @@ export function subagentsFromEvents(events: readonly Event[], ownerBackend?: Sub
           agent.summary = compactText(raw.summary)
           note(agent, event.ts, raw.summary || `Subagent ${subagentStatusLabel(agent.status)}`)
         }
+      } else if (raw.type === 'system' && subtype === 'task_updated' && taskId) {
+        // An agent stopped on its own (the CLI's stop_task), or ended by an older CLI, can end with this frame alone.
+        const agent = agents.get(taskKeys.get(taskAlias('claude', taskId, runId)) || claudeTaskKeys.get(taskId) || '')
+        const patch = asRecord(raw.patch)
+        if (agent && patch.status) {
+          const nextStatus = normalizedStatus(patch.status)
+          if (!ACTIVE_STATUSES.has(agent.status) && ACTIVE_STATUSES.has(nextStatus)) continue
+          agent.status = nextStatus
+          agent.summary = compactText(patch.summary) || agent.summary
+          note(agent, event.ts, patch.summary || `Subagent ${subagentStatusLabel(agent.status)}`)
+        }
       } else if (parentToolId) {
         const agent = agents.get(toolKeys.get(toolAlias('claude', runId, parentToolId)) || '')
         if (agent && ACTIVE_STATUSES.has(agent.status)) note(agent, event.ts, childActivity(raw))
