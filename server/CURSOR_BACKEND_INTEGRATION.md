@@ -22,6 +22,11 @@ and model listing. A legacy installed binary is reported as incompatible and
 cannot shadow a later compatible candidate. The compatibility-probed absolute
 path is fenced into the admitted turn and reused for catalog/spawn.
 
+A probe command that times out or cannot be started is not a compatibility
+result. A ready result stays while the probed file is unchanged (inode, size,
+modification time). Otherwise the runtime is reported as not checked
+(`status = "unknown"`), turns are refused, and the next attempt probes again.
+
 No CLI is installed or upgraded automatically. Runtime diagnostics name the
 resolved executable in login/update actions while keeping the internal path
 out of public payloads.
