@@ -1,5 +1,15 @@
 # Public development log
 
+## 2026-11-30 — Merged-tree verification & local Desktop 166 / Android 107 packages
+
+- Integrated Cursor scheduled jobs (`feat/cursor-scheduled-jobs`), Cursor interrupted sub-agent survival and recovery (`fix/cursor-interrupted-subagents-survival`), and Claude/Codex interrupted sub-agent lifecycle fixes (`fix/claude-codex-interrupted-subagents`) onto `main` after independent read-only reviews, and aligned `server/tests/test_session_forking.py` with `SESSION_LIFECYCLE_UPDATE_FIELDS` including `handover_and_archive`.
+- **Merged-tree verification:**
+  - Server (`server/`): `bash -n`, `node --check`, `py_compile`, and 20 sequential isolated-state suites passed (1,381/1,381 tests: `test_agentsdock_jobs` 28, `test_standalone_job_chats` 18, `test_job_schedules` 89, `test_agent_cross_chat_routes` 96, `test_cursor_process_guard` 11, `test_subagent_snapshot` 34, `test_session_rewind` 100, `test_session_forking` 58, `test_queue_steer` 108, `test_runtime_diagnostics` 76, `test_cursor_local_import` 51, `test_run_cursor` 141, `test_cursor_agent_client` 66, `test_opencode_agent_client` 55, `test_claude_sdk_client` 141, `test_claude_sdk_runner` 111, `test_claude_background_release` 11, `test_codex_subagent_lifecycle` 18, `test_cross_chat_handoffs` 145, `test_wedge_codex_config` 24).
+  - Desktop (`electron/`): `pnpm typecheck` (0 errors); full Vitest run passed (`296 passed | 1 skipped`, `5,793 passed | 5 skipped`); script & license tests passed (`13/13`); built and verified `AgentsDock-0.2.0-166-mac-arm64.pkg` (`pkgutil --expand-full`, `codesign --verify --deep --strict`, `CFBundleVersion=166`).
+  - Mobile (`mobile-react/`): verified `agentsdock-browser-loopback` synced into `node_modules`; `pnpm typecheck` (0 errors); `test:history`, `test:downloads`, `test:analytics`, `test:upload`, `test:terminal`, `test:server-setup`, `tests/*.test.mjs` (`468 passed, 0 failed, 1 skipped`), and all 27 `run-component-tests.mjs` `.test.tsx` suites passed; built and verified `AgentsDock-0.1.1-107-sideload.apk` (`aapt2 dump badging` `versionCode=107 versionName=0.1.1`, `apksigner verify`, Android platform & updater contract tests `11/11`).
+- **Untested boundaries:** Interactive launch of the final packaged Desktop build 166 installer, on-device/emulator launch of the final packaged Android build 107 APK (each feature branch exercised real Electron / isolated Android emulator / real Cursor, Claude, and Codex CLIs prior to merge), and physical iOS device.
+- Availability: local Desktop `.pkg` (build 166) and local Android sideload `.apk` (build 107) built; source pushed to `origin/main`.
+
 ## 2026-11-30 — Claude and Codex subagents finish after a chat Stop
 
 - A chat Stop now interrupts the parent Codex turn and leaves its native child threads working. A second Stop on the idle chat also leaves them working. After the child finishes, its row stays under the turn that started it. An idle thread and a late interaction no longer turn an interrupted child into a successful one or a completed child back into a running one.
