@@ -2863,6 +2863,13 @@ class ClaudeSDKSupervisor:
         except Exception:
             logger.debug("Claude awaiting-background observer failed", exc_info=True)
 
+    async def _notify_unowned_task_end(self, message: Any) -> None:
+        assert self._unowned_task_observer is not None
+        try:
+            await self._unowned_task_observer(self.chat_id, message)
+        except Exception:
+            logger.debug("Claude unowned-task observer failed", exc_info=True)
+
     async def _handle_release_awaiting(self, command: _ReleaseAwaiting) -> None:
         active = self._active_run
         if (
@@ -3462,10 +3469,9 @@ class ClaudeSDKSupervisor:
             # No run receives this frame (an unacknowledged one takes no task
             # frame), so nothing would record that the task ended: an agent
             # that outlived a stopped run would be shown as running for good.
-            try:
-                await self._unowned_task_observer(self.chat_id, command.message)
-            except Exception:
-                logger.debug("Claude unowned-task observer failed", exc_info=True)
+            # Off the actor: the observer reads and appends to the chat's
+            # event log, behind locks whose holders may be closing this actor.
+            asyncio.create_task(self._notify_unowned_task_end(command.message))
         if active is None or active.done:
             # A finished background task's notification, or the turn's first
             # frames, mean Claude works on a turn no run owns until its Result.
@@ -3564,9 +3570,12 @@ class ClaudeSDKSupervisor:
             # agents and shells it tracks running (see the client's interrupt),
             # so they stay on this connection for the next run, as after a
             # release. A goal clear still retires the connection after its
-            # receipt, below.
+            # receipt, below, and so does an error that is not the interrupt's
+            # own abort (it only coincided with the Stop).
             interrupted_alone = (
                 had_inflight_tasks and active._interrupt_requested and self._pending_goal_clear is None
+                and (not forced_run_end
+                     or str(_message_field(command.message, "terminal_reason") or "") in _ABORTED_RESULT_REASONS)
             )
             if had_inflight_tasks and not forced_run_end and not interrupted_alone:
                 active._awaiting_background_tasks = True

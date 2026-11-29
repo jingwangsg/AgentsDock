@@ -1552,6 +1552,73 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.session["context_usage_snapshot"], stale_snapshot)
         self.assertEqual(self.session["context_usage_state"], "available")
 
+    async def stuck_manual_context_refresh(self, manager: FakeClaudeManager, *, cancel: bool) -> BaseException:
+        """Refresh an idle chat's context usage while the CLI does not answer: wait
+        out the timeout, or cancel the request as a client that leaves the chat does."""
+        sampling_started = asyncio.Event()
+
+        async def blocked_sample(*_args: object, **_kwargs: object) -> None:
+            sampling_started.set()
+            await asyncio.Event().wait()
+
+        manager.get_context_usage = AsyncMock(side_effect=blocked_sample)  # type: ignore[method-assign]
+        self.session["claude_session_id"] = "provider-manual"
+        agent_server.CLAUDE_SDK_MANAGER = manager
+        agent_server.ACTIVE = {}
+        agent_server.BUSY_SESSIONS = set()
+        agent_server.CURRENT_TURNS = {}
+        with patch.object(agent_server, "CLAUDE_TRANSPORT", agent_server.CLAUDE_TRANSPORT_AGENT_SDK), \
+                patch.object(agent_server, "claude_sdk_dependency_available", return_value=True), \
+                patch.object(agent_server, "CLAUDE_CONTEXT_USAGE_TIMEOUT_SECONDS", 30 if cancel else 0.01):
+            request = asyncio.create_task(agent_server.post_claude_context_usage_refresh("chat-claude"))
+            await asyncio.wait_for(sampling_started.wait(), 5)
+            if cancel:
+                request.cancel()
+            with self.assertRaises((agent_server.HTTPException, asyncio.CancelledError)) as raised:
+                await asyncio.wait_for(request, 5)
+            for _ in range(10):
+                await asyncio.sleep(0)
+        return raised.exception
+
+    async def test_a_failed_idle_context_sample_keeps_a_process_that_still_runs_background_tasks(self) -> None:
+        # After Stop an idle process with running agents is the normal state.
+        # One slow sample, or leaving the chat during one, evicted it and them.
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                manager = FakeClaudeManager()
+                manager.inflight_task_count = Mock(return_value=2)
+                error = await self.stuck_manual_context_refresh(manager, cancel=cancel)
+                self.assertEqual(manager.evict_calls, [])
+                if not cancel:
+                    self.assertEqual(error.status_code, 504)
+                    self.assertIn("still runs background tasks and was kept", error.detail)
+        # Without a tracked task the idle process is reset as before.
+        manager = FakeClaudeManager()
+        error = await self.stuck_manual_context_refresh(manager, cancel=False)
+        self.assertEqual(manager.evict_calls, [("chat-claude", True)])
+        self.assertIn("the idle SDK client was reset", error.detail)
+
+    async def test_a_slow_context_sample_after_a_run_keeps_a_process_that_still_runs_background_tasks(self) -> None:
+        # A run released for a queued message ends with its agents still on the process.
+        manager = FakeClaudeManager()
+        manager.get_context_usage = AsyncMock(side_effect=wait_forever)  # type: ignore[method-assign]
+        manager.inflight_task_count = Mock(return_value=1)
+        manager.evict = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        self.session["claude_session_id"] = "provider-usage"
+        agent_server.CLAUDE_SDK_MANAGER = manager
+        agent_server.ACTIVE = {"chat-claude": {
+            "run_id": "run-claude", "backend": agent_server.BACKEND_CLAUDE,
+            "transport": agent_server.CLAUDE_TRANSPORT_AGENT_SDK,
+            "claude_sdk_owner_token": manager.owner_token, "stop_requested": False,
+        }}
+        with patch.object(agent_server, "CLAUDE_CONTEXT_USAGE_TIMEOUT_SECONDS", 0.01), \
+                patch.object(agent_server.STORE, "save", AsyncMock()), \
+                patch.object(agent_server.HUB, "broadcast", AsyncMock()):
+            self.assertFalse(await asyncio.wait_for(
+                agent_server.sample_claude_context_usage("chat-claude", "run-claude", "provider-usage", manager), 1,
+            ))
+        manager.evict.assert_not_awaited()
+
     async def test_cancelled_manual_context_refresh_retires_only_idle_client(self) -> None:
         manager = FakeClaudeManager()
         sampling_started = asyncio.Event()

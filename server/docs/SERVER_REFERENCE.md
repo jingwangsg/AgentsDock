@@ -912,7 +912,9 @@ process still runs (an agent carries `kind: "agent"`), and
 task through the CLI's `stop_task`, with or without a run open; the
 capability field `background_activity_v1.claude_tasks` says a server does
 both. Deleting or rewinding the chat, and a server restart, end the chat's
-process and every task with it. Shells
+process and every task with it. A context-usage sample that fails or times
+out resets an idle process only when it tracks no task; with tasks running
+the process is kept and the request reports that. Shells
 detached with `nohup`, `disown`, `setsid` or `&` are still refused by a
 PreToolUse hook because nothing tracks them. On the one-shot `claude -p`
 transport the CLI closes its input with the reply and kills background shells

@@ -4112,9 +4112,55 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
         # The acknowledged run receives this one itself.
         await client.emit(ended("agent-3"))
         self.assertEqual(await asyncio.wait_for(second.__anext__(), 5), ended("agent-3"))
+        for _ in range(200):
+            if len(seen) == 2:
+                break
+            await asyncio.sleep(0)
         self.assertEqual(seen, [("stopped", ended("agent-1")), ("stopped", ended("agent-2"))])
         await client.emit({"type": "result", "result": "done"})
         await asyncio.wait_for(collect(second), 5)
+
+    async def test_a_slow_task_end_observer_does_not_hold_up_the_chats_commands(self) -> None:
+        # The observer reads and appends to the event log behind locks; awaited
+        # inside the actor it blocked the chat's next start, interrupt and stop.
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def observer(chat_id: str, message: Any) -> None:
+            entered.set()
+            await release.wait()
+
+        self.manager = ClaudeSDKSupervisorManager(
+            client_factory=self.factory, max_clients=1, idle_ttl_seconds=None, unowned_task_observer=observer,
+        )
+        _first, client = await self.interrupted_run_with_live_agent()
+        await client.emit({"type": "system", "subtype": "task_notification", "task_id": "agent-1", "status": "completed"})
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            second = await asyncio.wait_for(
+                self.manager.start_run("stopped", "Next", run_id="r2", options={}, configuration_key="same"), 1,
+            )
+            await client.emit({"type": "result", "result": "done"})
+            self.assertEqual((await asyncio.wait_for(second.wait_result(), 1))["result"], "done")
+        finally:
+            release.set()
+
+    async def test_an_error_that_coincides_with_a_stop_still_retires_the_connection(self) -> None:
+        # is_error without an abort reason: the turn failed by itself (an API
+        # error) as Stop was sent. Its late task frames must not reach a new run.
+        handle = await self.manager.start_run("failed", "Work", run_id="r1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "task_started", "task_id": "agent-1", "task_type": "local_agent"})
+        self.assertEqual((await asyncio.wait_for(handle.__anext__(), 5))["subtype"], "task_started")
+        self.assertTrue(await self.manager.interrupt("failed", run_id="r1"))
+        await client.emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "API Error: overloaded"})
+        self.assertTrue((await asyncio.wait_for(handle.wait_result(), 5))["is_error"])
+        for _ in range(200):
+            if client.disconnected:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(client.disconnected)
+        self.assertFalse(handle.background_tasks_kept)
+        self.assertEqual([item["status"] for item in handle.background_task_receipts], ["tracking_lost"])
 
     async def test_idle_ttl_and_overflow_skip_a_chat_with_live_tasks(self) -> None:
         client = await self.released_run_with_live_agent()

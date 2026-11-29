@@ -416,7 +416,9 @@ class ClaudeSubagentSnapshotTests(unittest.IsolatedAsyncioTestCase):
                 stream.write(json.dumps(self.event(4 + len(appended), event_type, **payload)) + "\n")
             return {}
 
-        with patch.object(agent_server, "append_event", append_event):
+        with patch.dict(agent_server.STORE.sessions, {self.session_id: {"id": self.session_id, "backend": "claude"}}), \
+                patch.object(agent_server, "SESSION_LIFECYCLE_LOCKS", {}), \
+                patch.object(agent_server, "append_event", append_event):
             # A shell has no row: nothing is recorded for it.
             await agent_server.record_unowned_claude_task_end(self.session_id, {
                 "type": "system", "subtype": "task_notification", "task_id": "shell-1", "status": "completed", "summary": "exit 0",
@@ -431,6 +433,32 @@ class ClaudeSubagentSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["active_count"], 0)
         [state] = snapshot["subagents"]
         self.assertEqual((state["subagent_status"], state["subagent_summary"], state["run_id"]), ("completed", "REVIEW_DONE", "run-1"))
+
+    async def test_a_task_end_is_not_recorded_after_a_rewind_or_for_a_chat_being_deleted(self) -> None:
+        self.write_events([
+            self.event(1, "tool_started", tool={"id": "tool-agent", "name": "Agent", "input": {"description": "Long review", "run_in_background": True}}),
+            self.raw(2, {"type": "system", "subtype": "task_started", "task_id": "task-1", "tool_use_id": "tool-agent", "task_type": "local_agent", "description": "Long review", "is_backgrounded": True}),
+            self.event(3, "turn_finished", exit_code=None, stopped=True, result_text=""),
+        ])
+        ended = {"type": "system", "subtype": "task_notification", "task_id": "task-1", "status": "completed", "summary": "REVIEW_DONE"}
+        session = {"id": self.session_id, "backend": "claude", "history_revision": 3}
+        append_event = AsyncMock(return_value={})
+        with patch.dict(agent_server.STORE.sessions, {self.session_id: session}), \
+                patch.object(agent_server, "SESSION_LIFECYCLE_LOCKS", {}), \
+                patch.object(agent_server, "append_event", append_event):
+            # A rewind holds the chat's lifecycle lock when the frame arrives and removes the agent's turn.
+            async with agent_server.session_lifecycle_lock(self.session_id):
+                pending = asyncio.create_task(agent_server.record_unowned_claude_task_end(self.session_id, ended))
+                await asyncio.sleep(0.05)
+                session["history_revision"] = 4
+            await asyncio.wait_for(pending, 5)
+            append_event.assert_not_awaited()
+            with patch.object(agent_server, "DELETING_SESSIONS", {self.session_id}):
+                await agent_server.record_unowned_claude_task_end(self.session_id, ended)
+            append_event.assert_not_awaited()
+            # With its history unchanged the end is recorded.
+            await agent_server.record_unowned_claude_task_end(self.session_id, ended)
+            append_event.assert_awaited_once()
 
     def test_claude_rewind_stops_the_background_agents_of_the_process_it_evicts(self) -> None:
         before, after = "Started before the rewind", "Started after the rewind"

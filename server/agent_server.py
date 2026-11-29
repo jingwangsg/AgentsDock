@@ -55370,9 +55370,12 @@ async def evict_failed_idle_claude_context_sample(
     provider response. Remove only the manager instance that issued this
     sample. The caller owns the session lifecycle lock, so this helper must
     never leave a late eviction task that could race a replacement turn.
+    A process that still runs background agents or shells is kept: retiring
+    it would end them, and its actor is free again once the SDK's own
+    control-request timeout ends the sample.
     """
 
-    if globals().get("CLAUDE_SDK_MANAGER") is not manager:
+    if globals().get("CLAUDE_SDK_MANAGER") is not manager or claude_live_background_task_count(session_id):
         return
     evict = getattr(manager, "evict", None)
     if not callable(evict):
@@ -55527,10 +55530,14 @@ async def refresh_idle_claude_context_usage(session_id: str) -> bool:
                     None if completed.cancelled() else completed.exception()
                 )
             )
+            kept = claude_live_background_task_count(session_id)
             await evict_failed_idle_claude_context_sample(session_id, manager)
             raise HTTPException(
                 status_code=504,
-                detail="Claude context sampling timed out; the idle SDK client was reset",
+                detail="Claude context sampling timed out; " + (
+                    "the SDK client still runs background tasks and was kept" if kept
+                    else "the idle SDK client was reset"
+                ),
             )
         if sample_task.cancelled():
             await evict_failed_idle_claude_context_sample(session_id, manager)
@@ -55788,7 +55795,9 @@ async def sample_claude_context_usage(
             )
         )
         evict = getattr(manager, "evict", None)
-        if callable(evict):
+        # A run released for a queued message leaves its agents and shells on
+        # the process; retiring it for a slow sample would end them.
+        if callable(evict) and not claude_live_background_task_count(session_id):
             eviction_task = asyncio.create_task(
                 evict(session_id, force=True)
             )
@@ -58701,18 +58710,33 @@ async def record_unowned_claude_task_end(session_id: str, message: Any) -> None:
     raw = claude_sdk_subagent_lifecycle_raw(message)
     if raw is None:
         return
-    snapshot = await asyncio.to_thread(build_claude_subagent_snapshot, session_id, SUBAGENT_SNAPSHOT_STATE_LIMIT)
-    owner_run_id = next((
-        str(state.get("run_id") or "") for state in snapshot["subagents"]
-        if state.get("subagent_id") == raw["task_id"]
-    ), None)
-    # None: a shell or workflow, which has no row.
-    if owner_run_id is not None:
-        await append_event(session_id, "raw_event", {
-            "run_id": owner_run_id,
-            "backend": BACKEND_CLAUDE,
-            "raw": json.dumps(raw, separators=(",", ":")),
-        })
+    history_revision = (STORE.sessions.get(session_id) or {}).get("history_revision")
+    # The supervisor reports each frame from a task of its own. The lifecycle
+    # lock keeps two frames of one task in order and this append apart from a
+    # rewind or deletion of the chat.
+    async with session_lifecycle_lock(session_id):
+        session = STORE.sessions.get(session_id)
+        if (
+            session is None
+            or session_id in DELETING_SESSIONS
+            or session_id in DELETED_SESSION_TOMBSTONES
+            # A rewind removed the turn that started this task; its rows must
+            # not return after the tombstone.
+            or session.get("history_revision") != history_revision
+        ):
+            return
+        snapshot = await asyncio.to_thread(build_claude_subagent_snapshot, session_id, SUBAGENT_SNAPSHOT_STATE_LIMIT)
+        owner_run_id = next((
+            str(state.get("run_id") or "") for state in snapshot["subagents"]
+            if state.get("subagent_id") == raw["task_id"]
+        ), None)
+        # None: a shell or workflow, which has no row.
+        if owner_run_id is not None:
+            await append_event(session_id, "raw_event", {
+                "run_id": owner_run_id,
+                "backend": BACKEND_CLAUDE,
+                "raw": json.dumps(raw, separators=(",", ":")),
+            })
 
 
 def claude_live_background_task_count(session_id: str) -> int:
