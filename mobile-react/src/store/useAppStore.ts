@@ -857,8 +857,9 @@ interface AppState {
   ): Promise<{ id: string; cliFailures?: string[] }>
   cancelHubDeploy(): Promise<void>
   /**
-   * Server list "Redeploy", whichever server is active. The restart stops the remote's running chats, so
-   * without `force` it only reports them: a count, or null when the remote could not be checked.
+   * Server list "Redeploy", whichever server is active. The restart stops the remote's running chats and
+   * background work, so without `force` it stops at a remote with any and reports its running chats: a count
+   * (0: background work only), or null when the remote could not be checked.
    */
   redeployHubRemote(profileId: string, force: boolean, onProgress: (entry: RemoteServerDeployLogEntry) => void): Promise<{ redeployed: boolean; running: number | null; cliFailures?: string[] }>
   /**
@@ -1240,17 +1241,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     const remote = profile ? /^(.*)\/api\/remote\/([A-Za-z0-9_-]{1,128})$/.exec(normalizeServerURL(profile.serverURL)) : null
     const hubProfile = remote ? get().profiles.find(value => normalizeServerURL(value.serverURL) === remote[1]) : undefined
     if (!profile || !remote || !hubProfile) throw new Error('Only servers the hub deployed can be redeployed.')
-    if (!force) {
-      const probe = new AgentServerClient(normalizeServerURL(profile.serverURL), await loadProfileToken(profile.id, profile.credentialVersion))
-      // Unreachable (for example the hub's tunnel is down) says nothing about the chats running there.
-      const running = await probe.health().then(health => health.active?.length ?? 0, () => null).finally(() => probe.dispose())
-      if (running !== 0) return { redeployed: false, running }
-    }
     // The hub profile's own token: a changed hub token is not copied into existing remote profiles.
     const hub = new AgentServerClient(remote[1], await loadProfileToken(hubProfile.id, hubProfile.credentialVersion))
     let cliFailures: string[] | undefined
     try {
-      // `force` is the user's answer to "N running chats will stop": the hub's deploy then does not wait for them.
+      if (!force) {
+        // The hub reports what the redeploy would stop. Unreachable (for example its tunnel is down) says nothing
+        // about the work there. `deploy_waits` is the test the hub's deploy waits by, so it also counts background
+        // agents, shells and queued messages without a running chat; a hub from before the field knows only the chats.
+        const status = await hub.remoteServerStatus(remote[2]).catch(() => null)
+        const running = status?.health ? status.health.active?.length ?? 0 : null
+        if (running !== 0 || status?.deploy_waits === true) return { redeployed: false, running }
+      }
+      // `force` is the user's answer to that question: the hub's deploy then does not wait for the work.
       const job = await followHubJob(hub, (await hub.startRemoteRedeploy(remote[2], force)).job_id, onProgress)
       if (job.error) throw new Error(job.error)
       cliFailures = job.cli_failures

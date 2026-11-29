@@ -436,7 +436,14 @@ export class AgentServerClient {
       method: 'PATCH', body: JSON.stringify({ name }),
     }, 30_000, false, 'native-control')
   }
-  /** `force`: the user confirmed that the remote's running chats stop. Without it the hub's deploy waits for them. */
+  /**
+   * One remote as the hub sees it: its health (null: it did not answer the hub) and `deploy_waits`, whether a deploy
+   * nobody confirmed would wait for work there. A hub from before the field sends none.
+   */
+  remoteServerStatus(remoteId: string): Promise<{ health: Health | null; deploy_waits?: boolean | null }> {
+    return this.request(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/status`, {}, 30_000, false, 'native-control')
+  }
+  /** `force`: the user confirmed that the remote's running work stops. Without it the hub's deploy waits for that work. */
   startRemoteRedeploy(remoteId: string, force: boolean): Promise<{ job_id: string }> {
     return this.request(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST', body: JSON.stringify({ force }) }, 30_000, false, 'native-control')
   }

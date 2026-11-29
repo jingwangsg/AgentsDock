@@ -454,8 +454,8 @@ export function ServerProfilesManager({
       const { running, failures } = await onUpdateAll(force, entry => setUpdateAllLog(current => [...current.slice(-5), entry]))
       if (running.length) {
         setUpdateAll(null)
-        const servers = running.map(server => `${server.name} (${server.running === null ? "couldn't check" : server.running})`).join(', ')
-        Alert.alert('Update & redeploy all?', `Running chats will stop on: ${servers}.`, [
+        const servers = running.map(server => `${server.name} (${server.running === null ? "couldn't check" : server.running === 0 ? 'background work' : server.running})`).join(', ')
+        Alert.alert('Update & redeploy all?', `Running chats and background work will stop on: ${servers}.`, [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Update anyway', style: 'destructive', onPress: () => { void runUpdateAll(true) } },
         ])
@@ -497,7 +497,9 @@ export function ServerProfilesManager({
       noteRow(profile.id, null)
       Alert.alert(`Redeploy “${profile.name}”?`, `${running === null
         ? 'This server could not be checked for running chats.'
-        : `${running} running chat${running === 1 ? '' : 's'} on this server will stop.`} Redeploying restarts its AgentsServer.`, [
+        : running === 0
+          ? 'No chat is running, but background work on this server will stop.'
+          : `${running} running chat${running === 1 ? '' : 's'} and their background work on this server will stop.`} Redeploying restarts its AgentsServer.`, [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Redeploy', style: 'destructive', onPress: () => { void redeploy(profile, true) } },
       ])

@@ -13,6 +13,10 @@ const running: Record<string, string[]> = {}
 const redeployRequests: string[] = []
 // The `force` each redeploy request carried: the user's confirmation that the remote's running chats stop.
 const redeployForced: boolean[] = []
+// Remotes with work that is not a running chat (a background agent or shell): the hub's deploy would wait for it.
+const backgroundWork = new Set<string>()
+// A hub from before `deploy_waits` reports only a remote's health.
+let hubReportsDeployWaits = true
 // The job the hub's server list reports as running; a hub from before the field, or one that runs none, sends no such field.
 let runningJobId: string | null = null
 // What the hub's deploy job reports of its CLI step; a hub without that step sends no such field.
@@ -123,6 +127,11 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
       moveJob = { error: 'Deployment cancelled.', hold: false }
       return reply(200, { cancelled: true })
     }
+    if (request.method === 'GET' && target.path === '/api/admin/remote-servers/r1/status') {
+      const active = running.r1 ?? []
+      const health = healthDown.has('r1') ? null : { ok: true, active }
+      return reply(200, { server: {}, tunnel: {}, health, ...(hubReportsDeployWaits ? { deploy_waits: health ? active.length > 0 || backgroundWork.has('r1') : null } : {}) })
+    }
     if (request.method === 'POST' && target.path === '/api/admin/remote-servers/r1/redeploy') {
       let body = ''
       request.on('data', chunk => { body += chunk })
@@ -139,7 +148,8 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
       request.on('end', () => {
         const force = Boolean((JSON.parse(body || '{}') as { force?: boolean }).force)
         updateAllRequests.push(force)
-        const busy = [{ id: null, running: (running.hub ?? []).length }, { id: 'r1', name: 'r1', running: (running.r1 ?? []).length }].filter(server => server.running !== 0)
+        const busy = [{ id: null, running: (running.hub ?? []).length }, { id: 'r1', name: 'r1', running: (running.r1 ?? []).length }]
+          .filter(server => server.running !== 0 || (server.id !== null && backgroundWork.has(server.id)))
         if (!force && busy.length) return reply(200, { running: busy })
         reply(202, { job_id: 'job-all' })
       })
@@ -309,7 +319,22 @@ try {
   running.r1 = []
   assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', false, () => undefined), { redeployed: true, running: 0, cliFailures: undefined })
   assert.deepEqual(redeployForced, [true, false])
+  // No running chat, but a background agent or shell: the hub's deploy would wait for it, so the question comes
+  // first, with 0 running chats, and the confirmed redeploy carries the confirmation.
+  backgroundWork.add('r1')
+  assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', false, () => undefined), { redeployed: false, running: 0 })
+  assert.deepEqual(redeployForced, [true, false], 'nothing may start before the question is answered')
+  assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', true, () => undefined), { redeployed: true, running: 0, cliFailures: undefined })
+  assert.deepEqual(redeployForced, [true, false, true])
+  // Update & redeploy all gets the same answer from the hub.
+  assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(false, () => undefined), { running: [{ id: 'r1', name: 'r1', running: 0 }], failures: null })
+  // A hub from before `deploy_waits` knows only the running chats.
+  hubReportsDeployWaits = false
+  assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', false, () => undefined), { redeployed: true, running: 0, cliFailures: undefined })
   running.r1 = ['chat-busy']
+  assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', false, () => undefined), { redeployed: false, running: 1 })
+  hubReportsDeployWaits = true
+  backgroundWork.delete('r1')
   // The redeploy succeeded: the server is up. What its CLI step could not do comes back with it.
   redeployCliFailures = ['Cursor: The cursor installer exited with 22.']
   assert.deepEqual(await useAppStore.getState().redeployHubRemote('remote', true, () => undefined), { redeployed: true, running: 0, cliFailures: redeployCliFailures })
@@ -321,7 +346,7 @@ try {
     { running: [{ id: null, name: 'hub', running: 1 }, { id: 'r1', name: 'r1', running: 1 }], failures: null })
   const updateAllProgress: string[] = []
   assert.deepEqual(await useAppStore.getState().updateAndRedeployAll(true, entry => updateAllProgress.push(entry.message)), { running: [], failures: null })
-  assert.deepEqual(updateAllRequests, [false, true])
+  assert.deepEqual(updateAllRequests, [false, false, true])
   assert.deepEqual(updateAllProgress, ['r1: Uploading', 'Restarting the hub…'])
   assert.equal(staleHubInstanceAnswers, 0, 'the store must poll past the stopping process\'s answer')
   // The Servers sheet opening while the hub runs a job (this app's own after the sheet closed or the app
