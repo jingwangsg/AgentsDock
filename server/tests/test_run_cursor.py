@@ -6370,6 +6370,654 @@ time.sleep(60)
         self.assertNotIn("[AgentsDock provider instructions]", captured_prompts[2])
         self.assertNotIn("bounded fork memory sentinel", captured_prompts[2])
 
+    async def test_aborted_turn_ended_keeps_interrupted_subagent_recoverable(self) -> None:
+        self._retried_cli({"events": [_result_event()]})
+        self._sub_agent_stores({"agent-aborted": "call-aborted", "agent-done": "call-done"})
+        real_cwd = os.path.realpath(self.cwd)
+        tx_dir = (
+            agent_server.cursor_history.data_root(real_cwd)
+            / "projects"
+            / agent_server.cursor_history.project_slug(real_cwd)
+            / "agent-transcripts"
+            / "cursor-sess-test"
+            / "subagents"
+        )
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        (tx_dir / "agent-aborted.jsonl").write_text(
+            json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "Work"}]}}) + "\n"
+            + json.dumps({"type": "turn_ended", "status": "aborted", "error": "User aborted/interrupted manually."}) + "\n",
+            encoding="utf-8",
+        )
+        (tx_dir / "agent-done.jsonl").write_text(
+            json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "Done"}]}}) + "\n"
+            + json.dumps({"type": "turn_ended", "status": "success"}) + "\n",
+            encoding="utf-8",
+        )
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "run-1", "backend": "cursor", "prompt": "Start workers"},
+            {"seq": 2, "type": "process_started", "run_id": "run-1", "backend": "cursor", "cwd": str(self.cwd)},
+            {"seq": 3, "type": "tool_started", "run_id": "run-1", "backend": "cursor",
+             "tool": {"id": "call-aborted", "name": "task", "input": {"description": "Aborted worker", "subagent_type": "generalPurpose"}}},
+            {"seq": 4, "type": "tool_finished", "run_id": "run-1", "backend": "cursor", "tool_id": "call-aborted",
+             "output": json.dumps({"agentId": "agent-aborted", "isBackground": True}), "exit_code": 0},
+            {"seq": 5, "type": "tool_started", "run_id": "run-1", "backend": "cursor",
+             "tool": {"id": "call-done", "name": "task", "input": {"description": "Finished worker", "subagent_type": "generalPurpose"}}},
+            {"seq": 6, "type": "tool_finished", "run_id": "run-1", "backend": "cursor", "tool_id": "call-done",
+             "output": json.dumps({"agentId": "agent-done", "isBackground": True}), "exit_code": 0},
+            {"seq": 7, "type": "turn_finished", "run_id": "run-1", "backend": "cursor", "stopped": True},
+        ]
+        derived, provider_id, source_run_id, _ = agent_server.derive_cursor_interrupted_subagents(
+            events,
+            fallback_cwd=str(self.cwd),
+            provider_id="cursor-sess-test",
+        )
+        self.assertEqual(provider_id, "cursor-sess-test")
+        self.assertEqual(source_run_id, "run-1")
+        self.assertEqual(
+            derived,
+            [{"agent_id": "agent-aborted", "description": "Aborted worker", "kind": "generalPurpose"}],
+        )
+
+    async def _run_and_stop_after_call(
+        self,
+        body: str,
+        *,
+        run_id: str,
+        call_id: str,
+        interrupted_subagents_noted: bool = False,
+        interrupted_subagents_noted_run_id: str | None = None,
+        noted_interrupted_subagents: list[dict[str, object]] | None = None,
+    ) -> None:
+        script = _write_fake_cli(Path(self.tempdir.name), body)
+        self._arm_run(run_id)
+        self.session["active_run"] = {"run_id": run_id}
+        task = asyncio.create_task(agent_server.supervise_provider_turn_task(
+            self.session_id,
+            run_id,
+            agent_server.BACKEND_CURSOR,
+            agent_server.run_cursor(
+                self.session_id,
+                run_id,
+                "hello",
+                {**self.session, "_cursor_executable": str(script)},
+                Path(self.tempdir.name) / "manifest.json",
+                interrupted_subagents_noted=interrupted_subagents_noted,
+                interrupted_subagents_noted_run_id=interrupted_subagents_noted_run_id,
+                noted_interrupted_subagents=noted_interrupted_subagents,
+            ),
+        ))
+        try:
+            await self._reach_the_call(task, call_id)
+            res = await asyncio.wait_for(agent_server.stop_turn(
+                self.session_id,
+                schedule_queue=False,
+                cascade_codex_subagents=False,
+                cascade_claude_subagents=False,
+            ), timeout=8)
+            self.assertTrue(res["stopped"])
+            await asyncio.wait_for(task, timeout=8)
+        finally:
+            task.cancel()
+
+    async def test_double_interrupt_and_partial_resume_preserve_unresumed_subagents(self) -> None:
+        alpha = {"agent_id": "agent-alpha", "description": "Alpha worker", "kind": "generalPurpose"}
+        beta = {"agent_id": "agent-beta", "description": "Beta worker", "kind": "generalPurpose"}
+
+        # 1. Turn 2 received the note for [alpha, beta], ran a Shell tool (prompt_stored=True), and was Stopped
+        #    without resuming either worker. Both alpha and beta must survive in cursor_interrupted_subagents.
+        shell_then_hang = self._retried_cli({
+            "hang": 60,
+            "events": [
+                {"type": "tool_call", "subtype": "started", "call_id": "sh-1", "session_id": "cursor-sess-test",
+                 "tool_call": {"shellToolCall": {"args": {"command": "echo hi"}}}},
+                {"type": "tool_call", "subtype": "completed", "call_id": "sh-1", "session_id": "cursor-sess-test",
+                 "tool_call": {"shellToolCall": {"args": {"command": "echo hi"}, "result": {"success": {"stdout": "hi"}}}}},
+            ],
+            "root": "root-after-shell",
+        })
+        self._sub_agent_stores({"agent-alpha": "call-alpha", "agent-beta": "call-beta"})
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            cursor_interrupted_subagents=[alpha, beta],
+            cursor_interrupted_subagents_run_id="run-1",
+        )
+        await self._run_and_stop_after_call(
+            shell_then_hang,
+            run_id="run-2-stopped",
+            call_id="sh-1",
+            interrupted_subagents_noted=True,
+            interrupted_subagents_noted_run_id="run-1",
+            noted_interrupted_subagents=[alpha, beta],
+        )
+        self.assertEqual(self.session.get("cursor_interrupted_subagents"), [alpha, beta])
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_run_id"), "run-1")
+        self.assertIsNone(self.session.get("cursor_interrupted_subagents_noted_run_id"))
+
+        # 2. Turn 3 resumes and finishes alpha, then is Stopped before resuming beta.
+        #    Only beta must remain in cursor_interrupted_subagents.
+        partial_resume_then_hang = self._retried_cli({
+            "hang": 60,
+            "events": [
+                *self._task(
+                    "call-resume-alpha",
+                    "Resume alpha",
+                    resume="agent-alpha",
+                    result={"success": {"agentId": "agent-alpha", "summary": "Alpha finished"}},
+                ),
+                {"type": "tool_call", "subtype": "started", "call_id": "sh-2", "session_id": "cursor-sess-test",
+                 "tool_call": {"shellToolCall": {"args": {"command": "sleep 30"}}}},
+            ],
+            "root": "root-after-partial",
+        })
+        await self._run_and_stop_after_call(
+            partial_resume_then_hang,
+            run_id="run-3-partial-stop",
+            call_id="sh-2",
+            interrupted_subagents_noted=True,
+            interrupted_subagents_noted_run_id="run-1",
+            noted_interrupted_subagents=[alpha, beta],
+        )
+        self.assertEqual(self.session.get("cursor_interrupted_subagents"), [beta])
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_run_id"), "run-1")
+
+        # 3. Turn 4 resumes and finishes beta, then is Stopped on an unrelated shell tool.
+        #    All prior interrupted subagents are now done, so the record is cleared.
+        complete_beta_then_hang = self._retried_cli({
+            "hang": 60,
+            "events": [
+                *self._task(
+                    "call-resume-beta",
+                    "Resume beta",
+                    resume="agent-beta",
+                    result={"success": {"agentId": "agent-beta", "summary": "Beta finished"}},
+                ),
+                {"type": "tool_call", "subtype": "started", "call_id": "sh-3", "session_id": "cursor-sess-test",
+                 "tool_call": {"shellToolCall": {"args": {"command": "sleep 30"}}}},
+            ],
+            "root": "root-after-beta",
+        })
+        await self._run_and_stop_after_call(
+            complete_beta_then_hang,
+            run_id="run-4-all-done-stop",
+            call_id="sh-3",
+            interrupted_subagents_noted=True,
+            interrupted_subagents_noted_run_id="run-1",
+            noted_interrupted_subagents=[beta],
+        )
+        self.assertIsNone(self.session.get("cursor_interrupted_subagents"))
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_noted_run_id"), "run-1")
+
+    async def test_early_interrupted_subagents_without_root_blob_or_store_are_marked_unresumable(self) -> None:
+        script = self._retried_cli({
+            "hang": 60,
+            "events": [
+                *self._task("call-ok", "Healthy worker"),
+                *self._task("call-empty", "Empty store worker"),
+                *self._task(
+                    "call-deleted",
+                    "Deleted early worker",
+                    result={"success": {
+                        "agentId": "agent-deleted",
+                        "isBackground": True,
+                        "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
+                    }},
+                ),
+                {"type": "tool_call", "subtype": "started", "call_id": "call-wait", "session_id": "cursor-sess-test",
+                 "tool_call": {"shellToolCall": {"args": {"command": "sleep 60"}}}},
+            ],
+            "root": "root-early",
+        })
+        config = Path(os.environ["CURSOR_CONFIG_DIR"])
+        self.enterContext(patch.dict(os.environ, {"CURSOR_DATA_DIR": str(config)}))
+        real_cwd = os.path.realpath(self.cwd)
+        bucket = config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        # Store exists for agent-empty but with empty latestRootBlobId (never wrote a blob before interrupt).
+        empty_dir = bucket / "agent-empty"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(empty_dir / "store.db") as db:
+            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute(
+                "INSERT INTO meta (key, value) VALUES ('0', ?)",
+                (json.dumps({
+                    "agentId": "agent-empty",
+                    "latestRootBlobId": "",
+                    "subagentInfo": {
+                        "parentAgentId": "cursor-sess-test",
+                        "rootParentAgentId": "cursor-sess-test",
+                        "toolCallId": "call-empty",
+                        "typeName": "generalPurpose",
+                    },
+                }).encode().hex(),),
+            )
+            db.commit()
+        # agent-ok has a normal non-empty latestRootBlobId.
+        ok_dir = bucket / "agent-ok"
+        ok_dir.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(ok_dir / "store.db") as db:
+            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute(
+                "INSERT INTO meta (key, value) VALUES ('0', ?)",
+                (json.dumps({
+                    "agentId": "agent-ok",
+                    "latestRootBlobId": "blob-ok-1",
+                    "subagentInfo": {
+                        "parentAgentId": "cursor-sess-test",
+                        "rootParentAgentId": "cursor-sess-test",
+                        "toolCallId": "call-ok",
+                        "typeName": "generalPurpose",
+                    },
+                }).encode().hex(),),
+            )
+            db.commit()
+        # agent-deleted has NO store.db (deleted by cursor-agent dispose() on early SIGINT), only background receipt + aborted transcript.
+        tx_dir = (
+            agent_server.cursor_history.data_root(real_cwd)
+            / "projects"
+            / agent_server.cursor_history.project_slug(real_cwd)
+            / "agent-transcripts"
+            / "cursor-sess-test"
+            / "subagents"
+        )
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        (tx_dir / "agent-deleted.jsonl").write_text(
+            json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "Deleted early"}]}}) + "\n"
+            + json.dumps({"type": "turn_ended", "status": "aborted"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Verify _cursor_task_input_kind never stringifies Cursor CLI protobuf oneof dicts like {"unspecified": {}}.
+        self.assertIsNone(agent_server._cursor_task_input_kind({"subagentType": {"unspecified": {}}}))
+        self.assertEqual(agent_server._cursor_task_input_kind({"subagentType": {"explore": {}}}), "explore")
+        self.assertEqual(agent_server._cursor_task_input_kind({"subagentType": {"custom": {"name": "reviewer"}}}), "reviewer")
+        self.assertEqual(agent_server._cursor_task_input_kind({"subagent_type": "generalPurpose"}), "generalPurpose")
+
+        # Verify eager Stop collection marks empty-root and deleted-store entries resumable=False, ok entry resumable=True (omitted).
+        saved_session = agent_server.cursor_history.LocalSession(
+            "cursor-sess-test", self.cwd, None, 0.0, Path(self.cwd) / "transcript.jsonl",
+        )
+        with patch.object(agent_server.cursor_history, "find_session", return_value=saved_session):
+            await self._run_and_stop_after_call(script, run_id="run-early-stop", call_id="call-wait")
+        saved = self.session.get("cursor_interrupted_subagents")
+        self.assertEqual(saved, [
+            {"agent_id": "agent-ok", "description": "Healthy worker", "kind": "generalPurpose"},
+            {"agent_id": "agent-empty", "description": "Empty store worker", "kind": "generalPurpose", "resumable": False},
+            {"agent_id": "agent-deleted", "description": "Deleted early worker", "kind": None, "resumable": False},
+        ])
+
+        # Verify derive_cursor_interrupted_subagents matches eager collection.
+        derived, _, _, _ = agent_server.derive_cursor_interrupted_subagents(
+            self._read_events(),
+            fallback_cwd=str(self.cwd),
+            provider_id="cursor-sess-test",
+        )
+        self.assertEqual(derived, saved)
+
+        # Verify mixed note gives resume instructions ONLY for resumable entries and fresh-Task guidance for unresumable ones.
+        mixed_note = await agent_server.format_cursor_interrupted_subagents_note(
+            saved, str(self.cwd), session_id=self.session_id, interrupted_by_send_now=True,
+        )
+        self.assertIn("agent ID agent-ok", mixed_note)
+        self.assertIn("interrupted before saving conversation state; cannot be resumed", mixed_note)
+        self.assertIn("restart them with a fresh Task tool call instead", mixed_note)
+        self.assertIn("Empty store worker", mixed_note)
+        self.assertIn("Deleted early worker", mixed_note)
+
+        # Verify unresumable-only note does NOT tell the model to call resume.
+        unresumable_only = await agent_server.format_cursor_interrupted_subagents_note(
+            saved[1:], str(self.cwd), session_id=self.session_id, interrupted_by_send_now=False,
+        )
+        self.assertIn("start a fresh Task tool call for it", unresumable_only)
+        self.assertIn("`resume` will fail for them", unresumable_only)
+        self.assertNotIn("with `resume` set to the agent ID", unresumable_only)
+
+    async def test_in_turn_resource_exhausted_retry_notes_interrupted_subagents_and_survives_wait_stop(self) -> None:
+        res_err = {
+            "type": "result",
+            "subtype": "error",
+            "is_error": True,
+            "result": "RetriableError: [resource_exhausted] busy",
+            "session_id": "cursor-sess-test",
+        }
+        # 1. Start 1 launches agent-re and hits RESOURCE_EXHAUSTED; Start 2 receives retry prompt + subagent note.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            self.session.pop("cursor_interrupted_subagents", None)
+            script = self._retried_cli(
+                {"events": [*self._task("call-re", "Retry worker"), res_err], "root": "root-re-1"},
+                {"events": [_result_event("continued")], "root": "root-re-2"},
+            )
+            self._sub_agent_stores({"agent-re": "call-re"})
+            events = await self._run_script(script, run_id="run-re-subagent")
+        self.assertFalse(events[-1]["is_error"])
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        retry_prompt = starts[1]["prompt"]
+        self.assertTrue(retry_prompt.startswith(agent_server.CURSOR_PROVIDER_RETRY_PROMPT))
+        self.assertIn("[AgentsDock interrupted sub-agents]", retry_prompt)
+        self.assertIn("agent ID agent-re", retry_prompt)
+        self.assertTrue(agent_server.is_cursor_provider_retry_prompt(retry_prompt, include_bare_go_on=False))
+        self.assertTrue(agent_server.is_cursor_provider_retry_prompt(retry_prompt, include_bare_go_on=True))
+        # A real user message "go on" carrying an earlier-turn sub-agent note must NOT be misclassified as a retry prompt.
+        user_go_on_with_note = (
+            "go on\n\n[AgentsDock interrupted sub-agents]\n"
+            "An earlier turn of this conversation was interrupted while these sub-agents were still running.\n"
+            "[End AgentsDock interrupted sub-agents]"
+        )
+        self.assertFalse(agent_server.is_cursor_provider_retry_prompt(user_go_on_with_note, include_bare_go_on=False))
+        self.assertFalse(agent_server.is_cursor_provider_retry_prompt(user_go_on_with_note, include_bare_go_on=True))
+
+        # 2. If the user clicks Stop during the retry wait after RESOURCE_EXHAUSTED, agent-re is persisted eagerly.
+        self.session.pop("cursor_session_id", None)
+        self.session.pop("cursor_interrupted_subagents", None)
+        script_wait = self._retried_cli(
+            {"events": [*self._task("call-re", "Retry worker"), res_err], "root": "root-re-wait"},
+            {"events": [_result_event("should not run")], "root": "root-re-wait-2"},
+        )
+        self._sub_agent_stores({"agent-re": "call-re"})
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (10.0,)):
+            task = self._start_script(script_wait, "run-re-stop-wait")
+            try:
+                await self._reach_the_wait(task)
+                res = await asyncio.wait_for(agent_server.stop_turn(
+                    self.session_id,
+                    schedule_queue=False,
+                    cascade_codex_subagents=False,
+                    cascade_claude_subagents=False,
+                ), timeout=8)
+                self.assertTrue(res["stopped"])
+                await asyncio.wait_for(task, timeout=8)
+            finally:
+                task.cancel()
+        self.assertEqual(
+            self.session.get("cursor_interrupted_subagents"),
+            [{"agent_id": "agent-re", "description": "Retry worker", "kind": "generalPurpose"}],
+        )
+
+    async def test_subagent_progress_summary_classifies_synthetic_non_shell_interrupted_tool(self) -> None:
+        self._retried_cli({"events": [_result_event()]})
+        self._sub_agent_stores({"agent-synth": "call-synth"})
+        config = Path(os.environ["CURSOR_CONFIG_DIR"])
+        bucket = config / "chats" / hashlib.md5(os.path.realpath(self.cwd).encode(), usedforsecurity=False).hexdigest()
+        b_user = hashlib.sha256(b"u-synth").digest()
+        b_calls = hashlib.sha256(b"c-synth").digest()
+        b_res_cut = hashlib.sha256(b"r-cut").digest()
+        b_res_long_mcp = hashlib.sha256(b"r-long-mcp").digest()
+        b_res_ok = hashlib.sha256(b"r-ok").digest()
+        long_mcp_tool = "mcp__plugin-agentsdock-internal-9f3a2c71-provider__very_long_custom_tool_name_exceeding_64_chars"
+        self.assertGreater(len(long_mcp_tool), 64)
+        root_bytes = b"".join(b"\x0a\x20" + b for b in (b_user, b_calls, b_res_cut, b_res_long_mcp, b_res_ok))
+        with sqlite3.connect(bucket / "agent-synth" / "store.db") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BLOB)")
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('0', ?)",
+                (json.dumps({
+                    "agentId": "agent-synth",
+                    "latestRootBlobId": "root-synth",
+                    "subagentInfo": {
+                        "parentAgentId": "cursor-sess-test",
+                        "rootParentAgentId": "cursor-sess-test",
+                        "toolCallId": "call-synth",
+                    },
+                }).encode().hex(),),
+            )
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_user.hex(), json.dumps({"role": "user", "content": [{"type": "text", "text": "<user_query>Run helper</user_query>"}]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_calls.hex(), json.dumps({"role": "assistant", "content": [
+                    {"type": "tool-call", "toolCallId": "tc-1", "toolName": "CallDynamicTool", "args": {"toolName": "fetch"}},
+                    {"type": "tool-call", "toolCallId": "tc-long", "toolName": long_mcp_tool, "args": {}},
+                    {"type": "tool-call", "toolCallId": "tc-2", "toolName": "Read", "args": {"path": "notes.txt"}},
+                ]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_res_cut.hex(), json.dumps({"role": "tool", "content": [
+                    {"type": "tool-result", "toolCallId": "tc-1", "toolName": "CallDynamicTool", "isError": True,
+                     "result": "Error: CallDynamicTool was interrupted by the user after 10023ms before it completed."},
+                ]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_res_long_mcp.hex(), json.dumps({"role": "tool", "content": [
+                    {"type": "tool-result", "toolCallId": "tc-long", "toolName": long_mcp_tool, "isError": True,
+                     "result": f"Error: {long_mcp_tool} was interrupted by the user after 4200ms before it completed."},
+                ]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_res_ok.hex(), json.dumps({"role": "tool", "content": [
+                    {"type": "tool-result", "toolCallId": "tc-2", "toolName": "Read", "isError": False,
+                     "result": "Error: Read was interrupted by the user after 12ms before it completed."},
+                ]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES ('root-synth', ?)", (root_bytes,))
+        summary = agent_server.cursor_history.subagent_progress_summary(
+            "agent-synth",
+            self.cwd,
+            expected_root_parent_id="cursor-sess-test",
+        )
+        self.assertEqual(len(summary["interrupted_steps"]), 2)
+        self.assertIn("CallDynamicTool", summary["interrupted_steps"][0])
+        self.assertTrue(summary["interrupted_steps"][1].startswith("mcp__plugin-agentsdock-internal-"))
+        self.assertEqual(summary["completed_steps"], ["Read: notes.txt"])
+
+    async def test_eager_stop_resolves_cursor_subagent_aliases(self) -> None:
+        script = self._retried_cli({
+            "hang": 60,
+            "events": self._task("call-resume-alias", "Resume aliased worker", resume="agent-orig"),
+            "root": "root-alias",
+        })
+        self._sub_agent_stores({"agent-copy": "call-orig"})
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            cursor_subagent_aliases={"agent-orig": "agent-copy"},
+        )
+        await self._run_and_stop_after_call(script, run_id="run-alias-stop", call_id="call-resume-alias")
+        self.assertEqual(
+            self.session.get("cursor_interrupted_subagents"),
+            [{"agent_id": "agent-copy", "description": "Resume aliased worker", "kind": "generalPurpose"}],
+        )
+
+    async def test_foreign_background_task_resume_is_excluded_from_eager_and_lazy_interrupted_subagents(self) -> None:
+        background = {"isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}
+        script = self._retried_cli({
+            "hang": 60,
+            "events": [
+                *self._task(
+                    "call-foreign-bg",
+                    "Foreign bg resume",
+                    resume="agent-foreign",
+                    result={"success": {"agentId": "agent-foreign", **background}},
+                ),
+                *self._task(
+                    "call-own-bg",
+                    "Own bg worker",
+                    result={"success": {"agentId": "agent-own", **background}},
+                ),
+            ],
+            "root": "root-foreign-bg",
+        })
+        self._sub_agent_stores({"agent-own": "call-own-bg"}, conversation="cursor-sess-test")
+        self._sub_agent_stores({"agent-foreign": "call-foreign-other"}, conversation="foreign-parent-sess")
+        self.session.update(cursor_session_id="cursor-sess-test")
+        self.session.pop("cursor_interrupted_subagents", None)
+
+        await self._run_and_stop_after_call(script, run_id="run-foreign-bg-stop", call_id="call-own-bg")
+        self.assertEqual(
+            self.session.get("cursor_interrupted_subagents"),
+            [{"agent_id": "agent-own", "description": "Own bg worker", "kind": "generalPurpose"}],
+        )
+
+        # Lazy derive_cursor_interrupted_subagents must likewise never treat the filtered-out
+        # foreign Task(resume="agent-foreign") background receipt as an unresumable own sub-agent.
+        events = agent_server.read_events(self.session_id)
+        derived, provider_id, source_run_id, _ = agent_server.derive_cursor_interrupted_subagents(
+            events,
+            fallback_cwd=str(self.cwd),
+            provider_id="cursor-sess-test",
+        )
+        self.assertEqual(provider_id, "cursor-sess-test")
+        self.assertEqual(source_run_id, "run-foreign-bg-stop")
+        self.assertEqual(
+            derived,
+            [{"agent_id": "agent-own", "description": "Own bg worker", "kind": "generalPurpose"}],
+        )
+
+    async def test_await_completion_drops_prior_subagent_and_same_turn_reresume_survives_retry_wait_stop(self) -> None:
+        background = {"isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}
+        alpha = {"agent_id": "agent-alpha", "description": "Alpha worker", "kind": "generalPurpose"}
+        beta = {"agent_id": "agent-beta", "description": "Beta worker", "kind": "generalPurpose"}
+
+        # 1. Turn 2 resumes alpha in background, awaits alpha to completion (background_task_ended),
+        #    then is Stopped before resuming beta. Alpha must be dropped and beta preserved.
+        await_alpha_then_hang = self._retried_cli({
+            "hang": 60,
+            "events": [
+                *self._task(
+                    "call-resume-alpha-bg",
+                    "Resume alpha bg",
+                    resume="agent-alpha",
+                    result={"success": {"agentId": "agent-alpha", **background}},
+                ),
+                {
+                    "type": "tool_call", "subtype": "started", "call_id": "call-await-alpha",
+                    "session_id": "cursor-sess-test",
+                    "tool_call": {"awaitToolCall": {"args": {"task": "agent-alpha"}}},
+                },
+                {
+                    "type": "tool_call", "subtype": "completed", "call_id": "call-await-alpha",
+                    "session_id": "cursor-sess-test",
+                    "tool_call": {"awaitToolCall": {
+                        "args": {"task": "agent-alpha"},
+                        "result": {"success": {"complete": {"taskId": "agent-alpha"}}},
+                    }},
+                },
+                {
+                    "type": "tool_call", "subtype": "started", "call_id": "sh-after-await",
+                    "session_id": "cursor-sess-test",
+                    "tool_call": {"shellToolCall": {"args": {"command": "sleep 60"}}},
+                },
+            ],
+            "root": "root-after-await",
+        })
+        self._sub_agent_stores({"agent-alpha": "call-alpha", "agent-beta": "call-beta"})
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            cursor_interrupted_subagents=[alpha, beta],
+            cursor_interrupted_subagents_run_id="run-1",
+        )
+        await self._run_and_stop_after_call(
+            await_alpha_then_hang,
+            run_id="run-await-partial",
+            call_id="sh-after-await",
+            interrupted_subagents_noted=True,
+            interrupted_subagents_noted_run_id="run-1",
+            noted_interrupted_subagents=[alpha, beta],
+        )
+        self.assertEqual(self.session.get("cursor_interrupted_subagents"), [beta])
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_run_id"), "run-1")
+
+        # 2. Same-turn complete -> re-resume -> RESOURCE_EXHAUSTED -> Stop during retry wait:
+        #    re-resuming alpha clears its earlier completion mark so the second interruption is preserved.
+        res_err = {
+            "type": "result",
+            "subtype": "error",
+            "is_error": True,
+            "result": "RetriableError: [resource_exhausted] Resource exhausted",
+            "session_id": "cursor-sess-test",
+        }
+        reresume_script = self._retried_cli(
+            {
+                "events": [
+                    *self._task(
+                        "call-alpha-finish",
+                        "Finish alpha pass 1",
+                        resume="agent-alpha",
+                        result={"success": {"agentId": "agent-alpha", "summary": "Pass 1 done"}},
+                    ),
+                    *self._task("call-alpha-again", "Resume alpha pass 2", resume="agent-alpha"),
+                    res_err,
+                ],
+                "root": "root-reresume-1",
+            },
+            {"events": [_result_event("should not run")], "root": "root-reresume-2"},
+            root="root-reresume-0",
+        )
+        self._sub_agent_stores({"agent-alpha": "call-alpha"})
+        self.session.update(cursor_session_id="cursor-sess-test")
+        self.session.pop("cursor_interrupted_subagents", None)
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (10.0,)):
+            task = self._start_script(reresume_script, "run-reresume-stop-wait")
+            try:
+                await self._reach_the_wait(task)
+                res = await asyncio.wait_for(agent_server.stop_turn(
+                    self.session_id,
+                    schedule_queue=False,
+                    cascade_codex_subagents=False,
+                    cascade_claude_subagents=False,
+                ), timeout=8)
+                self.assertTrue(res["stopped"])
+                await asyncio.wait_for(task, timeout=8)
+            finally:
+                task.cancel()
+        self.assertEqual(
+            self.session.get("cursor_interrupted_subagents"),
+            [{"agent_id": "agent-alpha", "description": "Resume alpha pass 2", "kind": "generalPurpose"}],
+        )
+
+    async def test_non_stopped_terminal_failure_preserves_new_and_carried_interrupted_subagents(self) -> None:
+        alpha = {"agent_id": "agent-alpha", "description": "Alpha worker", "kind": "generalPurpose"}
+        res_err = {
+            "type": "result",
+            "subtype": "error",
+            "is_error": True,
+            "result": "RetriableError: [resource_exhausted] Resource exhausted",
+            "session_id": "cursor-sess-test",
+        }
+        non_retriable_err = {
+            "type": "result",
+            "subtype": "error",
+            "is_error": True,
+            "result": "NonRetriableError: fatal backend error",
+            "session_id": "cursor-sess-test",
+        }
+        script = self._retried_cli(
+            {"events": [*self._task("call-beta", "Beta worker"), res_err], "root": "root-nonstop-1"},
+            {"events": [non_retriable_err], "root": "root-nonstop-2"},
+            root="root-nonstop-0",
+        )
+        self._sub_agent_stores({"agent-alpha": "call-alpha", "agent-beta": "call-beta"})
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            cursor_interrupted_subagents=[alpha],
+            cursor_interrupted_subagents_run_id="run-1",
+        )
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        self._arm_run("run-nonstop-fail")
+        with self._stepped_clock():
+            await agent_server.supervise_provider_turn_task(
+                self.session_id,
+                "run-nonstop-fail",
+                agent_server.BACKEND_CURSOR,
+                agent_server.run_cursor(
+                    self.session_id,
+                    "run-nonstop-fail",
+                    "continue",
+                    {**self.session, "_cursor_executable": str(executable)},
+                    Path(self.tempdir.name) / "manifest.json",
+                    interrupted_subagents_noted=True,
+                    interrupted_subagents_noted_run_id="run-1",
+                    noted_interrupted_subagents=[alpha],
+                ),
+            )
+        self.assertEqual(len(self._cli_starts()), 2)
+        self.assertEqual(
+            self.session.get("cursor_interrupted_subagents"),
+            [
+                {"agent_id": "agent-beta", "description": "Beta worker", "kind": "generalPurpose"},
+                alpha,
+            ],
+        )
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_run_id"), "run-nonstop-fail")
+
 
 class CursorFileDeliveryInstructionTests(unittest.TestCase):
     def test_instructions_route_file_delivery_around_blocked_shell(self) -> None:

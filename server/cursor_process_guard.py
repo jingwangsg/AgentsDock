@@ -19,6 +19,9 @@ from typing import NamedTuple
 
 POLL_SECONDS = 0.02
 DESCENDANT_SNAPSHOT_INTERVAL_SECONDS = 0.1
+# Cursor CLI `--print` handles SIGINT (aborting background sub-agents and flushing
+# SQLite stores + JSONL transcripts in ~0.35-0.4s) but exits abruptly on SIGTERM.
+INTERRUPT_GRACE_SECONDS = 0.8
 TERMINATE_GRACE_SECONDS = 0.5
 # The server gives this wrapper a bounded grace window before killing it. Keep
 # each process-table probe well below that outer deadline even if ``ps`` wedges.
@@ -202,6 +205,8 @@ def _terminate_child_group(
     child: subprocess.Popen[bytes],
     group: int,
     tracked_descendants: tuple[_ProcessIdentity, ...] = (),
+    *,
+    graceful_interrupt: bool = False,
 ) -> None:
     known = {identity.pid: identity for identity in tracked_descendants}
 
@@ -213,14 +218,54 @@ def _terminate_child_group(
         initial_snapshot,
         child_alive=child.poll() is None,
     )
+    if graceful_interrupt and child.poll() is None:
+        # Give Cursor CLI a bounded SIGINT window to abort active sub-agents and
+        # flush its SQLite stores and JSONL transcripts cleanly before escalating
+        # to SIGTERM/SIGKILL across the process group and detached descendants.
+        try:
+            os.kill(child.pid, signal.SIGINT)
+        except (OSError, ProcessLookupError):
+            pass
+        int_deadline = time.monotonic() + INTERRUPT_GRACE_SECONDS
+        next_snapshot = time.monotonic() + DESCENDANT_SNAPSHOT_INTERVAL_SECONDS
+        while child.poll() is None:
+            now = time.monotonic()
+            if now >= int_deadline:
+                break
+            if now >= next_snapshot:
+                snapshot = _process_snapshot()
+                _track_child_processes(
+                    child.pid,
+                    group,
+                    known,
+                    snapshot,
+                    child_alive=child.poll() is None,
+                )
+                next_snapshot = time.monotonic() + DESCENDANT_SNAPSHOT_INTERVAL_SECONDS
+            sleep_for = min(POLL_SECONDS, max(0.0, int_deadline - time.monotonic()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+    pre_term_snapshot = _process_snapshot()
+    _track_child_processes(
+        child.pid,
+        group,
+        known,
+        pre_term_snapshot,
+        child_alive=child.poll() is None,
+    )
     descendants = tuple(known.values())
+    live_survivors = _matching_survivors(descendants, pre_term_snapshot)
+    if pre_term_snapshot and child.poll() is not None and not live_survivors:
+        return
+    target_descendants = live_survivors if pre_term_snapshot else descendants
     detached = tuple(
-        identity for identity in descendants if identity.process_group != group
+        identity for identity in target_descendants if identity.process_group != group
     )
     group_members = tuple(
-        identity for identity in descendants if identity.process_group == group
+        identity for identity in target_descendants if identity.process_group == group
     )
-    if child.poll() is None or group_members:
+    if not pre_term_snapshot or child.poll() is None or group_members:
         try:
             os.killpg(group, signal.SIGTERM)
         except (OSError, ProcessLookupError):
@@ -231,21 +276,28 @@ def _terminate_child_group(
     _signal_identities(detached, signal.SIGTERM, _process_snapshot())
 
     deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
-    survivors: tuple[_ProcessIdentity, ...] = descendants
-    while time.monotonic() < deadline:
-        snapshot = _process_snapshot()
-        _track_child_processes(
-            child.pid,
-            group,
-            known,
-            snapshot,
-            child_alive=child.poll() is None,
-        )
-        descendants = tuple(known.values())
-        survivors = _matching_survivors(descendants, snapshot)
-        if child.poll() is not None and not survivors:
-            return
-        time.sleep(0.05)
+    next_snapshot = time.monotonic() + POLL_SECONDS
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        if now >= next_snapshot:
+            snapshot = _process_snapshot()
+            _track_child_processes(
+                child.pid,
+                group,
+                known,
+                snapshot,
+                child_alive=child.poll() is None,
+            )
+            descendants = tuple(known.values())
+            survivors = _matching_survivors(descendants, snapshot)
+            if snapshot and child.poll() is not None and not survivors:
+                return
+            next_snapshot = time.monotonic() + DESCENDANT_SNAPSHOT_INTERVAL_SECONDS
+        sleep_for = min(POLL_SECONDS, max(0.0, deadline - time.monotonic()))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
 
     final_snapshot = _process_snapshot()
     _track_child_processes(
@@ -257,9 +309,13 @@ def _terminate_child_group(
     )
     descendants = tuple(known.values())
     survivors = _matching_survivors(descendants, final_snapshot)
-    group_survives = child.poll() is None or any(
-        final_snapshot[identity.pid].process_group == group
-        for identity in survivors
+    group_survives = (
+        not final_snapshot
+        or child.poll() is None
+        or any(
+            final_snapshot[identity.pid].process_group == group
+            for identity in survivors
+        )
     )
     if group_survives:
         try:
@@ -278,16 +334,29 @@ def _terminate_child_group(
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 4 or argv[0] != "--parent-pid" or argv[2] != "--":
-        return 64
-    try:
-        expected_parent = int(argv[1])
-    except ValueError:
-        return 64
-    if expected_parent <= 1:
-        return 64
-    command = argv[3:]
-    if not command:
+    expected_parent: int | None = None
+    graceful_interrupt = False
+    command: list[str] | None = None
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            command = argv[idx + 1:]
+            break
+        if arg == "--parent-pid":
+            if expected_parent is not None or idx + 1 >= len(argv):
+                return 64
+            try:
+                expected_parent = int(argv[idx + 1])
+            except ValueError:
+                return 64
+            idx += 2
+        elif arg == "--graceful-interrupt":
+            graceful_interrupt = True
+            idx += 1
+        else:
+            return 64
+    if expected_parent is None or expected_parent <= 1 or not command:
         return 64
 
     stop = Event()
@@ -339,6 +408,7 @@ def main(argv: list[str]) -> int:
         child,
         child_group,
         tuple(tracked_descendants.values()),
+        graceful_interrupt=interrupted and graceful_interrupt,
     )
     return 143 if interrupted else int(child.returncode or 0)
 

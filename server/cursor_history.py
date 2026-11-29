@@ -149,10 +149,16 @@ def store_metadata(database: Path, root: Path) -> dict | None:
             # Verified with Cursor CLI 2026.11.22: createdAt is Unix epoch milliseconds.
             # Convert positive epoch seconds (< 1e11) to milliseconds; never fall back to mtime.
             created_at_ms = int(raw_created * 1000) if raw_created < 100_000_000_000 else int(raw_created)
+        has_root_blob: bool | None = (
+            bool(isinstance(value.get("latestRootBlobId"), str) and value["latestRootBlobId"].strip())
+            if "latestRootBlobId" in value
+            else None
+        )
         return {
             "id": value.get("agentId"), "title": value.get("name"),
             "is_subagent": subagent is not None,
             "created_at_ms": created_at_ms,
+            **({"has_root_blob": has_root_blob} if has_root_blob is not None else {}),
             # A sub-agent's type, the `task` tool call that started it, and the session whose transcript
             # directory holds its transcript.
             **({
@@ -351,6 +357,13 @@ def _bound_completed_steps(steps: list[str]) -> list[str]:
 _CURSOR_SYNTHETIC_INTERRUPTED_SHELL_ERROR = (
     "error: shell command was interrupted before it completed. it may still be running."
 )
+# Exact synthetic error template observed in Cursor CLI 2026.11.22-e9042b2 `store.db` blobs when
+# resuming a sub-agent interrupted mid-non-Shell tool call (e.g. CallDynamicTool / AwaitShell):
+#   "Error: CallDynamicTool was interrupted by the user after 10023ms before it completed."
+_CURSOR_SYNTHETIC_INTERRUPTED_TOOL_ERROR_RE = re.compile(
+    r"^error: [a-z0-9_.:-]{1,128} was interrupted by the user after \d+ms before it completed\.$",
+    re.IGNORECASE,
+)
 
 
 def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> bool:
@@ -358,10 +371,13 @@ def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> b
 
     Observed verbatim with Cursor CLI 2026.11.22-e9042b2:
       1. Structured ``providerOptions.cursor.highLevelToolCallResult.output.failure.exitCode == -1``
-         (written when Stop SIGTERM terminates an in-flight Shell call).
+         (written when Stop terminates an in-flight Shell call).
       2. ``isError == True`` with exact text
          ``"Error: Shell command was interrupted before it completed. It may still be running."``
          (synthesized in ``store.db`` when resuming that stopped sub-agent).
+      3. ``isError == True`` with exact non-Shell template
+         ``"Error: <ToolName> was interrupted by the user after <N>ms before it completed."``
+         (synthesized in ``store.db`` when resuming a sub-agent interrupted mid-tool).
 
     Intentionally does NOT match generic failure wording (such as ``"The operation was aborted"``,
     ``"the request was cancelled"``, or ``"rebase was interrupted"``) or plain-text ``"Exit code: -1"``
@@ -400,7 +416,11 @@ def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> b
             for entry in value:
                 if isinstance(entry, dict) and isinstance(entry.get("text"), str):
                     texts.append(entry["text"])
-    return any(text.strip().lower() == _CURSOR_SYNTHETIC_INTERRUPTED_SHELL_ERROR for text in texts)
+    return any(
+        (stripped := text.strip()).lower() == _CURSOR_SYNTHETIC_INTERRUPTED_SHELL_ERROR
+        or _CURSOR_SYNTHETIC_INTERRUPTED_TOOL_ERROR_RE.fullmatch(stripped) is not None
+        for text in texts
+    )
 
 
 def _extract_user_query_text(content: Any) -> str | None:
