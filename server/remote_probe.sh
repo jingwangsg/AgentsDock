@@ -92,8 +92,11 @@ def free_port(start=7850):
             return port
     raise SystemExit("no free port")
 port = int(existing) if existing.isdigit() else free_port()
+remote_home = os.path.realpath(home) if home else ""
+install_parent = os.path.realpath(os.path.dirname(install_dir)) if install_dir else ""
 print("AGENTSDOCK_TUNNEL_PROBE=" + json.dumps({
     "os": platform.system(), "arch": platform.machine(), "uid": os.getuid(), "home": home,
+    "remote_home": remote_home, "install_parent": install_parent,
     "tmux": shutil.which("tmux") is not None, "uv": shutil.which("uv") is not None,
     "node": shutil.which("node") is not None,
     "free_port": port, "existing_port": int(existing) if existing.isdigit() else None, "install_dir": install_dir,

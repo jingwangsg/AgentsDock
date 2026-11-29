@@ -86458,6 +86458,7 @@ async def require_agent_token(request: Request, call_next):
         request.method.upper() in UNSAFE_HTTP_MUTATION_METHODS
         and request.url.path not in {
             "/api/admin/restart",
+            "/api/admin/remote-servers/update-all",
             "/api/admin/update/cancel",
             "/api/admin/update/check",
             "/api/admin/update/start",
@@ -107837,6 +107838,12 @@ def hub_cursor_access_token() -> str:
     raise hub_provider_auth.HubLoginError(hub_provider_auth.FAILURE)
 
 
+async def hub_update_all_restart_blockers() -> dict[str, Any]:
+    """Full Hub restart blocker snapshot for Update & redeploy all preflight."""
+    snapshot = await current_server_restart_blocker_snapshot()
+    return {**snapshot, "claude_stop_fence_count": len(CLAUDE_STOP_FENCE_SESSIONS)}
+
+
 REMOTE_SERVERS = remote_servers.RemoteServerManager(STATE_DIR, source_dir=SERVER_ROOT,
     ssh_aliases=STATE_DIR == Path.home() / ".agentsdock",
     provider_auth_source=None if HUB_PROVIDER_INSTALL else issue_hub_provider_grant,
@@ -107849,8 +107856,10 @@ remote_servers.register_remote_server_routes(
     proxy_authorized=lambda request: bool(AGENT_TOKEN) and request_authorized(request),
     websocket_authorized=lambda ws: bool(AGENT_TOKEN) and websocket_authorized(ws),
     port_tunnel_websocket_authorized=port_tunnel_websocket_authorized,
-    # Update & redeploy all: the hub's own running chats (as /api/health lists them), CLI updates and restart.
-    hub_running_chat_count=lambda: len(BUSY_SESSIONS), hub_update_cli=update_hub_cli, hub_restart=restart_hub_process,
+    # Update & redeploy all: the hub's own running chats, full restart blockers, CLI updates and restart.
+    hub_running_chat_count=lambda: len(BUSY_SESSIONS),
+    hub_restart_blockers=hub_update_all_restart_blockers,
+    hub_update_cli=update_hub_cli, hub_restart=restart_hub_process,
     gzip_route=GzipWhenAcceptedRoute,
 )
 

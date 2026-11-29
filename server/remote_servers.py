@@ -264,9 +264,21 @@ class RemoteServer(BaseModel):
     token: str
     created_at: str
     provider_auth_key: str | None = Field(default=None, repr=False, pattern="^[a-f0-9]{64}$")
+    # Canonical probed HOME directory on the remote host (used to serialize update-all across shared homes).
+    remote_home: str | None = None
     # Left out of the lists clients offer for choosing a server; Settings still lists it, and its tunnels,
     # chats and ssh alias stay as they are.
     hidden: bool = False
+
+    @field_validator("remote_home")
+    @classmethod
+    def _remote_home(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        home = value.strip()
+        if not home:
+            return None
+        return home.rstrip("/") or "/"
 
     @field_validator("id")
     @classmethod
@@ -1823,6 +1835,8 @@ class RemoteServerManager:
         self._stopping = False
         # A restart of the hub outside a hub-first update: the task that waits out HUB_RESTART_DELAY_SECONDS.
         self._hub_restart: asyncio.Task[str | None] | None = None
+        # True while a hub/restart request is awaiting launchd ownership proof before scheduling _hub_restart.
+        self._hub_restart_probing = False
         # time.monotonic() when launchd was last asked for a restart (see hub_restart_pending).
         self._hub_restart_asked: float | None = None
         self.path = state_dir / "remote-servers.json"
@@ -1902,6 +1916,17 @@ class RemoteServerManager:
                         and (record["error"] is None or isinstance(record["error"], str))
                         and isinstance(record["log"], list) and isinstance(record["results"], dict)):
                     raise ValueError("unexpected fields")
+                targets: list[dict[str, str]] | None = None
+                if "targets" in record:
+                    raw_targets = record["targets"]
+                    if not (isinstance(raw_targets, list) and all(
+                        isinstance(item, dict)
+                        and set(item.keys()) == {"id", "ssh_host", "install_dir"}
+                        and all(type(item[key]) is str for key in ("id", "ssh_host", "install_dir"))
+                        for item in raw_targets
+                    )):
+                        raise ValueError("unexpected fields")
+                    targets = raw_targets
                 job = DeployJob(job_id=record["job_id"], phase=record["phase"], done=True, error=record["error"],
                                 log=record["log"], results=record["results"], log_limit=5000)
             except FileNotFoundError:
@@ -1917,8 +1942,12 @@ class RemoteServerManager:
                 began_in_time = 0 <= age <= UPDATE_ALL_RESTART_SECONDS
                 if state == "restart" and began_in_time and ready <= UPDATE_ALL_READY_SECONDS:
                     job.done = False
-                    job.task = asyncio.create_task(self._update_all(job, self.hub_update_cli, None, force, True, requested_at),
-                                                   name=f"remote-update-all:{job.job_id}")
+                    # Never apply unpinned force=True to arbitrary remotes (e.g. legacy or stripped record).
+                    resumed_force = force and targets is not None
+                    job.task = asyncio.create_task(
+                        self._update_all(job, self.hub_update_cli, None, resumed_force, True, requested_at, targets=targets),
+                        name=f"remote-update-all:{job.job_id}",
+                    )
                 elif state != "done":
                     late = (f"it was ready {ready:.0f} s after the restart was asked for; the limit is {UPDATE_ALL_READY_SECONDS:g} s" if began_in_time else
                             f"its new process started {age:.0f} s after the restart was asked for; the limit is {UPDATE_ALL_RESTART_SECONDS:g} s")
@@ -1928,7 +1957,7 @@ class RemoteServerManager:
                     job.progress(job.phase, job.error)
                     logger.warning("update-all %s was not continued: %s", job.job_id, job.error)
                     with suppress(OSError):  # the next start then reads the same record and ends it the same way
-                        self._save_update_all(job, "done", force, requested_at)
+                        self._save_update_all(job, "done", force, requested_at, targets)
 
     async def stop(self) -> None:
         # Read by an update-all this cancels: its record stays as it is for the next process (see _update_all).
@@ -2160,6 +2189,7 @@ class RemoteServerManager:
         if moved:
             # Enroll the new SSH destination only after its own bootstrap succeeds.
             changes["provider_auth_key"] = None
+            changes["remote_home"] = None
         server = server.model_copy(update=changes)
         # load-bearing order: start_deploy raises (409 busy, 503 no ssh) before the registry
         # changes, and its task reads the entry only after this synchronous method returns.
@@ -2266,7 +2296,8 @@ class RemoteServerManager:
         """A restart of this hub waits out its delay, or launchd has been asked for it: it would cut off a deploy
         or an update started now, and a second restart would stop the process the first one starts. A restart
         launchd could not be asked for is not pending."""
-        return ((self._hub_restart is not None and not self._hub_restart.done())
+        return (self._hub_restart_probing
+                or (self._hub_restart is not None and not self._hub_restart.done())
                 or (self._hub_restart_asked is not None and time.monotonic() - self._hub_restart_asked < UPDATE_ALL_RESTART_SECONDS))
 
     async def _restart_hub(self, hub_restart: Callable[..., Awaitable[str | None]]) -> str | None:
@@ -2290,6 +2321,9 @@ class RemoteServerManager:
         The answer said "restarting". If launchd then cannot be asked, the hub's log says so, and `job` (an
         update that ended with its restart line) is corrected: a client that reads it again finds that the
         hub was not restarted."""
+        if self._hub_restart is not None and not self._hub_restart.done():
+            raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
+
         async def restart() -> None:
             error = await self._restart_hub(hub_restart)
             if error:
@@ -2302,16 +2336,59 @@ class RemoteServerManager:
 
         self._hub_restart = asyncio.create_task(restart(), name="hub-restart")
 
+    async def request_hub_restart(self, hub_restart: Callable[..., Awaitable[str | None]]) -> None:
+        """Atomically reserve the hub restart slot across the launchd ownership probe so concurrent callers cannot double-kickstart."""
+        if self.job_running():
+            raise HTTPException(status_code=409, detail="A remote deployment is running; restart the hub after it finishes.")
+        if self.hub_restart_pending():
+            raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
+        self._hub_restart_probing = True
+        try:
+            try:
+                error = await hub_restart(kick=False)
+            except HubRestartUnknown as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from None
+            if error:
+                raise HTTPException(status_code=409, detail=error)
+            self.restart_hub_later(hub_restart)
+        finally:
+            self._hub_restart_probing = False
+
     # -- update all -----------------------------------------------------------
 
-    async def servers_with_running_chats(self, hub_running_count: int) -> list[dict[str, Any]]:
-        """Servers an update-all would interrupt: the hub with its running chats, and every remote whose redeploy would wait.
+    async def servers_with_running_chats(
+        self,
+        hub_running_count: int,
+        hub_blockers: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Servers an update-all would interrupt: the hub with its running chats or blockers, and every remote whose redeploy would wait.
 
         `running` is the server's running chat count: None for a remote that cannot be reached, 0 for one
         with no running chat but other work its deploy would wait for (see deploy_waits).
         The remotes are probed at once: a frozen remote holds its probe for HEALTH_REQUEST_TIMEOUT, and
         the client's request has its own 30 s limit."""
-        running: list[dict[str, Any]] = [{"id": None, "running": hub_running_count}] if hub_running_count else []
+        hub_blocked = bool(hub_running_count)
+        hub_count = hub_running_count
+        if hub_blockers is not None:
+            active_count = hub_blockers.get("active_count", 0)
+            if type(active_count) is int and active_count > hub_count:
+                hub_count = active_count
+            if (hub_blockers.get("has_blockers") is True
+                    or hub_blockers.get("snapshot_degraded") is True
+                    or any(hub_blockers.get(flag) is True for flag in (
+                        "codex_goals_reconfiguring", "tmux_server_in_service_cgroup", "tmux_server_cgroup_unknown",
+                    ))
+                    or any(type(hub_blockers.get(name, 0)) is not int or hub_blockers.get(name, 0) != 0 for name in (
+                        "active_count", "provider_background_count", "restart_blocking_queued_count",
+                        "server_maintenance_count", "mutation_count", "deleting_session_count", "claude_stop_fence_count",
+                    ))):
+                hub_blocked = True
+        running: list[dict[str, Any]] = []
+        if hub_blocked:
+            hub_entry: dict[str, Any] = {"id": None, "running": hub_count}
+            if hub_blockers is not None:
+                hub_entry["blockers"] = hub_blockers
+            running.append(hub_entry)
         redeployed = list(self.servers.values())
         for server, health in zip(redeployed, await asyncio.gather(*(self.probe_health(server) for server in redeployed))):
             count = len(health.get("active") or []) if health is not None else None
@@ -2336,9 +2413,16 @@ class RemoteServerManager:
             raise HTTPException(status_code=409, detail="A deployment or update is already running.")
         if self.hub_restart_pending():
             raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
+        # Pin the exact target identities confirmed at job start so a remote added or retargeted before
+        # post-restart resume does not inherit force=True (or join an already-confirmed batch).
+        targets = [{"id": server.id, "ssh_host": server.ssh_host, "install_dir": server.install_dir}
+                   for server in self.servers.values()]
         job = DeployJob(job_id=secrets.token_hex(8), log_limit=5000)
         self.jobs[job.job_id] = job
-        job.task = asyncio.create_task(self._update_all(job, hub_update_cli, hub_restart, force, hub_first), name=f"remote-update-all:{job.job_id}")
+        job.task = asyncio.create_task(
+            self._update_all(job, hub_update_cli, hub_restart, force, hub_first, targets=targets),
+            name=f"remote-update-all:{job.job_id}",
+        )
         return job
 
     async def update_cli(self, server: RemoteServer, backend: str, timeout: float = CLI_UPDATE_REQUEST_TIMEOUT) -> tuple[str, bool]:
@@ -2389,23 +2473,39 @@ class RemoteServerManager:
                 if stopped:
                     return
 
-    def _save_update_all(self, job: DeployJob, state: str, force: bool, restart_requested_at: float) -> None:
+    def _save_update_all(
+        self,
+        job: DeployJob,
+        state: str,
+        force: bool,
+        restart_requested_at: float,
+        targets: list[dict[str, str]] | None = None,
+    ) -> None:
         """Write the record of a hub-first update-all, which start() reads in the process that follows this one.
 
         `state`: "restart" (the restart was asked for; a new process may go on with the job), "remotes" (a
         process is redeploying the remotes; never continued again) or "done". The log is what a client is
         shown, so it holds no token; the file is private like the registry beside it.
         """
-        _save_private_registry(self.update_all_path, "jobs", [{
+        entry: dict[str, Any] = {
             "job_id": job.job_id, "state": state, "force": force, "restart_requested_at": restart_requested_at,
             "phase": job.phase, "error": job.error, "results": job.results, "log": job.log,
-        }])
+        }
+        if targets is not None:
+            entry["targets"] = targets
+        _save_private_registry(self.update_all_path, "jobs", [entry])
 
     async def _update_all(self, job: DeployJob, hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]],
                           hub_restart: Callable[..., Awaitable[str | None]] | None, force: bool, hub_first: bool,
-                          restart_requested_at: float | None = None) -> None:
+                          restart_requested_at: float | None = None,
+                          targets: list[dict[str, str]] | None = None) -> None:
         """`restart_requested_at`: from start(), in the process that goes on with a hub-first job after the restart."""
-        servers = list(self.servers.values())
+        if targets is None:
+            servers = list(self.servers.values())
+        else:
+            confirmed = {(item["id"], item["ssh_host"], item["install_dir"]) for item in targets}
+            servers = [server for server in self.servers.values()
+                       if (server.id, server.ssh_host, server.install_dir) in confirmed]
         hub = ChildDeployJob(job_id=f"{job.job_id}:hub", parent=job, label="hub", server_id="hub")
         # What kept the hub from restarting, if anything: part of the hub's result.
         hub_failures: list[str] = []
@@ -2419,7 +2519,7 @@ class RemoteServerManager:
             job.results[child.server_id] = failures
             if hub_first:
                 # What is done so far, with the log: a process that stops before the job ends leaves them readable.
-                self._save_update_all(job, "remotes", force, restart_requested_at)
+                self._save_update_all(job, "remotes", force, restart_requested_at, targets)
 
         async def redeploy(server: RemoteServer) -> None:
             child = ChildDeployJob(job_id=f"{job.job_id}:{server.id}", parent=job, label=server.name, server_id=server.id)
@@ -2466,7 +2566,7 @@ class RemoteServerManager:
                 else:
                     job.progress("hub-restart", "Restarting the hub…")
                     # Before launchd is asked: the process it starts has to find the record.
-                    self._save_update_all(job, "restart", force, restart_requested_at)
+                    self._save_update_all(job, "restart", force, restart_requested_at, targets)
                     restart_error = await self._restart_hub(hub_restart)
                     if restart_error:
                         raise RuntimeError(f"{restart_error} No remote server was redeployed; start the update again.")
@@ -2481,7 +2581,7 @@ class RemoteServerManager:
             if hub_first:
                 # Before the first deploy: start() never goes on with a record in this state, so a hub that
                 # crashes and starts over and over deploys once.
-                self._save_update_all(job, "remotes", force, restart_requested_at)
+                self._save_update_all(job, "remotes", force, restart_requested_at, targets)
             # One archive for every remote. If it cannot be built, each deploy builds its own and fails with the
             # reason, as it did before: the job still goes on to the hub's CLIs and, hub last, to its restart.
             with suppress(Exception):
@@ -2489,19 +2589,20 @@ class RemoteServerManager:
             # Remotes that can write the same home run one after another, redeploy and CLI updates both: the
             # CLIs and their installers work in $HOME/.local, where only a lock inside one server process
             # keeps two updates apart, and a first install unpacks Node there. Two remotes are taken to
-            # share a home when they are on one ssh host, or when their installs have the same parent
-            # directory and that parent is a home: a cluster home of the target, which the deploy uses as
-            # HOME (cluster_home), or the parent of a directory named like a target's own
-            # (.agentsdock-server-<target>, also one kept by a remote that was moved to another target, or
-            # one the probe's search found). A host with installs in two homes joins both, so the groups
-            # are what these links connect. All other remotes run beside each other: one that fails, cannot
-            # be reached or hangs until its own limits delays only the remotes after it in its own group.
-            # Not visible from here: one storage that two hosts mount under different paths.
+            # share a home when they are on one ssh host, when their probed canonical remote_home matches,
+            # or when their installs have the same parent directory and that parent is a home: a cluster
+            # home of the target, which the deploy uses as HOME (cluster_home), or the parent of a directory
+            # named like a target's own (.agentsdock-server-<target>, also one kept by a remote that was
+            # moved to another target, or one the probe's search found). A host with installs in two homes
+            # joins both, so the groups are what these links connect. All other remotes run beside each
+            # other: one that fails, cannot be reached or hangs until its own limits delays only the remotes
+            # after it in its own group.
             groups: list[tuple[set[tuple[str, str]], list[RemoteServer]]] = []
             for server in servers:
                 parent, _, directory = server.install_dir.rpartition("/")
-                home = cluster_home(server.ssh_host, server.install_dir) or (parent if directory.startswith(".agentsdock-server-") else None)
-                links = {("host", server.ssh_host), *([("home", home)] if home else [])}
+                inferred_home = cluster_home(server.ssh_host, server.install_dir) or (parent if directory.startswith(".agentsdock-server-") else None)
+                homes = {home.rstrip("/") or "/" for home in (server.remote_home, inferred_home) if home}
+                links = {("host", server.ssh_host), *(("home", home) for home in homes)}
                 members = [server]
                 for linked in [group for group in groups if group[0] & links]:
                     groups.remove(linked)
@@ -2551,7 +2652,7 @@ class RemoteServerManager:
             # was asked for and reports a redeploy that was cut off.
             if hub_first and restart_requested_at is not None and not self._stopping:
                 try:
-                    self._save_update_all(job, "done", force, restart_requested_at)
+                    self._save_update_all(job, "done", force, restart_requested_at, targets)
                 except OSError as exc:
                     logger.warning("update-all %s could not save its result: %s", job.job_id, exc)
 
@@ -2645,6 +2746,10 @@ class RemoteServerManager:
             # search found, which only candidate > 0 covers.
             if cluster_home(ssh_host, install_dir) or probe["candidate"] > 0:
                 probe["home"] = install_dir.rpartition("/")[0]
+                probed_home = probe.get("install_parent") or probe["home"]
+            else:
+                probed_home = probe.get("remote_home") or probe["home"]
+            resolved_home = (probed_home.strip().rstrip("/") or "/") if isinstance(probed_home, str) and probed_home.strip() else None
             remote_port = requested_port or probe.get("existing_port") or probe["free_port"]
             job.progress("connect", f"Host: {probe.get('os')} {probe.get('arch')}, uid {probe.get('uid')}, home {probe['home']}; remote port {remote_port}.")
 
@@ -2685,7 +2790,8 @@ class RemoteServerManager:
                 if server is None:
                     raise RuntimeError("The remote server was removed during the deployment.")
                 server = server.model_copy(update={"provider_auth_key": provider_auth_key, "remote_port": result["remote_port"],
-                                                   "install_dir": result["install_dir"], "token": result["access_token"]})
+                                                   "install_dir": result["install_dir"], "token": result["access_token"],
+                                                   "remote_home": resolved_home})
                 self.servers[server.id] = server
                 self._save()
                 self._ensure_tunnel(server)
@@ -2699,6 +2805,7 @@ class RemoteServerManager:
                     local_port=find_free_local_port(self._reserved_ports()),
                     token=result["access_token"],
                     provider_auth_key=provider_auth_key,
+                    remote_home=resolved_home,
                     created_at=now_iso(),
                 )
                 self.servers[server.id] = server
@@ -2939,6 +3046,7 @@ def register_remote_server_routes(
     hub_running_chat_count: Callable[[], int],
     hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]],
     hub_restart: Callable[..., Awaitable[str | None]],
+    hub_restart_blockers: Callable[[], Awaitable[dict[str, Any]]] | None = None,
     # agent_server imports this module, so its GzipWhenAcceptedRoute is passed in for the two reads clients
     # repeat; the default leaves them plain (tests).
     gzip_route: type[APIRoute] = APIRoute,
@@ -3003,7 +3111,8 @@ def register_remote_server_routes(
         """Restart the hub, redeploy every remote, update the CLIs everywhere. Without force, the servers it would interrupt stop it."""
         authorize_admin(request)
         if not body.force:
-            running = await manager.servers_with_running_chats(hub_running_chat_count())
+            hub_blockers = await hub_restart_blockers() if hub_restart_blockers is not None else None
+            running = await manager.servers_with_running_chats(hub_running_chat_count(), hub_blockers=hub_blockers)
             if running:
                 return JSONResponse({"running": running})
         job = manager.start_update_all(hub_update_cli=hub_update_cli, hub_restart=hub_restart, force=body.force, hub_first=body.hub_first)
@@ -3014,17 +3123,7 @@ def register_remote_server_routes(
         """Restart this hub through launchd: a desktop mirroring it from another Mac cannot run launchctl here."""
         authorize_admin(request)
         # Two Macs can manage this hub: a restart would end a deploy the other one started.
-        if manager.job_running():
-            raise HTTPException(status_code=409, detail="A remote deployment is running; restart the hub after it finishes.")
-        if manager.hub_restart_pending():
-            raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
-        try:
-            error = await hub_restart(kick=False)
-        except HubRestartUnknown as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from None
-        if error:
-            raise HTTPException(status_code=409, detail=error)
-        manager.restart_hub_later(hub_restart)
+        await manager.request_hub_restart(hub_restart)
         return {"restarting": True}
 
     @app.post(f"{ADMIN_PATH}/{{remote_id}}/redeploy", status_code=202)

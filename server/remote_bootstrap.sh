@@ -103,19 +103,88 @@ fi
 # even when the user's own shell has it (conda, nvm). Install the current Node.js
 # 22 LTS under the server's HOME, checked against nodejs.org's published checksums.
 if ! PATH="$HOME_DIR/.local/bin:$PATH" command -v node >/dev/null 2>&1; then
-  log "Installing Node.js into $HOME_DIR/.local (Canvas needs node)"
-  NODE_DIST=https://nodejs.org/dist/latest-v22.x
-  case "$(uname -m)" in x86_64) NODE_ARCH=x64 ;; aarch64|arm64) NODE_ARCH=arm64 ;; *) NODE_ARCH=unsupported ;; esac
-  NODE_SUM="$(curl -fsSL "$NODE_DIST/SHASUMS256.txt" 2>/dev/null | grep -E " node-v[0-9.]+-linux-$NODE_ARCH\.tar\.gz\$" | head -1 || true)"
-  if [ -n "$NODE_SUM" ] && curl -fsSL "$NODE_DIST/${NODE_SUM##* }" -o node.tgz \
-    && [ "$(sha256sum node.tgz | cut -d' ' -f1)" = "${NODE_SUM%% *}" ] \
-    && rm -rf "$HOME_DIR/.local/node" && mkdir -p "$HOME_DIR/.local/node" "$HOME_DIR/.local/bin" \
-    && tar -xzf node.tgz -C "$HOME_DIR/.local/node" --strip-components=1; then
-    ln -sf "$HOME_DIR/.local/node/bin/node" "$HOME_DIR/.local/bin/node"
-  else
-    log "Node.js install failed; Canvas stays unavailable until node is on the server PATH"
-  fi
-  rm -f node.tgz
+  mkdir -p "$HOME_DIR/.local" "$HOME_DIR/.local/bin"
+  (
+    NODE_LOCK="$HOME_DIR/.local/.node-install.lock"
+    NODE_RECLAIM="$NODE_LOCK.reclaim"
+    NODE_STAGE=""
+    NODE_TMP_LINK=""
+    NODE_LOCKED=0
+    cleanup_node_install() {
+      if [ -n "$NODE_TMP_LINK" ]; then rm -f "$NODE_TMP_LINK"; NODE_TMP_LINK=""; fi
+      if [ -n "$NODE_STAGE" ]; then rm -rf "$NODE_STAGE"; NODE_STAGE=""; fi
+      if [ "$NODE_LOCKED" -eq 1 ]; then NODE_LOCKED=0; rm -rf "$NODE_LOCK"; fi
+    }
+    trap cleanup_node_install EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Atomic mkdir lock works across hosts on shared NFS/Lustre as well as locally.
+    # Single-winner reclaim avoids deleting a peer's freshly acquired lock.
+    my_host="$(hostname 2>/dev/null || uname -n 2>/dev/null || true)"
+    my_pid="${BASHPID:-$$}"
+    node_lock_is_stale() {
+      if [ -f "$NODE_LOCK/owner" ]; then
+        lock_host="$(sed -n '1p' "$NODE_LOCK/owner" 2>/dev/null || true)"
+        lock_pid="$(sed -n '2p' "$NODE_LOCK/owner" 2>/dev/null || true)"
+        if [ -n "$my_host" ] && [ "$lock_host" = "$my_host" ] && [[ "$lock_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
+          return 0
+        fi
+      fi
+      [ -d "$NODE_LOCK" ] && [ -n "$(find "$NODE_LOCK" -maxdepth 0 -mmin +10 2>/dev/null || true)" ]
+    }
+    wait_deadline=$((SECONDS + 300))
+    while ! mkdir "$NODE_LOCK" 2>/dev/null; do
+      if node_lock_is_stale; then
+        if [ -d "$NODE_RECLAIM" ] && [ -n "$(find "$NODE_RECLAIM" -maxdepth 0 -mmin +10 2>/dev/null || true)" ]; then
+          rmdir "$NODE_RECLAIM" 2>/dev/null || true
+        fi
+        if mkdir "$NODE_RECLAIM" 2>/dev/null; then
+          reclaimed=0
+          if node_lock_is_stale; then
+            rm -rf "$NODE_LOCK"
+            reclaimed=1
+          fi
+          rmdir "$NODE_RECLAIM" 2>/dev/null || true
+          if [ "$reclaimed" -eq 1 ]; then
+            continue
+          fi
+        fi
+      fi
+      if [ "$SECONDS" -ge "$wait_deadline" ]; then
+        log "Timed out waiting for another Node.js install in $HOME_DIR/.local"
+        exit 0
+      fi
+      sleep 1
+    done
+    NODE_LOCKED=1
+    printf '%s\n%s\n' "$my_host" "$my_pid" > "$NODE_LOCK/owner" 2>/dev/null || true
+    # Re-check after acquiring the lock: a peer installer may have finished.
+    if PATH="$HOME_DIR/.local/bin:$PATH" command -v node >/dev/null 2>&1; then
+      exit 0
+    fi
+    log "Installing Node.js into $HOME_DIR/.local (Canvas needs node)"
+    NODE_DIST=https://nodejs.org/dist/latest-v22.x
+    case "$(uname -m)" in x86_64) NODE_ARCH=x64 ;; aarch64|arm64) NODE_ARCH=arm64 ;; *) NODE_ARCH=unsupported ;; esac
+    NODE_SUM="$(curl -fsSL "$NODE_DIST/SHASUMS256.txt" 2>/dev/null | grep -E " node-v[0-9.]+-linux-$NODE_ARCH\.tar\.gz\$" | head -1 || true)"
+    NODE_STAGE="$(mktemp -d "$HOME_DIR/.local/.node-stage.XXXXXXXXXX")"
+    if [ -n "$NODE_SUM" ] && curl -fsSL "$NODE_DIST/${NODE_SUM##* }" -o "$NODE_STAGE/node.tgz" \
+      && [ "$(sha256sum "$NODE_STAGE/node.tgz" | cut -d' ' -f1)" = "${NODE_SUM%% *}" ] \
+      && mkdir -p "$NODE_STAGE/node" \
+      && tar -xzf "$NODE_STAGE/node.tgz" -C "$NODE_STAGE/node" --strip-components=1 \
+      && [ -x "$NODE_STAGE/node/bin/node" ]; then
+      if [ -e "$HOME_DIR/.local/node" ] || [ -L "$HOME_DIR/.local/node" ]; then
+        mv "$HOME_DIR/.local/node" "$NODE_STAGE/node.old"
+      fi
+      mv "$NODE_STAGE/node" "$HOME_DIR/.local/node"
+      NODE_TMP_LINK="$HOME_DIR/.local/bin/.node.tmp.$my_pid"
+      ln -sf "$HOME_DIR/.local/node/bin/node" "$NODE_TMP_LINK"
+      mv -f "$NODE_TMP_LINK" "$HOME_DIR/.local/bin/node"
+      NODE_TMP_LINK=""
+    else
+      log "Node.js install failed; Canvas stays unavailable until node is on the server PATH"
+    fi
+  )
 fi
 
 # Chat terminals and a detached server session need tmux. Install it through the system

@@ -2608,5 +2608,80 @@ class ServerRestartEndpointTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class HubUpdateAllRestartBlockerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hub_update_all_preflight_blocks_on_live_claude_background_agent_and_excludes_self_mutation(self):
+        import httpx
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with restart_environment(root), \
+                 patch.object(agent_server.REMOTE_SERVERS, "servers", {}), \
+                 patch.object(agent_server.REMOTE_SERVERS, "jobs", {}), \
+                 patch.object(agent_server.REMOTE_SERVERS, "_hub_restart", None), \
+                 patch.object(agent_server.REMOTE_SERVERS, "_hub_restart_asked", None), \
+                 patch.object(agent_server.REMOTE_SERVERS, "_hub_restart_probing", False), \
+                 patch.object(agent_server, "CLAUDE_STOP_FENCE_SESSIONS", set()), \
+                 patch.object(
+                     agent_server,
+                     "prepare_provider_background_work_snapshot",
+                     AsyncMock(return_value={"consistent": True, "stale": False}),
+                 ), \
+                 patch.object(
+                     agent_server.REMOTE_SERVERS,
+                     "start_update_all",
+                     return_value=MagicMock(job_id="job-test-1"),
+                 ) as start_update_all:
+                transport = httpx.ASGITransport(app=agent_server.app)
+                headers = {"X-AgentsDock-Token": TOKEN}
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:7850") as client:
+                    # 0 foreground busy sessions + 1 live Claude background agent: force=False blocks.
+                    with patch.object(
+                        agent_server,
+                        "provider_background_work_labels_from_snapshot",
+                        return_value=["claude background agent task-1"],
+                    ):
+                        blocked = await client.post(
+                            "/api/admin/remote-servers/update-all",
+                            json={"force": False, "hub_first": True},
+                            headers=headers,
+                        )
+                        self.assertEqual(blocked.status_code, 200, blocked.text)
+                        payload = blocked.json()
+                        self.assertEqual(len(payload["running"]), 1)
+                        hub_entry = payload["running"][0]
+                        self.assertIsNone(hub_entry["id"])
+                        self.assertEqual(hub_entry["running"], 0)
+                        self.assertEqual(hub_entry["blockers"]["active_count"], 0)
+                        self.assertEqual(hub_entry["blockers"]["provider_background_count"], 1)
+                        self.assertEqual(hub_entry["blockers"]["mutation_count"], 0)
+                        self.assertTrue(hub_entry["blockers"]["has_blockers"])
+                        start_update_all.assert_not_called()
+
+                        # force=True proceeds despite the live background agent.
+                        forced = await client.post(
+                            "/api/admin/remote-servers/update-all",
+                            json={"force": True, "hub_first": True},
+                            headers=headers,
+                        )
+                        self.assertEqual(forced.status_code, 202, forced.text)
+                        self.assertEqual(forced.json(), {"job_id": "job-test-1"})
+                        self.assertEqual(start_update_all.call_count, 1)
+
+                    # Completely idle Hub: force=False proceeds and does NOT self-block on its own HTTP mutation lease.
+                    with patch.object(
+                        agent_server,
+                        "provider_background_work_labels_from_snapshot",
+                        return_value=[],
+                    ):
+                        idle = await client.post(
+                            "/api/admin/remote-servers/update-all",
+                            json={"force": False, "hub_first": True},
+                            headers=headers,
+                        )
+                        self.assertEqual(idle.status_code, 202, idle.text)
+                        self.assertEqual(idle.json(), {"job_id": "job-test-1"})
+                        self.assertEqual(start_update_all.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
