@@ -962,7 +962,8 @@ export class AgentServerClient {
   // Hub for SSH-only remote servers (see server/remote_servers.py): this
   // server can deploy and proxy other AgentsServer installs it reaches by
   // SSH. Never returns a remote's own token; the client keeps using the hub's.
-  listRemoteServers(): Promise<{ servers: RemoteServer[] }> {
+  /** `running_job_id`: the deploy or update-all job the hub runs now; a hub from before the field sends none. */
+  listRemoteServers(): Promise<{ servers: RemoteServer[]; running_job_id?: string | null }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers')
   }
   startRemoteDeploy(input: RemoteServerDeployInput): Promise<{ job_id: string }> {
@@ -987,8 +988,16 @@ export class AgentServerClient {
   restartHub(): Promise<{ restarting: boolean }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers/hub/restart', { method: 'POST' })
   }
-  startRemoteRedeploy(remoteId: string): Promise<{ job_id: string }> {
-    return this.privilegedNativeRequest(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST' })
+  /**
+   * One remote as the hub sees it: its health (null: it did not answer the hub) and `deploy_waits`, whether a deploy
+   * nobody confirmed would wait for work there. A hub from before the field sends none.
+   */
+  remoteServerStatus(remoteId: string): Promise<{ health: Health | null; deploy_waits?: boolean | null }> {
+    return this.privilegedNativeRequest(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/status`)
+  }
+  /** `force`: the user confirmed that the remote's running work stops. Without it the hub's deploy waits for that work. */
+  startRemoteRedeploy(remoteId: string, force: boolean): Promise<{ job_id: string }> {
+    return this.privilegedNativeRequest(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST', body: JSON.stringify({ force }) })
   }
   setRemoteServerHidden(remoteId: string, hidden: boolean): Promise<{ server: RemoteServer }> {
     return this.privilegedNativeRequest(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}`, {
@@ -3643,8 +3652,9 @@ function isPrivilegedNativeControlTarget(
     )
   }
   // Hub for SSH-only remote servers (server/remote_servers.py). Only the
-  // routes this client actually calls are allowlisted; `add` and `status`
-  // are server capabilities this desktop client does not use.
+  // routes this client actually calls are allowlisted; `add` is a server
+  // capability this desktop client does not use.
+  if (/^\/api\/admin\/remote-servers\/[A-Za-z0-9_-]{1,128}\/status$/.test(path)) return !target.search && method === 'GET'
   if (/^\/api\/admin\/remote-servers\/deploy\/[A-Za-z0-9_-]{1,128}\/cancel$/.test(path)) {
     return !target.search && method === 'POST'
   }

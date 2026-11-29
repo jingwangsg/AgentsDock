@@ -1,4 +1,5 @@
-"""Let work finish on a bootstrap-managed SSH server before replacing its source."""
+"""Stop a bootstrap-managed SSH server before its source is replaced: once its work has finished, or while
+it runs when the user confirmed that."""
 from contextlib import ExitStack
 import fcntl
 import json
@@ -14,6 +15,27 @@ import uuid
 
 from execution_http import request_json
 from server_instances import exclusive_lock
+
+# How long a deploy nobody confirmed waits for running work. A goal or a background task can run for hours:
+# without a limit it holds the deploy, and in Update & redeploy all every later server and the hub restart.
+IDLE_WAIT_SECONDS = 600
+# How long the signaled server may take to exit. A confirmed deploy signals a server with running turns and open
+# streams, which may use its whole graceful shutdown budget in agent_server.py: uvicorn's window, every bounded
+# lifespan phase and the margin of its restart watchdog, DEFAULT_UVICORN_GRACEFUL_SHUTDOWN_SECONDS (20) +
+# SERVER_SHUTDOWN_PHASE_COUNT (20) * SERVER_SHUTDOWN_PHASE_TIMEOUT_SECONDS (5) + 5 = 125 s.
+# Past this wait the deploy ends the process with SIGKILL and goes on, as the server's own restart does after
+# that budget (force_kill_managed_server_after_deadline); a signal from outside does not arm that watchdog. A
+# deploy that failed here instead would leave the install with a server that is exiting and none started after it.
+# The process is the one verified before SIGTERM: the owner of the state lock, on Linux signaled through its pidfd.
+# What a killed server leaves, the start that follows handles: turns without a terminal event are closed as
+# interrupted (recover_abandoned_turns_after_start), and a Codex app-server left running in its own session is
+# reaped (sweep_orphaned_provider_children). Session list writes its shutdown had not flushed yet are lost.
+STOP_WAIT_SECONDS = 130
+# How long the state lock may stay held after that SIGKILL before the deploy fails. The kernel releases it as
+# the process goes: 10 ms measured for a 400 MB server with its state on a local disk (2026-11-29). 20 s is room
+# for a loaded host and for a state directory on network storage (Lustre, NFS), where the release goes through
+# the storage's lock service and was not measured. The lock is looked at every 0.1 s, so the usual case costs none of it.
+KILL_WAIT_SECONDS = 20
 
 
 def state_locked(lock_path):
@@ -32,9 +54,14 @@ def state_locked(lock_path):
 
 def state_owner(lock_path):
     if sys.platform == "darwin":
-        owners = subprocess.run(
-            ["/usr/sbin/lsof", "-nP", "-t", "--", str(lock_path)], capture_output=True, text=True, check=True, timeout=5,
-        ).stdout.split()
+        found = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-t", "--", str(lock_path)], capture_output=True, text=True, check=False, timeout=5,
+        )
+        # lsof exits 1 without any output when no process has the file open: no owner, not a failed lookup
+        # (a server that exited since the last look at the lock). A lookup that failed prints its reason.
+        if found.returncode and (found.returncode != 1 or found.stdout.strip() or found.stderr.strip()):
+            found.check_returncode()
+        owners = found.stdout.split()
     else:
         # A shared install may have the same port in several network namespaces.
         # Restrict the PID lookup to AgentsServer processes with this exact inode open.
@@ -86,7 +113,9 @@ def require_free_port(port):
         pass
 
 
-def stop_when_idle(port, state, token, new_port):
+def stop_when_idle(port, state, token, new_port, force=False):
+    """force: the user confirmed that running work stops. Only the wait for it is skipped; the admission
+    fence and the checks on the signaled process stay."""
     state = state.resolve()
     state_lock = state / ".server-process.lock"
     status = state / "admin/server-update.json"
@@ -111,6 +140,13 @@ def stop_when_idle(port, state, token, new_port):
             if state_owner(state_lock) != pid:
                 raise RuntimeError("The server owning this installation changed during deployment.")
 
+        def signal_server(signum):
+            check_owner()
+            if pidfd is None:
+                os.kill(pid, signum)
+            else:
+                signal.pidfd_send_signal(pidfd, signum)
+
         def health():
             snapshot = request_json(f"http://127.0.0.1:{port}/api/health", token, expected_pid=pid,
                                     platform=platform.system(), verify_owner=check_owner, timeout=20)
@@ -123,10 +159,11 @@ def stop_when_idle(port, state, token, new_port):
         if not instance:
             raise RuntimeError("The responding server has no instance identity.")
         owner = "remote-deploy-" + uuid.uuid4().hex
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
         while True:
             if snapshot["server_instance_id"] != instance:
                 raise RuntimeError("The server instance changed during deployment.")
-            if not busy(snapshot):
+            if force or not busy(snapshot):
                 # Wait for active runs before closing admission: an existing turn may itself need
                 # authenticated server mutations to finish. A second snapshot covers admission races.
                 try:
@@ -142,25 +179,40 @@ def stop_when_idle(port, state, token, new_port):
                     if (fenced["server_instance_id"] != instance or fenced["server_update"]["phase"] != "starting"
                             or fenced["server_update"]["update_id"] != owner):
                         raise RuntimeError("The running server did not acknowledge the deployment fence.")
-                    if not busy(fenced):
+                    if force or not busy(fenced):
                         # The incumbent can reconcile an abandoned update after its startup grace.
                         # Recheck ownership under its writer lock before signaling the verified process.
                         with server_update_status_lock(status):
                             current = json.loads(status.read_bytes())
                             if current.get("phase") != "starting" or current.get("update_id") != owner:
                                 raise RuntimeError("The deployment lost its admission fence.")
-                            check_owner()
-                            if pidfd is None:
-                                os.kill(pid, signal.SIGTERM)
-                            else:
-                                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-                        for _ in range(90):
+                            signal_server(signal.SIGTERM)
+                        for _ in range(STOP_WAIT_SECONDS):
                             if not state_locked(state_lock):
                                 return
                             time.sleep(1)
-                        raise RuntimeError("The idle server has not stopped; leaving its installation in place.")
+                        if not state_locked(state_lock):  # it exited during the last second
+                            return
+                        try:
+                            signal_server(signal.SIGKILL)
+                        except (RuntimeError, ProcessLookupError):
+                            if state_locked(state_lock):
+                                raise
+                            return  # it exited by itself between the last look and the signal
+                        ended_by = time.monotonic() + KILL_WAIT_SECONDS
+                        # The lock is looked at after every pause, the last one included, before the deploy fails.
+                        while state_locked(state_lock):
+                            if time.monotonic() >= ended_by:
+                                raise RuntimeError("The server process could not be stopped; leaving its installation in place.")
+                            time.sleep(0.1)
+                        print(f"[AgentsDock setup] The server did not stop within {STOP_WAIT_SECONDS} s and was ended", flush=True)
+                        return
                 finally:
                     restore_status(status, journal)
+            if time.monotonic() >= deadline:
+                # SystemExit prints only this line: the hub reports a failed deploy's last output line as its error.
+                raise SystemExit(f"Running work did not finish within {IDLE_WAIT_SECONDS // 60} minutes; "
+                                 "this server was not redeployed.")
             print("[AgentsDock setup] Waiting for running work before redeploy", flush=True)
             time.sleep(5)
             snapshot = health()
@@ -173,4 +225,4 @@ if __name__ == "__main__":
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     stop_when_idle(int(sys.argv[1]), Path(os.environ.get("AGENTSDOCK_STATE_DIR") or "state"),
-                   os.environ.get("AGENTSDOCK_AGENT_TOKEN", ""), int(sys.argv[2]))
+                   os.environ.get("AGENTSDOCK_AGENT_TOKEN", ""), int(sys.argv[2]), force=sys.argv[3:] == ["force"])

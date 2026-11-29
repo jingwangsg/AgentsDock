@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Modal,
   Pressable,
@@ -91,6 +91,8 @@ export interface ServerProfilesManagerProps extends CommonServerProfileProps {
   onUpdateCli: (profileId: string, backend: Backend) => Promise<string>
   /** Settings → Servers "Update & redeploy all" on the hub, as on the desktop; resolves to the servers with running chats when `force` is false and some have any. */
   onUpdateAll?: (force: boolean, onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<{ running: Array<ServerRunningChats & { name: string }>; failures: string | null }>
+  /** Follows the deploy or Update & redeploy all the hub already runs when this list opens; resolves to null when it runs none. */
+  onFollowRunningJob?: (onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<{ failures: string | null; restarted: boolean } | null>
 }
 
 export interface ServerProfilesSheetProps extends ServerProfilesManagerProps {
@@ -208,6 +210,7 @@ export function ServerProfilesManager({
   onRenameRemote,
   onUpdateCli,
   onUpdateAll,
+  onFollowRunningJob,
 }: ServerProfilesManagerProps) {
   const colors = usePalette()
   const [draft, setDraft] = useState<ServerProfileDraftValues | null>(() => initialServerProfileDraft(initialMode, profiles, activeProfileId))
@@ -451,8 +454,8 @@ export function ServerProfilesManager({
       const { running, failures } = await onUpdateAll(force, entry => setUpdateAllLog(current => [...current.slice(-5), entry]))
       if (running.length) {
         setUpdateAll(null)
-        const servers = running.map(server => `${server.name} (${server.running === null ? "couldn't check" : server.running})`).join(', ')
-        Alert.alert('Update & redeploy all?', `Running chats will stop on: ${servers}.`, [
+        const servers = running.map(server => `${server.name} (${server.running === null ? "couldn't check" : server.running === 0 ? 'background work' : server.running})`).join(', ')
+        Alert.alert('Update & redeploy all?', `Running chats and background work will stop on: ${servers}.`, [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Update anyway', style: 'destructive', onPress: () => { void runUpdateAll(true) } },
         ])
@@ -463,6 +466,26 @@ export function ServerProfilesManager({
       setUpdateAll({ working: false, failed: true, text: errorMessage(error) })
     }
   }
+  // The hub may already run a deploy or Update & redeploy all: one another device started, or this app before
+  // the sheet closed or the app restarted. Without this the sheet shows an idle button while that job runs.
+  useEffect(() => {
+    if (!hubAvailable || !onFollowRunningJob) return
+    let open = true
+    void onFollowRunningJob(entry => {
+      if (!open) return
+      setUpdateAll({ working: true, text: 'A deployment or update is running on the hub.' })
+      setUpdateAllLog(current => [...current.slice(-5), entry])
+    }).then(result => {
+      if (!open || !result) return
+      // One server's deploy that ended well leaves no status line, so its progress lines go too.
+      if (!result.failures && !result.restarted) setUpdateAllLog([])
+      setUpdateAll(result.failures ? { working: false, failed: true, text: `Some steps failed: ${result.failures}` }
+        : result.restarted ? { working: false, text: 'Updated and restarted.' } : null)
+    }, error => {
+      if (open) setUpdateAll({ working: false, failed: true, text: errorMessage(error) })
+    })
+    return () => { open = false }
+  }, [hubAvailable])
   const redeploy = async (profile: ServerProfileListItem, force: boolean) => {
     noteRow(profile.id, { kind: 'redeploy', working: true, text: 'Redeploying…' })
     try {
@@ -476,7 +499,9 @@ export function ServerProfilesManager({
       noteRow(profile.id, null)
       Alert.alert(`Redeploy “${profile.name}”?`, `${running === null
         ? 'This server could not be checked for running chats.'
-        : `${running} running chat${running === 1 ? '' : 's'} on this server will stop.`} Redeploying restarts its AgentsServer.`, [
+        : running === 0
+          ? 'No chat is running, but background work on this server will stop.'
+          : `${running} running chat${running === 1 ? '' : 's'} and their background work on this server will stop.`} Redeploying restarts its AgentsServer.`, [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Redeploy', style: 'destructive', onPress: () => { void redeploy(profile, true) } },
       ])

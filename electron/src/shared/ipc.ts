@@ -400,6 +400,12 @@ export interface AgentsDockAPI {
     redeploy(profileId: string, force: boolean): Promise<{ redeployed: boolean; running: number | null; cliFailures?: string[] }>
     /** Restarts the hub, redeploys its remotes and updates both CLIs everywhere; without `force` it stops at the servers with running chats and returns them. */
     updateAll(force: boolean): Promise<ServerRunningChats[]>
+    /**
+     * Follows the deploy or Update & redeploy all the hub already runs (started on another device, or here before the
+     * window reloaded) to its end; its lines arrive as 'remote-servers:running-job-progress'. Resolves to the steps
+     * that failed, or to null when the hub runs no job.
+     */
+    followRunningJob(): Promise<{ failures: string | null } | null>
   }
   /** The hub every client connects to: this Mac's AgentsServer on 127.0.0.1:7850, or in mirror mode another Mac's. */
   hub: {

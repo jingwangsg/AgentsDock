@@ -1430,7 +1430,10 @@ export interface RemoteServerDeployJob {
   cli_failures?: string[]
 }
 
-/** A server Update & redeploy all would interrupt: the hub (`id` null, named by the client) or one of its remotes, with its running chats (null: could not be checked). */
+/**
+ * A server Update & redeploy all would interrupt: the hub (`id` null, named by the client) or one of its remotes, with
+ * its running chats (null: could not be checked; 0: a remote with no running chat but background work).
+ */
 export interface ServerRunningChats {
   id: string | null
   name?: string

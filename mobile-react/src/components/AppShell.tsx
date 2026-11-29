@@ -107,6 +107,7 @@ function AppShellContent() {
   const renameHubRemote = useAppStore(state => state.renameHubRemote)
   const updateServerCli = useAppStore(state => state.updateServerCli)
   const updateAndRedeployAll = useAppStore(state => state.updateAndRedeployAll)
+  const followRunningHubJob = useAppStore(state => state.followRunningHubJob)
   const [mobileChatOpen, setMobileChatOpen] = useState(false)
   const [inspectorVisible, setInspectorVisible] = useState(true)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -530,6 +531,7 @@ function AppShellContent() {
       onRenameRemote={renameHubRemote}
       onUpdateCli={updateServerCli}
       onUpdateAll={updateAndRedeployAll}
+      onFollowRunningJob={followRunningHubJob}
     />
     <SettingsDialog key={`settings:${connectionKey}`} visible={modalScopeCurrent && settings} onClose={() => setSettings(false)} />
     {TEAM_NETWORK_UI_ENABLED ? <TeamNetwork key={`team-network:${connectionKey}`} visible={modalScopeCurrent && teamNetwork} onClose={() => setTeamNetwork(false)} /> : null}
