@@ -552,7 +552,12 @@ function canonicalChatReference(reference: ChatReference, preserveGrantIntent = 
     action: reference.action,
     ...(preserveGrantIntent ? { grant_intent: true as const } : {}),
     ...(preserveGrantIntent && reference.target_kind === undefined && reference.handover_archive === true
-      ? { handover_archive: true as const }
+      ? {
+          handover_archive: true as const,
+          ...(reference.handover_archive_mode === 'menu' || reference.handover_archive_mode === 'new_agent'
+            ? { handover_archive_mode: reference.handover_archive_mode }
+            : {})
+        }
       : {}),
     ...(reference.action === 'route'
       && (reference.route_action === 'instruction' || reference.route_action === 'request_reply')
@@ -565,8 +570,20 @@ function canonicalChatReference(reference: ChatReference, preserveGrantIntent = 
   if (reference.target_kind === 'new_agent' && reference.new_agent) {
     // Copies the validated fields only; a stored draft may carry more. A draft saved before the
     // agent or its working directory could be chosen keeps its key set (no `backend: undefined`).
-    const { backend, model, effort, server_identity, folder, cwd } = reference.new_agent
-    return { ...common, target_kind: 'new_agent', new_agent: { ...(backend !== undefined ? { backend } : {}), model, effort, server_identity, folder, ...(cwd !== undefined ? { cwd } : {}) } }
+    const { backend, model, effort, server_identity, folder, cwd, handover_and_archive } = reference.new_agent
+    return {
+      ...common,
+      target_kind: 'new_agent',
+      new_agent: {
+        ...(backend !== undefined ? { backend } : {}),
+        model,
+        effort,
+        server_identity,
+        folder,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(handover_and_archive === true && server_identity === null ? { handover_and_archive: true } : {})
+      }
+    }
   }
   return reference.target_kind === 'secure_peer' ? {
     ...common,
@@ -650,6 +667,7 @@ function validNewAgentReferenceTarget(reference: ChatReference): boolean {
     && (settings.server_identity === null || (typeof settings.server_identity === 'string' && settings.server_identity.length <= 240))
     && typeof settings.folder === 'string'
     && (settings.cwd === undefined || typeof settings.cwd === 'string')
+    && (settings.handover_and_archive === undefined || typeof settings.handover_and_archive === 'boolean')
 }
 
 function secureRouteConnectionId(route: SecurePeerRemoteRoute): string {

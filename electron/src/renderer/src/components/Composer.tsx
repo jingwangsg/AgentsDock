@@ -1558,9 +1558,16 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
           source_text_end: newAgentReference.source_text_end,
           action: 'route' as const
         }
+        const handoverArchiveSupported = useAppStore.getState().health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
         const replacement = otherServer
           ? { ...createdReference, target_kind: 'cross_server' as const, target_server_identity: settings.server_identity! }
-          : { ...createdReference, grant_intent: true as const }
+          : {
+              ...createdReference,
+              grant_intent: true as const,
+              ...(settings.handover_and_archive === true && handoverArchiveSupported
+                ? { handover_archive: true as const, handover_archive_mode: 'new_agent' as const }
+                : {})
+            }
         outgoingReferences = outgoingReferences.map(reference => reference === newAgentReference ? replacement : reference)
         useAppStore.getState().replacePendingTurnSubmissionChatReferences(session.id, admissionToken, outgoingReferences)
         if (!composerSessionIsCurrent(activeProfileId, profileGeneration, serverIdentity, session.id, draftContextRef, mountedRef)) return
@@ -3279,7 +3286,7 @@ function composerCommandIcon(command: ComposerCommand) {
 }
 
 /** Where, on which agent and with which runtime "Create new agent" makes its chat on send; the current chat's values are the defaults, except the working directory, which starts empty. */
-function NewAgentDialog({
+export function NewAgentDialog({
   trigger,
   session,
   backends,
@@ -3301,6 +3308,7 @@ function NewAgentDialog({
   useLocale()
   const catalog = useAppStore(state => state.runtimeCatalog)
   const defaultCwd = useAppStore(state => state.health?.default_cwd?.trim() || '')
+  const handoverArchiveSupported = useAppStore(state => state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true)
   const folderListId = `new-agent-folders-${useId().replace(/:/g, '')}`
   const open = trigger !== null
   const [backend, setBackend] = useState<Backend>(session.backend)
@@ -3309,6 +3317,7 @@ function NewAgentDialog({
   const [serverIdentity, setServerIdentity] = useState<string | null>(null)
   const [folder, setFolder] = useState('')
   const [cwd, setCwd] = useState('')
+  const [handoverAndArchive, setHandoverAndArchive] = useState(false)
   // This chat's model and effort are defaults for its own backend only; another backend starts from its server defaults.
   const selectBackend = (value: Backend) => {
     setBackend(value)
@@ -3322,6 +3331,7 @@ function NewAgentDialog({
     setServerIdentity(null)
     setFolder(session.folder?.trim() || 'General')
     setCwd('')
+    setHandoverAndArchive(false)
   }, [open, backends, session.backend, session.effort, session.folder, session.id, session.model])
   // Read once per opening: the always-mounted composer must not rerender on every chat update.
   const folders = useMemo(() => {
@@ -3357,10 +3367,22 @@ function NewAgentDialog({
     <form className="dialog-form two-column-form" onSubmit={event => {
       event.preventDefault()
       const selectedEffort = backend === 'gemini' ? runtimeEffortAfterModelChange(catalog, backend, model, effort) : effort || null
-      if (trigger) onConfirm(trigger, { backend, model: model || null, effort: selectedEffort, server_identity: serverIdentity, folder: folder.trim() || 'General', cwd: cwd.trim() }, serverName)
+      if (trigger) onConfirm(trigger, {
+        backend,
+        model: model || null,
+        effort: selectedEffort,
+        server_identity: serverIdentity,
+        folder: folder.trim() || 'General',
+        cwd: cwd.trim(),
+        ...(handoverArchiveSupported && serverIdentity === null && handoverAndArchive ? { handover_and_archive: true } : {})
+      }, serverName)
     }}>
       <label><span>{t('ui.composer.newAgent.agent')}</span><select value={backend} onChange={event => selectBackend(event.target.value as Backend)}>{backends.map(option => <option value={option} key={option}>{backendLabel(option, option === 'codex' ? sourceCodexProvider : undefined)}</option>)}</select></label>
-      {servers.length > 0 && <label><span>{t('ui.composer.newAgent.server')}</span><select value={serverIdentity ?? ''} onChange={event => setServerIdentity(event.target.value || null)}>
+      {servers.length > 0 && <label><span>{t('ui.composer.newAgent.server')}</span><select value={serverIdentity ?? ''} onChange={event => {
+        const next = event.target.value || null
+        setServerIdentity(next)
+        if (next !== null) setHandoverAndArchive(false)
+      }}>
         <option value="">{localServerName ? `${t('ui.composer.newAgent.thisServer')} · ${localServerName}` : t('ui.composer.newAgent.thisServer')}</option>
         {servers.map(server => <option value={server.server_identity} key={server.server_identity}>{server.name || t('ui.composer.newAgent.hub')}</option>)}
       </select></label>}
@@ -3368,6 +3390,20 @@ function NewAgentDialog({
       <label className="span-two"><span>{t('ui.composer.newAgent.workingDirectory')}</span><input value={cwd} onChange={event => setCwd(event.target.value)} placeholder={chosenDefaultCwd || t('ui.composer.newAgent.serverDefault')} spellCheck={false} /></label>
       <label className={hasReasoning ? undefined : 'span-two'}><span>{t('ui.composer.newAgent.model')}</span><select value={model} onChange={event => selectModel(event.target.value)}>{models.map(option => <option value={option.value} key={option.value || 'default'} disabled={option.locked}>{option.label}</option>)}</select></label>
       {hasReasoning && <label><span>{t('ui.composer.newAgent.reasoning')}</span><select value={effort} onChange={event => setEffort(event.target.value)}>{efforts.map(option => <option value={option.value} key={option.value || 'default'}>{option.label}</option>)}</select></label>}
+      {handoverArchiveSupported && (
+        <label className={`span-two new-agent-checkbox-row ${serverIdentity !== null ? 'disabled' : ''}`}>
+          <input
+            type="checkbox"
+            checked={serverIdentity === null && handoverAndArchive}
+            disabled={serverIdentity !== null}
+            onChange={event => setHandoverAndArchive(event.target.checked)}
+          />
+          <span className="new-agent-checkbox-copy">
+            <strong>{t('ui.composer.newAgent.handoverAndArchive')}</strong>
+            <small>{serverIdentity !== null ? t('ui.composer.newAgent.handoverAndArchiveCrossServerUnavailable') : t('ui.composer.newAgent.handoverAndArchiveHint')}</small>
+          </span>
+        </label>
+      )}
       <footer className="span-two"><button type="button" className="quiet-button" onClick={() => onOpenChange(false)}>{t('ui.composer.newAgent.cancel')}</button><button className="primary-button">{t('ui.composer.newAgent.confirm')}</button></footer>
     </form>
   </DialogShell>

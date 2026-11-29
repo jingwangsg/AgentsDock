@@ -3472,3 +3472,10 @@ button.tool-event-toggle:hover { background: #242424; }
 .handover-template-error { margin: 0; color: var(--danger); font-size: var(--text-size-meta); }
 .handover-template-status { margin: 0; color: var(--green); font-size: var(--text-size-meta); }
 .handover-template-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.new-agent-checkbox-row { display: flex !important; flex-direction: row !important; align-items: flex-start; gap: 9px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-2); cursor: pointer; }
+.new-agent-checkbox-row.disabled { opacity: 0.58; cursor: not-allowed; }
+.new-agent-checkbox-row input[type="checkbox"] { width: 15px; height: 15px; margin-top: 2px; flex: none; accent-color: var(--accent); }
+.new-agent-checkbox-copy { display: grid; gap: 2px; min-width: 0; }
+.new-agent-checkbox-copy strong { color: var(--text); font-size: var(--text-size-ui); font-weight: 600; }
+.new-agent-checkbox-copy small { color: var(--muted); font-size: var(--text-size-meta); line-height: 1.4; }
+.session-handover-badge { display: inline-flex; align-items: center; margin-right: 6px; padding: 0 5px; border-radius: 4px; background: color-mix(in srgb, var(--accent), transparent 82%); color: var(--accent); font-size: 10px; font-weight: 600; line-height: 1.5; vertical-align: baseline; }

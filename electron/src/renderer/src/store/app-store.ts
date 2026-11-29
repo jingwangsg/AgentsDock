@@ -5435,7 +5435,8 @@ function normalizeSessionPatch(patch: Partial<Session>) { return {
   provider_jobs_access: patch.provider_jobs_access ?? undefined,
   gemini_permission_mode: patch.gemini_permission_mode,
   pinned: patch.pinned ?? undefined,
-  archived: patch.archived ?? undefined
+  archived: patch.archived ?? undefined,
+  ...(patch.handover_and_archive === false ? { handover_and_archive: false as const } : {})
 } }
 
 export function interactiveClientCapabilities(

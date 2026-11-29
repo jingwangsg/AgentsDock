@@ -1028,9 +1028,16 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
           source_text_end: newAgentReference.source_text_end,
           action: 'route' as const,
         }
+        const handoverArchiveSupported = useAppStore.getState().health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
         newAgentReplacement = otherServer
           ? { ...createdReference, target_kind: 'cross_server' as const, target_server_identity: settings.server_identity! }
-          : { ...createdReference, grant_intent: true as const }
+          : {
+              ...createdReference,
+              grant_intent: true as const,
+              ...(settings.handover_and_archive === true && handoverArchiveSupported
+                ? { handover_archive: true as const, handover_archive_mode: 'new_agent' as const }
+                : {}),
+            }
         outgoingReferences = outgoingReferences.map(reference => reference === newAgentReference ? newAgentReplacement! : reference)
         // Recorded before the connection check: the chat exists now, so a retry pairs or
         // grants it instead of creating a second one.
@@ -1553,6 +1560,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
         folder={sourceSession.folder?.trim() || 'General'}
         defaultCwd={health?.default_cwd?.trim() || ''}
         runtime={runtime}
+        handoverArchiveSupported={health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true}
         onCancel={() => {
           // Like a cancelled picker: focus and caret return to the composer once the sheet is gone.
           restoreInputAfterPickerRef.current = true

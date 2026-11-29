@@ -22,7 +22,7 @@ export interface NewAgentHosts {
  * the current chat's values are the defaults, except the working directory, which starts empty.
  * Full-screen sheet port of the desktop dialog.
  */
-export function NewAgentSheet({ hosts, backends, backend, model, effort, folder, defaultCwd, runtime, onCancel, onConfirm, onDidDismiss }: {
+export function NewAgentSheet({ hosts, backends, backend, model, effort, folder, defaultCwd, runtime, handoverArchiveSupported = false, onCancel, onConfirm, onDidDismiss }: {
   hosts: NewAgentHosts | null
   /** Backends the chat may run on: this server's selectable ones that also receive handoffs. */
   backends: Backend[]
@@ -33,6 +33,7 @@ export function NewAgentSheet({ hosts, backends, backend, model, effort, folder,
   /** This server's default directory, where the chat starts when the working directory is left empty. */
   defaultCwd: string
   runtime: RuntimeCatalog | null
+  handoverArchiveSupported?: boolean
   onCancel: () => void
   onConfirm: (settings: NewAgentSettings, serverName: string) => void
   /** The composer restores its focus and caret here, as after the chat picker. */
@@ -46,6 +47,7 @@ export function NewAgentSheet({ hosts, backends, backend, model, effort, folder,
   const [cwdDraft, setCwdDraft] = useState('')
   const [modelDraft, setModelDraft] = useState(model ?? '')
   const [effortDraft, setEffortDraft] = useState(effort ?? '')
+  const [handoverAndArchive, setHandoverAndArchive] = useState(false)
   // This chat's model and effort are defaults for its own backend only; another backend starts from its server defaults.
   const selectBackend = (value: Backend) => {
     setBackendDraft(value)
@@ -61,6 +63,7 @@ export function NewAgentSheet({ hosts, backends, backend, model, effort, folder,
     setServerIdentity(null)
     setFolderDraft(folder)
     setCwdDraft('')
+    setHandoverAndArchive(false)
   }, [open, backends.join(','), backend, folder, model, effort])
   const models = runtimeCatalogOptions(runtime, backendDraft, 'models', modelDraft || null)
   const efforts = backendDraft === 'cursor' ? [] : runtimeEffortOptions(runtime, backendDraft, modelDraft || null, effortDraft || null)
@@ -85,7 +88,11 @@ export function NewAgentSheet({ hosts, backends, backend, model, effort, folder,
         {backends.map(option => <OptionRow key={option} testID={`new-agent-backend-${option}`} option={{ value: option, label: backendLabel(option) }} selected={option === backendDraft} onPress={() => selectBackend(option)} />)}
         {hosts.servers.length ? <>
           <Text style={[styles.section, styles.sectionGap, { color: colors.muted }]}>Server</Text>
-          {serverOptions.map(option => <OptionRow key={option.value || 'local'} testID={`new-agent-server-${option.value || 'local'}`} option={option} selected={(serverIdentity ?? '') === option.value} onPress={() => setServerIdentity(option.value || null)} />)}
+          {serverOptions.map(option => <OptionRow key={option.value || 'local'} testID={`new-agent-server-${option.value || 'local'}`} option={option} selected={(serverIdentity ?? '') === option.value} onPress={() => {
+            const next = option.value || null
+            setServerIdentity(next)
+            if (next !== null) setHandoverAndArchive(false)
+          }} />)}
         </> : null}
         <Text style={[styles.section, styles.sectionGap, { color: colors.muted }]}>Folder</Text>
         <TextInput
@@ -120,11 +127,55 @@ export function NewAgentSheet({ hosts, backends, backend, model, effort, folder,
           <Text style={[styles.section, styles.sectionGap, { color: colors.muted }]}>Reasoning</Text>
           {efforts.map(option => <OptionRow key={option.value || 'default'} testID={`new-agent-effort-${option.value || 'default'}`} option={option} selected={option.value === effortDraft} onPress={() => setEffortDraft(option.value)} />)}
         </> : null}
+        {handoverArchiveSupported ? (
+          <Pressable
+            testID="new-agent-handover-archive"
+            accessibilityRole="checkbox"
+            accessibilityLabel="Handover and archive"
+            accessibilityState={{ checked: serverIdentity === null && handoverAndArchive, disabled: serverIdentity !== null }}
+            disabled={serverIdentity !== null}
+            onPress={() => setHandoverAndArchive(current => !current)}
+            style={[
+              styles.checkboxRow,
+              {
+                borderColor: colors.border,
+                backgroundColor: colors.surface,
+                opacity: serverIdentity !== null ? 0.5 : 1,
+              },
+            ]}
+          >
+            <View style={[
+              styles.checkboxBox,
+              {
+                borderColor: serverIdentity === null && handoverAndArchive ? colors.blue : colors.muted,
+                backgroundColor: serverIdentity === null && handoverAndArchive ? colors.blue : 'transparent',
+              },
+            ]}>
+              {serverIdentity === null && handoverAndArchive ? <Text style={styles.checkboxMark}>✓</Text> : null}
+            </View>
+            <View style={styles.checkboxCopy}>
+              <Text style={[styles.checkboxTitle, { color: colors.text }]}>Handover and archive</Text>
+              <Text style={[styles.checkboxHint, { color: colors.muted }]}>
+                {serverIdentity !== null
+                  ? 'Unavailable when creating an agent on another server.'
+                  : 'When this agent finishes, evaluate its work, take over context and artifacts per your handover template, and archive it.'}
+              </Text>
+            </View>
+          </Pressable>
+        ) : null}
         <Pressable
           testID="new-agent-confirm"
           accessibilityRole="button"
           accessibilityLabel="Add @New agent"
-          onPress={() => onConfirm({ backend: backendDraft, model: modelDraft || null, effort: selectedEffort, server_identity: serverIdentity, folder: folderDraft.trim() || 'General', cwd: cwdDraft.trim() }, serverName)}
+          onPress={() => onConfirm({
+            backend: backendDraft,
+            model: modelDraft || null,
+            effort: selectedEffort,
+            server_identity: serverIdentity,
+            folder: folderDraft.trim() || 'General',
+            cwd: cwdDraft.trim(),
+            ...(handoverArchiveSupported && serverIdentity === null && handoverAndArchive ? { handover_and_archive: true } : {}),
+          }, serverName)}
           style={({ pressed }) => [styles.confirm, { backgroundColor: colors.blue, opacity: pressed ? 0.7 : 1 }]}
         >
           <Text style={styles.confirmText}>Add @New agent</Text>
@@ -143,6 +194,12 @@ const styles = StyleSheet.create({
   section: { fontSize: 11, fontWeight: '800', textTransform: 'uppercase', letterSpacing: 0.4, paddingBottom: 6 },
   sectionGap: { marginTop: 18 },
   input: { minHeight: 44, borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, paddingHorizontal: 12, fontSize: 15 },
+  checkboxRow: { marginTop: 18, padding: 12, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
+  checkboxBox: { width: 20, height: 20, borderRadius: 5, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center', marginTop: 1 },
+  checkboxMark: { color: 'white', fontSize: 13, fontWeight: '800', lineHeight: 15 },
+  checkboxCopy: { flex: 1, gap: 2 },
+  checkboxTitle: { fontSize: 14, fontWeight: '700' },
+  checkboxHint: { fontSize: 12, lineHeight: 17 },
   confirm: { marginTop: 24, minHeight: 46, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
   confirmText: { color: 'white', fontSize: 15, fontWeight: '700' },
 })

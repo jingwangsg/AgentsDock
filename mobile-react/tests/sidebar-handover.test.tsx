@@ -5,8 +5,9 @@ import { act, create } from 'react-test-renderer'
 import { AccessibilityInfo, Alert } from './component-mocks/react-native'
 import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import { Sidebar } from '../src/components/Sidebar'
+import { NewAgentSheet } from '../src/components/NewAgentSheet'
 import { buildHandoverMessage, DEFAULT_HANDOVER_TEMPLATE, validateHandoverTemplate, validChatReferences } from '../src/lib/chat-references'
-import type { Health, Session } from '../src/types'
+import type { Health, NewAgentSettings, Session } from '../src/types'
 
 const health: Health = {
   status: 'ok',
@@ -239,4 +240,104 @@ test('Sidebar Handover to… works for a non-selected chat, excludes source, ref
   assert.equal(sentCalls[1].targetId, runningTarget.id)
   assert.equal(useAppStore.getState().selectedSessionId, openChat.id)
   assert.match(textContent(findByTestID('sidebar-handover-notice')), /Handover message queued for “Busy Target”\./)
+})
+
+test('NewAgentSheet Handover and archive defaults unchecked, toggles on local server, and disables on cross-server', async () => {
+  const confirmed: Array<{ settings: NewAgentSettings; serverName: string }> = []
+  await act(async () => {
+    tree = create(<NewAgentSheet
+      hosts={{
+        localTag: 'Alpha',
+        servers: [{ server_identity: 'server-b', name: 'Beta', hidden: false, chats: [] }],
+      }}
+      backends={['claude', 'codex']}
+      backend="claude"
+      model={null}
+      effort={null}
+      folder="General"
+      defaultCwd="/tmp"
+      runtime={null}
+      handoverArchiveSupported
+      onCancel={() => {}}
+      onConfirm={(settings, serverName) => confirmed.push({ settings, serverName })}
+      onDidDismiss={() => {}}
+    />)
+  })
+
+  // Default unchecked on local server
+  const checkbox = findByTestID('new-agent-handover-archive')
+  assert.equal(checkbox.props.accessibilityState.checked, false)
+  assert.equal(checkbox.props.accessibilityState.disabled, false)
+
+  // Check it and confirm -> sets handover_and_archive: true
+  await act(async () => { checkbox.props.onPress() })
+  assert.equal(findByTestID('new-agent-handover-archive').props.accessibilityState.checked, true)
+  await act(async () => { findByTestID('new-agent-confirm').props.onPress() })
+  assert.equal(confirmed.length, 1)
+  assert.equal(confirmed[0].settings.handover_and_archive, true)
+  assert.equal(confirmed[0].settings.server_identity, null)
+
+  // Switch to cross-server -> immediately unchecks and disables, confirm omits handover_and_archive
+  await act(async () => { findByTestID('new-agent-server-server-b').props.onPress() })
+  assert.equal(findByTestID('new-agent-handover-archive').props.accessibilityState.checked, false)
+  assert.equal(findByTestID('new-agent-handover-archive').props.accessibilityState.disabled, true)
+  await act(async () => { findByTestID('new-agent-confirm').props.onPress() })
+  assert.equal(confirmed.length, 2)
+  assert.equal(confirmed[1].settings.server_identity, 'server-b')
+  assert.equal(confirmed[1].settings.handover_and_archive, undefined)
+})
+
+test('Sidebar shows Handover & archive badge and Cancel handover & archive action on marked active chat', async () => {
+  const updates: Array<{ id: string; patch: Record<string, unknown> }> = []
+  const markedChat = { ...sourceChat, handover_and_archive: true }
+  resetComponentStore({
+    activeProfileId: 'profile-a',
+    profileGeneration: 1,
+    switchingProfileId: null,
+    serverConfigured: true,
+    serverURL: 'http://127.0.0.1:7850',
+    connected: true,
+    connecting: false,
+    workspaceAdopting: false,
+    health,
+    runtime: null,
+    sessions: [openChat, markedChat],
+    selectedSessionId: openChat.id,
+    activeSessionIds: new Set(),
+    surfaces: [],
+    folderOrder: ['General'],
+    collapsedFolders: [],
+    searchResults: [],
+    clearSearch: () => {},
+    search: async () => {},
+    updateSession: async (id, patch) => {
+      updates.push({ id, patch: patch as Record<string, unknown> })
+      return true
+    },
+  } as never)
+
+  await act(async () => {
+    tree = create(<Sidebar
+      profiles={[]}
+      activeProfileId="profile-a"
+      onSwitchServer={async () => true}
+      onSetupServer={() => {}}
+      onManageServers={() => {}}
+      onSettings={() => {}}
+      onTeamNetwork={() => {}}
+      onNewChat={() => {}}
+      onResumeChat={() => {}}
+      onNewChatIn={() => {}}
+      onNewSurfaceIn={() => {}}
+    />)
+  })
+
+  assert.match(textContent(findByTestID(`chat-handover-badge-${markedChat.id}`)), /Handover & archive/)
+  const menu = tree!.root.findAll(node => node.props.testID === `chat-actions-${markedChat.id}` && typeof node.props.onPressAction === 'function')[0]
+  const primaryGroup = (menu.props.actions as Array<{ id: string; subactions?: Array<{ id: string; title: string }> }>).find(a => a.id === 'primary-actions')
+  assert.ok(primaryGroup?.subactions?.some(action => action.id === 'cancel-handover-archive' && action.title === 'Cancel handover & archive'))
+  await act(async () => {
+    menu.props.onPressAction({ nativeEvent: { event: 'cancel-handover-archive' } })
+  })
+  assert.deepEqual(updates, [{ id: markedChat.id, patch: { handover_and_archive: false } }])
 })

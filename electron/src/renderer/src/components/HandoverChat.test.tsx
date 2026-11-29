@@ -7,6 +7,7 @@ import type { Health, PublicServerProfile, Session } from '@shared/types'
 import { useAppStore } from '../store/app-store'
 import { Sidebar } from './Sidebar'
 import { ChatHeader } from './ChatHeader'
+import { NewAgentDialog } from './Composer'
 import { HandoverChatDialog, HandoverTemplateSettings } from './Dialogs'
 import { DEFAULT_HANDOVER_TEMPLATE } from '../lib/chat-references'
 
@@ -36,7 +37,8 @@ const health: Health = {
         agent_cross_chat_routes: true,
         agent_ambient_local_handoffs: false,
         handover_template: true,
-        handover_archive_routes: true
+        handover_archive_routes: true,
+        new_agent_handover_and_archive: true
       },
       agent_routes: {
         policy: 'default_deny',
@@ -407,5 +409,74 @@ describe('Chat menu Handover to… (Desktop)', () => {
       grant_intent: true,
       handover_archive: true
     }])
+  })
+
+  it('shows Handover & archive badge on marked active chat and cancels via Sidebar and ChatHeader menus', async () => {
+    const updateSession = vi.fn().mockResolvedValue(undefined)
+    setupMocks()
+    const markedSession = { ...sourceSession, handover_and_archive: true }
+    useAppStore.setState({
+      sessions: [markedSession, idleTarget, runningTarget, archivedChat, opencodeChat],
+      selectedSessionId: markedSession.id,
+      updateSession
+    })
+    const user = userEvent.setup()
+
+    render(<><Sidebar /><ChatHeader /></>)
+
+    // Badge is rendered on the marked active chat row
+    expect(screen.getByText('Handover & archive')).toBeInTheDocument()
+
+    // Sidebar context menu exposes Cancel handover & archive and dispatches { handover_and_archive: false }
+    fireEvent.contextMenu(screen.getByText('Source Chat').closest('.session-row')!)
+    await user.click(await screen.findByRole('menuitem', { name: 'Cancel handover & archive' }))
+    expect(updateSession).toHaveBeenCalledWith(markedSession.id, { handover_and_archive: false })
+
+    // ChatHeader menu also exposes Cancel handover & archive
+    await user.click(screen.getByRole('button', { name: 'Chat actions' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Cancel handover & archive' }))
+    expect(updateSession).toHaveBeenCalledTimes(2)
+    expect(updateSession).toHaveBeenLastCalledWith(markedSession.id, { handover_and_archive: false })
+  })
+
+  it('NewAgentDialog Handover and archive checkbox defaults unchecked, toggles on local server, and disables on cross-server', async () => {
+    setupMocks()
+    const onConfirm = vi.fn()
+    const user = userEvent.setup()
+    render(
+      <NewAgentDialog
+        trigger={{ kind: '@', start: 0, end: 1, query: '' }}
+        session={sourceSession}
+        backends={['claude', 'codex']}
+        servers={[{ server_identity: 'server-b', name: 'Beta', hidden: false, chats: [] }]}
+        localServerName="Alpha"
+        onOpenChange={() => {}}
+        onConfirm={onConfirm}
+      />
+    )
+
+    const checkbox = screen.getByRole('checkbox', { name: /Handover and archive/i })
+    expect(checkbox).not.toBeChecked()
+    expect(checkbox).toBeEnabled()
+
+    // Check and submit on local server
+    await user.click(checkbox)
+    expect(checkbox).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Add @New agent' }))
+    expect(onConfirm).toHaveBeenCalledTimes(1)
+    expect(onConfirm.mock.calls[0][1]).toMatchObject({
+      server_identity: null,
+      handover_and_archive: true
+    })
+
+    // Switch to cross-server -> immediately unchecks and disables, omits handover_and_archive
+    const serverSelect = screen.getByLabelText('Server')
+    await user.selectOptions(serverSelect, 'server-b')
+    expect(checkbox).not.toBeChecked()
+    expect(checkbox).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Add @New agent' }))
+    expect(onConfirm).toHaveBeenCalledTimes(2)
+    expect(onConfirm.mock.calls[1][1].server_identity).toBe('server-b')
+    expect(onConfirm.mock.calls[1][1].handover_and_archive).toBeUndefined()
   })
 })

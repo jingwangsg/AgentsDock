@@ -533,6 +533,7 @@ export interface Session {
   pinned_at?: string | null
   archived?: boolean | null
   archived_at?: string | null
+  handover_and_archive?: boolean | null
   sort_order?: number | null
   created_at?: string | null
   updated_at?: string | null
@@ -785,6 +786,7 @@ export interface ChatReference {
   grant_intent?: true
   /** Explicit user-turn authorization for handover-and-archive on this route. */
   handover_archive?: true
+  handover_archive_mode?: 'menu' | 'new_agent'
   /** Optional durable action ceiling for a saved scheduled route hint. */
   route_action?: AgentCrossChatRouteAction
   /**
@@ -813,6 +815,8 @@ export interface NewAgentSettings {
   folder: string
   /** Where the chat starts; '' is the chosen server's default directory. Absent in a draft saved before it could be chosen. */
   cwd?: string
+  /** When true (same server only), authorize the parent chat to take over context/artifacts and archive this agent once complete. */
+  handover_and_archive?: boolean
 }
 
 interface TeamReferenceBase {
@@ -1723,6 +1727,7 @@ export interface CrossChatHandoffsCapability extends ServerCapability {
     cross_server_chat_references?: boolean
     handover_template?: boolean
     handover_archive_routes?: boolean
+    new_agent_handover_and_archive?: boolean
     [key: string]: JsonValue | undefined
   }
   agent_routes?: {
@@ -2886,6 +2891,7 @@ export interface UpdateSessionInput {
   provider_jobs_access?: ProviderJobsAccess
   pinned?: boolean
   archived?: boolean
+  handover_and_archive?: false
 }
 export interface SendTurnInput {
   sessionId: string

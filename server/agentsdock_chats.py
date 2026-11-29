@@ -971,7 +971,7 @@ def parser() -> argparse.ArgumentParser:
         ("pin", "pin this chat, or the chat behind --route, in the chat list"),
         ("unpin", "unpin this chat, or the chat behind --route"),
         ("move", "move this chat, or the chat behind --route, into a folder of the chat list"),
-        ("archive", "archive the chat behind --route; only when the user asks"),
+        ("archive", "archive the chat behind --route; only when the user asks or on a handover_and_archive route after handover"),
         ("unarchive", "unarchive this chat, or the chat behind --route"),
         ("fork", "fork this chat, or the chat behind --route, into a new chat with its history"),
         ("reload-history", "reload the history of the idle chat behind --route from its provider transcript"),

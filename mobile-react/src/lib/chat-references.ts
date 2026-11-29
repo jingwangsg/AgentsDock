@@ -574,6 +574,7 @@ function validNewAgentReferenceTarget(reference: ChatReference): boolean {
     && (settings.server_identity === null || (typeof settings.server_identity === 'string' && settings.server_identity.length <= 240))
     && typeof settings.folder === 'string'
     && (settings.cwd === undefined || typeof settings.cwd === 'string')
+    && (settings.handover_and_archive === undefined || typeof settings.handover_and_archive === 'boolean')
 }
 
 export function chatReferenceLabel(action: ChatReferenceAction): string {
@@ -601,6 +602,7 @@ function sameChatReference(left: ChatReference, right: ChatReference | undefined
     && left.action === right!.action
     && left.grant_intent === right!.grant_intent
     && left.handover_archive === right!.handover_archive
+    && left.handover_archive_mode === right!.handover_archive_mode
     && left.target_kind === right!.target_kind
     && left.target_server_identity === right!.target_server_identity
     && left.target_connection_id === right!.target_connection_id

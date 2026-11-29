@@ -2292,6 +2292,9 @@
   "ui.composer.newAgent.serverDefault": "服务端默认值",
   "ui.composer.newAgent.thisServer": "当前服务器",
   "ui.composer.newAgent.workingDirectory": "工作目录",
+  "ui.composer.newAgent.handoverAndArchive": "交接并归档",
+  "ui.composer.newAgent.handoverAndArchiveHint": "新 agent 完成后，先评估结果，按共享交接模板接管全部上下文和产物，核对无遗漏后自动归档。",
+  "ui.composer.newAgent.handoverAndArchiveCrossServerUnavailable": "跨服务器创建的新 agent 暂不支持交接并归档。",
   "ui.composer.queueAccess": " · 编辑队列无法添加权限",
   "ui.composer.queueFor": "将发给 {title} 的消息加入队列",
   "ui.composer.sendTo": "向 {title} 发送消息",
@@ -3362,5 +3365,7 @@
   "ui.handover.templateReset": "恢复默认",
   "ui.handover.templateSaved": "交接模板已保存到当前服务器。",
   "ui.handover.templateResetDone": "已恢复默认交接模板。",
-  "ui.handover.templateUnsupported": "请更新 AgentsServer 以自定义并在 Mac 与 Android 之间同步交接模板。"
+  "ui.handover.templateUnsupported": "请更新 AgentsServer 以自定义并在 Mac 与 Android 之间同步交接模板。",
+  "ui.handover.badge": "交接并归档",
+  "ui.handover.cancelMenu": "取消交接并归档"
 }

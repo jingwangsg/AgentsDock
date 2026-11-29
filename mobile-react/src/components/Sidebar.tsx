@@ -990,6 +990,7 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
       }
     })()
     else if (id === 'handover') onHandover()
+    else if (id === 'cancel-handover-archive') void update(session.id, { handover_and_archive: false }, profileScope.profileGeneration)
     else if (id === 'fork') void fork(session.id, profileScope.profileGeneration)
     else if (id === 'reload-history') confirmReloadHistory()
     else if (id === 'move-up') onMoveUp()
@@ -1010,6 +1011,7 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
     { id: 'copy-session-id', title: 'Copy Session ID', image: 'doc.on.doc' },
     { id: 'primary-actions', title: '', displayInline: true, subactions: [
       ...(!session.archived ? [{ id: 'handover', title: 'Handover to…', image: 'arrowshape.turn.up.right' } satisfies MenuAction] : []),
+      ...(!session.archived && session.handover_and_archive ? [{ id: 'cancel-handover-archive', title: 'Cancel handover & archive', image: 'archivebox' } satisfies MenuAction] : []),
       { id: 'fork', title: 'Fork Chat', image: 'arrow.triangle.branch' } satisfies MenuAction,
       ...(reloadable ? [{ id: 'reload-history', title: 'Reload History…', image: 'clock.arrow.circlepath' } satisfies MenuAction] : []),
       { id: 'move-up', title: 'Move Up', image: 'arrow.up', attributes: { disabled: !canMoveUp } },
@@ -1044,7 +1046,14 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
       {selected ? <View pointerEvents="none" style={[styles.selectedIndicator, { backgroundColor: colors.blue }]} /> : null}
       <View style={styles.backendStatus}>{welcome ? <Image source={require('../../assets/icon.png')} resizeMode="contain" style={{ width: 22, height: 22, borderRadius: 5 }} /> : <BackendMark backend={session.backend} size={22} />}</View>
       <View style={styles.sessionText}>
-        <Text style={[styles.sessionTitle, { color: colors.text }]} numberOfLines={1}>{session.title}</Text>
+        <View style={styles.sessionTitleRow}>
+          <Text style={[styles.sessionTitle, { color: colors.text, flexShrink: 1 }]} numberOfLines={1}>{session.title}</Text>
+          {!session.archived && session.handover_and_archive ? (
+            <View testID={`chat-handover-badge-${session.id}`} style={[styles.handoverBadge, { backgroundColor: colors.raised, borderColor: colors.border }]}>
+              <Text style={[styles.handoverBadgeText, { color: colors.blue }]}>Handover & archive</Text>
+            </View>
+          ) : null}
+        </View>
         <View style={styles.sessionMetaRow}>
           <Text style={[styles.sessionMeta, { color: unread ? colors.blue : colors.muted }]} numberOfLines={1}>
             {welcome ? 'Local setup guide' : (searchSnippet || (waiting ? `${runtimeSummary(session, runtime)} · waiting for you` : running ? `${runtimeSummary(session, runtime)} · running` : unread ? `${runtimeSummary(session, runtime)} · new` : runtimeSummary(session, runtime)))}
@@ -1160,6 +1169,9 @@ const styles = StyleSheet.create({
   searchRetryText: { fontSize: 11.5, fontWeight: '800' },
   handoverNotice: { minHeight: 38, marginHorizontal: 10, marginBottom: 8, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, flexDirection: 'row', alignItems: 'center', gap: 8 },
   handoverNoticeText: { flex: 1, fontSize: 12, fontWeight: '600' },
+  sessionTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  handoverBadge: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: StyleSheet.hairlineWidth },
+  handoverBadgeText: { fontSize: 10, fontWeight: '700' },
   listContainer: { flex: 1 },
   list: { paddingHorizontal: 6, paddingBottom: 24 },
   folderHeaderShell: { minHeight: 44, flexDirection: 'row', alignItems: 'stretch' },

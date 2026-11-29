@@ -519,7 +519,7 @@ const SessionRow = memo(function SessionRow({ session, selected, visiblePane, se
           {...draggable.attributes}
         >
           <BackendMark backend={session.backend} size={18} />
-          <span className="session-copy"><strong>{session.scheduled_job_run && <Clock3 className="session-run-mark" size={12} aria-label={t('ui.sidebar.scheduledRun')} />}{session.title}</strong><small title={emergency?.message || (needsUserAction ? t("ui.Sidebar.SessionRow.this_agent_is_paused_until_you_respond_82dc6e8") : session.cwd || undefined)}>{emergency ? t("ui.Sidebar.SessionRow.emergency_89e4490", { "message": String(emergency.message) }) : needsUserAction ? t("ui.Sidebar.SessionRow.action_needed_c2d066a", { "chat": String(backendLabel(session.backend)) }) : sessionSubline(session, unread)}</small></span>
+          <span className="session-copy"><strong>{session.scheduled_job_run && <Clock3 className="session-run-mark" size={12} aria-label={t('ui.sidebar.scheduledRun')} />}{session.title}</strong><small title={emergency?.message || (needsUserAction ? t("ui.Sidebar.SessionRow.this_agent_is_paused_until_you_respond_82dc6e8") : session.cwd || undefined)}>{!session.archived && session.handover_and_archive && <span className="session-handover-badge">{t('ui.handover.badge')}</span>}{emergency ? t("ui.Sidebar.SessionRow.emergency_89e4490", { "message": String(emergency.message) }) : needsUserAction ? t("ui.Sidebar.SessionRow.action_needed_c2d066a", { "chat": String(backendLabel(session.backend)) }) : sessionSubline(session, unread)}</small></span>
           {running && <LoaderCircle className="spin session-spinner" size={14} aria-label={t('ui.sidebar.running')} />}
           {emergency && <span key={emergency.id} className="sr-only" role="alert">{t('ui.sidebar.emergency', { title: session.title, message: emergency.message })}</span>}
           {visiblePane && <span className="sr-only">{t(visiblePane === 'primary' ? 'ui.sidebar.firstPane' : 'ui.sidebar.secondPane')}</span>}
@@ -593,6 +593,11 @@ function SessionMenuContent({
         t('ui.handover.menu'),
         () => window.dispatchEvent(new CustomEvent('agentsdock:handover-chat', { detail: session })),
         { disabled: session.backend === 'opencode', title: session.backend === 'opencode' ? t('opencode.crossChatUnavailable') : undefined }
+      )}
+      {!session.archived && session.handover_and_archive && renderItem(
+        ArchiveRestore,
+        t('ui.handover.cancelMenu'),
+        () => void update({ handover_and_archive: false })
       )}
       {renderItem(Pencil, t("ui.Sidebar.SessionContextMenu.rename_chat_a257dec"), () => window.dispatchEvent(new CustomEvent('agentsdock:rename-chat', { detail: session })))}
       {renderItem(Copy, t('sessionIdCopy.menu'), () => void (async () => {
@@ -715,6 +720,7 @@ function sessionRowPropsEqual(current: SessionRowProps, next: SessionRowProps): 
     && left.updated_at === right.updated_at
     && left.pinned === right.pinned
     && left.archived === right.archived
+    && left.handover_and_archive === right.handover_and_archive
     && left.manual_unread === right.manual_unread
     && left.latest_agent_event_seq === right.latest_agent_event_seq
     && left.last_read_agent_event_seq === right.last_read_agent_event_seq

@@ -451,6 +451,7 @@ export interface Session {
   /** Present on a chat started by one standalone scheduled-job run; names the job and the chat that scheduled it. */
   scheduled_job_run?: { job_id: string; session_id: string } | null
   archived_at?: string | null
+  handover_and_archive?: boolean | null
   sort_order?: number | null
   created_at?: string | null
   updated_at?: string | null
@@ -695,6 +696,7 @@ export interface ChatReference {
   grant_intent?: true
   /** Explicit user-turn authorization for handover-and-archive on this route. */
   handover_archive?: true
+  handover_archive_mode?: 'menu' | 'new_agent'
   /** Optional durable action ceiling for a saved scheduled route hint. */
   route_action?: AgentCrossChatRouteAction
   /**
@@ -724,6 +726,8 @@ export interface NewAgentSettings {
   folder: string
   /** Where the chat starts; '' is the chosen server's default directory. Absent in a draft saved before it could be chosen. */
   cwd?: string
+  /** When true (same server only), authorize the parent chat to take over context/artifacts and archive this agent once complete. */
+  handover_and_archive?: boolean
 }
 
 /** One chat in a server's `/api/chats/search` list. */
@@ -1348,6 +1352,7 @@ export interface CrossChatHandoffsCapability extends ServerCapability {
     cross_server_chat_references?: boolean
     handover_template?: boolean
     handover_archive_routes?: boolean
+    new_agent_handover_and_archive?: boolean
     [key: string]: JsonValue | undefined
   }
   agent_routes?: {

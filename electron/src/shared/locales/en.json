@@ -2292,6 +2292,9 @@
   "ui.composer.newAgent.serverDefault": "Server default",
   "ui.composer.newAgent.thisServer": "This server",
   "ui.composer.newAgent.workingDirectory": "Working directory",
+  "ui.composer.newAgent.handoverAndArchive": "Handover and archive",
+  "ui.composer.newAgent.handoverAndArchiveHint": "When this agent finishes, evaluate its work, take over context and artifacts per your handover template, and archive it.",
+  "ui.composer.newAgent.handoverAndArchiveCrossServerUnavailable": "Unavailable when creating an agent on another server.",
   "ui.composer.queueAccess": " · queue edits cannot add access",
   "ui.composer.queueFor": "Queue message for {title}",
   "ui.composer.sendTo": "Send message to {title}",
@@ -3362,5 +3365,7 @@
   "ui.handover.templateReset": "Reset to default",
   "ui.handover.templateSaved": "Handover template saved on this server.",
   "ui.handover.templateResetDone": "Restored default handover template.",
-  "ui.handover.templateUnsupported": "Update AgentsServer to customize and sync the handover template across Mac and Android."
+  "ui.handover.templateUnsupported": "Update AgentsServer to customize and sync the handover template across Mac and Android.",
+  "ui.handover.badge": "Handover & archive",
+  "ui.handover.cancelMenu": "Cancel handover & archive"
 }
