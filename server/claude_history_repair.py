@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import hashlib
 import hmac
@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 from types import MappingProxyType
 from typing import Callable
@@ -35,6 +36,10 @@ MAX_KEYS = 20_000
 MAX_TARGETS = 4_000
 MAX_SESSIONS = 24
 MAX_WINDOWS = 48
+# The proof of imported copies of a chat's own content reads the chat's whole event log and, of the
+# provider transcript, only the byte ranges its import checkpoints cover. Past either bound it hides nothing.
+MAX_LEDGER_BYTES = 256 * 1024 * 1024
+MAX_CHECKPOINT_RANGE_BYTES = 64 * 1024 * 1024
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _PAIR = re.compile(r"pair_[a-f0-9]{32}\Z")
 _WAKE = re.compile(r"mailwake_[a-f0-9]{32}\Z")
@@ -63,6 +68,11 @@ def _records(path: Path, expected: tuple[int, int, int, int]):
 
 def _text_key(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _dedup_key(text: str) -> str:
+    """The whitespace-normalized hash that history matching compares (agent_server.history_dedup_key)."""
+    return _text_key(" ".join(text.split()))
 
 
 def _target(event: dict) -> tuple[int, str, str] | None:
@@ -1142,6 +1152,187 @@ def _bounded_records(path: Path, expected, start: int, end: int):
         raise _Unproven()
 
 
+def _append_only_records(path: Path, identity: tuple[int, int], start: int, end: int):
+    """Yield (end offset, record or None) for each complete line in [start, end) of an append-only file.
+
+    load-bearing: only the file's (dev, ino) and a length of at least end are pinned, not its size or
+    mtime: an open chat's event log and transcript grow while they are read, and appends land past end.
+    A line that is not a JSON object yields None (the import and the timeline skip it); a line cut by end
+    is not yielded.
+    """
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        def pinned() -> None:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != identity or info.st_size < end:
+                raise _Unproven()
+
+        pinned()
+        stream.seek(max(0, start - 1))
+        if start and stream.read(1) != b"\n":
+            raise _Unproven()
+        offset = start
+        while offset < end:
+            line = stream.readline(min(MAX_LINE_BYTES + 1, end - offset))
+            offset += len(line)
+            if len(line) > MAX_LINE_BYTES or not line.endswith(b"\n") and offset < end:
+                raise _Unproven()
+            if not line.endswith(b"\n"):
+                break
+            try:
+                record = json.loads(line)
+            except ValueError:
+                record = None
+            yield offset, record if isinstance(record, dict) else None
+        pinned()
+    if regular_stamp(path)[:2] != identity:
+        raise _Unproven()
+
+
+def _prove_imported_own_content(session_id: str, provider_id: str, events: Path, root: Path,
+                                normalize_user: Callable[[dict], str | None]) -> tuple[frozenset, frozenset, frozenset]:
+    """Old imported copies of this chat's own content: (prompt targets, reply targets, batch companions).
+
+    Two classes. An imported prompt whose hash is the sent-input hash of a native turn of this chat (a
+    mailbox wake, which the timeline shows as nothing, or a delivery, shown as its body). An imported
+    reply whose Claude record uuid is the provider_message_id of a reply this chat shows. The row's own
+    source record (uuid, session, timestamp, text) must occur exactly once in the transcript range its
+    batch checkpoint covers. The checkpoint digests hash the whole prefix before each offset and cannot
+    be checked from a range: the range is tied to its checkpoint by the transcript's (dev, ino), record
+    boundaries at both ends and these records. A batch whose rows are all hidden hides its two markers.
+    """
+    ledger = regular_stamp(events)
+    if ledger[2] > MAX_LEDGER_BYTES:
+        raise _Unproven()
+    # A person typed it in a client: a verbatim quote of AgentsDock's own text stays the user's.
+    typed = ("clientUserMessageId", "clientId", "client_user_message_id", "client_id")
+    sent_raw, sent_text, shown = set(), set(), set()
+    markers, terminals, rows, prompts, replies = {}, {}, {}, [], []
+    for _offset, event in _append_only_records(events, ledger[:2], 0, ledger[2]):
+        if event is None or event.get("session_id") not in (None, "", session_id):
+            continue
+        run, kind = event.get("run_id"), event.get("type")
+        if not isinstance(run, str) or not run.startswith("import_"):
+            if event.get("imported") is True:
+                continue
+            if kind == "turn_started":
+                for hashes, value in ((sent_raw, event.get("provider_input_sha256")),
+                                      (sent_text, event.get("provider_input_text_sha256"))):
+                    if isinstance(value, str) and _DIGEST.fullmatch(value):
+                        hashes.add(value)
+            elif ((kind == "assistant_text" or kind == "reasoning_summary" and event.get("phase") == "commentary")
+                    and isinstance(event.get("provider_message_id"), str)):
+                shown.add(event["provider_message_id"])
+            if len(sent_raw) + len(sent_text) + len(shown) > MAX_KEYS:
+                raise _Unproven()
+            continue
+        rows[run] = rows.get(run, 0) + 1
+        origin = event.get("provider_origin")
+        identity = tuple(origin.get(key) for key in ("event_id", "session_id", "timestamp")) if isinstance(origin, dict) else ()
+        if kind == "history_imported":
+            markers.setdefault(run, []).append(event)
+        elif kind == "turn_finished" and event.get("imported") is True:
+            terminals.setdefault(run, []).append(event.get("seq"))
+        elif (kind == "turn_started" and (target := _target(event)) is not None and identity
+                and origin.get("provider") == "claude" and identity[1] == provider_id
+                and all(isinstance(value, str) and 0 < len(value) <= 256 for value in identity)
+                and event.get("provider_user_authored") is not True and not any(event.get(field) for field in typed)):
+            # Each native hash is compared in its own form: a mailbox wake records the raw hash of its
+            # input (provider_input_sha256), a turn since provider_input_text_sha256 the normalized one.
+            prompts.append((target, identity, _dedup_key(event["prompt"])))
+        elif kind == "assistant_text" and (target := _assistant_target(event)) is not None:
+            source = event.get("source_text_sha256")
+            replies.append((target, source if isinstance(source, str) and _DIGEST.fullmatch(source)
+                            else _dedup_key(event["text"])))
+        if len(markers) + len(prompts) + len(replies) > MAX_TARGETS:
+            raise _Unproven()
+    batches = {}
+    for run, found in markers.items():
+        ends = terminals.get(run, [])
+        checkpoint = found[0].get("_history_sync_checkpoint")
+        cursor = checkpoint.get("cursor") if isinstance(checkpoint, dict) else None
+        if (len(found) != 1 or len(ends) != 1 or not isinstance(cursor, dict)
+                or found[0].get("backend") != "claude" or found[0].get("provider_session_id") != provider_id
+                or checkpoint.get("version") != 1 or cursor.get("version") != 1 or cursor.get("backend") != "claude"
+                or cursor.get("provider_session_id") != provider_id
+                or cursor.get("source_path") != found[0].get("source_path")
+                or type(found[0].get("seq")) is not int or type(ends[0]) is not int or found[0]["seq"] >= ends[0]):
+            continue
+        start, end = checkpoint.get("previous_source_offset"), cursor.get("source_offset")
+        previous = checkpoint.get("previous_source_digest")
+        if (type(start) is int and type(end) is int and 0 <= start < end
+                and isinstance(cursor.get("source_digest"), str) and _DIGEST.fullmatch(cursor["source_digest"])
+                and (start == 0 and previous == "" or checkpoint.get("previous_present") is True
+                     and isinstance(previous, str) and _DIGEST.fullmatch(previous))):
+            batches[run] = (found[0]["seq"], ends[0], start, end, cursor)
+    wanted = {}
+    for target, identity, text_key in prompts:
+        batch = batches.get(target[1])
+        if batch and batch[0] < target[0] < batch[1] and (target[2] in sent_raw or text_key in sent_text):
+            wanted.setdefault(target[1], {}).setdefault(identity[0], []).append(("user", target, identity, target[2]))
+    for target, text_key in replies:
+        _kind, seq, run, _digest, identity = target
+        batch = batches.get(run)
+        if batch and batch[0] < seq < batch[1] and identity[1] == provider_id and identity[0] in shown:
+            wanted.setdefault(run, {}).setdefault(identity[0], []).append(("assistant", target, identity, text_key))
+    if not wanted:
+        return frozenset(), frozenset(), frozenset()
+    paths = {batches[run][4].get("source_path") for run in wanted}
+    raw_path = paths.pop()
+    if paths or not isinstance(raw_path, str):
+        raise _Unproven()
+    source = Path(raw_path)
+    if not source.is_absolute() or source.suffix != ".jsonl" or source.stem != provider_id or source.is_symlink():
+        raise _Unproven()
+    source = source.resolve(strict=True)
+    source.relative_to(root.resolve(strict=True))
+    transcript = regular_stamp(source)
+    # A checkpoint of another file generation, or past its end, does not describe this transcript.
+    wanted = {run: records for run, records in wanted.items()
+              if (batches[run][4].get("source_dev"), batches[run][4].get("source_ino")) == transcript[:2]
+              and batches[run][3] <= transcript[2]}
+    if sum(batches[run][3] - batches[run][2] for run in wanted) > MAX_CHECKPOINT_RANGE_BYTES:
+        raise _Unproven()
+    targets, replays, hidden = set(), set(), {}
+    for run, records in wanted.items():
+        _first, _last, start, end, _cursor = batches[run]
+        found, last = {}, start
+        for last, record in _append_only_records(source, transcript[:2], start, end):
+            if record is not None and record.get("uuid") in records:
+                found.setdefault(record["uuid"], []).append(record)
+        if last != end:
+            raise _Unproven()
+        for uuid, candidates in records.items():
+            if len(found.get(uuid, ())) != 1:
+                continue
+            record = found[uuid][0]
+            message = record.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            for kind, target, identity, key in candidates:
+                if (record.get("type") != kind or record.get("isSidechain") is True
+                        or any(record.get(field) for field in typed)
+                        or (record.get("sessionId"), record.get("timestamp")) != identity[1:]):
+                    continue
+                if kind == "user":
+                    text = normalize_user(record)
+                    if not isinstance(text, str) or _text_key(text) != key:
+                        continue
+                    targets.add(target)
+                else:
+                    text = content if isinstance(content, str) else "\n".join(
+                        block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"
+                        and isinstance(block.get("text"), str)) if isinstance(content, list) else ""
+                    if _dedup_key(text) != key:
+                        continue
+                    replays.add(target)
+                hidden[run] = hidden.get(run, 0) + 1
+    companions = set()
+    for run, count in hidden.items():
+        if rows[run] == count + 2:
+            companions.update({("history_imported", batches[run][0], run), ("turn_finished", batches[run][1], run)})
+    return frozenset(targets), frozenset(replays), frozenset(companions)
+
+
 def _prove_recent_scheduled(session_id: str, provider_id: str, events: Path, root: Path,
                             normalize_user, events_stamp, normalize_full_user, *,
                             normalize_assistant: Callable[[str], str] | None = None,
@@ -1520,6 +1711,16 @@ class ClaudeMetadataRepairCache:
                 # Fail visible, including incomplete or oversized files. A
                 # failed admission must not retry on every page/socket read.
                 proof = _Proof(provider_id, (0, 0, 0, 0), None, None, frozenset())
+            try:
+                # Reads the event log and only the transcript's checkpoint ranges, so it also applies where
+                # the proofs above gave up on a large file.
+                prompts, replies, companions = _prove_imported_own_content(
+                    session_id, provider_id, events, root, normalize_user)
+                proof = replace(proof, targets=proof.targets | prompts,
+                                assistant_replays=proof.assistant_replays | replies,
+                                companions=proof.companions | companions)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                pass  # Fail visible: these rows stay as they are.
             if (refresh and previous and previous.provider_id == provider_id
                     and previous.source is not None and previous.source == proof.source
                     and previous.source_stamp is not None and proof.source_stamp is not None

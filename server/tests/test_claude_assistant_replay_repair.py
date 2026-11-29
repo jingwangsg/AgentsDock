@@ -16,6 +16,12 @@ class AssistantReplayRepairTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
+        # These tests (and the async delivery and mailbox wake tests built on this setUp) pin the earlier
+        # proofs. The proof of old imported copies by record uuid or sent-input hash also hides some rows they
+        # keep; test_claude_imported_own_content_repair pins it.
+        patcher = patch.object(repair, "_prove_imported_own_content", return_value=(frozenset(),) * 3)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.root = Path(temporary.name)
         self.source = self.root / "provider-one.jsonl"
         self.events = self.root / "events.jsonl"

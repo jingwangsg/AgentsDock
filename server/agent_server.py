@@ -38675,12 +38675,17 @@ def history_search_event_record(
         or str(event.get("session_id") or "").strip()
     )
     if projection_session_id:
-        event = project_legacy_imported_provider_event(
+        projected = project_legacy_imported_provider_event(
             event,
             projection_session_id,
         )
-        if event.get(TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD):
+        # A row a history proof turned into metadata is no search hit either: a hidden import
+        # batch's terminal would otherwise stay findable by its generic replay notice.
+        if projected.get(TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD) or (
+            projected is not event and projected.get("metadata_only") is True
+        ):
             return None
+        event = projected
     event_type = str(event.get("type") or "")
     if event_type == "turn_steered" and not is_native_steer_event(event):
         return None
@@ -54060,6 +54065,10 @@ async def copy_fork_history(
     stored_parent_events = source_events if source_events is not None else await asyncio.to_thread(
         lambda: list(iter_session_events(parent_id))
     )
+    # load-bearing: the projection below reads only cached proofs. Without one (after a restart, or
+    # evicted) the parent's hidden imported rows would be copied as visible rows into the child, whose
+    # copy has no import checkpoint to hide them again. The caller holds the parent's lifecycle lock.
+    await asyncio.to_thread(prepare_provider_history_metadata_repair, parent_id, wait_for_slot=False)
     parent_events = [
         # Internal clone keeps the hidden-boundary marker durable so the
         # child's semantic index omits this empty provider-only turn while
