@@ -52770,18 +52770,26 @@ def reconcile_cursor_history_items(
                 consumed_seq = timeline_messages[timeline_index][0]
                 timeline_index += 1
                 break
-            if timeline_index < last_owned_credit and not any(owner > index for owner in owners[timeline_index]):
+            # A credit waits only while more items ahead can consume it than later credits claim among those
+            # same items. Equal texts (every mailbox wake sends one prompt) otherwise let a later turn's item hold a
+            # credit that has no item of its own, and every item before that turn is imported.
+            ahead = [owner for owner in owners[timeline_index] if owner > index]
+            if timeline_index < last_owned_credit and len(ahead) <= sum(
+                1 for position in range(timeline_index + 1, len(credits))
+                if position not in consumed_out_of_order and any(owner in ahead for owner in owners[position])
+            ):
                 timeline_index += 1
                 continue
-            # The CLI can record a message Claude was writing after one the timeline shows ahead of it (a message
-            # sent meanwhile): the same Claude record id is the same message in either order.
-            later = next((position for position in range(timeline_index + 1, len(credits))
-                          if position not in consumed_out_of_order and details.get("message_id")
-                          and credits[position].get("message_id") == details["message_id"]
-                          and history_messages_match(details, credits[position])), None)
-            if later is not None:
-                consumed_out_of_order.add(later)
-                break
+            if details.get("message_id"):
+                # The CLI can record a message Claude was writing after one the timeline shows ahead of it (a
+                # message sent meanwhile): the same Claude record id is the same message in either order.
+                later = next((position for position in range(timeline_index + 1, len(credits))
+                              if position not in consumed_out_of_order
+                              and credits[position].get("message_id") == details["message_id"]
+                              and history_messages_match(details, credits[position])), None)
+                if later is not None:
+                    consumed_out_of_order.add(later)
+                    break
             fresh.append(items[index])
             break
         else:
