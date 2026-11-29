@@ -61,7 +61,15 @@ Each turn launches the exact admitted executable in print mode with
   stream line) does not run while a tool call the CLI started is open: the CLI
   prints nothing between a call's start line and its end line, for a sub-agent
   (`task`), a shell command or an `await`. The absolute limit and Stop bound
-  such a call. A start that the idle limit ends is continued in the same turn:
+  such a call. The same holds while work that a call left in the background
+  still runs (a command started there or moved there at its timeout, a
+  sub-agent started there): the CLI stays alive and silent until that work
+  ends, also after the model has stopped calling tools. The call's result
+  names the work (`shellId` or `agentId`, with a `backgroundReason`), and the
+  CLI reports its end under the same id in a `task_notification` line or in
+  the result of an `await` call. A turn whose background command never ends
+  therefore stays open until Stop or the absolute limit.
+  A start that the idle limit ends is continued in the same turn:
   the server starts the CLI again on the same conversation with the prompt
   `go on` and adds a notice to the turn. After 3 continues in a row without a
   tool call or text the turn fails, and its error says how often it was
@@ -90,8 +98,13 @@ bounded idle warning before enforcing the idle timeout, so a genuinely stalled
 CLI cannot leave a chat permanently busy.
 
 The provider session identifier is bounded/validated before persistence or
-resume. It is stored when the CLI emits a valid initialization event, even if
-that turn later fails, so a retry can resume the provider-created session.
+resume. A chat is bound to it when a turn succeeds. A first turn that ends in
+another way (an error, a timeout, a CLI crash, Stop) binds the chat as well,
+once the CLI has saved a conversation for the chat's working directory: the
+next message resumes that conversation, with what the CLI had stored of the
+turn by then. The chat stays unbound when the CLI saved no conversation, for
+a scheduled standalone run, and when a retry within the turn begins another
+conversation.
 Instruction hashes and fork-memory consumption still wait for a successful
 terminal result. Later turns use `--resume`.
 
