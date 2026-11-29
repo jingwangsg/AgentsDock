@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -265,6 +266,14 @@ def hub_hooks(**overrides):
         "hub_restart": mock.AsyncMock(return_value=None),
         **overrides,
     })
+
+
+async def until(condition: Callable[[], object], what: str) -> None:
+    """Wait until `condition()` holds; a wait that would never end fails the test after 30 s instead."""
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        await asyncio.sleep(0.01)
 
 
 async def hub_with_fake(tmp_path: Path, ws_authorized=lambda ws: True, hooks=None, upstream=None):
@@ -1696,11 +1705,11 @@ sys.exit(255)
         self.fake_host(existing_port=7860)
         revive = mock.AsyncMock()
         manager = rs.RemoteServerManager(self.tmp_path / "state", source_dir=self.tmp_path, manage_tunnels=False, revive=revive)
-        marked: list[str | None] = []
+        marked: list[list[str]] = []
         run_ssh = manager._run_ssh
 
         async def recording_run_ssh(job, route, args, **kwargs):
-            marked.append(manager._bootstrapping)
+            marked.append(list(manager._bootstrapping))
             return await run_ssh(job, route, args, **kwargs)
 
         manager._run_ssh = recording_run_ssh
@@ -1711,16 +1720,16 @@ sys.exit(255)
             await job.task
             assert job.error is None, job.log
             # The bootstrap stops the server and starts it again; a request in between must not start another.
-            manager._bootstrapping = server.ssh_host
+            manager._bootstrapping.append(server.ssh_host)
             with self.assertRaisesRegex(RuntimeError, "its deployment is restarting it"):
                 await manager._revive_unless_bootstrapping(server)
-            manager._bootstrapping = None
+            manager._bootstrapping.remove(server.ssh_host)
             await manager._revive_unless_bootstrapping(server)
             await manager.stop()
 
         asyncio.run(main())
         # The probe runs unmarked; the bootstrap marks the host while it runs.
-        assert marked == [None, server.ssh_host]
+        assert marked == [[], [server.ssh_host]]
         revive.assert_awaited_once_with(server)
 
     def test_a_failed_sky_tunnel_or_deploy_names_the_expired_sky_login(self) -> None:
@@ -2308,7 +2317,8 @@ time.sleep(30)
         assert all(argv[:len(route.options)] == route.options and argv[-3] == "-L" and argv[-1] == "root@wf-running" for argv in argvs)
         assert sum(argv[-2] == f"127.0.0.1:{running_port}:127.0.0.1:7850" for argv in argvs) == 1
 
-    def test_update_all_redeploys_each_remote_updates_every_cli_and_restarts_the_hub_last(self) -> None:
+    def test_update_all_without_hub_first_redeploys_the_remotes_at_once_updates_every_cli_and_restarts_the_hub_last(self) -> None:
+        # The order an app from before hub_first gets (Android up to 105).
         order: list[tuple[str, ...]] = []
         timeouts: set[tuple[float, ...]] = set()
         hooks = hub_hooks(hub_running_chat_count=lambda: 2)
@@ -2376,13 +2386,15 @@ time.sleep(30)
                         view = (await client.get(f"/api/admin/remote-servers/deploy/{job.job_id}")).json()
             finally:
                 await close()
-            # Each CLI once per server: inside update-all a redeploy leaves its CLI step to the job, which asks a
-            # failed one's server too, up to the first CLI that finds no server behind the tunnel.
-            assert order == [
+            # Both redeploys start before either server's CLI step. Each CLI once per server: inside update-all a
+            # redeploy leaves its CLI step to the job, which asks a failed one's server too, up to the first CLI
+            # that finds no server behind the tunnel. The hub's CLIs and restart come after every remote.
+            assert order[:2] == [("redeploy", remote.id), ("redeploy", dead.id)]
+            assert [step for step in order if step[1:2] == (remote.id,)] == [
                 ("redeploy", remote.id), ("cli", remote.id, "claude"), ("cli", remote.id, "codex"), ("cli", remote.id, "cursor"), ("cli", remote.id, "gemini"),
-                ("redeploy", dead.id), ("cli", dead.id, "claude"),
-                ("hub-cli", "claude"), ("hub-cli", "codex"), ("hub-cli", "cursor"), ("hub-cli", "gemini"), ("restart",),
             ]
+            assert [step for step in order if step[1:2] == (dead.id,)] == [("redeploy", dead.id), ("cli", dead.id, "claude")]
+            assert order[-5:] == [("hub-cli", "claude"), ("hub-cli", "codex"), ("hub-cli", "cursor"), ("hub-cli", "gemini"), ("restart",)]
             # With update-all's own wait for a CLI, not a deploy's.
             assert timeouts == {()}
             messages = [entry["message"] for entry in view["log"]]
@@ -2390,8 +2402,12 @@ time.sleep(30)
             assert f"{remote.name}: Installed Codex codex-2.0" in messages
             assert "hub: Codex codex-hub-9.9" in messages
             assert messages[-1] == "Restarting the hub…" and view["phase"] == "restart" and view["done"] and view["restarting"]
+            # Each server's lines name it, for a client that shows every server's progress on its own row.
+            assert {entry.get("server") for entry in view["log"]} == {remote.id, dead.id, "hub", None}
+            assert all(entry["message"].startswith("dead: ") for entry in view["log"] if entry.get("server") == dead.id)
             # A remote's failures are reported; the hub still restarts.
             assert view["error"].startswith("dead: The remote server did not answer through the tunnel: no response; dead: CLI update stopped at Claude Code: ")
+            assert view["results"] == {remote.id: [], "hub": [], dead.id: [failure.removeprefix("dead: ") for failure in view["error"].split("; ")]}
             # The hub restart that follows ends the job: its log keeps what failed.
             assert logged.output == [f"WARNING:agents-server:update-all {job.job_id} ended with failures: {view['error']}"]
 
@@ -2628,6 +2644,363 @@ time.sleep(30)
                 await close()
 
         assert asyncio.run(main()) == "hub: not run by launchd"
+
+    # --- Update & redeploy all with hub_first: the hub restarts first, the next process redeploys the remotes ---
+
+    def hub_process(self, hooks, servers: list[rs.RemoteServer] | None = None) -> rs.RemoteServerManager:
+        """One hub process's manager; each call plays a hub start over the same state directory and registry."""
+        state = self.tmp_path / "state"
+        (self.tmp_path / "source").mkdir(exist_ok=True)
+        if servers is not None:
+            rs.save_registry(state / "remote-servers.json", servers)
+        return rs.RemoteServerManager(state, source_dir=self.tmp_path / "source", manage_tunnels=False, hub_update_cli=hooks.hub_update_cli)
+
+    def stub_deploys(self, behave: Callable | None = None) -> list[str]:
+        """Replace each remote's ssh deploy, health probe and CLI update; `behave(job, server_id)` plays one deploy.
+
+        Returns the ids of the servers whose deploy started, in that order."""
+        deployed: list[str] = []
+
+        async def deploy(manager, job, request, redeploy_id, **options) -> None:
+            deployed.append(redeploy_id)
+            # As the real one: it reports its own failure and its own cancellation in its job, and returns.
+            try:
+                if behave is not None:
+                    await behave(job, redeploy_id)
+            except asyncio.CancelledError:
+                job.error = "Deployment cancelled."
+            except RuntimeError as exc:
+                job.error = str(exc)
+            if job.error:
+                job.progress(job.phase, job.error)
+            job.done = True
+
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "_deploy", deploy))
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "probe_health", mock.AsyncMock(return_value=None)))
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "update_cli", mock.AsyncMock(return_value=("2.0", False))))
+        return deployed
+
+    def update_all_record(self) -> dict:
+        return json.loads((self.tmp_path / "state" / "update-all.json").read_text())["jobs"][0]
+
+    async def restarted_hub(self, hooks, servers: list[rs.RemoteServer], age: float = 1.0) -> rs.RemoteServerManager:
+        """A hub process that starts `age` seconds after an update-all (job "job1") asked for the restart."""
+        asked = rs.DeployJob(job_id="job1", log_limit=5000)
+        asked.progress("hub-restart", "Restarting the hub…")
+        self.hub_process(hooks, servers)._save_update_all(asked, "restart", True, time.time() - age)
+        hub = self.hub_process(hooks)
+        await hub.start()
+        return hub
+
+    def test_update_all_hub_first_restarts_the_hub_and_the_next_process_redeploys_the_remotes_at_once(self) -> None:
+        hooks = hub_hooks()
+        first, second = make_server(), make_server(id="bbbbbbbbbbbb", name="second", local_port=7852)
+        release = asyncio.Event()
+        states: list[str] = []
+
+        async def deploy(job: rs.DeployJob, server_id: str) -> None:
+            states.append(self.update_all_record()["state"])
+            job.progress("install", "Installing")
+            await release.wait()
+
+        deployed = self.stub_deploys(deploy)
+
+        async def main() -> None:
+            old = self.hub_process(hooks, [first, second])
+            await old.start()
+            job = old.start_update_all(hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart, force=True, hub_first=True)
+            await until(lambda: hooks.hub_restart.await_count, "the restart request")
+            # The process that asked for the restart waits to be stopped. It has deployed nothing and updated no
+            # CLI, and the record the next process needs is written: private, and without a token.
+            record = self.tmp_path / "state" / "update-all.json"
+            saved = self.update_all_record()
+            assert stat.S_IMODE(record.stat().st_mode) == 0o600 and REMOTE_TOKEN not in record.read_text()
+            assert (saved["job_id"], saved["state"], saved["force"]) == (job.job_id, "restart", True)
+            assert [entry["message"] for entry in saved["log"]] == ["Restarting the hub…"]
+            assert not job.done and job.phase == "hub-restart" and old.job_running() and deployed == []
+            hooks.hub_update_cli.assert_not_awaited()
+            # launchd stops it. The stop cancels the job, which leaves the record as it is: the next process needs it.
+            await old.stop()
+            await job.task
+            assert job.done and self.update_all_record() == saved
+
+            new = self.hub_process(hooks)
+            await new.start()
+            continued = new.jobs[job.job_id]
+            await until(lambda: len(deployed) == 2 and hooks.hub_update_cli.await_count == 4, "both deploys and the hub's CLI updates beside them")
+            # Both remotes' deploys run, and the hub's four CLIs have updated beside them, after the record
+            # went to the state from which no process goes on with it again.
+            assert deployed == [first.id, second.id] and states == ["remotes", "remotes"]
+            assert not continued.done and new.job_running() and continued.results == {"hub": []}
+            release.set()
+            await asyncio.wait_for(continued.task, 30)
+            view = continued.view(None)
+            # One job across the restart: the id the client polls, with the lines from before it.
+            assert view["job_id"] == job.job_id and view["done"] and view["error"] is None and not view["restarting"]
+            assert view["results"] == {"hub": [], first.id: [], second.id: []}
+            messages = [(entry.get("server"), entry["message"]) for entry in view["log"]]
+            assert messages[:2] == [(None, "Restarting the hub…"), (None, "The hub restarted.")]
+            assert {(first.id, "osmo: Installing"), (second.id, "second: Installing"), ("hub", "hub: Codex codex-hub-9.9")} <= set(messages)
+            # Only the first process asked launchd for a restart.
+            assert hooks.hub_restart.await_count == 1 and self.update_all_record()["state"] == "done"
+            await new.stop()
+
+            # A later hub start: the finished job is still readable, and nothing is deployed again.
+            later = self.hub_process(hooks)
+            await later.start()
+            assert later.jobs[job.job_id].view(None) == view and not later.job_running() and len(deployed) == 2
+            await later.stop()
+
+        asyncio.run(main())
+
+    def test_a_hub_start_goes_on_with_an_update_all_only_in_time_and_only_once(self) -> None:
+        hooks = hub_hooks()
+        server = make_server()
+
+        async def never_ends(job: rs.DeployJob, server_id: str) -> None:
+            await asyncio.Event().wait()
+
+        deployed = self.stub_deploys(never_ends)
+
+        async def main() -> None:
+            # Too late, and a clock that went back: the job ends as failed and the remotes are left alone.
+            for age, shown in ((rs.UPDATE_ALL_RESTART_SECONDS + 1, "121"), (-30.0, "-30")):
+                with self.assertLogs(rs.logger, "WARNING"):
+                    hub = await self.restarted_hub(hooks, [server], age)
+                job = hub.jobs["job1"]
+                assert job.done and job.task is None and not hub.job_running() and deployed == []
+                assert job.error == (f"The hub came back too late ({shown} s after its restart was asked for; the limit is 120 s), "
+                                     "so the remote servers were not redeployed. Start the update again."), job.error
+                assert [entry["message"] for entry in job.log] == ["Restarting the hub…", job.error]
+                # The record is finished too: no later start, whatever its clock says, goes on with it.
+                assert self.update_all_record()["state"] == "done"
+                await hub.stop()
+                with mock.patch.object(rs.time, "time", return_value=self.update_all_record()["restart_requested_at"] + 1):
+                    again = self.hub_process(hooks)
+                    await again.start()
+                assert again.jobs["job1"].error == job.error and not again.job_running() and deployed == []
+                await again.stop()
+
+            # In time: the job goes on. The hub then stops in the middle of the redeploys (a crash, or a restart
+            # for another reason), and the next start does not deploy again.
+            hub = await self.restarted_hub(hooks, [server], age=rs.UPDATE_ALL_RESTART_SECONDS - 20)
+            await until(lambda: deployed, "the continued job's deploy")
+            assert hub.job_running() and self.update_all_record()["state"] == "remotes"
+            await hub.stop()
+            await hub.jobs["job1"].task
+            assert self.update_all_record()["state"] == "remotes"
+            for _ in range(2):
+                with self.assertLogs(rs.logger, "WARNING") if self.update_all_record()["state"] != "done" else contextlib.nullcontext():
+                    again = self.hub_process(hooks)
+                    await again.start()
+                assert again.jobs["job1"].done and not again.job_running() and deployed == [server.id]
+                assert again.jobs["job1"].error == "The hub stopped while it was redeploying the remote servers. Start the update again to finish it."
+                assert self.update_all_record()["state"] == "done"
+                await again.stop()
+
+        asyncio.run(main())
+
+    def test_only_a_hub_reads_the_update_all_record_and_an_unreadable_one_does_not_stop_its_start(self) -> None:
+        hooks = hub_hooks()
+        deployed = self.stub_deploys()
+        record = self.tmp_path / "state" / "update-all.json"
+
+        async def main() -> None:
+            # The SSH forward service is a manager without the hub's CLI update: it leaves the record alone.
+            hub = await self.restarted_hub(hub_hooks(hub_update_cli=None), [make_server()])
+            assert hub.jobs == {} and self.update_all_record()["state"] == "restart" and deployed == []
+            await hub.stop()
+            for content in ("{", '{"version": 1, "jobs": []}', '{"version": 1, "jobs": [{"job_id": "job1", "state": "restart"}]}'):
+                record.write_text(content)
+                hub = self.hub_process(hooks)
+                with self.assertLogs(rs.logger, "WARNING") as logged:
+                    await hub.start()
+                assert hub.jobs == {} and deployed == [] and "ignoring the update-all record" in logged.output[0]
+                await hub.stop()
+
+        asyncio.run(main())
+
+    def test_the_process_that_asked_for_the_hubs_restart_never_redeploys_the_remotes(self) -> None:
+        hooks = hub_hooks()
+        deployed = self.stub_deploys()
+
+        async def main() -> None:
+            hub = self.hub_process(hooks, [make_server()])
+            await hub.start()
+            # launchd took the request, and the restart does not come (a kickstart that failed or is slow).
+            with mock.patch.object(rs, "UPDATE_ALL_RESTART_SECONDS", 0.05), self.assertLogs(rs.logger, "WARNING"):
+                job = hub.start_update_all(hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart, force=True, hub_first=True)
+                await job.task
+            assert job.error == "The hub did not restart within 0.05 s, so the remote servers were not redeployed." and deployed == []
+            assert self.update_all_record()["state"] == "done"
+
+            # The user cancels while the restart is awaited.
+            job = hub.start_update_all(hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart, force=True, hub_first=True)
+            await until(lambda: hooks.hub_restart.await_count == 2, "the second restart request")
+            assert hub.cancel_job(job.job_id)
+            await job.task
+            assert job.error == "Update cancelled." and (self.update_all_record()["state"], self.update_all_record()["error"]) == ("done", "Update cancelled.")
+            await hub.stop()
+
+            # A restart that comes after all finds a finished job and deploys nothing.
+            late = self.hub_process(hooks)
+            await late.start()
+            assert late.jobs[job.job_id].error == "Update cancelled." and not late.job_running() and deployed == []
+            hooks.hub_update_cli.assert_not_awaited()
+            await late.stop()
+
+        asyncio.run(main())
+
+    def test_update_all_hub_first_on_a_hub_that_cannot_restart_itself_redeploys_the_remotes_in_the_same_process(self) -> None:
+        reason = "This server is not run by launchd, so it cannot restart itself; restart it by hand."
+        hooks = hub_hooks(hub_restart=mock.AsyncMock(return_value=reason))
+        server = make_server()
+        states: list[str] = []
+
+        async def deploy(job: rs.DeployJob, server_id: str) -> None:
+            states.append(self.update_all_record()["state"])
+
+        deployed = self.stub_deploys(deploy)
+
+        async def main() -> None:
+            hub = self.hub_process(hooks, [server])
+            await hub.start()
+            with self.assertLogs(rs.logger, "WARNING"):
+                job = hub.start_update_all(hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart, force=True, hub_first=True)
+                await job.task
+            # The remotes are redeployed and every CLI updated; the error says that the hub was not restarted.
+            assert deployed == [server.id] and states == ["remotes"] and hooks.hub_update_cli.await_count == 4
+            assert job.error == f"hub: {reason}" and job.results == {"hub": [reason], server.id: []} and not job.restarting
+            assert ("hub-restart", f"{reason} The remote servers are redeployed without it.") in [(entry["phase"], entry["message"]) for entry in job.log]
+            await hub.stop()
+            # Restarted by hand afterwards: the job is finished, not continued.
+            later = self.hub_process(hooks)
+            await later.start()
+            assert later.jobs[job.job_id].error == job.error and not later.job_running() and deployed == [server.id]
+            await later.stop()
+
+        asyncio.run(main())
+
+    def test_update_all_remotes_run_at_once_and_one_that_fails_or_hangs_holds_no_other(self) -> None:
+        fine, failing = make_server(), make_server(id="bbbbbbbbbbbb", name="failing", local_port=7852)
+        broken, hanging = make_server(id="cccccccccccc", name="broken", local_port=7853), make_server(id="dddddddddddd", name="hanging", local_port=7854)
+        cancelled: list[str] = []
+
+        async def hub_update_cli(backend: str) -> tuple[str, bool]:
+            if backend == "codex":
+                raise RuntimeError("no network")
+            return f"{backend}-hub-9.9", False
+
+        hooks = hub_hooks(hub_update_cli=hub_update_cli)
+
+        async def deploy(job: rs.DeployJob, server_id: str) -> None:
+            if server_id == failing.id:
+                raise RuntimeError("Permission denied (publickey).")
+            if server_id == hanging.id:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.append(server_id)
+
+        deployed = self.stub_deploys(deploy)
+
+        async def probe_health(server: rs.RemoteServer) -> None:
+            if server.id == broken.id:
+                raise ValueError("bad health")
+
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "probe_health", mock.AsyncMock(side_effect=probe_health)))
+
+        async def main() -> None:
+            hub = await self.restarted_hub(hooks, [fine, failing, hanging])
+            job = hub.jobs["job1"]
+            await until(lambda: len(job.results) == 3, "the servers that end while one remote hangs")
+            # Two remotes and the hub's CLIs have ended while the third remote still runs: every deploy
+            # started, each failure is with its own server, and the record already holds what is done.
+            assert deployed == [fine.id, failing.id, hanging.id] and not job.done and hub.job_running()
+            assert job.results == {fine.id: [], failing.id: ["Permission denied (publickey)."], "hub": ["Codex: no network"]}
+            assert (self.update_all_record()["state"], self.update_all_record()["results"]) == ("remotes", job.results)
+            assert ("failing: Permission denied (publickey).", failing.id) in [(entry["message"], entry.get("server")) for entry in job.log]
+            # Cancel ends the one that still runs, and the job.
+            assert hub.cancel_job(job.job_id)
+            await asyncio.wait_for(job.task, 30)
+            assert cancelled == [hanging.id] and job.done and job.error == "Update cancelled."
+            assert (self.update_all_record()["state"], self.update_all_record()["error"]) == ("done", "Update cancelled.")
+            assert [entry["message"] for entry in job.log[-2:]] == ["hanging: Deployment cancelled.", "Update cancelled."]
+            await hub.stop()
+
+            # Without the one that hangs the job ends by itself, and its error names every server that failed:
+            # also one whose part raised outside what a deploy and a CLI step report themselves.
+            with self.assertLogs(rs.logger, "WARNING"):
+                hub = await self.restarted_hub(hooks, [fine, failing, broken])
+                job = hub.jobs["job1"]
+                await asyncio.wait_for(job.task, 30)
+            assert job.error == "failing: Permission denied (publickey).; broken: bad health; hub: Codex: no network"
+            assert self.update_all_record()["error"] == job.error
+            await hub.stop()
+
+        asyncio.run(main())
+
+    def test_update_all_hub_first_over_http_keeps_the_one_job_rule_while_the_restart_is_awaited(self) -> None:
+        hooks = hub_hooks()
+
+        async def main() -> None:
+            manager, remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
+            # An app reads this before it sends hub_first and words its question.
+            assert rs.capability(manager)["update_all_hub_first"] is True
+            try:
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{hub_port}") as client:
+                    started = await client.post("/api/admin/remote-servers/update-all", json={"force": True, "hub_first": True})
+                    assert started.status_code == 202, started.text
+                    job_id = started.json()["job_id"]
+                    await until(lambda: hooks.hub_restart.await_count, "the restart request")
+                    assert (await client.get("/api/admin/remote-servers")).json()["running_job_id"] == job_id
+                    # No second restart request, update or redeploy beside it.
+                    assert (await client.post("/api/admin/remote-servers/hub/restart")).status_code == 409
+                    assert (await client.post("/api/admin/remote-servers/update-all", json={"force": True, "hub_first": True})).status_code == 409
+                    assert (await client.post(f"/api/admin/remote-servers/{remote.id}/redeploy")).status_code == 409
+                    assert hooks.hub_restart.await_count == 1
+                    view = (await client.get(f"/api/admin/remote-servers/deploy/{job_id}")).json()
+                    # "hub-restart", not the "restart" an earlier app reads as the end of the update.
+                    assert (view["phase"], view["done"], view["restarting"], view["results"]) == ("hub-restart", False, False, {})
+                    assert (await client.post(f"/api/admin/remote-servers/deploy/{job_id}/cancel")).json() == {"cancelled": True}
+                    await manager.jobs[job_id].task
+                    view = (await client.get(f"/api/admin/remote-servers/deploy/{job_id}")).json()
+                    assert view["done"] and view["error"] == "Update cancelled."
+            finally:
+                await close()
+
+        asyncio.run(main())
+
+    def test_update_all_bootstraps_two_installs_on_one_host_at_once_from_one_archive(self) -> None:
+        hooks = hub_hooks()
+
+        async def main() -> None:
+            manager, remote, dead, _hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
+            calls = self.fake_host(existing_port=7850)
+            both = asyncio.Barrier(2)
+            marked: list[list[str]] = []
+            run_ssh = manager._run_ssh
+
+            async def held_run_ssh(job, route, args, **kwargs):
+                if args[-1] == "restart":  # a bootstrap: held until the other server's is marked too
+                    await asyncio.wait_for(both.wait(), 30)
+                    marked.append(list(manager._bootstrapping))
+                return await run_ssh(job, route, args, **kwargs)
+
+            try:
+                with mock.patch.object(manager, "_run_ssh", held_run_ssh), \
+                        mock.patch.object(rs, "build_source_tarball", wraps=rs.build_source_tarball) as build:
+                    job = manager.start_update_all(hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart, force=True)
+                    await asyncio.wait_for(job.task, 60)
+                assert job.error is None and job.results == {remote.id: [], dead.id: [], "hub": []}, job.log
+                # Both bootstraps were marked at the same time (a revive of either install is refused), and the mark is gone.
+                assert marked == [[remote.ssh_host, dead.ssh_host]] * 2 and manager._bootstrapping == []
+                assert build.call_count == 1
+                assert sum(1 for line in calls.read_text().splitlines() if (json.loads(line)["tail"] or [None])[-1] == "restart") == 2
+            finally:
+                await close()
+
+        asyncio.run(main())
 
     def test_hub_claude_token_reaches_the_bootstrap_on_stdin_only(self) -> None:
         calls = self.fake_host(existing_port=7860)

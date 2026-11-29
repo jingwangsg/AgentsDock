@@ -1507,10 +1507,14 @@ class DeployJob:
     # What the CLI step could not do on a server that is up, as sentences for the user. It does not fail a
     # deploy: clients show it beside "deployed", and update-all adds it to its error.
     cli_failures: list[str] = field(default_factory=list)
+    # Update & redeploy all: what failed on each server that has finished, a sentence each (an empty list:
+    # nothing), by remote id and "hub". Its error is these sentences with the servers' names; a client marks
+    # its rows from them.
+    results: dict[str, list[str]] = field(default_factory=dict)
 
-    def progress(self, phase: str, message: str) -> None:
+    def progress(self, phase: str, message: str, server: str = "") -> None:
         self.phase = phase
-        self.log.append({"phase": phase, "message": message, "at": now_iso()})
+        self.log.append({"phase": phase, "message": message, "at": now_iso(), **({"server": server} if server else {})})
         del self.log[:-self.log_limit]
 
     def view(self, tunnel: dict[str, Any] | None) -> dict[str, Any]:
@@ -1523,6 +1527,7 @@ class DeployJob:
             "server": public_view(self.server, tunnel) if self.server else None,
             "restarting": self.restarting,
             "cli_failures": list(self.cli_failures),
+            "results": dict(self.results),
         }
 
 
@@ -1532,14 +1537,29 @@ class ChildDeployJob(DeployJob):
 
     parent: DeployJob
     label: str
+    # The remote's id, or "hub": update-all's servers progress at once, and a client shows each one's lines on its row.
+    server_id: str
 
     def progress(self, phase: str, message: str) -> None:
         super().progress(phase, message)
-        self.parent.progress(phase, f"{self.label}: {message}")
+        self.parent.progress(phase, f"{self.label}: {message}", self.server_id)
+
+
+# Update & redeploy all restarts the hub before the remotes are redeployed, and the process launchd starts then
+# continues the job from its record (RemoteServerManager.start). Both ends of that hand-over use this limit:
+# the process that asked for the restart fails the job when it is still running after it, and a new process
+# continues only a restart asked for within it. 120 s is how long the apps wait for a restarted hub to answer,
+# so a job that is continued is one its app still follows; a hub that starts later (a failed kickstart, the
+# next login) leaves the remotes alone.
+UPDATE_ALL_RESTART_SECONDS = 120.0
 
 
 class UpdateAllRequest(BaseModel):
     force: bool = False
+    # The hub restarts first and the remotes are redeployed after it, by the new process. An app that does not
+    # send it (Android up to 105) gets the hub's restart last: it reads a hub that stops answering after a
+    # "restart" line as the end of the update. Remove the earlier order once those apps are gone.
+    hub_first: bool = False
 
 
 class RedeployRequest(BaseModel):
@@ -1752,16 +1772,23 @@ class RemoteServerManager:
         revive: Callable[[RemoteServer], Awaitable[None]] = start_remote_server,
         ssh_aliases: bool = False,
         provider_auth_source=None,
+        hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]] | None = None,
     ) -> None:
         self.provider_auth_source = provider_auth_source
+        # Only the hub passes it (the SSH forward service is a manager too): start() then reads the record of
+        # an Update & redeploy all and may continue it, updating the hub's CLIs through this.
+        self.hub_update_cli = hub_update_cli
+        self.update_all_path = state_dir / "update-all.json"
+        self._stopping = False
         self.path = state_dir / "remote-servers.json"
         self.forward_path = state_dir / "ssh-forwards.json"
         self.source_dir = source_dir
         self.manage_tunnels = manage_tunnels
         self._revive = revive
-        # The ssh host a deploy is bootstrapping: it stops and restarts that server itself. The host alone, since an
-        # entry update() moved still names the default directory until the deploy finishes.
-        self._bootstrapping: str | None = None
+        # The ssh hosts deploys are bootstrapping: each stops and restarts that server itself. The host alone, since an
+        # entry update() moved still names the default directory until the deploy finishes. A list: update-all
+        # deploys its remotes at once, and two of them can be installs on one host.
+        self._bootstrapping: list[str] = []
         # Keep an ssh alias per oci@, aws@ or osmo@ remote in SSH_ALIAS_DIR (see _keep_ssh_alias).
         self.ssh_aliases = ssh_aliases
         self.servers: dict[str, RemoteServer] = {}
@@ -1813,8 +1840,41 @@ class RemoteServerManager:
                 self._ensure_tunnel(server)
             for forward in self.forwards.values():
                 self._ensure_forward(forward)
+        if self.hub_update_cli is not None:
+            # An Update & redeploy all restarted the hub before it redeployed the remotes (see _update_all), and
+            # this is the only place where its job goes on. A hub start must not redeploy remotes nobody asked
+            # for: the job goes on only from state "restart" and within the limit, and _update_all first puts
+            # the record in a state from which it never goes on again. Any other unfinished record ends here
+            # as failed. A finished one stays readable for a client that comes back after the restart.
+            try:
+                record = json.loads(self.update_all_path.read_text("utf-8"))["jobs"][0]
+                job = DeployJob(job_id=str(record["job_id"]), phase=str(record["phase"]), done=True, error=record["error"],
+                                log=list(record["log"]), results=dict(record["results"]), log_limit=5000)
+                state, force, requested_at = record["state"], bool(record["force"]), float(record["restart_requested_at"])
+            except FileNotFoundError:
+                pass
+            except Exception as exc:  # noqa: BLE001 - an unreadable record must not keep the hub from starting
+                logger.warning("ignoring the update-all record %s: %r", self.update_all_path, exc)
+            else:
+                self.jobs[job.job_id] = job
+                age = time.time() - requested_at
+                if state == "restart" and 0 <= age <= UPDATE_ALL_RESTART_SECONDS:
+                    job.done = False
+                    job.task = asyncio.create_task(self._update_all(job, self.hub_update_cli, None, force, True, requested_at),
+                                                   name=f"remote-update-all:{job.job_id}")
+                elif state != "done":
+                    job.error = (f"The hub came back too late ({age:.0f} s after its restart was asked for; the limit is "
+                                 f"{UPDATE_ALL_RESTART_SECONDS:g} s), so the remote servers were not redeployed. Start the update again."
+                                 if state == "restart" else
+                                 "The hub stopped while it was redeploying the remote servers. Start the update again to finish it.")
+                    job.progress(job.phase, job.error)
+                    logger.warning("update-all %s was not continued: %s", job.job_id, job.error)
+                    with suppress(OSError):  # the next start then reads the same record and ends it the same way
+                        self._save_update_all(job, "done", force, requested_at)
 
     async def stop(self) -> None:
+        # Read by an update-all this cancels: its record stays as it is for the next process (see _update_all).
+        self._stopping = True
         for job in list(self.jobs.values()):
             if job.task is not None and not job.task.done():
                 job.task.cancel()
@@ -1966,7 +2026,7 @@ class RemoteServerManager:
     async def _revive_unless_bootstrapping(self, server: RemoteServer) -> None:
         # A request during a redeploy finds no server and asks for a revive; its start.sh beside the bootstrap's
         # could restart the server mid-install or end the bootstrap's start.sh with a tmux error.
-        if self._bootstrapping == server.ssh_host:
+        if server.ssh_host in self._bootstrapping:
             raise RuntimeError("its deployment is restarting it")
         await self._revive(server)
 
@@ -2158,20 +2218,21 @@ class RemoteServerManager:
         return running
 
     def start_update_all(self, *, hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]],
-                         hub_restart: Callable[[], Awaitable[str | None]], force: bool = False) -> DeployJob:
-        """One job: redeploy each remote and update its CLIs, update the hub's CLIs, then restart the hub.
+                         hub_restart: Callable[[], Awaitable[str | None]], force: bool = False, hub_first: bool = False) -> DeployJob:
+        """One job: restart the hub, redeploy every remote and update the CLIs on all of them.
 
-        The hub restarts last because this job runs inside it; the client sees the job finish, then
-        waits for a new server instance. `hub_update_cli(backend)` returns the version the update left
-        installed ("" if unknown) and whether it installed a missing CLI; `hub_restart()` returns an error
-        message when this process cannot restart itself. `force`: the user confirmed that running chats
-        stop, so no remote's redeploy waits for them.
+        `hub_first`: the hub restarts first, and the process launchd starts then goes on with this job under
+        its id (see _update_all and start). Without it (an app from before the field) the remotes come first
+        and the hub restarts last: the client sees the job finish, then waits for a new server instance.
+        `hub_update_cli(backend)` returns the version the update left installed ("" if unknown) and whether it
+        installed a missing CLI; `hub_restart()` returns an error message when this process cannot restart
+        itself. `force`: the user confirmed that running chats stop, so no remote's redeploy waits for them.
         """
         if any(job.task is not None and not job.task.done() for job in self.jobs.values()):
             raise HTTPException(status_code=409, detail="A deployment or update is already running.")
         job = DeployJob(job_id=secrets.token_hex(8), log_limit=5000)
         self.jobs[job.job_id] = job
-        job.task = asyncio.create_task(self._update_all(job, hub_update_cli, hub_restart, force), name=f"remote-update-all:{job.job_id}")
+        job.task = asyncio.create_task(self._update_all(job, hub_update_cli, hub_restart, force, hub_first), name=f"remote-update-all:{job.job_id}")
         return job
 
     async def update_cli(self, server: RemoteServer, backend: str, timeout: float = CLI_UPDATE_REQUEST_TIMEOUT) -> tuple[str, bool]:
@@ -2222,41 +2283,103 @@ class RemoteServerManager:
                 if stopped:
                     return
 
+    def _save_update_all(self, job: DeployJob, state: str, force: bool, restart_requested_at: float) -> None:
+        """Write the record of a hub-first update-all, which start() reads in the process that follows this one.
+
+        `state`: "restart" (the restart was asked for; a new process may go on with the job), "remotes" (a
+        process is redeploying the remotes; never continued again) or "done". The log is what a client is
+        shown, so it holds no token; the file is private like the registry beside it.
+        """
+        _save_private_registry(self.update_all_path, "jobs", [{
+            "job_id": job.job_id, "state": state, "force": force, "restart_requested_at": restart_requested_at,
+            "phase": job.phase, "error": job.error, "results": job.results, "log": job.log,
+        }])
+
     async def _update_all(self, job: DeployJob, hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]],
-                          hub_restart: Callable[[], Awaitable[str | None]], force: bool) -> None:
-        failures: list[str] = []
-        try:
-            for server in list(self.servers.values()):
-                child = ChildDeployJob(job_id=f"{job.job_id}:{server.id}", parent=job, label=server.name)
-                # cli_step=False: this job runs each server's CLI step itself, below. It asks a server whose deploy
-                # failed too (it may still run), waits CLI_UPDATE_REQUEST_TIMEOUT for a CLI, and a cancel during the
-                # step ends this job as cancelled, where a deploy of its own stays deployed.
-                await self._deploy(child, None, server.id, cli_step=False, force=force)
-                # _deploy swallows its own cancellation; a cancelled update-all must not go on to the next server.
-                task = asyncio.current_task()
-                if task is not None and task.cancelling():
-                    raise asyncio.CancelledError
-                if child.error:
-                    failures.append(f"{server.name}: {child.error}")
-                # The entry the deploy saved: it may carry a new token.
-                server = self.servers.get(server.id, server)
-                health = await self.probe_health(server) or {}
-                await self._update_clis(child, lambda backend, server=server: self.update_cli(server, backend),
-                                        gemini=serves_gemini(health))
-                failures += [f"{server.name}: {failure}" for failure in child.cli_failures]
-            hub = ChildDeployJob(job_id=f"{job.job_id}:hub", parent=job, label="hub")
+                          hub_restart: Callable[[], Awaitable[str | None]] | None, force: bool, hub_first: bool,
+                          restart_requested_at: float | None = None) -> None:
+        """`restart_requested_at`: from start(), in the process that goes on with a hub-first job after the restart."""
+        servers = list(self.servers.values())
+
+        def finish(key: str, failures: list[str]) -> None:
+            job.results[key] = failures
+            if hub_first:
+                # What is done so far, with the log: a process that stops before the job ends leaves them readable.
+                self._save_update_all(job, "remotes", force, restart_requested_at)
+
+        async def redeploy(server: RemoteServer) -> None:
+            child = ChildDeployJob(job_id=f"{job.job_id}:{server.id}", parent=job, label=server.name, server_id=server.id)
+            # cli_step=False: this job runs each server's CLI step itself, below. It asks a server whose deploy
+            # failed too (it may still run), waits CLI_UPDATE_REQUEST_TIMEOUT for a CLI, and a cancel during the
+            # step ends this job as cancelled, where a deploy of its own stays deployed.
+            await self._deploy(child, None, server.id, cli_step=False, force=force, tarball=tarball)
+            # _deploy swallows its own cancellation; a cancelled update-all must not go on to the server's CLIs.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError
+            # The entry the deploy saved: it may carry a new token.
+            server = self.servers.get(server.id, server)
+            health = await self.probe_health(server) or {}
+            await self._update_clis(child, lambda backend: self.update_cli(server, backend), gemini=serves_gemini(health))
+            finish(server.id, [*([child.error] if child.error else []), *child.cli_failures])
+
+        async def update_hub_clis() -> None:
+            hub = ChildDeployJob(job_id=f"{job.job_id}:hub", parent=job, label="hub", server_id="hub")
             await self._update_clis(hub, hub_update_cli, gemini=True)
-            failures += [f"hub: {failure}" for failure in hub.cli_failures]
-            job.progress("restart", "Restarting the hub…")
-            restart_error = await hub_restart()
-            if restart_error:
-                failures.append(f"hub: {restart_error}")
-                job.progress("restart", restart_error)
-            else:
-                job.restarting = True
+            # After the restart error of a hub that could not restart itself, if it has one.
+            finish("hub", [*job.results.get("hub", []), *hub.cli_failures])
+
+        try:
+            if hub_first and restart_requested_at is None:
+                job.progress("hub-restart", "Restarting the hub…")
+                restart_requested_at = time.time()
+                # Before the restart is asked for: the process launchd starts has to find it.
+                self._save_update_all(job, "restart", force, restart_requested_at)
+                restart_error = await hub_restart()
+                if not restart_error:
+                    # Only that new process redeploys the remotes; this one is stopped within seconds. If it
+                    # still runs after the limit (the kickstart failed, or is slow) the job fails here, and the
+                    # record written below keeps a restart that comes later from going on with it.
+                    await asyncio.sleep(UPDATE_ALL_RESTART_SECONDS)
+                    raise RuntimeError(f"The hub did not restart within {UPDATE_ALL_RESTART_SECONDS:g} s, so the remote servers were not redeployed.")
+                # A hub that launchd does not run cannot restart itself. Its remotes are redeployed all the
+                # same, by this process: stopping here would take the function from such a hub, and the job's
+                # error says that the hub was not restarted.
+                job.results["hub"] = [restart_error]
+                job.progress("hub-restart", f"{restart_error} The remote servers are redeployed without it.")
+            elif hub_first:
+                job.progress("hub-restart", "The hub restarted.")
+            if hub_first:
+                # Before the first deploy: start() never goes on with a record in this state, so a hub that
+                # crashes and starts over and over deploys once.
+                self._save_update_all(job, "remotes", force, restart_requested_at)
+            # One archive for every remote.
+            tarball = await asyncio.to_thread(build_source_tarball, self.source_dir)
+            # Every remote's redeploy and CLI updates run beside the others': one that fails, cannot be reached
+            # or hangs until its own limits delays none of them. A hub that restarted first updates its CLIs
+            # beside them: the restart came at the user's confirmation, not after CLI updates of up to
+            # CLI_UPDATE_REQUEST_TIMEOUT each, the new code runs them, and they add no time. New turns start
+            # on an updated CLI without another restart.
+            parts = {server.id: redeploy(server) for server in servers}
+            if hub_first:
+                parts["hub"] = update_hub_clis()
+            for key, outcome in zip(parts, await asyncio.gather(*parts.values(), return_exceptions=True)):
+                if isinstance(outcome, BaseException):
+                    finish(key, [str(outcome) or outcome.__class__.__name__])
+            if not hub_first:
+                await update_hub_clis()
+                job.progress("restart", "Restarting the hub…")
+                restart_error = await hub_restart()
+                if restart_error:
+                    finish("hub", [*job.results["hub"], restart_error])
+                    job.progress("restart", restart_error)
+                else:
+                    job.restarting = True
+            names = {**{server.id: server.name for server in servers}, "hub": "hub"}
+            failures = [f"{name}: {failure}" for key, name in names.items() for failure in job.results.get(key, [])]
             if failures:
                 job.error = "; ".join(failures)
-                # The job is in memory, and the hub restart that follows ends it: the log keeps what failed.
+                # Without hub_first the job is in memory only, and the hub restart that follows ends it: the log keeps what failed.
                 logger.warning("update-all %s ended with failures: %s", job.job_id, job.error)
         except asyncio.CancelledError:
             job.error = "Update cancelled."
@@ -2267,6 +2390,14 @@ class RemoteServerManager:
             logger.warning("update-all %s failed: %s", job.job_id, job.error)
         finally:
             job.done = True
+            # A hub that is stopping cancelled this job, not the user (launchd's restart, or any other stop):
+            # the record stays as it is for start() in the next process, which goes on with a restart that
+            # was asked for and reports a redeploy that was cut off.
+            if hub_first and restart_requested_at is not None and not self._stopping:
+                try:
+                    self._save_update_all(job, "done", force, restart_requested_at)
+                except OSError as exc:
+                    logger.warning("update-all %s could not save its result: %s", job.job_id, exc)
 
     def cancel_job(self, job_id: str) -> bool:
         job = self.jobs.get(job_id)
@@ -2276,7 +2407,7 @@ class RemoteServerManager:
         return True
 
     async def _deploy(self, job: DeployJob, request: RemoteDeployRequest | None, redeploy_id: str | None, *,
-                      cli_step: bool = True, force: bool = False) -> None:
+                      cli_step: bool = True, force: bool = False, tarball: bytes | None = None) -> None:
         ssh_host = ""  # the except reads it; the lookups below can raise first, and "" names no Sky host
         try:
             existing = self.servers[redeploy_id] if redeploy_id else None
@@ -2364,7 +2495,8 @@ class RemoteServerManager:
             if not probe.get("tmux"):
                 job.progress("connect", "tmux is not installed on the host; setup will try to install it.")
             job.progress("download", f"Uploading AgentsServer source to {ssh_host}…")
-            tarball = await asyncio.to_thread(build_source_tarball, self.source_dir)
+            # update-all passes the one archive it built for all its remotes.
+            tarball = tarball or await asyncio.to_thread(build_source_tarball, self.source_dir)
             await self._upload(job, route, install_dir, tarball)
             job.progress("install", f"Installing AgentsServer on {ssh_host}…")
             args = [*remote_shell_args(route.destination), install_dir, str(remote_port), probe["home"]]
@@ -2380,14 +2512,14 @@ class RemoteServerManager:
                 # The user confirmed that this server's running chats stop: remote_deploy_drain.py then signals
                 # the running server without waiting for them. Unset, it waits, at most its IDLE_WAIT_SECONDS.
                 prelude += b"AGENTSDOCK_DEPLOY_FORCE=1\n"
-            self._bootstrapping = ssh_host
+            self._bootstrapping.append(ssh_host)
             try:
                 result_lines = await self._run_ssh(
                     job, route, args, stdin=prelude + BOOTSTRAP_SCRIPT.read_bytes(), idle_timeout=180,
                     on_line=lambda line: job.progress("install", setup_log_message(line) or "") if setup_log_message(line) else None,
                 )
             finally:
-                self._bootstrapping = None
+                self._bootstrapping.remove(ssh_host)
             result = parse_setup_result(result_lines)
 
             job.progress("service", "Opening the SSH tunnel…")
@@ -2633,6 +2765,9 @@ def capability(manager: RemoteServerManager) -> dict[str, Any]:
         "hidden": [remote_id for remote_id, server in manager.servers.items() if server.hidden],
         # And for a remote renamed from another client: every client shows the hub's name.
         "names": [server.name for server in manager.servers.values()],
+        # POST update-all takes hub_first (see UpdateAllRequest): an app words its question by it, and the
+        # desktop app, which restarts the hub itself for a hub without it, leaves the whole job to this one.
+        "update_all_hub_first": True,
     }
 
 
@@ -2709,13 +2844,13 @@ def register_remote_server_routes(
 
     @app.post(f"{ADMIN_PATH}/update-all")
     async def remote_servers_update_all(request: Request, body: UpdateAllRequest) -> JSONResponse:
-        """Redeploy every remote, update the CLIs everywhere, restart the hub. Without force, the servers it would interrupt stop it."""
+        """Restart the hub, redeploy every remote, update the CLIs everywhere. Without force, the servers it would interrupt stop it."""
         authorize_admin(request)
         if not body.force:
             running = await manager.servers_with_running_chats(hub_running_chat_count())
             if running:
                 return JSONResponse({"running": running})
-        job = manager.start_update_all(hub_update_cli=hub_update_cli, hub_restart=hub_restart, force=body.force)
+        job = manager.start_update_all(hub_update_cli=hub_update_cli, hub_restart=hub_restart, force=body.force, hub_first=body.hub_first)
         return JSONResponse({"job_id": job.job_id}, status_code=202)
 
     @app.post(f"{ADMIN_PATH}/hub/restart", status_code=202)

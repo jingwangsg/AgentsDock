@@ -79934,12 +79934,14 @@ def hub_launchd_label() -> str | None:
 
 
 async def restart_hub_process() -> str | None:
-    """Ask launchd to restart this process (Update & redeploy all's last step); returns why it cannot."""
+    """Ask launchd to restart this process (Update & redeploy all's restart, and the hub's own Restart); returns why it cannot."""
     label = await asyncio.to_thread(hub_launchd_label)
     if not label:
         return "This server is not run by launchd, so it cannot restart itself; restart it by hand."
     # kickstart -k sends this process SIGTERM. The detached shell outlives it, and its delay gives the
-    # client's next job poll (every 1.5 s, plus the link's latency) time to read the finished job.
+    # client's next job poll (every 1.5 s, plus the link's latency) time to read the job's restart line: the
+    # last line of a job that ends with the restart, and the one that tells a client to wait for the new
+    # process when the restart comes first.
     subprocess.Popen(
         ["/bin/sh", "-c", f"sleep 5; exec /bin/launchctl kickstart -k gui/{os.getuid()}/{shlex.quote(label)}"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -106017,7 +106019,9 @@ def hub_cursor_access_token() -> str:
 
 REMOTE_SERVERS = remote_servers.RemoteServerManager(STATE_DIR, source_dir=SERVER_ROOT,
     ssh_aliases=STATE_DIR == Path.home() / ".agentsdock",
-    provider_auth_source=None if HUB_PROVIDER_INSTALL else issue_hub_provider_grant)
+    provider_auth_source=None if HUB_PROVIDER_INSTALL else issue_hub_provider_grant,
+    # Its start() goes on with an Update & redeploy all that restarted this hub before the remotes' redeploys.
+    hub_update_cli=update_hub_cli)
 remote_servers.register_remote_server_routes(
     app,
     manager=REMOTE_SERVERS,
