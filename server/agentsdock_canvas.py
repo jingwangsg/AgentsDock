@@ -50,7 +50,9 @@ COMPILE_TIMEOUT_SECONDS = 180
 # The LEGAL file carries the bundled runtime's license notices into exported standalone pages.
 RUNTIME_ASSETS = {"vendor.js": "application/javascript", "vendor.js.LEGAL.txt": "text/plain", "shell.html": "text/html"}
 # Everything the served bundle, the compiler and the agent's guide depend on; runtime_version() digests them.
-RUNTIME_FILES = ("AUTHORING.md", "compile.cjs", "katex.js", "markdown.js", "modules.json", "sdk.d.ts", "shell.html", "usage-bar.js", "vendor.js")
+RUNTIME_FILES = ("AUTHORING.md", "check.cjs", "compile.cjs", "katex.js", "markdown.js", "modules.json", "sdk.d.ts", "shell.html", "usage-bar.js", "vendor.js")
+# The scripts of the served vendor.js, in the order the page runs them; `check` renders a Canvas with the same ones.
+VENDOR_SCRIPTS = ("vendor.js", "usage-bar.js", "katex.js", "markdown.js")
 AGENT_FILES = ("AUTHORING.md", "sdk.d.ts")
 
 
@@ -96,7 +98,7 @@ def runtime_asset_bytes(asset: str) -> bytes:
     # katex.js (the formula renderer markdown.js calls) in between: clients still
     # fetch one script and key their caches on the runtime version. usage-bar.js
     # replaces the bundle's UsageBar the same way.
-    parts = ("vendor.js", "usage-bar.js", "katex.js", "markdown.js") if asset == "vendor.js" else (asset,)
+    parts = VENDOR_SCRIPTS if asset == "vendor.js" else (asset,)
     return b"\n".join((RUNTIME_DIR / name).read_bytes() for name in parts)
 
 
@@ -211,7 +213,8 @@ def prompt_section(state_dir: Path, session_id: str, *, directory_label: str | N
         "Create one only when the artifact itself is the deliverable (reports, tutorials, comparisons). "
         f"Before writing or editing a Canvas, read {directory / 'AUTHORING.md'} and the SDK declarations at {directory / 'sdk.d.ts'}. "
         "Import only from `@zed/canvas`, default-export the component, and embed the data directly. "
-        f"After saving, run `{check} {directory}/<name>.canvas.tsx` and fix every reported error. "
+        f"After saving and after every later change, run `{check} {directory}/<name>.canvas.tsx`: it compiles the Canvas and "
+        "renders it once. Fix every reported error and hand over the link only when it reports none. "
         "Name the file after what it shows (`training_loss_comparison`, not `canvas2`) and keep editing it for the same report. "
         "Finish with a short conclusion and a Markdown link to the absolute .canvas.tsx path whose text is the report's title "
         "(the app lists each Canvas by that text); do not paste the report into the chat."
@@ -220,8 +223,11 @@ def prompt_section(state_dir: Path, session_id: str, *, directory_label: str | N
 
 # ---------------------------------------------------------------- compile
 
-def compile_source(source: str, timeout: float = COMPILE_TIMEOUT_SECONDS) -> tuple[str, str | None, bool]:
+def compile_source(source: str, timeout: float = COMPILE_TIMEOUT_SECONDS, arguments: tuple[str, ...] = ()) -> tuple[str, str | None, bool]:
     """Run the runtime compiler. Returns (javascript, diagnostics, ran).
+
+    With ``arguments`` ("--check" and the vendor scripts) the first item is the
+    compiler's report of rendering the Canvas, as JSON, instead of the bundle.
 
     `ran` is False when the compiler itself could not run (no node, timeout, crash):
     the diagnostics then describe the host, not the source, and must not be cached.
@@ -238,7 +244,7 @@ def compile_source(source: str, timeout: float = COMPILE_TIMEOUT_SECONDS) -> tup
             stdin.write(source.encode("utf-8"))
             stdin.seek(0)
             completed = subprocess.run(
-                [node_binary() or "node", str(RUNTIME_DIR / "compile.cjs")],
+                [node_binary() or "node", str(RUNTIME_DIR / "compile.cjs"), *arguments],
                 stdin=stdin,
                 capture_output=True,
                 timeout=timeout,
@@ -915,12 +921,23 @@ def main(argv: list[str]) -> int:
     if size > MAX_SOURCE_BYTES:
         print(SOURCE_TOO_LARGE)
         return 1
-    javascript, diagnostics, _ran = compile_source(source)
+    # Compiling does not show what the reader gets on opening the Canvas: it is also rendered once (check.cjs).
+    output, diagnostics, _ran = compile_source(source, arguments=("--check", *VENDOR_SCRIPTS))
     if diagnostics:
         print(diagnostics)
         return 1
-    print(f"OK: {path.name} compiled ({len(javascript.encode('utf-8'))} bytes of JavaScript).")
-    return 0
+    report = json.loads(output)
+    compiled = f"{path.name} compiled ({report['javascript_bytes']} bytes of JavaScript)"
+    errors = sum(finding["level"] == "error" for finding in report["findings"])
+    if errors:
+        print(f"FAILED: {compiled}, but it does not render as written: {errors} error(s), {len(report['findings']) - errors} warning(s).")
+    else:
+        print(f"OK: {compiled}." + (f" {len(report['findings'])} warning(s):" if report["findings"] else ""))
+    for finding in report["findings"]:
+        print(f"{finding['level']} [{finding['rule']}] {finding['place'] + ': ' if finding['place'] else ''}{finding['message']}")
+    for note in report["notes"]:
+        print(f"note: {note}")
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

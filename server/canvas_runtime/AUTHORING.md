@@ -31,9 +31,14 @@ summary.
    available for content the SDK does not cover. Do not create helper files or
    import packages, local modules or network resources; the preview has no
    network access.
-5. Run the check command given in the system prompt on the saved file and fix
-   every reported error. For later changes, read and edit the same file;
-   preserve existing state keys and user choices.
+5. Run the check command given in the system prompt on the saved file, and
+   again after every later change. It compiles the Canvas and renders it once,
+   with the pages its selects and buttons lead to. An `error` line is what the
+   reader would get instead of the report: an exception, a formula KaTeX
+   rejects, a formula whose backslash a JavaScript string took. Fix every
+   error, and each `warning` unless it is what you meant; hand over the link
+   only when the check reports no error. For later changes, read and edit the
+   same file; preserve existing state keys and user choices.
 6. End with a short conclusion and a Markdown link to the absolute
    `.canvas.tsx` path. AgentsDock associates the artifact with this chat and
    opens its preview beside it. Do not duplicate the whole report in the chat.
@@ -54,6 +59,11 @@ destinations from the same data.
 
 During preview, click through the diagram links and verify that each subpage
 opens under the matching node name.
+
+`computeDAGLayout` takes a graph without cycles and throws for any other, which
+leaves the reader with the error instead of the Canvas. For a flow with a
+feedback loop, lay out the forward edges only and draw the feedback edge on top
+afterwards, between the positions the layout returned.
 
 ## Paper-style subpages
 

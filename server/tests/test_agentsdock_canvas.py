@@ -102,6 +102,117 @@ rendered(label).props.ref({ namespaceURI: 'http://www.w3.org/2000/svg' });
 result.insideSvgText = render(label);
 console.log(JSON.stringify(result));
 """
+# Canvases that compile and that the reader could not open, one defect each: in the app the first exception
+# replaces the whole Canvas. Each maps to the place and the message `check` must give.
+CANVASES_THAT_DO_NOT_OPEN = {
+    "a cycle given to computeDAGLayout": (r"""import { Stack, Text, computeDAGLayout } from '@zed/canvas';
+const NODES = [{ id: 'plan' }, { id: 'act' }, { id: 'review' }];
+const EDGES = [{ source: 'plan', target: 'act' }, { source: 'act', target: 'review' }, { source: 'review', target: 'plan' }];
+function Diagram() {
+  const layout = computeDAGLayout({ nodes: NODES, edges: EDGES });
+  return <Text>{layout.nodes.length} nodes</Text>;
+}
+export default function Report() { return <Stack><Text>Overview</Text><Diagram /></Stack>; }
+""", "L5, in Diagram < Stack < Report", "Error: DAG layout requires a graph without cycles."),
+    "a page reached through a select": (r"""import { Select, Stack, Text, useCanvasState } from '@zed/canvas';
+const PAGES: Record<string, { title: string; rows?: string[] }> = { overview: { title: 'Overview', rows: ['a'] }, method: { title: 'Method' } };
+export default function Report() {
+  const [page, setPage] = useCanvasState('page', 'overview');
+  const current = PAGES[page];
+  return <Stack>
+    <Select label="Page" value={page} onChange={setPage} options={Object.keys(PAGES).map(id => ({ value: id, label: PAGES[id].title }))} />
+    <Text>{current.title}: {current.rows!.map(row => row.toUpperCase()).join(', ')}</Text>
+  </Stack>;
+}
+""", 'L8, in Report, after choosing "method" in a select', "TypeError: Cannot read properties of undefined (reading 'map')"),
+    "the third page behind a Next button": (r"""import { Button, Stack, Text, useState } from '@zed/canvas';
+const PAGES = [{ title: 'One', items: [1, 2] }, { title: 'Two', items: [3] }, { title: 'Three' }] as Array<{ title: string; items: number[] }>;
+export default function Report() {
+  const [index, setIndex] = useState(0);
+  return <Stack>
+    <Button onClick={() => setIndex(index + 1)} disabled={index === PAGES.length - 1}>Next</Button>
+    <Text>{PAGES[index].title}: {PAGES[index].items.length} items</Text>
+  </Stack>;
+}
+""", 'L7, in Report, after a click on "Next"', "TypeError: Cannot read properties of undefined (reading 'length')"),
+    "a section that starts closed": (r"""import { CollapsibleSection, Stack, Text } from '@zed/canvas';
+const DETAIL = undefined as unknown as { text: string };
+function Detail() { return <Text>{DETAIL.text}</Text>; }
+export default function Report() {
+  return <Stack><Text>Top</Text><CollapsibleSection title="Details" defaultOpen={false}><Detail /></CollapsibleSection></Stack>;
+}
+""", "L3, in Detail < Stack < Report", "TypeError: Cannot read properties of undefined (reading 'text')"),
+    "a chart series shorter than its categories": (r"""import { LineChart, Stack, Text } from '@zed/canvas';
+export default function Report() {
+  return <Stack><Text>Loss</Text><LineChart categories={[1, 2, 3]} series={[{ name: 'loss', values: [0.5, 0.4] }]} /></Stack>;
+}
+""", "in LineChart < Stack < Report", 'series "loss" has 2 values for 3 categories: Error: Each chart series must contain one'),
+    "a chart value that is not a number": (r"""import { BarChart } from '@zed/canvas';
+const VALUES = [1, Number('n/a'), 3];
+export default function Report() { return <BarChart categories={['a', 'b', 'c']} series={[{ name: 'score', values: VALUES }]} />; }
+""", "in BarChart < Report", 'series "score" value 2 is NaN: Error: Each chart series must contain one'),
+    "an object where text goes": (r"""import { Text } from '@zed/canvas';
+const ROW = { name: 'run', when: { start: 1, end: 2 } } as unknown as { name: string; when: string };
+export default function Report() { return <Text>{ROW.name} at {ROW.when}</Text>; }
+""", "in Text < Report", "Error: Objects are not valid as a React child (found: object with keys {start, end})"),
+}
+# What the page offers a Canvas through the host hooks and the browser, used as real Canvases use it:
+# none of it may be reported, because none of it fails in the app.
+CANVAS_USING_THE_HOST = r"""import { Button, Stack, Text, useCanvasAction, useCanvasState, useEffect, useHostTheme, useState } from '@zed/canvas';
+const PAGES: Record<string, string[]> = { first: ['a'], second: ['b', 'c'] };
+export default function Report() {
+  const theme = useHostTheme();
+  const dispatch = useCanvasAction();
+  // Indexed by the state the Canvas declares: the check must give 'first', not undefined.
+  const [page, setPage] = useCanvasState('page', 'first');
+  const [count, setCount] = useState(0);
+  const [still] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const [wide, setWide] = useState(typeof window !== 'undefined' ? window.innerWidth >= 900 : true);
+  useEffect(() => { window.scrollTo(0, 0); document.getElementById('top')!.scrollIntoView(); setWide(false); }, [page]);
+  return <Stack>
+    <Text style={{ color: theme.text.primary }}>{PAGES[page].join(', ')} {count} {still ? 'still' : 'moving'} {wide ? 'wide' : 'narrow'}</Text>
+    <Button onClick={() => dispatch({ type: 'askAgent', prompt: 'Refresh' })}>Ask</Button>
+    <Button onClick={() => setCount(count + 1)}>Count</Button>
+    <button data-page="third" onClick={event => setPage(event.currentTarget.dataset.page!)}>By its data attribute</button>
+    <button onClick={() => { setPage('second'); document.querySelector<HTMLDetailsElement>('#appendix')!.open = true; }}>Second</button>
+  </Stack>;
+}
+"""
+CANVAS_USING_ONLY_THE_BROWSER = r"""import { Text } from '@zed/canvas';
+export default function Report() { return <Text>{localStorage.getItem('x')}</Text>; }
+"""
+# Formulas as the renderer gets them. `source` strings are written here as the file has them: one backslash in
+# a quoted or template string is the defect, not a typing error of this test.
+CANVAS_WITH_BROKEN_FORMULAS = r"""import { Markdown, Stack, Text, tex } from '@zed/canvas';
+const QUOTED = 'Weights $\alpha_i$ with $a \neq b$ in one line.';
+export default function Report() {
+  return <Stack>
+    <Markdown source={`The step $x \to y$ at rate $\beta$.`} />
+    <Markdown source={QUOTED} />
+    <Markdown source={String.raw`A fraction $\frac{a}{b$ and an unclosed $\gamma + 1 here.`} />
+    <Text>{tex`Label ${'$\theta_t$'} in a diagram`}</Text>
+  </Stack>;
+}
+"""
+CANVAS_WITH_SOUND_FORMULAS = r"""import { Markdown, Stack, Table, Text, tex } from '@zed/canvas';
+const PROSE = String.raw`Loss $\mathcal{L} = \sum_i \alpha_i$, and $a \neq b$ on the step $x \to y$.`
+  + '\n\nA quoted paragraph costs \\$5 and $10, has $\\theta$ with doubled backslashes, and a block that starts with u:\n\n$$\nu = c\n$$\n\n'
+  + '```sh\n\techo "$HOME\tand $PATH"\n```\n\nIn the shell, $HOME and $PATH are variables.';
+export default function Report() {
+  return <Stack>
+    <Markdown source={PROSE} />
+    <Text>{tex`Rate $\eta$ at \$5, from $5 to $10`}</Text>
+    <Text>{'plain text keeps $HOME and $PATH'}</Text>
+    <Table headers={['Symbol', 'Meaning']} rows={[[tex`$f_\theta$`, 'encoder']]} />
+  </Stack>;
+}
+"""
+CANVAS_WITH_DOUBTFUL_DATA = r"""import { Stack, Table, Text } from '@zed/canvas';
+const MEAN = [1, 2].reduce((sum, value) => sum + value, 0) / [].length * 0;
+export default function Report() {
+  return <Stack><Text>Mean: {MEAN}</Text><Table headers={['Run', 'Score']} rows={[['a', '1'], ['b']]} /></Stack>;
+}
+"""
 # The bundle registers window/document listeners at load; these stubs let node run it without a DOM.
 NODE_DOM_STUB = """
 function element() { return { style: {}, dataset: {}, children: [], setAttribute() {}, removeAttribute() {}, getAttribute() { return null },
@@ -578,6 +689,86 @@ console.log(JSON.stringify({{ before, after: paragraph() }}));
         # An SVG <text> renders no HTML, so the label would be empty there.
         assert result["insideHtml"] == result["formula"]
         assert result["insideSvgText"] == ["Encoder $f_\\theta$"]
+
+class CanvasCheckTests(unittest.TestCase):
+    """`check` also renders the Canvas once (canvas_runtime/check.cjs): what breaks it when it is opened."""
+
+    def setUp(self) -> None:
+        self.tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def report(self, source: str) -> dict:
+        output, diagnostics, ran = canvas.compile_source(source, arguments=("--check", *canvas.VENDOR_SCRIPTS))
+        assert ran and diagnostics is None, diagnostics
+        return json.loads(output)
+
+    @needs_node
+    def test_an_exception_on_the_first_or_a_later_page_is_an_error_with_its_line(self) -> None:
+        for name, (source, place, message) in CANVASES_THAT_DO_NOT_OPEN.items():
+            with self.subTest(name):
+                # Each compiles, which is all `check` asked before: report() fails on a compile diagnostic.
+                report = self.report(source)
+                assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", place)], report
+                assert report["findings"][0]["message"].startswith(message), report
+
+    @needs_node
+    def test_what_the_host_and_the_browser_give_a_canvas_is_not_reported(self) -> None:
+        # The declared state, a host action, the theme, media queries, effects and handlers that reach for the page.
+        report = self.report(CANVAS_USING_THE_HOST)
+        assert report["findings"] == [] and report["notes"] == [], report
+        # The bundle is the one the app gets; the page behind "Second" and the counter's later values were rendered too.
+        assert report["javascript_bytes"] == len(canvas.compile_source(CANVAS_USING_THE_HOST)[0].encode()) and report["states"] > 2 and report["controls"] == 4, report
+        # What only the app has is said, and is no error: the check cannot tell what the app would show.
+        report = self.report(CANVAS_USING_ONLY_THE_BROWSER)
+        assert report["findings"] == [] and report["notes"] == ["not rendered L2, in Report: localStorage is not defined outside the app"], report
+
+    @needs_node
+    def test_a_formula_the_reader_would_not_see_is_an_error_and_a_dollar_sign_shown_as_text_is_not(self) -> None:
+        findings = self.report(CANVAS_WITH_BROKEN_FORMULAS)["findings"]
+        by_rule = {rule: sorted(finding["message"].split(":")[0] for finding in findings if finding["rule"] == rule) for rule in ("backslash", "formula", "dollar")}
+        # \t and \b became a tab and a backspace, \n a line break; the backslash of \alpha was dropped. Each names what was lost.
+        assert by_rule["backslash"] == [
+            '"\\alpha_i" reaches the page without \\alpha', '"\\beta" reaches the page without \\beta',
+            '"\\theta_t" reaches the page without \\theta', '"a \\neq b" reaches the page without \\neq', '"x \\to y" reaches the page without \\to',
+        ], findings
+        # KaTeX rejects it, so the page shows the source; the backspace formula above is not reported a second time.
+        assert by_rule["formula"] == ['"\\frac{a}{b" is shown as source'], findings
+        assert by_rule["dollar"] == ['"$\\gamma + 1 here." is shown as text, not as a formula'], findings
+        assert [finding["level"] for finding in findings if finding["rule"] == "dollar"] == ["warning"]
+        assert all(finding["level"] == "error" and finding["place"] in ("L2", "L5", "L7", "L8") for finding in findings if finding["rule"] != "dollar"), findings
+        # Raw templates, doubled backslashes, prices, shell variables, an escaped dollar, a tab that indents
+        # code, and a line that starts with "u" inside $$...$$: the renderer shows each as meant.
+        assert self.report(CANVAS_WITH_SOUND_FORMULAS)["findings"] == []
+
+    @needs_node
+    def test_data_that_renders_but_looks_wrong_is_a_warning(self) -> None:
+        findings = self.report(CANVAS_WITH_DOUBTFUL_DATA)["findings"]
+        assert [(finding["level"], finding["rule"], finding["message"]) for finding in findings] == [
+            ("warning", "number", 'a number that is NaN reaches the page as the text "NaN"'),
+            ("warning", "table", "row 2 has 1 cells under 2 headers"),
+        ], findings
+
+    @needs_node
+    def test_check_cli_says_what_it_found_and_fails_only_for_an_error(self) -> None:
+        path = self.tmp_path / "report.canvas.tsx"
+
+        def check(source: str) -> subprocess.CompletedProcess[str]:
+            path.write_text(source, encoding="utf-8")
+            return subprocess.run([sys.executable, str(Path(canvas.__file__)), "check", str(path)], capture_output=True, text=True, check=False)
+
+        source, place, message = CANVASES_THAT_DO_NOT_OPEN["a cycle given to computeDAGLayout"]
+        completed = check(source)
+        lines = completed.stdout.splitlines()
+        assert completed.returncode == 1, completed.stdout + completed.stderr
+        assert re.fullmatch(r"FAILED: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\), but it does not render as written: 1 error\(s\), 0 warning\(s\)\.", lines[0]), lines
+        assert lines[1] == f"error [render] {place}: {message} The app shows this error instead of the Canvas" and len(lines) == 2, lines
+        # A warning is said and does not fail the check; a clean file gets the one line it always got.
+        completed = check(CANVAS_WITH_DOUBTFUL_DATA)
+        lines = completed.stdout.splitlines()
+        assert completed.returncode == 0 and len(lines) == 3, completed.stdout + completed.stderr
+        assert re.fullmatch(r"OK: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\)\. 2 warning\(s\):", lines[0]) and lines[2] == "warning [table] in Table < Stack < Report: row 2 has 1 cells under 2 headers", lines
+        completed = check(CANVAS_USING_THE_HOST)
+        assert completed.returncode == 0 and re.fullmatch(r"OK: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\)\.\n", completed.stdout), completed.stdout + completed.stderr
+
 
 ANCHOR = {"canvas_id": "summary", "tag": "td", "text": "loss 2.41", "html": "<td>loss 2.41</td>"}
 
