@@ -1,5 +1,6 @@
 import asyncio
 import json
+import subprocess
 import tempfile
 import time
 import unittest
@@ -2886,6 +2887,82 @@ class RunQueuedTurnNowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.await_args.args[1], "turn_deferred")
         retry.assert_called_once_with("chat-1")
 
+    async def test_deferral_is_announced_as_a_sentence_for_a_structured_detail(self) -> None:
+        agent_server.CURRENT_TURNS.clear()
+        incompatible = "Cursor CLI 1.0 is installed but is incompatible with this AgentsServer Cursor backend."
+        for detail, announced in (
+            (
+                {"code": "runtime_unavailable", "backend": "cursor", "status": "error",
+                 "message": incompatible, "action": "Update the CLI, then click Recheck CLIs."},
+                f"Queued turn deferred: {incompatible} Update the CLI, then click Recheck CLIs.",
+            ),
+            (
+                {"code": "runtime_unavailable", "backend": "cursor", "status": "unknown",
+                 "message": "Cursor could not be checked.", "action": None},
+                "Queued turn deferred: Cursor could not be checked.",
+            ),
+            ("agent launch deferred: low memory", "Queued turn deferred: agent launch deferred: low memory"),
+        ):
+            with self.subTest(detail=detail):
+                agent_server.QUEUED_TURNS["chat-1"] = deque([{"queued_id": "queued-steer", "prompt": "Change course now."}])
+                with (
+                    patch.object(
+                        agent_server,
+                        "_start_turn_locked",
+                        AsyncMock(side_effect=HTTPException(status_code=503, detail=detail)),
+                    ),
+                    patch.object(agent_server, "append_event", AsyncMock()) as event,
+                    patch.object(agent_server, "schedule_queued_turn_retry") as retry,
+                ):
+                    await agent_server._start_next_queued_turn_locked("chat-1", admission_backend="codex")
+                self.assertEqual(
+                    event.await_args.args,
+                    ("chat-1", "turn_deferred", {"queued_id": "queued-steer", "message": announced}),
+                )
+                retry.assert_called_once_with("chat-1")
+
+    async def test_turn_deferred_by_an_unanswered_runtime_check_starts_at_the_next_attempt(self) -> None:
+        agent_server.CURRENT_TURNS.clear()
+        answers = {
+            "--help": "-p --print --output-format stream-json --resume --model --trust --force --mode plan --list-models",
+            "about": "About Cursor CLI", "--version": "2026.11.22", "status": "Logged in as user@example.com",
+        }
+        unanswered = {"--help"}
+
+        def command(args: list[str]) -> subprocess.CompletedProcess[str]:
+            if args[1] in unanswered:
+                raise subprocess.TimeoutExpired(args, 6.0)
+            return subprocess.CompletedProcess(args, 0, answers[args[1]], "")
+
+        started: list[str] = []
+
+        async def admit(_session_id: str, _req: object, **kwargs: object) -> None:
+            # The real admission check, so the deferral crosses into the runtime diagnostic.
+            await agent_server.ensure_runtime_available(agent_server.BACKEND_CURSOR)
+            started.append(str(kwargs["queued_id"]))
+
+        with (
+            patch.dict(agent_server.RUNTIME_DIAGNOSTICS, clear=True),
+            patch.object(agent_server, "runner_env", return_value={}),
+            patch.object(agent_server, "cursor_executable_candidates", return_value=("cursor-agent",)),
+            patch.object(agent_server.shutil, "which", return_value="/test/cursor-agent"),
+            patch.object(agent_server, "runtime_command", side_effect=command),
+            patch.object(agent_server, "_start_turn_locked", side_effect=admit),
+            patch.object(agent_server, "append_event", AsyncMock()) as event,
+            patch.object(agent_server, "schedule_queued_turn_retry") as retry,
+        ):
+            await agent_server._start_next_queued_turn_locked("chat-1", admission_backend="cursor")
+            self.assertEqual(started, [])
+            self.assertEqual(agent_server.QUEUED_TURNS["chat-1"][0]["queued_id"], "queued-steer")
+            retry.assert_called_once_with("chat-1")
+            # The CLI answers again. The armed retry and a client's poll both make this same call.
+            unanswered.clear()
+            await agent_server._start_next_queued_turn_locked("chat-1", admission_backend="cursor")
+        self.assertEqual(started, ["queued-steer"])
+        self.assertNotIn("chat-1", agent_server.QUEUED_TURNS)
+        event.assert_awaited_once()
+        self.assertEqual(event.await_args.args[1], "turn_deferred")
+
     async def test_scheduler_terminally_discards_stale_team_reference(self) -> None:
         agent_server.CURRENT_TURNS.clear()
         stale = {
@@ -4584,6 +4661,8 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_server, "SESSION_TURN_TASKS", turn_tasks),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-promote", "action": "clear"}}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            # The suite runs without the account's CLIs (tests/__init__.py).
+            patch.object(agent_server, "ensure_runtime_available", new=AsyncMock(return_value={"status": "ready", "installed": True})),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(return_value={"type": "turn_started"})),
             patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
             patch.object(agent_server, "scrub_tmux_global_secret_environment"),
@@ -4621,6 +4700,7 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_server, "RUN_NOW_TURNS", {}),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-precommit", "action": "clear"}}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            patch.object(agent_server, "ensure_runtime_available", new=AsyncMock(return_value={"status": "ready", "installed": True})),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=bind_prematurely_then_fail)),
             patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
         ):
@@ -4681,6 +4761,8 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_server, "SESSION_TURN_TASKS", {}),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            # The suite runs without the account's CLIs (tests/__init__.py).
+            patch.object(agent_server, "ensure_runtime_available", new=AsyncMock(return_value={"status": "ready", "installed": True})),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=fail_durable_turn_started)),
             patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
             patch.object(agent_server, "release_turn_slot", new=AsyncMock(return_value=True)),

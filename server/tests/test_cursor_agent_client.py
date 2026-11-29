@@ -7,8 +7,16 @@ session, request, and account values are replaced with same-shape synthetic
 fixtures.
 """
 
+import errno
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from cursor_agent_client import (
     CURSOR_PERMISSION_MODES,
@@ -16,6 +24,7 @@ from cursor_agent_client import (
     build_cursor_cmd,
     cursor_account_is_free_tier,
     cursor_permission_flags,
+    cursor_shell_environment,
     normalize_cursor_stream_event,
     parse_cursor_account_tier,
     parse_cursor_auth_status,
@@ -124,7 +133,7 @@ class NormalizeCursorStreamEventTests(unittest.TestCase):
               "query_type": "permission", "response": {"answer": "SECRET"}},
              "provider_interaction"),
             ({"type": "system", "subtype": "task_notification", "session_id": SESSION_ID,
-              "task_id": "secret-task", "title": "SECRET", "detail": "SECRET"},
+              "task_id": "task-7", "title": "SECRET", "detail": "SECRET"},
              "background_task_notice"),
             ({"type": "system", "subtype": "background_shell_timeout", "session_id": SESSION_ID,
               "aborted_count": 2, "timeout_ms": 60_000}, "background_task_timeout"),
@@ -136,7 +145,47 @@ class NormalizeCursorStreamEventTests(unittest.TestCase):
                 serialized = json.dumps(normalized)
                 self.assertNotIn("SECRET", serialized)
                 self.assertNotIn("secret.invalid", serialized)
-                self.assertNotIn("secret-task", serialized)
+
+    def test_background_work_is_named_when_a_call_leaves_it_running_and_when_it_ends(self) -> None:
+        # The shapes the CLI printed on 2026.11.22, with other values.
+        def finished(tool: str, result: dict) -> dict:
+            return normalize_cursor_stream_event(json.dumps({
+                "type": "tool_call", "subtype": "completed", "call_id": "call-1", "session_id": SESSION_ID,
+                "tool_call": {f"{tool}ToolCall": {"args": {}, "result": result}},
+            }))
+
+        def named(event: dict) -> tuple:
+            return event.get("background_task_started"), event.get("background_task_ended")
+
+        for case, tool, result, expected in (
+            ("a command started in the background", "shell", {"success": {
+                "exitCode": 0, "shellId": 643373, "pid": 4711, "backgroundReason": "SHELL_BACKGROUND_REASON_USER_REQUEST",
+            }, "isBackground": True}, ("643373", None)),
+            ("a command moved to the background at its timeout", "shell", {"success": {
+                "exitCode": 0, "shellId": 910324, "pid": 4712, "msToWait": 5000, "backgroundReason": "SHELL_BACKGROUND_REASON_TIMEOUT",
+            }, "isBackground": False}, ("910324", None)),
+            ("a command that ended", "shell", {"success": {"exitCode": 0, "stdout": ""}, "isBackground": False}, (None, None)),
+            ("a sub-agent started in the background", "task", {"success": {
+                "agentId": "agent-b", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
+            }}, ("agent-b", None)),
+            # A result names the work in one of the two fields; the other can be present and empty.
+            ("a sub-agent started in the background, with an empty shell id", "task", {"success": {
+                "shellId": None, "agentId": "agent-1", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
+            }}, ("agent-1", None)),
+            ("a sub-agent that ran in the foreground", "task", {"success": {
+                "agentId": "agent-f", "isBackground": False, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_UNSPECIFIED",
+            }}, (None, None)),
+            ("a wait that found the work still running", "await", {"success": {"stillRunning": {"taskId": "643373"}}}, (None, None)),
+            ("a wait that found the work ended", "await", {"success": {"complete": {"taskId": "643373", "exitCode": 0}}}, (None, "643373")),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(named(finished(tool, result)), expected)
+        # The notice of the end carries the same id, as a string.
+        notice = normalize_cursor_stream_event(json.dumps({
+            "type": "system", "subtype": "task_notification", "session_id": SESSION_ID,
+            "task_id": "643373", "status": "success", "title": "Run the tests",
+        }))
+        self.assertEqual(notice, {"kind": "background_task_notice", "session_id": SESSION_ID, "task_id": "643373"})
 
     def test_glob_tool_call_started_and_completed(self) -> None:
         started = (
@@ -812,6 +861,166 @@ class BuildCursorCmdTests(unittest.TestCase):
         self.assertNotIn("--single-turn", cmd_default)
         cmd_single = build_cursor_cmd({"_cursor_single_turn": True}, cursor_bin="agent")
         self.assertIn("--single-turn", cmd_single)
+
+
+# Python source for a fake CLI: the environment one of its commands sees. As the real CLI (2026.11.22), it takes
+# its shell from SHELL when that names zsh or bash and otherwise the first of the two on PATH, takes the state
+# of that shell from an interactive login shell, and runs each tool command and each hook in a shell that is
+# given this state.
+FAKE_CLI_COMMAND_ENVIRONMENT = r"""
+import os, shutil, subprocess
+def command_environment():
+    shell = os.environ.get("SHELL", "")
+    if "zsh" not in shell and "bash" not in shell:
+        shell = shutil.which("zsh") or shutil.which("bash")
+    flags = ["-o", "extendedglob"] if "zsh" in shell else ["-O", "extglob"]
+    run = lambda *argv: subprocess.run([shell, *flags, *argv], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
+    state = run("-ilc", "export -p")
+    return dict(zip(("HOME", "PATH", "SHELL"), run("-c", state + '\nprintf "%s\\n" "$HOME" "$PATH" "$SHELL"', "--").splitlines()))
+"""
+# A login shell's start-up file as on an image that sets its own environment there, for bash and for zsh.
+IMAGE_START_UP_FILES = {".bash_profile": "export HOME=/image-home\nexport PATH=/usr/bin:/bin\n",
+                        ".zprofile": "export HOME=/image-home\nexport PATH=/usr/bin:/bin\n"}
+
+
+class CursorShellEnvironmentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cursor-stand-in-")))
+        if "zsh" in str(self.root) or "bash" in str(self.root):
+            self.skipTest("the temporary directory's random name spells a shell, where no stand-in is used")
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.shells = [found for kind in ("zsh", "bash") if (found := shutil.which(kind))]
+
+    def start_up(self, text: str) -> None:
+        for name in IMAGE_START_UP_FILES:
+            (self.home / name).write_text(text)
+
+    def seen(self, env: dict[str, str]) -> dict[str, str]:
+        """What a command of a CLI started with this environment sees."""
+        source = FAKE_CLI_COMMAND_ENVIRONMENT + "import json\nprint(json.dumps(command_environment()))"
+        return json.loads(subprocess.run([sys.executable, "-c", source], env=env, capture_output=True, text=True, check=True).stdout)
+
+    def test_a_command_keeps_the_servers_home_and_path_entries_that_a_login_shell_replaced(self) -> None:
+        self.start_up(IMAGE_START_UP_FILES[".bash_profile"])
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/server/first:/usr/bin::/bin:/server/last", "SHELL": shell}
+                # Without the stand-in the command has the image's home and has lost the server's entries.
+                self.assertEqual(self.seen(env), {"HOME": "/image-home", "PATH": "/usr/bin:/bin", "SHELL": shell})
+                # With it: the server's home, and its entries after those of the start-up files. SHELL is the
+                # server's, not the stand-in.
+                self.assertEqual(self.seen({**env, **cursor_shell_environment(env, self.root)}), {
+                    "HOME": str(self.home), "PATH": "/usr/bin:/bin:/server/first:/server/last", "SHELL": shell})
+        # SHELL names neither kind: the CLI runs the first of the two on PATH, and so does the stand-in.
+        found = os.path.dirname(self.shells[0])
+        env = {"HOME": str(self.home), "PATH": f"/server/first:{found}:/usr/bin:/bin", "SHELL": "/bin/sh"}
+        change = cursor_shell_environment(env, self.root)
+        self.assertEqual(Path(change["SHELL"]).name, Path(self.shells[0]).name)
+        self.assertEqual(self.seen({**env, **change}), {
+            "HOME": str(self.home), "PATH": ":".join(dict.fromkeys(["/usr/bin", "/bin", "/server/first", found])), "SHELL": "/bin/sh"})
+
+    def test_start_up_files_that_keep_what_the_server_passed_leave_a_command_as_it_was(self) -> None:
+        # As a profile that puts a tool of the user's first: the order it gives PATH decides what a name runs.
+        self.start_up("export PATH=/added/by/profile:$PATH\n")
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/server/first:/usr/bin:/bin", "SHELL": shell}
+                unchanged = self.seen(env)
+                self.assertEqual((unchanged["HOME"], unchanged["PATH"].split(":")[0]), (str(self.home), "/added/by/profile"))
+                self.assertEqual(self.seen({**env, **cursor_shell_environment(env, self.root)}), unchanged)
+
+    def test_start_up_files_that_set_nounset_and_unset_path_do_not_end_the_command(self) -> None:
+        # In the last file a login shell reads, so that no start-up file of the system runs under these options.
+        for name in (".bash_profile", ".zlogin"):
+            (self.home / name).write_text("set -eu\nunset PATH\n")
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/server/first:/usr/bin:/bin", "SHELL": shell}
+                command = subprocess.run(
+                    [cursor_shell_environment(env, self.root)["SHELL"], "-ilc", 'printf "%s\\n" "$HOME" "${PATH-unset}"'],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                # A reference to the unset PATH ended the command (zsh) or left PATH unset (bash).
+                self.assertEqual(command.stdout.splitlines(), [str(self.home), "/server/first:/usr/bin:/bin"])
+
+    def test_a_home_that_start_up_files_set_stays_when_the_server_has_none(self) -> None:
+        start_up = self.root / "start-up"
+        start_up.mkdir()
+        # What bash (BASH_ENV) and zsh (ZDOTDIR) read before a command when there is no home to look in.
+        for name in ("environment", ".zshenv"):
+            (start_up / name).write_text("export HOME=/set/by/start-up\n")
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"PATH": "/usr/bin:/bin", "SHELL": shell, "BASH_ENV": str(start_up / "environment"), "ZDOTDIR": str(start_up)}
+                command = subprocess.run(
+                    [cursor_shell_environment(env, self.root)["SHELL"], "-c", 'printf "%s" "$HOME"'],
+                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                # Not replaced by the empty home the stand-in was started with.
+                self.assertEqual(command.stdout, "/set/by/start-up")
+
+    def test_what_follows_the_end_of_options_is_not_the_clis_command_string(self) -> None:
+        (self.root / "-c").write_text('printf "%s\\n" "$@"\n')
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": shell}
+                # After `--`, `-c` is the name of a script file and the next argument is the script's.
+                command = subprocess.run(
+                    [cursor_shell_environment(env, self.root)["SHELL"], "--", "-c", "an argument"],
+                    env=env, cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(command.stdout, "an argument\n")
+
+    def test_nothing_is_changed_where_no_stand_in_can_be_the_shell_the_cli_runs(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+        # Neither kind of shell: the CLI runs its commands without one of them.
+        self.assertEqual(cursor_shell_environment({"SHELL": "/bin/sh", "PATH": str(empty)}, self.root), {})
+        # The CLI would take a bash stand-in under this directory for zsh.
+        self.assertEqual(cursor_shell_environment({"SHELL": "/bin/bash", "PATH": str(empty)}, self.root / "zsh-state"), {})
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["empty", "home"])
+        with self.subTest("a SHELL that names no file here, as one forwarded from another machine"):
+            # The stand-in would run nothing.
+            self.assertEqual(cursor_shell_environment({"SHELL": str(empty / "bash"), "PATH": "/usr/bin:/bin"}, self.root / "forwarded"), {})
+            self.assertFalse((self.root / "forwarded").exists())
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": self.shells[0]}
+        with self.subTest("SHELL is the stand-in already, as in a process started with a run's environment"):
+            change = cursor_shell_environment(env, self.root / "run")
+            written = Path(change["SHELL"]).read_text()
+            self.assertEqual(cursor_shell_environment({**env, **change}, self.root / "run"), {})
+            # It keeps the shell it runs, and is not made to run itself.
+            self.assertEqual(Path(change["SHELL"]).read_text(), written)
+        with self.subTest("a state directory that cannot be written"), \
+                patch.object(Path, "replace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            try:
+                self.assertEqual(cursor_shell_environment(env, self.root / "full"), {})
+            finally:
+                # No part of a stand-in is left.
+                self.assertEqual(list((self.root / "full" / "cursor-shell").iterdir()), [])
+
+    def test_the_stand_in_is_one_file_that_is_written_when_its_content_is_not_there(self) -> None:
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": self.shells[0]}
+        stand_in = Path(cursor_shell_environment(env, self.root)["SHELL"])
+        written = stand_in.stat().st_ino, stand_in.read_text()
+        # A second run starts the same file: nothing is written.
+        self.assertEqual(cursor_shell_environment(env, self.root), {"SHELL": str(stand_in)})
+        self.assertEqual((stand_in.stat().st_ino, stand_in.read_text()), written)
+        # Content of another server version is replaced, in the same place.
+        stand_in.write_text("#!/bin/sh\n")
+        cursor_shell_environment(env, self.root)
+        self.assertEqual(stand_in.read_text(), written[1])
+        self.assertEqual([path.name for path in stand_in.parent.iterdir()], [stand_in.name])
+        # A call that is not the CLI's form, here a script file with arguments, runs as the shell alone runs it.
+        script = self.root / "script"
+        script.write_text('printf "%s\\n" "$@"\n')
+        argv = [str(script), "-c", "an argument"]
+        self.assertEqual(subprocess.run([str(stand_in), *argv], env=env, capture_output=True, text=True).stdout, "-c\nan argument\n")
+        with self.subTest("a state directory given relative to this process's working directory"):
+            # The CLI starts SHELL from the chat's working directory, so SHELL is the full path.
+            relative = cursor_shell_environment(env, Path(os.path.relpath(self.root)))
+            self.assertEqual(relative, {"SHELL": str(self.root.resolve() / "cursor-shell" / stand_in.name)})
+        with self.subTest("a file that lost its execute bit gets it back"):
+            stand_in.chmod(0o600)
+            self.assertEqual(cursor_shell_environment(env, self.root), {"SHELL": str(stand_in)})
+            self.assertEqual(stand_in.stat().st_mode & 0o777, 0o700)
 
 
 class CursorGoalToolCallAndVersionTests(unittest.TestCase):

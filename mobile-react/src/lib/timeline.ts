@@ -1,4 +1,4 @@
-import type { AgentFile, Event } from '../types'
+import type { AgentFile, Backend, Event } from '../types'
 import { hasInjectedProviderAuthority, messageText } from './format'
 import { importedCrossChatDelivery, type ImportedCrossChatDelivery } from './imported-cross-chat-delivery'
 import {
@@ -34,6 +34,8 @@ export interface TraceRow {
   active: boolean
   /** A genuine user Stop; the trace carries the stopped state instead of a separate row. */
   stoppedAt?: string
+  /** The backend the turn's events were read by; a trace page loaded later is read by the same one. */
+  backend?: Backend | null
 }
 export interface ProgressRow { kind: 'progress'; key: string; seq: number; events: Event[]; hiddenCount: number }
 export interface MediaRow { kind: 'media'; key: string; seq: number; files: AgentFile[] }
@@ -82,6 +84,8 @@ const terminalNormalizedCrossChatEvents = new WeakMap<
   Map<NonNullable<Event['exchange_status']>, Event>
 >()
 const importedDeliveryPresentationEvents = new WeakMap<Event, Event>()
+// One thought event per server packet, for the same reason as above.
+const cursorThoughtEvents = new WeakMap<Event, Event>()
 
 const hidden = new Set([
   'turn_queued',
@@ -278,7 +282,7 @@ function jobProjectionAssignments(events: readonly Event[]): Map<Event, JobProje
   return assignments
 }
 
-export function projectTimeline(events: Event[], knownFiles: AgentFile[]): TimelineRow[] {
+export function projectTimeline(events: Event[], knownFiles: AgentFile[], backend?: Backend | null): TimelineRow[] {
   const filesById = new Map(knownFiles.map(file => [file.id, file]))
   const items: Array<Turn | SystemRow | JobRow> = []
   const turns = new Map<string, Turn>()
@@ -303,6 +307,14 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
     deferredRows.delete(queuedId)
     const index = items.indexOf(row)
     if (index >= 0) items.splice(index, 1)
+  }
+
+  // A chat can hold turns of an earlier backend, so a turn is read by its own: its start, process and end name
+  // it. `backend`, the chat's current one, stands in for a run that has none of them in these events.
+  const runBackends = new Map<string, Backend>()
+  for (const event of events) {
+    if (event.run_id && event.backend && !runBackends.has(event.run_id)
+      && (event.type === 'turn_started' || event.type === 'process_started' || event.type === 'turn_finished')) runBackends.set(event.run_id, event.backend)
   }
 
   // Provider output from scheduled work does not always repeat job_title.
@@ -442,6 +454,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
     // Job routing was computed over the server packets; keep that identity
     // even when a packet is normalized below.
     const sourceEvent = event
+    event = cursorThoughtEvent(event, runBackends.get(event.run_id ?? '') ?? backend)
     // Providers can deliver public updates through either text event shape.
     // Only an explicit phase makes an assistant text update activity.
     if (event.type === 'assistant_text' && isPublicCommentary(event)) {
@@ -669,6 +682,10 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
       // display slice so its activity and trace cannot absorb the new input.
       const prior = turns.get(runId)
       if (prior) {
+        // The message ends a slice that has not answered: its live progress
+        // stays text, as after a stop and as on the Mac. A slice that
+        // answered folds its commentary like a completed turn.
+        if (!prior.assistant.length) promoteInterruptedCommentary(prior)
         prior.finishedAt ||= event.ts
         prior.finishedSeq ||= event.seq
       }
@@ -807,6 +824,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
   })
   for (const item of displayItems.sort((a, b) => a.seq - b.seq)) {
     if ('kind' in item) { rows.push(item); continue }
+    const turnBackend = runBackends.get(item.runId ?? '') ?? backend
     const inputFileIds = new Set(item.user?.file_ids ?? [])
     const inputFiles = item.files.filter(file => inputFileIds.has(file.id))
     // The agent's publish rule promises "the outputs list keeps the newest per path"
@@ -883,6 +901,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
             kind: 'trace', key: `${item.key}:trace:${segment.trace[0]?.id ?? index}`, seq: segment.trace[0]?.seq ?? item.seq,
             runId: item.runId, events: segment.trace, promotedCommentaryIds: [], active: open && !item.finishedAt,
             ...(open && item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
+            backend: turnBackend,
           })
         }
         for (const message of segment.messages) {
@@ -890,22 +909,35 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
         }
       }
       if (item.stoppedAt && segments.at(-1)!.messages.length) {
-        rows.push({ kind: 'trace', key: `${item.key}:stop`, seq: item.finishedSeq ?? item.seq, runId: item.runId, events: [], promotedCommentaryIds: [], active: false, stoppedAt: item.stoppedAt })
+        rows.push({ kind: 'trace', key: `${item.key}:stop`, seq: item.finishedSeq ?? item.seq, runId: item.runId, events: [], promotedCommentaryIds: [], active: false, stoppedAt: item.stoppedAt, backend: turnBackend })
       }
       if (mediaRow) rows.push(mediaRow)
       continue
     }
-    if (item.assistant.length) {
-      const assistantRow: MessageRow = {
-        kind: 'message',
-        key: `${item.key}:assistant`,
-        // Keep the row's identity anchor stable while streamed/final packets
-        // arrive. Its live-edge placement uses displaySeq separately below.
-        seq: item.assistant[0].seq,
-        role: 'assistant',
-        events: item.assistant,
-        files: [],
-      }
+    const traceActive = !item.finishedAt && item.assistant.length === 0
+    // Commentary is public assistant progress while a turn is active. Private
+    // reasoning stays in the trace, and commentary returns to the settled
+    // trace after completion unless it was promoted into durable output.
+    // A durable summary sits where its first streamed section appeared.
+    const traceEvents = [...omitTerminalClaudeFinalCommentary(
+      traceActive ? item.trace.filter(event => event.phase !== 'commentary') : item.trace,
+      item.assistant,
+    )].sort((left, right) => activityEventSequence(left) - activityEventSequence(right) || left.seq - right.seq)
+    const assistantRow: MessageRow | null = item.assistant.length ? {
+      kind: 'message',
+      key: `${item.key}:assistant`,
+      // Keep the row's identity anchor stable while streamed/final packets
+      // arrive. Its live-edge placement uses displaySeq separately below.
+      seq: item.assistant[0].seq,
+      role: 'assistant',
+      events: item.assistant,
+      files: [],
+    } : null
+    // Commentary promoted by a stop was the live progress below the turn's
+    // trace. It stays there, so the stop moves no row that was on screen.
+    const belowTrace = Boolean(item.stoppedAt) && traceHasContent(traceEvents)
+      && item.assistant.every(event => event.type === 'reasoning_summary')
+    if (assistantRow && !belowTrace) {
       rows.push(assistantRow)
       if (
         item.finishedAt
@@ -919,15 +951,6 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
         })
       }
     }
-    const traceActive = !item.finishedAt && item.assistant.length === 0
-    // Commentary is public assistant progress while a turn is active. Private
-    // reasoning stays in the trace, and commentary returns to the settled
-    // trace after completion unless it was promoted into durable output.
-    // A durable summary sits where its first streamed section appeared.
-    const traceEvents = [...omitTerminalClaudeFinalCommentary(
-      traceActive ? item.trace.filter(event => event.phase !== 'commentary') : item.trace,
-      item.assistant,
-    )].sort((left, right) => activityEventSequence(left) - activityEventSequence(right) || left.seq - right.seq)
     // A genuine stop is presented on the turn's trace, not as a separate row.
     if (item.stoppedAt || traceHasContent(traceEvents)) {
       rows.push({
@@ -939,8 +962,10 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[]): Timel
         runId: item.runId,
         active: traceActive,
         ...(item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
+        backend: turnBackend,
       })
     }
+    if (assistantRow && belowTrace) rows.push(assistantRow)
     if (traceActive && currentTurn?.key === item.key) {
       const progress = activeTraceProgressEvents({ active: true, events: item.trace })
       if (progress.length) {
@@ -1053,8 +1078,8 @@ function promoteInterruptedCommentary(turn: Turn): void {
 }
 
 /** Empty transport-only history must never replace a displayable live tail. */
-export function projectPresentableHistory(events: Event[], knownFiles: AgentFile[]): TimelineRow[] | null {
-  const rows = projectTimeline(events, knownFiles)
+export function projectPresentableHistory(events: Event[], knownFiles: AgentFile[], backend?: Backend | null): TimelineRow[] | null {
+  const rows = projectTimeline(events, knownFiles, backend)
   return rows.length ? rows : null
 }
 
@@ -1593,6 +1618,24 @@ export function isPublicCommentary(event: Event): boolean {
   return (event.type === 'reasoning_summary' || event.type === 'assistant_text')
     && event.phase === 'commentary'
     && Boolean(event.text?.trim())
+}
+
+/**
+ * A server from before 2026-11-28 stored each Cursor thought as commentary,
+ * and its chats keep those events. Since then a thought has no phase and the
+ * server puts `backend` on its own Cursor commentary (the provider-retry
+ * notice). So in a Cursor turn, commentary without `backend` is a thought:
+ * this returns it without the phase, and it stays in the trace. `backend` is
+ * the turn's; Codex and OpenCode write their public commentary without one.
+ */
+export function cursorThoughtEvent(event: Event, backend: Backend | null | undefined): Event {
+  if (backend !== 'cursor' || event.type !== 'reasoning_summary' || event.phase !== 'commentary' || event.backend) return event
+  let thought = cursorThoughtEvents.get(event)
+  if (!thought) {
+    thought = { ...event, phase: null }
+    cursorThoughtEvents.set(event, thought)
+  }
+  return thought
 }
 
 /** A completed summary keeps the place where its first live text appeared. */

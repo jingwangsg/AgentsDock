@@ -13,12 +13,14 @@ import { SheetCloseButton } from './ui'
 // Codex has no push when a background terminal exits, and a Claude task starts mid-turn without one; listed items, and a running Claude turn, are re-checked on this interval.
 const RECHECK_MS = 15_000
 
-/** Header chip for what keeps running for a chat outside its turn: Codex background terminals, or Claude's background shells (its agents have subagent rows). */
+/** Header chip for what keeps running for a chat outside its turn: Codex background terminals, or Claude's background agents and shells. Stop ends a Claude turn and leaves those running, so each is stopped here. */
 export function BackgroundActivityButton({ sessionId }: { sessionId: string }) {
   const colors = usePalette()
   const backend = useAppStore(state => state.sessions.find(session => session.id === sessionId)?.backend)
   const isClaude = backend === 'claude'
   const available = useAppStore(state => (backend === 'codex' || isClaude) && state.health?.capabilities?.background_activity_v1?.available === true)
+  // An older server lists a Claude chat's shells only and cannot stop one.
+  const claudeTasks = useAppStore(state => state.health?.capabilities?.background_activity_v1?.claude_tasks === true)
   const connected = useAppStore(state => state.connected)
   const profileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
@@ -62,7 +64,7 @@ export function BackgroundActivityButton({ sessionId }: { sessionId: string }) {
   ])
 
   if (!items.length) return null
-  const title = isClaude ? 'Background shells' : 'Background terminals'
+  const title = !isClaude ? 'Background terminals' : claudeTasks ? 'Background agents and shells' : 'Background shells'
   return <>
     <Pressable testID="background-activity" accessibilityRole="button" accessibilityLabel={`${title}: ${items.length} running`} onPress={() => setOpen(true)} hitSlop={6}
       style={[styles.chip, { backgroundColor: colors.raised }]}>
@@ -77,9 +79,8 @@ export function BackgroundActivityButton({ sessionId }: { sessionId: string }) {
         </View>
         <ScrollView contentContainerStyle={styles.list}>
           {items.map(item => <View key={item.id} style={[styles.item, { borderColor: colors.border }]}>
-            <Text selectable style={[styles.command, { color: colors.text }]} numberOfLines={3}>{item.command || item.id}</Text>
-            {/* The Claude SDK has no call that ends one task. */}
-            {!isClaude && <Pressable accessibilityRole="button" accessibilityLabel={`Stop ${item.command || item.id}`} disabled={stopping !== null} onPress={() => stop(item)} hitSlop={8}>
+            <Text selectable style={[styles.command, { color: colors.text }]} numberOfLines={3}>{item.kind === 'agent' && 'Agent · '}{item.command || item.id}</Text>
+            {(!isClaude || claudeTasks) && <Pressable accessibilityRole="button" accessibilityLabel={`Stop ${item.command || item.id}`} disabled={stopping !== null} onPress={() => stop(item)} hitSlop={8}>
               {stopping === item.id ? <ActivityIndicator size="small" color={colors.red} /> : <Text style={[styles.stop, { color: colors.red }]}>Stop</Text>}
             </Pressable>}
           </View>)}

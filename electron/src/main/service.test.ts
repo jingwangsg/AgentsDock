@@ -5356,6 +5356,53 @@ describe('subagent lifecycle hydration', () => {
     }
   })
 
+  it('reads a Cursor chat\'s sub-agent snapshot while its run is live and once more when the turn ends', async () => {
+    const session: Session = { id: 'chat', title: 'Chat', backend: 'cursor' }
+    const state = (activity: string, patch: Partial<Event> = {}): Event => ({
+      seq: 5, id: 'subagent:chat:run-1:call-a', session_id: session.id, run_id: 'run-1',
+      type: 'subagent_state', backend: 'cursor', ts: '2026-09-20T12:00:05Z',
+      subagent_id: 'call-a', subagent_tool_id: 'call-a', subagent_name: 'Scan the server',
+      subagent_status: 'running', subagent_activity: activity, ...patch
+    })
+    let children = [state('Starting Scan the server')]
+    let onEvent: (event: Event) => void = () => { throw new Error('Timeline stream did not start.') }
+    const client = fakeClient({
+      sessionPage: async () => ({ session, events: [], has_more: false, latest_seq: 5 }),
+      subagents: async () => ({ session_id: session.id, subagents: children, count: 1, active_count: 1, latest_seq: children[0].seq }),
+      stream: (_sessionId, _after, receiveEvent) => {
+        onEvent = receiveEvent
+        return vi.fn()
+      }
+    })
+    const { service, cache } = createProfileService({ 'http://a.test:7850': [client] })
+    Object.assign(service, { validatedGeneration: 1 })
+    await service.openTimeline(session.id, true)
+    await settleBackgroundWork()
+    expect(client.subagents).toHaveBeenCalledOnce()
+    expect(cache.snapshot('profile:a', session.id)?.events).toEqual(children)
+
+    vi.useFakeTimers()
+    try {
+      onEvent({ seq: 4, id: 'start', session_id: session.id, run_id: 'run-1', backend: 'cursor', type: 'turn_started', ts: '2026-09-20T12:00:04Z' })
+      // The sub-agent's next step is read from the CLI's transcript: no chat event, so the same seq.
+      children = [state('Read: server/routes.py')]
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(client.subagents).toHaveBeenCalledTimes(2)
+      const states = () => cache.snapshot('profile:a', session.id)?.events.filter(event => event.type === 'subagent_state')
+      expect(states()).toEqual(children)
+
+      children = [state('Subagent completed', { seq: 9, ts: '2026-09-20T12:00:09Z', subagent_status: 'completed', subagent_summary: 'Found two routes.' })]
+      onEvent({ seq: 10, id: 'finish', session_id: session.id, run_id: 'run-1', backend: 'cursor', type: 'turn_finished', ts: '2026-09-20T12:00:10Z' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(client.subagents).toHaveBeenCalledTimes(3)
+      expect(states()).toEqual(children)
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(client.subagents).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('deduplicates concurrent snapshot requests and tolerates an older server', async () => {
     const response = deferred<SubagentSnapshot>()
     const client = fakeClient({ subagents: async () => response.promise })

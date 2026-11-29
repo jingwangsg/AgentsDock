@@ -22,6 +22,11 @@ and model listing. A legacy installed binary is reported as incompatible and
 cannot shadow a later compatible candidate. The compatibility-probed absolute
 path is fenced into the admitted turn and reused for catalog/spawn.
 
+A probe command that times out or cannot be started is not a compatibility
+result. A ready result stays while the probed file is unchanged (inode, size,
+modification time). Otherwise the runtime is reported as not checked
+(`status = "unknown"`), turns are refused, and the next attempt probes again.
+
 No CLI is installed or upgraded automatically. Runtime diagnostics name the
 resolved executable in login/update actions while keeping the internal path
 out of public payloads.
@@ -56,7 +61,25 @@ Each turn launches the exact admitted executable in print mode with
 `--output-format stream-json`. The runner:
 
 - drains stderr concurrently with a bounded retained tail;
-- enforces startup, idle, absolute wall-clock, and post-terminal-exit limits;
+- enforces startup, idle, absolute wall-clock, and post-terminal-exit limits.
+  The idle limit (`AGENTSDOCK_CURSOR_IDLE_TIMEOUT_SECONDS`, 900 s without a
+  stream line) does not run while a tool call the CLI started is open: the CLI
+  prints nothing between a call's start line and its end line, for a sub-agent
+  (`task`), a shell command or an `await`. The absolute limit and Stop bound
+  such a call. The same holds while work that a call left in the background
+  still runs (a command started there or moved there at its timeout, a
+  sub-agent started there): the CLI stays alive and silent until that work
+  ends, also after the model has stopped calling tools. The call's result
+  names the work (`shellId` or `agentId`, with a `backgroundReason`), and the
+  CLI reports its end under the same id in a `task_notification` line or in
+  the result of an `await` call. A turn whose background command never ends
+  therefore stays open until Stop or the absolute limit.
+  A start that the idle limit ends is continued in the same turn:
+  the server starts the CLI again on the same conversation with the prompt
+  `go on` and adds a notice to the turn. After 3 continues in a row without a
+  tool call or text the turn fails, and its error says how often it was
+  continued. A start that ended with RESOURCE_EXHAUSTED is retried the same
+  way, after a wait, up to 8 times in a row;
 - treats unknown schema, approval requests, missing init/result events,
   logical `is_error`, nonzero exits, and timeout/stop conditions explicitly;
 - bounds assistant/reasoning/tool payloads and aggregate in-memory tool/text
@@ -79,9 +102,27 @@ stdin, and ensures descendant processes are reaped. The server also emits a
 bounded idle warning before enforcing the idle timeout, so a genuinely stalled
 CLI cannot leave a chat permanently busy.
 
+The CLI takes the state of its shells from an interactive login shell and runs
+every tool command and hook with it, so a start-up file that sets `HOME` or
+`PATH` would replace what the server passed. Every launch (turns, side
+questions, Canvas edit requests) therefore names a stand-in as `SHELL`
+(`cursor_agent_client.cursor_shell_environment`): it runs the shell the CLI
+would have run, start-up files included, then restores `HOME` and appends the
+server's `PATH` entries that the files left out. The stand-in is one file per
+kind of shell under `<state>/cursor-shell/`; no run owns or removes it. The
+CLI is launched unchanged when neither zsh nor bash is found, when `SHELL`
+names a shell that is no executable file here or is the stand-in itself, when
+the state directory's path contains the other shell's name, or when the file
+cannot be written or executed.
+
 The provider session identifier is bounded/validated before persistence or
-resume. It is stored when the CLI emits a valid initialization event, even if
-that turn later fails, so a retry can resume the provider-created session.
+resume. A chat is bound to it when a turn succeeds. A first turn that ends in
+another way (an error, a timeout, a CLI crash, Stop) binds the chat as well,
+once the CLI has saved a conversation for the chat's working directory: the
+next message resumes that conversation, with what the CLI had stored of the
+turn by then. The chat stays unbound when the CLI saved no conversation, for
+a scheduled standalone run, and when a retry within the turn begins another
+conversation.
 Instruction hashes and fork-memory consumption still wait for a successful
 terminal result. Later turns use `--resume`.
 

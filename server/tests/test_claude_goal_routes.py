@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from contextlib import suppress
 import json
 from pathlib import Path
 import re
@@ -23,7 +24,7 @@ from claude_sdk_client import ClaudeSDKSupervisorError
 
 def load_routes():
     names = {"refresh_claude_goal", "require_claude_goal_session", "mark_claude_goal_cleared",
-             "start_claude_goal_command", "put_claude_goal", "delete_claude_goal"}
+             "start_claude_goal_command", "force_send_goal_command", "put_claude_goal", "delete_claude_goal"}
     source = (Path(__file__).resolve().parents[1] / "agent_server.py")
     tree = ast.parse(source.read_text(), filename=str(source))
     selected = [node for node in tree.body
@@ -49,7 +50,11 @@ def load_routes():
         "CLAUDE_GOAL_PROJECTIONS": {}, "CLAUDE_GOAL_PATHS": {}, "CLAUDE_GOAL_LOCKS": {},
         "CLAUDE_GOAL_PENDING": {}, "ACTIVE": {}, "ACTIVE_LOCK": asyncio.Lock(),
         "CURRENT_TURNS": {}, "STEERING_WAIT_TASKS": {}, "SCHEDULED_JOB_STOP_HOLDS": set(),
+        "QUEUED_TURNS": {}, "QUEUE_START_TASKS": {}, "QUEUE_LOCK": asyncio.Lock(), "suppress": suppress,
+        "queue_promotion_owner_locked": lambda session_id: None,
         "run_queued_turn_now": AsyncMock(return_value={"ok": True}),
+        "stop_turn": AsyncMock(return_value={"ok": True}), "unqueue_turn": AsyncMock(),
+        "claude_live_background_task_count": lambda session_id: 0,
         "ensure_session_not_deleting": lambda session_id: None,
         "start_turn": AsyncMock(return_value={"run_id": "new-run"}),
     }
@@ -103,14 +108,126 @@ class ClaudeGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         self.ns["run_queued_turn_now"].assert_awaited_once_with("chat", "goal-row")
         self.assertEqual(self.ns["CLAUDE_GOAL_PENDING"]["chat"]["run_id"], "goal-run")
 
-    async def test_deferred_force_send_leaves_goal_queued_without_pending_state(self):
+    async def test_deferred_force_send_stops_the_starting_turn_unless_claude_runs_background_tasks(self):
         self.ns["ACTIVE"]["chat"] = {"transport": "agent-sdk", "run_id": "starting-run"}
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-row"}]
         self.ns["start_turn"].return_value = {"queued": True, "queued_id": "goal-row"}
         self.ns["run_queued_turn_now"].return_value = {"ok": False, "deferred": True, "queued_id": "goal-row"}
+        # The turn's CLI is still starting, so Force Send did not interrupt it and put the command back at the head
+        # of the queue: the turn is stopped without waiting for its CLI, with the queue left running, so the command
+        # runs next.
         response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
         self.assertEqual(response.status_code, 200, response.text)
         self.ns["run_queued_turn_now"].assert_awaited_once_with("chat", "goal-row")
+        self.ns["stop_turn"].assert_awaited_once_with(
+            "chat", expected_run_id="starting-run", require_provider_turn_ready=False,
+            cascade_claude_subagents=False, pause_queued_turns_on_stop=False)
+        # The command has not started yet, so the request binds no run as the goal's pending one.
         self.assertEqual(self.ns["CLAUDE_GOAL_PENDING"], {})
+        # A turn the queue started while Force Send ran is not stopped: the stop names the run seen before it.
+        self.ns["stop_turn"].reset_mock()
+
+        async def deferred_after_the_turn_changed(session_id, queued_id):
+            self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "earlier-run"}
+            return {"ok": False, "deferred": True, "queued_id": queued_id}
+        self.ns["run_queued_turn_now"].side_effect = deferred_after_the_turn_changed
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.ns["stop_turn"].await_args.kwargs["expected_run_id"], "starting-run")
+        self.ns["run_queued_turn_now"].side_effect = None
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
+        # Background agents or shells keep the turn running, as Force Send keeps it: the command waits for the turn.
+        self.ns["stop_turn"].reset_mock()
+        self.ns["claude_live_background_task_count"] = lambda session_id: 2
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.ns["stop_turn"].assert_not_awaited()
+        self.ns["unqueue_turn"].assert_not_awaited()
+
+    async def test_a_deferred_goal_that_is_not_next_in_the_queue_leaves_the_turn_running(self):
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
+        self.ns["start_turn"].return_value = {"queued": True, "queued_id": "goal-row"}
+        self.ns["run_queued_turn_now"].return_value = {"ok": False, "deferred": True, "queued_id": "goal-row"}
+        # A stop would start the earlier message or nothing (a paused row): the command keeps its place.
+        for queue in ([{"queued_id": "earlier"}, {"queued_id": "goal-row"}],
+                      [{"queued_id": "goal-row", "_paused_after_stop": True}]):
+            self.ns["QUEUED_TURNS"]["chat"] = queue
+            response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+            self.assertEqual(response.status_code, 200, response.text)
+        # So would a stop while the queue is starting an earlier message it already took from the queue.
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-row"}]
+        self.ns["queue_promotion_owner_locked"] = lambda session_id: {"queued_id": "earlier"}
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.ns["queue_promotion_owner_locked"] = lambda session_id: None
+        # A turn admitted without a run yet cannot be stopped by its run.
+        self.ns["CURRENT_TURNS"]["chat"] = {}
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-row"}]
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.ns["stop_turn"].assert_not_awaited()
+        self.ns["unqueue_turn"].assert_not_awaited()
+
+    async def test_a_request_cancelled_during_the_stop_leaves_the_command_queued_and_the_stop_finishes(self):
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-row"}]
+        self.ns["run_queued_turn_now"].return_value = {"ok": False, "deferred": True, "queued_id": "goal-row"}
+        stopping, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def slow_stop(session_id, **kwargs):
+            stopping.set()
+            await release.wait()
+            stopped.set()
+        self.ns["stop_turn"].side_effect = slow_stop
+        request = asyncio.create_task(self.ns["force_send_goal_command"]("chat", "goal-row"))
+        await stopping.wait()
+        request.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+        # The turn ends as stopped, so the command stays queued to run next.
+        release.set()
+        await asyncio.wait_for(stopped.wait(), 5)
+        self.ns["unqueue_turn"].assert_not_awaited()
+        # Cancelled before the stop began, the command was not sent and leaves the queue.
+        async with self.ns["QUEUE_LOCK"]:
+            request = asyncio.create_task(self.ns["force_send_goal_command"]("chat", "goal-row"))
+            await asyncio.sleep(0.05)
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+        self.ns["unqueue_turn"].assert_awaited_once_with("chat", "goal-row")
+
+    async def test_a_goal_the_queue_started_first_binds_its_run_and_an_unsent_one_leaves_the_queue(self):
+        self.ns["start_turn"].return_value = {"queued": True, "queued_id": "goal-row"}
+        # The running turn ended first, and the queue started the command itself.
+        self.ns["run_queued_turn_now"].side_effect = HTTPException(404, "queued turn not found")
+        self.ns["ACTIVE"]["chat"] = {"transport": "agent-sdk", "run_id": "goal-run"}
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "goal-run", "queued_id": "goal-row"}
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.ns["CLAUDE_GOAL_PENDING"]["chat"]["run_id"], "goal-run")
+        self.ns["unqueue_turn"].assert_not_awaited()
+        # A command Force Send could not send leaves the queue, so it does not run later unasked.
+        self.ns["CLAUDE_GOAL_PENDING"].clear()
+        self.ns["ACTIVE"]["chat"] = {"transport": "agent-sdk", "run_id": "working-run"}
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "working-run"}
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-row"}]
+        self.ns["run_queued_turn_now"].side_effect = HTTPException(409, "Another Force Send is already being applied")
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.ns["unqueue_turn"].assert_awaited_once_with("chat", "goal-row")
+        self.assertEqual(self.ns["CLAUDE_GOAL_PENDING"], {})
+        # So does a command whose 404 came from a queue start that was then cancelled.
+        self.ns["unqueue_turn"].reset_mock()
+        cancelled_start = asyncio.create_task(asyncio.sleep(60))
+        cancelled_start.cancel()
+        self.ns["QUEUE_START_TASKS"]["chat"] = cancelled_start
+        self.ns["run_queued_turn_now"].side_effect = HTTPException(404, "queued turn not found")
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 404, response.text)
+        self.ns["unqueue_turn"].assert_awaited_once_with("chat", "goal-row")
 
     async def test_unavailable_goal_command_and_busy_start_leave_no_pending_goal(self):
         self.ns["discover_session_provider_commands"].return_value = (

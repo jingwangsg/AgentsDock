@@ -1167,6 +1167,11 @@ CURSOR_IDLE_TIMEOUT_SECONDS = max(
     float(agentsdock_setting("CURSOR_IDLE_TIMEOUT_SECONDS", "900")),
 )
 CURSOR_IDLE_WARN_SECONDS = min(300.0, CURSOR_IDLE_TIMEOUT_SECONDS / 2)
+# A Cursor start that the idle limit ended is continued in the same turn (run_cursor_process), at once: it has
+# already been silent for the whole limit. At most this many in a row without progress, then the turn fails.
+# Each costs the limit, so 3 allow an hour of silence in all (4 x 900 s); the 8 that
+# CURSOR_PROVIDER_RETRY_WAITS_SECONDS allows a busy provider would allow 2 h 15 min.
+CURSOR_IDLE_CONTINUE_LIMIT = 3
 CURSOR_POST_TERMINAL_EXIT_SECONDS = max(
     0.1,
     float(agentsdock_setting("CURSOR_POST_TERMINAL_EXIT_SECONDS", "30")),
@@ -2117,6 +2122,9 @@ CURSOR_PROVIDER_RETRY_WAITS_SECONDS = (30, 60, 120, 240, 300, 300, 300, 300)
 # user message in a new turn after the failed one. That is not used here: the request was for a wait and for
 # the turn not to end.
 CURSOR_PROVIDER_RETRY_PROMPT = "go on"
+# The output recorded for a tool call that was open when its turn was stopped. The subagent snapshot reads it
+# to tell a stopped `task` call from a failed one.
+CURSOR_TOOL_STOPPED_OUTPUT = "Cursor tool stopped before completion."
 
 MAX_PROVIDER_RUNTIME_CONTEXT_CHARS = 32 * 1024
 MAX_PROVIDER_RUNTIME_CONTEXT_BYTES = 32 * 1024
@@ -5849,6 +5857,9 @@ FORK_INTERNAL_RUN_LOCKS: dict[str, threading.Lock] = {}
 CLAUDE_SUBAGENT_FOLD_CACHE_MAX = 128
 CLAUDE_SUBAGENT_FOLD_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 CLAUDE_SUBAGENT_FOLD_LOCKS: dict[str, threading.Lock] = {}
+CURSOR_SUBAGENT_FOLD_CACHE_MAX = 128
+CURSOR_SUBAGENT_FOLD_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+CURSOR_SUBAGENT_FOLD_LOCKS: dict[str, threading.Lock] = {}
 VISIBLE_COUNT_CACHE_MAX = 128
 VISIBLE_COUNT_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 VISIBLE_COUNT_LOCKS: dict[str, threading.Lock] = {}
@@ -6390,6 +6401,8 @@ async def forget_event_seq(
     FORK_INTERNAL_RUN_LOCKS.pop(session_id, None)
     CLAUDE_SUBAGENT_FOLD_CACHE.pop(session_id, None)
     CLAUDE_SUBAGENT_FOLD_LOCKS.pop(session_id, None)
+    CURSOR_SUBAGENT_FOLD_CACHE.pop(session_id, None)
+    CURSOR_SUBAGENT_FOLD_LOCKS.pop(session_id, None)
     VISIBLE_COUNT_CACHE.pop(session_id, None)
     VISIBLE_COUNT_LOCKS.pop(session_id, None)
 
@@ -25552,8 +25565,9 @@ async def _run_queued_turn_now_once(
             else 0
         )
         if live_background_tasks:
-            # Interrupting would kill the agents and shells the process still
-            # tracks; the message waits for the turn instead (Stop ends them).
+            # The message waits for the turn instead: an interrupt the process
+            # does not answer in time retires it (hard_terminalize_on_timeout),
+            # and the agents and shells it still tracks with it.
             logger.info(
                 "Claude Force Send left the turn running: %d live background task(s) "
                 "session=%s queued_id=%s",
@@ -25600,7 +25614,7 @@ async def _run_queued_turn_now_once(
                     f"Claude is still running {live_background_tasks} background "
                     "task(s) (agents or shells) in this chat. Send now did not "
                     "interrupt them; this message stays queued until the turn "
-                    "ends. Press Stop to end them."
+                    "ends."
                 )
             elif stop_result.get("run_already_released"):
                 message = (
@@ -26560,7 +26574,14 @@ async def _start_next_queued_turn_locked(
         if e.status_code in (409, 503):
             already_notified = bool(item.get("_turn_deferred_notified"))
             item["_turn_deferred_notified"] = True
-            deferred_detail = str(e.detail or "")
+            detail = e.detail
+            if isinstance(detail, dict):
+                # runtime_unavailable and Force Send conflicts carry their
+                # sentence in "message"; the timeline shows this text as is.
+                detail = " ".join(
+                    str(part) for part in (detail.get("message"), detail.get("action")) if part
+                ) or concise_error_message(detail)
+            deferred_detail = str(detail or "")
             item["_last_deferred_detail"] = deferred_detail
             # Pure wait states (capacity, memory, goals or maintenance in
             # progress) are not admission failures of this row.
@@ -26574,7 +26595,7 @@ async def _start_next_queued_turn_locked(
             if not already_notified:
                 await append_event(session_id, "turn_deferred", {
                     "queued_id": item.get("queued_id"),
-                    "message": f"Queued turn deferred: {e.detail}",
+                    "message": f"Queued turn deferred: {deferred_detail}",
                 })
             schedule_queued_turn_retry(session_id)
             return
@@ -27892,6 +27913,8 @@ def truncate_session_events_sync(
         "max_seq_before": 0,
         "removed_run_ids": [],
         "removed_event_ids": [],
+        # What the rewrite itself removed: a peer's receipt can be appended up to the moment it starts.
+        "removed_mail_rows": [],
         "latest_event": None,
         "latest_agent_event": None,
         "bytes_before": 0,
@@ -27936,6 +27959,8 @@ def truncate_session_events_sync(
                             removed_run_ids.add(str(event["run_id"]))
                         if str(event.get("id") or ""):
                             summary["removed_event_ids"].append(str(event["id"]))
+                        if is_chat_mailbox_row(event):
+                            summary["removed_mail_rows"].append(event)
                         continue
                     event_type = str(event.get("type") or "")
                     summary["latest_event"] = {"seq": seq, "ts": event.get("ts"), "type": event_type}
@@ -33187,6 +33212,9 @@ def build_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str, Any]:
         for state in claude.get("subagents") or []:
             key = f"{str(state.get('backend') or BACKEND_CLAUDE)}:{state.get('subagent_id')}"
             merged[key] = dict(state)
+    if str(session.get("backend") or "") == BACKEND_CURSOR:
+        for state in build_cursor_subagent_snapshot(session_id, SUBAGENT_SNAPSHOT_STATE_LIMIT)["subagents"]:
+            merged[f"{BACKEND_CURSOR}:{state['subagent_id']}"] = state
     with CODEX_SUBAGENT_INDEX_LOCK:
         codex_states = [dict(state) for state in CODEX_SUBAGENT_STATE.values()]
     for state in codex_states:
@@ -33850,12 +33878,14 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                         event.get("tasks"), run_id=run_id,
                         provider_session_id=event.get("provider_session_id"),
                     ):
+                        _, previous = find(run_id, receipt["task_id"], receipt.get("tool_use_id", ""))
                         # A background shell is not a subagent: the chat header's
                         # background-activity chip lists it, as its task frames
-                        # are skipped below.
-                        if receipt["task_type"] == "local_bash":
+                        # are skipped below. A run that adopts a shell an earlier
+                        # run started sees only its end, with no task type; an
+                        # agent in that position already has its state.
+                        if receipt["task_type"] == "local_bash" or (previous is None and receipt["task_type"] == "unknown"):
                             continue
-                        _, previous = find(run_id, receipt["task_id"], receipt.get("tool_use_id", ""))
                         state = ensure(
                             event, task_id=receipt["task_id"],
                             tool_id=receipt.get("tool_use_id", ""),
@@ -34131,6 +34161,238 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
         "active_count": sum(state["status"] in active_statuses for state in retained),
         "latest_seq": latest_seq,
     }
+
+
+def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str, Any]:
+    """Fold a Cursor chat's `task` tool calls into the snapshot shape of build_claude_subagent_snapshot.
+
+    The CLI's stream names a sub-agent when its `task` call starts and when it returns, and nothing in between
+    (verified with 2026.11.22). Its steps are read from the transcript the CLI keeps for it: one log entry per
+    finished tool call, as the tool's name with its description, path or pattern, and the sub-agent's final
+    message as the summary. Prompts, commands, tool output and the sub-agent's other text are not copied.
+    """
+    with CURSOR_SUBAGENT_FOLD_LOCKS.setdefault(session_id, threading.Lock()):
+        limit = max(1, min(int(limit or 64), SUBAGENT_SNAPSHOT_STATE_LIMIT))
+        try:
+            source = events_path(session_id).open("rb")
+        except OSError:
+            source = None
+        # Resume the fold where the last one stopped, re-reading only what was appended.
+        cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
+        if cached is None or source is None or not transcript_offset_is_current(source, cached):
+            cached = {"states": OrderedDict(), "run_cwds": {}, "stores": {}, "latest_seq": 0, "offset": 0}
+        states: OrderedDict[str, dict[str, Any]] = cached["states"]
+        # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
+        run_cwds: dict[str, str] = cached["run_cwds"]
+        latest_seq: int = cached["latest_seq"]
+        offset: int = cached["offset"]
+
+        def end(state: dict[str, Any], event: dict[str, Any], status: str, note: str) -> None:
+            state.update(status=status, end_note=note, updated_at=str(event.get("ts") or state["updated_at"]),
+                         seq=max(int(state["seq"]), int(event.get("seq") or 0)))
+
+        if source is not None:
+            with source:
+                source.seek(offset)
+                for raw_line in source:
+                    line = raw_line.decode("utf-8", "ignore")
+                    try:
+                        event = json.loads(line) if line.strip() else None
+                    except Exception:
+                        if not raw_line.endswith(b"\n"):
+                            # A row still being written; fold it once it is complete.
+                            break
+                        event = None
+                    offset += len(raw_line)
+                    if event is None:
+                        continue
+                    latest_seq = max(latest_seq, int(event.get("seq") or 0))
+                    event_type = str(event.get("type") or "")
+                    run_id = str(event.get("run_id") or "")
+
+                    if event_type == "process_started" and event.get("backend") == BACKEND_CURSOR:
+                        run_cwds[run_id] = str(event.get("cwd") or "")
+                    elif event_type == "tool_started" and run_id in run_cwds:
+                        tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
+                        # load-bearing: a run's log can hold a call's start more than once (the CLI repeats it
+                        # after a reconnect, and each CLI start of a retried turn records it again). The call's
+                        # state, which may have ended already, stays as it is.
+                        if tool.get("name") != "task" or f"{run_id}\x00{tool.get('id')}" in states:
+                            continue
+                        tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+                        name = compact_subagent_text(tool_input.get("description")) or "Cursor subagent"
+                        states[f"{run_id}\x00{tool.get('id')}"] = {
+                            "call_id": str(tool.get("id") or ""), "run_id": run_id, "name": name, "kind": "agent",
+                            "status": "running", "background": False, "end_note": "", "summary": "",
+                            "started_at": str(event.get("ts") or ""), "updated_at": str(event.get("ts") or ""),
+                            "seq": int(event.get("seq") or 0),
+                            "log": [{"ts": str(event.get("ts") or ""), "text": f"Starting {name}"}],
+                            "cwd": run_cwds[run_id],
+                            "resume": str(tool_input.get("resume") or ""),
+                            "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False,
+                        }
+                        while len(states) > SUBAGENT_SNAPSHOT_STATE_LIMIT:
+                            states.pop(next(
+                                (key for key, state in states.items() if state["status"] != "running"),
+                                next(iter(states)),
+                            ))
+                    elif event_type == "tool_finished":
+                        state = states.get(f"{run_id}\x00{event.get('tool_id')}")
+                        exit_code = event.get("exit_code")
+                        # No exit code: the CLI reported an intermediate status of a call that is still open.
+                        if state is None or state["status"] != "running" or exit_code is None:
+                            continue
+                        try:
+                            receipt = json.loads(str(event.get("output") or ""))
+                        except ValueError:
+                            receipt = None
+                        # As normalize_cursor_stream_event reads it: a call that left its work running names the
+                        # reason, and `isBackground` alone is false for work moved to the background later.
+                        reason = receipt.get("backgroundReason") if isinstance(receipt, dict) else None
+                        if exit_code == 0 and isinstance(receipt, dict) and (
+                            receipt.get("isBackground") is True
+                            or (isinstance(reason, str) and bool(reason) and not reason.endswith("_UNSPECIFIED"))
+                        ):
+                            # A sub-agent started with run_in_background: the call returns at once, and the CLI
+                            # keeps the turn open until the sub-agent has ended.
+                            state["background"] = True
+                            state["seq"] = max(int(state["seq"]), int(event.get("seq") or 0))
+                        elif exit_code == 0:
+                            end(state, event, "completed", "Subagent completed")
+                        elif event.get("output") == CURSOR_TOOL_STOPPED_OUTPUT:
+                            end(state, event, "stopped", "Parent turn stopped")
+                        else:
+                            end(state, event, "failed", "Subagent failed")
+                    elif event_type in {"turn_finished", "turn_stopped", "error"}:
+                        # A sub-agent runs inside the turn's CLI process, so none outlives the turn.
+                        if event_type == "turn_stopped" or event.get("stopped") is True:
+                            status, note = "stopped", "Parent turn stopped"
+                        elif event_type == "error" or event.get("exit_code") not in (None, 0):
+                            status, note = "failed", "Parent turn ended with an error"
+                        else:
+                            status, note = "completed", "Parent turn completed"
+                        for state in states.values():
+                            if state["run_id"] == run_id and state["status"] == "running":
+                                end(state, event, status, note)
+                        if event_type != "error":
+                            run_cwds.pop(run_id, None)
+                CURSOR_SUBAGENT_FOLD_CACHE[session_id] = {
+                    **transcript_fingerprint(source, offset), "offset": offset, "states": states,
+                    "run_cwds": run_cwds, "stores": cached["stores"], "latest_seq": latest_seq,
+                }
+            CURSOR_SUBAGENT_FOLD_CACHE.move_to_end(session_id)
+            while len(CURSOR_SUBAGENT_FOLD_CACHE) > CURSOR_SUBAGENT_FOLD_CACHE_MAX:
+                stale_session_id, _ = CURSOR_SUBAGENT_FOLD_CACHE.popitem(last=False)
+                CURSOR_SUBAGENT_FOLD_LOCKS.pop(stale_session_id, None)
+
+        retained = sorted(states.values(), key=lambda state: (state["status"] != "running", -int(state["seq"])))
+        selected = retained[:limit]
+        # The sub-agent stores of each working directory, listed at most once per snapshot.
+        stores: dict[str, dict[str, tuple[dict[str, Any], Path]]] = {}
+        for state in selected:
+            if state["transcript_read"]:
+                continue
+            # A sub-agent that had ended before this read is read once more, for the rows written since the last
+            # one. A store that is not there yet, or a read that fails, is tried again at the next snapshot.
+            ended = state["status"] != "running"
+            if state["transcript"] is None:
+                if state["cwd"] not in stores:
+                    stores[state["cwd"]] = cursor_history.subagent_transcripts(state["cwd"], cached["stores"])
+                # A call that resumes a sub-agent names it; any other call's sub-agent is found by the call.
+                found = stores[state["cwd"]].get(state["resume"] or state["call_id"])
+                if found is None:
+                    continue
+                store, state["transcript"] = found
+                state["agent_id"] = str(store["id"])
+                state["kind"] = compact_subagent_text(store.get("type_name")) or state["kind"]
+            try:
+                with state["transcript"].open("rb") as rows:
+                    # The rows carry no time: each is given the time the transcript was last written before this read.
+                    written_at = iso_from_timestamp(os.fstat(rows.fileno()).st_mtime)
+                    rows.seek(state["transcript_offset"])
+                    # One row at a time: a long sub-agent's transcript is tens of megabytes.
+                    for raw_row in rows:
+                        if not raw_row.endswith(b"\n"):
+                            break
+                        state["transcript_offset"] += len(raw_row)
+                        try:
+                            row = json.loads(raw_row)
+                        except ValueError:
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
+                            # A background sub-agent's `task` call returned when it started, so its end is read
+                            # here. A resumed one is left to the turn's end: its transcript also holds the ends
+                            # of its earlier runs.
+                            succeeded = row.get("status") == "success"
+                            state.update(status="completed" if succeeded else "failed", updated_at=written_at,
+                                         end_note="Subagent completed" if succeeded else "Subagent failed")
+                        message = row.get("message") if isinstance(row.get("message"), dict) else {}
+                        blocks = [
+                            block for block in (message.get("content") if isinstance(message.get("content"), list) else [])
+                            if isinstance(block, dict)
+                        ] if row.get("role") == "assistant" else []
+                        steps = []
+                        for block in blocks:
+                            if block.get("type") != "tool_use":
+                                continue
+                            tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                            target = next((
+                                value for key in ("description", "pattern", "glob_pattern", "path", "toolName")
+                                if isinstance(value := tool_input.get(key), str) and value.strip()
+                            ), "")
+                            tool_name = compact_subagent_text(block.get("name")) or "tool"
+                            steps.append(compact_subagent_text(
+                                f"{tool_name}: {target.removeprefix(os.path.join(state['cwd'], ''))}" if target else f"Using {tool_name}"
+                            ))
+                        answer = compact_subagent_text(
+                            "".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text")
+                        )
+                        if answer and not steps:
+                            # A message without a tool call ends the sub-agent's turn: its answer to the parent.
+                            state["summary"] = answer
+                        for text in steps:
+                            if state["log"][-1]["text"] != text:
+                                state["log"].append({"ts": written_at, "text": text})
+                                del state["log"][:-SUBAGENT_SNAPSHOT_LOG_LIMIT]
+                                if state["status"] == "running":
+                                    state["updated_at"] = written_at
+            except OSError:
+                continue
+            # load-bearing: only a read that began after the sub-agent's end and reached the transcript's end
+            # closes it. Set before the read, a store the CLI had not written yet, or one failed read, left the
+            # steps and the answer unread for as long as the fold stayed cached.
+            state["transcript_read"] = ended
+        projected = [{
+            "seq": int(state["seq"]),
+            "id": f"subagent:{session_id}:{state['run_id']}:{state['call_id']}",
+            "session_id": session_id,
+            "run_id": state["run_id"],
+            "backend": BACKEND_CURSOR,
+            "type": "subagent_state",
+            "ts": state["updated_at"],
+            "subagent_id": state["call_id"],
+            "subagent_tool_id": state["call_id"],
+            "subagent_name": state["name"],
+            "subagent_kind": state["kind"],
+            "subagent_status": state["status"],
+            "subagent_activity": state["end_note"] or state["log"][-1]["text"],
+            "subagent_summary": state["summary"] or None,
+            "subagent_started_at": state["started_at"],
+            "subagent_provider_ref": state["agent_id"] or None,
+            # The end of the sub-agent is the last entry, after the steps read from its transcript.
+            "subagent_log": [
+                *state["log"], *([{"ts": state["updated_at"], "text": state["end_note"]}] if state["end_note"] else []),
+            ][-SUBAGENT_SNAPSHOT_LOG_LIMIT:],
+        } for state in selected]
+        return {
+            "session_id": session_id,
+            "subagents": projected,
+            "count": len(retained),
+            "active_count": sum(state["status"] == "running" for state in retained),
+            "latest_seq": latest_seq,
+        }
 
 
 TIMELINE_INDEX_HIDDEN_TYPES = {
@@ -37363,6 +37625,7 @@ def collect_semantic_timeline_events(
     page_repairs: list[dict[str, Any]] = []
     native_steer_retired_keys: set[str] = set()
     stopped_turn_keys: set[str] = set()
+    answered_turn_keys: set[str] = set()
     current_turn_by_run: dict[str, str] = {}
     current_job_timeline_group_by_run: dict[str, str] = {}
     current_job_attempt_by_run: dict[str, str] = {}
@@ -37573,6 +37836,13 @@ def collect_semantic_timeline_events(
                     key = f"turn:{run_key}"
                     if is_native_steer_event(event) or key in seen_user_turn_keys:
                         key = f"turn:{run_key}:start-{seq}"
+                    if is_native_steer_event(event):
+                        # The message ends the run's current part without a stop. The apps keep that part's
+                        # commentary laid out unless the part answered (it then folds, like a completed turn),
+                        # so a reload needs it as display content, as after a native steer transition.
+                        ended_key = current_turn_by_run.get(run_id)
+                        if ended_key and ended_key not in answered_turn_keys:
+                            native_steer_retired_keys.add(ended_key)
                     seen_user_turn_keys.add(key)
                     active_turn_key = key
                     if run_id:
@@ -37589,6 +37859,10 @@ def collect_semantic_timeline_events(
                         key = f"turn:{run_id}"
                     if event_type in {"assistant_text", "turn_finished"}:
                         key = key or f"turn:seq-{seq}"
+                        if event.get("phase") != "commentary" and str(
+                            event.get("result_text" if event_type == "turn_finished" else "text") or ""
+                        ).strip():
+                            answered_turn_keys.add(key)
                         if event_type == "turn_finished":
                             if active_turn_key == key:
                                 active_turn_key = None
@@ -41161,6 +41435,28 @@ def cross_chat_lifecycle_fields(record: dict[str, Any], status: str, *, session_
     }
 
 
+# The row a mailbox message's card begins with; its receipts (read, cancelled, deleted, failed) update that card.
+CHAT_MAILBOX_CARD_EVENT_TYPES = frozenset({
+    "chat_conversation_message_registered",
+    "chat_conversation_message_received",
+    "chat_conversation_message_mailbox_migrated",
+})
+
+
+def is_chat_mailbox_row(event: dict[str, Any]) -> bool:
+    """A timeline row of passive agent mail: written from the mailbox ledger, which never reads it back."""
+    return event.get("delivery_mode") == "mailbox" and str(event.get("type") or "").startswith("chat_conversation_message_")
+
+
+def mail_card_rewound(session_id: str, envelope_id: str) -> bool:
+    """Whether a rewind removed this mailbox message's card from the chat's timeline (see rewind_session).
+
+    The message then gets no later row there. Each row carries the whole message, so the apps and the
+    timeline index would show a receipt alone as a card of its own, after turns that never sent or received it.
+    """
+    return envelope_id in ((STORE.sessions.get(session_id) or {}).get("rewound_mail_ids") or ())
+
+
 async def append_cross_chat_lifecycle(
     record: dict[str, Any],
     event_type: str,
@@ -41189,6 +41485,7 @@ async def append_cross_chat_lifecycle(
                 not session_id
                 or session_id not in STORE.sessions
                 or session_id in DELETED_SESSION_TOMBSTONES
+                or mail_card_rewound(session_id, envelope_id)
                 or await cross_chat_event_exists_async(
                     session_id,
                     envelope_id,
@@ -41232,7 +41529,7 @@ async def append_cross_chat_event_once(
     envelope_id = str(record["id"])
     event_type = cross_chat_message_event_type(record, event_type)
     async with cross_chat_lifecycle_lock(envelope_id):
-        if await cross_chat_event_exists_async(
+        if mail_card_rewound(session_id, envelope_id) or await cross_chat_event_exists_async(
             session_id,
             envelope_id,
             event_type,
@@ -55367,9 +55664,12 @@ async def evict_failed_idle_claude_context_sample(
     provider response. Remove only the manager instance that issued this
     sample. The caller owns the session lifecycle lock, so this helper must
     never leave a late eviction task that could race a replacement turn.
+    A process that still runs background agents or shells is kept: retiring
+    it would end them, and its actor is free again once the SDK's own
+    control-request timeout ends the sample.
     """
 
-    if globals().get("CLAUDE_SDK_MANAGER") is not manager:
+    if globals().get("CLAUDE_SDK_MANAGER") is not manager or claude_live_background_task_count(session_id):
         return
     evict = getattr(manager, "evict", None)
     if not callable(evict):
@@ -55524,10 +55824,14 @@ async def refresh_idle_claude_context_usage(session_id: str) -> bool:
                     None if completed.cancelled() else completed.exception()
                 )
             )
+            kept = claude_live_background_task_count(session_id)
             await evict_failed_idle_claude_context_sample(session_id, manager)
             raise HTTPException(
                 status_code=504,
-                detail="Claude context sampling timed out; the idle SDK client was reset",
+                detail="Claude context sampling timed out; " + (
+                    "the SDK client still runs background tasks and was kept" if kept
+                    else "the idle SDK client was reset"
+                ),
             )
         if sample_task.cancelled():
             await evict_failed_idle_claude_context_sample(session_id, manager)
@@ -55785,7 +56089,9 @@ async def sample_claude_context_usage(
             )
         )
         evict = getattr(manager, "evict", None)
-        if callable(evict):
+        # A run released for a queued message leaves its agents and shells on
+        # the process; retiring it for a slow sample would end them.
+        if callable(evict) and not claude_live_background_task_count(session_id):
             eviction_task = asyncio.create_task(
                 evict(session_id, force=True)
             )
@@ -58552,6 +58858,7 @@ async def claude_sdk_manager() -> ClaudeSDKSupervisorManager:
                 control_timeout_seconds=CLAUDE_MCP_CONTROL_TIMEOUT_SECONDS,
                 usage_observer=observe_claude_provider_usage,
                 awaiting_observer=release_waiting_claude_run,
+                unowned_task_observer=record_unowned_claude_task_end,
             )
             CLAUDE_SDK_MANAGER = manager
         return manager
@@ -58685,12 +58992,54 @@ async def release_waiting_claude_run(session_id: str, run_id: str | None = None)
     return released
 
 
+async def record_unowned_claude_task_end(session_id: str, message: Any) -> None:
+    """Record that a Claude background agent ended while no run was open.
+
+    A run's consumer records task frames as raw events, which the subagent
+    snapshot folds. An agent that outlives a stopped or released run can end
+    with no consumer; its row would then show it running for good. The event
+    names the run the agent started in, under which clients list it.
+    """
+
+    raw = claude_sdk_subagent_lifecycle_raw(message)
+    if raw is None:
+        return
+    history_revision = (STORE.sessions.get(session_id) or {}).get("history_revision")
+    # The supervisor reports each frame from a task of its own. The lifecycle
+    # lock keeps two frames of one task in order and this append apart from a
+    # rewind or deletion of the chat.
+    async with session_lifecycle_lock(session_id):
+        session = STORE.sessions.get(session_id)
+        if (
+            session is None
+            or session_id in DELETING_SESSIONS
+            or session_id in DELETED_SESSION_TOMBSTONES
+            # A rewind removed the turn that started this task; its rows must
+            # not return after the tombstone.
+            or session.get("history_revision") != history_revision
+        ):
+            return
+        snapshot = await asyncio.to_thread(build_claude_subagent_snapshot, session_id, SUBAGENT_SNAPSHOT_STATE_LIMIT)
+        owner_run_id = next((
+            str(state.get("run_id") or "") for state in snapshot["subagents"]
+            if state.get("subagent_id") == raw["task_id"]
+        ), None)
+        # None: a shell or workflow, which has no row.
+        if owner_run_id is not None:
+            await append_event(session_id, "raw_event", {
+                "run_id": owner_run_id,
+                "backend": BACKEND_CLAUDE,
+                "raw": json.dumps(raw, separators=(",", ":")),
+            })
+
+
 def claude_live_background_task_count(session_id: str) -> int:
     """Agents and shells the chat's Claude process still tracks.
 
-    Interrupting or disconnecting that process ends them. Paths a message or
-    housekeeping can trigger check this and leave the process alone; only an
-    explicit Stop, Delete, Rewind or Reload may end them.
+    Disconnecting that process ends them. Stop, and paths a message or
+    housekeeping can trigger, leave the process alone; only an explicit
+    Delete, Rewind or Reload may end them, and post_background_activity_stop
+    ends one.
     """
 
     manager = CLAUDE_SDK_MANAGER
@@ -58786,13 +59135,14 @@ async def stop_idle_claude_background_subagents(
     *,
     emit_event: bool,
 ) -> dict[str, Any]:
-    """Retire one idle Claude supervisor when its children remain active.
+    """Fence a stopped Claude chat's children that its process no longer tracks.
 
-    A chat-scoped SDK process may legitimately stay connected after its parent
-    ResultMessage. Explicit Stop is stronger: if the durable snapshot still
-    has live background children, retire only this chat's supervisor and add
-    a durable fence so those historical child states cannot block a later
-    managed update.
+    A chat-scoped SDK process stays connected after its parent ResultMessage,
+    and Stop ends a turn, not the agents and shells that process still runs
+    (Claude Code's Esc; each has its own stop). Children the durable snapshot
+    still shows as active while the process tracks none are historical: retire
+    only this chat's supervisor and add a durable fence so those states cannot
+    block a later managed update.
     """
 
     result = empty_subagent_stop_result()
@@ -58811,6 +59161,8 @@ async def stop_idle_claude_background_subagents(
             result["errors"].append(concise_error_message(exc))
             result["fence_committed"] = False
             return result
+    if loaded and claude_live_background_task_count(session_id):
+        return result
     try:
         snapshot = await asyncio.to_thread(
             build_claude_subagent_snapshot,
@@ -60987,6 +61339,68 @@ OPENCODE_REQUIRED_CLI_FLAGS = (
 )
 OPENCODE_SUPPORTED_CLI_VERSION = "1.18.29"
 
+# Resolved executable -> (inode, size, mtime_ns) the file had when its compatibility
+# probe last passed; None once a probe answered "incompatible".
+CLI_VERIFIED_FILES: dict[str, tuple[int, int, int] | None] = {}
+
+
+def cli_file_identity(executable: str) -> tuple[int, int, int] | None:
+    try:
+        stat = os.stat(executable)
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def cli_file_verified(executable: Any) -> bool:
+    """Whether this path still holds the file that last passed its compatibility probe."""
+
+    identity = cli_file_identity(str(executable or ""))
+    return identity is not None and CLI_VERIFIED_FILES.get(str(executable)) == identity
+
+
+def cli_no_answer(executable: str, exc: BaseException) -> str:
+    """Log a probe command that gave no answer; return why, without the executable's directory."""
+
+    logger.warning("CLI probe got no answer: %s", concise_error_message(exc))
+    reason = (
+        f"did not answer within {exc.timeout:g} seconds"
+        if isinstance(exc, subprocess.TimeoutExpired)
+        else f"could not be started ({getattr(exc, 'strerror', None) or type(exc).__name__})"
+    )
+    return f"`{Path(executable).name}` {reason}"
+
+
+def runtime_unchecked_message(backend: str, reason: str) -> str:
+    return (
+        f"{runtime_display_name(backend)} could not be checked: {reason}. "
+        "No result was read from the CLI; the check runs again on the next attempt."
+    )
+
+
+def records_cli_compatibility(probe):
+    """Make a compatibility probe tell "no answer" apart from "incompatible".
+
+    A command that times out or cannot be started has read nothing about the
+    CLI's flags (2026-11-29: `cursor-agent --help` exceeded the limit on a host
+    at load 178 and the CLI was reported as lacking every required flag). That
+    outcome returns ``missing=None`` and leaves the earlier result in place; an
+    answer replaces it.
+    """
+
+    @functools.wraps(probe)
+    def run(executable: str) -> tuple[bool, tuple[str, ...] | None, str]:
+        # Read before the probe: a file replaced while it runs must not inherit its result.
+        identity = cli_file_identity(executable)
+        try:
+            compatible, missing, error = probe(executable)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, None, cli_no_answer(executable, exc)
+        CLI_VERIFIED_FILES[executable] = identity if compatible else None
+        return compatible, missing, error
+
+    return run
+
 
 def opencode_executable_candidates() -> tuple[str, ...]:
     """Return the configured OpenCode executable ceiling in preference order."""
@@ -61003,6 +61417,7 @@ def opencode_executable_candidates() -> tuple[str, ...]:
     )))
 
 
+@records_cli_compatibility
 def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], str]:
     """Require the exact headless contract used by the OpenCode runner.
 
@@ -61010,10 +61425,7 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
     cwd/config resolution, even though current 1.18.29 also honors cwd.
     """
 
-    try:
-        result = runtime_command([executable, "run", "--help"])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, OPENCODE_REQUIRED_CLI_FLAGS, concise_error_message(exc)
+    result = runtime_command([executable, "run", "--help"])
     # `opencode run --help` writes to stderr, not stdout, so probing only one
     # stream reports a compatible binary as missing every flag.
     output = f"{result.stdout}\n{result.stderr}"
@@ -61036,10 +61448,7 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
     # Permission precedence, session-fork isolation, event projection, and
     # native file ingestion were security-tested against this exact build.
     # Fail closed on upgrades until their behavior is explicitly revalidated.
-    try:
-        version_result = runtime_command([executable, "--version"])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, (), f"OpenCode CLI version probe failed: {concise_error_message(exc)}"
+    version_result = runtime_command([executable, "--version"])
     version = f"{version_result.stdout}\n{version_result.stderr}".strip()
     if version_result.returncode != 0:
         return False, (), "OpenCode CLI version probe failed"
@@ -61056,13 +61465,14 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
 
 
 def opencode_executable_resolution(
-) -> tuple[str | None, str | None, tuple[str, ...], str]:
+) -> tuple[str | None, str | None, tuple[str, ...] | None, str]:
     """Probe candidates once and return compatible + diagnostic details."""
 
     path = runner_env().get("PATH")
     first_installed: str | None = None
-    first_missing: tuple[str, ...] = ()
-    first_error = ""
+    reported_missing: tuple[str, ...] | None = ()
+    reported_error = ""
+    probed: set[str] = set()
     for candidate in opencode_executable_candidates():
         resolved = shutil.which(candidate, path=path)
         if not resolved:
@@ -61071,16 +61481,26 @@ def opencode_executable_resolution(
             resolved = str(Path(resolved).resolve())
         except OSError:
             continue
+        if resolved in probed:
+            # `opencode` on PATH is often the installer's ~/.opencode/bin file;
+            # a second probe of one file only doubles the wait.
+            continue
+        probed.add(resolved)
         compatible, missing, error = opencode_cli_compatibility(resolved)
         if compatible:
             return resolved, first_installed or resolved, (), ""
         if first_installed is None:
             first_installed = resolved
-            first_missing = missing
-            first_error = error
+            reported_missing = missing
+            reported_error = error
+        elif missing is None and reported_missing is not None:
+            # Another candidate's answer does not stand for one that gave
+            # none: that one may be the CLI in use.
+            reported_missing = None
+            reported_error = error
         if OPENCODE_BIN_OVERRIDE:
             break
-    return None, first_installed, first_missing, first_error
+    return None, first_installed, reported_missing, reported_error
 
 
 def resolve_opencode_executable(*, require_compatible: bool = True) -> str | None:
@@ -61119,6 +61539,7 @@ def cursor_executable_candidates() -> tuple[str, ...]:
     return tuple(dict.fromkeys((configured, *CURSOR_EXECUTABLE_CANDIDATES)))
 
 
+@records_cli_compatibility
 def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], str]:
     """Require the exact headless contract used by the Cursor runner.
 
@@ -61128,10 +61549,7 @@ def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], st
     all-or-nothing and read-only.
     """
 
-    try:
-        result = runtime_command([executable, "--help"])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, CURSOR_REQUIRED_CLI_FLAGS, concise_error_message(exc)
+    result = runtime_command([executable, "--help"])
     output = f"{result.stdout}\n{result.stderr}"
     lower_output = output.lower()
     has_print = "--print" in output or re.search(
@@ -61155,10 +61573,7 @@ def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], st
         )
     if missing:
         return False, missing, "required headless flags are unavailable"
-    try:
-        identity_result = runtime_command([executable, "about"])
-    except (OSError, subprocess.SubprocessError):
-        return False, (), "Cursor identity probe could not run"
+    identity_result = runtime_command([executable, "about"])
     identity_output = f"{identity_result.stdout}\n{identity_result.stderr}"
     if (
         identity_result.returncode != 0
@@ -61170,13 +61585,14 @@ def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], st
 
 
 def cursor_executable_resolution(
-) -> tuple[str | None, str | None, tuple[str, ...], str]:
+) -> tuple[str | None, str | None, tuple[str, ...] | None, str]:
     """Probe candidates once and return compatible + diagnostic details."""
 
     path = runner_env().get("PATH")
     first_installed: str | None = None
-    first_missing: tuple[str, ...] = ()
-    first_error = ""
+    reported_missing: tuple[str, ...] | None = ()
+    reported_error = ""
+    probed: set[str] = set()
     for candidate in cursor_executable_candidates():
         resolved = shutil.which(candidate, path=path)
         if not resolved:
@@ -61188,16 +61604,26 @@ def cursor_executable_resolution(
             resolved = str(Path(resolved).resolve())
         except OSError:
             continue
+        if resolved in probed:
+            # The official install links `cursor-agent` and `agent` to one
+            # file; a second probe of it only doubles the wait.
+            continue
+        probed.add(resolved)
         compatible, missing, error = cursor_cli_compatibility(resolved)
         if compatible:
             return resolved, first_installed or resolved, (), ""
         if first_installed is None:
             first_installed = resolved
-            first_missing = missing
-            first_error = error
+            reported_missing = missing
+            reported_error = error
+        elif missing is None and reported_missing is not None:
+            # Another candidate's answer does not stand for one that gave
+            # none: that one may be the CLI in use.
+            reported_missing = None
+            reported_error = error
         if CURSOR_BIN_OVERRIDE:
             break
-    return None, first_installed, first_missing, first_error
+    return None, first_installed, reported_missing, reported_error
 
 
 def resolve_cursor_executable(*, require_compatible: bool = True) -> str | None:
@@ -61365,6 +61791,10 @@ class RuntimeCatalogBudgetExpired(RuntimeError):
     """A refresh ran out of time; this is not evidence of a broken runtime."""
 
 
+class RuntimeProbeUnanswered(RuntimeCatalogBudgetExpired):
+    """A probe command gave no answer; the message says which and why."""
+
+
 def runtime_catalog_budget_expired() -> bool:
     deadline = RUNTIME_CATALOG_DEADLINE.get()
     return deadline is not None and time.monotonic() >= deadline
@@ -61457,6 +61887,10 @@ def require_claude_oauth_token() -> None:
 
 def cursor_auth_probe_state(
     executable: str,
+    *,
+    # The runtime diagnostic keeps its earlier result when the check gets no
+    # answer; a turn that already failed reports "error".
+    raise_timeout: bool = False,
 ) -> Literal["ready", "unauthenticated", "error"]:
     """Return Cursor authentication state from provider-owned output.
 
@@ -61473,7 +61907,9 @@ def cursor_auth_probe_state(
         try:
             cursor_catalog_command([executable, "--list-models"])
             return "ready"
-        except (OSError, subprocess.SubprocessError, hub_provider_auth.HubLoginError):
+        except (OSError, subprocess.SubprocessError, hub_provider_auth.HubLoginError) as exc:
+            if raise_timeout and isinstance(exc, subprocess.TimeoutExpired):
+                raise
             return "error"
     api_key_configured = cursor_api_key_configured()
     command = (
@@ -61483,7 +61919,9 @@ def cursor_auth_probe_state(
     )
     try:
         result = runtime_command(command)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        if raise_timeout and isinstance(exc, subprocess.TimeoutExpired):
+            raise
         return "error"
     combined = f"{result.stdout}\n{result.stderr}"
     if api_key_configured:
@@ -61577,6 +62015,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             compatibility_error,
         ) = opencode_executable_resolution()
         if resolved is None and installed_opencode is not None:
+            if missing_flags is None:
+                raise RuntimeProbeUnanswered(compatibility_error)
             missing = ", ".join(missing_flags)
             message = (
                 "OpenCode CLI is installed but is incompatible with this "
@@ -61608,6 +62048,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             )
         try:
             version_result = runtime_command([resolved, "--version"])
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning(
                 "opencode version probe failed: %s", type(exc).__name__
@@ -61657,6 +62099,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             compatibility_error,
         ) = cursor_executable_resolution()
         if resolved is None and installed_cursor is not None:
+            if missing_flags is None:
+                raise RuntimeProbeUnanswered(compatibility_error)
             version: str | None = None
             try:
                 version_result = runtime_command(
@@ -61703,6 +62147,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
 
     try:
         version_result = runtime_command([resolved, "--version"])
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("%s version probe failed: %s", backend, type(exc).__name__)
         return runtime_diagnostic_payload(
@@ -61725,7 +62171,10 @@ def probe_runtime(backend: str) -> dict[str, Any]:
 
     if backend == BACKEND_CURSOR:
         _record_cursor_cli_version(version)
-        auth_state = cursor_auth_probe_state(resolved)
+        try:
+            auth_state = cursor_auth_probe_state(resolved, raise_timeout=True)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
         return runtime_diagnostic_payload(
             backend,
             auth_state,
@@ -61851,18 +62300,26 @@ def runtime_diagnostic(backend: str, *, force: bool = False) -> dict[str, Any]:
         if runtime_catalog_budget_expired():
             raise RuntimeCatalogBudgetExpired()
         probed = probe_runtime(backend)
-    except RuntimeCatalogBudgetExpired:
+    except RuntimeCatalogBudgetExpired as unfinished:
         # Do not cache an incomplete check or make old evidence look fresh.
         # In particular, budget starvation must not mark another provider
         # missing, incompatible, or signed out for the diagnostic cache TTL.
         with RUNTIME_DIAGNOSTICS_LOCK:
             current = dict(RUNTIME_DIAGNOSTICS.get(backend) or {})
-        if current:
+        # A ready Cursor or OpenCode result admits turns on one compatibility-
+        # probed file, so it stands only while that file is unchanged.
+        if current and (
+            backend not in (BACKEND_CURSOR, BACKEND_OPENCODE)
+            or current.get("status") != "ready"
+            or cli_file_verified(current.get("_executable"))
+        ):
             return current
         return runtime_diagnostic_payload(
             backend, "unknown", installed=None, authenticated=None,
             message=(
-                f"{runtime_display_name(backend)} check did not finish before the "
+                runtime_unchecked_message(backend, str(unfinished))
+                if isinstance(unfinished, RuntimeProbeUnanswered)
+                else f"{runtime_display_name(backend)} check did not finish before the "
                 "runtime refresh deadline. Try Re-check again."
             ),
         )
@@ -62025,7 +62482,16 @@ async def ensure_runtime_available(backend: str, *, session: dict[str, Any] | No
             compatible, missing_flags, error = await asyncio.to_thread(
                 opencode_cli_compatibility, str(diagnostic["_executable"]),
             )
-            if not compatible:
+            if missing_flags is None:
+                # No answer is not a verdict: the admitted file keeps its
+                # result while it is unchanged.
+                if not cli_file_verified(diagnostic["_executable"]):
+                    diagnostic = runtime_diagnostic_payload(
+                        backend, "unknown", installed=True, authenticated=None,
+                        executable=str(diagnostic["_executable"]),
+                        message=runtime_unchecked_message(backend, error),
+                    )
+            elif not compatible:
                 detail = error or "missing required flags: " + ", ".join(missing_flags)
                 diagnostic = runtime_diagnostic_payload(
                     backend, "error", installed=True, authenticated=None,
@@ -68256,7 +68722,7 @@ async def run_claude_sdk(
                 return False
             if claude_live_background_task_count(session_id):
                 # Retiring the process would kill the agents and shells it
-                # still tracks; wait instead (Stop ends them).
+                # still tracks; wait instead.
                 if not live_tasks_deferred_timeout_logged:
                     live_tasks_deferred_timeout_logged = True
                     logger.warning(
@@ -69450,11 +69916,11 @@ async def run_claude_sdk(
             if current_run_id not in receipts_persisted_run_ids:
                 await persist_claude_background_task_receipts(
                     session_id, current_run_id, provider_id, current_handle,
-                    # Stop can end a run by release instead of an interrupt (the
-                    # model had answered; only background tasks kept the run
-                    # open). Those tasks stay on the connection, not lost.
+                    # Stop ends a run and leaves its background tasks running
+                    # on the connection (an interrupt, or a release when the
+                    # model had already answered): they are not lost.
                     tracking_lost=(
-                        stopped and not getattr(current_handle, "released", False)
+                        stopped and not getattr(current_handle, "background_tasks_kept", False)
                     ) or retire_supervisor,
                 )
         except asyncio.CancelledError as exc:
@@ -70606,7 +71072,8 @@ async def run_cursor_process(
     """Run one bounded, resumable Cursor CLI turn in a fresh subprocess.
 
     After the model provider returned RESOURCE_EXHAUSTED the turn waits and is retried in another
-    subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS).
+    subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is continued the
+    same way, without a wait (CURSOR_IDLE_CONTINUE_LIMIT).
     """
     goal_cleanup_state = {"finished": False}
     try:
@@ -70654,6 +71121,7 @@ async def _run_cursor_process_impl(
         CursorEventParseError,
         build_cursor_cmd,
         cursor_approval_request_text,
+        cursor_shell_environment,
         normalize_cursor_stream_event,
     )
 
@@ -70788,6 +71256,9 @@ async def _run_cursor_process_impl(
     conversation_root = rewind_record.get("cursor_root_blob_id", None if sess.get("cursor_session_id") else "")
     # The retries in a row that made no progress, and the seconds waited before them.
     retries, retry_waited = 0, 0
+    # The continues in a row after an idle end that made no progress. Counted apart from the retries: each has
+    # its own limit, and each notice and error names its own count.
+    continues = 0
     # What the starts before the current one took: how many of text_parts, and how much of the absolute turn
     # timeout, their waits included.
     retried_text_parts, retried_seconds = 0, 0.0
@@ -70797,6 +71268,7 @@ async def _run_cursor_process_impl(
     # directory, the diff baseline, the prompt, the model, the text, the changed paths, the artifacts and the
     # terminal event. The absolute turn timeout bounds the turn across its starts and waits. A start owns its
     # process and what it reads from it, with its startup timeout and its tool-call and stream ceilings.
+    # A pass after the first can also be a continue after the idle limit ended the start before it.
     while True:
         cmd = build_cursor_cmd(
             runner_sess,
@@ -70822,6 +71294,7 @@ async def _run_cursor_process_impl(
         try:
             if HUB_PROVIDER_INSTALL:
                 env = await asyncio.to_thread(cursor_hub_env, env)
+            env.update(await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR))
             proc = await asyncio.create_subprocess_exec(
                 *guard_cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -70945,12 +71418,16 @@ async def _run_cursor_process_impl(
         terminal_exit_forced = False
         stream_error: str | None = None
         timeout_error: str | None = None
+        # Whether timeout_error is the idle limit: such a start is continued below, the other timeouts end the turn.
+        idle_ended = False
         turn_is_error = False
         result_text = ""
         cursor_usage: dict[str, int] = {}
         tool_calls: dict[str, dict[str, Any]] = {}
         started_tool_ids: set[str] = set()
         finished_tool_ids: set[str] = set()
+        # The work that calls of this start left running in the background, by the id the CLI reports its end under.
+        background_tasks: set[str] = set()
         stderr_bytes = b""
         hub_token = env.get("CURSOR_AUTH_TOKEN") if HUB_PROVIDER_INSTALL else None
         # Cursor streams reasoning as many token-sized `thinking` deltas, while
@@ -71114,6 +71591,20 @@ async def _run_cursor_process_impl(
                         )
                         await terminate_process_tree(proc)
                         break
+                    # The CLI prints nothing between the start line and the end line of a tool call (measured on
+                    # 2026.11.22 for a `task` sub-agent, a shell command and an `await`), so a start with a call open
+                    # waits for its own work and is not idle. This holds for every tool: the stream is the same for
+                    # each, and a list of the slow ones would miss the next one the CLI adds. A call that never ends
+                    # is bounded by the absolute turn timeout above and by Stop. A shell call also ends at its own
+                    # `timeout` argument; a sub-agent has no limit of its own.
+                    # The same holds for work a call left running in the background: the CLI stays alive and prints
+                    # nothing until that work ends, also after the model has stopped calling tools, and ending the
+                    # CLI ends the work. Such work counts until the CLI reports its end: in the result of an
+                    # `await` call, or in a `task_notification` line, which for work that ended while the model
+                    # was still working comes only when the model stops calling tools.
+                    if tool_calls or background_tasks:
+                        last_event_monotonic = now_monotonic
+                        continue
                     if idle >= CURSOR_IDLE_WARN_SECONDS and not idle_warning_emitted:
                         await append_event(session_id, "idle_warning", {"run_id": run_id, "idle_seconds": int(idle)})
                         idle_warning_emitted = True
@@ -71122,6 +71613,7 @@ async def _run_cursor_process_impl(
                             "Cursor produced no output for "
                             f"{CURSOR_IDLE_TIMEOUT_SECONDS:g} seconds."
                         )
+                        idle_ended = True
                         await terminate_process_tree(proc)
                         break
                     continue
@@ -71269,7 +71761,11 @@ async def _run_cursor_process_impl(
                             else {"value": bounded_args}
                         ),
                     }
-                    tool_calls[call_id] = tool
+                    # load-bearing: tool_calls holds the open calls, which the idle limit above and the end of the
+                    # start read. The CLI writes a `started` line for every such update it receives, without
+                    # checking the call: one that arrives for a call that has ended must not open it again.
+                    if call_id not in finished_tool_ids:
+                        tool_calls[call_id] = tool
                     changed_paths.update(tool_changed_paths(tool))
                     if call_id not in started_tool_ids:
                         started_tool_ids.add(call_id)
@@ -71347,6 +71843,9 @@ async def _run_cursor_process_impl(
                             "exit_code": exit_code,
                         })
                         tool_calls.pop(call_id, None)
+                        background_tasks.discard(normalized.get("background_task_ended"))
+                        if normalized.get("background_task_started"):
+                            background_tasks.add(normalized["background_task_started"])
                         if (
                             not standalone_provider_context
                             and kind == "tool_finished"
@@ -71368,6 +71867,8 @@ async def _run_cursor_process_impl(
                             )
                             await terminate_process_tree(proc)
                             break
+                elif kind == "background_task_notice":
+                    background_tasks.discard(normalized.get("task_id"))
                 elif kind == "turn_finished":
                     terminal_event_seen = True
                     turn_is_error = bool(normalized.get("is_error"))
@@ -71436,7 +71937,7 @@ async def _run_cursor_process_impl(
         outstanding_tools = list(tool_calls.items())
         if outstanding_tools:
             unfinished_reason = (
-                "Cursor tool stopped before completion."
+                CURSOR_TOOL_STOPPED_OUTPUT
                 if stopped
                 else "Cursor tool did not emit a completion event."
             )
@@ -71498,12 +71999,13 @@ async def _run_cursor_process_impl(
         # A start that added a tool call or text made progress: the count of retries in a row begins again.
         if started_tool_ids or finished_tool_ids or len(text_parts) > retried_text_parts:
             retries, retry_waited = 0, 0
+            continues = 0
         # The conversation's root before and after this start tells what the start stored. A conversation that had
         # nothing stored may still have nothing (new_session_root_blob_id); any other store that cannot be read
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
         # named one.
         root_before = conversation_root
-        if resource_exhausted and provider_id:
+        if (resource_exhausted or idle_ended) and provider_id:
             try:
                 conversation_root = await asyncio.to_thread(
                     cursor_history.latest_root_blob_id if root_before else cursor_history.new_session_root_blob_id,
@@ -71520,6 +72022,17 @@ async def _run_cursor_process_impl(
             and None not in (root_before, conversation_root) and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
             else None
         )
+        # A start that the idle limit ended is continued without a wait, on the same terms: the conversation
+        # could be read, and the count of continues in a row without progress allows it
+        # (CURSOR_IDLE_CONTINUE_LIMIT). The error of a turn that is not continued says how often it was.
+        if idle_ended and not stopped:
+            if None not in (root_before, conversation_root) and continues < CURSOR_IDLE_CONTINUE_LIMIT:
+                retry_wait = 0
+            elif continues:
+                timeout_error += (
+                    f" The turn had already been continued automatically {continues} time{'s' if continues > 1 else ''} "
+                    "in a row without progress."
+                )
         cursor_auth_signal = bool(
             not stopped
             and not resource_exhausted
@@ -71565,7 +72078,7 @@ async def _run_cursor_process_impl(
         elif turn_is_error and not provider_failure:
             provider_failure = cursor_logical_failure_message(result_text)
 
-        if timeout_error and not stopped:
+        if timeout_error and not stopped and retry_wait is None:
             await append_event(session_id, "error", {
                 "run_id": run_id,
                 "backend": BACKEND_CURSOR,
@@ -71627,15 +72140,19 @@ async def _run_cursor_process_impl(
             and terminal_event_seen
             and provider_started
         )
-        # A provider limit can end the first turn after tools have already run.
+        # A first turn can end in any other way after tools have already run: a provider limit, the idle limit,
+        # another timeout, a crash, Stop. The chat keeps the conversation, so that its next message resumes it.
         # Bind that ID only if Cursor saved a conversation for this exact workspace.
         resumable_failure = False
-        if (resource_exhausted and provider_started and provider_id and not sess.get("cursor_session_id")
+        if (not successful_terminal and provider_started and provider_id and not sess.get("cursor_session_id")
                 and not standalone_provider_context
                 # load-bearing: a retry that starts another conversation must not leave the chat bound to this one.
                 and (retry_wait is None or conversation_root != root_before)):
             with suppress(OSError):
-                resumable_failure = await asyncio.to_thread(cursor_history.find_session, provider_id, cwd) is not None
+                # The CLI files a conversation under its working directory with symbolic links resolved.
+                resumable_failure = await asyncio.to_thread(
+                    cursor_history.find_session, provider_id, os.path.realpath(cwd),
+                ) is not None
         if provider_id and (successful_terminal or resumable_failure):
             persisted = await persist_run_provider_session(
                 session_id,
@@ -71672,7 +72189,14 @@ async def _run_cursor_process_impl(
         await append_event(session_id, "reasoning_summary", {
             "run_id": run_id,
             "phase": "commentary",
+            # load-bearing: a server from before 2026-11-28 stored every Cursor thought as commentary without a
+            # backend, and the apps keep such an event in the reasoning trace. The backend keeps this notice public.
+            "backend": BACKEND_CURSOR,
             "text": (
+                f"Cursor produced no output for {CURSOR_IDLE_TIMEOUT_SECONDS:g} seconds while no tool call was running, and its "
+                "process was ended. The turn continues automatically in a new process. "
+                f"This is continue {continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
+                if idle_ended else
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
@@ -71716,7 +72240,11 @@ async def _run_cursor_process_impl(
             provider_prompt = CURSOR_PROVIDER_RETRY_PROMPT
         if not standalone_provider_context:
             rewind_record = {"cursor_root_blob_id": conversation_root}
-        retries, retry_waited, retried_text_parts = retries + 1, retry_waited + retry_wait, len(text_parts)
+        retried_text_parts = len(text_parts)
+        if idle_ended:
+            continues += 1
+        else:
+            retries, retry_waited = retries + 1, retry_waited + retry_wait
     await collect_manifest(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts, final=True)
     await collect_recent_leftover_manifests(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts)
     await publish_turn_code_diff(session_id, run_id, BACKEND_CURSOR, cwd, diff_baseline, changed_paths)
@@ -71741,7 +72269,7 @@ async def _run_cursor_process_impl(
         "stopped": stopped,
         "is_error": bool(not successful_terminal and not stopped),
         # The clients' latest-run banner reads the terminal event first.
-        **({"message": provider_failure} if resource_exhausted and not stopped else {}),
+        **({"message": provider_failure or timeout_error} if (resource_exhausted or idle_ended) and not stopped else {}),
         **({
             "input_tokens": cursor_usage.get("input_tokens"),
             "cached_input_tokens": cursor_usage.get("cache_read_tokens"),
@@ -86191,7 +86719,8 @@ async def health() -> dict[str, Any]:
             "provider_usage": {"available": bool(AGENT_TOKEN), "version": 1, "backends": ["codex", "claude"]},
             "side_questions": side_questions.capability(
                 backend for backend, carrier_type in SIDE_CHAT_CARRIERS.items() if carrier_type.composer and carrier_type.usable()),
-            "background_activity_v1": {"available": True},
+            # claude_tasks: a Claude chat lists its agents too, and each item can be stopped.
+            "background_activity_v1": {"available": True, "claude_tasks": True},
             "codex_auth_v1": codex_auth.capability(available=bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC),
             "codex_provider_v1": {"available": bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC, "wire_api": "responses", "per_chat": True, "per_chat_models": True, "model_discovery": True, "model_compatibility": True},
             **team_mail_hints,
@@ -88248,7 +88777,8 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                     if HUB_PROVIDER_INSTALL:
                         env = await asyncio.to_thread(cursor_hub_env, env)
                     secret = env.get("CURSOR_AUTH_TOKEN") if HUB_PROVIDER_INSTALL else None
-                    from cursor_agent_client import cursor_permission_flags
+                    from cursor_agent_client import cursor_permission_flags, cursor_shell_environment
+                    env.update(await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR))
                     cmd = [await asyncio.to_thread(resolve_cursor_executable), "-p", "--output-format", "json", "--resume", copy_id,
                            # An edit request gets the flags of the chat's turns; a question is read-only.
                            *(cursor_permission_flags(effective_cursor_permission_mode(session)) if edit else ["--trust", "--mode", "ask"]),
@@ -94636,6 +95166,56 @@ async def post_claude_compact(session_id: str) -> dict[str, Any]:
     return {"accepted": True, "run_id": run_id, "operation_id": run_id}
 
 
+async def force_send_goal_command(session_id: str, queued_id: str) -> dict[str, Any]:
+    """Run a goal command queued behind the running turn as the chat's next turn: Force Send interrupts that turn, and
+    a turn whose Force Send was deferred is stopped when the command is next in the queue. Returns Force Send's
+    outcome, or {} when the queue started the command first. When Force Send raises, or the request is cancelled
+    before the command was sent, the command leaves the queue: the request reports a failure, so the command must not
+    run after the current turn."""
+    stop_run_id = ""
+    try:
+        async with ACTIVE_LOCK:
+            running_run_id = str((CURRENT_TURNS.get(session_id) or {}).get("run_id") or "")
+        outcome = await run_queued_turn_now(session_id, queued_id)
+        if outcome.get("deferred") and running_run_id and not claude_live_background_task_count(session_id):
+            # Force Send deferred without interrupting the running turn, for example because that turn's CLI is still
+            # starting, and put the command back in its place in the queue. When the command is next, stop that turn
+            # without waiting for its CLI to accept it, with the queue left running, so that the command runs as soon
+            # as the turn ends. Behind other queued, paused or starting messages a stop would start those first, so
+            # the turn runs on. The stop names that turn's run: a turn the queue started meanwhile is not stopped
+            # instead. As in Force Send, only an explicit Stop ends a Claude process's background agents and shells:
+            # a turn with live ones keeps running, and this stop does not retire the process for them
+            # (cascade_claude_subagents=False).
+            async with QUEUE_LOCK:
+                head = next(iter(QUEUED_TURNS.get(session_id) or ()), {})
+                if (head.get("queued_id") == queued_id and head.get("_paused_after_stop") is not True
+                        and queue_promotion_owner_locked(session_id) is None):
+                    stop_run_id = running_run_id
+    except BaseException as exc:  # load-bearing: a cancelled request's command must not stay queued either
+        if isinstance(exc, HTTPException) and exc.status_code == 404:
+            # The running turn may have ended first, and the queue started the command itself.
+            start_task = QUEUE_START_TASKS.get(session_id)
+            if start_task is not None:
+                # load-bearing: wait, not shield: a start that was cancelled must still reach the withdrawal below.
+                await asyncio.wait({start_task})
+            async with ACTIVE_LOCK:
+                if (CURRENT_TURNS.get(session_id) or {}).get("queued_id") == queued_id:
+                    return {}
+        # The command was not sent: it leaves the queue rather than run after the current turn unasked.
+        async with ACTIVE_LOCK:
+            started = (CURRENT_TURNS.get(session_id) or {}).get("queued_id") == queued_id
+        if not started and any(item.get("queued_id") == queued_id for item in (QUEUED_TURNS.get(session_id) or ())):
+            with suppress(Exception):
+                await unqueue_turn(session_id, queued_id)
+        raise
+    if stop_run_id:
+        # load-bearing: shielded and outside the withdrawal above: once this stop begins, the turn ends as stopped,
+        # so a cancelled request leaves the command queued to run next.
+        await asyncio.shield(stop_turn(session_id, expected_run_id=stop_run_id, require_provider_turn_ready=False,
+                                       cascade_claude_subagents=False, pause_queued_turns_on_stop=False))
+    return outcome
+
+
 class ClaudeGoalRequest(BaseModel):
     condition: str = Field(min_length=1, max_length=4000)
 
@@ -94653,7 +95233,7 @@ async def put_claude_goal(session_id: str, req: ClaudeGoalRequest) -> dict[str, 
         # Its SDK input only runs a slash command after the current turn, so
         # Force Send interrupts that turn and runs this exact command next.
         queued_id = str(accepted.get("queued_id") or "")
-        outcome = await run_queued_turn_now(session_id, queued_id)
+        outcome = await force_send_goal_command(session_id, queued_id)
         waiter = STEERING_WAIT_TASKS.get(session_id)
         if outcome.get("ok") and waiter is not None and waiter[0] == queued_id:
             await asyncio.shield(waiter[2])
@@ -94732,38 +95312,8 @@ async def start_gemini_goal_command(session_id: str, argument: str) -> None:
     runs, Force Send stops it and runs this one next, as for Claude. The goal changes once the CLI runs the command;
     the clients learn it from gemini_goal_changed."""
     accepted = await start_turn(session_id, TurnRequest(prompt=f"/goal {argument}"), queue_if_busy=True)
-    if not accepted.get("queued"):
-        return
-    queued_id = str(accepted.get("queued_id"))
-    try:
-        outcome = await run_queued_turn_now(session_id, queued_id)
-        if outcome.get("deferred"):
-            # The running turn's CLI is still starting, so Force Send did not interrupt it. Stop it outright, with the
-            # queue left running, so that the command runs as soon as the turn ends. Bound to that turn's run: a
-            # command the queue started meanwhile is not stopped instead. With no turn left running, the queue
-            # already starts the command.
-            async with ACTIVE_LOCK:
-                running = CURRENT_TURNS.get(session_id) or {}
-            if running and running.get("queued_id") != queued_id:
-                await stop_turn(session_id, expected_run_id=str(running.get("run_id") or "") or None,
-                                require_provider_turn_ready=False, pause_queued_turns_on_stop=False)
-    except BaseException as exc:  # load-bearing: a cancelled request's command must not stay queued either
-        if isinstance(exc, HTTPException) and exc.status_code == 404:
-            # The running turn may have ended first, and the queue started the command itself.
-            start_task = QUEUE_START_TASKS.get(session_id)
-            if start_task is not None and not start_task.done():
-                with suppress(Exception):
-                    await asyncio.shield(start_task)
-            async with ACTIVE_LOCK:
-                if (CURRENT_TURNS.get(session_id) or {}).get("queued_id") == queued_id:
-                    return
-        # The command was not sent: it leaves the queue rather than run after the current turn unasked.
-        async with ACTIVE_LOCK:
-            started = (CURRENT_TURNS.get(session_id) or {}).get("queued_id") == queued_id
-        if not started and any(item.get("queued_id") == queued_id for item in (QUEUED_TURNS.get(session_id) or ())):
-            with suppress(Exception):
-                await unqueue_turn(session_id, queued_id)
-        raise
+    if accepted.get("queued"):
+        await force_send_goal_command(session_id, str(accepted.get("queued_id")))
 
 
 class GeminiGoalRequest(BaseModel):
@@ -96364,15 +96914,18 @@ async def _post_codex_shell_command_locked(
 @app.get("/api/sessions/{session_id}/background-activity")
 async def get_background_activity(session_id: str) -> dict[str, Any]:
     """What keeps running for a chat outside its turn: its Codex background
-    terminals, or the shells its Claude process still runs in the background."""
+    terminals, or the agents and shells its Claude process still runs."""
     session = STORE.sessions.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Chat not found")
     if session.get("backend") == BACKEND_CLAUDE:
-        # Shells only: agents have their own subagent rows, as in a Codex chat.
-        # Listed only; post_background_activity_stop refuses them.
+        # Agents too, beside their subagent rows: Stop ends a turn and leaves
+        # them running, so this list is where each one is stopped.
         tasks = CLAUDE_SDK_MANAGER.inflight_tasks(session_id) if CLAUDE_SDK_MANAGER is not None else []
-        return {"items": [{"id": task_id, "command": description} for task_id, task_type, description in tasks if task_type == "local_bash"]}
+        return {"items": [
+            {"id": task_id, "command": description, **({"kind": "agent"} if task_type == "local_agent" else {})}
+            for task_id, task_type, description in tasks
+        ]}
     loaded = loaded_codex_thread(session)
     try:
         terminals = await loaded[0].list_background_terminals(loaded[1]) if loaded else []
@@ -96388,8 +96941,12 @@ async def post_background_activity_stop(session_id: str, body: BackgroundActivit
     if session is None:
         raise HTTPException(status_code=404, detail="Chat not found")
     if session.get("backend") == BACKEND_CLAUDE:
-        # The SDK has no call that ends one task.
-        return {"stopped": False}
+        try:
+            # Claude Code's per-task stop; the turn and the other tasks go on.
+            return {"stopped": CLAUDE_SDK_MANAGER is not None and await CLAUDE_SDK_MANAGER.stop_task(session_id, body.id)}
+        except Exception:
+            # The process was retired since the list was read.
+            return {"stopped": False}
     loaded = loaded_codex_thread(session)
     try:
         # Codex scopes the process id to this thread.
@@ -97862,8 +98419,11 @@ async def ensure_session_idle_for_rewind(session_id: str) -> None:
             })
 
 
-# Rows carrying another chat's or a secure peer's delivery identity cannot be
-# rewound: their counterpart ledgers would keep referencing removed events.
+# Rows of a direct cross-chat delivery, an ask/wait exchange or a Team Network delivery cannot be rewound.
+# Each runs as a turn of its target chat, and its ledger settles it from that chat's rows: after a restart
+# an unsettled one is submitted again or failed when they are missing (cross_chat_delivery_state,
+# reconcile_cross_chat_exchange_leg, reconcile_secure_peer_deliveries), and its later rows would arrive in
+# a timeline without its earlier ones. Passive mail is exempt (is_chat_mailbox_row).
 REWIND_FOREIGN_IDENTITY_KEYS = (
     "cross_chat_envelope_id",
     "cross_chat_exchange_id",
@@ -97876,6 +98436,23 @@ REWIND_FOREIGN_IDENTITY_KEYS = (
 # for a few seconds; the turn path requeues on it, a rewind retries in place.
 REWIND_ADMISSION_RETRY_ATTEMPTS = max(1, int(agentsdock_setting("REWIND_ADMISSION_RETRY_ATTEMPTS", "6")))
 REWIND_ADMISSION_RETRY_SECONDS = max(0.0, float(agentsdock_setting("REWIND_ADMISSION_RETRY_SECONDS", "2")))
+
+
+def ensure_rewind_removes_no_delivery_rows(removed: list[dict[str, Any]]) -> None:
+    """Refuse a rewind whose removed rows hold a delivery that ran as a turn (REWIND_FOREIGN_IDENTITY_KEYS)."""
+    if any(
+        str(event.get(key) or "").strip()
+        for event in removed
+        if not is_chat_mailbox_row(event)
+        for key in REWIND_FOREIGN_IDENTITY_KEYS
+    ):
+        raise HTTPException(status_code=409, detail={
+            "code": "rewind_cross_chat_history",
+            "message": (
+                "Turns after that point hold a direct cross-chat delivery, an ask/wait exchange or a Team Network "
+                "delivery, whose records refer to those turns. They cannot be rewound."
+            ),
+        })
 
 
 async def persist_event_log_floor(session_id: str, sess: dict[str, Any]) -> None:
@@ -98140,6 +98717,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                         "through_seq": event.get("through_seq"),
                         "removed_events": event.get("removed_events"),
                         "provider_rewind": event.get("provider_rewind"),
+                        "read_mail_removed": event.get("read_mail_removed"),
                         "session": public_session(sess),
                         "replayed": True,
                     }
@@ -98170,15 +98748,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             and (event.get("type") in {"turn_started", "turn_unqueued"} or is_native_steer_event(event))
         ))
         removed = events[target_index:]
-        if any(
-            str(event.get(key) or "").strip()
-            for event in removed
-            for key in REWIND_FOREIGN_IDENTITY_KEYS
-        ):
-            raise HTTPException(status_code=409, detail={
-                "code": "rewind_cross_chat_history",
-                "message": "Turns after that point carry cross-chat or secure-peer identity and cannot be rewound.",
-            })
+        ensure_rewind_removes_no_delivery_rows(removed)
 
         provider_rewind: str | None = None
         claude_provider_id: str | None = None
@@ -98189,6 +98759,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
         gemini_prompts: int | None = None
         gemini_goal_before = sess.get("gemini_goal")
         usage_signal: dict[str, Any] | None = None
+        removed_mail_cards: set[str] = set()
         if backend == BACKEND_CLAUDE:
             terminal_index = next((
                 index for index in range(len(prefix) - 1, -1, -1)
@@ -98442,9 +99013,12 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     })
                 provider_rewind = "codex_fork"
 
-        async with event_delivery_lock(session_id):
+        # From the truncation on, the rewind runs to its end even if the request is cancelled: the rows are
+        # gone, and without the tombstone and the rows recorded after it the apps would keep showing them, a
+        # queued message would run again after a restart, and unread mail would stay hidden (mail_card_rewound).
+        async def rewind_to_its_end() -> dict[str, Any]:
             async def perform_rewind() -> dict[str, Any]:
-                nonlocal usage_signal
+                nonlocal usage_signal, removed_mail_cards
                 cursor_copy: list[Path] = []
                 gemini_copy_id: str | None = None
                 if provider_rewind == "gemini_fork":
@@ -98498,6 +99072,13 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                 )
                 forget_session_history_caches(session_id)
                 set_session_latest_from_log(sess, summary, seq_high_water)
+                removed_mail_cards = {
+                    str(row.get("cross_chat_envelope_id") or "") for row in summary["removed_mail_rows"]
+                    if row.get("type") in CHAT_MAILBOX_CARD_EVENT_TYPES
+                }
+                if removed_mail_cards:
+                    # Saved below with the truncation: see mail_card_rewound.
+                    sess["rewound_mail_ids"] = sorted({*(sess.get("rewound_mail_ids") or ()), *removed_mail_cards})
                 if provider_rewind == "claude_reset":
                     sess["claude_session_id"] = None
                     sess["session_id"] = None
@@ -98609,106 +99190,149 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     await CLAUDE_SDK_MANAGER.evict(session_id, force=True)
                 return summary
 
-            summary = await finish_despite_caller_cancellation(perform_rewind())
+            async with event_delivery_lock(session_id):
+                summary = await perform_rewind()
 
-        if provider_rewind == "codex_fork":
-            # The chat now owns the fork. Unload the source thread so its
-            # rollout writer lock is free for other Codex clients instead of
-            # being held until this app-server process retires.
-            source_manager = existing_codex_app_server_manager_for_thread(codex_thread_id)
-            if source_manager is not None and source_manager.is_thread_loaded(codex_thread_id):
-                with suppress(Exception):
-                    await evict_codex_app_server_thread(source_manager, codex_thread_id, reinsert_on_failure=False)
+            if provider_rewind == "codex_fork":
+                # The chat now owns the fork. Unload the source thread so its
+                # rollout writer lock is free for other Codex clients instead of
+                # being held until this app-server process retires.
+                source_manager = existing_codex_app_server_manager_for_thread(codex_thread_id)
+                if source_manager is not None and source_manager.is_thread_loaded(codex_thread_id):
+                    with suppress(Exception):
+                        await evict_codex_app_server_thread(source_manager, codex_thread_id, reinsert_on_failure=False)
 
-        # Outputs follow the history: canvases return to the last kept turn's
-        # snapshot and files the removed turns published are deleted. Uploads
-        # stay; they are the user's inputs and an edited turn may resend them.
-        kept_turn_run_ids = [str(event.get("run_id") or "") for event in prefix if event.get("type") == "turn_started"]
-        removed_turn_run_ids = [str(event.get("run_id") or "") for event in removed if event.get("type") == "turn_started"]
-        removed_artifacts = [
-            event["artifact"] for event in removed
-            if event.get("type") == "artifact_created" and isinstance(event.get("artifact"), dict)
-            and str(event.get("session_id") or session_id) == session_id
-        ]
-        try:
-            canvases = await asyncio.to_thread(
-                restore_session_canvases_sync, session_id, kept_turn_run_ids, removed_turn_run_ids,
-            )
-        except Exception:
-            logger.warning("rewound chat canvases could not be restored session=%s", session_id, exc_info=True)
-            canvases = {"restored": [], "removed": []}
-        await asyncio.to_thread(remove_artifact_records, removed_artifacts)
-        outputs_reverted = {
-            "canvases": len(canvases["restored"]) + len(canvases["removed"]),
-            "artifacts": sum(
-                1 for record in removed_artifacts
-                if re.fullmatch(r"art_[0-9a-f]{16}", str(record.get("id") or ""))
-            ),
-        }
+            # Outputs follow the history: canvases return to the last kept turn's
+            # snapshot and files the removed turns published are deleted. Uploads
+            # stay; they are the user's inputs and an edited turn may resend them.
+            kept_turn_run_ids = [str(event.get("run_id") or "") for event in prefix if event.get("type") == "turn_started"]
+            removed_turn_run_ids = [str(event.get("run_id") or "") for event in removed if event.get("type") == "turn_started"]
+            removed_artifacts = [
+                event["artifact"] for event in removed
+                if event.get("type") == "artifact_created" and isinstance(event.get("artifact"), dict)
+                and str(event.get("session_id") or session_id) == session_id
+            ]
+            try:
+                canvases = await asyncio.to_thread(
+                    restore_session_canvases_sync, session_id, kept_turn_run_ids, removed_turn_run_ids,
+                )
+            except Exception:
+                logger.warning("rewound chat canvases could not be restored session=%s", session_id, exc_info=True)
+                canvases = {"restored": [], "removed": []}
+            await asyncio.to_thread(remove_artifact_records, removed_artifacts)
+            outputs_reverted = {
+                "canvases": len(canvases["restored"]) + len(canvases["removed"]),
+                "artifacts": sum(
+                    1 for record in removed_artifacts
+                    if re.fullmatch(r"art_[0-9a-f]{16}", str(record.get("id") or ""))
+                ),
+            }
 
-        def remove_run_files() -> None:
-            for run_id in summary["removed_run_ids"]:
-                for path in (
-                    code_diffs_dir(session_id) / f"{safe_name(run_id)}.patch",
-                    code_diffs_dir(session_id) / f"{safe_name(run_id)}.json",
-                    checkpoints_dir(session_id) / safe_name(run_id),
-                ):
-                    with suppress(OSError):
-                        path.unlink()
-                shutil.rmtree(canvas_checkpoints_dir(session_id) / safe_name(run_id), ignore_errors=True)
+            def remove_run_files() -> None:
+                for run_id in summary["removed_run_ids"]:
+                    for path in (
+                        code_diffs_dir(session_id) / f"{safe_name(run_id)}.patch",
+                        code_diffs_dir(session_id) / f"{safe_name(run_id)}.json",
+                        checkpoints_dir(session_id) / safe_name(run_id),
+                    ):
+                        with suppress(OSError):
+                            path.unlink()
+                    shutil.rmtree(canvas_checkpoints_dir(session_id) / safe_name(run_id), ignore_errors=True)
 
-        await asyncio.to_thread(remove_run_files)
-        removed_event_ids = set(summary["removed_event_ids"])
-        try:
-            async with timeline_pin_lock(session_id):
-                state = await timeline_pin_file_call(read_timeline_pin_state_sync, session_id)
-                stale_pins = [
-                    item_id for item_id, pin in state["pins"].items()
-                    if pin.get("kind") == "message" and str(pin.get("eventId") or "") in removed_event_ids
-                ]
-                if stale_pins:
-                    for item_id in stale_pins:
-                        state["pins"].pop(item_id, None)
-                    state["revision"] = int(state["revision"]) + 1
-                    state["updated_at"] = now_iso()
-                    await timeline_pin_file_call(write_timeline_pin_state_sync, session_id, state)
-                    await notify_timeline_pins_changed(session_id, state)
-        except TimelinePinStorageError as exc:
-            logger.warning("rewound chat pins could not be pruned session=%s: %s", session_id, exc)
-        # Every rewind advances the chat's history revision and stamps it on the
-        # tombstone, so a client can prove its cache saw every rewind the server made.
-        sess["history_revision"] = int(sess.get("history_revision") or 0) + 1
-        await append_event(session_id, "history_rewound", {
-            "from_seq": before_seq,
-            "through_seq": summary["through_seq"],
-            "to_run_id": req.to_run_id,
-            "removed_events": summary["removed_events"],
-            "provider_rewind": provider_rewind,
-            "outputs_reverted": outputs_reverted,
-            "history_revision": sess["history_revision"],
-        })
-        if provider_rewind in {"gemini_reset", "gemini_fork"} and sess.get("gemini_goal") != gemini_goal_before:
-            # For the clients, and for a later rewind, which takes the goal from the rows it keeps.
-            await append_event(session_id, "gemini_goal_changed", {
-                "goal": sess.get("gemini_goal"),
-                # The copy still carries a goal the next turn ends: an edit after this row finds it again.
-                **({"cancel_pending": True} if sess.get("gemini_goal_cancel_pending") else {}),
+            await asyncio.to_thread(remove_run_files)
+            removed_event_ids = set(summary["removed_event_ids"])
+            try:
+                async with timeline_pin_lock(session_id):
+                    state = await timeline_pin_file_call(read_timeline_pin_state_sync, session_id)
+                    stale_pins = [
+                        item_id for item_id, pin in state["pins"].items()
+                        if pin.get("kind") == "message" and str(pin.get("eventId") or "") in removed_event_ids
+                    ]
+                    if stale_pins:
+                        for item_id in stale_pins:
+                            state["pins"].pop(item_id, None)
+                        state["revision"] = int(state["revision"]) + 1
+                        state["updated_at"] = now_iso()
+                        await timeline_pin_file_call(write_timeline_pin_state_sync, session_id, state)
+                        await notify_timeline_pins_changed(session_id, state)
+            except TimelinePinStorageError as exc:
+                logger.warning("rewound chat pins could not be pruned session=%s: %s", session_id, exc)
+            # Mail the agent read in the removed turns stays read, as their commands stay run: the mailbox does not
+            # deliver it again, and the agent's conversation no longer holds it. The tombstone says how many.
+            # A receipt an earlier rewind recorded again is of a turn that rewind removed, and was counted then.
+            read_mail_removed = len({
+                str(row.get("cross_chat_envelope_id") or "") for row in summary["removed_mail_rows"]
+                if row.get("type") == "chat_conversation_message_read" and row.get("target_session_id") == session_id
+                and not row.get("restored_by_rewind")
             })
-        for queued_id in orphaned_queued_ids:
-            await append_durable_event(session_id, "turn_unqueued", {
-                "queued_id": queued_id,
-                "message": "Queued message removed together with the rewound turn it had become.",
+            # Every rewind advances the chat's history revision and stamps it on the
+            # tombstone, so a client can prove its cache saw every rewind the server made.
+            sess["history_revision"] = int(sess.get("history_revision") or 0) + 1
+            await append_event(session_id, "history_rewound", {
+                "from_seq": before_seq,
+                "through_seq": summary["through_seq"],
+                "to_run_id": req.to_run_id,
+                "removed_events": summary["removed_events"],
+                "provider_rewind": provider_rewind,
+                "outputs_reverted": outputs_reverted,
+                "read_mail_removed": read_mail_removed,
+                "history_revision": sess["history_revision"],
             })
-        if usage_signal is not None:
-            await broadcast_provider_runtime_changed(session_id, usage_signal)
-        return {
-            "ok": True,
-            "from_seq": before_seq,
-            "through_seq": summary["through_seq"],
-            "removed_events": summary["removed_events"],
-            "provider_rewind": provider_rewind,
-            "session": public_session(sess),
-        }
+            if provider_rewind in {"gemini_reset", "gemini_fork"} and sess.get("gemini_goal") != gemini_goal_before:
+                # For the clients, and for a later rewind, which takes the goal from the rows it keeps.
+                await append_event(session_id, "gemini_goal_changed", {
+                    "goal": sess.get("gemini_goal"),
+                    # The copy still carries a goal the next turn ends: an edit after this row finds it again.
+                    **({"cancel_pending": True} if sess.get("gemini_goal_cancel_pending") else {}),
+                })
+            for queued_id in orphaned_queued_ids:
+                await append_durable_event(session_id, "turn_unqueued", {
+                    "queued_id": queued_id,
+                    "message": "Queued message removed together with the rewound turn it had become.",
+                })
+            # The mailbox ledger is not rewound, and its rows are not conversation, so two kinds are recorded
+            # again as they were: the card of mail that is still unread in this chat's inbox, and a receipt
+            # (read, cancelled, deleted, failed) of a card that stays, which would otherwise show a state the
+            # ledger has left. Every other removed card is gone for good (mail_card_rewound).
+            unread_cards_kept = False
+            for row in summary["removed_mail_rows"]:
+                message_id = str(row.get("cross_chat_envelope_id") or "")
+                # Serialized with a cancellation or deletion of this message, which appends a row of its own.
+                async with cross_chat_lifecycle_lock(message_id):
+                    card_removed = message_id in removed_mail_cards
+                    if card_removed:
+                        stored = (
+                            await CROSS_CHAT.mailbox_envelopes(message_id=message_id)
+                            if row.get("type") in CHAT_MAILBOX_CARD_EVENT_TYPES and row.get("target_session_id") == session_id
+                            else []
+                        )
+                        if not stored or stored[0].get("read_at") or stored[0].get("excluded_reason") or stored[0].get("status") != "stored":
+                            continue
+                    # Dated now, like any row: the chat's own dates follow its newest row, and the message's
+                    # times (created_at, received_at, read_at) are fields of the row. Marked for read_mail_removed.
+                    await append_durable_event(session_id, str(row["type"]), {
+                        **{key: value for key, value in row.items() if key not in {"seq", "id", "session_id", "type", "ts"}},
+                        "restored_by_rewind": True,
+                    })
+                    if card_removed:
+                        removed_mail_cards.discard(message_id)
+                        sess["rewound_mail_ids"].remove(message_id)
+                        unread_cards_kept = True
+            if unread_cards_kept:
+                await STORE.save(durable=True)
+            if usage_signal is not None:
+                await broadcast_provider_runtime_changed(session_id, usage_signal)
+            return {
+                "ok": True,
+                "from_seq": before_seq,
+                "through_seq": summary["through_seq"],
+                "removed_events": summary["removed_events"],
+                "provider_rewind": provider_rewind,
+                "read_mail_removed": read_mail_removed,
+                "session": public_session(sess),
+            }
+
+        return await finish_despite_caller_cancellation(rewind_to_its_end())
 
 
 def stale_import_rows(session_id: str, created: float) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -98816,18 +99440,20 @@ async def session_checkpoint_restore(session_id: str, run_id: str) -> AsyncItera
         if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
             raise workspace_http_error(404, "checkpoint_not_found", "This turn has no restorable workspace checkpoint.")
         backend = str(sess.get("backend") or DEFAULT_BACKEND).lower()
-        if backend in (BACKEND_CURSOR, BACKEND_GEMINI):
-            # The app rewinds the chat to this run once the files are restored, and a Cursor or Antigravity rewind
-            # can be refused by design. Answer that refusal here, before a file changes; the rewind decides again
-            # under its own lock, since the store can change between the two requests.
-            events = await asyncio.to_thread(lambda: list(iter_session_events(session_id)))
-            target_index = next((
-                index for index, event in enumerate(events)
-                if event.get("type") == "turn_started" and str(event.get("run_id") or "") == run_id
-            ), None)
-            if target_index is not None and backend == BACKEND_CURSOR:
+        # The app rewinds the chat to this run once the files are restored, and that rewind can be refused by
+        # design: over the rows it would remove, and for a Cursor or Antigravity conversation. Answer that
+        # refusal here, before a file changes; the rewind decides again under its own lock, since the rows and
+        # the store can change between the two requests.
+        events = await asyncio.to_thread(lambda: list(iter_session_events(session_id)))
+        target_index = next((
+            index for index, event in enumerate(events)
+            if event.get("type") == "turn_started" and str(event.get("run_id") or "") == run_id
+        ), None)
+        if target_index is not None:
+            ensure_rewind_removes_no_delivery_rows(events[target_index:])
+            if backend == BACKEND_CURSOR:
                 await cursor_rewind_root(session_id, sess, events, target_index)
-            elif target_index is not None:
+            elif backend == BACKEND_GEMINI:
                 await gemini_rewind_prompts(session_id, sess, events, target_index)
         yield commit, checkpoint_objects_dir(session_id)
         await append_event(session_id, "workspace_checkpoint_restored", {
@@ -103564,7 +104190,8 @@ async def stop_turn(
                 # The model already answered; only its background agents and
                 # shells keep this run open. End the run with that answer and
                 # leave them running, as the CLI does once a turn is over. An
-                # SDK interrupt makes the CLI kill them (task killedBy: parent).
+                # interrupt has no turn to end there, and the CLI answers it
+                # with no Result.
                 try:
                     claude_run_released = await asyncio.wait_for(
                         CLAUDE_SDK_MANAGER.release_awaiting_run(

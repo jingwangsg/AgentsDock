@@ -1,6 +1,7 @@
 import type { AgentFile, Event } from '../types'
 import { messageText } from './format'
 import { timelineEventLabel } from './timeline-labels'
+import { timelineTargetIsRepresented } from './timeline-history-navigation'
 import {
   ACTIVE_TRACE_PROGRESS_VISIBLE_LIMIT,
   activeTraceProgress,
@@ -8,6 +9,7 @@ import {
   activityEventSequence,
   codexLifecycleSemanticKey,
   crossChatSemanticKey,
+  cursorThoughtEvent,
   isNativeSteerEvent,
   isTimelineError,
   omitTerminalClaudeFinalCommentary,
@@ -1833,4 +1835,135 @@ console.log('timeline projection regressions passed')
     `A whitespace chunk starts no message, and a diff after the answer joins the trace before it: ${kinds(rows)}`)
   const trace = rows.find(row => row.kind === 'trace')
   assert(trace?.kind === 'trace' && trace.events.map(item => item.seq).join() === '2,7,3,4,8', 'A summary sits where its first live text appeared')
+}
+
+{
+  // A thought is trace content from its first event to the settled turn, the assistant's text is a message, and
+  // an interruption changes no row. One turn per chat, in the events that chat's server writes.
+  const chats = [
+    { name: 'Cursor', backend: 'cursor' as const, thought: {}, native: {} },
+    // A server from before 2026-11-28: every Cursor thought is commentary without a backend.
+    { name: 'Cursor on an older server', backend: 'cursor' as const, thought: { phase: 'commentary' }, native: {} },
+    { name: 'Antigravity', backend: 'gemini' as const, thought: { phase: 'summary' }, native: { backend: 'gemini' as const } },
+    { name: 'Claude', backend: 'claude' as const, thought: {}, native: {} },
+  ]
+  // What each row lays out: a trace card hides promoted commentary, and commentary while its turn is active.
+  const shown = (rows: TimelineRow[]) => rows.map(row => {
+    const events = row.kind === 'trace'
+      ? row.events.filter(value => !row.promotedCommentaryIds.includes(value.id) && !(row.active && value.phase === 'commentary'))
+      : row.kind === 'message' || row.kind === 'progress' ? row.events : []
+    return `${row.kind === 'trace' ? 'trace' : row.kind === 'message' && row.role === 'user' ? 'user' : 'text'}:${events.map(value => value.seq).join()}`
+  })
+  const seqs = (layout: string[], kind: string) => layout.filter(value => value.startsWith(`${kind}:`)).flatMap(value => value.slice(kind.length + 1).split(',')).filter(Boolean).map(Number)
+  for (const { name, backend, thought, native } of chats) {
+    const live = { ...native, run_id: 'run-live' }
+    const item = (seq: number) => backend === 'gemini' ? { item_id: `thought-${seq}`, reasoning_after_seq: seq - 1 } : {}
+    const tool = { id: 'tool-1', name: 'shell' }
+    const running = [
+      event(1, 'turn_started', { ...live, backend, prompt: 'Do the task' }),
+      event(2, 'reasoning_summary', { ...live, ...thought, ...item(2), text: '**Planning**\n\nFirst thought.' }),
+      event(3, 'tool_started', { ...live, tool }),
+      event(4, 'tool_finished', { ...live, tool, tool_id: tool.id, output: 'ok' }),
+      // Claude's own text between tool calls. It is not a thought: the live edge shows it below the trace card.
+      ...(backend === 'claude' ? [event(5, 'reasoning_summary', { ...live, backend, phase: 'commentary', text: 'The first check passed.' })] : []),
+      event(6, 'reasoning_summary', { ...live, ...thought, ...item(6), text: '**Checking**\n\nSecond thought.' }),
+    ]
+    const stopped = event(9, 'turn_finished', { ...live, backend, stopped: true, result_text: '' })
+    const interrupted = [
+      ...running,
+      event(7, 'turn_queued', { backend, queued_id: 'queued-1', prompt: 'Change direction' }),
+      event(8, 'reasoning_summary', { ...live, ...thought, ...item(8), ...(backend === 'gemini' ? { partial: true } : {}), text: '**Late**\n\nThought flushed by the interruption.' }),
+    ]
+    const next = { ...native, run_id: 'run-next' }
+    const answer = backend === 'claude'
+      ? event(7, 'reasoning_summary', { ...live, backend, phase: 'commentary', text: 'The answer.' })
+      : event(7, 'assistant_text', { ...live, text: 'The answer.', ...(backend === 'gemini' ? { delta: true, item_id: 'text-7' } : {}) })
+    const cuts = {
+      running,
+      'stopped by Stop': [...running, stopped],
+      'interrupted by Send now': [
+        ...interrupted, stopped,
+        event(10, 'turn_queue_run_now', { backend, queued_id: 'queued-1', interrupted_run_id: 'run-live' }),
+        event(11, 'turn_started', { ...next, backend, queued_id: 'queued-1', steer_interrupted_run_id: 'run-live', prompt: 'Change direction' }),
+        event(12, 'reasoning_summary', { ...next, ...thought, ...item(12), text: '**Starting again**\n\nThought of the next turn.' }),
+      ],
+      settled: [...running, answer, event(8, 'turn_finished', { ...live, backend, result_text: 'The answer.' })],
+    }
+    for (const [cut, events] of Object.entries(cuts)) {
+      const layout = shown(projectTimeline(events, [], backend))
+      const thoughts = events.filter(value => value.type === 'reasoning_summary' && value.backend !== 'claude').map(value => value.seq)
+      assert(thoughts.every(seq => seqs(layout, 'trace').includes(seq) && !seqs(layout, 'text').includes(seq)),
+        `${name}, ${cut}: every thought is in a trace card and none is laid out as text: ${layout.join(' | ')}`)
+    }
+    const settled = shown(projectTimeline(cuts.settled, [], backend))
+    assert(seqs(settled, 'text').includes(backend === 'claude' ? 8 : 7) && !seqs(settled, 'trace').some(seq => seq === (backend === 'claude' ? 8 : 7)),
+      `${name}: the answer is a message, not trace content: ${settled.join(' | ')}`)
+    assert(JSON.stringify(shown(projectTimeline(cuts['stopped by Stop'], [], backend))) === JSON.stringify(shown(projectTimeline(running, [], backend))),
+      `${name}: Stop changes no row: ${shown(projectTimeline(running, [], backend)).join(' | ')} -> ${shown(projectTimeline(cuts['stopped by Stop'], [], backend)).join(' | ')}`)
+    const before = shown(projectTimeline(interrupted, [], backend))
+    const after = shown(projectTimeline(cuts['interrupted by Send now'], [], backend))
+    assert(JSON.stringify(after.slice(0, before.length)) === JSON.stringify(before) && after.length === before.length + 2,
+      `${name}: Send now changes no row above the next message: ${before.join(' | ')} -> ${after.join(' | ')}`)
+    if (backend !== 'claude') continue
+    // Send now into a working Claude turn stops nothing: the message starts a new slice of the same run.
+    const liveRows = shown(projectTimeline(running, [], backend))
+    const delivered = shown(projectTimeline([
+      ...running,
+      event(7, 'turn_steered', { ...live, backend, native_steer: true, provider_user_authored: true, prompt: 'Change direction' }),
+      event(8, 'reasoning_summary', { ...live, text: 'Thinking about the new direction.' }),
+    ], [], backend))
+    assert(JSON.stringify(delivered.slice(0, liveRows.length)) === JSON.stringify(liveRows) && delivered.length === liveRows.length + 2,
+      `${name}: a message delivered into the working turn changes no row above it: ${liveRows.join(' | ')} -> ${delivered.join(' | ')}`)
+  }
+
+  // A slice that answered before the delivered message keeps its commentary folded, as a completed turn does.
+  const goal = { run_id: 'run-goal' }
+  const answered = shown(projectTimeline([
+    event(1, 'turn_started', { ...goal, backend: 'codex', prompt: 'Start the goal' }),
+    event(2, 'reasoning_summary', { ...goal, phase: 'commentary', text: 'Checking the build.' }),
+    event(3, 'assistant_text', { ...goal, text: 'First result.' }),
+    event(4, 'turn_steered', { ...goal, backend: 'codex', native_steer: true, provider_user_authored: true, prompt: 'Also handle X' }),
+  ], [], 'codex'))
+  assert(answered.join(' | ') === 'user:1 | trace:2 | text:3 | user:4', `an answered slice keeps its commentary in the trace: ${answered.join(' | ')}`)
+
+  // The server's own notice in a Cursor turn carries its backend and stays public; so does commentary in a chat
+  // of another backend, which no rule about Cursor may fold.
+  const notice = event(2, 'reasoning_summary', { run_id: 'run-notice', backend: 'cursor', phase: 'commentary', text: 'The turn is retried in 30 seconds.' })
+  const bare = event(2, 'reasoning_summary', { run_id: 'run-notice', phase: 'commentary', text: 'Checking the build.' })
+  const start = event(1, 'turn_started', { run_id: 'run-notice', prompt: 'Go' })
+  assert(cursorThoughtEvent(notice, 'cursor') === notice && cursorThoughtEvent(bare, 'codex') === bare && cursorThoughtEvent(bare, undefined) === bare,
+    'only commentary without a backend, in a Cursor chat, is read as a thought')
+  assert(cursorThoughtEvent(bare, 'cursor') === cursorThoughtEvent(bare, 'cursor') && cursorThoughtEvent(bare, 'cursor').phase == null,
+    'a stored Cursor thought maps to one event without the phase, so row reuse keeps comparing references')
+  assert(projectTimeline([start, notice], [], 'cursor').some(row => row.kind === 'progress' && row.events[0] === notice),
+    "the server's Cursor notice stays live progress")
+  assert(projectTimeline([start, bare], [], 'codex').some(row => row.kind === 'progress' && row.events[0] === bare),
+    'commentary in a Codex chat stays live progress')
+
+  // The turn's own backend decides, not the chat's current one: a chat can hold turns of an earlier backend.
+  const update = (seq: number, run: string) => event(seq, 'reasoning_summary', { run_id: run, phase: 'commentary', text: `Update ${seq}.` })
+  const codexTurn = [event(1, 'turn_started', { run_id: 'run-codex', backend: 'codex', prompt: 'Go' }), update(2, 'run-codex')]
+  const switchedToCursor = projectTimeline(codexTurn, [], 'cursor')
+  assert(shown(switchedToCursor).join(' | ') === 'user:1 | text:2',
+    `a Codex turn keeps its commentary public in a chat that is a Cursor chat now: ${shown(switchedToCursor).join(' | ')}`)
+  const cursorTurn = [event(1, 'turn_started', { run_id: 'run-cursor', backend: 'cursor', prompt: 'Go' }), update(2, 'run-cursor')]
+  const switchedToClaude = projectTimeline(cursorTurn, [], 'claude')
+  assert(shown(switchedToClaude).join(' | ') === 'user:1 | trace:2',
+    `an older server's Cursor thought is trace content in a chat that is a Claude chat now: ${shown(switchedToClaude).join(' | ')}`)
+  assert(switchedToClaude.some(row => row.kind === 'trace' && row.backend === 'cursor') && switchedToCursor.every(row => row.kind !== 'trace'),
+    'the trace row carries its turn\'s backend for the pages it loads later')
+  // A window cut before the turn's start still learns the backend from the turn's end.
+  const cutWindow = projectTimeline([update(2, 'run-cursor'), event(3, 'turn_finished', { run_id: 'run-cursor', backend: 'cursor', result_text: 'Done.' })], [], 'claude')
+  assert(shown(cutWindow).join(' | ') === 'trace:2 | text:3', `the turn's end names its backend too: ${shown(cutWindow).join(' | ')}`)
+  // A run with neither in the window is read by the chat's backend.
+  assert(shown(projectTimeline([update(2, 'run-unknown')], [], 'cursor')).join(' | ') === 'trace:2'
+    && shown(projectTimeline([update(2, 'run-unknown')], [], 'codex')).join(' | ') === 'text:2',
+    'a run whose start and end are outside the window is read by the chat\'s backend')
+
+  // A search jump projects its own window: a hit on an early thought of a running older-server turn must be found
+  // in it. Read as commentary, only the last 20 would be in a row.
+  const longTurn = [event(1, 'turn_started', { run_id: 'run-long', backend: 'cursor', prompt: 'Go' }), ...Array.from({ length: 25 }, (_, index) => update(index + 2, 'run-long'))]
+  const jumpWindow = projectPresentableHistory(longTurn.slice(1), [], 'cursor')
+  assert(jumpWindow !== null && timelineTargetIsRepresented(jumpWindow, { eventId: 'event-3', seq: 3 }),
+    'a search hit on an early thought of a running older-server Cursor turn is in the projected window')
 }

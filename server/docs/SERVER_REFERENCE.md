@@ -898,8 +898,23 @@ and the model reads it at once; one that cannot join ends the run with the
 model's own reply and starts at once. Either way the tasks stay alive on the
 chat's CLI connection and their completion wakes the model inside whichever
 run is open.
-Stop interrupts the CLI, which kills every background task, agents included;
-that is CLI behaviour and the only way to end such a run early. Shells
+Stop ends the turn and leaves those tasks running, as Esc does in Claude
+Code. The interrupt sent to the CLI carries `spare_background_tasks` (read by
+CLI 2.1.332; a CLI that does not read it ends the turn's agents and keeps its
+shells), the run ends as stopped, and the tasks stay on the chat's CLI
+connection, also across a second Stop on the then idle chat. The next run
+adopts them and their completion wakes the model inside it. With no run open
+the CLI wakes the model by itself: the server records the task's end for the
+chat's subagent rows, and the model's reply is imported when the chat is next
+opened. `GET /api/sessions/{id}/background-activity` lists what the chat's
+process still runs (an agent carries `kind: "agent"`), and
+`POST /api/sessions/{id}/background-activity/stop` with one `id` ends that
+task through the CLI's `stop_task`, with or without a run open; the
+capability field `background_activity_v1.claude_tasks` says a server does
+both. Deleting or rewinding the chat, and a server restart, end the chat's
+process and every task with it. A context-usage sample that fails or times
+out resets an idle process only when it tracks no task; with tasks running
+the process is kept and the request reports that. Shells
 detached with `nohup`, `disown`, `setsid` or `&` are still refused by a
 PreToolUse hook because nothing tracks them. On the one-shot `claude -p`
 transport the CLI closes its input with the reply and kills background shells
@@ -955,6 +970,11 @@ transport stderr is drained while the CLI runs. A Codex parent turn waiting
 for its subagents re-reads the spawn tree every 60 s
 (`CODEX_CHILD_CONTINUATION_PROBE_SECONDS`) and ends as completed at the idle
 limit; a Codex turn waiting for the user's approval or answer is not idle.
+A Cursor turn is not idle while a tool call its CLI started is open (a
+sub-agent, a shell command) or while work that a call left in the background
+still runs; the absolute turn limit bounds that wait. With neither, 900 s
+without a stream line end the CLI process, and the turn continues in a new
+process on the same conversation, at most 3 times in a row without progress.
 
 Claude-controls capability v3 adds authenticated MCP management without
 changing global API contract v13. Clients gate on
@@ -1596,6 +1616,43 @@ Large clients should page history instead of loading every event at once.
 The subagents endpoint folds Claude local-agent lifecycle records into bounded
 `subagent_state` snapshots without returning provider prompts, raw events,
 tool-result output, commands, or output-file paths.
+
+For a Cursor chat the same endpoint returns one `subagent_state` record
+(`backend: "cursor"`) per `task` tool call of the chat's Cursor runs. The Cursor
+CLI (verified with 2026.11.22) runs every sub-agent inside the turn's own
+process, and its `stream-json` output names a sub-agent only when its `task`
+call starts and when it returns. The record's name, start, state and end
+therefore come from the chat's `tool_started`, `tool_finished` and turn-end
+events: `running`, then `completed`, `failed` (a non-zero exit code),
+or `stopped` (the call was open when the turn was stopped). A call started
+with `run_in_background` returns at once; its sub-agent stays `running` until
+its transcript or its turn ends, because the CLI keeps the turn open for it.
+No sub-agent outlives its turn.
+
+What a sub-agent does between start and end is read from the CLI's local
+store, in the working directory the run's `process_started` event recorded:
+the store whose metadata names the `task` call (or the resumed agent id) gives
+the sub-agent's id (`subagent_provider_ref`), its type (`subagent_kind`) and
+its plaintext transcript under `agent-transcripts/<session>/subagents/`. The
+CLI appends a transcript row for a step once the step's tool calls have
+returned, so the latest entry is the last finished step, not a tool that is
+still running. Each tool call becomes one `subagent_log` entry: the tool's
+name with its description, search pattern or path (relative to the working
+directory); the last message without a tool call becomes `subagent_summary`.
+Prompts, commands, tool output and the sub-agent's other text are not
+returned. Rows carry no time, so an entry has the transcript's modification
+time at the read that found it. A record's `seq` is the seq of the chat event
+that last changed it; steps read from the transcript change `subagent_activity`
+and `subagent_log` at an unchanged `seq`. Without a readable store (another
+home directory, a removed store) the record keeps its name, state and times.
+A record is created at the first `tool_started` of a call; a repeated one (the
+CLI repeats a call's start after a reconnect, and a retried turn records it
+again) leaves the record as it is. The transcript of a sub-agent that has
+ended is read until one read that began after its end reached the end of the
+file, so a store the CLI wrote late, or a read that failed, is picked up by
+the next request. The fold is cached per chat, lists a working directory's
+stores once per request, and re-reads only appended events and transcript
+rows, one row at a time; no event is written.
 
 ### Synchronized side conversations
 

@@ -74,6 +74,11 @@ assert.equal(
   false,
   'trace rows must invalidate when commentary is promoted out of the trace',
 )
+assert.equal(
+  sameTimelineRow(activeTrace, { ...activeTrace, backend: 'cursor' }),
+  false,
+  "trace rows must invalidate when the turn's backend changes, which decides how its loaded pages are read",
+)
 
 const progress: TimelineRow = {
   kind: 'progress',
