@@ -19,6 +19,9 @@ from typing import NamedTuple
 
 POLL_SECONDS = 0.02
 DESCENDANT_SNAPSHOT_INTERVAL_SECONDS = 0.1
+# Cursor CLI `--print` handles SIGINT (aborting background sub-agents and flushing
+# SQLite stores + JSONL transcripts in ~0.35-0.4s) but exits abruptly on SIGTERM.
+INTERRUPT_GRACE_SECONDS = 0.8
 TERMINATE_GRACE_SECONDS = 0.5
 # The server gives this wrapper a bounded grace window before killing it. Keep
 # each process-table probe well below that outer deadline even if ``ps`` wedges.
@@ -202,6 +205,8 @@ def _terminate_child_group(
     child: subprocess.Popen[bytes],
     group: int,
     tracked_descendants: tuple[_ProcessIdentity, ...] = (),
+    *,
+    graceful_interrupt: bool = False,
 ) -> None:
     known = {identity.pid: identity for identity in tracked_descendants}
 
@@ -213,12 +218,43 @@ def _terminate_child_group(
         initial_snapshot,
         child_alive=child.poll() is None,
     )
+    if graceful_interrupt and child.poll() is None:
+        # Give Cursor CLI a bounded SIGINT window to abort active sub-agents and
+        # flush its SQLite stores and JSONL transcripts cleanly before escalating
+        # to SIGTERM/SIGKILL across the process group and detached descendants.
+        try:
+            os.kill(child.pid, signal.SIGINT)
+        except (OSError, ProcessLookupError):
+            pass
+        int_deadline = time.monotonic() + INTERRUPT_GRACE_SECONDS
+        while child.poll() is None and time.monotonic() < int_deadline:
+            time.sleep(0.05)
+            snapshot = _process_snapshot()
+            _track_child_processes(
+                child.pid,
+                group,
+                known,
+                snapshot,
+                child_alive=child.poll() is None,
+            )
+
+    pre_term_snapshot = _process_snapshot()
+    _track_child_processes(
+        child.pid,
+        group,
+        known,
+        pre_term_snapshot,
+        child_alive=child.poll() is None,
+    )
     descendants = tuple(known.values())
+    live_survivors = _matching_survivors(descendants, pre_term_snapshot)
+    if child.poll() is not None and not live_survivors:
+        return
     detached = tuple(
-        identity for identity in descendants if identity.process_group != group
+        identity for identity in live_survivors if identity.process_group != group
     )
     group_members = tuple(
-        identity for identity in descendants if identity.process_group == group
+        identity for identity in live_survivors if identity.process_group == group
     )
     if child.poll() is None or group_members:
         try:
@@ -339,6 +375,7 @@ def main(argv: list[str]) -> int:
         child,
         child_group,
         tuple(tracked_descendants.values()),
+        graceful_interrupt=interrupted,
     )
     return 143 if interrupted else int(child.returncode or 0)
 

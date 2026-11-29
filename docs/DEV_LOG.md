@@ -1,5 +1,33 @@
 # Public development log
 
+## 2026-11-30 — Cursor interrupted sub-agent survival, graceful SIGINT teardown, and recovery hardening
+
+- Fixed Cursor sub-agents dying uncleanly, losing resumable state, or being dropped on Stop / Send now / double-interrupt / retry transitions (`server/cursor_process_guard.py`, `server/cursor_history.py`, `server/agent_server.py`):
+- **Graceful `SIGINT` teardown before `SIGTERM`/`SIGKILL` (`server/cursor_process_guard.py`, `server/agent_server.py`):**
+  - Empirical testing against Cursor CLI `2026.11.22` showed `cursor-agent --print` handles `SIGINT` (cleanly aborting active background sub-agents and flushing SQLite `store.db` + JSONL transcripts in ~0.35–0.4 s) while exiting abruptly on `SIGTERM`.
+  - Updated `_terminate_child_group` (`graceful_interrupt=interrupted`) to deliver `SIGINT` to the child process first with a bounded `0.8 s` grace window (`INTERRUPT_GRACE_SECONDS`), tracking descendants throughout and returning immediately once the child and all tracked descendants exit, then falling back to the existing `SIGTERM` (`0.5 s`) -> `SIGKILL` sweep for any remaining process-group members or detached descendants (e.g. foreground sub-agent shells). Raised default `CURSOR_GUARD_TEARDOWN_GRACE_SECONDS` from `1.5` to `2.0` to cover the combined window.
+- **Aborted transcript & live `/subagents` snapshot parity (`server/agent_server.py`):**
+  - Updated `_subagent_run_ended_in_transcript` to ignore `{"type": "turn_ended", "status": "aborted"}` rows written by Cursor CLI on clean `SIGINT` abort so interrupted sub-agents remain recoverable instead of being treated as finished.
+  - Updated `build_cursor_subagent_snapshot` to map `turn_ended` `status == "aborted"` to `("stopped", "Subagent stopped")`, allow resumed background sub-agents to transition to `"completed"`/`"failed"`/`"stopped"` live when their own run (`run == run_index`) ends instead of staying `"running"` until parent turn end, populate `subagent_provider_ref` early from background receipts, and read direct sub-agent transcript files when an early-interrupted background sub-agent's empty `store.db` was removed on `SIGINT`.
+- **Double-interrupt, partial-resume, alias, and in-turn retry preservation (`server/agent_server.py`):**
+  - Fixed `run_cursor` / `_run_cursor_process_impl` (passed `noted_interrupted_subagents` from `_start_turn_locked`) so an interrupted or failed follow-up turn preserves still-uncompleted prior `cursor_interrupted_subagents` even after `prompt_stored=True` (for example, running a `Shell` tool before Stop/Send now, or resuming only one of two sub-agents before a second interrupt), while dropping sub-agents that completed cleanly and clearing the record on clean terminal completion.
+  - Resolved `cursor_subagent_aliases` during eager Stop collection after `cursor_fork` rewinds.
+  - Wired in-turn `RESOURCE_EXHAUSTED` / `idle_ended` retries to carry `[AgentsDock interrupted sub-agents]` continue notes (recognized by `is_cursor_provider_retry_prompt` via the in-turn header marker without misclassifying user `"go on"` messages) and preserved in-turn cut-off sub-agents if the user clicks Stop during a retry wait.
+- **Early-interrupt unresumable detection & non-Shell interrupted-step classification (`server/cursor_history.py`, `server/agent_server.py`):**
+  - Exposed `has_root_blob` from `cursor_history.store_metadata` whenever `latestRootBlobId` is present; marked sub-agent stores with empty `latestRootBlobId` and background sub-agents whose empty stores were removed by `cursor-agent` `dispose()` as `resumable: False` across eager Stop collection, `derive_cursor_interrupted_subagents`, and `cursor_fork` rewind (`_cursor_task_input_kind` handles Cursor CLI's protobuf oneof `subagentType` dicts like `{"unspecified": {}}` without stringifying them).
+  - Updated `format_cursor_interrupted_subagents_note` to instruct the model to start a fresh `Task` call (instead of calling `resume` and failing with `"conversation state is no longer available"`) for unresumable entries while keeping all-resumable notes unchanged.
+  - Extended `cursor_history._is_interrupted_tool_result` with Cursor CLI's exact non-Shell synthetic interruption error template (`"Error: <ToolName> was interrupted by the user after <N>ms before it completed."` when `isError` is `True`).
+- **Tests run (targeted single-module runs; full suite left to the coordinator's merged-tree run):**
+  - Added unit tests across `server/tests/test_cursor_process_guard.py`, `server/tests/test_subagent_snapshot.py`, `server/tests/test_run_cursor.py`, and `server/tests/test_session_rewind.py`.
+  - Passed all 7 affected modules sequentially (507/507): `test_cursor_process_guard`, `test_subagent_snapshot`, `test_session_rewind`, `test_queue_steer`, `test_runtime_diagnostics`, `test_cursor_local_import`, and `test_run_cursor`.
+- **Real-app verification (isolated scratch `agent_server.py` + real Cursor CLI `2026.11.22` over HTTP API):**
+  - (1) Two parallel background sub-agents interrupted via Send now: zero orphan `sleep` processes, both resumed cleanly to finish outputs, and `/subagents` reported the initial runs `"stopped"` and resumed runs `"completed"`;
+  - (2) Double-interrupt: Turn 1 launched two background sub-agents -> Send now Turn 2 ran a `Shell` command (`prompt_stored=True`) -> Stop Turn 2 -> `cursor_interrupted_subagents` retained both workers -> Turn 3 resumed both and finished both outputs;
+  - (3) Foreground `Task` interrupted via Stop: zero orphan `sleep` processes after `SIGINT` + descendant sweep, persisted cleanly, and resumed on Turn 2;
+  - (4) Early interrupt (~0.2 s after background receipt, before `latestRootBlobId`): recorded `resumable: False` with `kind: None`, `/subagents` reported `"stopped"`, and Turn 2 completed cleanly with zero dead-resume errors.
+- **Untested boundaries:** Live provider-triggered `RESOURCE_EXHAUSTED` / `idle_ended` mid-sub-agent retry and Desktop/Mobile UI rendering (no client code changed; server API shapes are unchanged except `resumable: False` in private server session state). Full server/client test suites are deferred to the coordinator's merged-tree run.
+- Availability: source only. Needs an AgentsServer update; no app update.
+
 ## 2026-11-30 — Chat menu "Handover to…" and "@New agent" Handover & archive across Server, Desktop, and Mobile
 
 - Added full-stack support for one-click chat handover and opt-in worker handover-and-archive across `server/`, `electron/`, and `mobile-react/`:

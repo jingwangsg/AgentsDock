@@ -1098,6 +1098,83 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(by_name["Foreground worker"]["subagent_run_index"], 0)
         self.assertEqual(by_name["Finish foreground"]["subagent_run_index"], 1)
 
+    def test_aborted_turn_ended_marks_stopped_and_resumed_background_task_completes_live(self) -> None:
+        tx_path = self.sub_agent("agent-bg", "call-bg-1", [
+            self.prompt("Background worker", "2:21"),
+            self.step(("Read", {"path": "part1.py"})),
+            self.prompt("Continue background worker", "2:22"),
+            self.step(("Read", {"path": "part2.py"})),
+            self.step(text="Background resume finished."),
+        ], parent="parent-1")
+        # First run ended with status="aborted" (SIGINT); second run ended with status="success".
+        tx_path.write_text(
+            "\n".join([
+                json.dumps(self.prompt("Background worker", "2:21")),
+                json.dumps(self.step(("Read", {"path": "part1.py"}))),
+                json.dumps({"type": "turn_ended", "status": "aborted", "error": "User aborted/interrupted manually."}),
+                json.dumps(self.prompt("Continue background worker", "2:22")),
+                json.dumps(self.step(("Read", {"path": "part2.py"}))),
+                json.dumps(self.step(text="Background resume finished.")),
+                json.dumps({"type": "turn_ended", "status": "success"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # Turn 1 launched agent-bg in background and was interrupted; Turn 2 resumed it in background
+        # and is STILL RUNNING (no turn_finished yet on run-2), yet run 2's turn_ended=success is on disk.
+        self.start_task("call-bg-1", "Background worker", run_id="run-1")
+        self.add(
+            "tool_finished",
+            run_id="run-1",
+            tool_id="call-bg-1",
+            exit_code=0,
+            output=json.dumps({"agentId": "agent-bg", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}),
+        )
+        self.add("turn_stopped", run_id="run-1", backend="cursor")
+        self.add("process_started", run_id="run-2", backend="cursor", cwd=str(self.cwd))
+        self.start_task("call-bg-2", "Continue background worker", run_id="run-2", resume="agent-bg")
+        self.add(
+            "tool_finished",
+            run_id="run-2",
+            tool_id="call-bg-2",
+            exit_code=0,
+            output=json.dumps({"agentId": "agent-bg", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}),
+        )
+
+        # Also launch an early-aborted background task whose store was deleted by cursor-agent dispose().
+        early_tx = tx_path.parent / "agent-early.jsonl"
+        early_tx.write_text(
+            "\n".join([
+                json.dumps(self.prompt("Early worker", "2:23")),
+                json.dumps({"type": "turn_ended", "status": "aborted", "error": "User aborted/interrupted manually."}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.start_task("call-early", "Early worker", run_id="run-2")
+        self.add(
+            "tool_finished",
+            run_id="run-2",
+            tool_id="call-early",
+            exit_code=0,
+            output=json.dumps({"agentId": "agent-early", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}),
+        )
+
+        with patch.dict(agent_server.STORE.sessions, {
+            self.session_id: {
+                "id": self.session_id,
+                "backend": agent_server.BACKEND_CURSOR,
+                "cursor_session_id": "parent-1",
+            },
+        }, clear=True):
+            by_name = self.states()
+
+        self.assertEqual(by_name["Background worker"]["subagent_status"], "stopped")
+        self.assertEqual(by_name["Continue background worker"]["subagent_status"], "completed")
+        self.assertEqual(by_name["Continue background worker"]["subagent_summary"], "Background resume finished.")
+        self.assertEqual(by_name["Early worker"]["subagent_provider_ref"], "agent-early")
+        self.assertEqual(by_name["Early worker"]["subagent_status"], "stopped")
+        self.assertEqual(by_name["Early worker"]["subagent_activity"], "Subagent stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

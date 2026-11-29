@@ -1181,7 +1181,7 @@ CURSOR_GUARD_TEARDOWN_GRACE_SECONDS = max(
     float(
         agentsdock_setting(
             "CURSOR_GUARD_TEARDOWN_GRACE_SECONDS",
-            "1.5",
+            "2.0",
         )
     ),
 )
@@ -2203,10 +2203,20 @@ def is_cursor_provider_retry_prompt(
         return True
     if include_bare_go_on and stripped == CURSOR_PROVIDER_RETRY_PROMPT:
         return True
-    return (
+    if (
         stripped.startswith(CURSOR_STREAM_CEILING_CONTINUE_PREFIX)
         and stripped.endswith(CURSOR_STREAM_CEILING_CONTINUE_SUFFIX)
+    ):
+        return True
+    in_turn_note_marker = (
+        "\n\n[AgentsDock interrupted sub-agents]\n"
+        "The previous Cursor CLI process in this turn was ended"
     )
+    if stripped.endswith("[End AgentsDock interrupted sub-agents]") and in_turn_note_marker in stripped:
+        base = stripped.partition(in_turn_note_marker)[0].strip()
+        if base in CURSOR_PROVIDER_RETRY_PROMPTS:
+            return True
+    return False
 # The output recorded for a tool call that was open when its turn was stopped. The subagent snapshot reads it
 # to tell a stopped `task` call from a failed one.
 CURSOR_TOOL_STOPPED_OUTPUT = "Cursor tool stopped before completion."
@@ -34554,6 +34564,39 @@ def _cursor_background_receipt(event: dict[str, Any]) -> bool:
     )
 
 
+def _cursor_background_receipt_agent_id(event: dict[str, Any]) -> str:
+    if event.get("exit_code") != 0:
+        return ""
+    try:
+        receipt = json.loads(str(event.get("output") or ""))
+    except ValueError:
+        return ""
+    if not isinstance(receipt, dict):
+        return ""
+    agent_id = receipt.get("agentId")
+    if isinstance(agent_id, str):
+        cleaned = agent_id.strip()
+        if cleaned and cursor_history.IDENTIFIER.fullmatch(cleaned):
+            return cleaned
+    return ""
+
+
+def _cursor_task_input_kind(tool_input: object) -> str | None:
+    if not isinstance(tool_input, dict):
+        return None
+    for raw in (tool_input.get("subagent_type"), tool_input.get("subagentType")):
+        if isinstance(raw, str) and raw.strip():
+            return compact_subagent_text(raw) or None
+        if isinstance(raw, dict):
+            custom = raw.get("custom")
+            if isinstance(custom, dict) and isinstance(custom.get("name"), str) and custom["name"].strip():
+                return compact_subagent_text(custom["name"]) or None
+            for key in raw:
+                if isinstance(key, str) and key and key != "unspecified":
+                    return compact_subagent_text(key) or None
+    return None
+
+
 def _subagent_run_ended_in_transcript(transcript: Path, run_index: int | None) -> bool:
     run = -1
     last_prompt = ""
@@ -34583,6 +34626,10 @@ def _subagent_run_ended_in_transcript(transcript: Path, run_index: int | None) -
                             return False
                     continue
                 if row.get("type") == "turn_ended":
+                    # Cursor CLI writes status="aborted" when interrupted cleanly by SIGINT;
+                    # only non-aborted endings (success/error) ended the sub-agent run.
+                    if str(row.get("status") or "").strip().lower() == "aborted":
+                        continue
                     if run_index is None:
                         latest_ended = True
                     elif run == run_index or (run < 0 and run_index == 0):
@@ -34651,6 +34698,8 @@ async def format_cursor_interrupted_subagents_note(
         def _load_interrupted_progress() -> dict[str, dict[str, Any]]:
             loaded: dict[str, dict[str, Any]] = {}
             for item in interrupted_subagents:
+                if item.get("resumable") is False:
+                    continue
                 aid = str(item.get("agent_id") or "").strip()
                 if aid:
                     loaded[aid] = cursor_history.subagent_progress_summary(aid, note_cwd)
@@ -34664,11 +34713,25 @@ async def format_cursor_interrupted_subagents_note(
             type(exc).__name__,
         )
     has_progress = False
+    has_resumable = False
+    has_unresumable = False
     bullet_lines: list[str] = []
     for subagent in interrupted_subagents:
         aid = str(subagent.get("agent_id") or "").strip()
         if not aid:
             continue
+        is_resumable = subagent.get("resumable") is not False
+        safe_desc = _sanitize_interrupted_subagent_note_text(subagent.get("description")) or "Sub-agent"
+        safe_kind = _sanitize_interrupted_subagent_note_text(subagent.get("kind"), max_len=48)
+        if not is_resumable:
+            has_unresumable = True
+            bullet_lines.append(
+                f"- {safe_desc}"
+                f"{' (' + safe_kind + ')' if safe_kind else ''}: agent ID {aid}"
+                " (interrupted before saving conversation state; cannot be resumed)\n"
+            )
+            continue
+        has_resumable = True
         progress = progress_by_agent.get(aid) or {}
         progress_parts: list[str] = []
         completed = progress.get("completed_steps")
@@ -34690,8 +34753,6 @@ async def format_cursor_interrupted_subagents_note(
         if progress_parts:
             has_progress = True
         progress_suffix = f" ({'; '.join(progress_parts)})" if progress_parts else ""
-        safe_desc = _sanitize_interrupted_subagent_note_text(subagent.get("description")) or "Sub-agent"
-        safe_kind = _sanitize_interrupted_subagent_note_text(subagent.get("kind"), max_len=48)
         bullet_lines.append(
             f"- {safe_desc}"
             f"{' (' + safe_kind + ')' if safe_kind else ''}: agent ID {aid}"
@@ -34704,6 +34765,45 @@ async def format_cursor_interrupted_subagents_note(
         if has_progress
         else ""
     )
+    mixed_unresumable_guidance = (
+        " Entries marked as interrupted before saving conversation state cannot be resumed with `resume`; "
+        "restart them with a fresh Task tool call instead."
+        if has_resumable and has_unresumable
+        else ""
+    )
+    if not has_resumable:
+        if in_turn_continue:
+            return (
+                "[AgentsDock interrupted sub-agents]\n"
+                "The previous Cursor CLI process in this turn was ended while these sub-agents were still running. "
+                "They ended with it and returned nothing:\n"
+                + "".join(bullet_lines)
+                + "They were interrupted before saving resumable conversation state, so calling the Task tool with "
+                "`resume` will fail for them. Restart the needed work with a fresh Task tool call.\n"
+                "[End AgentsDock interrupted sub-agents]"
+            )
+        if interrupted_by_send_now:
+            return (
+                "\n\n[AgentsDock interrupted sub-agents]\n"
+                "The message above was sent with Send now, which interrupted the running turn while these "
+                "sub-agents were still in progress. They ended with that turn and returned nothing:\n"
+                + "".join(bullet_lines)
+                + "They were interrupted before saving resumable conversation state, so calling the Task tool with "
+                "`resume` will fail for them. Unless the message above cancels, stops, or replaces that work with a "
+                "different direction, restart each one alongside handling the message above with a fresh Task tool "
+                "call. If the message cancels that work or redirects you away from it, leave them stopped.\n"
+                "[End AgentsDock interrupted sub-agents]\n"
+            )
+        return (
+            "\n\n[AgentsDock interrupted sub-agents]\n"
+            "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
+            "They ended with it and returned nothing:\n"
+            + "".join(bullet_lines)
+            + "They were interrupted before saving resumable conversation state, so calling the Task tool with "
+            "`resume` will fail for them. If the message above still calls for that work, start a fresh Task tool "
+            "call for it. If the message asks for something else, leave them as they are.\n"
+            "[End AgentsDock interrupted sub-agents]\n"
+        )
     if in_turn_continue:
         return (
             "[AgentsDock interrupted sub-agents]\n"
@@ -34712,7 +34812,7 @@ async def format_cursor_interrupted_subagents_note(
             + "".join(bullet_lines)
             + "Each one still has the context of its work so far. Continue that work by calling the Task tool "
             "with `resume` set to the agent ID and a prompt that says what remains; a command it was running "
-            f"when it was interrupted did not finish.{progress_guidance}\n"
+            f"when it was interrupted did not finish.{progress_guidance}{mixed_unresumable_guidance}\n"
             "[End AgentsDock interrupted sub-agents]"
         )
     if interrupted_by_send_now:
@@ -34725,7 +34825,7 @@ async def format_cursor_interrupted_subagents_note(
             "stops, or replaces that work with a different direction, continue each one alongside "
             "handling the message above by calling the Task tool with `resume` set to the agent ID and "
             "a prompt that says what remains; a command it was running when it was interrupted did not "
-            f"finish.{progress_guidance} If the message cancels that work or redirects you away from it, "
+            f"finish.{progress_guidance}{mixed_unresumable_guidance} If the message cancels that work or redirects you away from it, "
             "leave them stopped.\n"
             "[End AgentsDock interrupted sub-agents]\n"
         )
@@ -34736,7 +34836,7 @@ async def format_cursor_interrupted_subagents_note(
         + "".join(bullet_lines)
         + "Each one still has the context of its work so far. If the message above still calls for that work, "
         "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
-        f"remains; a command it was running when it was interrupted did not finish.{progress_guidance} If the message asks for "
+        f"remains; a command it was running when it was interrupted did not finish.{progress_guidance}{mixed_unresumable_guidance} If the message asks for "
         "something else, leave them as they are.\n"
         "[End AgentsDock interrupted sub-agents]\n"
     )
@@ -34960,6 +35060,7 @@ def derive_cursor_interrupted_subagents(
                         "tool": tool,
                         "raw_resume": raw_resume,
                         "resume": canonical_resume,
+                        "receipt_agent_id": "",
                         "run_index": run_index,
                         "state": "open",
                     }
@@ -34971,6 +35072,9 @@ def derive_cursor_interrupted_subagents(
                     continue
                 if _cursor_background_receipt(event):
                     entry["state"] = "background"
+                    receipt_agent_id = _cursor_background_receipt_agent_id(event)
+                    if receipt_agent_id:
+                        entry["receipt_agent_id"] = receipt_agent_id
                 elif event.get("output") in {CURSOR_TOOL_STOPPED_OUTPUT, CURSOR_TOOL_UNFINISHED_OUTPUT}:
                     entry["state"] = "open"
                 else:
@@ -35003,18 +35107,26 @@ def derive_cursor_interrupted_subagents(
         {},
         preferred_root_parent_id=run_provider_id,
     )
-    if not stores:
+    has_bg_receipt_cut_off = any(
+        entry["state"] == "background" and entry.get("receipt_agent_id")
+        for entry in target_calls.values()
+    )
+    if not stores and not (has_bg_receipt_cut_off and run_provider_id):
         return [], run_provider_id, None, {}
 
-    resolved_all: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+    resolved_all: list[tuple[dict[str, Any], dict[str, Any] | None, Path | None]] = []
     for entry in target_calls.values():
         found = None
-        for lookup_key in (entry["resume"], entry["raw_resume"], entry["call_id"]):
+        for lookup_key in (entry["resume"], entry["raw_resume"], entry.get("receipt_agent_id") or "", entry["call_id"]):
             if lookup_key and lookup_key in stores:
                 found = stores[lookup_key]
                 break
         if found is not None:
             resolved_all.append((entry, found[0], found[1]))
+        elif entry["state"] == "background" and entry.get("receipt_agent_id"):
+            resolved_all.append((entry, None, None))
+        elif entry["state"] == "closed" and (entry["resume"] or entry["raw_resume"]):
+            resolved_all.append((entry, None, None))
 
     resolved_cut_off = [
         item for item in resolved_all
@@ -35035,6 +35147,8 @@ def derive_cursor_interrupted_subagents(
             return [], None, None, {}
         roots: set[str] = set()
         for _, store, _ in resolved_cut_off:
+            if store is None:
+                continue
             root_parent = str(store.get("root_parent_id") or "").strip()
             if not root_parent:
                 continue
@@ -35049,9 +35163,41 @@ def derive_cursor_interrupted_subagents(
     if not run_provider_id:
         return [], None, None, {}
 
+    real_run_cwd = os.path.realpath(run_cwd)
+    data_dir = cursor_history.data_root(real_run_cwd)
     by_agent_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
     kept_runs_by_agent: dict[str, int] = {}
     for entry, store, transcript in resolved_all:
+        if store is None:
+            fallback_id = str(entry.get("receipt_agent_id") or entry["resume"] or entry["raw_resume"] or "")
+            if not fallback_id:
+                continue
+            if entry["state"] == "closed":
+                by_agent_id.pop(fallback_id, None)
+                kept_runs_by_agent.pop(fallback_id, None)
+                continue
+            if entry["state"] != "background" or not entry.get("receipt_agent_id"):
+                continue
+            if cursor_history.IDENTIFIER.fullmatch(run_provider_id) and cursor_history.IDENTIFIER.fullmatch(fallback_id):
+                candidate_tr = (
+                    data_dir / "projects" / cursor_history.project_slug(real_run_cwd)
+                    / "agent-transcripts" / run_provider_id / "subagents" / f"{fallback_id}.jsonl"
+                )
+                if cursor_history.safe_path(candidate_tr, data_dir):
+                    check_run_index = None if tail_truncated else entry["run_index"]
+                    if _subagent_run_ended_in_transcript(candidate_tr, check_run_index):
+                        by_agent_id.pop(fallback_id, None)
+                        kept_runs_by_agent.pop(fallback_id, None)
+                        continue
+            tool_input = entry["tool"].get("input") if isinstance(entry["tool"].get("input"), dict) else {}
+            by_agent_id[fallback_id] = {
+                "agent_id": fallback_id,
+                "description": compact_subagent_text(tool_input.get("description")),
+                "kind": _cursor_task_input_kind(tool_input),
+                "resumable": False,
+            }
+            kept_runs_by_agent[fallback_id] = max(1, entry["run_index"] + 1)
+            continue
         if store.get("root_parent_id") != run_provider_id:
             continue
         agent_id = str(store["id"])
@@ -35062,18 +35208,21 @@ def derive_cursor_interrupted_subagents(
             by_agent_id.pop(agent_id, None)
             kept_runs_by_agent.pop(agent_id, None)
             continue
-        if entry["state"] == "background":
+        if entry["state"] == "background" and transcript is not None:
             check_run_index = None if tail_truncated else entry["run_index"]
             if _subagent_run_ended_in_transcript(transcript, check_run_index):
                 by_agent_id.pop(agent_id, None)
                 kept_runs_by_agent.pop(agent_id, None)
                 continue
         tool_input = entry["tool"].get("input") if isinstance(entry["tool"].get("input"), dict) else {}
-        by_agent_id[agent_id] = {
+        item: dict[str, Any] = {
             "agent_id": agent_id,
             "description": compact_subagent_text(tool_input.get("description")),
             "kind": compact_subagent_text(store.get("type_name")),
         }
+        if store.get("has_root_blob") is False:
+            item["resumable"] = False
+        by_agent_id[agent_id] = item
         store_call_id = str(store.get("tool_call_id") or "")
         run_count = sum(
             1 for call_id, canonical_resume in all_task_calls
@@ -35190,6 +35339,13 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             receipt = json.loads(str(event.get("output") or ""))
                         except ValueError:
                             receipt = None
+                        if isinstance(receipt, dict) and not state["agent_id"]:
+                            receipt_agent_id = receipt.get("agentId")
+                            if (
+                                isinstance(receipt_agent_id, str)
+                                and cursor_history.IDENTIFIER.fullmatch(receipt_agent_id.strip())
+                            ):
+                                state["agent_id"] = receipt_agent_id.strip()
                         # As normalize_cursor_stream_event reads it: a call that left its work running names the
                         # reason, and `isBackground` alone is false for work moved to the background later.
                         reason = receipt.get("backgroundReason") if isinstance(receipt, dict) else None
@@ -35255,13 +35411,40 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         or (stores[state["cwd"]].get(state.get("raw_resume") or "") if state.get("raw_resume") else None)
                     )
                     if state["resume"]
-                    else stores[state["cwd"]].get(state["call_id"])
+                    else (
+                        stores[state["cwd"]].get(state["call_id"])
+                        or (stores[state["cwd"]].get(state["agent_id"]) if state["agent_id"] else None)
+                    )
                 )
                 if found is None:
-                    continue
-                store, state["transcript"] = found
-                state["agent_id"] = str(store["id"])
-                state["kind"] = compact_subagent_text(store.get("type_name")) or state["kind"]
+                    # An early-interrupted background sub-agent may have its empty store removed on SIGINT while
+                    # its transcript file still records `turn_ended` (status="aborted"). Read it directly via
+                    # the background receipt's agentId + parent conversation id so `/subagents` shows "stopped".
+                    if (
+                        state["agent_id"]
+                        and preferred_root_parent_id
+                        and cursor_history.IDENTIFIER.fullmatch(state["agent_id"])
+                        and cursor_history.IDENTIFIER.fullmatch(preferred_root_parent_id)
+                    ):
+                        real_cwd = os.path.realpath(state["cwd"])
+                        data = cursor_history.data_root(real_cwd)
+                        direct_tx = (
+                            data
+                            / "projects"
+                            / cursor_history.project_slug(real_cwd)
+                            / "agent-transcripts"
+                            / preferred_root_parent_id
+                            / "subagents"
+                            / f"{state['agent_id']}.jsonl"
+                        )
+                        if cursor_history.safe_path(direct_tx, data) and direct_tx.is_file():
+                            state["transcript"] = direct_tx
+                    if state["transcript"] is None:
+                        continue
+                else:
+                    store, state["transcript"] = found
+                    state["agent_id"] = str(store["id"])
+                    state["kind"] = compact_subagent_text(store.get("type_name")) or state["kind"]
             try:
                 with state["transcript"].open("rb") as rows:
                     # The rows carry no time: each is given the time the transcript was last written before this read.
@@ -35301,13 +35484,22 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             # A row of an earlier call's run. Rows before any prompt (a transcript in another
                             # form) are every call's, as they were before runs were told apart.
                             continue
-                        if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
+                        if (
+                            row.get("type") == "turn_ended"
+                            and state["background"]
+                            and state["status"] == "running"
+                            and (state["run"] == state["run_index"] or (not state["resume"] and state["run"] < 0))
+                        ):
                             # A background sub-agent's `task` call returned when it started, so its end is read
-                            # here. A resumed one is left to the turn's end: its transcript also holds the ends
-                            # of its earlier runs.
-                            succeeded = row.get("status") == "success"
-                            state.update(status="completed" if succeeded else "failed", updated_at=written_at,
-                                         end_note="Subagent completed" if succeeded else "Subagent failed")
+                            # here once the transcript reaches this call's own run (`run == run_index`).
+                            turn_status = str(row.get("status") or "").strip().lower()
+                            if turn_status == "success":
+                                turn_state, turn_note = "completed", "Subagent completed"
+                            elif turn_status == "aborted":
+                                turn_state, turn_note = "stopped", "Subagent stopped"
+                            else:
+                                turn_state, turn_note = "failed", "Subagent failed"
+                            state.update(status=turn_state, updated_at=written_at, end_note=turn_note)
                         message = row.get("message") if isinstance(row.get("message"), dict) else {}
                         blocks = [
                             block for block in (message.get("content") if isinstance(message.get("content"), list) else [])
@@ -72242,6 +72434,7 @@ async def run_cursor(
     standalone_provider_context: bool = False,
     interrupted_subagents_noted: bool = False,
     interrupted_subagents_noted_run_id: str | None = None,
+    noted_interrupted_subagents: list[dict[str, Any]] | None = None,
 ) -> None:
     from cursor_provider_mcp import CursorToolBroker, CursorRuntimeProfile
 
@@ -72259,6 +72452,7 @@ async def run_cursor(
             standalone_provider_context=standalone_provider_context,
             interrupted_subagents_noted=interrupted_subagents_noted,
             interrupted_subagents_noted_run_id=interrupted_subagents_noted_run_id,
+            noted_interrupted_subagents=noted_interrupted_subagents,
         )
     owner = secrets.token_urlsafe(48)
 
@@ -72289,6 +72483,7 @@ async def run_cursor(
             standalone_provider_context=standalone_provider_context,
             interrupted_subagents_noted=interrupted_subagents_noted,
             interrupted_subagents_noted_run_id=interrupted_subagents_noted_run_id,
+            noted_interrupted_subagents=noted_interrupted_subagents,
         )
     finally:
         await broker.close()
@@ -72305,6 +72500,7 @@ async def run_cursor_process(
     standalone_provider_context: bool = False,
     interrupted_subagents_noted: bool = False,
     interrupted_subagents_noted_run_id: str | None = None,
+    noted_interrupted_subagents: list[dict[str, Any]] | None = None,
 ) -> None:
     """Run one bounded, resumable Cursor CLI turn in a fresh subprocess.
 
@@ -72323,6 +72519,7 @@ async def run_cursor_process(
             standalone_provider_context=standalone_provider_context,
             interrupted_subagents_noted=interrupted_subagents_noted,
             interrupted_subagents_noted_run_id=interrupted_subagents_noted_run_id,
+            noted_interrupted_subagents=noted_interrupted_subagents,
             goal_cleanup_state=goal_cleanup_state,
         )
     finally:
@@ -72614,6 +72811,7 @@ async def _run_cursor_process_impl(
     # Whether this turn's prompt carries the note of the chat's interrupted sub-agents (_start_turn_locked).
     interrupted_subagents_noted: bool = False,
     interrupted_subagents_noted_run_id: str | None = None,
+    noted_interrupted_subagents: list[dict[str, Any]] | None = None,
     goal_cleanup_state: dict[str, bool] | None = None,
 ) -> None:
     from cursor_agent_client import (
@@ -72770,7 +72968,26 @@ async def _run_cursor_process_impl(
     # The sub-agents that a Stop, shutdown, or stream ceiling cut off, and whether the conversation holds this
     # turn's prompt: the first set the chat's record for the next message, the second clears a record whose note
     # the prompt carried.
-    interrupted_subagents: list[dict[str, str]] = []
+    interrupted_subagents: list[dict[str, Any]] = []
+    in_turn_interrupted_subagents: list[dict[str, Any]] = []
+    completed_subagent_ids: set[str] = set()
+    subagent_aliases = (
+        dict(sess["cursor_subagent_aliases"])
+        if isinstance(sess.get("cursor_subagent_aliases"), dict) else None
+    )
+    prior_noted_subagents: list[dict[str, Any]] = (
+        [dict(item) for item in noted_interrupted_subagents if isinstance(item, dict) and item.get("agent_id")]
+        if isinstance(noted_interrupted_subagents, list)
+        else (
+            [
+                dict(item)
+                for item in (sess.get("cursor_interrupted_subagents") or [])
+                if isinstance(item, dict) and item.get("agent_id")
+            ]
+            if interrupted_subagents_noted and isinstance(sess.get("cursor_interrupted_subagents"), list)
+            else []
+        )
+    )
     prompt_stored = False
     # One pass is one start of the CLI; each pass after the first is a retry after the model provider returned
     # RESOURCE_EXHAUSTED. The turn owns what is set above this loop and what is published below it: the working
@@ -73564,6 +73781,21 @@ async def _run_cursor_process_impl(
                             background_tasks.add(normalized["background_task_started"])
                             if tool["name"] == "task":
                                 background_subagents[normalized["background_task_started"]] = tool
+                        elif tool["name"] == "task" and kind == "tool_finished" and exit_code == 0:
+                            raw_resume_id = str((tool.get("input") or {}).get("resume") or "").strip()
+                            if raw_resume_id:
+                                completed_subagent_ids.add(raw_resume_id)
+                                resolved_resume = _resolve_cursor_subagent_alias(raw_resume_id, subagent_aliases)
+                                if resolved_resume:
+                                    completed_subagent_ids.add(resolved_resume)
+                            result_payload = normalized.get("result")
+                            if isinstance(result_payload, dict):
+                                result_agent_id = str(result_payload.get("agentId") or "").strip()
+                                if result_agent_id:
+                                    completed_subagent_ids.add(result_agent_id)
+                                    resolved_agent = _resolve_cursor_subagent_alias(result_agent_id, subagent_aliases)
+                                    if resolved_agent:
+                                        completed_subagent_ids.add(resolved_agent)
                         if (
                             not standalone_provider_context
                             and kind == "tool_finished"
@@ -73591,7 +73823,13 @@ async def _run_cursor_process_impl(
                             event_monotonic if not tool_calls else None
                         )
                 elif kind == "background_task_notice":
+                    completed_task_id = str(normalized.get("task_id") or "").strip()
                     background_tasks.discard(normalized.get("task_id"))
+                    if completed_task_id:
+                        completed_subagent_ids.add(completed_task_id)
+                        resolved_bg = _resolve_cursor_subagent_alias(completed_task_id, subagent_aliases)
+                        if resolved_bg:
+                            completed_subagent_ids.add(resolved_bg)
                     if not tool_calls:
                         model_response_started_monotonic = event_monotonic
                 elif kind == "background_task_timeout":
@@ -73714,21 +73952,43 @@ async def _run_cursor_process_impl(
             for task_id, tool in background_subagents.items()
             if task_id in background_tasks
         ]
-        start_interrupted_subagents: list[dict[str, str]] = []
+        start_interrupted_subagents: list[dict[str, Any]] = []
         collected_task_call_ids: set[str] = set()
-        if (stopped or SERVER_SHUTTING_DOWN or ceiling_terminated) and (not standalone_provider_context or stream_ceiling_ended):
-            # A Stop, server shutdown, or stream ceiling ends the CLI and, inside it, the sub-agents that were still
-            # running: those a `task` call waited for and those a call had left in the background. Each keeps its store,
-            # and a later turn (or an in-turn stream-ceiling continue) can resume it by the id the store names (measured
-            # with 2026.11.22: the same id, store and transcript). One whose store the CLI had not created yet has
-            # nothing to resume and is left out. So is one that a `resume` named from another conversation in this
-            # directory: its store names the conversation that started it, and the CLI resumes it only from there. Kept
-            # by id, so that two calls on one sub-agent list it once. Identity fields only; progress steps are read
-            # freshly when building the note.
-            cut_off = [
-                (str(tool["input"].get("resume") or call_id), tool, call_id)
-                for call_id, tool in outstanding_tools if tool["name"] == "task"
-            ] + [(task_id, tool, str(tool.get("id") or "")) for task_id, tool in active_background_subagents]
+        eager_persist_end = bool(
+            (stopped or SERVER_SHUTTING_DOWN or ceiling_terminated)
+            and (not standalone_provider_context or stream_ceiling_ended)
+        )
+        collect_for_start = bool(
+            eager_persist_end
+            or idle_ended
+            or turn_is_error
+            or proc.returncode not in (0, None)
+        )
+        if collect_for_start:
+            # A Stop, server shutdown, stream ceiling, or retried failure ends the CLI and, inside it, the
+            # sub-agents that were still running: those a `task` call waited for and those a call had left in
+            # the background. Each keeps its store, and a later turn (or an in-turn continue/retry) can resume
+            # it by the id the store names (measured with 2026.11.22: the same id, store and transcript). A
+            # store with an empty `latestRootBlobId` or a background sub-agent whose store was not yet written
+            # (or cleaned up on SIGINT) cannot be resumed with `resume` and is recorded with `resumable=False`
+            # so the model restarts it fresh instead of calling `resume` and failing. A foreground call whose
+            # store the CLI had not created yet has nothing to resume and is left out. So is one that a `resume`
+            # named from another conversation in this directory. Kept by id, so two calls on one sub-agent list
+            # it once. Identity fields only; progress steps are read freshly when building the note.
+            cut_off: list[tuple[tuple[str, ...], dict[str, Any], str, str]] = []
+            for call_id, tool in outstanding_tools:
+                if tool["name"] != "task":
+                    continue
+                raw_resume = str(tool["input"].get("resume") or "").strip()
+                canonical_resume = _resolve_cursor_subagent_alias(raw_resume, subagent_aliases) if raw_resume else ""
+                keys = tuple(k for k in (canonical_resume, raw_resume, call_id) if k)
+                cut_off.append((keys, tool, call_id, ""))
+            for task_id, tool in active_background_subagents:
+                raw_resume = str(tool["input"].get("resume") or "").strip()
+                canonical_resume = _resolve_cursor_subagent_alias(raw_resume, subagent_aliases) if raw_resume else ""
+                canonical_task_id = _resolve_cursor_subagent_alias(task_id, subagent_aliases) if task_id else ""
+                keys = tuple(k for k in (canonical_task_id, task_id, canonical_resume, raw_resume, str(tool.get("id") or "")) if k)
+                cut_off.append((keys, tool, str(tool.get("id") or ""), canonical_task_id or task_id))
 
             def _collect_interrupted_subagents() -> tuple[list[dict[str, Any]], set[str]]:
                 if not cut_off:
@@ -73740,20 +74000,36 @@ async def _run_cursor_process_impl(
                 )
                 collected: OrderedDict[str, dict[str, Any]] = OrderedDict()
                 matched_call_ids: set[str] = set()
-                for key, tool, call_id in cut_off:
-                    if key not in found_stores:
-                        continue
-                    store, _transcript = found_stores[key]
-                    if store.get("root_parent_id") != provider_id:
-                        continue
-                    agent_id = str(store["id"])
-                    if call_id:
-                        matched_call_ids.add(call_id)
-                    collected[agent_id] = {
-                        "agent_id": agent_id,
-                        "description": compact_subagent_text(tool["input"].get("description")),
-                        "kind": compact_subagent_text(store.get("type_name")),
-                    }
+                for keys, tool, call_id, bg_task_id in cut_off:
+                    found = None
+                    for key in keys:
+                        if key in found_stores:
+                            found = found_stores[key]
+                            break
+                    if found is not None:
+                        store, _transcript = found
+                        if store.get("root_parent_id") != provider_id:
+                            continue
+                        agent_id = str(store["id"])
+                        if call_id:
+                            matched_call_ids.add(call_id)
+                        entry: dict[str, Any] = {
+                            "agent_id": agent_id,
+                            "description": compact_subagent_text(tool["input"].get("description")),
+                            "kind": compact_subagent_text(store.get("type_name")),
+                        }
+                        if store.get("has_root_blob") is False:
+                            entry["resumable"] = False
+                        collected[agent_id] = entry
+                    elif bg_task_id and cursor_history.IDENTIFIER.fullmatch(bg_task_id):
+                        if call_id:
+                            matched_call_ids.add(call_id)
+                        collected[bg_task_id] = {
+                            "agent_id": bg_task_id,
+                            "description": compact_subagent_text(tool["input"].get("description")),
+                            "kind": _cursor_task_input_kind(tool["input"]),
+                            "resumable": False,
+                        }
                 return list(collected.values()), matched_call_ids
 
             if cut_off:
@@ -73767,8 +74043,18 @@ async def _run_cursor_process_impl(
                         type(exc).__name__,
                     )
                     start_interrupted_subagents, collected_task_call_ids = [], set()
-        if not standalone_provider_context:
-            interrupted_subagents = start_interrupted_subagents
+        if not standalone_provider_context and eager_persist_end:
+            own_ids = {str(item.get("agent_id") or "") for item in start_interrupted_subagents}
+            carried_in_turn = [
+                dict(item)
+                for item in in_turn_interrupted_subagents
+                if (aid := str(item.get("agent_id") or ""))
+                and aid not in own_ids
+                and aid not in completed_subagent_ids
+            ]
+            interrupted_subagents = [*start_interrupted_subagents, *carried_in_turn]
+        else:
+            interrupted_subagents = []
         emitted_stopped_tool_ids: set[str] = set()
         if outstanding_tools:
             unfinished_reason = (
@@ -73945,7 +74231,19 @@ async def _run_cursor_process_impl(
         # conversation holds what this start was given: the retry resumes it with "go on", a cutoff guidance
         # prompt, or (after a stream ceiling) a truthful continue prompt naming the ceiling, open tools, and
         # interrupted sub-agents. With the root unmoved nothing was stored, and the retry resends the prompt.
+        retry_base_prompt: str | None = None
         if retry_wait is not None:
+            retry_interrupted_by_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
+            for item in start_interrupted_subagents:
+                aid = str(item.get("agent_id") or "")
+                if aid:
+                    retry_interrupted_by_id[aid] = dict(item)
+            for item in in_turn_interrupted_subagents:
+                aid = str(item.get("agent_id") or "")
+                if aid and aid not in retry_interrupted_by_id and aid not in completed_subagent_ids:
+                    retry_interrupted_by_id[aid] = dict(item)
+            retry_interrupted_subagents = list(retry_interrupted_by_id.values())
+            in_turn_interrupted_subagents = retry_interrupted_subagents
             if conversation_root != root_before:
                 if stream_ceiling_ended:
                     interrupted_tools_for_prompt = [
@@ -73958,31 +74256,44 @@ async def _run_cursor_process_impl(
                         stream_ceiling_kind=stream_ceiling_kind or "bytes",
                         stream_ceiling_detail=stream_ceiling_detail or "stream ceiling",
                         interrupted_tools=interrupted_tools_for_prompt,
-                        interrupted_subagents=start_interrupted_subagents,
+                        interrupted_subagents=retry_interrupted_subagents,
                         interrupted_background_commands=interrupted_bg_commands,
                         cwd=cwd,
                         session_id=session_id,
                     )
-                elif response_cutoff:
-                    next_retry_prompt = (
-                        CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT
-                        if cutoff_retries >= 1
-                        else CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT
-                    )
+                    retry_base_prompt = next_retry_prompt
                 else:
-                    next_retry_prompt = CURSOR_PROVIDER_RETRY_PROMPT
+                    if response_cutoff:
+                        retry_base_prompt = (
+                            CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT
+                            if cutoff_retries >= 1
+                            else CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT
+                        )
+                    else:
+                        retry_base_prompt = CURSOR_PROVIDER_RETRY_PROMPT
+                    next_retry_prompt = retry_base_prompt
+                    if retry_interrupted_subagents:
+                        subagent_note = await format_cursor_interrupted_subagents_note(
+                            retry_interrupted_subagents,
+                            cwd,
+                            session_id=session_id,
+                            in_turn_continue=True,
+                        )
+                        if subagent_note:
+                            next_retry_prompt = f"{retry_base_prompt}\n\n{subagent_note}"
             else:
                 next_retry_prompt = provider_prompt
+                retry_base_prompt = provider_prompt
         else:
             next_retry_prompt = None
         if resource_exhausted:
             if next_retry_prompt is None:
                 retry_prompt_kind = "none"
-            elif next_retry_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
+            elif retry_base_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
                 retry_prompt_kind = "cutoff_smaller"
-            elif next_retry_prompt == CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT:
+            elif retry_base_prompt == CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT:
                 retry_prompt_kind = "cutoff"
-            elif next_retry_prompt == CURSOR_PROVIDER_RETRY_PROMPT:
+            elif retry_base_prompt == CURSOR_PROVIDER_RETRY_PROMPT:
                 retry_prompt_kind = "go_on"
             else:
                 retry_prompt_kind = "resend_original"
@@ -74129,14 +74440,14 @@ async def _run_cursor_process_impl(
                 })
         if retry_wait is None:
             break
-        if next_retry_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
+        if retry_base_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
             cutoff_hint = (
                 " The previous response ran without finishing before the provider cut it off again; "
                 "the retry asks Cursor to use smaller sequential edits."
                 if response_cutoff
                 else " The retry resends the request for Cursor to split large outputs into smaller sequential edits."
             )
-        elif next_retry_prompt == CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT:
+        elif retry_base_prompt == CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT:
             cutoff_hint = (
                 " The previous response ran without finishing before the provider cut it off; "
                 "the retry asks Cursor to split large outputs into smaller tool calls."
@@ -74220,23 +74531,63 @@ async def _run_cursor_process_impl(
             goal_cleanup_state["finished"] = True
 
     # The record the next message's note is written from. Set before the turn releases the chat, so that a message
-    # sent with Send now finds it. A turn whose prompt carried the note clears the record once the conversation
-    # holds that prompt, and records the source run id so lazy tail derivation does not re-emit the same note.
-    if interrupted_subagents or (interrupted_subagents_noted and (successful_terminal or prompt_stored)):
-        async with STORE._lock:
-            current = STORE.sessions.get(session_id)
-            if current is not None:
-                if interrupted_subagents:
-                    current["cursor_interrupted_subagents"] = interrupted_subagents
-                    current["cursor_interrupted_subagents_run_id"] = run_id
-                    if current.get("cursor_interrupted_subagents_noted_run_id") == run_id:
-                        current.pop("cursor_interrupted_subagents_noted_run_id", None)
-                else:
-                    current.pop("cursor_interrupted_subagents", None)
-                    current.pop("cursor_interrupted_subagents_run_id", None)
-                    if interrupted_subagents_noted_run_id:
-                        current["cursor_interrupted_subagents_noted_run_id"] = interrupted_subagents_noted_run_id
-                await STORE.save()
+    # sent with Send now finds it. A clean turn whose prompt carried the note clears the record and records the
+    # source run id so lazy tail derivation does not re-emit the same note. An interrupted or failed turn keeps
+    # any still-uncompleted prior interrupted sub-agents alongside its own cut-off sub-agents so partial resume
+    # or consecutive interrupts never silently drop waiting work.
+    if not standalone_provider_context:
+        own_interrupted: list[dict[str, Any]] = []
+        if not successful_terminal:
+            own_by_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
+            for item in interrupted_subagents:
+                aid = str(item.get("agent_id") or "")
+                if aid:
+                    own_by_id[aid] = dict(item)
+            if stopped or ceiling_terminated or SERVER_SHUTTING_DOWN:
+                for item in in_turn_interrupted_subagents:
+                    aid = str(item.get("agent_id") or "")
+                    if aid and aid not in own_by_id and aid not in completed_subagent_ids:
+                        own_by_id[aid] = dict(item)
+            own_interrupted = list(own_by_id.values())
+        carried_prior: list[dict[str, Any]] = []
+        if not successful_terminal and interrupted_subagents_noted and prior_noted_subagents:
+            own_ids = {str(item.get("agent_id") or "") for item in own_interrupted}
+            carried_prior = [
+                dict(item)
+                for item in prior_noted_subagents
+                if (aid := str(item.get("agent_id") or ""))
+                and aid not in own_ids
+                and aid not in completed_subagent_ids
+            ]
+        merged_interrupted = [*own_interrupted, *carried_prior] if not successful_terminal else []
+        should_clear_noted = bool(
+            interrupted_subagents_noted
+            and not merged_interrupted
+            and (successful_terminal or (prompt_stored and (completed_subagent_ids or not prior_noted_subagents)))
+        )
+        if merged_interrupted or should_clear_noted:
+            async with STORE._lock:
+                current = STORE.sessions.get(session_id)
+                if current is not None:
+                    same_conversation = (
+                        not provider_id
+                        or not current.get("cursor_session_id")
+                        or str(current.get("cursor_session_id") or "") == provider_id
+                    )
+                    if merged_interrupted and same_conversation:
+                        current["cursor_interrupted_subagents"] = merged_interrupted
+                        if own_interrupted:
+                            current["cursor_interrupted_subagents_run_id"] = run_id
+                            if current.get("cursor_interrupted_subagents_noted_run_id") == run_id:
+                                current.pop("cursor_interrupted_subagents_noted_run_id", None)
+                        elif interrupted_subagents_noted_run_id:
+                            current["cursor_interrupted_subagents_run_id"] = interrupted_subagents_noted_run_id
+                    elif should_clear_noted:
+                        current.pop("cursor_interrupted_subagents", None)
+                        current.pop("cursor_interrupted_subagents_run_id", None)
+                        if interrupted_subagents_noted_run_id:
+                            current["cursor_interrupted_subagents_noted_run_id"] = interrupted_subagents_noted_run_id
+                    await STORE.save()
 
     terminal_payload = {
         "run_id": run_id,
@@ -80991,6 +81342,7 @@ async def _start_turn_locked(
                 manifest_path,
                 interrupted_subagents_noted=bool(interrupted_subagents),
                 interrupted_subagents_noted_run_id=interrupted_subagents_source_run_id,
+                noted_interrupted_subagents=list(interrupted_subagents) if interrupted_subagents else None,
                 **(
                     {"standalone_provider_context": True}
                     if provider_context_mode == "standalone"
@@ -101486,6 +101838,9 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                         for entry in prefix_interrupted:
                             old_sub_id = str(entry.get("agent_id") or "")
                             if not old_sub_id:
+                                continue
+                            if entry.get("resumable") is False:
+                                updated_entries.append(dict(entry))
                                 continue
                             kept_runs = kept_runs_by_agent.get(old_sub_id, 1)
                             needs_rewind, sub_root_blob_id = cursor_history.subagent_rewind_root_blob_id(

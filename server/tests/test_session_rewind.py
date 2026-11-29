@@ -908,6 +908,33 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         self.assertNotIn("cursor_interrupted_subagents", sess)
         self.assertNotIn("cursor_subagent_aliases", sess)
 
+    async def test_cursor_fork_preserves_unresumable_interrupted_subagent_without_store(self) -> None:
+        roots = self.conversation("Earlier question", "Second question")
+        self.started = {"first": {"cursor_root_blob_id": ""}, "second": {"cursor_root_blob_id": roots[4]}}
+        sess = self.cursor_chat()
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "first", "backend": "cursor", "prompt": "Earlier question"},
+            {"seq": 2, "type": "process_started", "run_id": "first", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": ""},
+            {"seq": 3, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-early", "name": "task", "input": {"description": "Early background worker"}}},
+            {"seq": 4, "type": "tool_finished", "run_id": "first", "backend": "cursor", "tool_id": "call-early",
+             "output": json.dumps({"agentId": "agent-deleted", "isBackground": True}), "exit_code": 0},
+            {"seq": 5, "type": "turn_finished", "run_id": "first", "backend": "cursor", "stopped": True},
+            {"seq": 6, "type": "turn_started", "run_id": "second", "backend": "cursor", "prompt": "Second question"},
+            {"seq": 7, "type": "process_started", "run_id": "second", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": roots[4]},
+            {"seq": 8, "type": "turn_finished", "run_id": "second", "backend": "cursor", "exit_code": 0},
+        ]
+        server.events_path("chat").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        sess["latest_event_seq"] = 8
+
+        result = await server.rewind_session("chat", self.request("second"))
+        self.assertEqual(result["provider_rewind"], "cursor_fork")
+        self.assertEqual(
+            sess.get("cursor_interrupted_subagents"),
+            [{"agent_id": "agent-deleted", "description": "Early background worker", "kind": None, "resumable": False}],
+        )
+        self.assertEqual(sess.get("cursor_interrupted_subagents_run_id"), "first")
+
     async def test_cursor_fork_rewinds_resumed_subagent_store_and_truncates_transcript(self) -> None:
         """S6: T1 stopped -> T2 resumed sub-agent -> Edit T2 rewinds copied store & truncates transcript to T1."""
         import hashlib

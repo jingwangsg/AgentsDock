@@ -292,6 +292,104 @@ class CursorProcessGuardTests(unittest.TestCase):
         self.assertGreaterEqual(deploy.count("cursor_process_guard.py"), 2)
         self.assertIn("cursor_process_guard, secure_peer_delivery", deploy)
 
+    def test_guard_delivers_sigint_before_sigterm_on_interrupt_so_child_can_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ready = root / "ready"
+            flushed = root / "flushed"
+            child = root / "sigint-flush-child.py"
+            child.write_text(
+                "import pathlib, signal, sys, time\n"
+                "def on_sigint(_sig, _frame):\n"
+                f"    pathlib.Path({str(flushed)!r}).write_text('flushed-on-sigint')\n"
+                "    sys.exit(130)\n"
+                "signal.signal(signal.SIGINT, on_sigint)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ready')\n"
+                "while True:\n"
+                "    time.sleep(0.05)\n",
+                encoding="utf-8",
+            )
+            guard_script = (Path(__file__).resolve().parents[1] / "cursor_process_guard.py")
+            guard = subprocess.Popen([
+                sys.executable,
+                str(guard_script),
+                "--parent-pid",
+                str(os.getpid()),
+                "--",
+                sys.executable,
+                str(child),
+            ])
+            try:
+                deadline = time.monotonic() + 3
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                guard.terminate()
+                rc = guard.wait(timeout=3)
+                self.assertEqual(rc, 143)
+                self.assertTrue(flushed.exists())
+                self.assertEqual(flushed.read_text(encoding="utf-8"), "flushed-on-sigint")
+            finally:
+                if guard.poll() is None:
+                    guard.kill()
+                    guard.wait(timeout=3)
+
+    def test_guard_falls_back_to_sigkill_when_child_ignores_sigint_and_sigterm(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ready = root / "ready"
+            descendant_pid_file = root / "descendant.pid"
+            descendant = root / "detached-descendant.py"
+            descendant.write_text(
+                "import os, pathlib, signal, time\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"pathlib.Path({str(descendant_pid_file)!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            child = root / "ignore-both-child.py"
+            child.write_text(
+                "import pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"subprocess.Popen([sys.executable, {str(descendant)!r}], start_new_session=True)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ready')\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            guard_script = (Path(__file__).resolve().parents[1] / "cursor_process_guard.py")
+            guard = subprocess.Popen([
+                sys.executable,
+                str(guard_script),
+                "--parent-pid",
+                str(os.getpid()),
+                "--",
+                sys.executable,
+                str(child),
+            ])
+            descendant_pid = None
+            try:
+                deadline = time.monotonic() + 3
+                while (not ready.exists() or not descendant_pid_file.exists()) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                self.assertTrue(descendant_pid_file.exists())
+                descendant_pid = int(descendant_pid_file.read_text(encoding="utf-8"))
+                guard.terminate()
+                guard.wait(timeout=4)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(descendant_pid, 0)
+            finally:
+                if guard.poll() is None:
+                    guard.kill()
+                    guard.wait(timeout=3)
+                if descendant_pid is not None:
+                    try:
+                        os.kill(descendant_pid, 9)
+                    except ProcessLookupError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()
