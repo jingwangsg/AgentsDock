@@ -4,14 +4,15 @@
  *
  * An error is only what is a defect for the reader in the app as well: an exception thrown by the Canvas or
  * the SDK while rendering, code that does not end, a formula KaTeX rejects, a formula whose backslash a
- * JavaScript string took, a formula in text that nothing typesets. The check runs for every agent on every
- * Canvas, so a doubt is a warning or is left out, and what needs the real page (effects, the charts' drawing,
- * timers) is not run.
+ * JavaScript string took. The check runs for every agent on every Canvas, so a doubt is a warning (a formula
+ * in text that nothing typesets can be meant as source) or is left out, and what needs the real page
+ * (effects, the charts' drawing, timers) is not run.
  *
- * What only the page has (a property of window, document or navigator without a stand-in here) reads as
- * undefined. An exception after such a read is settled by a second run in which the read gives a value:
- * thrown again on the same line it is the Canvas's own and an error; gone, it came from the missing value and
- * is a note with its text.
+ * What only the page has (a property of window, document, navigator, location or performance without a
+ * stand-in here) reads as undefined. An exception after such a read is settled by a second run in which the
+ * read gives a value: thrown again on the same line it is the Canvas's own and an error; gone, it came from
+ * the missing value and is a note with its text. An exception on a path that only the missing value leads to
+ * therefore ends as a note.
  *
  * Two processes. check() runs in the compiler's process; the Canvas's code runs in a child (this file as its
  * main script) with a short environment, a heap limit, a time limit and, where this Node has them, the
@@ -25,8 +26,8 @@
  * source of false errors. A Canvas can import five of React's hooks and the SDK's three, and no class,
  * context or Suspense, so the part of React to reproduce is small: a walk over the element tree that calls
  * each function component. Where the walk differs from React, the difference must not become an error: what
- * the walk itself refuses (Refused) is a warning, what it cannot render (Unchecked) is a note, and an
- * exception raised by the check's own code is a note. Known differences: effects, layout effects and refs to
+ * the walk refuses through its own handling of state and hooks (Refused) is a warning, what it cannot render
+ * (Unchecked) is a note, and an exception raised by the check's own code is a note. Known differences: effects, layout effects and refs to
  * elements never run; a handler's state changes apply at once (no batching) and the next state is rendered
  * after the handler and its promise callbacks ended; memo, forwardRef, lazy, context, Suspense and class
  * components are not rendered (the SDK uses none outside its charts); keys only place a component's state
@@ -124,9 +125,11 @@ function check(source, bundle, parts) {
   // load-bearing: a fault of the check itself must not fail a Canvas that compiled.
   try {
     const payload = { source, javascript, map: bundle.slice(mapAt + MAP_COMMENT.length), parts, literals: source.includes('\\') ? changedLiterals(source) : [] };
-    // Nothing of the agent's environment: it can hold tokens, and the Canvas's code needs none of it.
+    // Nothing of the agent's environment, which can hold tokens. Only what a node binary may need to start
+    // (the directories of its shared libraries, its ICU data) and what dates and numbers are formatted by:
+    // each is a zone, a locale or a list of directories, none a place for a credential.
     const env = {};
-    for (const name of ['TZ', 'LANG', 'LC_ALL']) if (process.env[name]) env[name] = process.env[name];
+    for (const name of ['TZ', 'LANG', 'LC_ALL', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH', 'NODE_ICU_DATA']) if (process.env[name]) env[name] = process.env[name];
     const permission = ['--permission', '--experimental-permission'].find(flag => process.allowedNodeEnvironmentFlags.has(flag));
     function render(flags, present) {
       const child = require('node:child_process').spawnSync(process.execPath, ['--max-old-space-size=' + HEAP_MB, ...flags, __filename],
@@ -146,6 +149,11 @@ function check(source, bundle, parts) {
       for (const doubt of doubts) {
         if (again && again.report.thrown.includes(doubt.thrown)) rendered.findings.push({ level: 'error', rule: 'render', place: doubt.place, message: doubt.error });
         else rendered.notes.push(doubt.note);
+      }
+      // The first run may have stopped at the doubt (while the module loads, nothing is rendered): what the
+      // second found in the text it rendered counts as well. Its exceptions do not: the stand-in may cause them.
+      for (const finding of again ? again.report.findings : []) {
+        if (finding.rule !== 'render' && !rendered.findings.some(known => known.rule === finding.rule && known.message === finding.message)) rendered.findings.push(finding);
       }
       return Object.assign(report, rendered);
     }
@@ -191,12 +199,20 @@ const PAGE = `
   Observer.prototype.takeRecords = function () { return []; };
   globalThis.ResizeObserver = globalThis.IntersectionObserver = globalThis.MutationObserver = Observer;
   globalThis.window = globalThis.self = rest('window', globalThis);
+  var url = 'agentsdock-canvas://check/';
+  globalThis.location = rest('location', { href: url, protocol: 'agentsdock-canvas:', host: 'check', hostname: 'check', port: '', pathname: '/', search: '', hash: '', origin: 'null',
+    toString: function () { return url; }, assign: noop, replace: noop, reload: noop });
   globalThis.document = rest('document', { documentElement: element(), body: element(), head: element(), createElement: element,
     getElementById: function () { return null; }, querySelector: function () { return null; }, querySelectorAll: function () { return []; },
-    addEventListener: noop, removeEventListener: noop, compatMode: 'CSS1Compat', visibilityState: 'visible', hidden: false });
+    addEventListener: noop, removeEventListener: noop, compatMode: 'CSS1Compat', visibilityState: 'visible', hidden: false,
+    baseURI: url, URL: url, documentURI: url, location: globalThis.location, defaultView: globalThis.window, title: '', referrer: '', readyState: 'complete', characterSet: 'UTF-8' });
   globalThis.navigator = rest('navigator', { userAgent: 'AgentsDock Canvas check', language: 'en-US', languages: ['en-US'], onLine: true,
+    platform: 'MacIntel', vendor: '', hardwareConcurrency: 8, maxTouchPoints: 0, cookieEnabled: true,
     clipboard: { writeText: function () { return Promise.resolve(); }, readText: function () { return Promise.resolve(''); } } });
-  globalThis.location = { href: 'agentsdock-canvas://check/', protocol: 'agentsdock-canvas:', host: 'check', hostname: 'check', pathname: '/', search: '', hash: '', origin: 'null' };
+  globalThis.performance = rest('performance', globalThis.performance);
+  globalThis.screen = { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24, pixelDepth: 24 };
+  globalThis.visualViewport = { width: 1280, height: 800, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, addEventListener: noop, removeEventListener: noop };
+  globalThis.outerWidth = 1280; globalThis.outerHeight = 800;
   globalThis.console = new Proxy({}, { get: function () { return noop; } });
   // Nothing scheduled runs: the check ends with the first render of each state.
   globalThis.setTimeout = globalThis.setInterval = globalThis.requestAnimationFrame = function () { return 0; };
@@ -213,8 +229,12 @@ const PAGE = `
 
 // What the walk cannot render: the check gives no verdict on it.
 class Unchecked extends Error {}
-// What React refuses and the walk only reproduces: said as a warning, because the refusal is the walk's.
+// What React refuses and the walk reproduces only through its own handling of state and hooks (a state set in
+// every render, a hook behind a condition): a warning, because the walk may differ from React there.
 class Refused extends Error {}
+// What React refuses whatever the state is (an object as a child, a component that is undefined): reported
+// like an exception of the Canvas, with React's text.
+class Invalid extends Error {}
 
 // Source line (1-based) of each mapping of the bundle's source map: [generated column, source index, source line].
 function decodeMappings(mappings) {
@@ -285,7 +305,8 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     },
     __missing(name) { if (tracking) missing.add(name); return tracking && present; },
     // What Node and every WebView have alike.
-    structuredClone, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, AbortController, performance: { now: () => performance.now() }, crypto: globalThis.crypto,
+    structuredClone, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, AbortController, crypto: globalThis.crypto,
+    performance: { now: () => performance.now(), timeOrigin: performance.timeOrigin, mark() {}, measure() {} },
   // Promise callbacks of the Canvas run at the end of each call into the context, inside its time limit.
   }, { microtaskMode: 'afterEvaluate' });
   vm.runInContext(PAGE, context);
@@ -302,10 +323,14 @@ function render({ source, javascript, map, parts, literals, present }, result, s
   const FormulaText = sdk.tex({ raw: [''] }).type;
   const charts = new Set([sdk.BarChart, sdk.LineChart, sdk.PieChart]);
   const names = new Map(Object.entries(sdk).filter(entry => typeof entry[1] === 'function').map(entry => [entry[1], entry[0]]));
+  // Components whose text props are typed string in sdk.d.ts: a tex value does not compile there.
+  const stringOnly = new Set([sdk.Select, sdk.Checkbox, sdk.Toggle, sdk.TodoList, sdk.TextInput, sdk.TextArea, sdk.UsageBar]);
+  // Elements whose text is meant to be read as source.
+  const SOURCE = new Set(['code', 'pre', 'kbd', 'samp', 'style', 'script', 'textarea']);
 
   // ---- formulas: every call the renderer makes to KaTeX
   const formulas = new Map();   // TeX of the page as written -> KaTeX's reason when it rejects it
-  let probe = null;             // while a text is rendered apart from the page: the formulas KaTeX accepts in it
+  let probe = null;             // while a text is rendered apart from the page: the formulas handed to KaTeX in it
   const typeset = context.katex.renderToString;
   const typesetBefore = new Map();
   context.katex.renderToString = function (tex, options) {
@@ -316,7 +341,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
       try { outcome = { markup: typeset(plain, options) }; } catch (error) { outcome = { error }; }
       typesetBefore.set(key, outcome);
     }
-    if (probe) { if (!outcome.error) probe.push({ tex, display: options.displayMode }); }
+    if (probe) probe.push({ tex, display: options.displayMode, reason: outcome.error ? outcome.error.message : null });
     else formulas.set(tex, outcome.error ? outcome.error.message : null);
     if (outcome.error) throw outcome.error;
     return outcome.markup;
@@ -335,13 +360,14 @@ function render({ source, javascript, map, parts, literals, present }, result, s
   // ---- rendering
   const instances = new Map();  // path of a component in the tree -> { type, cells }: its hook state across renders
   const sources = new Map();    // Markdown and tex sources as the components got them -> the component
-  const plain = new Set();      // text outside Markdown and tex that holds a dollar sign and a backslash
+  const plain = new Map();      // text outside Markdown and tex that holds a dollar sign and a backslash -> labelOf then
   const loose = new Set();      // text after a dollar sign that Markdown or tex shows as text, with a TeX command
   const clicks = [];            // onClick handlers of the elements around the one being rendered
   let frame = null;
   let depth = 0;
   let actions = null;           // controls of the state being rendered; null where the reader cannot use them
-  let text = 'plain';           // what a string being rendered is: 'plain', 'prose' (Markdown or tex output), or null (code)
+  let text = 'plain';           // what a string being rendered is: 'plain', 'prose' (Markdown or tex output), or null (source)
+  let labelOf = '';             // the SDK component being rendered whose text is typed string, so that no tex fits there
   let when = 'while the module loads';
   const within = () => trail.length ? 'in ' + trail.slice(-6).reverse().join(' < ') + (trail.length > 6 ? ' < ...' : '') : '';
   const place = error => [lineOfError(error), within(), when].filter(Boolean).join(', ');
@@ -424,8 +450,8 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     const text = shorten((error && error.detail ? error.detail + ': ' : '') + String(error));
     const thrown = lineOfError(error) + ' ' + text;
     if (error instanceof Unchecked) note('not rendered' + where + ': the Canvas uses ' + error.message + ', which the check does not run');
-    else if (error instanceof Refused) report('warning', 'render', at, error.message + ': the app shows an error instead of the Canvas');
-    else if (thrownAt && thrownAt.includes(__filename)) note('not rendered' + where + ': the check failed (' + shorten(String(error)) + ')');
+    else if (error instanceof Refused) report('warning', 'render', at, error.message + ': the app may show an error instead of the Canvas');
+    else if (!(error instanceof Invalid) && thrownAt && thrownAt.includes(__filename)) note('not rendered' + where + ': the check failed (' + shorten(String(error)) + ')');
     // An undeclared name does not compile, so a name that is not defined here is a global of the page.
     else if (error && error.name === 'ReferenceError' && / is not defined$/.test(error.message)) note('not rendered' + where + ': ' + error.message + ' outside the app');
     else if (present) result.thrown.push(thrown);
@@ -441,7 +467,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     if (typeof node !== 'object') {
       const string = String(node);
       if (text === 'prose') { if (string.includes('$')) for (const piece of string.split('$').slice(1)) if (hasCommand(piece.slice(0, 80))) loose.add(piece); }
-      else if (text === 'plain' && string.includes('$') && string.includes('\\')) plain.add(string);
+      else if (text === 'plain' && string.includes('$') && string.includes('\\')) plain.set(string, labelOf);
       if (typeof node === 'number' && Number.isNaN(node)) report('warning', 'number', within(), 'a number that is NaN reaches the page as the text "NaN"');
       return;
     }
@@ -449,7 +475,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     if (node.$$typeof !== ELEMENT) {
       if (typeof node[Symbol.iterator] === 'function') { walk(Array.from(node), at); return; }
       if (node.$$typeof || typeof node.then === 'function') throw new Unchecked('a child that only React can render');
-      throw new Refused('React: Objects are not valid as a React child (found: object with keys {' + Object.keys(node).join(', ') + '})');
+      throw new Invalid('Objects are not valid as a React child (found: object with keys {' + Object.keys(node).join(', ') + '})');
     }
     const { type, props } = node;
     if (++depth > DEPTH) throw new Unchecked('more than ' + DEPTH + ' levels of elements');
@@ -458,7 +484,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
       if (clickable) clicks.push(props.onClick);
       const outerText = text;
       const outerActions = actions;
-      if (type === 'code' || type === 'pre' || type === 'style' || type === 'script' || type === 'textarea') text = null;
+      if (SOURCE.has(type)) text = null;
       // What the reader cannot reach is still rendered, but its controls are not used.
       const style = props.style || {};
       if (props.hidden || props.inert || style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') actions = null;
@@ -479,8 +505,10 @@ function render({ source, javascript, map, parts, literals, present }, result, s
       if (!instance || instance.type !== type) instances.set(at, instance = { type, cells: [] });
       const outerFrame = frame;
       const outerText = text;
+      const outerLabelOf = labelOf;
       const outerDepth = depth;
       trail.push(names.get(type) || type.name || 'a component');
+      if (stringOnly.has(type) && !labelOf) labelOf = names.get(type);
       try {
         let output;
         let passes = 0;
@@ -512,9 +540,10 @@ function render({ source, javascript, map, parts, literals, present }, result, s
       }
       frame = outerFrame;
       text = outerText;
+      labelOf = outerLabelOf;
       depth = outerDepth;
       trail.pop();
-    } else if (type == null) throw new Refused('React: Element type is invalid: expected a component but got ' + type);
+    } else if (type == null) throw new Invalid('Element type is invalid: expected a string or a component but got: ' + type);
     else throw new Unchecked('an element type the check does not render');
     depth--;
   }
@@ -563,6 +592,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
   const rendered = new Set();
   const used = new Map();
   const pending = [];
+  const limited = new Set();    // controls that still led somewhere new at their last use
   function renderState(after) {
     rendered.add(signature());
     when = after ? 'after ' + after.what : '';
@@ -570,6 +600,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     trail.length = clicks.length = depth = 0;
     frame = null;
     text = 'plain';
+    labelOf = '';
     actions = [];
     internals.H = dispatcher;
     if (!run(() => walk(React.createElement(Canvas), 'canvas'), failed)) return;
@@ -577,7 +608,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     for (const action of actions) {
       const uses = used.get(action.id) || 0;
       if (uses && !(after && after.id === action.id)) continue;
-      if (uses >= CHAIN) { note('a control (' + action.what.replace(/^a click on |^choosing /, '') + ') still led to a new state after ' + CHAIN + ' uses in a row; what comes later was not rendered'); continue; }
+      if (uses >= CHAIN) { limited.add(action.id); continue; }
       used.set(action.id, uses + 1);
       pending.push({ action, from });
     }
@@ -603,6 +634,8 @@ function render({ source, javascript, map, parts, literals, present }, result, s
   // Queued once and never run; a control that waits for its second use has been used.
   const unused = pending.filter(entry => used.get(entry.action.id) === 1).length;
   if (unused) note('rendered ' + rendered.size + ' states in ' + EXPLORE_MS / 1000 + ' s; ' + unused + ' of its controls were not used');
+  // One line of coverage, not one per control: a counter or a pager reaches the limit on every check.
+  if (limited.size) note(limited.size + (limited.size === 1 ? ' control was' : ' controls were') + ' followed up to the limit of ' + CHAIN + ' uses; what comes after that was not rendered');
   result.states = rendered.size;
   result.controls = used.size;
 
@@ -611,8 +644,9 @@ function render({ source, javascript, map, parts, literals, present }, result, s
   when = '';
   trail.length = 0;
   actions = null;
-  // Renders one text apart from the page with the real component and returns the formulas KaTeX accepts in it.
-  function accepted(type, textSource) {
+  // Renders one text apart from the page with the real component and returns the formulas it hands to KaTeX,
+  // each with KaTeX's reason when it rejects it.
+  function formulasIn(type, textSource) {
     probe = [];
     internals.H = dispatcher;
     run(() => walk(React.createElement(type, { source: textSource }), 'probe'), () => {});
@@ -620,8 +654,10 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     probe = null;
     return found;
   }
-  for (const [written, type] of sources) {
-    if (!written.includes('$')) continue;
+  // One formula or text the pass cannot handle costs only itself, not the findings after it.
+  const each = (items, body) => { for (const item of items) { try { body(item); } catch (error) { note('a formula was not checked: the check failed (' + shorten(error && error.message) + ')'); } } };
+  each(sources, ([written, type]) => {
+    if (!written.includes('$')) return;
     let marked = written;
     const restoredLiterals = [];
     for (const literal of literals) {
@@ -630,42 +666,48 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     }
     // A tab at the start of a line is indentation; anywhere else these characters are what is left of \t, \f, \b, \v, \r.
     marked = marked.replace(/[\t\f\b\v\r](?=[A-Za-z])/g, (ch, at) => ch === '\t' && !marked.slice(marked.lastIndexOf('\n', at) + 1, at).trim() ? ch : RESTORED + '\\' + CONTROL_ESCAPES[ch]);
-    if (marked === written) continue;
-    for (const formula of accepted(type, marked)) {
+    if (marked === written) return;
+    each(formulasIn(type, marked), formula => {
       const tex = formula.tex.replace(MARKS, '');
-      if (tex === formula.tex) continue;
+      if (tex === formula.tex) return;
+      // The formula as the literal holds it: in a table row Markdown takes the backslash of a restored \| once more.
+      const held = formula.tex.replace(/([\uE000\uE001])(?!\\)/g, '$1\\');
       // A line break before a letter is most often meant; a formula is reported only where the page shows
       // $...$ as text across that break. Inside $$...$$ a new line that starts with "u" stays a new line,
       // and "$5M" before the break is an amount.
-      const lineBreaksOnly = !formula.tex.includes(RESTORED);
-      if (lineBreaksOnly && (formula.display || /^[0-9]/.test(tex) || marked.slice(marked.indexOf(formula.tex) - 2, marked.indexOf(formula.tex)) === '$$')) continue;
+      const lineBreaksOnly = !held.includes(RESTORED);
+      if (lineBreaksOnly && (formula.reason || formula.display || /^[0-9]/.test(tex) || marked.slice(marked.indexOf(held) - 2, marked.indexOf(held)) === '$$')) return;
+      const onPage = held.replace(/\uE001\\n/g, '\n').replace(/\uE000\\(.)/g, (all, next) => ESCAPES[next] || next);
+      // KaTeX rejects it with its backslashes as well. Where the page hands it to KaTeX as it is, that finding stands.
+      if (formula.reason && formulas.has(onPage)) return;
       // The formula as the page has it now, which KaTeX may have rejected: one finding names the cause.
-      formulas.delete(formula.tex.replace(/\uE001\\n/g, '\n').replace(/\uE000\\(.)/g, (all, next) => ESCAPES[next] || next));
-      const lost = [...new Set(formula.tex.match(/[\uE000\uE001]\\(?:[A-Za-z]+|.)/g).map(command => command.slice(1)))];
+      formulas.delete(onPage);
+      const lost = [...new Set((held.match(/[\uE000\uE001]\\(?:[A-Za-z]+|.)/g) || []).map(command => command.slice(1)))];
       // The literal that holds this formula, and the line of its first backslash in it.
       let line = lineOfText(tex);
       for (const literal of restoredLiterals) {
-        const at = literal.restored.indexOf(formula.tex);
+        const at = literal.restored.indexOf(held);
         if (at >= 0) line = 'L' + literal.lines[(literal.restored.slice(0, at).match(MARKS) || []).length];
       }
-      report('error', 'backslash', line, '"' + shorten(tex) + '" reaches the page without ' + lost.join(', ')
-        + ': a quoted or template string took the backslash (\\t, \\n, \\f, \\b, \\r, \\v become control characters, before other characters it is dropped). Write each backslash twice there, or use String.raw; outside Markdown use the tex tag');
-    }
-  }
-  for (const [tex, reason] of formulas) {
+      report('error', 'backslash', line, '"' + shorten(tex) + '" reaches the page without ' + (lost.join(', ') || 'a backslash')
+        + ': a quoted or template string took the backslash (\\t, \\n, \\f, \\b, \\r, \\v become control characters, before other characters it is dropped). Write each backslash twice there, or use String.raw; outside Markdown use the tex tag'
+        + (formula.reason ? '. With its backslashes KaTeX rejects it as well: ' + shorten(formula.reason.replace(/^KaTeX parse error: /, '')) : ''));
+    });
+  });
+  each(formulas, ([tex, reason]) => {
     if (reason) report('error', 'formula', lineOfText(tex), '"' + shorten(tex) + '" is shown as source: ' + shorten(reason.replace(/^KaTeX parse error: /, '')) + '. Correct the TeX; a dollar sign meant as text is \\$');
-  }
-  for (const piece of loose) {
+  });
+  each(loose, piece => {
     // Not the source of a formula KaTeX rejected, which a tex text shows with its dollar signs.
     if (!formulas.has(piece.trim())) report('warning', 'dollar', lineOfText(piece.trim()), '"$' + shorten(piece) + '" is shown as text, not as a formula: a formula is $...$ with no space after the first sign and with a closing sign; a dollar sign meant as text is \\$');
-  }
+  });
   // Text outside Markdown and tex is shown as typed. Where it holds what tex would typeset, with a TeX
-  // command in it, the reader gets the source of a formula.
-  for (const string of plain) {
-    for (const formula of accepted(FormulaText, string)) {
-      if (hasCommand(formula.tex)) report('error', 'plain', lineOfText(formula.tex), '"$' + shorten(formula.tex) + '$" is shown as typed: outside Markdown, text with a formula is written with the tex tag (tex`...`); an SVG <text> cannot hold one');
-    }
-  }
+  // command in it, the reader gets the source of a formula. That can be meant (a cheat sheet, a regular
+  // expression), so it is a warning that names both ways out.
+  each(plain, ([string, label]) => each(formulasIn(FormulaText, string), formula => {
+    if (!formula.reason && hasCommand(formula.tex)) report('warning', 'plain', lineOfText(formula.tex), '"$' + shorten(formula.tex) + '$" is shown as typed: '
+      + (label ? label + ' takes this text as a string, which cannot hold a formula' : 'for a formula use the tex tag (tex`...`; not inside an SVG <text>), for source shown on purpose use Code or <code>'));
+  }));
 }
 
 module.exports = { check };

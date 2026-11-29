@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import json
 import re
 import shutil
@@ -207,14 +209,22 @@ export default function Report() {
 function Report() { return <Text>x</Text>; }
 export default <Report />;
 """, "", "the default export is an element (<Report />), not a component (Report)"),
-}
-# What React refuses and the check's own walk only reproduces: said, and never an error, because a
-# difference between the walk and React must not fail a Canvas.
-CANVASES_THE_WALK_REFUSES = {
+    # React refuses these two whatever the state is, so the app always shows its error.
     "an object where text goes": (r"""import { Text } from '@zed/canvas';
 const ROW = { name: 'run', when: { start: 1, end: 2 } } as unknown as { name: string; when: string };
 export default function Report() { return <Text>{ROW.name} at {ROW.when}</Text>; }
-""", "in Text < Report", "React: Objects are not valid as a React child (found: object with keys {start, end})"),
+""", "in Text < Report", "Error: Objects are not valid as a React child (found: object with keys {start, end})"),
+    "a component that is not there": (r"""import { Text } from '@zed/canvas';
+const PARTS: Record<string, () => ReturnType<typeof Text>> = { summary: () => <Text>Summary</Text> };
+export default function Report() { const Part = PARTS['details']; return <Part />; }
+""", "in Report", "Error: Element type is invalid: expected a string or a component but got: undefined"),
+}
+# What React refuses and the check reproduces only through its own handling of state and hooks. The walk may
+# differ from React there, so each is a warning that says the app may show an error.
+CANVASES_THE_WALK_REFUSES = {
+    "a state set in every render": (r"""import { Text, useState } from '@zed/canvas';
+export default function Report() { const [count, setCount] = useState(0); setCount(count + 1); return <Text>{count}</Text>; }
+""", "in Report", "React: Too many re-renders"),
     "a hook behind a condition": (r"""import { Button, Text, useState } from '@zed/canvas';
 function Counter({ extra }: { extra: boolean }) {
   const [first] = useState(0);
@@ -250,13 +260,18 @@ export default function Report() {
   const canIdle = Boolean((window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback);
   const width = document.documentElement.clientWidth || window.innerWidth;
   const query = new URL('https://example.com/?run=7').searchParams.get('run');
+  const base = new URL(document.baseURI).protocol + new URL('next', location.href).pathname;
+  const started = new Date(performance.timeOrigin).toISOString().length + window.visualViewport!.width / screen.width;
   useEffect(() => { window.scrollTo(0, 0); document.getElementById('top')!.scrollIntoView(); }, [page]);
   return <Stack>
-    <Text style={{ color: theme.text.primary }}>{sorted[index]} {String(copied)} {stamp > 0 && still ? 'still' : 'moving'} {String(canIdle)} {width} {query} {structuredClone({ a: btoa('x') }).a} {navigator.language}</Text>
+    <Text style={{ color: theme.text.primary }}>{sorted[index]} {String(copied)} {stamp > 0 && still ? 'still' : 'moving'} {String(canIdle)} {width} {query} {structuredClone({ a: btoa('x') }).a} {navigator.language} {base} {started}</Text>
     <Select label="Page" value={page} onChange={setPage} options={Object.keys(PAGES).map(id => ({ value: id, label: id }))} />
     <select value={page} onChange={event => setPage(event.target.value)}><option value="nowhere" disabled>Choose a page…</option><option value="first">First</option></select>
     <fieldset disabled><button onClick={() => setPage('nowhere')}>Inside a disabled fieldset</button></fieldset>
     <div style={{ display: 'none' }}><button onClick={() => setPage('nowhere')}>Not shown</button></div>
+    <div style={{ visibility: 'hidden' }}><button onClick={() => setPage('nowhere')}>Not visible</button></div>
+    <div hidden><button onClick={() => setPage('nowhere')}>Hidden</button></div>
+    <div inert><button onClick={() => setPage('nowhere')}>Inert</button></div>
     <div style={{ pointerEvents: 'none' }}><button onClick={() => setPage('nowhere')}>Not clickable</button></div>
     <button data-page="nowhere" onClick={event => setPage(event.currentTarget.dataset.page!)}>By its data attribute</button>
     <Button onClick={() => dispatch({ type: 'askAgent', prompt: 'Refresh' })}>Ask</Button>
@@ -277,10 +292,10 @@ export default function Report() { return <Text>{localStorage.getItem('x')}</Tex
     # The exception is gone once the read gives a value, so it comes from the missing one; the note names it.
     "a value only the page has, used": (r"""import { Text } from '@zed/canvas';
 export default function Report() {
-  const size = (window as unknown as { visualViewport: { width: number } }).visualViewport.width;
-  return <Text>{size}</Text>;
+  const link = (navigator as unknown as { connection: { effectiveType: string } }).connection.effectiveType;
+  return <Text>{link}</Text>;
 }
-""", "not rendered L3, in Report: TypeError: Cannot read properties of undefined (reading 'width'), after the Canvas read window.visualViewport, which only the app has"),
+""", "not rendered L3, in Report: TypeError: Cannot read properties of undefined (reading 'effectiveType'), after the Canvas read navigator.connection, which only the app has"),
     "a tree deeper than the walk follows": (r"""import { Text } from '@zed/canvas';
 function Nest({ levels }: { levels: number }) { return levels ? <div><Nest levels={levels - 1} /></div> : <Text>leaf</Text>; }
 export default function Report() { return <Nest levels={2000} />; }
@@ -296,8 +311,27 @@ export default function Report() {
   if (step === 51) throw new Error('step 51');
   return <><Button onClick={() => setStep(step + 1)}>Next</Button><Text>{step}</Text></>;
 }
-""", 'a control ("Next") still led to a new state after 40 uses in a row; what comes later was not rendered'),
+""", "1 control was followed up to the limit of 40 uses; what comes after that was not rendered"),
+    # One line, however many controls reach the limit: a pager with zoom buttons has three.
+    "a pager with zoom buttons": (r"""import { Button, Text, useState } from '@zed/canvas';
+export default function Report() {
+  const [page, setPage] = useState(0);
+  const [zoom, setZoom] = useState(100);
+  return <>
+    <Button onClick={() => setPage(Math.min(99, page + 1))}>Next</Button>
+    <Button onClick={() => setZoom(zoom + 10)}>Zoom in</Button>
+    <Button onClick={() => setZoom(zoom - 10)}>Zoom out</Button>
+    <Text>Page {page + 1} of 100 at {zoom}%</Text>
+  </>;
 }
+""", "3 controls were followed up to the limit of 40 uses; what comes after that was not rendered"),
+}
+# The module stops at a value only the page has. The second run, in which that read gives a value, renders the
+# Canvas: what it finds in the text is reported beside the note.
+CANVAS_THAT_NEEDS_THE_PAGE_TO_LOAD = r"""import { Markdown } from '@zed/canvas';
+const LINK = (navigator as unknown as { connection: { effectiveType: string } }).connection.effectiveType;
+export default function Report() { return <Markdown source={String.raw`Link ${LINK}: a fraction $\frac{a}{b$ here.`} />; }
+"""
 # More pages than the check renders in its 2 s: each button leads to a page of its own.
 CANVAS_WITH_MORE_PAGES_THAN_THE_CHECK_RENDERS = r"""import { Text, useState } from '@zed/canvas';
 export default function Report() {
@@ -308,16 +342,37 @@ export default function Report() {
 CANVAS_WITH_A_HANDLER_THAT_NEVER_ENDS = r"""import { Button, Text } from '@zed/canvas';
 export default function Report() { return <><Button onClick={() => { let n = 0; while (n >= 0) n++; }}>Spin</Button><Text>x</Text></>; }
 """
+CANVAS_WITH_A_MODULE_THAT_NEVER_ENDS = r"""import { Text } from '@zed/canvas';
+let n = 0; while (n >= 0) n++;
+export default function Report() { return <Text>{n}</Text>; }
+"""
 CANVAS_THAT_TAKES_ALL_MEMORY = r"""import { Text } from '@zed/canvas';
 export default function Report() { const kept: number[][] = []; while (kept.length >= 0) kept.push(new Array(1_000_000).fill(1)); return <Text>{kept.length}</Text>; }
 """
 # Reaches the Node process behind the page stand-ins, as a file from elsewhere could, and says what it found there.
 CANVAS_REACHING_FOR_THE_PROCESS = r"""import { Text } from '@zed/canvas';
 const outer = (globalThis as any).__post.constructor('return process')();
-const tokens = Object.keys(outer.env).filter((name: string) => /TOKEN|KEY|AGENTSDOCK/.test(name));
+// Every process on macOS gets __CF_USER_TEXT_ENCODING.
+const other = Object.keys(outer.env).filter((name: string) => !/^(TZ|LANG|LC_ALL|__CF_USER_TEXT_ENCODING)$/.test(name));
 let write = 'written';
 try { outer.mainModule.require('node:fs').writeFileSync(TARGET, 'x'); } catch (error) { write = String((error as { code?: string }).code); }
-export default function Report() { if (tokens) throw new Error('tokens [' + tokens.join(',') + '] write ' + write); return <Text>x</Text>; }
+export default function Report() { if (other) throw new Error('other [' + other.join(',') + '] write ' + write); return <Text>x</Text>; }
+"""
+# Ends the render process from inside the Canvas.
+CANVAS_THAT_ENDS_THE_PROCESS = r"""import { Text } from '@zed/canvas';
+(globalThis as any).__post.constructor('return process')().exit(0);
+export default function Report() { return <Text>x</Text>; }
+"""
+# check() of the runtime, called as compile.cjs calls it, after changing what the process says about itself.
+CHECK_DRIVER = """
+const [runtime, change] = process.argv.slice(1);
+const source = require('node:fs').readFileSync(0, 'utf8');
+require(runtime + '/compile.cjs').compile(source, true).then(javascript => {
+  if (change === 'no node') process.execPath = '/no/such/node';
+  if (change === 'no permission flags') Object.defineProperty(process, 'allowedNodeEnvironmentFlags', { value: new Set() });
+  console.log(JSON.stringify(require(runtime + '/check.cjs').check(source, javascript, ['vendor.js', 'usage-bar.js', 'katex.js', 'markdown.js'])));
+  process.exit(0);
+});
 """
 # Formulas as the renderer gets them. `source` strings are written here as the file has them: one backslash in
 # a quoted or template string is the defect, not a typing error of this test.
@@ -332,6 +387,25 @@ in short $\to$.`} />
     <Text>{tex`Label ${'$\theta_t$'} in a diagram`}</Text>
     <Text>{String.raw`The rate $\eta_t$ decays.`}</Text>
   </Stack>;
+}
+"""
+# A table row: Markdown's splitter takes the backslash of a restored \| once more. The last formula is broken
+# with its backslash too, and the page shows it as text.
+CANVAS_WITH_FORMULAS_IN_A_TABLE = r"""import { Markdown } from '@zed/canvas';
+export default function Report() {
+  return <Markdown source={"| Formula | Meaning |\n| --- | --- |\n| $P(a \| b)$ | conditional |\n| $\alpha$ | rate |\n\nAlso $\frac{a}{$ is broken."} />;
+}
+"""
+# Text that looks like a formula where nothing typesets it. It can be meant (a cheat sheet), so each is a
+# warning; where the SDK takes a string only, the message does not name the tex tag.
+CANVAS_WITH_FORMULAS_IN_PLAIN_TEXT = r"""import { Select, Table, TodoList, tex, useState } from '@zed/canvas';
+export default function Report() {
+  const [rate, setRate] = useState('eta');
+  return <>
+    <Table headers={['You write', 'You get']} rows={[[String.raw`$\alpha$`, tex`$\alpha$`]]} />
+    <TodoList items={[{ id: '1', label: String.raw`Tune $\beta$`, completed: false }]} />
+    <Select value={rate} onChange={setRate} options={[{ value: 'eta', label: String.raw`Rate $\eta$` }]} />
+  </>;
 }
 """
 CANVAS_WITH_SOUND_FORMULAS = r"""import { Code, Markdown, Stack, Table, Text, tex } from '@zed/canvas';
@@ -353,6 +427,7 @@ export default function Report() {
     <Text>{tex`Rate $\eta$ at \$5, from $5 to $10`}</Text>
     <Text>{String.raw`plain text keeps $HOME/$USER and costs $5 to $10`}</Text>
     <Code>{String.raw`$\alpha$ inside code is meant as source`}</Code>
+    <kbd>{String.raw`$\beta$`}</kbd> <samp>{String.raw`$\gamma$`}</samp>
     <Table headers={['Symbol', 'Meaning']} rows={[[tex`$f_\theta$`, 'encoder']]} />
   </Stack>;
 }
@@ -562,6 +637,20 @@ class CanvasTests(unittest.TestCase):
         for name in libraries:
             (runtime / name).symlink_to(canvas.RUNTIME_DIR / name)
         return runtime
+
+    @needs_node
+    def test_check_on_an_install_without_the_render_check_compiles_and_says_so(self) -> None:
+        # An older install or a partial sync: the compiler is there, check.cjs is not.
+        runtime = self.runtime_copy()
+        (runtime / "check.cjs").unlink()
+        path = self.tmp_path / "report.canvas.tsx"
+        path.write_text(VALID_SOURCE, encoding="utf-8")
+        said = io.StringIO()
+        with patch.object(canvas, "RUNTIME_DIR", runtime), contextlib.redirect_stdout(said):
+            status = canvas.main(["check", str(path)])
+        lines = said.getvalue().splitlines()
+        assert status == 0 and re.fullmatch(r"OK: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\)\.", lines[0]), lines
+        assert lines[1:] == ["note: not rendered: the render check is not available on this server (canvas_runtime/check.cjs is missing); only compiling was checked"], lines
 
     def test_runtime_version_follows_the_runtime_files_in_a_running_process(self) -> None:
         version = canvas.runtime_version()
@@ -870,7 +959,7 @@ class CanvasCheckTests(unittest.TestCase):
             with self.subTest(name):
                 report = self.report(source)
                 assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("warning", "render", place)], report
-                assert report["findings"][0]["message"] == message + ": the app shows an error instead of the Canvas", report
+                assert report["findings"][0]["message"] == message + ": the app may show an error instead of the Canvas", report
 
     @needs_node
     def test_what_the_host_and_the_browser_give_a_canvas_is_not_reported(self) -> None:
@@ -892,34 +981,57 @@ class CanvasCheckTests(unittest.TestCase):
         left = re.fullmatch(r"rendered (\d+) states in 2 s; (\d+) of its controls were not used", report["notes"][0])
         assert report["findings"] == [] and len(report["notes"]) == 1 and left, report
         assert int(left[1]) == report["states"] and int(left[1]) + int(left[2]) == 5001 and int(left[2]) > 0, report
+        report = self.report(CANVAS_THAT_NEEDS_THE_PAGE_TO_LOAD)
+        assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "formula", "L3")], report
+        assert report["notes"] == ["not rendered L2, while the module loads: TypeError: Cannot read properties of undefined (reading 'effectiveType'), "
+                                   "after the Canvas read navigator.connection, which only the app has"], report
         # A fault of the check itself, here a script of the page that is not there, does not fail the Canvas either.
         report = self.report(VALID_SOURCE, scripts=("no-such-script.js",))
         assert report["findings"] == [] and len(report["notes"]) == 1 and report["notes"][0].startswith("not rendered: the check failed (ENOENT"), report
 
     @needs_node
     def test_code_that_does_not_end_or_takes_all_memory_is_an_error_that_names_where(self) -> None:
-        started = time.monotonic()
-        report = self.report(CANVAS_WITH_A_HANDLER_THAT_NEVER_ENDS)
-        assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", 'in the handler of a click on "Spin"')], report
-        assert report["findings"][0]["message"] == "did not end within 10 s (an endless loop?): the app would stop answering", report
-        assert time.monotonic() - started < 40
-        # The render process is ended by its heap limit: without its report the Canvas does not pass.
-        report = self.report(CANVAS_THAT_TAKES_ALL_MEMORY)
-        assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", "the first render")], report
-        assert report["findings"][0]["message"].startswith("running the Canvas ended without a result ("), report
+        for source, place in ((CANVAS_WITH_A_HANDLER_THAT_NEVER_ENDS, 'in the handler of a click on "Spin"'), (CANVAS_WITH_A_MODULE_THAT_NEVER_ENDS, "while the module loads")):
+            started = time.monotonic()
+            report = self.report(source)
+            assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", place)], report
+            assert report["findings"][0]["message"] == "did not end within 10 s (an endless loop?): the app would stop answering", report
+            assert time.monotonic() - started < 40
+        # The render process is ended by its heap limit, or by the Canvas: without its report the Canvas does not pass.
+        for source, place, reason in ((CANVAS_THAT_TAKES_ALL_MEMORY, "the first render", ""), (CANVAS_THAT_ENDS_THE_PROCESS, "while the module loads", "status 0)")):
+            report = self.report(source)
+            assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", place)], report
+            assert report["findings"][0]["message"].startswith("running the Canvas ended without a result (" + reason), report
+
+    @needs_node
+    def test_a_render_that_cannot_start_is_a_note_and_a_node_without_permission_flags_still_renders(self) -> None:
+        def driven(source: str, change: str) -> dict:
+            completed = subprocess.run(["node", "-e", CHECK_DRIVER, str(canvas.RUNTIME_DIR), change], input=source, capture_output=True, text=True, check=False)
+            assert completed.returncode == 0, completed.stderr
+            return json.loads(completed.stdout)
+
+        report = driven(VALID_SOURCE, "no node")
+        assert report["findings"] == [] and report["notes"] == ["not rendered: the check could not start its render (Error: spawnSync /no/such/node ENOENT)"], report
+        # As on a Node without the permission model: the Canvas is rendered all the same, and can then write a file.
+        target = self.tmp_path / "written-by-the-canvas"
+        report = driven(CANVAS_REACHING_FOR_THE_PROCESS.replace("TARGET", json.dumps(str(target))), "no permission flags")
+        assert report["findings"][0]["message"].endswith("write written The app shows this error instead of the Canvas") and target.is_file(), report
 
     @needs_node
     def test_the_canvas_runs_in_a_process_without_the_agents_environment(self) -> None:
         target = self.tmp_path / "written-by-the-canvas"
         source = CANVAS_REACHING_FOR_THE_PROCESS.replace("TARGET", json.dumps(str(target)))
-        with patch.dict(canvas.os.environ, {"AGENTSDOCK_AGENT_TOKEN": "a-token", "ANTHROPIC_API_KEY": "a-key"}):
+        with patch.dict(canvas.os.environ, {"AGENTSDOCK_AGENT_TOKEN": "a-token", "ANTHROPIC_API_KEY": "a-key", "LD_LIBRARY_PATH": "/no-such-library-directory"}):
+            for name in ("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "NODE_ICU_DATA"):
+                canvas.os.environ.pop(name, None)
             message = self.report(source)["findings"][0]["message"]
-        assert message.startswith("Error: tokens [] write "), message
+        # Beside the zone and the locale, only what a node binary may need to start reaches the Canvas's process.
+        assert message.startswith("Error: other [LD_LIBRARY_PATH] write "), message
         permission = subprocess.run(["node", "-p", "['--permission', '--experimental-permission'].some(flag => process.allowedNodeEnvironmentFlags.has(flag))"],
                                     capture_output=True, text=True, check=False).stdout.strip()
         # Best effort: only a Node with the permission model denies the write.
         if permission == "true":
-            assert message.startswith("Error: tokens [] write ERR_ACCESS_DENIED") and not target.exists(), message
+            assert message.startswith("Error: other [LD_LIBRARY_PATH] write ERR_ACCESS_DENIED") and not target.exists(), message
 
     @needs_node
     def test_a_formula_the_reader_would_not_see_is_an_error_and_a_dollar_sign_shown_as_text_is_not(self) -> None:
@@ -935,14 +1047,27 @@ class CanvasCheckTests(unittest.TestCase):
         ], findings
         # KaTeX rejects it, so the page shows the source; the backspace formula above is not reported a second time.
         assert said["formula"] == [('"\\frac{a}{b" is shown as source', "L8")], findings
-        # Outside Markdown and tex nothing typesets it.
+        # Outside Markdown and tex nothing typesets it; that can be meant, so it is a warning like the open formula.
         assert said["plain"] == [('"$\\eta_t$" is shown as typed', "L10")], findings
         assert said["dollar"] == [('"$\\gamma + 1 here." is shown as text, not as a formula', "L8")], findings
-        assert sorted({finding["level"] for finding in findings if finding["rule"] != "dollar"}) == ["error"]
-        assert [finding["level"] for finding in findings if finding["rule"] == "dollar"] == ["warning"]
+        assert {finding["rule"]: finding["level"] for finding in findings} == {"backslash": "error", "formula": "error", "plain": "warning", "dollar": "warning"}
         # Raw templates, doubled backslashes, amounts (also across a line break), shell variables, an escaped
-        # dollar, code, a tab that indents and a line that starts with "u" inside $$...$$: shown as meant.
+        # dollar, code, kbd and samp, a tab that indents and a line that starts with "u" inside $$...$$: shown as meant.
         assert self.report(CANVAS_WITH_SOUND_FORMULAS)["findings"] == []
+
+    @needs_node
+    def test_a_formula_in_a_table_row_and_one_in_plain_text_are_each_reported(self) -> None:
+        report = self.report(CANVAS_WITH_FORMULAS_IN_A_TABLE)
+        assert report["notes"] == [] and [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "backslash", "L3")] * 3, report
+        said = [finding["message"] for finding in report["findings"]]
+        assert [message.split(":")[0] for message in said] == ['"P(a | b)" reaches the page without \\|', '"\\alpha" reaches the page without \\alpha', '"\\frac{a}{" reaches the page without \\frac'], said
+        assert said[2].endswith("With its backslashes KaTeX rejects it as well: Unexpected end of input in a macro argument, expected '}' at end of input: \\frac{a}{") and "KaTeX rejects" not in said[1], said
+        findings = self.report(CANVAS_WITH_FORMULAS_IN_PLAIN_TEXT)["findings"]
+        assert [(finding["level"], finding["rule"], finding["place"], finding["message"]) for finding in findings] == [
+            ("warning", "plain", "L5", '"$\\alpha$" is shown as typed: for a formula use the tex tag (tex`...`; not inside an SVG <text>), for source shown on purpose use Code or <code>'),
+            ("warning", "plain", "L6", '"$\\beta$" is shown as typed: TodoList takes this text as a string, which cannot hold a formula'),
+            ("warning", "plain", "L7", '"$\\eta$" is shown as typed: Select takes this text as a string, which cannot hold a formula'),
+        ], findings
 
     @needs_node
     def test_data_that_renders_but_looks_wrong_is_a_warning(self) -> None:

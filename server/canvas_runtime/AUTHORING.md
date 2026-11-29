@@ -37,15 +37,20 @@ summary.
    checkboxes lead to. An `error` line is a defect the reader would see: an
    exception or an endless loop (the app shows the error text, or stops
    answering, instead of the Canvas), or a formula shown as source (KaTeX
-   rejects it, a JavaScript string took its backslash, or it sits in plain
-   text outside Markdown and `tex`). Fix every error, and each `warning`
-   unless it is what you meant. A `note:` line says what the check could not
-   render, at worst the whole Canvas although the first line says `OK`: look
-   at that part yourself. The check does not run effects, timers or the
-   drawing of charts, does not type into inputs, hover or use the keyboard,
-   and does not load the state an earlier version saved. Hand over the link
-   only when the check reports no error. For later changes, read and edit the
-   same file; preserve existing state keys and user choices.
+   rejects it, or a JavaScript string took its backslash). Fix every error,
+   and each `warning` unless it is what you meant. One warning is a `$…$`
+   formula in plain text, which the page shows as typed: write a formula
+   with `tex`, and put TeX or shell source that is meant to be read as
+   source in `Code`. A `note:` line says what the check could not render, at
+   worst the whole Canvas although the first line says `OK`: look at that
+   part yourself. The check uses each control once, so it does not cover
+   combinations of controls. It does not run effects, timers or the drawing
+   of charts, does not type into inputs, hover or use the keyboard, and does
+   not load the state an earlier version saved. An exception on a path taken
+   only where the page lacks something the Canvas asks it for
+   (`window.someApi ? … : …`) ends as a note, not as an error. Hand over the
+   link only when the check reports no error. For later changes, read and
+   edit the same file; preserve existing state keys and user choices.
 6. End with a short conclusion and a Markdown link to the absolute
    `.canvas.tsx` path. AgentsDock associates the artifact with this chat and
    opens its preview beside it. Do not duplicate the whole report in the chat.

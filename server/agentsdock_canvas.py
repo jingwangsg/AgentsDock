@@ -923,11 +923,17 @@ def main(argv: list[str]) -> int:
         print(SOURCE_TOO_LARGE)
         return 1
     # Compiling does not show what the reader gets on opening the Canvas: its code is also run once (check.cjs).
-    output, diagnostics, _ran = compile_source(source, arguments=("--check", *VENDOR_SCRIPTS))
+    # A runtime directory without that file (an older install, a partial sync) still compiles; the note says
+    # that nothing was rendered, so a good Canvas there neither fails nor passes without a word.
+    rendering = (RUNTIME_DIR / "check.cjs").is_file()
+    output, diagnostics, _ran = compile_source(source, arguments=("--check", *VENDOR_SCRIPTS) if rendering else ())
     if diagnostics:
         print(diagnostics)
         return 1
-    report = json.loads(output)
+    report = json.loads(output) if rendering else {
+        "javascript_bytes": len(output.encode("utf-8")), "findings": [],
+        "notes": ["not rendered: the render check is not available on this server (canvas_runtime/check.cjs is missing); only compiling was checked"],
+    }
     compiled = f"{path.name} compiled ({report['javascript_bytes']} bytes of JavaScript)"
     errors = sum(finding["level"] == "error" for finding in report["findings"])
     if errors:
