@@ -1251,6 +1251,10 @@ class ClaudeSDKRunHandle:
         # Set only when this server asked the CLI to interrupt; an aborted
         # Result without it is the CLI's own doing (see _handle_result).
         self._interrupt_requested = False
+        # Set when Stop arrived before this run's replay ACK while the shared
+        # CLI still had live background tasks; keeps the CLI connected instead
+        # of disconnecting and killing those tasks.
+        self._pre_ack_interrupt_spared_background = False
         self._awaiting_background_tasks = False
         self._released = False
         self._background_tasks_kept = False
@@ -2978,12 +2982,20 @@ class ClaudeSDKSupervisor:
                 )
             return
         if not active.acknowledged:
-            error = ClaudeSDKQueryError(
-                f"Claude SDK query {active.run_id} for chat {self.chat_id} was "
-                "interrupted before its replay acknowledgment; delivery is uncertain"
-            )
-            self._fail_active(error)
-            await self._disconnect_current_client()
+            if self._inflight_tasks:
+                # Shared Claude CLI is still running live background tasks from
+                # an earlier turn. Disconnecting here would kill them; keep the
+                # connection open so the interrupt's Result settles this run
+                # while preserving background task tracking.
+                active._pre_ack_interrupt_spared_background = True
+                active._unconfirmed_steer_ids.clear()
+            else:
+                error = ClaudeSDKQueryError(
+                    f"Claude SDK query {active.run_id} for chat {self.chat_id} was "
+                    "interrupted before its replay acknowledgment; delivery is uncertain"
+                )
+                self._fail_active(error)
+                await self._disconnect_current_client()
         elif active._follow_up_kept:
             # Keep the steer id: once the CLI takes it, Claude's answer runs
             # in this run; if it never does, the steer-replay grace ends the run.
@@ -3535,6 +3547,25 @@ class ClaudeSDKSupervisor:
                 return
             if active._acknowledge(command.message):
                 self._cancel_ack_timeout()
+                return
+            if (
+                active._pre_ack_interrupt_spared_background
+                and not self._unowned_turn_open
+                and not active._sent_during_unowned_turn
+                and self._pending_goal_clear is None
+                and self._is_result_message(command.message)
+                and not _message_field(command.message, "parent_tool_use_id")
+                and str(_message_field(command.message, "terminal_reason") or "") in _ABORTED_RESULT_REASONS
+            ):
+                # The CLI processed our pre-ACK interrupt before emitting the
+                # replay frame; settle the run cleanly while sparing live
+                # background tasks on the shared CLI connection.
+                self._cancel_ack_timeout()
+                await self._end_active_run(
+                    active,
+                    command.message,
+                    keep_background_tracking=bool(self._inflight_tasks),
+                )
                 return
             if self._is_result_message(command.message) and not _message_field(command.message, "parent_tool_use_id"):
                 # No run owned the turn this Result ends. An acknowledged run's
