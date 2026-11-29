@@ -145,9 +145,10 @@ assert.equal(useAppStore.getState().selectedSurfaceId, 'browser_1')
 useAppStore.getState().selectSurface('nope')
 assert.equal(useAppStore.getState().selectedSurfaceId, null)
 useAppStore.getState().selectSurface('browser_1')
-void useAppStore.getState().selectSession('chat-new').catch(() => undefined)
+const initialSelect = useAppStore.getState().selectSession('chat-new').catch(() => undefined)
 assert.equal(useAppStore.getState().selectedSessionId, 'chat-new')
 assert.equal(useAppStore.getState().selectedSurfaceId, null)
+await initialSelect
 
 // Closing removes locally first and clears its selection.
 useAppStore.getState().selectSurface('term_1')
@@ -176,13 +177,25 @@ await useAppStore.getState().refreshSurfaces()
 assert.deepEqual(useAppStore.getState().surfaces, stored)
 assert.equal(useAppStore.getState().error, null)
 
-// Background session selection and deleting a chat preserve the active surface tab.
-useAppStore.setState({ surfaces: [surface({ id: 'term_keep' }), surface({ id: 'browser_keep', kind: 'browser' })], selectedSurfaceId: 'term_keep', sessions: chats, selectedSessionId: 'chat-old' })
+// Background session selection and deleting either the selected or a non-selected chat preserve the active surface tab.
+useAppStore.setState({ surfaces: [surface({ id: 'term_keep' }), surface({ id: 'browser_keep', kind: 'browser' })], selectedSurfaceId: 'term_keep', sessions: chats, selectedSessionId: 'chat-old', syncStatus: 'live' })
+client.deleteSession = async () => ({ deleted: true }) as never
+// Deleting a non-selected session leaves both the selected chat's sync state and the open surface tab untouched.
+let sessionPageCalls = 0
+const originalSessionPage = client.sessionPage
+client.sessionPage = async (...args) => { sessionPageCalls += 1; return originalSessionPage.apply(client, args) }
+await useAppStore.getState().deleteSession('chat-new')
+assert.equal(useAppStore.getState().selectedSessionId, 'chat-old')
+assert.equal(useAppStore.getState().selectedSurfaceId, 'term_keep')
+assert.equal(useAppStore.getState().syncStatus, 'live')
+assert.equal(sessionPageCalls, 0, 'deleting a non-selected chat must not re-select or re-sync the selected chat')
+client.sessionPage = originalSessionPage
+
+useAppStore.setState({ sessions: chats, selectedSessionId: 'chat-old', selectedSurfaceId: 'term_keep' })
 void useAppStore.getState().selectSession('chat-new', undefined, { preserveSurface: true }).catch(() => undefined)
 assert.equal(useAppStore.getState().selectedSessionId, 'chat-new')
 assert.equal(useAppStore.getState().selectedSurfaceId, 'term_keep')
 
-client.deleteSession = async () => ({ deleted: true }) as never
 await useAppStore.getState().deleteSession('chat-new')
 assert.equal(useAppStore.getState().selectedSessionId, 'chat-old')
 assert.equal(useAppStore.getState().selectedSurfaceId, 'term_keep')

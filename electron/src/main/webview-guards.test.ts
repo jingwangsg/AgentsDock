@@ -24,7 +24,7 @@ describe('webview-guards', () => {
     expect(cb).toHaveBeenCalledWith(false)
   })
 
-  it('allows only clipboard-sanitized-write and fullscreen on browser tab sessions and denies sensitive permissions', () => {
+  it('allows only clipboard-sanitized-write, fullscreen, and pointerLock on browser tab sessions and denies sensitive permissions', () => {
     let checkHandler: ((_wc: unknown, perm: string) => boolean) | undefined
     let requestHandler: ((_wc: unknown, perm: string, cb: (allowed: boolean) => void) => void) | undefined
     configureBrowserTabPermissions({
@@ -32,7 +32,7 @@ describe('webview-guards', () => {
       setPermissionRequestHandler(handler) { requestHandler = handler as typeof requestHandler }
     })
 
-    for (const allowed of ['clipboard-sanitized-write', 'fullscreen']) {
+    for (const allowed of ['clipboard-sanitized-write', 'fullscreen', 'pointerLock']) {
       expect(checkHandler?.({}, allowed)).toBe(true)
       const cb = vi.fn()
       requestHandler?.({}, allowed, cb)
@@ -41,7 +41,7 @@ describe('webview-guards', () => {
 
     const deniedPermissions = [
       'media', 'mediaKeySystem', 'geolocation', 'notifications', 'midi', 'midiSysex',
-      'pointerLock', 'openExternal', 'display-capture', 'clipboard-read', 'hid', 'usb',
+      'openExternal', 'display-capture', 'clipboard-read', 'hid', 'usb',
       'serial', 'fileSystem', 'window-management', 'keyboardLock', 'speaker-selection',
       'idle-detection', 'storage-access', 'top-level-storage-access', 'unknown'
     ]

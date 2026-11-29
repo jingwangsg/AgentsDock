@@ -239,8 +239,6 @@ const withModifiers = (text: string) => {
     const code = text.toUpperCase().charCodeAt(0)
     if (code >= 0x40 && code <= 0x5f) out = String.fromCharCode(code & 0x1f)
     else if (text === ' ') out = '\x00'
-    else if (text === '/' || text === '-') out = '\x1f'
-    else if (text === '?') out = '\x7f'
   }
   return alt ? `\x1b${out}` : out
 }
@@ -261,20 +259,6 @@ const keySequence = (name: TerminalKeyName): string | null => {
     const parameter = modifierParameter()
     if (/^[PQRS]$/.test(functionKey)) return parameter > 1 ? `\x1b[1;${parameter}${functionKey}` : `\x1bO${functionKey}`
     return parameter > 1 ? `\x1b[${functionKey};${parameter}~` : `\x1b[${functionKey}~`
-  }
-  if (name === 'home' || name === 'end') {
-    const final = name === 'home' ? 'H' : 'F'
-    const parameter = modifierParameter()
-    return parameter > 1 ? `\x1b[1;${parameter}${final}` : `\x1b[${final}`
-  }
-  if (name === 'pageup' || name === 'pagedown') {
-    const code = name === 'pageup' ? '5' : '6'
-    const parameter = modifierParameter()
-    return parameter > 1 ? `\x1b[${code};${parameter}~` : `\x1b[${code}~`
-  }
-  if (name === 'backtab') {
-    const { alt } = takeModifiers()
-    return alt ? '\x1b\x1b[Z' : '\x1b[Z'
   }
   const text = KEY_TEXT[name]
   return text == null ? null : withModifiers(text)
@@ -466,11 +450,6 @@ window.__agentsDockTerminal = {
     term.paste(String(text ?? ''))
   },
   copy: requestId => {
-    const selectedText = selectLayer.style.display !== 'none' ? (window.getSelection()?.toString() ?? '') : ''
-    if (selectedText) {
-      post({ type: 'copy', requestId, text: selectedText })
-      return
-    }
     // Without a selection: the lines on screen.
     const buffer = term.buffer.active
     const lines: string[] = []

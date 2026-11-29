@@ -448,7 +448,7 @@ class TerminalHistoryScrollingTests(unittest.TestCase):
         self.assertFalse(any(args[-1] == "scroll-down" for args in inactive_calls))
 
 
-class TerminalAuditRegressionTests(unittest.TestCase):
+class TerminalCommandRegressionTests(unittest.TestCase):
     def test_send_terminal_input_inserts_option_terminator_for_dash_prefixed_values(self) -> None:
         calls: list[list[str]] = []
 
@@ -485,6 +485,7 @@ class TerminalAuditRegressionTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, stdout="/tmp\n", stderr="")
 
         with patch.dict(agent_server.STORE.sessions, {"chat": {"id": "chat", "cwd": "/tmp"}}), \
+             patch.dict(agent_server.TMUX_PROBE_CACHE, {"supports_exact_target": True}), \
              patch.object(agent_server, "require_existing_terminal_session", return_value="zd_chat"), \
              patch.object(agent_server, "run_tmux", side_effect=fake_tmux), \
              patch.object(agent_server, "terminal_windows_snapshot", return_value=windows_two):
@@ -548,8 +549,34 @@ class TerminalAuditRegressionTests(unittest.TestCase):
 
         with patch.dict(agent_server.TMUX_PROBE_CACHE, {"supports_exact_target": False}):
             self.assertEqual(agent_server.tmux_exact_session("zd_foo"), "zd_foo")
-            self.assertEqual(agent_server.tmux_exact_target("zd_foo"), "zd_foo:")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo"), "zd_foo")
             self.assertEqual(agent_server.tmux_exact_target("zd_foo", 2), "zd_foo:2")
+
+        # Verify working_tmux_bin fails closed to plain targets on < 2.1, unreadable versions, or probe errors.
+        saved_cache = dict(agent_server.TMUX_PROBE_CACHE)
+        try:
+            for stdout, expected_exact in [
+                ("tmux 3.4\n", True),
+                ("tmux 2.1a\n", True),
+                ("tmux 2.0\n", False),
+                ("unknown\n", False),
+            ]:
+                with patch.object(agent_server.shutil, "which", return_value="/usr/bin/tmux"), \
+                     patch.object(
+                         agent_server.subprocess,
+                         "run",
+                         return_value=subprocess.CompletedProcess(["/usr/bin/tmux", "-V"], 0, stdout=stdout, stderr=""),
+                     ):
+                    self.assertEqual(agent_server.working_tmux_bin(use_cache=False), "/usr/bin/tmux")
+                    self.assertEqual(agent_server.TMUX_PROBE_CACHE["supports_exact_target"], expected_exact)
+
+            with patch.object(agent_server.shutil, "which", return_value="/usr/bin/tmux"), \
+                 patch.object(agent_server.subprocess, "run", side_effect=OSError("exec failed")):
+                self.assertIsNone(agent_server.working_tmux_bin(use_cache=False))
+                self.assertFalse(agent_server.TMUX_PROBE_CACHE["supports_exact_target"])
+        finally:
+            agent_server.TMUX_PROBE_CACHE.clear()
+            agent_server.TMUX_PROBE_CACHE.update(saved_cache)
 
 
 if __name__ == "__main__":

@@ -165,8 +165,8 @@ test('Android keeps the terminal status wording of build 78', () => {
   assert.match(nativeTerminal, /message: RESTARTING_RENDERER/)
 })
 
-test('mobile terminal fixes cover validation reactivity, copy selection, renderer restart, theme sync, font preload, keys, resize, pinch NaN, and kill-window target', () => {
-  assert.match(source, /useAppStore\(state => state\.validationRevision >= 0 && client\.isValidated\)/)
+test('mobile terminal fixes cover validation reactivity, renderer restart, theme sync, font preload, resize, pinch NaN, and kill-window target', () => {
+  assert.match(source, /useAppStore\(\(\) => client\.isValidated\)/)
   assert.match(source, /disabled=\{windows\.length <= 1 \|\| !activeWindow\} onPress=\{\(\) => void action\('kill-window', activeWindow \? String\(activeWindow\.index\) : undefined\)\}/)
   assert.match(source, /if \(Number\.isFinite\(event\.fontSize\)\) setFontZoom\(clampTerminalFontSize\(event\.fontSize\) - baseFontSize\)/)
   assert.match(source, /if \(value\.message \|\| value\.status === 'Connected' \|\| value\.status === 'Exited'\) setNotice\(value\.message \?\? ''\)/)
@@ -176,15 +176,9 @@ test('mobile terminal fixes cover validation reactivity, copy selection, rendere
   assert.match(nativeTerminal, /onRendererRestart\?\.\(\)/)
   assert.match(nativeTerminal, /Promise\.allSettled\(\[\$\{fontLoads\.join\(','\)\}\]\)\.finally/)
   assert.match(nativeTerminal, /PROMPT_GLYPH_FONT_FAMILY/)
-  assert.match(terminalPage, /selectLayer\.style\.display !== 'none' \? \(window\.getSelection\(\)\?\.toString\(\) \?\? ''\) : ''/)
   assert.match(terminalPage, /document\.body\.style\.background = options\.background/)
   assert.match(terminalPage, /host\.style\.background = options\.background/)
   assert.match(terminalPage, /document\.fonts\?\.addEventListener\?\.\('loadingdone', \(\) => term\.clearTextureAtlas\(\)\)/)
-  assert.match(terminalPage, /else if \(text === '\/' \|\| text === '-'\) out = '\\x1f'/)
-  assert.match(terminalPage, /else if \(text === '\?'\) out = '\\x7f'/)
-  assert.match(terminalPage, /if \(name === 'home' \|\| name === 'end'\)/)
-  assert.match(terminalPage, /if \(name === 'pageup' \|\| name === 'pagedown'\)/)
-  assert.match(terminalPage, /if \(name === 'backtab'\)/)
   assert.match(terminalPage, /term\.onResize\(\(\{ cols, rows \}\) => \{\s*if \(!outOfSight\(\)\) link\.resize\(cols, rows\)\s*\}\)/)
   assert.match(terminalPage, /const startDistance = fingerDistance\(event\.touches\)\s*if \(startDistance > 0\)/)
 })

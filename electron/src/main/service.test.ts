@@ -226,7 +226,7 @@ describe('browser routing ownership', () => {
     expect(a.surfaces).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps the browser proxy port alive across health loss and capability drops so tabs recover on reload', async () => {
+  it('preserves browser proxy connections across transient health failures and recovers after explicit unavailability or capability drops', async () => {
     let healthResult: () => Promise<Health> = async () => ({
       ok: true,
       server_identity: 'server-a',
@@ -235,17 +235,20 @@ describe('browser routing ownership', () => {
         browser_tunnel_hosts_v1: { available: true }
       }
     })
+    const openedSockets: Array<{ close: ReturnType<typeof vi.fn> }> = []
     const a = Object.assign(fakeClient({
       health: () => healthResult(),
       portTunnelSocket: () => {
+        const close = vi.fn()
         const ws = Object.assign(new EventTarget(), {
           readyState: 1,
           protocol: 'agentsdock-port-tunnel-v1',
           binaryType: 'arraybuffer',
           bufferedAmount: 0,
           send: vi.fn(),
-          close: vi.fn()
+          close
         })
+        openedSockets.push({ close })
         queueMicrotask(() => ws.dispatchEvent(new Event('open')))
         return ws as unknown as WebSocket
       }
@@ -255,24 +258,79 @@ describe('browser routing ownership', () => {
     const [{ proxyRules }] = electronHarness.browserSession.setProxy.mock.calls.at(-1) as unknown as [{ proxyRules: string }]
     const proxyPort = Number(new URL(proxyRules).port)
 
-    const socksDialLoopback = async (): Promise<boolean> => {
+    const openSocksLoopback = async (): Promise<{ ok: boolean; socket: ReturnType<typeof createConnection>; closed: Promise<void> }> => {
       const socket = createConnection(proxyPort, '127.0.0.1')
       cleanup.push(() => socket.destroy())
+      const closed = once(socket, 'close').then(() => undefined)
       await once(socket, 'connect')
       const greeted = once(socket, 'data')
       socket.write(Buffer.from([5, 1, 0]))
       await greeted
       const outcome = Promise.race([
         once(socket, 'data').then(() => true),
-        once(socket, 'close').then(() => false)
+        closed.then(() => false)
       ])
       socket.write(Buffer.from([5, 1, 0, 1, 127, 0, 0, 1, 0x1f, 0x90]))
       const ok = await outcome
-      socket.destroy()
-      return ok
+      return { ok, socket, closed }
     }
 
-    // Drop port forwarding capability: listener stays open, but opening tunnels is refused.
+    const socksDialLoopback = async (): Promise<boolean> => {
+      const attempt = await openSocksLoopback()
+      attempt.socket.destroy()
+      return attempt.ok
+    }
+
+    // Open a live browser connection and trigger transient health failures (network error, timeout, 5xx).
+    const active = await openSocksLoopback()
+    expect(active.ok).toBe(true)
+    const activeUpstream = openedSockets.at(-1)!
+
+    for (const transientError of [
+      new TypeError('fetch failed'),
+      Object.assign(new Error('timed out'), { name: 'TimeoutError' }),
+      new ServerError(503, 'Service Unavailable')
+    ]) {
+      healthResult = async () => { throw transientError }
+      await service.refreshServer('a', 1)
+      expect(active.socket.destroyed).toBe(false)
+      expect(activeUpstream.close).not.toHaveBeenCalled()
+      a.portTunnelSocket.mockClear()
+      expect(await socksDialLoopback()).toBe(true)
+      expect(a.portTunnelSocket).toHaveBeenCalledWith('browser_recover', 8080, undefined)
+    }
+
+    // Explicit server-unavailable response (ok !== true) closes active connections and refuses new tunnels.
+    healthResult = async () => ({
+      ok: false,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    await service.refreshServer('a', 1)
+    await active.closed
+    expect(activeUpstream.close).toHaveBeenCalled()
+    a.portTunnelSocket.mockClear()
+    expect(await socksDialLoopback()).toBe(false)
+    expect(a.portTunnelSocket).not.toHaveBeenCalled()
+
+    // Health recovers: existing proxy port immediately dials tunnels again.
+    healthResult = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    await service.refreshServer('a', 1)
+    const recovered = await openSocksLoopback()
+    expect(recovered.ok).toBe(true)
+    const recoveredUpstream = openedSockets.at(-1)!
+
+    // Drop port forwarding capability: active connections close and new tunnels are refused.
     healthResult = async () => ({
       ok: true,
       server_identity: 'server-a',
@@ -282,17 +340,13 @@ describe('browser routing ownership', () => {
       }
     })
     await service.refreshServer('a', 1)
+    await recovered.closed
+    expect(recoveredUpstream.close).toHaveBeenCalled()
     a.portTunnelSocket.mockClear()
     expect(await socksDialLoopback()).toBe(false)
     expect(a.portTunnelSocket).not.toHaveBeenCalled()
 
-    // Health fails transiently: listener still stays bound, tunnels remain refused.
-    healthResult = async () => { throw new Error('offline') }
-    await service.refreshServer('a', 1)
-    expect(await socksDialLoopback()).toBe(false)
-    expect(a.portTunnelSocket).not.toHaveBeenCalled()
-
-    // Health and capability recover: the existing proxy port immediately dials tunnels again.
+    // Capability recovers: existing proxy port immediately dials tunnels again.
     healthResult = async () => ({
       ok: true,
       server_identity: 'server-a',

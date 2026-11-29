@@ -568,6 +568,7 @@ export class AppService {
   /** Per server, the chat a Zed tunnel's connections name and the client they use; replaced on every Open in Zed. */
   private readonly zedTunnelTargets = new Map<string, { sessionId: string; client: AgentServerClient }>()
   private readonly browserProxies = new Map<string, { proxy: BrowserProxy; ready: Promise<string> }>()
+  private browserProxySuspended = false
   private readonly openedBrowserPartitions = new Set<string>()
   private readonly removeTeamHubProfile: (profileId: string) => Promise<void | { rollback(): void; cleanupWarning?: string }>
   private readonly fileUploadGrants: FileUploadGrantRegistry
@@ -3064,8 +3065,7 @@ export class AppService {
       }
       const config = await proxy.start(surfaceId, (port, host) => {
         this.assertCurrentScope(scope)
-        if (!this.isValidatedScope(scope)) throw this.unvalidatedScopeError(scope)
-        if (!portForwardingCapabilityAvailable(this.health)) throw new Error('Port forwarding is unavailable on this server.')
+        if (this.browserProxySuspended) throw new Error('Browser proxy routing is unavailable on this server.')
         if (this.browserProxies.get(surfaceId) !== entry) throw new Error('Browser tab was closed.')
         return scope.client.portTunnelSocket(surfaceId, port, host)
       }, allHosts)
@@ -3182,6 +3182,7 @@ export class AppService {
   }
 
   private disposeBrowserProxies(): void {
+    this.browserProxySuspended = false
     for (const { proxy } of this.browserProxies.values()) proxy.dispose()
     this.browserProxies.clear()
   }
@@ -6542,6 +6543,7 @@ export class AppService {
       } catch (error) {
         if (!this.isCurrentScope(scope)) return
         this.portTunnels.disposeAll()
+        this.browserProxySuspended = true
         this.closeBrowserProxyConnections()
         this.health = null
         this.validatedGeneration = null
@@ -6560,13 +6562,16 @@ export class AppService {
       }
     } else {
       // Revalidate privileged requests after failed health, but a transient
-      // HTTP failure does not invalidate an already authenticated chat socket.
-      // Let that transport report its own disconnect instead of closing it.
+      // HTTP failure does not invalidate an already authenticated chat socket
+      // or tear down open browser tab connections.
       const transient = health.reason instanceof TypeError
         || health.reason instanceof Error && health.reason.name === 'TimeoutError'
         || health.reason instanceof ServerError && health.reason.status >= 500
       this.portTunnels.disposeAll()
-      this.closeBrowserProxyConnections()
+      if (!transient) {
+        this.browserProxySuspended = true
+        this.closeBrowserProxyConnections()
+      }
       this.health = null
       this.validatedGeneration = null
       this.suspendTimelineSubscriptions(transient)
@@ -6849,8 +6854,11 @@ export class AppService {
       } catch { this.mailHints.retire() }
     } else this.mailHints.retire()
     if (!portForwardingCapabilityAvailable(health)) {
+      this.browserProxySuspended = true
       this.portTunnels.disposeAll()
       this.closeBrowserProxyConnections()
+    } else {
+      this.browserProxySuspended = false
     }
     const remotes = health.capabilities?.remote_servers_v1
     const remotesKey = remotes && hubRemotesKey(remotes.ids, remotes.hidden, remotes.names)

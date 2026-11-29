@@ -17,7 +17,8 @@ export function isAllowedBrowserPartition(partition: unknown): partition is stri
 
 const ALLOWED_BROWSER_TAB_PERMISSIONS = new Set([
   'clipboard-sanitized-write',
-  'fullscreen'
+  'fullscreen',
+  'pointerLock'
 ])
 
 const BLOCKED_GUEST_NAVIGATION_PROTOCOLS = new Set([

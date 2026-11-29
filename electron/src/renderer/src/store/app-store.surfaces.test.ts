@@ -286,7 +286,7 @@ describe('terminal and browser tabs', () => {
     expect(useAppStore.getState().surfacesRevision).toBe(9)
   })
 
-  it('resets surfaces when profileGeneration rotates in place and moves surfaces on deleteFolder', async () => {
+  it('moves surfaces on deleteFolder and preserves open surfaces when profileGeneration rotates in place', async () => {
     const handlers = new Map<string, (payload: unknown) => void>()
     const workSurface: Surface = { id: 'browser_work', kind: 'browser', name: null, folder: 'Work', cwd: null, url: 'https://example.com', page_title: null, created_at: '', updated_at: '' }
     api.update.mockResolvedValue({ ...workSurface, folder: 'General' })
@@ -330,8 +330,8 @@ describe('terminal and browser tabs', () => {
     expect(useAppStore.getState().surfaces[0].folder).toBe('General')
 
     handlers.get('server:profiles')?.({ profiles: [], activeProfileId: 'p1', profileGeneration: 2 })
-    expect(useAppStore.getState().surfaces).toEqual([])
-    expect(useAppStore.getState().selectedSurfaceId).toBeNull()
-    expect(useAppStore.getState().surfacesRevision).toBeUndefined()
+    expect(useAppStore.getState().surfaces).toEqual([{ ...workSurface, folder: 'General' }])
+    expect(useAppStore.getState().selectedSurfaceId).toBe('browser_work')
+    expect(useAppStore.getState().surfacesRevision).toBe(5)
   })
 })

@@ -28507,7 +28507,7 @@ TMUX_PROBE_CACHE_SECONDS = 30.0
 TMUX_PROBE_CACHE: dict[str, Any] = {
     "path": None,
     "available": False,
-    "supports_exact_target": True,
+    "supports_exact_target": False,
     "checked_at": 0.0,
 }
 
@@ -28533,7 +28533,7 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         TMUX_PROBE_CACHE.update({
             "path": None,
             "available": False,
-            "supports_exact_target": True,
+            "supports_exact_target": False,
             "checked_at": now,
         })
         return None
@@ -28553,7 +28553,7 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         TMUX_PROBE_CACHE.update({
             "path": found,
             "available": False,
-            "supports_exact_target": True,
+            "supports_exact_target": False,
             "checked_at": now,
         })
         return None
@@ -28562,7 +28562,7 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
     TMUX_PROBE_CACHE.update({
         "path": found,
         "available": available,
-        "supports_exact_target": True if parsed_version is None else parsed_version >= (2, 1),
+        "supports_exact_target": bool(parsed_version is not None and parsed_version >= (2, 1)),
         "checked_at": now,
     })
     return found if available else None
@@ -28612,17 +28612,18 @@ def terminal_session_name(session_id: str) -> str:
 
 def tmux_exact_session(name: str) -> str:
     """Return an exact-match tmux session target (requires tmux >= 2.1) so short names never match longer prefixes."""
-    if not TMUX_PROBE_CACHE.get("supports_exact_target", True):
-        return name[1:] if name.startswith("=") else name
-    return name if name.startswith("=") else f"={name}"
+    clean = name[1:] if name.startswith("=") else name
+    if not TMUX_PROBE_CACHE.get("supports_exact_target", False):
+        return clean
+    return f"={clean}"
 
 
 def tmux_exact_target(name: str, window: str | int | None = None) -> str:
-    """Return an exact-match tmux window/pane target for session `name`."""
-    session = tmux_exact_session(name)
-    if window is None:
-        return f"{session}:"
-    return f"{session}:{window}"
+    """Return an exact-match tmux window/pane target for session `name` (or plain `name` / `name:window` on tmux < 2.1)."""
+    clean = name[1:] if name.startswith("=") else name
+    if not TMUX_PROBE_CACHE.get("supports_exact_target", False):
+        return clean if window is None else f"{clean}:{window}"
+    return f"={clean}:" if window is None else f"={clean}:{window}"
 
 
 def run_tmux(args: list[str], *, check: bool = True, timeout: float = TMUX_COMMAND_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:

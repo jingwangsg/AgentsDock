@@ -54,7 +54,8 @@ export function TerminalView({ terminal, tmux = false, active = true, onClose }:
   const colors = usePalette()
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
-  const connectionValidated = useAppStore(state => state.validationRevision >= 0 && client.isValidated)
+  // Re-evaluated on validationRevision bumps from onValidationChange.
+  const connectionValidated = useAppStore(() => client.isValidated)
   const connected = useAppStore(state => state.connected)
   const connecting = useAppStore(state => state.connecting)
   const switchingProfileId = useAppStore(state => state.switchingProfileId)
