@@ -345,7 +345,8 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
       snapshot.files,
       {
         rootThreadId: snapshot.session.codex_thread_id,
-        activeRunId: presentedActiveRunId
+        activeRunId: presentedActiveRunId,
+        backend: snapshot.session.backend
       }
     )
     const projectionMs = performance.now() - projectionStarted
@@ -389,6 +390,7 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     snapshot.reasoningStream,
     sessionId,
     snapshot.session.codex_thread_id,
+    snapshot.session.backend,
     sourceEvents,
     listSourceKey,
     projectionSourceKey,

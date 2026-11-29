@@ -34,6 +34,8 @@ export interface TraceRow {
   active: boolean
   /** A genuine user Stop; the trace carries the stopped state instead of a separate row. */
   stoppedAt?: string
+  /** The backend the turn's events were read by; a trace page loaded later is read by the same one. */
+  backend?: Backend | null
 }
 export interface ProgressRow { kind: 'progress'; key: string; seq: number; events: Event[]; hiddenCount: number }
 export interface MediaRow { kind: 'media'; key: string; seq: number; files: AgentFile[] }
@@ -307,6 +309,14 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
     if (index >= 0) items.splice(index, 1)
   }
 
+  // A chat can hold turns of an earlier backend, so a turn is read by its own: its start, process and end name
+  // it. `backend`, the chat's current one, stands in for a run that has none of them in these events.
+  const runBackends = new Map<string, Backend>()
+  for (const event of events) {
+    if (event.run_id && event.backend && !runBackends.has(event.run_id)
+      && (event.type === 'turn_started' || event.type === 'process_started' || event.type === 'turn_finished')) runBackends.set(event.run_id, event.backend)
+  }
+
   // Provider output from scheduled work does not always repeat job_title.
   for (const event of events) {
     const jobId = String(event.job_id || event.job?.id || '').trim()
@@ -444,7 +454,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
     // Job routing was computed over the server packets; keep that identity
     // even when a packet is normalized below.
     const sourceEvent = event
-    event = cursorThoughtEvent(event, backend)
+    event = cursorThoughtEvent(event, runBackends.get(event.run_id ?? '') ?? backend)
     // Providers can deliver public updates through either text event shape.
     // Only an explicit phase makes an assistant text update activity.
     if (event.type === 'assistant_text' && isPublicCommentary(event)) {
@@ -814,6 +824,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
   })
   for (const item of displayItems.sort((a, b) => a.seq - b.seq)) {
     if ('kind' in item) { rows.push(item); continue }
+    const turnBackend = runBackends.get(item.runId ?? '') ?? backend
     const inputFileIds = new Set(item.user?.file_ids ?? [])
     const inputFiles = item.files.filter(file => inputFileIds.has(file.id))
     // The agent's publish rule promises "the outputs list keeps the newest per path"
@@ -890,6 +901,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
             kind: 'trace', key: `${item.key}:trace:${segment.trace[0]?.id ?? index}`, seq: segment.trace[0]?.seq ?? item.seq,
             runId: item.runId, events: segment.trace, promotedCommentaryIds: [], active: open && !item.finishedAt,
             ...(open && item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
+            backend: turnBackend,
           })
         }
         for (const message of segment.messages) {
@@ -897,7 +909,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
         }
       }
       if (item.stoppedAt && segments.at(-1)!.messages.length) {
-        rows.push({ kind: 'trace', key: `${item.key}:stop`, seq: item.finishedSeq ?? item.seq, runId: item.runId, events: [], promotedCommentaryIds: [], active: false, stoppedAt: item.stoppedAt })
+        rows.push({ kind: 'trace', key: `${item.key}:stop`, seq: item.finishedSeq ?? item.seq, runId: item.runId, events: [], promotedCommentaryIds: [], active: false, stoppedAt: item.stoppedAt, backend: turnBackend })
       }
       if (mediaRow) rows.push(mediaRow)
       continue
@@ -950,6 +962,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
         runId: item.runId,
         active: traceActive,
         ...(item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
+        backend: turnBackend,
       })
     }
     if (assistantRow && belowTrace) rows.push(assistantRow)
@@ -1611,8 +1624,9 @@ export function isPublicCommentary(event: Event): boolean {
  * A server from before 2026-11-28 stored each Cursor thought as commentary,
  * and its chats keep those events. Since then a thought has no phase and the
  * server puts `backend` on its own Cursor commentary (the provider-retry
- * notice). So in a Cursor chat, commentary without `backend` is a thought:
- * this returns it without the phase, and it stays in the trace.
+ * notice). So in a Cursor turn, commentary without `backend` is a thought:
+ * this returns it without the phase, and it stays in the trace. `backend` is
+ * the turn's; Codex and OpenCode write their public commentary without one.
  */
 export function cursorThoughtEvent(event: Event, backend: Backend | null | undefined): Event {
   if (backend !== 'cursor' || event.type !== 'reasoning_summary' || event.phase !== 'commentary' || event.backend) return event

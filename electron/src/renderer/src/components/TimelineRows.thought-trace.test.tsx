@@ -56,9 +56,9 @@ function turn({ backend, thought, native }: typeof chats[number]) {
   }
 }
 
-/** The rows the timeline displays: a chat with no running turn settles its rows. */
-const rows = (events: Event[], live: boolean) => {
-  const items = renderTimelineItems(projectTimeline(events, []))
+/** The rows the timeline displays: a chat with no running turn settles its rows. `backend` is the chat's current one. */
+const rows = (events: Event[], live: boolean, backend?: Event['backend']) => {
+  const items = renderTimelineItems(projectTimeline(events, [], { backend }))
   return live ? items : settleInactiveTimelineItems(items)
 }
 const activities = (items: RenderTimelineItem[]) => <>{items.filter(item => item.kind === 'progress').map(item => (
@@ -159,5 +159,55 @@ describe('a loaded trace page of an older Cursor server', () => {
     await vi.waitFor(() => expect(shown(view.container)).toEqual(['thought:0', 'tools', 'thought:6']))
     expect(trace).toHaveBeenCalledOnce()
     expect(view.container.querySelector('.trace-commentary')).toBeNull()
+  })
+})
+
+describe('a turn is read by its own backend, not by the chat\'s current one', () => {
+  const run = { run_id: 'run-live' }
+  const update = (seq: number, extra: Partial<Event> = {}) => event(seq, 'reasoning_summary', { ...run, phase: 'commentary', text: `Update ${seq}.`, ...extra })
+
+  it('keeps the commentary of a Codex turn as text in a chat that is a Cursor chat now', () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Switched', backend: 'cursor' }], snapshots: {} })
+    const { container } = render(activities(rows([event(1, 'turn_started', { ...run, backend: 'codex', prompt: 'Go' }), update(2)], true, 'cursor')))
+    expect(shown(container)).toEqual(['text:2'])
+  })
+
+  it('keeps an older server\'s Cursor thought a thought in a chat that is a Claude chat now', () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Switched', backend: 'claude' }], snapshots: {} })
+    const { container } = render(activities(rows([event(1, 'turn_started', { ...run, backend: 'cursor', prompt: 'Go' }), update(2)], true, 'claude')))
+    expect(shown(container)).toEqual(['thought:2'])
+  })
+
+  it('reads a run whose start is outside the window by the chat\'s backend', () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Cursor', backend: 'cursor' }], snapshots: {} })
+    const { container } = render(activities(rows([update(2)], true, 'cursor')))
+    expect(shown(container)).toEqual(['thought:2'])
+  })
+
+  it('reads a loaded trace page of a Cursor turn as thoughts in a chat that is a Claude chat now', async () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Switched', backend: 'claude' }], snapshots: {} })
+    const cuts = turn(chats[1])
+    const trace = vi.fn().mockResolvedValue({ events: cuts.running.slice(1), has_more: false, next_after: null })
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: { timeline: { trace } } })
+    const view = render(activities(rows(cuts.stopped, false, 'claude')))
+    view.container.querySelector<HTMLButtonElement>('.run-activity-summary')!.click()
+    await vi.waitFor(() => expect(shown(view.container)).toEqual(['thought:2', 'tools', 'thought:6']))
+    expect(view.container.querySelector('.trace-commentary')).toBeNull()
+  })
+
+  it('keeps a thought that the older server stamped before the text item it follows', () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Cursor', backend: 'cursor' }], snapshots: {} })
+    const tool = { id: 'tool-1', name: 'shell' }
+    const items = rows([
+      event(1, 'turn_started', { ...run, backend: 'cursor', prompt: 'Go' }),
+      event(2, 'assistant_text', { ...run, text: 'A first result.' }),
+      // Read as commentary, the earlier time put it before the text; as a thought it was then outside both activities.
+      update(3, { ts: '2026-11-29T09:00:01Z', text: '**Checking**\n\nA thought after the first result.' }),
+      event(4, 'tool_started', { ...run, tool }),
+      event(5, 'tool_finished', { ...run, tool, tool_id: tool.id, output: 'ok' })
+    ], true, 'cursor')
+    const { container } = render(activities(items))
+    expect([...container.querySelectorAll('ol.trace-activity > li.reasoning')].map(entry => Number(entry.getAttribute('data-event-seq')))).toEqual([3])
+    expect(container.querySelector('.trace-commentary')).toBeNull()
   })
 })

@@ -88,3 +88,28 @@ test('a running Cursor turn on an older server shows its thoughts in the trace c
     assert.ok(!texts(renderer).includes('Agent update'))
   } finally { await act(async () => renderer.unmount()) }
 })
+
+test('a page loaded before the backend is known is read as thoughts once it is known', async () => {
+  // A window cut before the turn's start, in a chat whose backend the app has not loaded yet.
+  fixture.state.sessions = []
+  fixture.page = running.slice(1)
+  const trace = projectTimeline(running.slice(1), [], undefined).find(row => row.kind === 'trace')
+  const element = () => React.createElement(TimelineRowView, { row: trace, sessionId: 'chat', onReview() {}, fontScale: 1, layoutWidth: 320 })
+  let renderer
+  await act(async () => { renderer = TestRenderer.create(element()) })
+  try {
+    const [header] = hosts(renderer, node => node.type === 'Pressable' && String(node.props.accessibilityLabel).startsWith('Reasoning trace.'))
+    await act(async () => header.props.onPress())
+    const [more] = hosts(renderer, node => node.props.testID === `trace-show-more-${trace.key}`)
+    await act(async () => more.props.onPress())
+    assert.deepEqual(markdown(renderer), [], 'read as commentary, the page is live text of the running turn and not in the card')
+
+    fixture.state.sessions = [{ id: 'chat', title: 'Cursor', backend: 'cursor' }]
+    await act(async () => renderer.update(element()))
+    assert.deepEqual(markdown(renderer), [2, 5].map(seq => running.find(value => value.seq === seq).text))
+    assert.equal(texts(renderer).filter(text => text === 'Thinking summary').length, 2)
+  } finally {
+    await act(async () => renderer.unmount())
+    fixture.state.sessions = [{ id: 'chat', title: 'Cursor', backend: 'cursor' }]
+  }
+})

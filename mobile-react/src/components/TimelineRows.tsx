@@ -285,7 +285,8 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
   const colors = usePalette()
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const loadRunTrace = useAppStore(state => state.loadRunTrace)
-  const backend = useAppStore(state => state.snapshots[sessionId]?.session.backend ?? state.sessions.find(candidate => candidate.id === sessionId)?.backend)
+  const sessionBackend = useAppStore(state => state.snapshots[sessionId]?.session.backend ?? state.sessions.find(candidate => candidate.id === sessionId)?.backend)
+  const backend = row.backend ?? sessionBackend
   const [open, setOpen] = useRecyclingState(false, [row.key])
   const [loadedEvents, setLoadedEvents] = useState<Event[] | null>(null)
   const [nextAfter, setNextAfter] = useState(0)
@@ -318,14 +319,16 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
   }, [profileGeneration, row.key, runId, sessionId])
   const displayEvents = useMemo(() => {
     const promotedIds = new Set(row.promotedCommentaryIds)
-    const merged = loadedEvents ? mergeTraceEvents(row.events, loadedEvents) : row.events
+    // A loaded page holds the events as the server stored them; the row's own went through the projection.
+    // load-bearing: read here, not when the page arrives, so a backend learned later still applies.
+    const merged = loadedEvents ? mergeTraceEvents(row.events, loadedEvents.map(event => cursorThoughtEvent(event, backend))) : row.events
     return merged.filter(event => (
       !promotedIds.has(event.id)
       // Commentary already owns the live assistant surface. Keep it out of
       // both sampled and remotely loaded active trace detail.
       && (includeCommentary || !row.active || event.phase !== 'commentary')
     ))
-  }, [includeCommentary, loadedEvents, row.active, row.events, row.promotedCommentaryIds])
+  }, [backend, includeCommentary, loadedEvents, row.active, row.events, row.promotedCommentaryIds])
   const traceSummary = useMemo(() => {
     let toolEventCount = 0
     let thoughtCount = 0
@@ -397,8 +400,7 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
         || current.selectedSessionId !== sessionId
       ) return
       const nextCursor = page.next_after ?? cursor
-      // The page holds the events as the server stored them; the row's own went through the projection.
-      const bounded = boundLoadedTraceEvents(mergeTraceEvents(loadedEvents ?? [], page.events.map(event => cursorThoughtEvent(event, backend))))
+      const bounded = boundLoadedTraceEvents(mergeTraceEvents(loadedEvents ?? [], page.events))
       setLoadedEvents(bounded.events)
       setNextAfter(nextCursor)
       setDetailLimited(bounded.limited)
@@ -628,8 +630,10 @@ function JobRowView({ row, sessionId, onReview, fontScale }: { row: Extract<Time
       promotedCommentaryIds: [],
       runId: traceRunId,
       active: latestStatus.tone === 'running',
+      // The run's own backend, as the projection gives a turn's trace; its start and end are on the card.
+      backend: row.events.find(event => event.run_id === traceRunId && event.backend)?.backend,
     } : null,
-    [latestRunTrace, latestRunTraceAnchor, latestStatus.tone, latestStatusSource, row.key, traceRunId],
+    [latestRunTrace, latestRunTraceAnchor, latestStatus.tone, latestStatusSource, row.events, row.key, traceRunId],
   )
   const runCount = useMemo(() => jobRunCount(row.events), [row.events])
   const excludedRunIdentities = useMemo(
@@ -785,6 +789,7 @@ function JobHistoryRun({ event, sessionId, onReview, fontScale }: { event: Extra
       promotedCommentaryIds: [],
       runId,
       active: false,
+      backend: event.backend,
     } : null
   }, [event])
   return <View style={[styles.jobHistoryRun, { borderColor: colors.border, backgroundColor: colors.surface }]}>

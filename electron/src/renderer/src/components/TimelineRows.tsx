@@ -499,7 +499,10 @@ function TraceDisclosure({
   const runActivityMode = Boolean(runActivity)
   const sessionBackend = useAppStore(state => state.snapshots[sessionId]?.session.backend
     ?? state.sessions.find(session => session.id === sessionId)?.backend)
-  const backend = sessionBackend ?? events.find(event => event.backend)?.backend
+  // The turn's own backend first: a chat can hold turns of an earlier backend. An activity carries its turn's
+  // backend from the projection; a job's run trace holds only that run's events, which name theirs.
+  const backend = (runActivity ? runActivity.backend : events.find(event => event.backend)?.backend)
+    ?? sessionBackend ?? events.find(event => event.backend)?.backend
   const nativeCodex = backend === 'codex'
   // Cursor's own CLI shows no thought text while it works, so its chats get Claude's disclosure too.
   const thinkingDisclosure = backend === 'claude' || backend === 'cursor' || backend === 'gemini'
@@ -590,14 +593,15 @@ function TraceDisclosure({
   }, [activityLive, diffScope, nativeCodex, thinkingDisclosure, runActivityMode, runActivity?.key])
   const displayEvents = useMemo(() => {
     const promotedIds = new Set(promotedCommentaryIds)
-    const merged = loadedEvents ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents) : events
+    // A loaded page holds the events as the server stored them; the row's own went through the projection.
+    const merged = loadedEvents ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents.map(event => cursorThoughtEvent(event, backend))) : events
     const normalized = loadedEvents
       ? omitTerminalClaudeFinalCommentary(merged, runActivity?.finalEvents ?? merged)
       : merged
     const ordering = runActivity?.toolStartSequences && loadedEvents
       ? { ...runActivity, toolStartSequences: progressToolStartSequences(merged, runActivity.toolStartSequences) }
       : runActivity
-    return normalized.map(event => cursorThoughtEvent(event, backend)).filter(event => (
+    return normalized.filter(event => (
       !promotedIds.has(event.id)
       && (runActivity?.afterSeq == null || progressEventSequence(event, ordering) > runActivity.afterSeq)
       && (runActivity?.throughSeq == null || progressEventSequence(event, ordering) <= runActivity.throughSeq)

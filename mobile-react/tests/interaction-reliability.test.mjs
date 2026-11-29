@@ -307,7 +307,7 @@ test('completed Codex traces page full detail without leaking stale chat results
   assert.match(traceRow, /new Map\(\[\.\.\.first, \.\.\.second\]\.map\(event => \[event\.id, event\]\)\)/)
   assert.match(traceRow, /\.sort\(\(left, right\) => left\.seq - right\.seq\)/)
   assert.match(traceRow, /Math\.max\(\.\.\.row\.events\.map\(event => event\.seq\)\)/)
-  assert.match(traceRow, /const merged = loadedEvents \? mergeTraceEvents\(row\.events, loadedEvents\) : row\.events[\s\S]*?merged\.filter\(event => \([\s\S]*?!promotedIds\.has\(event\.id\)/)
+  assert.match(traceRow, /const merged = loadedEvents \? mergeTraceEvents\(row\.events, loadedEvents\.map\(event => cursorThoughtEvent\(event, backend\)\)\) : row\.events[\s\S]*?merged\.filter\(event => \([\s\S]*?!promotedIds\.has\(event\.id\)/)
   assert.match(traceRow, /loadRunTrace\(sessionId, runId, traceAnchor, cursor, 160, profileGeneration\)/)
   assert.match(traceRow, /page\.next_after \?\? cursor[\s\S]*?page\.has_more && nextCursor > cursor/)
   assert.match(traceRow, /generation !== loadGeneration\.current[\s\S]*?current\.profileGeneration !== profileGeneration[\s\S]*?current\.selectedSessionId !== sessionId/)
@@ -410,7 +410,9 @@ test('paged history stays continuous with the live bottom under one native ancho
   assert.match(timeline, /const activeHistoryWindow = matchingHistoryWindow && projectedHistoryRows/)
   assert.match(timeline, /activeHistoryWindow\.detached[\s\S]*?activeHistoryWindow\.snapshot[\s\S]*?mergeHistoryWithLiveSnapshot/)
   assert.match(timeline, /mergeHistoryWithLiveSnapshot\(activeHistoryWindow\.snapshot, liveSnapshot\)/)
-  assert.match(timeline, /snapshot\?\.events === activeHistoryWindow\.snapshot\.events[\s\S]*?snapshot\?\.files === activeHistoryWindow\.snapshot\.files[\s\S]*?\? projectedHistoryRows/)
+  // The merged snapshot takes the live session, so rows projected for the history window's backend are reused
+  // only while the backend is the same.
+  assert.match(timeline, /snapshot\?\.events === activeHistoryWindow\.snapshot\.events[\s\S]*?snapshot\?\.files === activeHistoryWindow\.snapshot\.files[\s\S]*?snapshot\?\.session\.backend === activeHistoryWindow\.snapshot\.session\.backend\s*\? projectedHistoryRows/)
   assert.match(timelineMemory, /export function mergeHistoryWithLiveSnapshot/)
   assert.match(timelineMemory, /events = mergeEvents\(history\.events, live\.events\)/)
   assert.match(timeline, /maintainVisibleContentPosition=\{timelineMaintainVisiblePosition\(Boolean\(activeHistoryWindow\?\.detached && searchTargetAlignmentLocked\)\)\}/)
@@ -449,7 +451,7 @@ test('paged history stays continuous with the live bottom under one native ancho
   assert.match(timeline, /if \(activeHistoryWindow\?\.detached\) \{[\s\S]*?keyboardAnchorToken\.current \+= 1[\s\S]*?keyboardBottomAnchor\.current = false[\s\S]*?return/)
   assert.match(timeline, /matchingHistoryWindow && !loadingOlder && !projectedHistoryRows\) exitHistory\(\)/)
   assert.doesNotMatch(store, /historyWindow: matchingWindow \?\? \{/)
-  assert.match(store, /!currentWindow && !projectPresentableHistory\(collected, filesFromEvents\(collected\)\)/)
+  assert.match(store, /!currentWindow && !projectPresentableHistory\(collected, filesFromEvents\(collected\), reconciledSession\.backend\)/)
 })
 
 test('the iOS dialog card sits above the keyboard and keeps the focused field visible', () => {

@@ -1,6 +1,7 @@
 import type { AgentFile, Event } from '../types'
 import { messageText } from './format'
 import { timelineEventLabel } from './timeline-labels'
+import { timelineTargetIsRepresented } from './timeline-history-navigation'
 import {
   ACTIVE_TRACE_PROGRESS_VISIBLE_LIMIT,
   activeTraceProgress,
@@ -1938,4 +1939,31 @@ console.log('timeline projection regressions passed')
     "the server's Cursor notice stays live progress")
   assert(projectTimeline([start, bare], [], 'codex').some(row => row.kind === 'progress' && row.events[0] === bare),
     'commentary in a Codex chat stays live progress')
+
+  // The turn's own backend decides, not the chat's current one: a chat can hold turns of an earlier backend.
+  const update = (seq: number, run: string) => event(seq, 'reasoning_summary', { run_id: run, phase: 'commentary', text: `Update ${seq}.` })
+  const codexTurn = [event(1, 'turn_started', { run_id: 'run-codex', backend: 'codex', prompt: 'Go' }), update(2, 'run-codex')]
+  const switchedToCursor = projectTimeline(codexTurn, [], 'cursor')
+  assert(shown(switchedToCursor).join(' | ') === 'user:1 | text:2',
+    `a Codex turn keeps its commentary public in a chat that is a Cursor chat now: ${shown(switchedToCursor).join(' | ')}`)
+  const cursorTurn = [event(1, 'turn_started', { run_id: 'run-cursor', backend: 'cursor', prompt: 'Go' }), update(2, 'run-cursor')]
+  const switchedToClaude = projectTimeline(cursorTurn, [], 'claude')
+  assert(shown(switchedToClaude).join(' | ') === 'user:1 | trace:2',
+    `an older server's Cursor thought is trace content in a chat that is a Claude chat now: ${shown(switchedToClaude).join(' | ')}`)
+  assert(switchedToClaude.some(row => row.kind === 'trace' && row.backend === 'cursor') && switchedToCursor.every(row => row.kind !== 'trace'),
+    'the trace row carries its turn\'s backend for the pages it loads later')
+  // A window cut before the turn's start still learns the backend from the turn's end.
+  const cutWindow = projectTimeline([update(2, 'run-cursor'), event(3, 'turn_finished', { run_id: 'run-cursor', backend: 'cursor', result_text: 'Done.' })], [], 'claude')
+  assert(shown(cutWindow).join(' | ') === 'trace:2 | text:3', `the turn's end names its backend too: ${shown(cutWindow).join(' | ')}`)
+  // A run with neither in the window is read by the chat's backend.
+  assert(shown(projectTimeline([update(2, 'run-unknown')], [], 'cursor')).join(' | ') === 'trace:2'
+    && shown(projectTimeline([update(2, 'run-unknown')], [], 'codex')).join(' | ') === 'text:2',
+    'a run whose start and end are outside the window is read by the chat\'s backend')
+
+  // A search jump projects its own window: a hit on an early thought of a running older-server turn must be found
+  // in it. Read as commentary, only the last 20 would be in a row.
+  const longTurn = [event(1, 'turn_started', { run_id: 'run-long', backend: 'cursor', prompt: 'Go' }), ...Array.from({ length: 25 }, (_, index) => update(index + 2, 'run-long'))]
+  const jumpWindow = projectPresentableHistory(longTurn.slice(1), [], 'cursor')
+  assert(jumpWindow !== null && timelineTargetIsRepresented(jumpWindow, { eventId: 'event-3', seq: 3 }),
+    'a search hit on an early thought of a running older-server Cursor turn is in the projected window')
 }
