@@ -86668,6 +86668,7 @@ async def require_agent_token(request: Request, call_next):
         request.method.upper() in UNSAFE_HTTP_MUTATION_METHODS
         and request.url.path not in {
             "/api/admin/restart",
+            "/api/admin/remote-servers/update-all",
             "/api/admin/update/cancel",
             "/api/admin/update/check",
             "/api/admin/update/start",
@@ -86675,6 +86676,17 @@ async def require_agent_token(request: Request, call_next):
         }
     )
     if not unsafe_mutation:
+        if (
+            request.method.upper() in UNSAFE_HTTP_MUTATION_METHODS
+            and request.url.path == "/api/admin/remote-servers/update-all"
+        ):
+            async with UNSAFE_HTTP_MUTATION_ADMISSION_LOCK:
+                blocked = unsafe_http_mutation_blocked_response(
+                    hub_maintenance_route=False,
+                    durable_turn_route=False,
+                )
+            if blocked is not None:
+                return blocked
         return await call_next(request)
 
     hub_maintenance_route = (
@@ -108401,6 +108413,17 @@ def hub_cursor_access_token() -> str:
     raise hub_provider_auth.HubLoginError(hub_provider_auth.FAILURE)
 
 
+async def hub_update_all_restart_blockers() -> dict[str, Any]:
+    """Full Hub restart blocker snapshot for Update & redeploy all preflight."""
+    snapshot = await current_server_restart_blocker_snapshot()
+    stop_fence_count = len(CLAUDE_STOP_FENCE_SESSIONS)
+    return {
+        **snapshot,
+        "claude_stop_fence_count": stop_fence_count,
+        "has_blockers": bool(snapshot.get("has_blockers")) or stop_fence_count > 0,
+    }
+
+
 REMOTE_SERVERS = remote_servers.RemoteServerManager(STATE_DIR, source_dir=SERVER_ROOT,
     ssh_aliases=STATE_DIR == Path.home() / ".agentsdock",
     provider_auth_source=None if HUB_PROVIDER_INSTALL else issue_hub_provider_grant,
@@ -108413,8 +108436,10 @@ remote_servers.register_remote_server_routes(
     proxy_authorized=lambda request: bool(AGENT_TOKEN) and request_authorized(request),
     websocket_authorized=lambda ws: bool(AGENT_TOKEN) and websocket_authorized(ws),
     port_tunnel_websocket_authorized=port_tunnel_websocket_authorized,
-    # Update & redeploy all: the hub's own running chats (as /api/health lists them), CLI updates and restart.
-    hub_running_chat_count=lambda: len(BUSY_SESSIONS), hub_update_cli=update_hub_cli, hub_restart=restart_hub_process,
+    # Update & redeploy all: the hub's own running chats, full restart blockers, CLI updates and restart.
+    hub_running_chat_count=lambda: len(BUSY_SESSIONS),
+    hub_restart_blockers=hub_update_all_restart_blockers,
+    hub_update_cli=update_hub_cli, hub_restart=restart_hub_process,
     gzip_route=GzipWhenAcceptedRoute,
 )
 

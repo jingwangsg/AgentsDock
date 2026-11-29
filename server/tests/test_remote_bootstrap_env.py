@@ -326,6 +326,163 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertIn("AgentsServer exited before becoming healthy", proc.stderr)
 
+    def test_concurrent_bootstraps_sharing_home_do_not_clobber_local_node(self) -> None:
+        import hashlib
+
+        # Remove stub node so remote_bootstrap.sh must install Node.js into shared/.local/node.
+        (self.home / ".local" / "bin" / "node").unlink()
+        bin_dir = self.home / ".local" / "bin"
+        fixture_dir = self.root / "node-fixture"
+        (fixture_dir / "node-v22.0.0-linux-x64" / "bin").mkdir(parents=True)
+        fake_node = fixture_dir / "node-v22.0.0-linux-x64" / "bin" / "node"
+        fake_node.write_text("#!/bin/sh\necho v22.0.0-test\n")
+        fake_node.chmod(0o755)
+        tarball = fixture_dir / "node-v22.0.0-linux-x64.tar.gz"
+        with tarfile.open(tarball, "w:gz") as tar:
+            tar.add(fixture_dir / "node-v22.0.0-linux-x64", arcname="node-v22.0.0-linux-x64")
+        digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+        shasums = fixture_dir / "SHASUMS256.txt"
+        shasums.write_text(f"{digest}  node-v22.0.0-linux-x64.tar.gz\n")
+        download_log = self.root / "node-downloads.log"
+
+        # Stub uname, sha256sum, and curl so the real Node.js install path runs identically on macOS and Linux.
+        (bin_dir / "uname").write_text("#!/bin/sh\nif [ \"$1\" = \"-m\" ]; then echo x86_64; else /usr/bin/uname \"$@\"; fi\n")
+        (bin_dir / "uname").chmod(0o755)
+        (bin_dir / "sha256sum").write_text(
+            f"#!{sys.executable}\nimport hashlib, sys\nfor p in sys.argv[1:]:\n    print(hashlib.sha256(open(p,'rb').read()).hexdigest(), p)\n"
+        )
+        (bin_dir / "sha256sum").chmod(0o755)
+        (bin_dir / "curl").write_text(
+            "#!/bin/sh\n"
+            "out=''\n"
+            "url=''\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    -o) out=\"$2\"; shift 2 ;;\n"
+            "    -m|-H) shift 2 ;;\n"
+            "    -*) shift ;;\n"
+            "    *) url=\"$1\"; shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "case \"$url\" in\n"
+            f"  *SHASUMS256.txt) cat '{shasums}' ;;\n"
+            "  *node-v22.0.0-linux-x64.tar.gz)\n"
+            f"    printf 'download\\n' >> '{download_log}'\n"
+            "    sleep 0.5\n"
+            f"    cp '{tarball}' \"$out\" ;;\n"
+            "  *) exit 0 ;;\n"
+            "esac\n"
+        )
+        (bin_dir / "curl").chmod(0o755)
+
+        def prepare_install(name: str) -> Path:
+            install = self.root / name
+            (install / "server" / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+            (install / "server" / "agent_server.py").touch()
+            python = install / "server" / ".venv" / "bin" / "python"
+            python.symlink_to(sys.executable)
+            with tarfile.open(install / "upload.tgz", "w:gz") as tar:
+                tar.add(install / "server" / "agent_server.py", arcname="agent_server.py")
+                for mod in ("remote_deploy_drain.py", "server_instances.py", "execution_http.py"):
+                    tar.add(SCRIPT.parent / mod, arcname=mod)
+            return install
+
+        install_a = prepare_install("install-a")
+        install_b = prepare_install("install-b")
+        env = {"HOME": str(self.home), "PATH": self.path, "AGENTSDOCK_HUB_PROOF": "d" * 64}
+        # Strip /opt/homebrew/bin and /usr/local/bin from line 12 so the host's own node does not bypass the install path.
+        script = SCRIPT.read_text().replace("/opt/homebrew/bin:/usr/local/bin:", "")
+        proc_a = subprocess.Popen(
+            ["bash", "-s", "--", str(install_a), "59872", str(self.shared)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        proc_b = subprocess.Popen(
+            ["bash", "-s", "--", str(install_b), "59873", str(self.shared)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        assert proc_a.stdin is not None and proc_b.stdin is not None
+        proc_a.stdin.write(script)
+        proc_a.stdin.close()
+        proc_b.stdin.write(script)
+        proc_b.stdin.close()
+        out_a, err_a = proc_a.communicate(timeout=30)
+        out_b, err_b = proc_b.communicate(timeout=30)
+        self.assertEqual(proc_a.returncode, 0, out_a + err_a)
+        self.assertEqual(proc_b.returncode, 0, out_b + err_b)
+
+        # Only one installer downloaded/unpacked; the waiter saw the completed install after acquiring the lock.
+        self.assertEqual(download_log.read_text().splitlines(), ["download"])
+        node_bin = self.shared / ".local" / "bin" / "node"
+        self.assertTrue(node_bin.is_symlink())
+        self.assertEqual(subprocess.run([str(node_bin)], check=True, capture_output=True, text=True).stdout.strip(), "v22.0.0-test")
+        # No lock or temp staging leftovers remain.
+        self.assertFalse((self.shared / ".local" / ".node-install.lock").exists())
+        self.assertEqual(list((self.shared / ".local").glob(".node-stage.*")), [])
+        self.assertEqual(list((self.shared / ".local" / "bin").glob(".node.tmp.*")), [])
+
+        # Stale lock left by a dead PID on the same host is reclaimed cleanly.
+        shutil.rmtree(self.shared / ".local" / "node")
+        node_bin.unlink()
+        stale_lock = self.shared / ".local" / ".node-install.lock"
+        stale_lock.mkdir()
+        (stale_lock / "owner").write_text(f"{socket.gethostname()}\n999999\n")
+        install_c = prepare_install("install-c")
+        proc_c = subprocess.run(
+            ["bash", "-s", "--", str(install_c), "59874", str(self.shared)],
+            input=script, capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(proc_c.returncode, 0, proc_c.stdout + proc_c.stderr)
+        self.assertTrue(node_bin.is_symlink())
+        self.assertFalse(stale_lock.exists())
+
+        # A provably alive same-host holder older than 10 minutes must NOT be stolen.
+        shutil.rmtree(self.shared / ".local" / "node")
+        node_bin.unlink()
+        live_lock = self.shared / ".local" / ".node-install.lock"
+        live_lock.mkdir()
+        owner_file = live_lock / "owner"
+        holder = subprocess.Popen(["sleep", "2"])
+        try:
+            owner_file.write_text(f"{socket.gethostname()}\n{holder.pid}\n")
+            old_ts = time.time() - 900
+            os.utime(live_lock, (old_ts, old_ts))
+            install_d = prepare_install("install-d")
+            proc_d = subprocess.Popen(
+                ["bash", "-s", "--", str(install_d), "59875", str(self.shared)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            assert proc_d.stdin is not None
+            proc_d.stdin.write(script)
+            proc_d.stdin.close()
+            time.sleep(0.8)
+            # While holder is still alive, lock owner must remain unchanged (not stolen).
+            self.assertEqual(owner_file.read_text(), f"{socket.gethostname()}\n{holder.pid}\n")
+            holder.wait(timeout=5)
+            out_d, err_d = proc_d.communicate(timeout=30)
+            self.assertEqual(proc_d.returncode, 0, out_d + err_d)
+            self.assertTrue(node_bin.is_symlink())
+            self.assertFalse(live_lock.exists())
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait()
+
+        # Best-effort Node.js install failure (unwritable .local) must NOT abort server deployment.
+        shutil.rmtree(self.shared / ".local" / "node")
+        node_bin.unlink()
+        local_dir = self.shared / ".local"
+        local_dir.chmod(0o555)
+        try:
+            install_e = prepare_install("install-e")
+            proc_e = subprocess.run(
+                ["bash", "-s", "--", str(install_e), "59876", str(self.shared)],
+                input=script, capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertEqual(proc_e.returncode, 0, proc_e.stdout + proc_e.stderr)
+            self.assertIn("Node.js install failed; Canvas stays unavailable", proc_e.stdout)
+        finally:
+            local_dir.chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()
