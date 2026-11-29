@@ -123,3 +123,31 @@ class BrowserTunnelTests(unittest.IsolatedAsyncioTestCase):
             await agent_server.delete_surface("browser_test")
         self.assertEqual(socket.calls[-1][1], 4404)
         self.assertEqual((await registry.snapshot())["active_connections"], 0)
+
+    async def test_delete_surface_saves_before_retiring_tunnels_and_survives_cancellation(self) -> None:
+        events: list[str] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_retire(surface_id: str, **_kwargs) -> int:
+            events.append(f"retire-start:{surface_id}")
+            started.set()
+            await release.wait()
+            events.append(f"retire-done:{surface_id}")
+            return 1
+
+        surfaces = {"browser_cancel": {"kind": "browser"}}
+        with patch.object(agent_server, "SURFACES", surfaces), \
+             patch.object(agent_server, "save_surfaces", side_effect=lambda: events.append("save")), \
+             patch.object(agent_server, "retire_session_port_tunnels", side_effect=slow_retire):
+            task = asyncio.create_task(agent_server.delete_surface("browser_cancel"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            # Surface removal was already persisted before retirement began.
+            self.assertEqual(events[:2], ["save", "retire-start:browser_cancel"])
+            self.assertNotIn("browser_cancel", surfaces)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(events, ["save", "retire-start:browser_cancel", "retire-done:browser_cancel"])

@@ -26,7 +26,7 @@ SERVER_CLOSE_FRAME = b"\x88\x02" + CLOSE_CODE_1000
 
 
 @contextmanager
-def serve(app):
+def serve(app, path: str = "/"):
     """Runs `app` with the server's WebSocket protocol; yields a client that has sent the upgrade request."""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -44,7 +44,7 @@ def serve(app):
         with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
             key = base64.b64encode(os.urandom(16)).decode()
             client.sendall(
-                f"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
             )
             yield client
@@ -126,6 +126,39 @@ class WebSocketProtocolTests(unittest.TestCase):
             client.close()
             self.assertTrue(closed.wait(5), "the endpoint did not reach its close")
         self.assertEqual(outcome["close"], "returned")
+
+    def test_port_tunnel_enforces_backpressure_and_close_unblocks_stalled_writer(self) -> None:
+        all_sent = threading.Event()
+        stalled_then_closed = threading.Event()
+
+        async def send_until_paused(scope, receive, send) -> None:
+            if scope["type"] != "websocket":
+                return
+            await receive()
+            await send({"type": "websocket.accept"})
+            import asyncio
+
+            async def pump() -> None:
+                for _ in range(128):
+                    await send({"type": "websocket.send", "bytes": b"x" * 65536})
+                all_sent.set()
+
+            pump_task = asyncio.create_task(pump())
+            try:
+                await asyncio.wait_for(asyncio.shield(pump_task), timeout=0.6)
+            except asyncio.TimeoutError:
+                pump_task.cancel()
+                with unittest.mock.patch.object if False else contextlib.suppress(asyncio.CancelledError):
+                    await pump_task
+                # Closing while write buffer is paused must unblock writable rather than deadlocking.
+                await asyncio.wait_for(send({"type": "websocket.close", "code": 1000}), timeout=2.0)
+                stalled_then_closed.set()
+
+        import contextlib
+
+        with serve(send_until_paused, path="/api/sessions/browser_1/ports/8080/tunnel/ws"):
+            self.assertTrue(stalled_then_closed.wait(5), "port tunnel send() did not pause or close deadlocked")
+            self.assertFalse(all_sent.is_set(), "port tunnel send() bypassed backpressure")
 
 
 if __name__ == "__main__":

@@ -64,7 +64,21 @@ class TerminalShellWorkdirTests(unittest.TestCase):
             # The login phase runs the profiles; the exec'd interactive shell then owns the directory and
             # keeps the server account's HOME, so a profile that re-exports PWD or HOME cannot leave the
             # prompt lying or point ~/.bashrc at another home.
-            self.assertEqual(argv, ["/bin/bash", "-l", "-c", f"cd {workdir} && exec env HOME={os.path.expanduser('~')} /bin/bash"])
+            self.assertEqual(argv, ["/bin/bash", "-l", "-c", f"cd -- {workdir} && exec env HOME={os.path.expanduser('~')} /bin/bash"])
+
+    def test_relative_and_dash_prefixed_workdirs_are_resolved_and_option_terminated(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agentsdock-terminal-cwd-") as parent:
+            dash_dir = os.path.join(parent, "-weird")
+            os.mkdir(dash_dir)
+            previous = os.getcwd()
+            try:
+                os.chdir(parent)
+                cwd, argv = self._spawned("-weird")
+            finally:
+                os.chdir(previous)
+            self.assertTrue(os.path.isabs(cwd))
+            self.assertEqual(os.path.realpath(cwd), os.path.realpath(dash_dir))
+            self.assertIn(f"cd -- {cwd} &&", argv[-1])
 
     def test_no_directory_or_a_missing_one_lands_at_home_not_agent_cwd(self) -> None:
         home = os.path.expanduser("~")
@@ -988,6 +1002,125 @@ class TerminalModesTests(unittest.TestCase):
 
     def test_defaults_set_explicitly_leave_nothing_to_restore(self) -> None:
         self.assertEqual(self._prefix(b"\x1b[?25l\x1b[?25h\x1b[4 q\x1b[0 q\x1b[3;9r\x1b[r\x1b=\x1b>"), b"")
+
+
+class StandaloneTerminalAdmissionAndSpawnTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_fence_retires_shells_rejects_reconnects_and_reopens(self) -> None:
+        class FakeWebSocket:
+            def __init__(self) -> None:
+                self.accepted = False
+                self.closed_codes: list[int] = []
+                self.sent_json: list[dict[str, object]] = []
+
+            async def accept(self, subprotocol: str | None = None) -> None:
+                del subprotocol
+                self.accepted = True
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                del reason
+                self.closed_codes.append(code)
+
+            async def send_json(self, data: dict[str, object]) -> None:
+                self.sent_json.append(data)
+
+        fake_shell = mock.MagicMock()
+        fake_shell.kill = mock.AsyncMock()
+        ws_blocked = FakeWebSocket()
+        update_blocks = {"value": True}
+        with mock.patch.dict(agent_server.TERMINAL_SHELLS, {"term_a": fake_shell}, clear=True), \
+             mock.patch.dict(agent_server.SURFACES, {"term_a": {"id": "term_a", "kind": "terminal"}}), \
+             mock.patch.object(agent_server, "managed_server_update_blocks_work", side_effect=lambda *_a, **_k: update_blocks["value"]), \
+             mock.patch.object(agent_server, "managed_server_restart_blocks_work", return_value=False), \
+             mock.patch.object(agent_server, "TERMINAL_SHELLS_ADMISSION_OPEN", True), \
+             mock.patch.object(agent_server, "TERMINAL_SHELLS_PERMANENTLY_CLOSED", False):
+            retired = await agent_server.close_terminal_shells_admission_and_all()
+            self.assertEqual(retired, 1)
+            fake_shell.kill.assert_awaited_once()
+            await agent_server.standalone_terminal_websocket(
+                ws_blocked,  # type: ignore[arg-type]
+                "term_a",
+                80,
+                24,
+                None,
+                agent_server.TERMINAL_WEBSOCKET_PROTOCOL,
+            )
+            self.assertEqual(ws_blocked.closed_codes, [1012])
+            update_blocks["value"] = False
+            await agent_server.reopen_terminal_shells_admission()
+            self.assertTrue(agent_server.TERMINAL_SHELLS_ADMISSION_OPEN)
+
+    async def test_spawn_error_reports_error_frame_and_cancelled_spawn_is_reaped(self) -> None:
+        class FakeWebSocket:
+            def __init__(self) -> None:
+                self.closed_codes: list[int] = []
+                self.sent_json: list[dict[str, object]] = []
+
+            async def accept(self, subprotocol: str | None = None) -> None:
+                del subprotocol
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                del reason
+                self.closed_codes.append(code)
+
+            async def send_json(self, data: dict[str, object]) -> None:
+                self.sent_json.append(data)
+
+        ws_err = FakeWebSocket()
+        with mock.patch.dict(agent_server.TERMINAL_SHELLS, {}, clear=True), \
+             mock.patch.dict(agent_server.SURFACES, {"term_err": {"id": "term_err", "kind": "terminal"}}), \
+             mock.patch.object(agent_server, "TERMINAL_SHELLS_ADMISSION_OPEN", True), \
+             mock.patch.object(agent_server, "TERMINAL_SHELLS_PERMANENTLY_CLOSED", False), \
+             mock.patch.object(agent_server, "SERVER_SHUTTING_DOWN", False), \
+             mock.patch.object(agent_server, "managed_server_update_blocks_work", return_value=False), \
+             mock.patch.object(agent_server, "managed_server_restart_blocks_work", return_value=False), \
+             mock.patch.object(agent_server, "spawn_terminal_shell", side_effect=OSError("pty exhausted")):
+            await agent_server.standalone_terminal_websocket(
+                ws_err,  # type: ignore[arg-type]
+                "term_err",
+                80,
+                24,
+                None,
+                agent_server.TERMINAL_WEBSOCKET_PROTOCOL,
+            )
+        self.assertTrue(any(msg.get("type") == "error" and "pty exhausted" in str(msg.get("message")) for msg in ws_err.sent_json))
+        self.assertTrue(ws_err.closed_codes)
+
+        started = threading.Event()
+        release = threading.Event()
+        fake_proc = mock.MagicMock()
+
+        def slow_spawn(*_args, **_kwargs):
+            started.set()
+            release.wait(timeout=3.0)
+            return (fake_proc, 777, "bash")
+
+        ws_cancel = FakeWebSocket()
+        with mock.patch.dict(agent_server.TERMINAL_SHELLS, {}, clear=True), \
+             mock.patch.dict(agent_server.SURFACES, {"term_cancel": {"id": "term_cancel", "kind": "terminal"}}), \
+             mock.patch.object(agent_server, "TERMINAL_SHELLS_ADMISSION_OPEN", True), \
+             mock.patch.object(agent_server, "TERMINAL_SHELLS_PERMANENTLY_CLOSED", False), \
+             mock.patch.object(agent_server, "SERVER_SHUTTING_DOWN", False), \
+             mock.patch.object(agent_server, "managed_server_update_blocks_work", return_value=False), \
+             mock.patch.object(agent_server, "managed_server_restart_blocks_work", return_value=False), \
+             mock.patch.object(agent_server, "spawn_terminal_shell", side_effect=slow_spawn), \
+             mock.patch.object(agent_server, "stop_terminal_client") as stop_client:
+            task = asyncio.create_task(
+                agent_server.standalone_terminal_websocket(
+                    ws_cancel,  # type: ignore[arg-type]
+                    "term_cancel",
+                    80,
+                    24,
+                    None,
+                    agent_server.TERMINAL_WEBSOCKET_PROTOCOL,
+                )
+            )
+            await asyncio.to_thread(started.wait, 2.0)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        stop_client.assert_called_once_with(fake_proc, 777)
 
 
 def tearDownModule() -> None:

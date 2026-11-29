@@ -3217,6 +3217,145 @@ time.sleep(30)
 
         asyncio.run(main())
 
+    def test_proxy_auth_and_port_tunnel_security_regressions(self) -> None:
+        async def main() -> None:
+            seen_http_urls: list[str] = []
+            seen_ws_frames: list[tuple[str, object]] = []
+            seen_ws_paths: list[str] = []
+            upstream = FastAPI()
+
+            @upstream.get("/api/files/{rest:path}")
+            async def files_echo(request: Request, rest: str) -> Response:
+                raw_path = request.scope.get("raw_path", b"").decode("latin-1")
+                raw_query = request.scope.get("query_string", b"").decode("latin-1")
+                seen_http_urls.append(raw_path + ("?" + raw_query if raw_query else ""))
+                return JSONResponse({"raw_path": raw_path, "query": raw_query})
+
+            @upstream.websocket("/api/sessions/{session_id}/ports/{port}/tunnel/ws")
+            async def port_tunnel(ws: WebSocket, session_id: str, port: int) -> None:
+                await ws.accept()
+                mode = ws.query_params.get("mode", "")
+                if mode == "burst":
+                    # SB-2: >16 frames burst before upstream closes must not deadlock hub pump_down on ack send.
+                    for i in range(24):
+                        await ws.send_bytes(f"chunk-{i}".encode())
+                    await ws.close(code=1000, reason="done")
+                    return
+                if mode == "close_on_upload":
+                    # SB-4: upstream closes with specific code while client is uploading.
+                    await ws.send_bytes(b"final-down-frame")
+                    await ws.close(code=4502, reason="upstream refused")
+                    return
+                if mode == "reject_text":
+                    # SB-7: hub must block client text frames from entering upstream ack channel.
+                    try:
+                        while True:
+                            msg = await ws.receive()
+                            if msg["type"] == "websocket.disconnect":
+                                break
+                            seen_ws_frames.append(("text" if msg.get("text") is not None else "bytes", msg.get("text") or msg.get("bytes")))
+                    except Exception:
+                        pass
+                    return
+                await ws.close(code=1000)
+
+            @upstream.websocket("/api/echo/{rest:path}")
+            async def echo_ws(ws: WebSocket, rest: str) -> None:
+                raw_path = ws.scope.get("raw_path", b"").decode("latin-1")
+                raw_query = ws.scope.get("query_string", b"").decode("latin-1")
+                seen_ws_paths.append(raw_path + ("?" + raw_query if raw_query else ""))
+                await ws.accept()
+                await ws.send_text("ok")
+                await ws.close(code=1000)
+
+            upstream_server, upstream_task, upstream_port = await serve(upstream)
+            manager = rs.RemoteServerManager(self.tmp_path, source_dir=self.tmp_path, manage_tunnels=False)
+            remote = make_server(local_port=upstream_port)
+            manager.servers[remote.id] = remote
+            allow_http = {"value": True}
+            allow_tunnel = {"value": True}
+            hub = FastAPI()
+            rs.register_remote_server_routes(
+                hub,
+                manager=manager,
+                authorize_admin=lambda request: None,
+                proxy_authorized=lambda request: allow_http["value"],
+                websocket_authorized=lambda ws: True,
+                port_tunnel_websocket_authorized=lambda ws: allow_tunnel["value"],
+                **vars(hub_hooks()),
+            )
+            hub_server, hub_task, hub_port = await serve(hub)
+            base_http = f"http://127.0.0.1:{hub_port}/api/remote/{remote.id}"
+            base_ws = f"ws://127.0.0.1:{hub_port}/api/remote/{remote.id}"
+            try:
+                # SB-1: proxy_authorized=False returns 401; port_tunnel_websocket_authorized=False rejects tunnel WS.
+                allow_http["value"] = False
+                async with httpx.AsyncClient() as client:
+                    res = await client.get(f"{base_http}/api/files/a")
+                    self.assertEqual(res.status_code, 401)
+                allow_http["value"] = True
+
+                allow_tunnel["value"] = False
+                with self.assertRaises(websockets.exceptions.InvalidStatus):
+                    async with websocket_connect(f"{base_ws}/api/sessions/browser_1/ports/8080/tunnel/ws"):
+                        pass
+                allow_tunnel["value"] = True
+
+                # SB-5: percent-encoded %3F and %23 stay encoded in upstream HTTP & WS paths (no query smuggling).
+                async with httpx.AsyncClient() as client:
+                    res = await client.get(f"{base_http}/api/files/dir%3Fevil=1%23frag?real=2")
+                    self.assertEqual(res.status_code, 200)
+                    body = res.json()
+                    self.assertIn("%3F", body["raw_path"].upper())
+                    self.assertIn("%23", body["raw_path"].upper())
+                    self.assertEqual(body["query"], "real=2")
+
+                async with websocket_connect(f"{base_ws}/api/echo/part%3Fx=1?real=1") as ws:
+                    self.assertEqual(await ws.recv(), "ok")
+                self.assertTrue(any("%3F" in p.upper() and p.endswith("?real=1") for p in seen_ws_paths), seen_ws_paths)
+
+                # SB-2: >16 binary frames burst before upstream close returns quickly without 10s deadlock.
+                t0 = time.monotonic()
+                chunks: list[bytes] = []
+                async with websocket_connect(f"{base_ws}/api/sessions/browser_1/ports/8080/tunnel/ws?mode=burst") as ws:
+                    try:
+                        while True:
+                            chunks.append(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                    except websockets.exceptions.ConnectionClosed as closed:
+                        self.assertEqual(closed.rcvd.code, 1000)
+                self.assertEqual(len(chunks), 24)
+                self.assertLess(time.monotonic() - t0, 3.0)
+
+                # SB-4: upstream close code & final frame survive when client is concurrently uploading.
+                received_before_close: list[bytes] = []
+                async with websocket_connect(f"{base_ws}/api/sessions/browser_1/ports/8080/tunnel/ws?mode=close_on_upload") as ws:
+                    try:
+                        for _ in range(5):
+                            await ws.send(b"upload-data")
+                    except Exception:
+                        pass
+                    with self.assertRaises(websockets.exceptions.ConnectionClosed) as closed:
+                        while True:
+                            received_before_close.append(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                    self.assertEqual(closed.exception.rcvd.code, 4502)
+                self.assertIn(b"final-down-frame", received_before_close)
+
+                # SB-7: client text frame on port tunnel closes client with 4406 and is never forwarded upstream.
+                seen_ws_frames.clear()
+                async with websocket_connect(f"{base_ws}/api/sessions/browser_1/ports/8080/tunnel/ws?mode=reject_text") as ws:
+                    await ws.send('{"type":"ack","bytes":99999999}')
+                    with self.assertRaises(websockets.exceptions.ConnectionClosed) as closed:
+                        await asyncio.wait_for(ws.recv(), timeout=3.0)
+                    self.assertEqual(closed.exception.rcvd.code, 4406)
+                await asyncio.sleep(0.05)
+                self.assertEqual(seen_ws_frames, [])
+            finally:
+                await manager.stop()
+                await stop(hub_server, hub_task)
+                await stop(upstream_server, upstream_task)
+
+        asyncio.run(main())
+
 
 if __name__ == "__main__":
     unittest.main()

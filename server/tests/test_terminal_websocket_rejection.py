@@ -452,6 +452,79 @@ class TerminalWebSocketRejectionTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_session_terminal_cancel_joins_io_tasks_before_closing_fd(self) -> None:
+        session_id = "terminal-cancel-order"
+        registry = agent_server.TerminalAttachmentRegistry()
+        websocket = HeldTerminalWebSocket()
+        process = MagicMock()
+        events: list[str] = []
+        reading_started = asyncio.Event()
+
+        async def tracked_read(_fd: int) -> bytes:
+            reading_started.set()
+            try:
+                await asyncio.Event().wait()
+                return b""
+            finally:
+                events.append("reader-removed")
+
+        def tracked_stop(_proc: object, fd: int) -> None:
+            events.append(f"fd-closed:{fd}")
+
+        with patch.object(agent_server, "TERMINAL_ATTACHMENTS", registry), \
+             patch.object(agent_server, "websocket_authorized", return_value=True), \
+             patch.dict(
+                 agent_server.STORE.sessions,
+                 {session_id: {"id": session_id, "archived": False}},
+             ), \
+             patch.object(
+                 agent_server,
+                 "spawn_terminal_client",
+                 return_value=(process, 123, "zd_cancel"),
+             ), \
+             patch.object(agent_server, "read_terminal_output", side_effect=tracked_read), \
+             patch.object(agent_server, "stop_terminal_client", side_effect=tracked_stop):
+            task = asyncio.create_task(
+                agent_server.session_terminal(session_id, websocket)  # type: ignore[arg-type]
+            )
+            await asyncio.wait_for(reading_started.wait(), timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(events, ["reader-removed", "fd-closed:123"])
+
+    async def test_stop_and_release_and_close_admission_never_double_close_master_fd(self) -> None:
+        registry = agent_server.TerminalAttachmentRegistry()
+        websocket = RecordingWebSocket()
+        process = MagicMock()
+        spawned = asyncio.Event()
+        release = asyncio.Event()
+
+        async def owner_flow() -> None:
+            self.assertTrue(await registry.reserve("atomic-session", websocket))  # type: ignore[arg-type]
+            try:
+                await registry.spawn("atomic-session", websocket, None, 80, 24)  # type: ignore[arg-type]
+                spawned.set()
+                await release.wait()
+            finally:
+                await registry.stop_and_release(websocket)  # type: ignore[arg-type]
+
+        with patch.object(
+            agent_server,
+            "spawn_terminal_client",
+            return_value=(process, 145, "zd_atomic"),
+        ), patch.object(agent_server, "stop_terminal_client") as stop_client:
+            owner = asyncio.create_task(owner_flow())
+            await asyncio.wait_for(spawned.wait(), timeout=2)
+            release.set()
+            await asyncio.gather(
+                owner,
+                registry.close_admission_and_all(),
+                return_exceptions=True,
+            )
+        stop_client.assert_called_once_with(process, 145)
+
 
 if __name__ == "__main__":
     unittest.main()
