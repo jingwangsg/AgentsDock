@@ -317,8 +317,9 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: 'claude' | '
         ) continue
         const parentStopped = event.type === 'turn_stopped' || (event.type === 'turn_finished' && event.stopped === true)
         const parentFailed = event.type === 'error' || (event.exit_code != null && event.exit_code !== 0)
-        // A background agent outlives a turn that ended normally; only a stop or an error takes it down.
-        if (agent.background === true && !parentStopped && !parentFailed) continue
+        // A background agent outlives its turn, also one the user stopped (Stop ends the turn alone, as Claude Code's Esc);
+        // only a hard stop, which retires the chat's process, or an error takes it down.
+        if (agent.background === true && event.type !== 'turn_stopped' && !parentFailed) continue
         agent.status = parentStopped ? 'stopped' : parentFailed ? 'failed' : 'completed'
         note(agent, event.ts, t(agent.status === 'stopped' ? 'timeline.subagent.parentStopped' : agent.status === 'failed' ? 'timeline.subagent.parentFailed' : 'timeline.subagent.parentCompleted'))
       }

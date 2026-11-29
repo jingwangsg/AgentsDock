@@ -1,5 +1,5 @@
 """Background activity: a loaded Codex thread's background terminals, listed and stopped without starting Codex;
-the shells a Claude chat's process still runs in the background, listed (its agents are not)."""
+the agents and shells a Claude chat's process still runs in the background, listed and stopped one at a time."""
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -39,20 +39,32 @@ class BackgroundActivityEndpointTests(unittest.IsolatedAsyncioTestCase):
             await agent_server.get_background_activity("missing-chat")
         self.assertEqual(missing.exception.status_code, 404)
 
-    async def test_lists_a_claude_process_shells_not_its_agents_and_refuses_a_stop(self):
+    async def test_lists_a_claude_process_agents_and_shells_and_stops_one(self):
+        # Stop ends a Claude turn and leaves these running, so each needs its own stop.
         manager = SimpleNamespace(inflight_tasks=Mock(return_value=[
             ("b1", "local_bash", "Download the weights"), ("a1", "local_agent", "Review the diff"), ("w1", "local_workflow", "Review workflow"),
-        ]))
+        ]), stop_task=AsyncMock(return_value=True))
+        stop = agent_server.BackgroundActivityStopRequest
         with patch.dict(agent_server.STORE.sessions, {"chat": {"id": "chat", "backend": "claude"}}), \
                 patch.object(agent_server, "CLAUDE_SDK_MANAGER", manager):
-            self.assertEqual(await agent_server.get_background_activity("chat"),
-                {"items": [{"id": "b1", "command": "Download the weights"}]})
+            self.assertEqual(await agent_server.get_background_activity("chat"), {"items": [
+                {"id": "b1", "command": "Download the weights"},
+                {"id": "a1", "command": "Review the diff", "kind": "agent"},
+                {"id": "w1", "command": "Review workflow"},
+            ]})
             manager.inflight_tasks.assert_called_once_with("chat")
-            # The SDK has no call that ends one task.
-            self.assertEqual(await agent_server.post_background_activity_stop("chat", agent_server.BackgroundActivityStopRequest(id="b1")), {"stopped": False})
+            self.assertEqual(await agent_server.post_background_activity_stop("chat", stop(id="a1")), {"stopped": True})
+            manager.stop_task.assert_awaited_once_with("chat", "a1")
+            # Already ended, or no longer tracked.
+            manager.stop_task.return_value = False
+            self.assertEqual(await agent_server.post_background_activity_stop("chat", stop(id="a1")), {"stopped": False})
+            # The chat's process was retired meanwhile.
+            manager.stop_task.side_effect = RuntimeError("supervisor closed")
+            self.assertEqual(await agent_server.post_background_activity_stop("chat", stop(id="a1")), {"stopped": False})
         with patch.dict(agent_server.STORE.sessions, {"chat": {"id": "chat", "backend": "claude"}}), \
                 patch.object(agent_server, "CLAUDE_SDK_MANAGER", None):
             self.assertEqual(await agent_server.get_background_activity("chat"), {"items": []})
+            self.assertEqual(await agent_server.post_background_activity_stop("chat", stop(id="a1")), {"stopped": False})
 
 
 if __name__ == "__main__":

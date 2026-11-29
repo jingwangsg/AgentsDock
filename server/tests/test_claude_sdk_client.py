@@ -134,6 +134,9 @@ class FakeClaudeClient:
     async def interrupt(self) -> None:
         self._record("interrupt")
 
+    async def stop_task(self, task_id: str) -> None:
+        self._record("stop_task", task_id)
+
     async def send_queued_now(self) -> dict[str, Any]:
         self._record("send_queued_now")
         return {"still_queued": [], "send_now": self.send_now_answer}
@@ -2334,9 +2337,11 @@ class ClaudeSDKSupervisorTests(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0)
         self.assertFalse(first.released)
+        self.assertFalse(first.background_tasks_kept)
         self.assertTrue(await self.manager.release_awaiting_run("chat-kept", run_id="run-1"))
         self.assertEqual((await asyncio.wait_for(first.wait_result(), 5))["result"], "launched")
         self.assertTrue(first.released)
+        self.assertTrue(first.background_tasks_kept)
         self.assertEqual([item["status"] for item in first.background_task_receipts], ["running"])
 
         second = await self.manager.start_run("chat-kept", "Next", run_id="run-2", options={}, configuration_key="same")
@@ -2510,7 +2515,9 @@ class ClaudeSDKSupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.manager.interrupt("chat-abort-stop", run_id="run-stop"))
         await client.emit({"type": "result", "is_error": False, "terminal_reason": "aborted_tools", "result": ""})
         self.assertEqual((await asyncio.wait_for(handle.wait_result(), 5))["terminal_reason"], "aborted_tools")
-        self.assertTrue(client.disconnected)
+        # The CLI left the agent running; it stays on the connection.
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("chat-abort-stop"), 1)
 
     async def start_with_queued_follow_up(self, chat_id: str) -> tuple[Any, Any, str]:
         """A run writing its answer, with a follow-up the CLI has not taken yet."""
@@ -3968,7 +3975,9 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
 
     2026-10-08: disconnecting the chat's process kills them. Idle TTL, LRU
     overflow and a changed configuration (directory, permission mode, runtime)
-    must not replace such a process; only Stop, Delete or Rewind end them.
+    must not replace such a process; only Delete or Rewind end them.
+    2026-11-29: Stop ends the turn and leaves them running, as Claude Code's
+    Esc does; stop_task ends one.
     2026-11-13: model and effort left that configuration; a run on another
     model or effort switches the running process, as Claude Code's /model
     and /effort do.
@@ -3997,6 +4006,115 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(collect(handle), 5)
         self.assertEqual(self.manager.inflight_task_count(chat), 1)
         return client
+
+    async def interrupted_run_with_live_agent(self, chat: str = "stopped") -> tuple[Any, Any]:
+        handle = await self.manager.start_run(chat, "Work", run_id="r1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "task_started", "task_id": "agent-1", "task_type": "local_agent"})
+        self.assertEqual((await asyncio.wait_for(handle.__anext__(), 5))["subtype"], "task_started")
+        self.assertTrue(await self.manager.interrupt(chat, run_id="r1"))
+        await client.emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_tools"})
+        await asyncio.wait_for(collect(handle), 5)
+        return handle, client
+
+    async def test_an_interrupt_ends_the_turn_and_the_next_run_adopts_its_agent(self) -> None:
+        # 2026-11-28: Stop ended a turn's three background agents. The CLI
+        # leaves them running on an interrupt that asks for it (2.1.332); the
+        # run then ended by disconnecting the process, which killed them.
+        handle, client = await self.interrupted_run_with_live_agent()
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_tasks("stopped"), [("agent-1", "local_agent", "")])
+        self.assertTrue(handle.background_tasks_kept)
+        self.assertFalse(handle.released)
+        self.assertEqual([item["status"] for item in handle.background_task_receipts], ["running"])
+
+        second = await self.manager.start_run("stopped", "Next", run_id="r2", options={}, configuration_key="same")
+        self.assertEqual(len(self.factory.clients), 1)
+        completed = {"type": "system", "subtype": "task_notification", "task_id": "agent-1", "status": "completed"}
+        await client.emit(completed)
+        self.assertEqual(await asyncio.wait_for(second.__anext__(), 5), completed)
+        await client.emit({"type": "result", "result": "the agent finished"})
+        self.assertEqual((await asyncio.wait_for(second.wait_result(), 5))["result"], "the agent finished")
+
+    async def test_an_interrupt_that_arrives_after_the_models_result_ends_the_run_with_it(self) -> None:
+        # Stop read the run as working, then its Result was handled first. The
+        # CLI answers an interrupt of an idle model with no Result, so the run
+        # stayed open until Stop's timeout evicted the process and its tasks.
+        handle = await self.manager.start_run("crossed", "Work", run_id="r1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "task_started", "task_id": "agent-1", "task_type": "local_agent"})
+        await client.emit({"type": "result", "result": "launched"})
+        for _ in range(200):
+            if handle.awaiting_background_tasks:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(await self.manager.interrupt("crossed", run_id="r1"))
+        self.assertEqual((await asyncio.wait_for(handle.wait_result(), 1))["result"], "launched")
+        self.assertNotIn(("interrupt",), client.calls)
+        self.assertTrue(handle.background_tasks_kept)
+        self.assertEqual(self.manager.inflight_task_count("crossed"), 1)
+
+    async def test_a_result_that_crossed_the_interrupt_ends_the_run_instead_of_waiting_for_tasks(self) -> None:
+        # The turn ended before the CLI read the interrupt, so its Result is not an aborted one.
+        handle = await self.manager.start_run("crossed", "Work", run_id="r1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "task_started", "task_id": "agent-1", "task_type": "local_agent"})
+        self.assertEqual((await asyncio.wait_for(handle.__anext__(), 5))["subtype"], "task_started")
+        self.assertTrue(await self.manager.interrupt("crossed", run_id="r1"))
+        await client.emit({"type": "result", "result": "answered"})
+        self.assertEqual((await asyncio.wait_for(handle.wait_result(), 1))["result"], "answered")
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("crossed"), 1)
+
+    async def test_stop_task_ends_one_tracked_task_while_no_run_is_open(self) -> None:
+        _handle, client = await self.interrupted_run_with_live_agent()
+        self.assertFalse(await self.manager.stop_task("stopped", "not-tracked"))
+        self.assertFalse(await self.manager.stop_task("no-such-chat", "agent-1"))
+        self.assertTrue(await self.manager.stop_task("stopped", "agent-1"))
+        self.assertEqual([call for call in client.calls if call[0] == "stop_task"], [("stop_task", "agent-1")])
+        # The CLI reports the end as a task frame; the ledger follows it.
+        await client.emit({"type": "system", "subtype": "task_updated", "task_id": "agent-1", "patch": {"status": "killed"}})
+        for _ in range(200):
+            if not self.manager.inflight_task_count("stopped"):
+                break
+            await asyncio.sleep(0)
+        self.assertFalse(await self.manager.stop_task("stopped", "agent-1"))
+        self.assertEqual(len([call for call in client.calls if call[0] == "stop_task"]), 1)
+
+    async def test_a_task_end_no_run_receives_is_reported_to_the_observer(self) -> None:
+        seen: list[tuple[str, Any]] = []
+
+        async def observer(chat_id: str, message: Any) -> None:
+            seen.append((chat_id, message))
+
+        self.manager = ClaudeSDKSupervisorManager(
+            client_factory=self.factory, max_clients=1, idle_ttl_seconds=None, unowned_task_observer=observer,
+        )
+        first = await self.manager.start_run("stopped", "Work", run_id="r1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        for task_id in ("agent-1", "agent-2", "agent-3"):
+            await client.emit({"type": "system", "subtype": "task_started", "task_id": task_id, "task_type": "local_agent"})
+        self.assertTrue(await self.manager.interrupt("stopped", run_id="r1"))
+        await client.emit({"type": "result", "is_error": True, "terminal_reason": "aborted_tools"})
+        await asyncio.wait_for(collect(first), 5)
+        self.assertEqual(seen, [])
+
+        def ended(task_id: str) -> dict[str, Any]:
+            return {"type": "system", "subtype": "task_notification", "task_id": task_id, "status": "completed"}
+
+        # No run is open.
+        await client.emit(ended("agent-1"))
+        # A run is queried but not acknowledged: it takes no task frame yet.
+        client.auto_ack = False
+        second = await self.manager.start_run("stopped", "Next", run_id="r2", options={}, configuration_key="same")
+        await client.emit(ended("agent-2"))
+        await client.emit(replay_ack(second.correlation_id))
+        # The acknowledged run receives this one itself.
+        await client.emit(ended("agent-3"))
+        self.assertEqual(await asyncio.wait_for(second.__anext__(), 5), ended("agent-3"))
+        self.assertEqual(seen, [("stopped", ended("agent-1")), ("stopped", ended("agent-2"))])
+        await client.emit({"type": "result", "result": "done"})
+        await asyncio.wait_for(collect(second), 5)
 
     async def test_idle_ttl_and_overflow_skip_a_chat_with_live_tasks(self) -> None:
         client = await self.released_run_with_live_agent()
@@ -4095,6 +4213,24 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
         # The new process starts on the run's model: there is nothing to switch.
         self.assertIs(replacement.options, fable)
         self.assertEqual([call[0] for call in replacement.calls if call[0] in {"switch_model_and_effort", "query"}], ["query"])
+
+    async def test_the_real_clients_interrupt_asks_the_cli_to_leave_background_tasks_running(self) -> None:
+        # Measured with CLI 2.1.332: a plain interrupt ends the turn's background
+        # agents at once (task_updated status killed); with this field they go on.
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        class Query:
+            def __init__(self) -> None:
+                self.requests: list[dict[str, Any]] = []
+
+            async def _send_control_request(self, request: dict[str, Any]) -> dict[str, Any]:
+                self.requests.append(request)
+                return {"still_queued": []}
+
+        client = claude_sdk_client.default_claude_sdk_client_factory(ClaudeAgentOptions())
+        client._query = Query()
+        await client.interrupt()
+        self.assertEqual(client._query.requests, [{"subtype": "interrupt", "spare_background_tasks": True}])
 
 
 if __name__ == "__main__":

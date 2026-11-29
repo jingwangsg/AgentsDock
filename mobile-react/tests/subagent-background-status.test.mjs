@@ -35,6 +35,26 @@ test('a background Claude agent stays running after its launch receipt and ends 
   assert.equal(done.summary, 'PROBE_DONE')
 })
 
+test('a background Claude agent keeps running after the user stops its turn, until its task frame or a hard stop', () => {
+  const tool = { id: 'tool-bg', name: 'Agent', input: { description: 'Long review', run_in_background: true } }
+  const stopped = [
+    event(1, 'tool_started', { backend: 'claude', tool }),
+    event(2, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_started', task_id: 'task-bg', tool_use_id: 'tool-bg', description: 'Long review', is_backgrounded: true, task_type: 'local_agent' }) }),
+    event(3, 'tool_finished', { backend: 'claude', tool_id: 'tool-bg', tool, output: 'Async agent launched successfully.' }),
+    event(4, 'turn_finished', { backend: 'claude', stopped: true }),
+  ]
+  assert.equal(subagentsFromEvents(stopped)[0].status, 'running')
+  // It ends while no turn is open; the server records the frame under the run it started in.
+  const [ended] = subagentsFromEvents([
+    ...stopped,
+    event(5, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_notification', task_id: 'task-bg', status: 'completed', summary: 'REVIEW_DONE' }) }),
+  ])
+  assert.equal(ended.status, 'completed')
+  assert.equal(ended.summary, 'REVIEW_DONE')
+  // A hard stop retired the chat's process, and the agent with it.
+  assert.equal(subagentsFromEvents([...stopped.slice(0, 3), event(4, 'turn_stopped', { backend: 'claude' })])[0].status, 'stopped')
+})
+
 test('a foreground Claude agent still completes with its tool result', () => {
   const tool = { id: 'tool-fg', name: 'Agent', input: { description: 'Quick check' } }
   const [quick] = subagentsFromEvents([

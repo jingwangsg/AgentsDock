@@ -3476,6 +3476,49 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(marker.args[2]["run_ids"], ["run-parent"])
         self.assertTrue(marker.args[2]["all"])
 
+    async def test_idle_stop_leaves_a_process_that_still_runs_background_tasks(self) -> None:
+        # A second Stop press lands on the idle chat: the first one ended the
+        # turn and left its agents running on the chat's process.
+        manager = FakeClaudeManager()
+        manager.inflight_task_count = Mock(return_value=2)
+        agent_server.CLAUDE_SDK_MANAGER = manager
+        agent_server.ACTIVE = {}
+        agent_server.BUSY_SESSIONS = set()
+        agent_server.CURRENT_TURNS = {}
+        snapshot = {"active_count": 1, "subagents": [
+            {"run_id": "run-parent", "subagent_id": "child-one", "subagent_status": "running"},
+        ]}
+
+        with patch.object(agent_server, "build_claude_subagent_snapshot", return_value=snapshot), \
+                patch.object(agent_server, "append_event", AsyncMock(return_value={})), \
+                patch.object(agent_server, "cancel_codex_interactions", AsyncMock()), \
+                patch.object(agent_server, "cancel_claude_interactions", AsyncMock()):
+            result = await agent_server.stop_turn("chat-claude")
+
+        self.assertTrue(result["stopped"])
+        manager.inflight_task_count.assert_called_with("chat-claude")
+        self.assertEqual(manager.evict_calls, [])
+        self.assertEqual(result["subagents"], agent_server.empty_subagent_stop_result())
+        self.append_durable_event.assert_not_awaited()
+        self.assertNotIn("chat-claude", agent_server.CLAUDE_STOP_FENCE_SESSIONS)
+
+    async def stopped_run_receipt_tracking(self, *, kept: bool) -> bool:
+        handle = FakeClaudeRun([{
+            "type": "result", "result": "", "session_id": "provider", "terminal_reason": "aborted_tools",
+        }])
+        handle.background_tasks_kept = kept
+        persist = AsyncMock(return_value=None)
+        with patch.object(agent_server, "persist_claude_background_task_receipts", persist):
+            _, append_finished, _, _ = await self._run_sdk_terminal_case(handle=handle)
+        self.assertTrue(append_finished.await_args.args[1]["stopped"])
+        return persist.await_args.kwargs["tracking_lost"]
+
+    async def test_a_stopped_run_whose_tasks_stay_on_the_connection_records_them_as_running(self) -> None:
+        self.assertFalse(await self.stopped_run_receipt_tracking(kept=True))
+
+    async def test_a_stopped_run_whose_tasks_are_no_longer_tracked_records_them_as_lost(self) -> None:
+        self.assertTrue(await self.stopped_run_receipt_tracking(kept=False))
+
     async def test_unknown_claude_supervisor_state_keeps_stop_fence_closed(self) -> None:
         manager = FakeClaudeManager()
         manager.is_loaded = Mock(side_effect=RuntimeError("ownership unavailable"))

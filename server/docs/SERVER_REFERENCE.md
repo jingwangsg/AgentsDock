@@ -898,8 +898,21 @@ and the model reads it at once; one that cannot join ends the run with the
 model's own reply and starts at once. Either way the tasks stay alive on the
 chat's CLI connection and their completion wakes the model inside whichever
 run is open.
-Stop interrupts the CLI, which kills every background task, agents included;
-that is CLI behaviour and the only way to end such a run early. Shells
+Stop ends the turn and leaves those tasks running, as Esc does in Claude
+Code. The interrupt sent to the CLI carries `spare_background_tasks` (read by
+CLI 2.1.332; a CLI that does not read it ends the turn's agents and keeps its
+shells), the run ends as stopped, and the tasks stay on the chat's CLI
+connection, also across a second Stop on the then idle chat. The next run
+adopts them and their completion wakes the model inside it. With no run open
+the CLI wakes the model by itself: the server records the task's end for the
+chat's subagent rows, and the model's reply is imported when the chat is next
+opened. `GET /api/sessions/{id}/background-activity` lists what the chat's
+process still runs (an agent carries `kind: "agent"`), and
+`POST /api/sessions/{id}/background-activity/stop` with one `id` ends that
+task through the CLI's `stop_task`, with or without a run open; the
+capability field `background_activity_v1.claude_tasks` says a server does
+both. Deleting or rewinding the chat, and a server restart, end the chat's
+process and every task with it. Shells
 detached with `nohup`, `disown`, `setsid` or `&` are still refused by a
 PreToolUse hook because nothing tracks them. On the one-shot `claude -p`
 transport the CLI closes its input with the reply and kills background shells

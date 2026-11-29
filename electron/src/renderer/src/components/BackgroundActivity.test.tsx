@@ -41,7 +41,22 @@ describe('BackgroundActivityButton', () => {
     expect(list).toHaveBeenCalledTimes(3)
   })
 
-  it("lists a Claude chat's background shells without a stop, re-checking while its turn runs", async () => {
+  it("lists a Claude chat's agents and shells and stops one", async () => {
+    // Stop ends a Claude turn and leaves these running, so this list is where each is stopped.
+    list.mockResolvedValue([{ id: 'a1', command: 'Review the diff', kind: 'agent' }, { id: 'b1', command: 'Download the weights' }])
+    useAppStore.setState({ health: { ok: true, capabilities: { background_activity_v1: { available: true, claude_tasks: true } } } })
+    render(<BackgroundActivityButton session={{ ...session, backend: 'claude' }} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Background agents and shells: 2 running' }))
+    expect(screen.getByText('Agent · Review the diff')).toBeVisible()
+    expect(screen.getByText('Download the weights')).toBeVisible()
+    const stopButton = screen.getByRole('button', { name: 'Stop Review the diff' })
+    fireEvent.click(stopButton)
+    expect(stop).not.toHaveBeenCalled()
+    fireEvent.click(stopButton)
+    await waitFor(() => expect(stop).toHaveBeenCalledWith({ profileId: 'server-a', profileGeneration: 3, serverIdentity: null }, 'chat-a', 'a1'))
+  })
+
+  it("lists a Claude chat's background shells without a stop on an older server, re-checking while its turn runs", async () => {
     // shouldAdvanceTime: waitFor and findByRole poll on real time; only the 15 s interval is advanced by hand.
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {

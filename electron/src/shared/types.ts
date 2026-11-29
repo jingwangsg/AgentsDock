@@ -253,10 +253,11 @@ export interface ClaudeMcpReconnectAllInput extends ClaudeMcpControlBase {
 
 export type ClaudeMcpControlInput = ClaudeMcpServerControlInput | ClaudeMcpReconnectAllInput
 
-/** What keeps running for a chat outside its turn: a Codex background terminal, or a shell Claude runs in the background (`command` is then its description). */
+/** What keeps running for a chat outside its turn: a Codex background terminal, or an agent or shell Claude runs in the background (`command` is then its description). */
 export interface BackgroundActivityItem {
   id: string
   command: string
+  kind?: 'agent'
 }
 
 export interface CodexBackgroundTerminal {
@@ -2020,7 +2021,8 @@ export interface HealthCapabilities {
   subagent_limit_v1?: { version: number; backends?: Backend[] }
   codex_provider_v1?: { available?: boolean; version?: number; per_chat?: boolean; per_chat_models?: boolean; model_discovery?: boolean; model_compatibility?: boolean }
   side_questions?: SideQuestionsCapability
-  background_activity_v1?: { available: boolean }
+  /** claude_tasks: a Claude chat lists its agents beside its shells, and each item can be stopped. */
+  background_activity_v1?: { available: boolean; claude_tasks?: boolean }
   tmux?: ServerCapability
   workspace_files?: WorkspaceFilesCapability
   working_directory_completion?: WorkingDirectoryCompletionCapability

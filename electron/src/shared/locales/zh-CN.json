@@ -263,6 +263,8 @@
   "ui.sessionSubagents.notAcknowledged": "服务器未确认此上限。请更新 AgentsServer 后重试。",
   "backgroundActivity.title": "后台终端",
   "backgroundActivity.shellsTitle": "后台命令",
+  "backgroundActivity.tasksTitle": "后台 Agent 和命令",
+  "backgroundActivity.agent": "Agent",
   "backgroundActivity.count": "{count} 个在运行",
   "backgroundActivity.stop": "停止",
   "backgroundActivity.confirmStop": "确认停止",
