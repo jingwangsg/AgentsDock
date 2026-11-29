@@ -57,6 +57,50 @@ class LoopbackSocksProxyTest {
     assertTrue("the server-side tunnel stayed open", ended.await(5, TimeUnit.SECONDS))
   }
 
+  @Test fun dropConnectionsRefusesNewConnectsWhileKeepingListenerAliveUntilRerouted() {
+    val ended = CountDownLatch(1)
+    server.enqueue(
+      MockResponse()
+        .setHeader("Sec-WebSocket-Protocol", "agentsdock-port-tunnel-v1")
+        .withWebSocketUpgrade(object : WebSocketListener() {
+          override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+            ended.countDown()
+          }
+          override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = ended.countDown()
+        }),
+    )
+    val route = TunnelRoute("browser_test", server.url("/api/sessions/browser_test/ports/").toString(), "token", allHosts = false)
+    proxy.route = route
+    val port = proxy.start()
+
+    val page = Socket("127.0.0.1", port)
+    val input = DataInputStream(page.getInputStream())
+    page.getOutputStream().write(byteArrayOf(5, 1, 0))
+    assertEquals(listOf<Byte>(5, 0), ByteArray(2).also(input::readFully).toList())
+    val host = "localhost".toByteArray()
+    page.getOutputStream().write(byteArrayOf(5, 1, 0, 3, host.size.toByte()) + host + byteArrayOf(0x20, 0x49))
+    assertEquals(0.toByte(), ByteArray(10).also(input::readFully)[1])
+
+    // suspendAsync clears route and drops open connections while keeping the listener bound (fail-closed).
+    proxy.route = null
+    proxy.dropConnections()
+    assertTrue("the server-side tunnel stayed open after dropConnections", ended.await(5, TimeUnit.SECONDS))
+    assertEquals(port, proxy.start())
+
+    // A new connection while suspended must be refused by the local proxy without contacting the server.
+    Socket("127.0.0.1", port).use { blocked ->
+      val blockedInput = DataInputStream(blocked.getInputStream())
+      blocked.getOutputStream().write(byteArrayOf(5, 1, 0))
+      assertEquals(listOf<Byte>(5, 0), ByteArray(2).also(blockedInput::readFully).toList())
+      blocked.getOutputStream().write(byteArrayOf(5, 1, 0, 3, host.size.toByte()) + host + byteArrayOf(0x20, 0x49))
+      val reply = ByteArray(10).also(blockedInput::readFully)
+      assertEquals(listOf<Byte>(5, 2, 0, 1, 0, 0, 0, 0, 0, 0), reply.toList())
+      assertEquals(-1, blockedInput.read())
+    }
+    assertEquals(1, server.requestCount)
+  }
+
   @Test fun immediateServerBytesFollowSocksReplyInOrder() {
     val payload = "HTTP/1.1 200 OK\r\n\r\nhello"
     server.enqueue(

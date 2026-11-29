@@ -1175,6 +1175,75 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(by_name["Early worker"]["subagent_status"], "stopped")
         self.assertEqual(by_name["Early worker"]["subagent_activity"], "Subagent stopped")
 
+    async def test_bound_chat_subagents_does_not_leak_foreign_session_summary_via_task_resume(self) -> None:
+        # Chat B owns parent-b and its subagent agent-b in the same cwd.
+        self.sub_agent("agent-b", "call-b", [
+            self.prompt("Secret B work", "2:21"),
+            self.step(("Read", {"path": "secret_b.py"})),
+            self.step(text="FOREIGN_SECRET_SUMMARY_B"),
+            {"type": "turn_ended", "status": "success"},
+        ], parent="parent-b")
+        # Chat A owns parent-a and its own subagent agent-a.
+        self.sub_agent("agent-a", "call-a", [
+            self.prompt("Own A work", "2:21"),
+            self.step(("Read", {"path": "own_a.py"})),
+            self.step(text="OWN_SUMMARY_A"),
+            {"type": "turn_ended", "status": "success"},
+        ], parent="parent-a")
+
+        self.start_task("call-a", "Own worker", run_id="run-1")
+        self.finish_task("call-a", {"conversationSteps": [], "isBackground": False}, run_id="run-1")
+        self.start_task("call-cross", "Cross resume", run_id="run-1", resume="agent-b")
+        self.finish_task("call-cross", {"conversationSteps": [], "isBackground": False}, run_id="run-1")
+        # Foreign background Task(resume="agent-b") returning agentId="agent-b" in its receipt must
+        # also never leak subagent_provider_ref or transcript content on bound or unbound chats.
+        self.start_task("call-cross-bg", "Cross bg resume", run_id="run-1", resume="agent-b")
+        self.add(
+            "tool_finished",
+            run_id="run-1",
+            tool_id="call-cross-bg",
+            exit_code=0,
+            output=json.dumps({
+                "agentId": "agent-b",
+                "isBackground": True,
+                "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
+            }),
+        )
+
+        # Bound chat A must resolve only parent-a's subagent and never read parent-b's transcript.
+        with patch.dict(agent_server.STORE.sessions, {
+            self.session_id: {
+                "id": self.session_id,
+                "backend": agent_server.BACKEND_CURSOR,
+                "cursor_session_id": "parent-a",
+            },
+        }, clear=True):
+            snapshot = await agent_server.get_session_subagents(self.session_id, limit=64)
+        by_name = {item["subagent_name"]: item for item in snapshot["subagents"]}
+        self.assertEqual(by_name["Own worker"]["subagent_provider_ref"], "agent-a")
+        self.assertEqual(by_name["Own worker"]["subagent_summary"], "OWN_SUMMARY_A")
+        self.assertIsNone(by_name["Cross resume"]["subagent_provider_ref"])
+        self.assertIsNone(by_name["Cross resume"]["subagent_summary"])
+        self.assertIsNone(by_name["Cross bg resume"]["subagent_provider_ref"])
+        self.assertIsNone(by_name["Cross bg resume"]["subagent_summary"])
+        self.assertNotIn("FOREIGN_SECRET_SUMMARY_B", json.dumps(snapshot))
+        self.assertNotIn("secret_b.py", json.dumps(snapshot))
+
+        # Unbound registered chat A also must not leak parent-b's summary or ref via Task.resume.
+        agent_server.CURSOR_SUBAGENT_FOLD_CACHE.clear()
+        with patch.dict(agent_server.STORE.sessions, {
+            self.session_id: {
+                "id": self.session_id,
+                "backend": agent_server.BACKEND_CURSOR,
+                "cursor_session_id": None,
+            },
+        }, clear=True):
+            unbound_snapshot = await agent_server.get_session_subagents(self.session_id, limit=64)
+        unbound_by_name = {item["subagent_name"]: item for item in unbound_snapshot["subagents"]}
+        self.assertIsNone(unbound_by_name["Cross bg resume"]["subagent_provider_ref"])
+        self.assertNotIn("FOREIGN_SECRET_SUMMARY_B", json.dumps(unbound_snapshot))
+        self.assertNotIn("secret_b.py", json.dumps(unbound_snapshot))
+
 
 if __name__ == "__main__":
     unittest.main()

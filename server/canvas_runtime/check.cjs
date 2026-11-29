@@ -366,6 +366,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
   let frame = null;
   let depth = 0;
   let actions = null;           // controls of the state being rendered; null where the reader cannot use them
+  let mounted = null;           // component slots visited in the current renderState walk; unvisited slots unmount
   let text = 'plain';           // what a string being rendered is: 'plain', 'prose' (Markdown or tex output), or null (source)
   let labelOf = '';             // the SDK component being rendered whose text is typed string, so that no tex fits there
   let when = 'while the module loads';
@@ -471,13 +472,14 @@ function render({ source, javascript, map, parts, literals, present }, result, s
       if (typeof node === 'number' && Number.isNaN(node)) report('warning', 'number', within(), 'a number that is NaN reaches the page as the text "NaN"');
       return;
     }
-    if (Array.isArray(node)) { node.forEach((child, index) => walk(child, at + '/' + (child && child.key != null ? child.key : index))); return; }
+    if (Array.isArray(node)) { node.forEach((child, index) => walk(child, at + '/' + (child && child.key != null ? 'k' : index))); return; }
     if (node.$$typeof !== ELEMENT) {
       if (typeof node[Symbol.iterator] === 'function') { walk(Array.from(node), at); return; }
       if (node.$$typeof || typeof node.then === 'function') throw new Unchecked('a child that only React can render');
       throw new Invalid('Objects are not valid as a React child (found: object with keys {' + Object.keys(node).join(', ') + '})');
     }
-    const { type, props } = node;
+    const { type, props, key } = node;
+    const slot = key != null ? at + '#' + JSON.stringify(String(key)) : at;
     if (++depth > DEPTH) throw new Unchecked('more than ' + DEPTH + ' levels of elements');
     if (typeof type === 'string') {
       const clickable = typeof props.onClick === 'function';
@@ -488,21 +490,28 @@ function render({ source, javascript, map, parts, literals, present }, result, s
       // What the reader cannot reach is still rendered, but its controls are not used.
       const style = props.style || {};
       if (props.hidden || props.inert || style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') actions = null;
-      if (actions && !props.disabled) controls(type, props, at);
+      if (actions && !props.disabled) controls(type, props, slot);
       if (type === 'fieldset' && props.disabled) actions = null;
-      try { walk(props.children, at + '/' + type); } finally {
+      try { walk(props.children, slot + '/' + type); } finally {
         text = outerText;
         actions = outerActions;
         if (clickable) clicks.pop();
       }
-    } else if (type === FRAGMENT) walk(props.children, at);
+    } else if (type === FRAGMENT) walk(props.children, slot + '/<>');
     else if (type === sdk.CollapsibleSection) {
       // Every section, open or not: the reader can open each.
-      walk(props.title, at + '/title');
-      walk(props.children, at + '/section');
+      walk(props.title, slot + '/title');
+      walk(props.children, slot + '/section');
     } else if (typeof type === 'function') {
-      let instance = instances.get(at);
-      if (!instance || instance.type !== type) instances.set(at, instance = { type, cells: [] });
+      let instance = instances.get(slot);
+      if (!instance || instance.type !== type) {
+        if (instance) {
+          const prefix = slot + '>';
+          for (const existing of [...instances.keys()]) if (existing.startsWith(prefix)) instances.delete(existing);
+        }
+        instances.set(slot, instance = { type, cells: [] });
+      }
+      if (mounted) mounted.add(slot);
       const outerFrame = frame;
       const outerText = text;
       const outerLabelOf = labelOf;
@@ -530,7 +539,7 @@ function render({ source, javascript, map, parts, literals, present }, result, s
             if (!probe && typeof props.source === 'string') sources.set(props.source, type);
             text = probe ? null : 'prose';
           }
-          walk(output, at + '>');
+          walk(output, slot + '>');
         }
       } catch (error) {
         // In the app the first exception replaces the whole Canvas. The check goes on with the rest of
@@ -602,8 +611,13 @@ function render({ source, javascript, map, parts, literals, present }, result, s
     text = 'plain';
     labelOf = '';
     actions = [];
+    mounted = new Set();
     internals.H = dispatcher;
-    if (!run(() => walk(React.createElement(Canvas), 'canvas'), failed)) return;
+    const completed = run(() => walk(React.createElement(Canvas), 'canvas'), failed);
+    const live = mounted;
+    mounted = null;
+    if (!completed) return;
+    for (const key of [...instances.keys()]) if (!live.has(key)) instances.delete(key);
     const from = snapshot();
     for (const action of actions) {
       const uses = used.get(action.id) || 0;

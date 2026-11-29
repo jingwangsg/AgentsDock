@@ -205,6 +205,66 @@ class StopReleasesWaitingRunTests(unittest.IsolatedAsyncioTestCase):
         probe["interrupt"].assert_awaited_once()
         probe["fence"].assert_awaited_once()
 
+    async def test_stop_timeout_with_live_background_tasks_returns_pending_without_evicting_cli(self) -> None:
+        for live_tasks in (1, 0):
+            with self.subTest(live_tasks=live_tasks):
+                blocker = asyncio.Event()
+                runner_task = asyncio.create_task(blocker.wait())
+                manager = SimpleNamespace(
+                    inflight_task_count=lambda sid, count=live_tasks: count if sid == SESSION else 0,
+                    release_awaiting_run=AsyncMock(return_value=False),
+                )
+                interrupt = AsyncMock(return_value=True)
+                fence = AsyncMock(return_value=agent_server.empty_subagent_stop_result())
+                evict = AsyncMock(return_value=True)
+                active = {
+                    "run_id": "run_parent",
+                    "backend": agent_server.BACKEND_CLAUDE,
+                    "transport": agent_server.CLAUDE_TRANSPORT_AGENT_SDK,
+                    "provider_turn_ready": False,
+                    "claude_sdk_owner_token": "owner",
+                    "owner_task": runner_task,
+                    "claude_sdk_run": SimpleNamespace(
+                        run_id="run_parent", awaiting_background_tasks=False, released=False,
+                    ),
+                }
+                try:
+                    with (
+                        patch.object(agent_server.STORE, "sessions", {SESSION: {"id": SESSION, "backend": agent_server.BACKEND_CLAUDE}}),
+                        patch.object(agent_server, "ACTIVE", {SESSION: active}),
+                        patch.object(agent_server, "BUSY_SESSIONS", {SESSION}),
+                        patch.object(agent_server, "CURRENT_TURNS", {SESSION: {"run_id": "run_parent", "backend": agent_server.BACKEND_CLAUDE}}),
+                        patch.object(agent_server, "SESSION_TURN_TASKS", {SESSION: {runner_task}}),
+                        patch.object(agent_server, "STOPPED_RUNS", set()),
+                        patch.object(agent_server, "STOP_REQUESTS", set()),
+                        patch.object(agent_server, "QUEUED_TURNS", {}),
+                        patch.object(agent_server, "RUN_METADATA", {}),
+                        patch.object(agent_server, "ACTIVE_LOCK", asyncio.Lock()),
+                        patch.object(agent_server, "SESSION_LIFECYCLE_LOCKS", {}),
+                        patch.object(agent_server, "CLAUDE_SDK_MANAGER", manager),
+                        patch.object(agent_server, "interrupt_claude_sdk_run_bounded", interrupt),
+                        patch.object(agent_server, "stop_idle_claude_background_subagents_bounded", fence),
+                        patch.object(agent_server, "evict_claude_sdk_chat", evict),
+                        patch.object(agent_server, "append_event", AsyncMock(return_value={})),
+                        patch.object(agent_server, "STOP_CONFIRM_TIMEOUT_SECONDS", 0.01),
+                    ):
+                        result = await agent_server.stop_turn(SESSION)
+                    if live_tasks > 0:
+                        self.assertFalse(result["stopped"])
+                        self.assertTrue(result["pending"])
+                        self.assertFalse(runner_task.done())
+                        evict.assert_not_awaited()
+                    else:
+                        self.assertTrue(result["stopped"])
+                        self.assertTrue(result.get("hard_stop"))
+                        self.assertTrue(runner_task.cancelled())
+                        evict.assert_awaited_once()
+                finally:
+                    blocker.set()
+                    if not runner_task.done():
+                        runner_task.cancel()
+                    await asyncio.gather(runner_task, return_exceptions=True)
+
 
 if __name__ == "__main__":
     unittest.main()

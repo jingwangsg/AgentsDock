@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Event } from '../shared/types'
-import { mergeTimelineSearchResults, searchEventRole, searchableEventText, searchEventsAcrossSessions, searchFtsQuery, searchSnippet, searchTokens } from './search'
+import { isSearchableEvent, mergeTimelineSearchResults, searchEventRole, searchableEventText, searchEventsAcrossSessions, searchFtsQuery, searchSnippet, searchTokens } from './search'
 
 const event = (type: string, patch: Partial<Event> = {}): Event => ({
   id: 'event-1', session_id: 'chat-1', seq: 1, type, ts: '2026-07-09T10:00:00Z', ...patch
@@ -48,5 +48,14 @@ describe('timeline history search', () => {
       .toEqual(['second', 'first'])
     expect(mergeTimelineSearchResults([first, second], [], 10, true).map(result => result.event_id))
       .toEqual(['second'])
+  })
+
+  it('excludes imported metadata-only events from local search indexing and prefers server matches over higher-seq fallback', () => {
+    expect(isSearchableEvent(event('turn_finished', { imported: true, metadata_only: true, message: 'Replay notice' }))).toBe(false)
+    expect(isSearchableEvent(event('assistant_text', { imported: true, text: 'Visible imported answer' }))).toBe(true)
+
+    const preferred = { session_id: 'chat-a', event_id: 'server-hit', seq: 2, role: 'assistant' as const, snippet: 'repaired' }
+    const staleFallback = { session_id: 'chat-a', event_id: 'stale-local', seq: 9, role: 'assistant' as const, snippet: 'hidden copy' }
+    expect(mergeTimelineSearchResults([preferred], [staleFallback], 10, true)).toEqual([preferred])
   })
 })

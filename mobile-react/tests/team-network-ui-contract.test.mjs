@@ -102,5 +102,5 @@ test('the Team Network entry points sit behind the build-time UI switch', () => 
   assert.match(composer, /if \(trigger\?\.kind === '@@' && !TEAM_NETWORK_UI_ENABLED\) return/)
   assert.match(composer, /consumeComposer && TEAM_NETWORK_UI_ENABLED \? teamMailCommandError/)
   assert.match(composer, /visible=\{TEAM_NETWORK_UI_ENABLED && !welcome && pickerTrigger\?\.kind === '@@'\}/)
-  assert.match(composer, /\{TEAM_NETWORK_UI_ENABLED \? <Pressable testID="chat-target-team-network"/)
+  assert.match(composer, /\{!handoverMode && TEAM_NETWORK_UI_ENABLED \? <Pressable testID="chat-target-team-network"/)
 })

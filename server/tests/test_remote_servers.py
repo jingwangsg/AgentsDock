@@ -266,6 +266,7 @@ def hub_hooks(**overrides):
     `hub_restart` plays a hub that launchd runs: asked with kick=False it only says that it can restart."""
     return SimpleNamespace(**{
         "hub_running_chat_count": lambda: 0,
+        "hub_restart_blockers": None,
         "hub_update_cli": mock.AsyncMock(side_effect=lambda backend: (f"{backend}-hub-9.9", False)),
         "hub_restart": mock.AsyncMock(return_value=None),
         **overrides,
@@ -302,7 +303,9 @@ async def hub_with_fake(tmp_path: Path, ws_authorized=lambda ws: True, hooks=Non
     manager.servers[dead.id] = dead
     hub = FastAPI()
     rs.register_remote_server_routes(hub, manager=manager, authorize_admin=lambda request: None, websocket_authorized=ws_authorized,
-                                     hub_running_chat_count=hooks.hub_running_chat_count, hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart)
+                                     hub_running_chat_count=hooks.hub_running_chat_count,
+                                     hub_restart_blockers=hooks.hub_restart_blockers,
+                                     hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart)
     hub_server, hub_task, hub_port = await serve(hub)
 
     async def close() -> None:
@@ -2736,14 +2739,24 @@ time.sleep(30)
     def update_all_record(self) -> dict:
         return json.loads((self.tmp_path / "state" / "update-all.json").read_text())["jobs"][0]
 
-    async def restarted_hub(self, hooks, servers: list[rs.RemoteServer], age: float = 1.0, ready: float | None = None) -> rs.RemoteServerManager:
+    async def restarted_hub(
+        self,
+        hooks,
+        servers: list[rs.RemoteServer],
+        age: float = 1.0,
+        ready: float | None = None,
+        *,
+        pin_targets: bool = True,
+    ) -> rs.RemoteServerManager:
         """A hub process that begins `age` seconds after an update-all (job "job1") asked for the restart.
 
         `ready`: how long after the request it is ready to go on with the job (default: when it begins)."""
         asked = rs.DeployJob(job_id="job1", log_limit=5000)
         asked.progress("hub-restart", "Restarting the hub…")
         requested_at = time.time() - (age if ready is None else ready)
-        self.hub_process(hooks, servers)._save_update_all(asked, "restart", True, requested_at)
+        targets = ([{"id": s.id, "ssh_host": s.ssh_host, "install_dir": s.install_dir} for s in servers]
+                   if pin_targets else None)
+        self.hub_process(hooks, servers)._save_update_all(asked, "restart", True, requested_at, targets)
         hub = self.hub_process(hooks, started_at=requested_at + age)
         await hub.start()
         return hub
@@ -2918,6 +2931,7 @@ time.sleep(30)
             edited = [json.dumps({"version": 1, "jobs": [{**good, **change}]}) for change in (
                 {"force": "false"}, {"force": 1}, {"restart_requested_at": str(good["restart_requested_at"])}, {"restart_requested_at": True},
                 {"state": "restarting"}, {"job_id": 7}, {"log": {}}, {"results": []}, {"error": 0},
+                {"targets": "all"}, {"targets": [{}]}, {"targets": [{"id": "a", "ssh_host": "b", "install_dir": 1}]},
             )]
             for content in ("{", '{"version": 1, "jobs": []}', '{"version": 1, "jobs": [{"job_id": "job1", "state": "restart"}]}', *edited):
                 record.write_text(content)
@@ -3323,6 +3337,245 @@ time.sleep(30)
                 assert job.error == "osmo: No space left on device" and job.restarting and hooks.hub_update_cli.await_count == 4
                 await manager._hub_restart
                 assert kicks(hooks) == 1
+            finally:
+                await close()
+
+        asyncio.run(main())
+
+    def test_update_all_hub_first_force_does_not_expand_to_remotes_added_or_retargeted_after_confirmation(self) -> None:
+        hooks = hub_hooks()
+        confirmed = make_server(id="aaaaaaaaaaaa", name="confirmed", ssh_host="host-a", install_dir="/opt/a", local_port=7851)
+        retargeted = make_server(id="cccccccccccc", name="retargeted", ssh_host="host-c", install_dir="/opt/c", local_port=7853)
+        calls: list[tuple[str | None, bool]] = []
+
+        async def record_deploy(manager, job, request, redeploy_id, *, force=False, **options) -> None:
+            calls.append((redeploy_id, force))
+            job.done = True
+
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "_deploy", record_deploy))
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "probe_health", mock.AsyncMock(return_value=None)))
+        self.enterContext(mock.patch.object(rs.RemoteServerManager, "update_cli", mock.AsyncMock(return_value=("2.0", False))))
+
+        async def main() -> None:
+            old = self.hub_process(hooks, [confirmed, retargeted])
+            await old.start()
+            job = old.start_update_all(hub_update_cli=hooks.hub_update_cli, hub_restart=hooks.hub_restart, force=True, hub_first=True)
+            await until(lambda: kicks(hooks), "the restart request")
+            # A remote added after confirmation (during restart delay) must not receive force=True or join the batch.
+            added = await old.add(rs.RemoteServerCreate(
+                name="added-late", ssh_host="host-b", install_dir="/opt/b", remote_port=7850, token=REMOTE_TOKEN,
+            ))
+            await old.stop()
+            await job.task
+            # Simulate a target retargeted on disk before the new Hub starts.
+            registry_path = self.tmp_path / "state" / "remote-servers.json"
+            on_disk = rs.load_registry(registry_path)
+            rs.save_registry(registry_path, [
+                server.model_copy(update={"ssh_host": "host-c-other"}) if server.id == retargeted.id else server
+                for server in on_disk
+            ])
+
+            new = self.hub_process(hooks)
+            await new.start()
+            await asyncio.wait_for(new.jobs[job.job_id].task, 30)
+            await new.stop()
+            assert calls == [(confirmed.id, True)], calls
+            assert added.id not in [cid for cid, _ in calls]
+            assert retargeted.id not in [cid for cid, _ in calls]
+
+            # A legacy/stripped record missing "targets" must fail safe and never apply unpinned force=True.
+            calls.clear()
+            legacy = await self.restarted_hub(hooks, [confirmed, added], pin_targets=False)
+            await asyncio.wait_for(legacy.jobs["job1"].task, 30)
+            await legacy.stop()
+            assert calls == [(confirmed.id, False), (added.id, False)], calls
+
+        asyncio.run(main())
+
+    def test_update_all_hub_preflight_blocks_on_hub_provider_background_tasks_until_forced(self) -> None:
+        blockers_state = [{
+            "version": 2,
+            "revision": "0" * 64,
+            "active_count": 0,
+            "restart_blocking_queued_count": 0,
+            "provider_background_count": 1,
+            "server_maintenance_count": 0,
+            "mutation_count": 0,
+            "deleting_session_count": 0,
+            "codex_goals_reconfiguring": False,
+            "tmux_server_in_service_cgroup": False,
+            "tmux_server_cgroup_unknown": False,
+            "claude_stop_fence_count": 0,
+            "has_forceable_blockers": True,
+            "has_safety_blockers": False,
+            "has_blockers": True,
+            "force_restart_available": True,
+        }]
+        hooks = hub_hooks(
+            hub_running_chat_count=lambda: 0,
+            hub_restart_blockers=mock.AsyncMock(side_effect=lambda: dict(blockers_state[0])),
+        )
+
+        async def main() -> None:
+            manager, remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
+            manager.servers = {remote.id: remote}
+            self.fake_host(existing_port=7850)
+            idle_remote = {
+                "active": [],
+                "claude_stop_fence_count": 0,
+                "capabilities": {"server_restart": {"blocker_snapshot": {
+                    "active_count": 0, "provider_background_count": 0, "restart_blocking_queued_count": 0,
+                    "server_maintenance_count": 0, "mutation_count": 0, "deleting_session_count": 0,
+                    "codex_goals_reconfiguring": False,
+                }}},
+            }
+            try:
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{hub_port}") as client:
+                    with mock.patch.object(manager, "probe_health", mock.AsyncMock(return_value=idle_remote)):
+                        # 0 foreground chats + 1 live Claude background agent on Hub: force=False blocks.
+                        blocked = await client.post("/api/admin/remote-servers/update-all", json={"force": False})
+                        assert blocked.status_code == 200, blocked.text
+                        payload = blocked.json()
+                        assert len(payload["running"]) == 1
+                        hub_entry = payload["running"][0]
+                        assert hub_entry["id"] is None and hub_entry["running"] == 0
+                        assert hub_entry["blockers"]["provider_background_count"] == 1
+                        assert hub_entry["blockers"]["has_blockers"] is True
+                        assert manager.jobs == {} and kicks(hooks) == 0
+
+                        # force=True overrides as confirmed and proceeds.
+                        started = await client.post("/api/admin/remote-servers/update-all", json={"force": True})
+                        assert started.status_code == 202, started.text
+                        job = manager.jobs[started.json()["job_id"]]
+                        await asyncio.wait_for(job.task, 30)
+                        await restart_never_came(manager)
+                        assert job.error is None and kicks(hooks) == 1
+
+                        # Once the background task finishes, force=False proceeds cleanly.
+                        blockers_state[0] = {
+                            **blockers_state[0],
+                            "provider_background_count": 0,
+                            "has_forceable_blockers": False,
+                            "has_blockers": False,
+                        }
+                        started_idle = await client.post("/api/admin/remote-servers/update-all", json={"force": False})
+                        assert started_idle.status_code == 202, started_idle.text
+                        job_idle = manager.jobs[started_idle.json()["job_id"]]
+                        await asyncio.wait_for(job_idle.task, 30)
+                        await restart_never_came(manager)
+                        assert job_idle.error is None and kicks(hooks) == 2
+            finally:
+                await close()
+
+        asyncio.run(main())
+
+    def test_remote_probe_reports_canonical_remote_home_and_update_all_serializes_shared_probed_home(self) -> None:
+        # 1. remote_probe.sh reports canonical realpath remote_home even through symlinks and custom config dirs.
+        real_home = self.tmp_path / "real-nfs-home"
+        (real_home / ".claude").mkdir(parents=True)
+        link_home = self.tmp_path / "home-link"
+        link_home.symlink_to(real_home)
+        install_a = link_home / "custom-config-a"
+        proc = subprocess.run(["bash", "-s", "--", str(install_a)], input=rs.PROBE_SCRIPT.read_bytes(), capture_output=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr.decode()
+        probed = rs.parse_probe(proc.stdout.decode().splitlines())
+        assert probed["remote_home"] == str(real_home.resolve())
+        assert probed["install_parent"] == str(real_home.resolve())
+
+        # 2. Real _deploy records remote_home from probe and clears it when moved.
+        self.fake_host(existing_port=7860)
+        manager, job = self.run_job(rs.RemoteDeployRequest(ssh_host="osmo_9000", install_dir="/opt/custom-dir"))
+        assert job.done and job.error is None and job.server is not None, job.log
+        assert job.server.remote_home == "/h"
+
+        async def check_move() -> None:
+            moved, move_job = manager.update(job.server.id, rs.RemoteServerUpdate(install_dir="/opt/other-dir"))
+            assert moved.remote_home is None
+            if move_job is not None and move_job.task is not None:
+                move_job.task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await move_job.task
+
+        asyncio.run(check_move())
+
+        # 3. Two remotes on different hosts with different non-default config dirs sharing that probed
+        #    remote_home are serialized in update-all while an unrelated remote runs in parallel.
+        first = make_server(id="111111111111", name="first", ssh_host="host-a", install_dir="/opt/config-a", remote_home="/shared/alice/")
+        second = make_server(id="222222222222", name="second", ssh_host="host-b", install_dir="/var/config-b", remote_home="/shared/alice")
+        other = make_server(id="333333333333", name="other", ssh_host="host-c", install_dir="/opt/config-c", remote_home="/shared/bob")
+        assert first.remote_home == "/shared/alice" and second.remote_home == "/shared/alice"
+
+        events: list[tuple[str, str]] = []
+        together = asyncio.Barrier(2)
+        hooks = hub_hooks()
+
+        async def deploy(job: rs.DeployJob, server_id: str) -> None:
+            events.append(("start", server_id))
+            if server_id in (first.id, other.id):
+                await asyncio.wait_for(together.wait(), 30)
+            events.append(("end", server_id))
+
+        self.stub_deploys(deploy)
+
+        async def main() -> None:
+            hub = await self.restarted_hub(hooks, [first, second, other])
+            job = hub.jobs["job1"]
+            await asyncio.wait_for(job.task, 30)
+            await hub.stop()
+            shared_events = [event for event in events if event[1] in (first.id, second.id)]
+            assert shared_events == [("start", first.id), ("end", first.id), ("start", second.id), ("end", second.id)], events
+
+        asyncio.run(main())
+
+    def test_concurrent_hub_restart_and_update_all_requests_trigger_only_one_kickstart(self) -> None:
+        async def main() -> None:
+            probing = asyncio.Event()
+            release = asyncio.Event()
+            probe_calls = 0
+
+            async def slow_restart(kick: bool = True) -> None:
+                nonlocal probe_calls
+                if not kick:
+                    probe_calls += 1
+                    probing.set()
+                    await release.wait()
+                return None
+
+            hooks = hub_hooks(hub_restart=mock.AsyncMock(side_effect=slow_restart))
+            manager, _remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
+            try:
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{hub_port}") as client:
+                    # Sub-case A: Two concurrent /hub/restart requests while hub_restart(kick=False) yields.
+                    first_req = asyncio.create_task(client.post("/api/admin/remote-servers/hub/restart"))
+                    await asyncio.wait_for(probing.wait(), 10)
+                    assert manager.hub_restart_pending()
+                    second_resp = await client.post("/api/admin/remote-servers/hub/restart")
+                    # Sub-case B: Concurrent /update-all while /hub/restart is probing is also rejected.
+                    update_resp = await client.post("/api/admin/remote-servers/update-all", json={"force": True, "hub_first": True})
+                    release.set()
+                    first_resp = await first_req
+
+                    assert first_resp.status_code == 202 and first_resp.json() == {"restarting": True}
+                    assert second_resp.status_code == 409 and second_resp.json()["detail"] == rs.HUB_RESTART_PENDING
+                    assert update_resp.status_code == 409 and update_resp.json()["detail"] == rs.HUB_RESTART_PENDING
+                    assert probe_calls == 1 and manager.jobs == {}
+                    await manager._hub_restart
+                    assert kicks(hooks) == 1
+
+                    # Sub-case C: Failed probe (HubRestartUnknown / declined) releases the reservation cleanly.
+                    await restart_never_came(manager)
+                    hooks.hub_restart.side_effect = rs.HubRestartUnknown("probe timed out")
+                    assert (await client.post("/api/admin/remote-servers/hub/restart")).status_code == 503
+                    assert not manager.hub_restart_pending()
+                    hooks.hub_restart.side_effect = None
+                    hooks.hub_restart.return_value = "not run by launchd"
+                    assert (await client.post("/api/admin/remote-servers/hub/restart")).status_code == 409
+                    assert not manager.hub_restart_pending()
+                    hooks.hub_restart.return_value = None
+                    recovered = await client.post("/api/admin/remote-servers/hub/restart")
+                    assert recovered.status_code == 202
+                    await manager._hub_restart
+                    assert kicks(hooks) == 2
             finally:
                 await close()
 

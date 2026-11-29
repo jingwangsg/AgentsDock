@@ -160,8 +160,10 @@ export function subagentsFromEvents(events: readonly Event[], ownerBackend?: Sub
       const existingKey = (
         taskKeys.get(taskAlias(backend, childId, runId))
         || (projectedToolId ? toolKeys.get(toolAlias(backend, runId, projectedToolId)) : undefined)
+        || (backend === 'cursor' ? toolKeys.get(toolAlias(backend, runId, childId)) : undefined)
       )
-      const fallback = [...agents.values()]
+      const allowFuzzyFallback = backend !== 'cursor' && !(backend === 'claude' && projectedToolId)
+      const fallback = allowFuzzyFallback ? [...agents.values()]
         .filter(candidate => (
           candidate.backend === backend
           && candidate.status === 'running'
@@ -170,7 +172,7 @@ export function subagentsFromEvents(events: readonly Event[], ownerBackend?: Sub
           && (!runId || candidate.runId === runId)
           && (agentStartSeqs.get(candidate.key) ?? Number.MAX_SAFE_INTEGER) <= event.seq
         ))
-        .sort((a, b) => (agentStartSeqs.get(b.key) ?? 0) - (agentStartSeqs.get(a.key) ?? 0))[0]
+        .sort((a, b) => (agentStartSeqs.get(b.key) ?? 0) - (agentStartSeqs.get(a.key) ?? 0))[0] : undefined
       const existing = agents.get(key) || (existingKey ? agents.get(existingKey) : undefined) || fallback
       // A retired Claude execution cannot become live again from a delayed
       // snapshot. A new owner has its own key, even if a task ID is reused.
@@ -210,6 +212,7 @@ export function subagentsFromEvents(events: readonly Event[], ownerBackend?: Sub
       agentStartSeqs.set(key, Math.min(agentStartSeqs.get(key) ?? event.seq, event.seq))
       taskKeys.set(taskAlias(backend, childId, runId), key)
       if (projectedToolId) toolKeys.set(toolAlias(backend, runId, projectedToolId), key)
+      else if (backend === 'cursor') toolKeys.set(toolAlias(backend, runId, childId), key)
       note(agent, event.ts, event.subagent_activity)
     }
 

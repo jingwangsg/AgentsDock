@@ -4394,6 +4394,8 @@ interface FakeClientOptions {
   getCanvasSource?: AgentServerClient['getCanvasSource']
   getCanvasState?: AgentServerClient['getCanvasState']
   putCanvasState?: AgentServerClient['putCanvasState']
+  searchTimeline?: AgentServerClient['searchTimeline']
+  searchSessions?: AgentServerClient['searchSessions']
   stream?: AgentServerClient['stream']
   emergencyStream?: (
     expectedServerIdentity: string,
@@ -4435,6 +4437,8 @@ function fakeClient(options: FakeClientOptions = {}) {
       phase: 'available', current_version: '0.1.26-beta.26'
     }))),
     sessions: vi.fn(options.sessions ?? (async () => [])),
+    searchTimeline: vi.fn(options.searchTimeline ?? (async () => [])),
+    searchSessions: vi.fn(options.searchSessions ?? (async () => [])),
     jobs: vi.fn(options.jobs ?? (async () => [])),
     createSession: vi.fn(options.createSession ?? (async () => ({ id: 'created', title: 'Created', backend: 'codex' }))),
     listLocalSessions: vi.fn(options.listLocalSessions ?? (async () => [])),
@@ -5620,6 +5624,119 @@ describe('subagent lifecycle hydration', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('issues a fresh post-completion Cursor subagent snapshot instead of reusing an in-flight pre-completion poll', async () => {
+    const session: Session = { id: 'chat-fresh', title: 'Cursor fresh end-of-turn', backend: 'cursor' }
+    const state = (status: string, activity: string, patch: Partial<Event> = {}): Event => ({
+      seq: 5, id: 'subagent:chat-fresh:run-1:call-a', session_id: session.id, run_id: 'run-1',
+      type: 'subagent_state', backend: 'cursor', ts: '2026-09-20T12:00:05Z',
+      subagent_id: 'call-a', subagent_tool_id: 'call-a', subagent_name: 'Scan the server',
+      subagent_status: status, subagent_activity: activity, ...patch
+    })
+    const initial = [state('running', 'Starting')]
+    const stalePollResponse = deferred<SubagentSnapshot>()
+    const freshFinalResponse = deferred<SubagentSnapshot>()
+    let callIndex = 0
+    let onEvent: (event: Event) => void = () => { throw new Error('Timeline stream did not start.') }
+    const client = fakeClient({
+      sessionPage: async () => ({ session, events: [], has_more: false, latest_seq: 5 }),
+      subagents: vi.fn(async () => {
+        callIndex += 1
+        if (callIndex === 1) return { session_id: session.id, subagents: initial, count: 1, active_count: 1, latest_seq: 5 }
+        if (callIndex === 2) return stalePollResponse.promise
+        return freshFinalResponse.promise
+      }),
+      stream: (_sessionId, _after, receiveEvent) => {
+        onEvent = receiveEvent
+        return vi.fn()
+      }
+    })
+    const { service, cache } = createProfileService({ 'http://a.test:7850': [client] })
+    Object.assign(service, { validatedGeneration: 1 })
+    await service.openTimeline(session.id, true)
+    await settleBackgroundWork()
+    expect(client.subagents).toHaveBeenCalledTimes(1)
+
+    vi.useFakeTimers()
+    try {
+      onEvent({ seq: 4, id: 'start', session_id: session.id, run_id: 'run-1', backend: 'cursor', type: 'turn_started', ts: '2026-09-20T12:00:04Z' })
+      // Trigger periodic poll #2 and leave it in flight.
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(client.subagents).toHaveBeenCalledTimes(2)
+
+      // Turn finishes while poll #2 is still in flight -> must issue a fresh request #3.
+      onEvent({ seq: 10, id: 'finish', session_id: session.id, run_id: 'run-1', backend: 'cursor', type: 'turn_finished', ts: '2026-09-20T12:00:10Z' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(client.subagents).toHaveBeenCalledTimes(3)
+
+      const completed = [state('completed', 'Done', { seq: 9, ts: '2026-09-20T12:00:09Z', subagent_summary: 'Final summary.' })]
+      const staleRunning = [state('running', 'Old in-flight step', { seq: 5, ts: '2026-09-20T12:00:05Z' })]
+      // Resolve fresh request #3 first, then let stale poll #2 resolve later out of order.
+      freshFinalResponse.resolve({ session_id: session.id, subagents: completed, count: 1, active_count: 0, latest_seq: 9 })
+      await vi.advanceTimersByTimeAsync(0)
+      stalePollResponse.resolve({ session_id: session.id, subagents: staleRunning, count: 1, active_count: 1, latest_seq: 5 })
+      await vi.advanceTimersByTimeAsync(0)
+
+      const states = cache.snapshot('profile:a', session.id)?.events.filter(event => event.type === 'subagent_state')
+      expect(states).toEqual(completed)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not mix stale hidden local cache search hits into successful server search results, while keeping offline fallback', async () => {
+    const session: Session = { id: 'chat-search', title: 'Search chat', backend: 'claude' }
+    const serverHit = {
+      session_id: session.id,
+      event_id: 'visible-1',
+      seq: 2,
+      ts: '2026-09-20T12:00:02Z',
+      role: 'assistant' as const,
+      snippet: 'Visible needle answer'
+    }
+    const client = fakeClient({
+      searchTimeline: vi.fn(async () => [serverHit]),
+      searchSessions: vi.fn(async () => [serverHit])
+    })
+    const { service, cache } = createProfileService({ 'http://a.test:7850': [client] })
+    cache.putSession('profile:a', session)
+    cache.putEvents('profile:a', session.id, [
+      {
+        id: 'stale-hidden-dup',
+        session_id: session.id,
+        seq: 1,
+        type: 'assistant_text',
+        ts: '2026-09-20T12:00:01Z',
+        text: 'Hidden duplicate needle copy'
+      },
+      {
+        id: 'visible-1',
+        session_id: session.id,
+        seq: 2,
+        type: 'assistant_text',
+        ts: '2026-09-20T12:00:02Z',
+        text: 'Visible needle answer'
+      }
+    ])
+    Object.assign(service, { validatedGeneration: 1, sessions: [session] })
+
+    const timelineHits = await service.searchTimeline(session.id, 'needle', 20)
+    expect(timelineHits).toEqual([serverHit])
+
+    // When server omits a chat whose only local match was hidden on the server, searchSessions must not re-add it.
+    client.searchSessions.mockResolvedValueOnce([])
+    const sessionHits = await service.searchSessions('needle', 20)
+    expect(sessionHits).toEqual([])
+
+    // When server search fails, both routes still fall back to the local cache.
+    client.searchTimeline.mockRejectedValueOnce(new Error('offline'))
+    const offlineTimeline = await service.searchTimeline(session.id, 'needle', 20)
+    expect(offlineTimeline.map(hit => hit.event_id)).toContain('stale-hidden-dup')
+
+    client.searchSessions.mockRejectedValueOnce(new Error('offline'))
+    const offlineSessions = await service.searchSessions('needle', 20)
+    expect(offlineSessions.map(hit => hit.session_id)).toEqual([session.id])
   })
 
   it('deduplicates concurrent snapshot requests and tolerates an older server', async () => {

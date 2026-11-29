@@ -103,19 +103,116 @@ fi
 # even when the user's own shell has it (conda, nvm). Install the current Node.js
 # 22 LTS under the server's HOME, checked against nodejs.org's published checksums.
 if ! PATH="$HOME_DIR/.local/bin:$PATH" command -v node >/dev/null 2>&1; then
-  log "Installing Node.js into $HOME_DIR/.local (Canvas needs node)"
-  NODE_DIST=https://nodejs.org/dist/latest-v22.x
-  case "$(uname -m)" in x86_64) NODE_ARCH=x64 ;; aarch64|arm64) NODE_ARCH=arm64 ;; *) NODE_ARCH=unsupported ;; esac
-  NODE_SUM="$(curl -fsSL "$NODE_DIST/SHASUMS256.txt" 2>/dev/null | grep -E " node-v[0-9.]+-linux-$NODE_ARCH\.tar\.gz\$" | head -1 || true)"
-  if [ -n "$NODE_SUM" ] && curl -fsSL "$NODE_DIST/${NODE_SUM##* }" -o node.tgz \
-    && [ "$(sha256sum node.tgz | cut -d' ' -f1)" = "${NODE_SUM%% *}" ] \
-    && rm -rf "$HOME_DIR/.local/node" && mkdir -p "$HOME_DIR/.local/node" "$HOME_DIR/.local/bin" \
-    && tar -xzf node.tgz -C "$HOME_DIR/.local/node" --strip-components=1; then
-    ln -sf "$HOME_DIR/.local/node/bin/node" "$HOME_DIR/.local/bin/node"
-  else
+  if ! mkdir -p "$HOME_DIR/.local" "$HOME_DIR/.local/bin" 2>/dev/null || [ ! -w "$HOME_DIR/.local" ] || [ ! -w "$HOME_DIR/.local/bin" ]; then
     log "Node.js install failed; Canvas stays unavailable until node is on the server PATH"
+  else
+    (
+      NODE_LOCK="$HOME_DIR/.local/.node-install.lock"
+      NODE_RECLAIM="$NODE_LOCK.reclaim"
+      NODE_STAGE=""
+      NODE_TMP_LINK=""
+      NODE_LOCKED=0
+      NODE_OWNER_WRITTEN=0
+      NODE_RECLAIM_LOCKED=0
+      my_host="$(hostname 2>/dev/null || uname -n 2>/dev/null || true)"
+      my_pid="${BASHPID:-$$}"
+      safe_host="${my_host//[^A-Za-z0-9._-]/_}"
+      cleanup_node_install() {
+        if [ -n "$NODE_TMP_LINK" ]; then rm -f "$NODE_TMP_LINK" 2>/dev/null || true; NODE_TMP_LINK=""; fi
+        if [ -n "$NODE_STAGE" ]; then rm -rf "$NODE_STAGE" 2>/dev/null || true; NODE_STAGE=""; fi
+        if [ "$NODE_RECLAIM_LOCKED" -eq 1 ]; then
+          NODE_RECLAIM_LOCKED=0
+          rmdir "$NODE_RECLAIM" 2>/dev/null || true
+        fi
+        if [ "$NODE_LOCKED" -eq 1 ]; then
+          NODE_LOCKED=0
+          lock_host=""
+          lock_pid=""
+          if [ -f "$NODE_LOCK/owner" ]; then
+            lock_host="$(sed -n '1p' "$NODE_LOCK/owner" 2>/dev/null || true)"
+            lock_pid="$(sed -n '2p' "$NODE_LOCK/owner" 2>/dev/null || true)"
+          fi
+          if { [ "$lock_host" = "$my_host" ] && [ "$lock_pid" = "$my_pid" ]; } \
+            || { [ "$NODE_OWNER_WRITTEN" -eq 0 ] && [ ! -f "$NODE_LOCK/owner" ]; }; then
+            rm -rf "$NODE_LOCK" 2>/dev/null || true
+          fi
+        fi
+      }
+      trap cleanup_node_install EXIT
+      trap 'exit 129' HUP
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      # Atomic mkdir lock works across hosts on shared NFS/Lustre as well as locally.
+      # Single-winner reclaim avoids deleting a peer's freshly acquired lock.
+      node_lock_is_stale() {
+        if [ -f "$NODE_LOCK/owner" ]; then
+          lock_host="$(sed -n '1p' "$NODE_LOCK/owner" 2>/dev/null || true)"
+          lock_pid="$(sed -n '2p' "$NODE_LOCK/owner" 2>/dev/null || true)"
+          if [ -n "$my_host" ] && [ "$lock_host" = "$my_host" ] && [[ "$lock_pid" =~ ^[0-9]+$ ]]; then
+            if kill -0 "$lock_pid" 2>/dev/null; then
+              return 1
+            fi
+            return 0
+          fi
+        fi
+        [ -d "$NODE_LOCK" ] && [ -n "$(find "$NODE_LOCK" -maxdepth 0 -mmin +10 2>/dev/null || true)" ]
+      }
+      wait_deadline=$((SECONDS + 300))
+      while ! mkdir "$NODE_LOCK" 2>/dev/null; do
+        if node_lock_is_stale; then
+          if [ -d "$NODE_RECLAIM" ] && [ -n "$(find "$NODE_RECLAIM" -maxdepth 0 -mmin +10 2>/dev/null || true)" ]; then
+            rmdir "$NODE_RECLAIM" 2>/dev/null || true
+          fi
+          if mkdir "$NODE_RECLAIM" 2>/dev/null; then
+            NODE_RECLAIM_LOCKED=1
+            reclaimed=0
+            if node_lock_is_stale; then
+              rm -rf "$NODE_LOCK" 2>/dev/null || true
+              reclaimed=1
+            fi
+            NODE_RECLAIM_LOCKED=0
+            rmdir "$NODE_RECLAIM" 2>/dev/null || true
+            if [ "$reclaimed" -eq 1 ]; then
+              continue
+            fi
+          fi
+        fi
+        if [ "$SECONDS" -ge "$wait_deadline" ]; then
+          log "Timed out waiting for another Node.js install in $HOME_DIR/.local"
+          exit 0
+        fi
+        sleep 1
+      done
+      NODE_LOCKED=1
+      if printf '%s\n%s\n' "$my_host" "$my_pid" > "$NODE_LOCK/owner" 2>/dev/null; then
+        NODE_OWNER_WRITTEN=1
+      fi
+      # Re-check after acquiring the lock: a peer installer may have finished.
+      if PATH="$HOME_DIR/.local/bin:$PATH" command -v node >/dev/null 2>&1; then
+        exit 0
+      fi
+      log "Installing Node.js into $HOME_DIR/.local (Canvas needs node)"
+      NODE_DIST=https://nodejs.org/dist/latest-v22.x
+      case "$(uname -m)" in x86_64) NODE_ARCH=x64 ;; aarch64|arm64) NODE_ARCH=arm64 ;; *) NODE_ARCH=unsupported ;; esac
+      NODE_SUM="$(curl -fsSL "$NODE_DIST/SHASUMS256.txt" 2>/dev/null | grep -E " node-v[0-9.]+-linux-$NODE_ARCH\.tar\.gz\$" | head -1 || true)"
+      NODE_TMP_LINK="$HOME_DIR/.local/bin/.node.tmp.${safe_host}.${my_pid}"
+      if [ -n "$NODE_SUM" ] \
+        && NODE_STAGE="$(mktemp -d "$HOME_DIR/.local/.node-stage.XXXXXXXXXX" 2>/dev/null)" \
+        && curl -fsSL "$NODE_DIST/${NODE_SUM##* }" -o "$NODE_STAGE/node.tgz" \
+        && [ "$(sha256sum "$NODE_STAGE/node.tgz" | cut -d' ' -f1)" = "${NODE_SUM%% *}" ] \
+        && mkdir -p "$NODE_STAGE/node" \
+        && tar -xzf "$NODE_STAGE/node.tgz" -C "$NODE_STAGE/node" --strip-components=1 \
+        && [ -x "$NODE_STAGE/node/bin/node" ] \
+        && { [ ! -e "$HOME_DIR/.local/node" ] && [ ! -L "$HOME_DIR/.local/node" ] || mv "$HOME_DIR/.local/node" "$NODE_STAGE/node.old"; } \
+        && mv "$NODE_STAGE/node" "$HOME_DIR/.local/node" \
+        && ln -sf "$HOME_DIR/.local/node/bin/node" "$NODE_TMP_LINK" \
+        && mv -f "$NODE_TMP_LINK" "$HOME_DIR/.local/bin/node"; then
+        NODE_TMP_LINK=""
+      else
+        log "Node.js install failed; Canvas stays unavailable until node is on the server PATH"
+      fi
+    ) || log "Node.js install failed; Canvas stays unavailable until node is on the server PATH"
   fi
-  rm -f node.tgz
 fi
 
 # Chat terminals and a detached server session need tmux. Install it through the system

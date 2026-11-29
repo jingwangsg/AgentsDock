@@ -63,12 +63,17 @@ class LoopbackSocksProxy(private val http: OkHttpClient) {
     return socket.localPort
   }
 
+  /** Drops every open tunnel connection while keeping the listener bound so new connects fail closed. */
+  @Synchronized fun dropConnections() {
+    for (client in connections) closeQuietly(client)
+    connections.clear()
+  }
+
   /** Stops listening and drops every open connection. */
   @Synchronized fun stop() {
     listener?.close()
     listener = null
-    for (client in connections) closeQuietly(client)
-    connections.clear()
+    dropConnections()
   }
 
   private fun serve(client: Socket) {

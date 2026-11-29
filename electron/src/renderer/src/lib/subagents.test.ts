@@ -1106,5 +1106,57 @@ describe('subagentsFromEvents', () => {
       expect(subagentLogText(mixedMerged)).toContain('--- Run 3 (resumed) ---')
       expect(subagentLogText(mixedMerged)).not.toContain('--- Run 1 ---')
     })
+
+    it('keeps referentially stable per-backend cache entries when interleaved across mixed backends on one events array', () => {
+      const mixedEvents: Event[] = [
+        event(1, 'turn_started', { run_id: 'run-cursor', backend: 'cursor' }),
+        event(2, 'subagent_state', {
+          run_id: 'run-cursor', backend: 'cursor', subagent_id: 'cursor-call-1', subagent_tool_id: 'cursor-call-1',
+          subagent_name: 'Cursor helper', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+          subagent_started_at: '2026-07-12T10:00:01Z'
+        }),
+        event(3, 'turn_started', { run_id: 'run-claude', backend: 'claude' }),
+        event(4, 'tool_started', {
+          run_id: 'run-claude', backend: 'claude',
+          tool: { id: 'claude-call-1', name: 'Agent', input: { description: 'Claude helper', subagent_type: 'Explore' } }
+        }),
+        event(5, 'tool_finished', {
+          run_id: 'run-claude', backend: 'claude', tool_id: 'claude-call-1',
+          output: 'Done', exit_code: 0
+        })
+      ]
+      const cursorFirst = subagentsForRun(mixedEvents, 'cursor', 'run-cursor')
+      const claudeFirst = subagentsForRun(mixedEvents, 'claude', 'run-claude')
+      const cursorSecond = subagentsForRun(mixedEvents, 'cursor', 'run-cursor')
+      const claudeSecond = subagentsForRun(mixedEvents, 'claude', 'run-claude')
+      expect(cursorFirst).toHaveLength(1)
+      expect(claudeFirst).toHaveLength(1)
+      expect(cursorSecond).toBe(cursorFirst)
+      expect(claudeSecond).toBe(claudeFirst)
+    })
+
+    it('keeps two distinct Cursor subagents separate on a partial history page when one tool_started was truncated', () => {
+      const agents = subagentsFromEvents([
+        event(1, 'tool_started', {
+          run_id: 'run-1', backend: 'cursor', tool_id: 'call-a',
+          tool: { id: 'call-a', name: 'Task', input: { description: 'First task', subagent_type: 'explore' } }
+        }),
+        event(2, 'tool_finished', {
+          run_id: 'run-1', backend: 'cursor', tool_id: 'call-a', exit_code: 0,
+          tool: { id: 'call-a', name: 'Task' },
+          output: JSON.stringify({ isBackground: true })
+        }),
+        // Task B's tool_started predates the partial history page; only its subagent_state is present.
+        event(3, 'subagent_state', {
+          run_id: 'run-1', backend: 'cursor', subagent_id: 'call-b', subagent_tool_id: 'call-b',
+          subagent_name: 'Second task', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+          subagent_started_at: '2026-07-12T10:00:00Z'
+        })
+      ], 'cursor')
+      expect(agents).toHaveLength(2)
+      expect(agents.map(a => a.id).sort()).toEqual(['call-a', 'call-b'])
+      expect(agents.find(a => a.id === 'call-a')).toMatchObject({ name: 'First task', status: 'running' })
+      expect(agents.find(a => a.id === 'call-b')).toMatchObject({ name: 'Second task', status: 'completed' })
+    })
   })
 })
