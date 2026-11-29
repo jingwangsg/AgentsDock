@@ -1194,6 +1194,7 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         deferred = AsyncMock(return_value={"ok": False, "deferred": True})
         with patch.object(server, "start_turn", queued), patch.object(server, "run_queued_turn_now", deferred), \
                 patch.dict(server.CURRENT_TURNS, {self.sid: {"run_id": "r0"}}), \
+                patch.dict(server.QUEUED_TURNS, {self.sid: [{"queued_id": "q1"}]}), \
                 patch.object(server, "stop_turn", AsyncMock(return_value={"ok": True})) as stopped:
             self.assertEqual(await server.put_gemini_goal(self.sid, server.GeminiGoalRequest(objective="ship it")),
                              {"accepted": True})
