@@ -103019,6 +103019,7 @@ async def apply_provider_chat_action(req: ProviderChatActionRequest, request: Re
         request, required_action="chat_title" if req.route_id is None else "agent_cross_chat_routes",
     )
     async with session_lifecycle_lock(source_session_id):
+        live: dict[str, Any] | None = None
         if req.route_id is None:
             capability = await authorize_provider_action(request, action="chat_title", session_id=source_session_id)
             if req.action in {"archive", "delete"}:

@@ -384,9 +384,12 @@ class NewAgentHandoverAndArchiveTests(unittest.IsolatedAsyncioTestCase):
 
         # Capture a frozen snapshot while handover_and_archive is still active (simulating a queued turn)
         frozen_snapshot = agent_server.provider_cross_chat_route_snapshot_for_authority(
-            "sess_main000000000000",
             agent_server.provider_cross_chat_routes(agent_server.STORE.sessions["sess_main000000000000"]),
+            [ref],
+            source_session_id="sess_main000000000000",
         )
+        self.assertEqual(len(frozen_snapshot), 1)
+        self.assertTrue(frozen_snapshot[0].get("handover_and_archive"))
         listed_before = await agent_server.list_sessions(summary=True)
         by_id_before = {item["id"]: item for item in listed_before["sessions"]}
         self.assertTrue(by_id_before["sess_worker0000000000"]["handover_and_archive"])
