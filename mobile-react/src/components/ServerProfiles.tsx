@@ -608,7 +608,7 @@ export function ServerProfilesManager({
       <SecondaryButton icon={RotateCw} label="Update & redeploy all" accessibilityLabel="Restart the hub, redeploy every remote server from it, and update the supported CLIs on each server" busy={Boolean(updateAll?.working)} disabled={Boolean(busy) || deployBusy || redeploying || Boolean(updateAll?.working)} onPress={() => { void runUpdateAll(false) }} />
       {updateAll ? <Text accessibilityRole={updateAll.failed ? 'alert' : undefined} style={[styles.help, { color: updateAll.failed ? colors.red : colors.muted }]}>{updateAll.text}</Text> : null}
       {updateAllLog.length ? <View style={styles.deployLog}>
-        {updateAllLog.map((entry, index) => <Text key={`${entry.phase}-${index}`} style={[styles.deployLogLine, { color: colors.muted }]} numberOfLines={2}>{entry.message}</Text>)}
+        {updateAllLog.map((entry, index) => <Text key={`${entry.phase}-${index}`} style={[styles.deployLogLine, { color: entry.phase === 'failed' ? colors.red : colors.muted }]} numberOfLines={2}>{entry.message}</Text>)}
       </View> : null}
     </View> : null}
 

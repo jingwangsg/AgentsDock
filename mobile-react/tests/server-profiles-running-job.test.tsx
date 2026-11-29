@@ -104,9 +104,16 @@ test('an update that redeploys the remotes at once shows one line per server, it
     // r1 writes many lines while r2 waits: r2's line and the hub's stay.
     for (let step = 1; step <= 8; step += 1) progress({ phase: 'install', message: `r1: setup step ${step}`, server: 'r1' })
     progress({ phase: 'cli', message: 'hub: Claude Code 9.9', server: 'hub' })
+    // The hub's last line for a server that has ended, while r1 is still at work.
+    progress({ phase: 'failed', message: 'r2: Failed: Permission denied (publickey).', server: 'r2' })
+    progress({ phase: 'complete', message: 'hub: Finished.', server: 'hub' })
   })
   const shown = texts(tree.root).filter(text => typeof text === 'string' && /^(r1|r2|hub): |hub…$|restarted\.$/.test(text))
-  assert.deepEqual(shown, ['Restarting the hub…', 'The hub restarted.', 'r1: setup step 8', 'r2: Probing r2…', 'hub: Claude Code 9.9'])
+  assert.deepEqual(shown, ['Restarting the hub…', 'The hub restarted.', 'r1: setup step 8', 'r2: Failed: Permission denied (publickey).', 'hub: Finished.'])
+  // The server that failed stands out from the ones that are at work or have finished.
+  const color = (text: string) => [tree.root.find(node => (node.type as unknown) === 'Text' && node.children.includes(text)).props.style].flat(3).find(style => style?.color)?.color
+  assert.notEqual(color('r2: Failed: Permission denied (publickey).'), color('hub: Finished.'))
+  assert.equal(color('r1: setup step 8'), color('hub: Finished.'))
   await act(async () => { tree.unmount() })
 })
 
