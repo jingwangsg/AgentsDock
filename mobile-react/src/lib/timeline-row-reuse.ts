@@ -29,6 +29,7 @@ export function sameTimelineRow(left: TimelineRow, right: TimelineRow): boolean 
     return left.runId === right.runId
       && left.active === right.active
       && left.stoppedAt === right.stoppedAt
+      && left.backend === right.backend
       && sameEvents(left.events, right.events)
       && sameReferences(left.promotedCommentaryIds, right.promotedCommentaryIds)
   }

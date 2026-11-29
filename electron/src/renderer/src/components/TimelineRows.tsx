@@ -11,7 +11,7 @@ import { isImportedProviderInterruption } from '@shared/provider-origin'
 import { codexLifecycleSemanticKey, isCompactionCompletedEvent, isCompactionStartedEvent, isNativeSteerEvent } from '@shared/semantic-timeline'
 import type { ChatReference, CodeDiffFileSummary, CrossChatExchange, Event, Health, PinnedItem, QueuedTurn, WorkspaceProfileScope } from '@shared/types'
 import type { JobItem, MediaItem, MessageItem, ProgressItem, RenderTimelineItem, SystemItem } from '../lib/timeline'
-import { progressEventSequence, progressToolStartSequences, extractUnifiedDiff, isHandoffDigestEvent, isPublicCommentary, isTimelineError, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, omitTerminalClaudeFinalCommentary, summarizeStructuredToolDiff } from '../lib/timeline'
+import { progressEventSequence, progressToolStartSequences, cursorThoughtEvent, extractUnifiedDiff, isHandoffDigestEvent, isPublicCommentary, isTimelineError, jobDisplaySelection, jobResultPresentation, messageItemText, messageText, omitTerminalClaudeFinalCommentary, summarizeStructuredToolDiff } from '../lib/timeline'
 import { parseReviewableDiff, type CodeReviewTarget } from '../lib/unified-diff'
 import { activeEmergencyAlert } from '../lib/emergency-alert'
 import { reasoningItemKey } from '../lib/timeline-reasoning-stream'
@@ -499,7 +499,10 @@ function TraceDisclosure({
   const runActivityMode = Boolean(runActivity)
   const sessionBackend = useAppStore(state => state.snapshots[sessionId]?.session.backend
     ?? state.sessions.find(session => session.id === sessionId)?.backend)
-  const backend = sessionBackend ?? events.find(event => event.backend)?.backend
+  // The turn's own backend first: a chat can hold turns of an earlier backend. An activity carries its turn's
+  // backend from the projection; a job's run trace holds only that run's events, which name theirs.
+  const backend = (runActivity ? runActivity.backend : events.find(event => event.backend)?.backend)
+    ?? sessionBackend ?? events.find(event => event.backend)?.backend
   const nativeCodex = backend === 'codex'
   // Cursor's own CLI shows no thought text while it works, so its chats get Claude's disclosure too.
   const thinkingDisclosure = backend === 'claude' || backend === 'cursor' || backend === 'gemini'
@@ -590,7 +593,8 @@ function TraceDisclosure({
   }, [activityLive, diffScope, nativeCodex, thinkingDisclosure, runActivityMode, runActivity?.key])
   const displayEvents = useMemo(() => {
     const promotedIds = new Set(promotedCommentaryIds)
-    const merged = loadedEvents ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents) : events
+    // A loaded page holds the events as the server stored them; the row's own went through the projection.
+    const merged = loadedEvents ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents.map(event => cursorThoughtEvent(event, backend))) : events
     const normalized = loadedEvents
       ? omitTerminalClaudeFinalCommentary(merged, runActivity?.finalEvents ?? merged)
       : merged
@@ -603,7 +607,7 @@ function TraceDisclosure({
       && (runActivity?.throughSeq == null || progressEventSequence(event, ordering) <= runActivity.throughSeq)
       && (includeCommentary || !isPublicCommentary(event))
     ))
-  }, [events, includeCommentary, loadedEvents, promotedCommentaryIds, runActivity?.afterSeq, runActivity?.throughSeq, runActivity?.finalEvents, runActivity?.orderingFinalEvents, runActivity?.sourceEvents, runActivity?.toolStartSequences])
+  }, [backend, events, includeCommentary, loadedEvents, promotedCommentaryIds, runActivity?.afterSeq, runActivity?.throughSeq, runActivity?.finalEvents, runActivity?.orderingFinalEvents, runActivity?.sourceEvents, runActivity?.toolStartSequences])
   const activity = useMemo(() => buildTraceActivity(displayEvents), [displayEvents])
   // A single current activity owns the pulse. A finished tool is not still
   // running, and older summaries must not compete with a newer command.

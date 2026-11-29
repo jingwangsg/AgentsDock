@@ -1133,6 +1133,9 @@ sys.exit(7)
             r"^Cursor's model provider returned RESOURCE_EXHAUSTED\. The turn is retried in 30 seconds, at "
             r"\d\d:\d\d:\d\d [+-]\d{4}\. This is retry 1 of at most 8 in a row without progress\.$"
         ))
+        # The apps read Cursor commentary without a backend as a thought stored by an older server and keep it in
+        # the reasoning trace. The backend is what keeps the server's own notice in the text of the turn.
+        self.assertEqual((events[3]["phase"], events[3].get("backend")), ("commentary", "cursor"))
         # The clock moved by the wait, less the real time the wait took.
         self.assertTrue(25 < skipped[0] <= 30, skipped)
         terminal = events[-1]
