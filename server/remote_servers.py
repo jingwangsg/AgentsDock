@@ -1943,6 +1943,11 @@ class RemoteServerManager:
                 if state == "restart" and began_in_time and ready <= UPDATE_ALL_READY_SECONDS:
                     job.done = False
                     # Never apply unpinned force=True to arbitrary remotes (e.g. legacy or stripped record).
+                    if force and targets is None:
+                        logger.warning(
+                            "update-all %s resumed with force=True but no confirmed targets; downgrading to force=False",
+                            job.job_id,
+                        )
                     resumed_force = force and targets is not None
                     job.task = asyncio.create_task(
                         self._update_all(job, self.hub_update_cli, None, resumed_force, True, requested_at, targets=targets),
@@ -2350,6 +2355,8 @@ class RemoteServerManager:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             if error:
                 raise HTTPException(status_code=409, detail=error)
+            if self._stopping:
+                raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
             self.restart_hub_later(hub_restart)
         finally:
             self._hub_restart_probing = False

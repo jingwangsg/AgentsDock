@@ -2682,6 +2682,25 @@ class HubUpdateAllRestartBlockerTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(idle.json(), {"job_id": "job-test-1"})
                         self.assertEqual(start_update_all.call_count, 2)
 
+                        # Active managed Hub update or restart still fences /api/admin/remote-servers/update-all with 409.
+                        with patch.object(agent_server, "managed_server_update_blocks_work", return_value=True):
+                            during_update = await client.post(
+                                "/api/admin/remote-servers/update-all",
+                                json={"force": True, "hub_first": True},
+                                headers=headers,
+                            )
+                            self.assertEqual(during_update.status_code, 409, during_update.text)
+                            self.assertEqual(start_update_all.call_count, 2)
+
+                        with patch.object(agent_server, "managed_server_restart_blocks_work", return_value=True):
+                            during_restart = await client.post(
+                                "/api/admin/remote-servers/update-all",
+                                json={"force": True, "hub_first": True},
+                                headers=headers,
+                            )
+                            self.assertEqual(during_restart.status_code, 409, during_restart.text)
+                            self.assertEqual(start_update_all.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

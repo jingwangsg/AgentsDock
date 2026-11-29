@@ -435,6 +435,54 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         self.assertTrue(node_bin.is_symlink())
         self.assertFalse(stale_lock.exists())
 
+        # A provably alive same-host holder older than 10 minutes must NOT be stolen.
+        shutil.rmtree(self.shared / ".local" / "node")
+        node_bin.unlink()
+        live_lock = self.shared / ".local" / ".node-install.lock"
+        live_lock.mkdir()
+        owner_file = live_lock / "owner"
+        holder = subprocess.Popen(["sleep", "2"])
+        try:
+            owner_file.write_text(f"{socket.gethostname()}\n{holder.pid}\n")
+            old_ts = time.time() - 900
+            os.utime(live_lock, (old_ts, old_ts))
+            install_d = prepare_install("install-d")
+            proc_d = subprocess.Popen(
+                ["bash", "-s", "--", str(install_d), "59875", str(self.shared)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            assert proc_d.stdin is not None
+            proc_d.stdin.write(script)
+            proc_d.stdin.close()
+            time.sleep(0.8)
+            # While holder is still alive, lock owner must remain unchanged (not stolen).
+            self.assertEqual(owner_file.read_text(), f"{socket.gethostname()}\n{holder.pid}\n")
+            holder.wait(timeout=5)
+            out_d, err_d = proc_d.communicate(timeout=30)
+            self.assertEqual(proc_d.returncode, 0, out_d + err_d)
+            self.assertTrue(node_bin.is_symlink())
+            self.assertFalse(live_lock.exists())
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait()
+
+        # Best-effort Node.js install failure (unwritable .local) must NOT abort server deployment.
+        shutil.rmtree(self.shared / ".local" / "node")
+        node_bin.unlink()
+        local_dir = self.shared / ".local"
+        local_dir.chmod(0o555)
+        try:
+            install_e = prepare_install("install-e")
+            proc_e = subprocess.run(
+                ["bash", "-s", "--", str(install_e), "59876", str(self.shared)],
+                input=script, capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertEqual(proc_e.returncode, 0, proc_e.stdout + proc_e.stderr)
+            self.assertIn("Node.js install failed; Canvas stays unavailable", proc_e.stdout)
+        finally:
+            local_dir.chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,7 +93,7 @@ def free_port(start=7850):
     raise SystemExit("no free port")
 port = int(existing) if existing.isdigit() else free_port()
 remote_home = os.path.realpath(home) if home else ""
-install_parent = os.path.realpath(os.path.dirname(install_dir)) if install_dir else ""
+install_parent = os.path.realpath(os.path.dirname(install_dir.rstrip("/") or "/")) if install_dir else ""
 print("AGENTSDOCK_TUNNEL_PROBE=" + json.dumps({
     "os": platform.system(), "arch": platform.machine(), "uid": os.getuid(), "home": home,
     "remote_home": remote_home, "install_parent": install_parent,

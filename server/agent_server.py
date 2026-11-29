@@ -86466,6 +86466,17 @@ async def require_agent_token(request: Request, call_next):
         }
     )
     if not unsafe_mutation:
+        if (
+            request.method.upper() in UNSAFE_HTTP_MUTATION_METHODS
+            and request.url.path == "/api/admin/remote-servers/update-all"
+        ):
+            async with UNSAFE_HTTP_MUTATION_ADMISSION_LOCK:
+                blocked = unsafe_http_mutation_blocked_response(
+                    hub_maintenance_route=False,
+                    durable_turn_route=False,
+                )
+            if blocked is not None:
+                return blocked
         return await call_next(request)
 
     hub_maintenance_route = (
@@ -107841,7 +107852,12 @@ def hub_cursor_access_token() -> str:
 async def hub_update_all_restart_blockers() -> dict[str, Any]:
     """Full Hub restart blocker snapshot for Update & redeploy all preflight."""
     snapshot = await current_server_restart_blocker_snapshot()
-    return {**snapshot, "claude_stop_fence_count": len(CLAUDE_STOP_FENCE_SESSIONS)}
+    stop_fence_count = len(CLAUDE_STOP_FENCE_SESSIONS)
+    return {
+        **snapshot,
+        "claude_stop_fence_count": stop_fence_count,
+        "has_blockers": bool(snapshot.get("has_blockers")) or stop_fence_count > 0,
+    }
 
 
 REMOTE_SERVERS = remote_servers.RemoteServerManager(STATE_DIR, source_dir=SERVER_ROOT,
