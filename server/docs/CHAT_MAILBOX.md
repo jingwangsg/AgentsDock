@@ -161,6 +161,50 @@ authorization gate, or start a synthetic user turn to work around it. A normal
 authorized turn continuing into its existing goal retains its original run
 authority; that is a different path from explicit idle Resume.
 
+## Rewinding a chat that holds mail
+
+Editing an earlier turn (`POST /api/sessions/{id}/rewind`) removes that turn and
+every row after it. Mailbox rows in that range do not refuse the rewind. The
+mailbox ledger is not rewound: what was sent stays sent, what was read stays
+read and the wake cutoff is unchanged, as a removed turn's commands stay run.
+The timeline then follows the ledger:
+
+- Mail that is still unread in this chat's inbox keeps its card: the row is
+  recorded again after the rewind marker, with a new sequence number and the
+  message's own times. It is offered as before: `chats inbox` lists it, a
+  running turn can get the availability hint, and an idle wake starts only for
+  mail above the durable wake cutoff.
+- Mail the agent read in a removed turn stays read and is not delivered again.
+  The agent's conversation no longer contains it. The `history_rewound` event
+  and the rewind response carry `read_mail_removed`, the number of such
+  messages, and the desktop shows it under "Rewound to here".
+- Mail this chat sent in a removed turn stays sent. Its card is not recorded
+  again.
+- A card that stays, because its first row is before the rewound turn, keeps
+  its state: a receipt (read, cancelled, deleted, failed) among the removed
+  rows is recorded again.
+- A row recorded again carries `restored_by_rewind: true`. A later rewind that
+  removes it does not count its message in `read_mail_removed` a second time.
+- A message whose card a rewind removed gets no later row in that chat. Its id
+  is saved with the chat (`rewound_mail_ids`), so a receipt that arrives later,
+  also after a restart or from another server, adds nothing to that timeline.
+  Each row carries the whole message, and the apps would show a receipt alone
+  as a card of its own. The other chat's timeline is not affected.
+- A mailbox wake turn in the removed range is not run again.
+
+From the removal of the rows on, the rewind runs to its end even when its
+request is cancelled: the rewind marker, the rows recorded again and the saved
+ids are written in any case. A request cancelled before that leaves the chat
+unchanged.
+
+The rewind is still refused with `409 rewind_cross_chat_history` when the
+removed range holds rows of a direct cross-chat delivery, an ask/wait exchange
+or a Team Network delivery. Each of these runs as a turn of its target chat,
+and startup recovery settles an unsettled one from that chat's rows: without
+them a direct delivery is submitted again, and an exchange leg or a Team
+Network delivery is recorded as failed. Restore checkpoint, which the app
+follows with this rewind, answers the same refusal before it changes a file.
+
 ## Durability and presentation
 
 The existing SQLite envelope and mailbox metadata commit together. Stored

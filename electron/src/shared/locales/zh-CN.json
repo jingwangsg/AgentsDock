@@ -2307,6 +2307,7 @@
   "timeline.rewind.editTurn": "编辑此轮",
   "timeline.rewind.restoreCheckpoint": "恢复检查点",
   "timeline.rewind.rewoundHere": "已回退到此处",
+  "timeline.rewind.readMailRemoved": "被移除的轮次中 Agent 已读的收件消息：{count} 条。它们保持已读，不会再次送达。",
   "teamNetwork.name": "团队网络",
   "teamNetwork.beta": "测试版",
   "teamNetwork.open": "打开团队网络",

@@ -1183,7 +1183,9 @@ function SystemView({ item, sessionId, profileScope, pinned, codexLifecycleActiv
   if (event.type === 'history_rewound' && event.reason === 'history_reload') return null
   if (event.type === 'history_rewound' || event.type === 'workspace_checkpoint_restored') return <article className="system-row" data-event-id={event.id}>
     <span className="system-icon"><History size={15} /></span>
-    <div><header><strong>{t(event.type === 'history_rewound' ? 'timeline.rewind.rewoundHere' : 'timeline.rewind.checkpointRestored')}</strong><time>{formatTime(event.ts)}</time></header></div>
+    <div><header><strong>{t(event.type === 'history_rewound' ? 'timeline.rewind.rewoundHere' : 'timeline.rewind.checkpointRestored')}</strong><time>{formatTime(event.ts)}</time></header>
+      {(event.read_mail_removed ?? 0) > 0 && <p>{t('timeline.rewind.readMailRemoved', { count: event.read_mail_removed! })}</p>}
+    </div>
   </article>
   const error = isTimelineError(event)
   const digest = isHandoffDigestEvent(event)
