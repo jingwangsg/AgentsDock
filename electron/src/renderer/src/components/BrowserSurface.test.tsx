@@ -87,16 +87,14 @@ describe('BrowserSurface', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('defers preparation while hidden, ignores subframe navigations, clears state on about:blank, and recovers from load failure and crashes', async () => {
+  it('queues early navigation, ignores subframe navigations, preserves current URL across remount, and recovers from load failure and crashes', async () => {
     const updateSurface = vi.fn()
     useAppStore.setState({ updateSurface, profileGeneration: 1 })
-    const { container, rerender } = render(<BrowserSurface surface={surface} active={false} />)
-    expect(window.agentsDock.surfaces.prepareBrowser).not.toHaveBeenCalled()
 
     // Early address-bar submit before partition resolves queues navigation for mount/dom-ready.
     let resolvePartition!: (value: string) => void
     vi.mocked(window.agentsDock.surfaces.prepareBrowser).mockImplementationOnce(() => new Promise<string>(resolve => { resolvePartition = resolve }))
-    rerender(<BrowserSurface surface={surface} active />)
+    const { container } = render(<BrowserSurface surface={{ ...surface, url: 'https://example.com/initial' }} active />)
     expect(window.agentsDock.surfaces.prepareBrowser).toHaveBeenCalledTimes(1)
     const address = screen.getByRole('textbox', { name: 'Address' })
     fireEvent.change(address, { target: { value: 'example.com/early' } })
@@ -113,33 +111,35 @@ describe('BrowserSurface', () => {
     act(() => { view.dispatchEvent(Object.assign(new Event('did-navigate-in-page'), { url: 'https://ads.invalid/frame', isMainFrame: false })) })
     expect(address).toHaveValue('https://example.com/top')
 
+    // Profile generation rotation re-prepares the partition and remounts at the current navigated URL rather than the initial URL.
+    vi.mocked(window.agentsDock.surfaces.prepareBrowser).mockResolvedValue('persist:agentsdock-browser-2')
+    act(() => { useAppStore.setState({ profileGeneration: 2 }) })
+    await waitFor(() => expect(container.querySelector('webview')?.getAttribute('partition')).toBe('persist:agentsdock-browser-2'))
+    expect(container.querySelector('webview')?.getAttribute('src')).toBe('https://example.com/top')
+
+    const remountedView = webviewStub(container)
     // Navigating back to about:blank clears address and updates history buttons without writing about:blank to the server.
     updateSurface.mockClear()
-    view.canGoBack = vi.fn(() => false)
-    view.canGoForward = vi.fn(() => true)
-    act(() => { view.dispatchEvent(Object.assign(new Event('did-navigate'), { url: 'about:blank', isMainFrame: true })) })
+    remountedView.canGoBack = vi.fn(() => false)
+    remountedView.canGoForward = vi.fn(() => true)
+    act(() => { remountedView.dispatchEvent(Object.assign(new Event('did-navigate'), { url: 'about:blank', isMainFrame: true })) })
     expect(address).toHaveValue('')
     expect(screen.getByRole('button', { name: 'Back' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Forward' })).toBeEnabled()
     expect(updateSurface).not.toHaveBeenCalled()
 
     // Reload after a failed navigation retries the failed URL rather than reloading about:blank.
-    view.loadURL.mockClear()
-    act(() => { view.dispatchEvent(Object.assign(new Event('did-fail-load'), { errorCode: -102, errorDescription: 'ERR_CONNECTION_REFUSED', validatedURL: 'http://localhost:9999/', isMainFrame: true })) })
+    remountedView.loadURL.mockClear()
+    act(() => { remountedView.dispatchEvent(Object.assign(new Event('did-fail-load'), { errorCode: -102, errorDescription: 'ERR_CONNECTION_REFUSED', validatedURL: 'http://localhost:9999/', isMainFrame: true })) })
     fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
-    expect(view.loadURL).toHaveBeenCalledWith('http://localhost:9999/')
+    expect(remountedView.loadURL).toHaveBeenCalledWith('http://localhost:9999/')
 
     // Renderer crash shows a crash alert and Reload remounts a fresh webview.
-    act(() => { view.dispatchEvent(Object.assign(new Event('render-process-gone'), { reason: 'oom' })) })
+    act(() => { remountedView.dispatchEvent(Object.assign(new Event('render-process-gone'), { reason: 'oom' })) })
     expect(screen.getByRole('alert')).toHaveTextContent('oom')
     const crashedEl = container.querySelector('webview')
     fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
     expect(container.querySelector('webview')).not.toBe(crashedEl)
     expect(screen.queryByRole('alert')).toBeNull()
-
-    // Profile generation rotation re-prepares the browser partition.
-    vi.mocked(window.agentsDock.surfaces.prepareBrowser).mockResolvedValue('persist:agentsdock-browser-2')
-    act(() => { useAppStore.setState({ profileGeneration: 2 }) })
-    await waitFor(() => expect(container.querySelector('webview')?.getAttribute('partition')).toBe('persist:agentsdock-browser-2'))
   })
 })

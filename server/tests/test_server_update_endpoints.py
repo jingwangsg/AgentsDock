@@ -1084,7 +1084,7 @@ class ServerUpdateEndpointTests(unittest.IsolatedAsyncioTestCase):
             "set-option", "-g", "exit-empty", "off",
         ])
         self.assertEqual(run_tmux.call_args_list[1].args[0][:3], [
-            "kill-session", "-t", agent_server.tmux_exact_session(command[-2]),
+            "kill-session", "-t", command[-2],
         ])
 
     async def test_start_cgroup_guard_runs_before_drain_or_tmux_launch(self):

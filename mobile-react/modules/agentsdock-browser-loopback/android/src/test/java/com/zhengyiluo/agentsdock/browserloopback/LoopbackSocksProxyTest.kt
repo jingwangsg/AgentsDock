@@ -104,6 +104,29 @@ class LoopbackSocksProxyTest {
     }
   }
 
+  @Test fun emptySocks5DomainAndSocks4aHostCloseWithoutTunnel() {
+    proxy.route = TunnelRoute("browser_test", server.url("/api/sessions/browser_test/ports/").toString(), "token", allHosts = true)
+    val port = proxy.start()
+
+    Socket("127.0.0.1", port).use { page ->
+      val input = DataInputStream(page.getInputStream())
+      page.getOutputStream().write(byteArrayOf(5, 1, 0))
+      assertEquals(listOf<Byte>(5, 0), ByteArray(2).also(input::readFully).toList())
+      // SOCKS5 CONNECT with domain address type (3) and zero-length host.
+      page.getOutputStream().write(byteArrayOf(5, 1, 0, 3, 0, 0, 80))
+      assertEquals(-1, input.read())
+    }
+
+    Socket("127.0.0.1", port).use { page ->
+      val input = DataInputStream(page.getInputStream())
+      // SOCKS4a CONNECT (0.0.0.1) with empty userid and empty host name.
+      page.getOutputStream().write(byteArrayOf(4, 1, 0, 80, 0, 0, 0, 1, 0, 0))
+      assertEquals(-1, input.read())
+    }
+
+    assertEquals(0, server.requestCount)
+  }
+
   @Test fun isLoopbackParsesLiteralsWithoutDns() {
     for (host in listOf("localhost", "LOCALHOST.", "app.localhost.", "127.0.0.1", "127.1.2.3", "::1", "[::1]", "::ffff:127.0.0.1", "::ffff:127.1.2.3", "::ffff:7f00:1")) {
       assertTrue("expected loopback: $host", isLoopback(host))

@@ -176,13 +176,18 @@ await useAppStore.getState().refreshSurfaces()
 assert.deepEqual(useAppStore.getState().surfaces, stored)
 assert.equal(useAppStore.getState().error, null)
 
-// Background session selection can preserve the active surface tab (MT-2).
+// Background session selection and deleting a chat preserve the active surface tab.
 useAppStore.setState({ surfaces: [surface({ id: 'term_keep' }), surface({ id: 'browser_keep', kind: 'browser' })], selectedSurfaceId: 'term_keep', sessions: chats, selectedSessionId: 'chat-old' })
 void useAppStore.getState().selectSession('chat-new', undefined, { preserveSurface: true }).catch(() => undefined)
 assert.equal(useAppStore.getState().selectedSessionId, 'chat-new')
 assert.equal(useAppStore.getState().selectedSurfaceId, 'term_keep')
 
-// A stale refreshSurfaces response does not overwrite a newer local mutation (EB-8).
+client.deleteSession = async () => ({ deleted: true }) as never
+await useAppStore.getState().deleteSession('chat-new')
+assert.equal(useAppStore.getState().selectedSessionId, 'chat-old')
+assert.equal(useAppStore.getState().selectedSurfaceId, 'term_keep')
+
+// A stale refreshSurfaces response does not overwrite a newer local mutation.
 let resolveStaleRefresh!: (items: Surface[]) => void
 client.listSurfaces = () => new Promise<Surface[]>(resolve => { resolveStaleRefresh = resolve })
 const staleRefresh = useAppStore.getState().refreshSurfaces()

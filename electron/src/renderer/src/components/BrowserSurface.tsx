@@ -14,11 +14,11 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
   const viewRef = useRef<WebviewElement | null>(null)
   const addressRef = useRef<HTMLInputElement | null>(null)
   const pendingUrlRef = useRef<string | null>(null)
+  const currentUrlRef = useRef<string>(surface.url || 'about:blank')
   const lastAttemptedUrlRef = useRef<string | null>(surface.url ?? null)
   // Later navigation goes through loadURL(); changing `src` would reload on every render.
   const [viewSrc, setViewSrc] = useState(() => surface.url || 'about:blank')
   const [viewInstance, setViewInstance] = useState(0)
-  const [opened, setOpened] = useState(active)
   const [address, setAddress] = useState(surface.url ?? '')
   const [currentURL, setCurrentURL] = useState(surface.url ?? '')
   const [loading, setLoading] = useState(false)
@@ -28,10 +28,6 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
   const [partition, setPartition] = useState<string | null>(null)
   const [preparationAttempt, setPreparationAttempt] = useState(0)
   const [history, setHistory] = useState({ back: false, forward: false })
-
-  useEffect(() => {
-    if (active) setOpened(true)
-  }, [active])
 
   const loadInView = (url: string) => {
     lastAttemptedUrlRef.current = url
@@ -50,9 +46,9 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
   }
 
   useEffect(() => {
-    if (!opened) return
     let cancelled = false
     setPartition(null)
+    setViewSrc(currentUrlRef.current || surface.url || 'about:blank')
     setFailure(null)
     setCrashed(false)
     void window.agentsDock.surfaces.prepareBrowser(surface.id).then(value => {
@@ -61,7 +57,7 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
       if (!cancelled) setFailure(String(error))
     })
     return () => { cancelled = true }
-  }, [opened, surface.id, profileGeneration, preparationAttempt])
+  }, [surface.id, profileGeneration, preparationAttempt])
 
   useEffect(() => {
     const view = viewRef.current
@@ -94,10 +90,12 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
       setCrashed(false)
       setHistory(readHistory())
       if (url === 'about:blank') {
+        currentUrlRef.current = 'about:blank'
         setAddress('')
         setCurrentURL('')
         return
       }
+      currentUrlRef.current = url
       setAddress(url)
       setCurrentURL(url)
       void useAppStore.getState().updateSurface(surface.id, { url })
@@ -161,6 +159,7 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
     }
     if (crashed) {
       setCrashed(false)
+      currentUrlRef.current = url
       lastAttemptedUrlRef.current = url
       setViewSrc(url)
       setViewInstance(value => value + 1)
@@ -191,6 +190,7 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
       setCrashed(false)
       setFailure(null)
       setFailedUrl(null)
+      currentUrlRef.current = target
       lastAttemptedUrlRef.current = target === 'about:blank' ? null : target
       setViewSrc(target)
       setViewInstance(value => value + 1)
@@ -225,11 +225,11 @@ export function BrowserSurface({ surface, active }: { surface: Surface; active: 
         onChange={event => setAddress(event.target.value)}
         onFocus={event => event.target.select()}
       />
-      {(loading || (opened && !partition && !failure)) && <LoaderCircle className="spin browser-loading" size={14} aria-hidden="true" />}
+      {(loading || (!partition && !failure)) && <LoaderCircle className="spin browser-loading" size={14} aria-hidden="true" />}
       <button type="button" className="icon-button" aria-label={t('surface.browser.openExternal')} disabled={!currentURL} onClick={() => void window.agentsDock.native.openExternal(currentURL)}><ExternalLink size={15} /></button>
     </form>
     <div className="browser-view-frame">
-      {opened && partition && <webview key={viewInstance} ref={viewRef} className="browser-view" src={viewSrc} partition={partition} />}
+      {partition && <webview key={viewInstance} ref={viewRef} className="browser-view" src={viewSrc} partition={partition} />}
       {!currentURL && <div className="browser-surface-empty">{t('surface.browser.empty')}</div>}
       {failure && <div className="browser-surface-notice" role="alert">{failure}</div>}
     </div>

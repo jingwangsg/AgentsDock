@@ -50,34 +50,52 @@ test('an Android tab shows the notice only when the page cannot be routed, as be
   assert.equal(await noticeShown('android', false, 'http://localhost:8080/'), true)
 })
 
-test('disconnecting or toggling allHosts resets routing to pending so the WebView waits for proxy setup', async () => {
+test('keeps the mounted WebView alive across disconnect, reconnect, validationRevision, and allHosts updates while still gating on profile changes', async () => {
   Platform.OS = 'android'
   resetBrowserTabMock()
   resetComponentStore({ updateSurface: async () => undefined } as never)
   setTestClient({ url: (path: string) => `http://192.168.1.20:8787${path}`, authHeaders: () => ({}) } as never)
-  await act(async () => { tree = create(<BrowserView surface={{ id: 'browser_1', kind: 'browser', url: 'https://example.com/' } as Surface} />) })
-  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
 
-  // Disconnecting releases proxy routing and unmounts the WebView immediately.
-  await act(async () => { useAppStore.setState({ connected: false }) })
-  assert.equal(releaseCalls.length, 1)
-  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
-
-  // Reconnecting with a pending route keeps the WebView unmounted until routing completes.
+  // Initial mount waits until the first proxy route installs.
   let resolveRoute!: (value: boolean) => void
   setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
-  await act(async () => { useAppStore.setState({ connected: true }) })
+  await act(async () => { tree = create(<BrowserView surface={{ id: 'browser_1', kind: 'browser', url: 'https://example.com/' } as Surface} />) })
   assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
   await act(async () => { resolveRoute(true) })
-  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
+  const initialWebView = tree!.root.find(node => node.type === 'WebView')
+  assert.ok(initialWebView)
 
-  // Toggling allHosts also returns to pending until the updated proxy route is installed.
+  // Disconnecting releases proxy routing, but leaves the mounted WebView in place so page state survives transient drops.
+  await act(async () => { useAppStore.setState({ connected: false }) })
+  assert.equal(releaseCalls.length, 1)
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
+  assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
+
+  // Reconnecting with a pending route keeps the existing WebView mounted while installing the new route.
+  setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
+  await act(async () => { useAppStore.setState({ connected: true }) })
+  assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
+  await act(async () => { resolveRoute(true) })
+  assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
+
+  // Bumping validationRevision or toggling allHosts re-routes without unmounting the WebView.
+  setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
+  await act(async () => { useAppStore.setState({ validationRevision: 2 }) })
+  assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
+  await act(async () => { resolveRoute(true) })
+
   setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
   await act(async () => {
     useAppStore.setState({
       health: { ok: true, capabilities: { browser_tunnel_hosts_v1: { available: true, version: 1 } } } as never,
     })
   })
+  assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
+  await act(async () => { resolveRoute(true) })
+
+  // Switching to a different profile waits for the new profile's route before mounting a fresh WebView.
+  setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
+  await act(async () => { useAppStore.setState({ activeProfileId: 'profile-b' }) })
   assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
   await act(async () => { resolveRoute(true) })
   assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)

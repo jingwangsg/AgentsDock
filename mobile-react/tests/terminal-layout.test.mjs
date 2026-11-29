@@ -166,7 +166,7 @@ test('Android keeps the terminal status wording of build 78', () => {
 })
 
 test('mobile terminal fixes cover validation reactivity, copy selection, renderer restart, theme sync, font preload, keys, resize, pinch NaN, and kill-window target', () => {
-  assert.match(source, /useAppStore\(state => state\.validationRevision\)/)
+  assert.match(source, /useAppStore\(state => state\.validationRevision >= 0 && client\.isValidated\)/)
   assert.match(source, /disabled=\{windows\.length <= 1 \|\| !activeWindow\} onPress=\{\(\) => void action\('kill-window', activeWindow \? String\(activeWindow\.index\) : undefined\)\}/)
   assert.match(source, /if \(Number\.isFinite\(event\.fontSize\)\) setFontZoom\(clampTerminalFontSize\(event\.fontSize\) - baseFontSize\)/)
   assert.match(source, /if \(value\.message \|\| value\.status === 'Connected' \|\| value\.status === 'Exited'\) setNotice\(value\.message \?\? ''\)/)

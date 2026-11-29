@@ -173,9 +173,6 @@ if (!app.requestSingleInstanceLock()) {
       })
       appLog('main', 'IPC registered')
       denySessionPermissions(session.defaultSession)
-      app.on('session-created', created => {
-        if (created !== session.defaultSession) denySessionPermissions(created)
-      })
       session.defaultSession.protocol.handle('agentsdock-media', async request => {
         const resource = parseMediaURL(request.url)
         if (!service || !resource) return mediaNotFoundResponse()

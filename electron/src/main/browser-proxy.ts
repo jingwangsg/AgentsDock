@@ -59,13 +59,17 @@ export class BrowserProxy {
     }
   }
 
-  dispose(): void {
-    this.disposed = true
+  closeConnections(): void {
     for (const socket of this.sockets) socket.destroy()
     this.sockets.clear()
     for (const upstream of this.upstreams) upstream.destroy()
     this.upstreams.clear()
     this.tunnels.disposeAll()
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.closeConnections()
     if (this.server?.listening) this.server.close()
   }
 
@@ -129,11 +133,12 @@ export class BrowserProxy {
         socket.allowHalfOpen = false
         void this.tunnels.start(surfaceId, HOST_TUNNEL_PORT, undefined, () => remoteSocket(HOST_TUNNEL_PORT)).then(() => {
           if (this.disposed || socket.destroyed) return
-          socket.setTimeout(0)
-          socket.write(CONNECTED)
           // Bytes that arrived with the request go back into the socket: the bridge reads them first.
           if (pending.length) socket.unshift(pending)
           this.tunnels.bridge(surfaceId, HOST_TUNNEL_PORT, socket, () => (loopback ? remoteSocket(port) : remoteSocket(port, host)))
+          if (socket.destroyed) return
+          socket.setTimeout(0)
+          socket.write(CONNECTED)
           socket.resume()
         }).catch(() => socket.destroy())
         return

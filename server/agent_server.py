@@ -28482,8 +28482,16 @@ TMUX_PROBE_CACHE_SECONDS = 30.0
 TMUX_PROBE_CACHE: dict[str, Any] = {
     "path": None,
     "available": False,
+    "supports_exact_target": True,
     "checked_at": 0.0,
 }
+
+
+def parse_tmux_version(version_output: str) -> tuple[int, int] | None:
+    match = re.search(r"(\d+)\.(\d+)", version_output)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
 
 
 def working_tmux_bin(*, use_cache: bool = False) -> str | None:
@@ -28500,6 +28508,7 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         TMUX_PROBE_CACHE.update({
             "path": None,
             "available": False,
+            "supports_exact_target": True,
             "checked_at": now,
         })
         return None
@@ -28507,8 +28516,11 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         probe = subprocess.run(
             [found, "-V"],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=2,
         )
@@ -28516,13 +28528,16 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         TMUX_PROBE_CACHE.update({
             "path": found,
             "available": False,
+            "supports_exact_target": True,
             "checked_at": now,
         })
         return None
     available = probe.returncode == 0
+    parsed_version = parse_tmux_version(probe.stdout or "") if available else None
     TMUX_PROBE_CACHE.update({
         "path": found,
         "available": available,
+        "supports_exact_target": True if parsed_version is None else parsed_version >= (2, 1),
         "checked_at": now,
     })
     return found if available else None
@@ -28571,7 +28586,9 @@ def terminal_session_name(session_id: str) -> str:
 
 
 def tmux_exact_session(name: str) -> str:
-    """Return an exact-match tmux session target so short names never match longer prefixes."""
+    """Return an exact-match tmux session target (requires tmux >= 2.1) so short names never match longer prefixes."""
+    if not TMUX_PROBE_CACHE.get("supports_exact_target", True):
+        return name[1:] if name.startswith("=") else name
     return name if name.startswith("=") else f"={name}"
 
 
@@ -28934,11 +28951,11 @@ def bootstrap_isolated_tmux_server() -> bool:
             env=environment,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        run_tmux(["kill-session", "-t", tmux_exact_session(sentinel)], check=False)
+        run_tmux(["kill-session", "-t", sentinel], check=False)
         logger.warning("could not bootstrap isolated tmux server: %s", exc)
         return False
     if result.returncode != 0:
-        run_tmux(["kill-session", "-t", tmux_exact_session(sentinel)], check=False)
+        run_tmux(["kill-session", "-t", sentinel], check=False)
         logger.warning(
             "could not bootstrap isolated tmux server: %s",
             (result.stderr or result.stdout or f"exit {result.returncode}").strip()[:500],
@@ -28955,7 +28972,7 @@ def bootstrap_isolated_tmux_server() -> bool:
     if isolated:
         # Keep the verified daemon alive after removing the temporary session.
         run_tmux(["set-option", "-g", "exit-empty", "off"], check=False)
-    run_tmux(["kill-session", "-t", tmux_exact_session(sentinel)], check=False)
+    run_tmux(["kill-session", "-t", sentinel], check=False)
     if not isolated:
         logger.warning(
             "tmux bootstrap did not escape %s; managed updates remain disabled",
@@ -29033,7 +29050,7 @@ def scrub_tmux_global_secret_environment() -> None:
             if session_commands:
                 session_commands.append(";")
             session_commands.extend(
-                ["set-environment", "-t", tmux_exact_session(session_name), "-u", name]
+                ["set-environment", "-t", session_name, "-u", name]
             )
     if session_commands:
         with suppress(Exception):
@@ -29612,8 +29629,6 @@ class TerminalShell:
 
 TERMINAL_SHELLS: dict[str, TerminalShell] = {}
 TERMINAL_SHELLS_LOCK = asyncio.Lock()
-TERMINAL_SHELLS_ADMISSION_OPEN = True
-TERMINAL_SHELLS_PERMANENTLY_CLOSED = False
 TERMINAL_SHELLS_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
 
 
@@ -29627,50 +29642,17 @@ async def _reap_cancelled_terminal_shell_spawn(
     await asyncio.to_thread(stop_terminal_client, process, master_fd)
 
 
-async def close_terminal_shells_admission_and_all(*, permanent: bool = False) -> int:
-    """Fence standalone terminal reconnects and stop every running shell."""
-    global TERMINAL_SHELLS_ADMISSION_OPEN, TERMINAL_SHELLS_PERMANENTLY_CLOSED
+async def kill_terminal_shells() -> None:
     async with TERMINAL_SHELLS_LOCK:
-        TERMINAL_SHELLS_ADMISSION_OPEN = False
-        if permanent:
-            TERMINAL_SHELLS_PERMANENTLY_CLOSED = True
         shells = list(TERMINAL_SHELLS.values())
         TERMINAL_SHELLS.clear()
         pending_cleanups = tuple(
             task for task in TERMINAL_SHELLS_CLEANUP_TASKS if not task.done()
         )
     if shells:
-        await asyncio.gather(
-            *(shell.kill() for shell in shells),
-            return_exceptions=True,
-        )
+        await asyncio.gather(*(shell.kill() for shell in shells), return_exceptions=True)
     if pending_cleanups:
         await asyncio.gather(*pending_cleanups, return_exceptions=True)
-    return len(shells)
-
-
-async def reopen_terminal_shells_admission_if_update_inactive(
-    status: dict[str, Any] | None = None,
-) -> bool:
-    global TERMINAL_SHELLS_ADMISSION_OPEN
-    async with TERMINAL_SHELLS_LOCK:
-        if TERMINAL_SHELLS_PERMANENTLY_CLOSED or SERVER_SHUTTING_DOWN:
-            return False
-        if (
-            managed_server_update_blocks_work(status)
-            or managed_server_restart_blocks_work()
-        ):
-            return False
-        TERMINAL_SHELLS_ADMISSION_OPEN = True
-        return True
-
-
-async def reopen_terminal_shells_admission() -> None:
-    await reopen_terminal_shells_admission_if_update_inactive()
-
-
-async def kill_terminal_shells() -> None:
-    await close_terminal_shells_admission_and_all(permanent=True)
 
 
 async def standalone_terminal_websocket(
@@ -29683,35 +29665,14 @@ async def standalone_terminal_websocket(
     flow_control: bool = False,
     passive: bool = False,
 ) -> None:
-    global TERMINAL_SHELLS_ADMISSION_OPEN
     await ws.accept(subprotocol=subprotocol)
     shell: TerminalShell | None = None
     already_closed = False
     try:
         cols, lines = terminal_dimensions(columns, rows)
-        # The tab lookup and the shell start share one lock with DELETE and managed-update/shutdown
-        # retirement, so a tab deleted or server draining during an attach cannot keep a running shell.
+        # The tab lookup and the shell start share one lock with DELETE, so a tab deleted during an
+        # attach cannot keep a running shell.
         async with TERMINAL_SHELLS_LOCK:
-            update_blocked = managed_server_update_blocks_work()
-            restart_blocked = managed_server_restart_blocks_work()
-            if (
-                not TERMINAL_SHELLS_PERMANENTLY_CLOSED
-                and not TERMINAL_SHELLS_ADMISSION_OPEN
-                and not SERVER_SHUTTING_DOWN
-                and not update_blocked
-                and not restart_blocked
-            ):
-                TERMINAL_SHELLS_ADMISSION_OPEN = True
-            if (
-                SERVER_SHUTTING_DOWN
-                or TERMINAL_SHELLS_PERMANENTLY_CLOSED
-                or not TERMINAL_SHELLS_ADMISSION_OPEN
-                or update_blocked
-                or restart_blocked
-            ):
-                already_closed = True
-                await ws.close(code=1012)
-                return
             surface = SURFACES.get(terminal_id)
             if surface is None:
                 already_closed = True
@@ -30341,8 +30302,6 @@ class TerminalAttachmentRegistry:
             if not isinstance(cleanup_task, asyncio.Task):
                 cleanup_task = asyncio.create_task(
                     self._reap_cancelled_spawn(
-                        ws,
-                        entry,
                         spawn_task,
                         spawned,
                     ),
@@ -30355,12 +30314,9 @@ class TerminalAttachmentRegistry:
 
     async def _reap_cancelled_spawn(
         self,
-        ws: WebSocket,
-        entry: dict[str, Any],
         spawn_task: asyncio.Task[Any],
         spawned: tuple[subprocess.Popen[bytes], int, str] | None,
     ) -> None:
-        del ws, entry
         if spawned is None:
             try:
                 spawned = await asyncio.shield(spawn_task)
@@ -80889,7 +80845,7 @@ def server_update_is_active(status: dict[str, Any]) -> bool:
                 "display-message",
                 "-p",
                 "-t",
-                tmux_exact_target(server_update_tmux_name(update_id)),
+                server_update_tmux_name(update_id),
                 "#{pane_dead}",
             ],
             check=False,
@@ -81660,7 +81616,6 @@ async def reopen_after_managed_update_provider_quiesce() -> None:
         # to ``starting`` between this read and the registry lock acquisition.
         status = read_server_update_status()
         reopened = await TERMINAL_ATTACHMENTS.reopen_if_update_inactive(status)
-        await reopen_terminal_shells_admission_if_update_inactive(status)
         if reopened:
             schedule_rebuilt_queued_turns()
 
@@ -81855,13 +81810,8 @@ async def quiesce_managed_update_service_cgroup(
     if service_cgroup is None:
         return
     retired_terminals = await TERMINAL_ATTACHMENTS.close_admission_and_all()
-    retired_shells = await close_terminal_shells_admission_and_all()
-    if retired_terminals or retired_shells:
-        logger.info(
-            "server update retired terminal transports attachments=%d shells=%d",
-            retired_terminals,
-            retired_shells,
-        )
+    if retired_terminals:
+        logger.info("server update retired terminal attachments=%d", retired_terminals)
     await close_managed_update_provider_managers()
     await wait_for_managed_update_service_cgroup_clear(
         service_cgroup=service_cgroup,
@@ -90320,9 +90270,6 @@ async def server_update_status(
         # second update attempt before reconnecting.
         public_status = public_server_update_status(status)
         await TERMINAL_ATTACHMENTS.reopen_if_update_inactive(public_status)
-        reopen_shells = globals().get("reopen_terminal_shells_admission_if_update_inactive")
-        if reopen_shells is not None:
-            await reopen_shells(public_status)
         if managed_server_update_is_pending(status):
             await JOBS.resume_update_parked(
                 active_schedule_id=str(status.get("schedule_id") or "").strip(),
@@ -91302,9 +91249,6 @@ async def _start_server_update(
                     maintenance.apply("release", execution_handoff["operation_id"],
                         execution_handoff["lease_id"], 120, {})
                 await TERMINAL_ATTACHMENTS.reopen_admission()
-                reopen_shells = globals().get("reopen_terminal_shells_admission")
-                if reopen_shells is not None:
-                    await reopen_shells()
                 # A failed detached launch reopened normal work admission.
                 # Resume durable queues now instead of leaving them parked
                 # until an unrelated retry timer or server restart.
@@ -91498,9 +91442,6 @@ async def cancel_server_update(
         )
         public_status = public_server_update_status(cancelled)
         await TERMINAL_ATTACHMENTS.reopen_if_update_inactive(public_status)
-        reopen_shells = globals().get("reopen_terminal_shells_admission_if_update_inactive")
-        if reopen_shells is not None:
-            await reopen_shells(public_status)
         # The status transition and exact job rearm share the operation lock,
         # so a concurrent scheduler park cannot land after cancellation.
         await JOBS.resume_update_parked(actual_schedule_id)
@@ -91941,7 +91882,6 @@ async def delete_surface(surface_id: str) -> dict[str, Any]:
             if SURFACES.pop(surface_id, None) is None:
                 raise HTTPException(status_code=404, detail="surface not found")
             shell = TERMINAL_SHELLS.pop(surface_id, None)
-        save_surfaces()
         retire_task = asyncio.create_task(
             retire_session_port_tunnels(
                 surface_id,
@@ -91957,14 +91897,17 @@ async def delete_surface(surface_id: str) -> dict[str, Any]:
                     await join_task_despite_caller_cancellation(retire_task)
                 raise
         finally:
-            if shell is not None:
-                kill_task = asyncio.create_task(shell.kill())
-                try:
-                    await asyncio.shield(kill_task)
-                except asyncio.CancelledError:
-                    with suppress(BaseException):
-                        await join_task_despite_caller_cancellation(kill_task)
-                    raise
+            try:
+                if shell is not None:
+                    kill_task = asyncio.create_task(shell.kill())
+                    try:
+                        await asyncio.shield(kill_task)
+                    except asyncio.CancelledError:
+                        with suppress(BaseException):
+                            await join_task_despite_caller_cancellation(kill_task)
+                        raise
+            finally:
+                save_surfaces()
     return {"deleted": True}
 
 
@@ -104821,12 +104764,7 @@ async def session_terminal(
         with suppress(RuntimeError):
             await ws.send_json({"type": "error", "message": str(exc)[:1000]})
     finally:
-        if isinstance(TERMINAL_ATTACHMENTS, TerminalAttachmentRegistry):
-            await TERMINAL_ATTACHMENTS.stop_and_release(ws)
-        else:
-            if process is not None and master_fd is not None:
-                await asyncio.to_thread(stop_terminal_client, process, master_fd)
-            await TERMINAL_ATTACHMENTS.release(ws)
+        await TERMINAL_ATTACHMENTS.stop_and_release(ws)
         with suppress(RuntimeError):
             await ws.close()
 
@@ -105321,7 +105259,7 @@ remote_servers.register_remote_server_routes(
     app,
     manager=REMOTE_SERVERS,
     authorize_admin=require_native_admin_control,
-    proxy_authorized=lambda _request: bool(AGENT_TOKEN),
+    proxy_authorized=lambda request: bool(AGENT_TOKEN) and request_authorized(request),
     websocket_authorized=lambda ws: bool(AGENT_TOKEN) and websocket_authorized(ws),
     port_tunnel_websocket_authorized=port_tunnel_websocket_authorized,
     # Update & redeploy all: the hub's own running chats (as /api/health lists them), CLI updates and restart.
@@ -107102,26 +107040,12 @@ class WebSocketSendAsInUvicorn051Protocol(WebSocketsSansIOProtocol):
     tests/test_websocket_protocol.py.
     """
 
-    def _is_port_tunnel_scope(self) -> bool:
-        scope = getattr(self, "scope", None)
-        if not isinstance(scope, dict):
-            return False
-        path = str(scope.get("path") or "")
-        return "/ports/" in path and path.endswith("/tunnel/ws")
-
     def pause_writing(self) -> None:
-        if self._is_port_tunnel_scope():
-            super().pause_writing()
+        pass
 
     async def send(self, message: Any) -> None:
         if self.disconnected:
             return
-        if (
-            isinstance(message, dict)
-            and message.get("type") == "websocket.close"
-            and not self.writable.is_set()
-        ):
-            self.writable.set()
         await super().send(message)
 
 

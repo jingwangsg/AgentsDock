@@ -45,6 +45,7 @@ import type {
 import { DEFAULT_SERVER_URL } from '../shared/server-url'
 
 const electronHarness = vi.hoisted(() => ({
+  userDataDir: '/tmp',
   browserPartitions: [] as string[],
   browserSession: {
     setProxy: vi.fn(async () => {}),
@@ -68,7 +69,7 @@ const electronHarness = vi.hoisted(() => ({
 }))
 
 vi.mock('electron', () => ({
-  app: { getPath: () => '/tmp' },
+  app: { getPath: () => electronHarness.userDataDir },
   session: { fromPartition: (partition: string) => {
     electronHarness.browserPartitions.push(partition)
     return electronHarness.browserSession
@@ -158,7 +159,14 @@ describe('browser routing ownership', () => {
     ['from this Mac when it takes none', false, []]
   ])('dials a tab\'s connection to another host %s', async (_label, available, tunnels) => {
     const a = Object.assign(fakeClient({
-      health: async () => ({ ok: true, server_identity: 'server-a', capabilities: { browser_tunnel_hosts_v1: { available } } })
+      health: async () => ({
+        ok: true,
+        server_identity: 'server-a',
+        capabilities: {
+          port_forwarding_v1: { available: true, version: 1 },
+          browser_tunnel_hosts_v1: { available }
+        }
+      })
     }), { surfaces: vi.fn(async () => [{ id: 'browser_test', kind: 'browser' }]) })
     const { service } = createProfileService({ 'http://a.test:7850': [a] })
     await service.prepareBrowser('browser_test')
@@ -216,6 +224,118 @@ describe('browser routing ownership', () => {
     // The newer proxy must still be active and reused without re-fetching surfaces.
     expect(await service.prepareBrowser('browser_new')).toBe(firstPartition)
     expect(a.surfaces).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the browser proxy port alive across health loss and capability drops so tabs recover on reload', async () => {
+    let healthResult: () => Promise<Health> = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1 },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    const a = Object.assign(fakeClient({
+      health: () => healthResult()
+    }), { surfaces: vi.fn(async () => [{ id: 'browser_recover', kind: 'browser' }]) })
+    const { service } = createProfileService({ 'http://a.test:7850': [a] })
+    await service.prepareBrowser('browser_recover')
+    const [{ proxyRules }] = electronHarness.browserSession.setProxy.mock.calls.at(-1) as unknown as [{ proxyRules: string }]
+    const proxyPort = Number(new URL(proxyRules).port)
+
+    const socksDialLoopback = async (): Promise<boolean> => {
+      const socket = createConnection(proxyPort, '127.0.0.1')
+      cleanup.push(() => socket.destroy())
+      await once(socket, 'connect')
+      const greeted = once(socket, 'data')
+      socket.write(Buffer.from([5, 1, 0]))
+      await greeted
+      const outcome = Promise.race([
+        once(socket, 'data').then(() => true),
+        once(socket, 'close').then(() => false)
+      ])
+      socket.write(Buffer.from([5, 1, 0, 1, 127, 0, 0, 1, 0x1f, 0x90]))
+      const ok = await outcome
+      socket.destroy()
+      return ok
+    }
+
+    // Drop port forwarding capability: listener stays open, but opening tunnels is refused.
+    healthResult = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: false, version: 1 },
+        browser_tunnel_hosts_v1: { available: false }
+      }
+    })
+    await service.refreshServer('a', 1)
+    a.portTunnelSocket.mockClear()
+    expect(await socksDialLoopback()).toBe(false)
+    expect(a.portTunnelSocket).not.toHaveBeenCalled()
+
+    // Health fails transiently: listener still stays bound, tunnels remain refused.
+    healthResult = async () => { throw new Error('offline') }
+    await service.refreshServer('a', 1)
+    expect(await socksDialLoopback()).toBe(false)
+    expect(a.portTunnelSocket).not.toHaveBeenCalled()
+
+    // Health and capability recover: the existing proxy port immediately dials tunnels again.
+    healthResult = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1 },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    await service.refreshServer('a', 1)
+    expect(await socksDialLoopback()).toBe(true)
+    expect(a.portTunnelSocket).toHaveBeenCalledWith('browser_recover', 8080, undefined)
+  })
+
+  it('removes unopened leftover partition directories on disk without allocating Electron sessions', async () => {
+    const tempUserData = mkdtempSync(join(tmpdir(), 'agentsdock-partitions-'))
+    const previousUserData = electronHarness.userDataDir
+    electronHarness.userDataDir = tempUserData
+    cleanup.push(() => {
+      electronHarness.userDataDir = previousUserData
+      rmSync(tempUserData, { recursive: true, force: true })
+    })
+    const a = Object.assign(fakeClient({
+      health: async () => ({
+        ok: true,
+        server_identity: 'server-a',
+        capabilities: { port_forwarding_v1: { available: true, version: 1 } }
+      })
+    }), {
+      surfaces: vi.fn(async () => [{ id: 'browser_open', kind: 'browser' }]),
+      deleteSurface: vi.fn(async () => ({ deleted: true }))
+    })
+    const { service } = createProfileService({ 'http://a.test:7850': [a], 'http://b.test:7850': [fakeClient()] })
+    const openPartition = await service.prepareBrowser('browser_open')
+    const partitionsDir = join(tempUserData, 'Partitions')
+    mkdirSync(partitionsDir, { recursive: true })
+    const openDir = join(partitionsDir, openPartition.slice('persist:'.length))
+    const leftoverDir = join(partitionsDir, openPartition.slice('persist:'.length).replace('browser_open', 'browser_unopened'))
+    mkdirSync(openDir, { recursive: true })
+    mkdirSync(leftoverDir, { recursive: true })
+
+    // Deleting an unopened browser tab removes its on-disk folder without calling session.fromPartition.
+    electronHarness.browserPartitions.length = 0
+    await service.deleteSurface('browser_unopened')
+    expect(existsSync(leftoverDir)).toBe(false)
+    expect(electronHarness.browserPartitions).toEqual([])
+
+    // Removing the profile sweeps another unopened leftover folder without allocating a Chromium Session,
+    // while still clearing the session for the partition that was actually opened.
+    const sweptLeftoverDir = join(partitionsDir, openPartition.slice('persist:'.length).replace('browser_open', 'browser_stale'))
+    mkdirSync(sweptLeftoverDir, { recursive: true })
+    electronHarness.browserPartitions.length = 0
+    await service.removeServer('a')
+    expect(existsSync(sweptLeftoverDir)).toBe(false)
+    expect(existsSync(openDir)).toBe(false)
+    expect(electronHarness.browserPartitions).toEqual([openPartition])
   })
 })
 

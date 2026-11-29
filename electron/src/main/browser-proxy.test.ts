@@ -288,4 +288,18 @@ describe('BrowserProxy', () => {
     expect(server).not.toBeNull()
     expect(() => server!.emit('error', Object.assign(new Error('EMFILE'), { code: 'EMFILE' }))).not.toThrow()
   })
+
+  it('closes active connections on closeConnections while keeping the listener reusable', async () => {
+    const { proxy, socket, connect } = await connectProxy(() => new EchoWebSocket(), false)
+    expect(await socksConnect(socket, '127.0.0.1', 8080)).toBe(0)
+    const closed = once(socket, 'close')
+    proxy.closeConnections()
+    await closed
+
+    const recovered = await connect()
+    expect(await socksConnect(recovered, '127.0.0.1', 8080)).toBe(0)
+    const echoed = once(recovered, 'data')
+    recovered.write('after-reconnect')
+    expect((await echoed)[0].toString()).toBe('after-reconnect')
+  })
 })

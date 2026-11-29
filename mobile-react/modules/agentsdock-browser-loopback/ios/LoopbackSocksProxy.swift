@@ -88,9 +88,10 @@ final class LoopbackSocksProxy: NSObject, URLSessionWebSocketDelegate {
     guard let active = listener else { return }
     listener = nil
     cancellingListeners += 1
-    // Keep `self` alive until `.cancelled` fires so a replaced proxy still delivers its close completion.
-    active.stateUpdateHandler = { [self] state in
-      guard case .cancelled = state else { return }
+    var settled = false
+    let finishCancel: () -> Void = { [self] in
+      guard !settled else { return }
+      settled = true
       active.stateUpdateHandler = nil
       cancellingListeners -= 1
       guard cancellingListeners == 0 else { return }
@@ -100,6 +101,15 @@ final class LoopbackSocksProxy: NSObject, URLSessionWebSocketDelegate {
         deferredStartPort = nil
         bindOnQueue(port: port)
       }
+    }
+    // Keep `self` alive until `.cancelled` fires (or the 2 s fallback elapses) so a replaced proxy
+    // still delivers its close completion and never stalls deferred start() callers.
+    let fallback = DispatchWorkItem(block: finishCancel)
+    queue.asyncAfter(deadline: .now() + 2, execute: fallback)
+    active.stateUpdateHandler = { state in
+      guard case .cancelled = state else { return }
+      fallback.cancel()
+      finishCancel()
     }
     active.cancel()
   }

@@ -2,14 +2,16 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  configureBrowserTabPermissions,
   denySessionPermissions,
   installBrowserWebviewGuards,
   isAllowedBrowserNavigationURL,
-  isAllowedBrowserPartition
+  isAllowedBrowserPartition,
+  isBlockedBrowserGuestNavigationURL
 } from './webview-guards'
 
 describe('webview-guards', () => {
-  it('denies all permission checks and requests on a browser session', () => {
+  it('denies all permission checks and requests on the default app session', () => {
     let checkHandler: (() => boolean) | undefined
     let requestHandler: ((_wc: unknown, _perm: unknown, cb: (allowed: boolean) => void) => void) | undefined
     denySessionPermissions({
@@ -18,11 +20,40 @@ describe('webview-guards', () => {
     })
     expect(checkHandler?.()).toBe(false)
     const cb = vi.fn()
-    requestHandler?.({}, 'media', cb)
+    requestHandler?.({}, 'fullscreen', cb)
     expect(cb).toHaveBeenCalledWith(false)
   })
 
-  it('rejects non-browser partitions and non-web URLs in will-attach-webview and guest navigations', async () => {
+  it('allows only clipboard-sanitized-write and fullscreen on browser tab sessions and denies sensitive permissions', () => {
+    let checkHandler: ((_wc: unknown, perm: string) => boolean) | undefined
+    let requestHandler: ((_wc: unknown, perm: string, cb: (allowed: boolean) => void) => void) | undefined
+    configureBrowserTabPermissions({
+      setPermissionCheckHandler(handler) { checkHandler = handler as typeof checkHandler },
+      setPermissionRequestHandler(handler) { requestHandler = handler as typeof requestHandler }
+    })
+
+    for (const allowed of ['clipboard-sanitized-write', 'fullscreen']) {
+      expect(checkHandler?.({}, allowed)).toBe(true)
+      const cb = vi.fn()
+      requestHandler?.({}, allowed, cb)
+      expect(cb).toHaveBeenCalledWith(true)
+    }
+
+    const deniedPermissions = [
+      'media', 'mediaKeySystem', 'geolocation', 'notifications', 'midi', 'midiSysex',
+      'pointerLock', 'openExternal', 'display-capture', 'clipboard-read', 'hid', 'usb',
+      'serial', 'fileSystem', 'window-management', 'keyboardLock', 'speaker-selection',
+      'idle-detection', 'storage-access', 'top-level-storage-access', 'unknown'
+    ]
+    for (const denied of deniedPermissions) {
+      expect(checkHandler?.({}, denied)).toBe(false)
+      const cb = vi.fn()
+      requestHandler?.({}, denied, cb)
+      expect(cb).toHaveBeenCalledWith(false)
+    }
+  })
+
+  it('enforces browser partition/src on attach and blocks only dangerous internal schemes on guest navigation', async () => {
     expect(isAllowedBrowserPartition('persist:agentsdock-browser-abc')).toBe(true)
     expect(isAllowedBrowserPartition('persist:other')).toBe(false)
     expect(isAllowedBrowserPartition(undefined)).toBe(false)
@@ -30,6 +61,27 @@ describe('webview-guards', () => {
     expect(isAllowedBrowserNavigationURL('https://example.com')).toBe(true)
     expect(isAllowedBrowserNavigationURL('file:///etc/passwd')).toBe(false)
     expect(isAllowedBrowserNavigationURL('javascript:alert(1)')).toBe(false)
+
+    for (const blocked of [
+      'file:///etc/passwd',
+      'FILE:///etc/passwd',
+      'devtools://devtools/bundled/inspector.html',
+      'chrome://settings',
+      'chrome-extension://abcdef/popup.html',
+      'agentsdock-media://item/1',
+      'agentsdock-canvas://doc/1'
+    ]) {
+      expect(isBlockedBrowserGuestNavigationURL(blocked)).toBe(true)
+    }
+    for (const allowed of [
+      'https://example.com/ok',
+      'about:blank',
+      'mailto:user@example.com',
+      'blob:https://example.com/1234',
+      'myapp://callback?code=1'
+    ]) {
+      expect(isBlockedBrowserGuestNavigationURL(allowed)).toBe(false)
+    }
 
     const webContents = Object.assign(new EventEmitter(), { send: vi.fn() })
     installBrowserWebviewGuards({ webContents } as never, 'darwin')
@@ -66,17 +118,25 @@ describe('webview-guards', () => {
     })
     webContents.emit('did-attach-webview', {}, guest)
 
-    const navBlocked = { preventDefault: vi.fn() }
-    guest.emit('will-navigate', navBlocked, 'file:///etc/passwd')
-    expect(navBlocked.preventDefault).toHaveBeenCalledOnce()
+    for (const url of ['file:///etc/passwd', 'devtools://devtools/bundled/inspector.html', 'agentsdock-media://1', 'agentsdock-canvas://1']) {
+      const navBlocked = { preventDefault: vi.fn() }
+      guest.emit('will-navigate', navBlocked, url)
+      expect(navBlocked.preventDefault).toHaveBeenCalledOnce()
 
-    const navAllowed = { preventDefault: vi.fn() }
-    guest.emit('will-navigate', navAllowed, 'https://example.com/ok')
-    expect(navAllowed.preventDefault).not.toHaveBeenCalled()
+      const redirectBlocked = { preventDefault: vi.fn() }
+      guest.emit('will-redirect', redirectBlocked, url)
+      expect(redirectBlocked.preventDefault).toHaveBeenCalledOnce()
+    }
 
-    const redirectBlocked = { preventDefault: vi.fn() }
-    guest.emit('will-redirect', redirectBlocked, 'javascript:alert(1)')
-    expect(redirectBlocked.preventDefault).toHaveBeenCalledOnce()
+    for (const url of ['https://example.com/ok', 'mailto:test@example.com', 'blob:https://example.com/1', 'myapp://oauth']) {
+      const navAllowed = { preventDefault: vi.fn() }
+      guest.emit('will-navigate', navAllowed, url)
+      expect(navAllowed.preventDefault).not.toHaveBeenCalled()
+
+      const redirectAllowed = { preventDefault: vi.fn() }
+      guest.emit('will-redirect', redirectAllowed, url)
+      expect(redirectAllowed.preventDefault).not.toHaveBeenCalled()
+    }
 
     // Rejected guest.loadURL from setWindowOpenHandler must not become an unhandled rejection.
     expect(windowOpenHandler?.({ url: 'https://example.com/popup' })).toEqual({ action: 'deny' })

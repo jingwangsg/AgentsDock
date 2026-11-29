@@ -1004,50 +1004,26 @@ class TerminalModesTests(unittest.TestCase):
         self.assertEqual(self._prefix(b"\x1b[?25l\x1b[?25h\x1b[4 q\x1b[0 q\x1b[3;9r\x1b[r\x1b=\x1b>"), b"")
 
 
-class StandaloneTerminalAdmissionAndSpawnTests(unittest.IsolatedAsyncioTestCase):
-    async def test_admission_fence_retires_shells_rejects_reconnects_and_reopens(self) -> None:
-        class FakeWebSocket:
-            def __init__(self) -> None:
-                self.accepted = False
-                self.closed_codes: list[int] = []
-                self.sent_json: list[dict[str, object]] = []
-
-            async def accept(self, subprotocol: str | None = None) -> None:
-                del subprotocol
-                self.accepted = True
-
-            async def close(self, code: int = 1000, reason: str = "") -> None:
-                del reason
-                self.closed_codes.append(code)
-
-            async def send_json(self, data: dict[str, object]) -> None:
-                self.sent_json.append(data)
+class StandaloneTerminalLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delete_surface_kills_shell_even_when_save_surfaces_raises(self) -> None:
+        import errno
 
         fake_shell = mock.MagicMock()
         fake_shell.kill = mock.AsyncMock()
-        ws_blocked = FakeWebSocket()
-        update_blocks = {"value": True}
-        with mock.patch.dict(agent_server.TERMINAL_SHELLS, {"term_a": fake_shell}, clear=True), \
-             mock.patch.dict(agent_server.SURFACES, {"term_a": {"id": "term_a", "kind": "terminal"}}), \
-             mock.patch.object(agent_server, "managed_server_update_blocks_work", side_effect=lambda *_a, **_k: update_blocks["value"]), \
-             mock.patch.object(agent_server, "managed_server_restart_blocks_work", return_value=False), \
-             mock.patch.object(agent_server, "TERMINAL_SHELLS_ADMISSION_OPEN", True), \
-             mock.patch.object(agent_server, "TERMINAL_SHELLS_PERMANENTLY_CLOSED", False):
-            retired = await agent_server.close_terminal_shells_admission_and_all()
-            self.assertEqual(retired, 1)
-            fake_shell.kill.assert_awaited_once()
-            await agent_server.standalone_terminal_websocket(
-                ws_blocked,  # type: ignore[arg-type]
-                "term_a",
-                80,
-                24,
-                None,
-                agent_server.TERMINAL_WEBSOCKET_PROTOCOL,
-            )
-            self.assertEqual(ws_blocked.closed_codes, [1012])
-            update_blocks["value"] = False
-            await agent_server.reopen_terminal_shells_admission()
-            self.assertTrue(agent_server.TERMINAL_SHELLS_ADMISSION_OPEN)
+        surfaces = {"term_quota": {"id": "term_quota", "kind": "terminal"}}
+        with mock.patch.dict(agent_server.SURFACES, surfaces, clear=True), \
+             mock.patch.dict(agent_server.TERMINAL_SHELLS, {"term_quota": fake_shell}, clear=True), \
+             mock.patch.object(agent_server, "retire_session_port_tunnels", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(
+                 agent_server,
+                 "save_surfaces",
+                 side_effect=OSError(errno.EDQUOT, "Disk quota exceeded"),
+             ):
+            with self.assertRaises(OSError) as err:
+                await agent_server.delete_surface("term_quota")
+        self.assertEqual(err.exception.errno, errno.EDQUOT)
+        fake_shell.kill.assert_awaited_once()
+        self.assertNotIn("term_quota", agent_server.TERMINAL_SHELLS)
 
     async def test_spawn_error_reports_error_frame_and_cancelled_spawn_is_reaped(self) -> None:
         class FakeWebSocket:
@@ -1068,11 +1044,7 @@ class StandaloneTerminalAdmissionAndSpawnTests(unittest.IsolatedAsyncioTestCase)
         ws_err = FakeWebSocket()
         with mock.patch.dict(agent_server.TERMINAL_SHELLS, {}, clear=True), \
              mock.patch.dict(agent_server.SURFACES, {"term_err": {"id": "term_err", "kind": "terminal"}}), \
-             mock.patch.object(agent_server, "TERMINAL_SHELLS_ADMISSION_OPEN", True), \
-             mock.patch.object(agent_server, "TERMINAL_SHELLS_PERMANENTLY_CLOSED", False), \
              mock.patch.object(agent_server, "SERVER_SHUTTING_DOWN", False), \
-             mock.patch.object(agent_server, "managed_server_update_blocks_work", return_value=False), \
-             mock.patch.object(agent_server, "managed_server_restart_blocks_work", return_value=False), \
              mock.patch.object(agent_server, "spawn_terminal_shell", side_effect=OSError("pty exhausted")):
             await agent_server.standalone_terminal_websocket(
                 ws_err,  # type: ignore[arg-type]
@@ -1097,11 +1069,7 @@ class StandaloneTerminalAdmissionAndSpawnTests(unittest.IsolatedAsyncioTestCase)
         ws_cancel = FakeWebSocket()
         with mock.patch.dict(agent_server.TERMINAL_SHELLS, {}, clear=True), \
              mock.patch.dict(agent_server.SURFACES, {"term_cancel": {"id": "term_cancel", "kind": "terminal"}}), \
-             mock.patch.object(agent_server, "TERMINAL_SHELLS_ADMISSION_OPEN", True), \
-             mock.patch.object(agent_server, "TERMINAL_SHELLS_PERMANENTLY_CLOSED", False), \
              mock.patch.object(agent_server, "SERVER_SHUTTING_DOWN", False), \
-             mock.patch.object(agent_server, "managed_server_update_blocks_work", return_value=False), \
-             mock.patch.object(agent_server, "managed_server_restart_blocks_work", return_value=False), \
              mock.patch.object(agent_server, "spawn_terminal_shell", side_effect=slow_spawn), \
              mock.patch.object(agent_server, "stop_terminal_client") as stop_client:
             task = asyncio.create_task(

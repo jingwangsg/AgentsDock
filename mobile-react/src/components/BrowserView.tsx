@@ -44,12 +44,15 @@ export function BrowserView({ surface }: { surface: Surface }) {
   // the page waits until that routing is in place. A server that cannot dial a named host gets
   // localhost only, as before.
   const allHosts = useAppStore(state => state.health?.capabilities?.browser_tunnel_hosts_v1?.available === true)
-  const [routing, setRouting] = useState<'pending' | 'routed' | 'unavailable'>('pending')
+  const [routingState, setRoutingState] = useState<{ profile: string; status: 'pending' | 'routed' | 'unavailable' }>(() => ({
+    profile: webViewProfile,
+    status: 'pending',
+  }))
+  const routing = routingState.profile === webViewProfile ? routingState.status : 'pending'
   // A new connection (another address of the server) is unvalidated until its health check: route once it is.
   const connected = useAppStore(state => state.connected)
   const validationRevision = useAppStore(state => state.validationRevision)
   useEffect(() => {
-    setRouting('pending')
     if (!connected || !client.isValidated) return
     let current = true
     const tunnel = new URL(client.url(`/api/sessions/${encodeURIComponent(surface.id)}/ports/`))
@@ -61,8 +64,8 @@ export function BrowserView({ surface }: { surface: Surface }) {
     tunnel.protocol = tunnel.protocol === 'https:' ? 'wss:' : 'ws:'
     const token = client.authHeaders()['X-ZenithDock-Token'] ?? ''
     routeBrowserThroughServer(webViewProfile, tunnel.toString(), token, directHosts, allHosts)
-      .then(routed => { if (current) setRouting(routed ? 'routed' : 'unavailable') })
-      .catch(() => { if (current) setRouting('unavailable') })
+      .then(routed => { if (current) setRoutingState({ profile: webViewProfile, status: routed ? 'routed' : 'unavailable' }) })
+      .catch(() => { if (current) setRoutingState({ profile: webViewProfile, status: 'unavailable' }) })
     return () => {
       current = false
       void releaseBrowserRouting(webViewProfile)

@@ -236,7 +236,11 @@ private fun readConnectRequest(input: DataInputStream, output: OutputStream): Co
       readNulTerminated(input) // user id
       // SOCKS4a: an address of 0.0.0.x (x > 0) means the host name follows.
       val named = address[0] == 0.toByte() && address[1] == 0.toByte() && address[2] == 0.toByte() && address[3] != 0.toByte()
-      val host = if (named) readNulTerminated(input) else InetAddress.getByAddress(address).hostAddress!!
+      val host = if (named) {
+        readNulTerminated(input).also { if (it.isEmpty()) return null }
+      } else {
+        InetAddress.getByAddress(address).hostAddress!!
+      }
       return if (command == 1) ConnectRequest(4, host, port) else null
     }
     5 -> {
@@ -252,7 +256,11 @@ private fun readConnectRequest(input: DataInputStream, output: OutputStream): Co
       input.readUnsignedByte() // reserved
       val host = when (input.readUnsignedByte()) {
         1 -> InetAddress.getByAddress(ByteArray(4).also(input::readFully)).hostAddress!!
-        3 -> String(ByteArray(input.readUnsignedByte()).also(input::readFully), Charsets.US_ASCII)
+        3 -> {
+          val length = input.readUnsignedByte()
+          if (length == 0) return null
+          String(ByteArray(length).also(input::readFully), Charsets.US_ASCII)
+        }
         4 -> InetAddress.getByAddress(ByteArray(16).also(input::readFully)).hostAddress!!
         else -> return null
       }

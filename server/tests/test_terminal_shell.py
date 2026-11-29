@@ -56,8 +56,8 @@ class TerminalShellInitializationTests(unittest.TestCase):
         rendered = " ; ".join(" ".join(command) for command in commands)
         for name in agent_server.PROVIDER_SECRET_ENV_NAMES:
             self.assertIn(f"set-environment -gu {name}", rendered)
-            self.assertIn(f"set-environment -t =zd_one -u {name}", rendered)
-            self.assertIn(f"set-environment -t =other -u {name}", rendered)
+            self.assertIn(f"set-environment -t zd_one -u {name}", rendered)
+            self.assertIn(f"set-environment -t other -u {name}", rendered)
 
     def test_terminal_attach_client_does_not_inherit_server_secrets(self) -> None:
         inherited = {
@@ -534,10 +534,22 @@ class TerminalAuditRegressionTests(unittest.TestCase):
         self.assertEqual(captured.get("encoding"), "utf-8")
         self.assertEqual(captured.get("errors"), "replace")
 
-    def test_tmux_exact_target_helpers_use_exact_prefix(self) -> None:
-        self.assertEqual(agent_server.tmux_exact_session("zd_foo"), "=zd_foo")
-        self.assertEqual(agent_server.tmux_exact_target("zd_foo"), "=zd_foo:")
-        self.assertEqual(agent_server.tmux_exact_target("zd_foo", 2), "=zd_foo:2")
+    def test_tmux_exact_target_helpers_gate_on_tmux_version(self) -> None:
+        self.assertEqual(agent_server.parse_tmux_version("tmux 3.4"), (3, 4))
+        self.assertEqual(agent_server.parse_tmux_version("tmux 2.1a"), (2, 1))
+        self.assertEqual(agent_server.parse_tmux_version("tmux 1.9a"), (1, 9))
+        self.assertEqual(agent_server.parse_tmux_version("tmux next-3.5"), (3, 5))
+        self.assertIsNone(agent_server.parse_tmux_version("unknown"))
+
+        with patch.dict(agent_server.TMUX_PROBE_CACHE, {"supports_exact_target": True}):
+            self.assertEqual(agent_server.tmux_exact_session("zd_foo"), "=zd_foo")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo"), "=zd_foo:")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo", 2), "=zd_foo:2")
+
+        with patch.dict(agent_server.TMUX_PROBE_CACHE, {"supports_exact_target": False}):
+            self.assertEqual(agent_server.tmux_exact_session("zd_foo"), "zd_foo")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo"), "zd_foo:")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo", 2), "zd_foo:2")
 
 
 if __name__ == "__main__":

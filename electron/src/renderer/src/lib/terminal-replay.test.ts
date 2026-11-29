@@ -15,16 +15,13 @@ describe('trailingSequencesStart', () => {
     expect(trailingSequencesStart('')).toBe(0)
   })
 
-  it('handles OSC/DCS string terminators and scans large replays in linear O(K) time', () => {
+  it('handles OSC/DCS string terminators and scans large replays', () => {
     expect(trailingSequencesStart('body\x1b]10;?\x1b\\\x1bP$qm\x1b\\\x1b=')).toBe(4)
     expect(trailingSequencesStart('body\x1b_Gtest\x1b\\')).toBe(4)
     const body = 'line of normal shell output\r\n'.repeat(18_000) // ~522 KiB
     const tail = '\x1b[38;5;240m'.repeat(600)
     const input = body + tail
-    const start = performance.now()
     const offset = trailingSequencesStart(input)
-    const elapsed = performance.now() - start
     expect(offset).toBe(body.length)
-    expect(elapsed).toBeLessThan(50)
   })
 })

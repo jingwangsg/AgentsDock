@@ -183,7 +183,7 @@ import {
 import { PinSyncCoordinator, type PinSyncContext } from './pin-sync'
 import { PORT_TUNNEL_MAX_BRIDGES_PER_TUNNEL, PORT_TUNNEL_SSH_PORT, PortTunnelManager } from './port-tunnel-manager'
 import { BrowserProxy } from './browser-proxy'
-import { BROWSER_PARTITION_PREFIX, denySessionPermissions } from './webview-guards'
+import { BROWSER_PARTITION_PREFIX, configureBrowserTabPermissions } from './webview-guards'
 import { FileUploadGrantRegistry } from './file-upload-grants'
 import { SettingsStore, type CheckedMirrorHub, type ServerProfileRuntimeState } from './settings'
 import { appLog } from './logger'
@@ -3065,6 +3065,7 @@ export class AppService {
       const config = await proxy.start(surfaceId, (port, host) => {
         this.assertCurrentScope(scope)
         if (!this.isValidatedScope(scope)) throw this.unvalidatedScopeError(scope)
+        if (!portForwardingCapabilityAvailable(this.health)) throw new Error('Port forwarding is unavailable on this server.')
         if (this.browserProxies.get(surfaceId) !== entry) throw new Error('Browser tab was closed.')
         return scope.client.portTunnelSocket(surfaceId, port, host)
       }, allHosts)
@@ -3072,7 +3073,7 @@ export class AppService {
       const partition = this.browserPartitionName(scope.profileId, scope.namespace, surfaceId)
       const browserSession = session.fromPartition(partition)
       this.openedBrowserPartitions.add(partition)
-      denySessionPermissions(browserSession)
+      configureBrowserTabPermissions(browserSession)
       await browserSession.setProxy(config)
       assertActiveEntry()
       await browserSession.closeAllConnections()
@@ -3094,7 +3095,7 @@ export class AppService {
 
   private browserPartitionsDirectory(): string | null {
     try {
-      const userData = typeof app?.getPath === 'function' ? app.getPath('userData') : ''
+      const userData = app.getPath('userData')
       return userData ? join(userData, 'Partitions') : null
     } catch {
       return null
@@ -3122,15 +3123,10 @@ export class AppService {
   private async clearBrowserPartitionSession(partition: string): Promise<void> {
     if (!partition.startsWith(BROWSER_PARTITION_PREFIX)) return
     this.openedBrowserPartitions.delete(partition)
-    try {
-      const browserSession = session?.fromPartition?.(partition)
-      if (!browserSession) return
-      await browserSession.closeAllConnections?.().catch(() => undefined)
-      await browserSession.clearStorageData?.().catch(() => undefined)
-      await browserSession.clearCache?.().catch(() => undefined)
-    } catch {
-      // Ignore missing Electron session in non-app environments.
-    }
+    const browserSession = session.fromPartition(partition)
+    await browserSession.closeAllConnections().catch(() => undefined)
+    await browserSession.clearStorageData().catch(() => undefined)
+    await browserSession.clearCache().catch(() => undefined)
   }
 
   private async clearBrowserPartition(partition: string, clearSession: boolean): Promise<void> {
@@ -3142,7 +3138,7 @@ export class AppService {
     const matchingDirs = partitionsDir
       ? await this.matchingBrowserPartitionDirectories(partitionsDir, entry => entry === name || safeDecode(entry) === name)
       : []
-    if (clearSession || this.openedBrowserPartitions.has(partition) || matchingDirs.length > 0) {
+    if (clearSession || this.openedBrowserPartitions.has(partition)) {
       await this.clearBrowserPartitionSession(partition)
     }
     if (partitionsDir && matchingDirs.length > 0) {
@@ -3173,16 +3169,16 @@ export class AppService {
     const matchingDirs = partitionsDir
       ? await this.matchingBrowserPartitionDirectories(partitionsDir, matchesName)
       : []
-    for (const entry of matchingDirs) {
-      const partitionSuffix = entry.startsWith(profilePrefix) ? entry : safeDecode(entry)
-      partitionsToClear.add(`persist:${partitionSuffix}`)
-    }
     for (const partition of partitionsToClear) {
       await this.clearBrowserPartitionSession(partition)
     }
     if (partitionsDir && matchingDirs.length > 0) {
       await Promise.all(matchingDirs.map(entry => rm(join(partitionsDir, entry), { recursive: true, force: true }).catch(() => undefined)))
     }
+  }
+
+  private closeBrowserProxyConnections(): void {
+    for (const { proxy } of this.browserProxies.values()) proxy.closeConnections()
   }
 
   private disposeBrowserProxies(): void {
@@ -6543,7 +6539,7 @@ export class AppService {
       } catch (error) {
         if (!this.isCurrentScope(scope)) return
         this.portTunnels.disposeAll()
-        this.disposeBrowserProxies()
+        this.closeBrowserProxyConnections()
         this.health = null
         this.validatedGeneration = null
         this.suspendTimelineSubscriptions()
@@ -6567,6 +6563,7 @@ export class AppService {
         || health.reason instanceof Error && health.reason.name === 'TimeoutError'
         || health.reason instanceof ServerError && health.reason.status >= 500
       this.portTunnels.disposeAll()
+      this.closeBrowserProxyConnections()
       this.health = null
       this.validatedGeneration = null
       this.suspendTimelineSubscriptions(transient)
@@ -6850,7 +6847,7 @@ export class AppService {
     } else this.mailHints.retire()
     if (!portForwardingCapabilityAvailable(health)) {
       this.portTunnels.disposeAll()
-      this.disposeBrowserProxies()
+      this.closeBrowserProxyConnections()
     }
     const remotes = health.capabilities?.remote_servers_v1
     const remotesKey = remotes && hubRemotesKey(remotes.ids, remotes.hidden, remotes.names)

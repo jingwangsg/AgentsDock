@@ -124,7 +124,7 @@ class BrowserTunnelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(socket.calls[-1][1], 4404)
         self.assertEqual((await registry.snapshot())["active_connections"], 0)
 
-    async def test_delete_surface_saves_before_retiring_tunnels_and_survives_cancellation(self) -> None:
+    async def test_delete_surface_retires_tunnels_and_persists_across_cancellation(self) -> None:
         events: list[str] = []
         started = asyncio.Event()
         release = asyncio.Event()
@@ -142,12 +142,52 @@ class BrowserTunnelTests(unittest.IsolatedAsyncioTestCase):
              patch.object(agent_server, "retire_session_port_tunnels", side_effect=slow_retire):
             task = asyncio.create_task(agent_server.delete_surface("browser_cancel"))
             await asyncio.wait_for(started.wait(), timeout=2)
-            # Surface removal was already persisted before retirement began.
-            self.assertEqual(events[:2], ["save", "retire-start:browser_cancel"])
             self.assertNotIn("browser_cancel", surfaces)
             task.cancel()
             await asyncio.sleep(0.02)
             release.set()
             with self.assertRaises(asyncio.CancelledError):
                 await task
-        self.assertEqual(events, ["save", "retire-start:browser_cancel", "retire-done:browser_cancel"])
+        self.assertEqual(events, ["retire-start:browser_cancel", "retire-done:browser_cancel", "save"])
+
+    async def test_remote_proxy_route_requires_configured_and_matching_agent_token(self) -> None:
+        proxy_route = next(
+            route
+            for route in agent_server.app.routes
+            if getattr(route, "path", None) == "/api/remote/{server_id}/{path:path}"
+            and "GET" in (getattr(route, "methods", None) or set())
+        )
+        remote = agent_server.remote_servers.RemoteServer(
+            id="r1",
+            name="Remote",
+            ssh_target="user@example.invalid",
+            ssh_port=22,
+            remote_port=7850,
+            local_port=19999,
+            token="remote-token",
+            enabled=True,
+        )
+        with patch.dict(agent_server.REMOTE_SERVERS.servers, {"r1": remote}, clear=True):
+            # Missing hub token must reject even when a caller bypasses middleware.
+            with patch.object(agent_server, "AGENT_TOKEN", ""):
+                request = agent_server.Request({
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/api/remote/r1/api/health",
+                    "query_string": b"",
+                    "headers": [],
+                })
+                unconfigured = await proxy_route.endpoint(request, "r1", "api/health")
+                self.assertEqual(unconfigured.status_code, 401)
+
+            # Configured hub token must reject requests without a matching credential.
+            with patch.object(agent_server, "AGENT_TOKEN", "hub-secret"):
+                unauthorized_request = agent_server.Request({
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/api/remote/r1/api/health",
+                    "query_string": b"",
+                    "headers": [(b"authorization", b"Bearer wrong-secret")],
+                })
+                wrong_token = await proxy_route.endpoint(unauthorized_request, "r1", "api/health")
+                self.assertEqual(wrong_token.status_code, 401)

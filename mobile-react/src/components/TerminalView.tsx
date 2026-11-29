@@ -54,15 +54,14 @@ export function TerminalView({ terminal, tmux = false, active = true, onClose }:
   const colors = usePalette()
   const activeProfileId = useAppStore(state => state.activeProfileId)
   const profileGeneration = useAppStore(state => state.profileGeneration)
-  const validationRevision = useAppStore(state => state.validationRevision)
-  void validationRevision
+  const connectionValidated = useAppStore(state => state.validationRevision >= 0 && client.isValidated)
   const connected = useAppStore(state => state.connected)
   const connecting = useAppStore(state => state.connecting)
   const switchingProfileId = useAppStore(state => state.switchingProfileId)
   const fontScale = useAppStore(state => state.fontScale)
   const connection = client
   const connectionKey = `${activeProfileId ?? 'none'}:${profileGeneration}`
-  const connectionReady = connected && !connecting && !switchingProfileId && connection.isValidated
+  const connectionReady = connected && !connecting && !switchingProfileId && connectionValidated
   if (!connectionReady) {
     return <View collapsable={false} style={[styles.root, { backgroundColor: colors.background, borderColor: colors.border }]}>
       <View style={[styles.tabs, { backgroundColor: colors.background, borderColor: colors.border }]}>
