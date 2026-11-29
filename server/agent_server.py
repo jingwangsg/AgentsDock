@@ -2105,7 +2105,7 @@ You are operating through AgentsDock, backed by AgentsServer.
 - Check installed skills and project playbooks before claiming a specialized environment or remote path is unavailable.
 - If an incidental cleanup or optional clause makes a compound command fail, immediately retry the still-safe requested operation without that clause.
 - Keep the main chat focused; delegate bounded noisy exploration and return summaries instead of dumping large logs or tool output into the thread.
-- When writing or rewriting a long file (over ~300 lines or ~15 KB), avoid putting the entire file in one tool call, which can hit model-provider streaming timeouts; write a compact skeleton or initial section first, then add remaining sections incrementally in follow-up edits of roughly 200-300 lines (~10-20 KB) each.
+- When writing or rewriting a very large file (over ~800 lines or ~40 KB), avoid putting the entire file in one tool call, which can hit model-provider streaming timeouts; write a compact skeleton or initial section first, then add remaining sections incrementally in follow-up edits of roughly 25 KB (~500 lines) or less each.
 - Preserve user work; avoid destructive actions without authorization; continue until complete or blocked.
 """ + PROVIDER_THREAD_INSTRUCTION_ADDENDUM
 
@@ -2131,22 +2131,23 @@ CURSOR_PROVIDER_RETRY_PROMPT = "go on"
 # margin below the shortest measured cut while keeping failures under 180 s on bare "go on" (lower only if
 # real RESOURCE_EXHAUSTED logs show a shorter cutoff on another model).
 CURSOR_RESPONSE_CUTOFF_SECONDS = 180.0
-# Sized conservatively from arm B on the same CLI/model, where 26-39 KB edit calls completed in 64-100 s
-# (~0.4 KB/s; 290 s is near ~115 KB at that rate). The first cutoff retry asks for <= ~200-300 lines
-# (~10-20 KB) per call; a second consecutive cutoff asks for <= ~80-100 lines (~4-6 KB).
+# Sized from arm B on the same CLI/model, where 26-39 KB edit calls completed in 64-100 s (~0.4 KB/s;
+# 290 s is near ~115 KB at that rate). Strictly decreasing targets: the preventive prelude only splits
+# files over ~800 lines (~40 KB) into <= ~500-line (~25 KB) edits; the first cutoff retry asks for
+# <= ~300 lines (~15 KB) per call; a second consecutive cutoff asks for < ~100 lines (~5 KB).
 CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT = (
     "Your previous response was cut off by the model provider before it completed, "
     "which typically happens when a single response or tool call (such as a large Write) "
     "exceeds the streaming timeout. Continue the task, but split any large file write or "
-    "output into multiple smaller sequential tool calls of at most ~200-300 lines (~10-20 KB) "
+    "output into multiple smaller sequential tool calls of at most ~300 lines (~15 KB) "
     "each (write a compact skeleton or initial section first, then add the remaining sections "
     "incrementally with follow-up edits)."
 )
 CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT = (
     "Your previous response was cut off again by the model provider before it completed. "
     "Your last write or output chunk was still too large for the streaming timeout. "
-    "Continue the task using much smaller sequential tool calls — keep each edit or write "
-    "under ~80-100 lines (~4-6 KB) and add one small section at a time."
+    "Continue the task using much smaller sequential tool calls: keep each edit or write "
+    "under ~100 lines (~5 KB) and add one small section at a time."
 )
 CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS = frozenset((
     CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT,
@@ -51422,7 +51423,7 @@ def cursor_history_event_item(event: dict[str, Any], *, for_preview: bool = Fals
             )
             if match is None:
                 continue
-            if match[1].strip() in CURSOR_PROVIDER_RETRY_PROMPTS:
+            if match[1].strip() in CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS:
                 continue
             text = cursor_import_user_preview(match[1]) if for_preview else match[1]
             text = strip_agentsdock_generated_user_text(text, provider_history=True)
@@ -71969,9 +71970,7 @@ async def _run_cursor_process_impl(
                     )
                     if text:
                         max_interrupted_response_seconds = 0.0
-                        model_response_started_monotonic = (
-                            None if tool_calls else event_monotonic
-                        )
+                        model_response_started_monotonic = event_monotonic
                         remaining_text_chars = max(
                             0,
                             CURSOR_ACCUMULATED_TEXT_MAX_CHARS
@@ -72428,7 +72427,7 @@ async def _run_cursor_process_impl(
         provider_failure = auth_message
         if resource_exhausted:
             if retries == len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS):
-                if (response_cutoff or cutoff_retries > 0) and not usage_limit_hint:
+                if response_cutoff:
                     provider_failure = (
                         f"Cursor's model provider kept returning RESOURCE_EXHAUSTED: {retries} retries in a row made no "
                         f"progress, after {retry_waited:g} seconds of waiting. The responses were cut off before "
@@ -99018,7 +99017,7 @@ async def cursor_rewind_root(
         )
         # What a retry gave the CLI after the model provider returned RESOURCE_EXHAUSTED is a stored prompt of
         # the retried turn, not a turn of its own (a turn's own prompt carries the envelope matched below).
-        stored = [entry for entry in stored if entry[0] not in CURSOR_PROVIDER_RETRY_PROMPTS]
+        stored = [entry for entry in stored if entry[0].strip() not in CURSOR_PROVIDER_RETRY_PROMPTS]
     except Exception as exc:
         logger.warning("session rewind: cursor store unusable session=%s error_type=%s", session_id, type(exc).__name__)
         raise HTTPException(status_code=409, detail={
