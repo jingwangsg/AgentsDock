@@ -2067,6 +2067,220 @@ print({last!r}, flush=True)
         self.assertTrue(self._cli_starts()[-1]["prompt"].rstrip("\n").endswith("[Current user prompt]\nPlease go on." + self.NOTE))
         self.assertNotIn("cursor_interrupted_subagents", self.session)
 
+    @staticmethod
+    def _encode_varint(value: int) -> bytes:
+        out = bytearray()
+        while True:
+            chunk = value & 0x7F
+            value >>= 7
+            if value:
+                out.append(chunk | 0x80)
+            else:
+                out.append(chunk)
+                return bytes(out)
+
+    async def test_interrupted_subagent_note_includes_completed_and_in_flight_steps(self) -> None:
+        script = self._retried_cli(
+            {"hang": 60, "events": self._task("task-prog", "Build report")},
+            {"events": [_result_event()]},
+        )
+        config = Path(os.environ["CURSOR_CONFIG_DIR"])
+        self.enterContext(patch.dict(os.environ, {"CURSOR_DATA_DIR": str(config)}))
+        real_cwd = os.path.realpath(self.cwd)
+        bucket = config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        (bucket / "agent-prog").mkdir(parents=True)
+        pending_msg = json.dumps({
+            "id": "1",
+            "role": "assistant",
+            "content": [{
+                "type": "tool-call",
+                "toolCallId": "tc-sleep",
+                "toolName": "Shell",
+                "args": {"command": "sleep 75", "description": "Sleep for 75 seconds"},
+            }],
+        }).encode("utf-8")
+        # Root blob: 2 message hash entries (0a 20 <32B>) + protobuf field 4 (tag 0x22 + varint len + JSON)
+        root_blob = (b"\x0a\x20" + b"\x11" * 32) * 2 + b"\x22" + self._encode_varint(len(pending_msg)) + pending_msg
+        with sqlite3.connect(bucket / "agent-prog" / "store.db") as db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+            db.execute("INSERT INTO meta VALUES ('0', ?)", (json.dumps({
+                "agentId": "agent-prog",
+                "latestRootBlobId": "root-prog",
+                "subagentInfo": {
+                    "parentAgentId": "cursor-sess-test",
+                    "rootParentAgentId": "cursor-sess-test",
+                    "toolCallId": "task-prog",
+                    "typeName": "generalPurpose",
+                },
+            }).encode().hex(),))
+            db.execute("INSERT INTO blobs VALUES ('root-prog', ?)", (root_blob,))
+        tx = (
+            config / "projects" / agent_server.cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / "cursor-sess-test" / "subagents" / "agent-prog.jsonl"
+        )
+        tx.parent.mkdir(parents=True, exist_ok=True)
+        tx.write_text(
+            "\n".join([
+                json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nBuild report\n</user_query>"}]}}),
+                json.dumps({"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Shell", "input": {"description": "Write step1.txt"}}]}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        task = self._start_script(script, "run-stop-progress")
+        try:
+            await self._reach_the_call(task, "task-prog")
+            result = await asyncio.wait_for(agent_server.stop_turn(
+                self.session_id, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False,
+            ), timeout=8)
+            await asyncio.wait_for(task, timeout=8)
+        finally:
+            task.cancel()
+
+        self.assertTrue(result["stopped"])
+        self.assertEqual(self.session["cursor_interrupted_subagents"], [{
+            "agent_id": "agent-prog",
+            "description": "Build report",
+            "kind": "generalPurpose",
+            "completed_steps": ["Shell: Write step1.txt"],
+            "interrupted_step": "Shell: Sleep for 75 seconds",
+        }])
+
+        await self._send(script, "Finish it.")
+        prompt = self._cli_starts()[-1]["prompt"]
+        self.assertIn(
+            "- Build report (generalPurpose): agent ID agent-prog "
+            "(completed: Shell: Write step1.txt; interrupted during: Shell: Sleep for 75 seconds)\n",
+            prompt,
+        )
+        self.assertIn("Do not repeat steps listed as completed.", prompt)
+
+    async def test_forced_stop_and_server_restart_recovery_record_interrupted_subagents(self) -> None:
+        # Prepare a real-looking parent store + sub-agent store so Turn 1 can bind cursor_session_id even if killed early.
+        _script = self._retried_cli({"events": [_result_event()]})
+        config = Path(os.environ["CURSOR_CONFIG_DIR"])
+        self.enterContext(patch.dict(os.environ, {"CURSOR_DATA_DIR": str(config)}))
+        real_cwd = os.path.realpath(self.cwd)
+        bucket = config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        parent_dir = bucket / "cursor-sess-test"
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(parent_dir / "store.db") as db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("INSERT INTO meta VALUES ('0', ?)", (json.dumps({"agentId": "cursor-sess-test"}).encode().hex(),))
+        (parent_dir / "meta.json").write_text(json.dumps({
+            "schemaVersion": 1, "hasConversation": True, "isSubagent": False, "cwd": real_cwd,
+        }), encoding="utf-8")
+        parent_tx = (
+            config / "projects" / agent_server.cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / "cursor-sess-test" / "cursor-sess-test.jsonl"
+        )
+        parent_tx.parent.mkdir(parents=True, exist_ok=True)
+        parent_tx.write_text("{}\n", encoding="utf-8")
+        self._sub_agent_stores({"agent-hard": "task-hard", "agent-bg-done": "task-bg-done"})
+        # Mark agent-bg-done as having already written turn_ended so recovery skips it.
+        bg_tx = (
+            config / "projects" / agent_server.cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / "cursor-sess-test" / "subagents" / "agent-bg-done.jsonl"
+        )
+        bg_tx.parent.mkdir(parents=True, exist_ok=True)
+        bg_tx.write_text(
+            json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nDone bg\n</user_query>"}]}}) + "\n"
+            + json.dumps({"type": "turn_ended", "status": "success"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: Forced Stop (hard_terminalize_active_stop) on Turn 1 before cursor_session_id is bound.
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "run-hard", "backend": "cursor", "prompt": "Start work"},
+            {"seq": 2, "type": "process_started", "run_id": "run-hard", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 3, "type": "tool_started", "run_id": "run-hard", "backend": "cursor",
+             "tool": {"id": "task-hard", "name": "task", "input": {"description": "Long worker"}}},
+            {"seq": 4, "type": "tool_started", "run_id": "run-hard", "backend": "cursor",
+             "tool": {"id": "task-bg-done", "name": "task", "input": {"description": "Finished bg"}}},
+            {"seq": 5, "type": "tool_finished", "run_id": "run-hard", "backend": "cursor", "tool_id": "task-bg-done",
+             "exit_code": 0, "output": json.dumps({"isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"})},
+        ]
+        events_file = agent_server.events_path(self.session_id)
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        events_file.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        self.session["active_run"] = {"run_id": "run-hard", "backend": "cursor"}
+        unresponsive = asyncio.create_task(asyncio.sleep(60))
+        self.addCleanup(unresponsive.cancel)
+        agent_server.ACTIVE[self.session_id] = {
+            "run_id": "run-hard",
+            "backend": agent_server.BACKEND_CURSOR,
+            "transport": "exec",
+            "cwd": self.cwd,
+            "owner_task": unresponsive,
+        }
+        agent_server.CURRENT_TURNS[self.session_id] = {"run_id": "run-hard", "backend": agent_server.BACKEND_CURSOR}
+        agent_server.BUSY_SESSIONS.add(self.session_id)
+
+        with patch.object(agent_server, "STOP_CONFIRM_TIMEOUT_SECONDS", 0.05):
+            stop_result = await agent_server.stop_turn(
+                self.session_id,
+                schedule_queue=False,
+                cascade_codex_subagents=False,
+                cascade_claude_subagents=False,
+                hard_terminalize_on_timeout=True,
+            )
+
+        self.assertTrue(stop_result["hard_stop"])
+        self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+        self.assertEqual(self.session.get("cursor_interrupted_subagents"), [{
+            "agent_id": "agent-hard",
+            "description": "Long worker",
+            "kind": "generalPurpose",
+        }])
+        self.assertIn("run-hard", agent_server.CURSOR_HARD_STOPPED_RUNS)
+        agent_server.CURSOR_HARD_STOPPED_RUNS.discard("run-hard")
+
+        # Case 2: Server restart recovery (`recover_abandoned_turns_after_start`) on an abandoned Cursor run.
+        abandoned_events = [
+            {"seq": 1, "type": "turn_started", "run_id": "run-abandoned", "backend": "cursor", "prompt": "Start work"},
+            {"seq": 2, "type": "process_started", "run_id": "run-abandoned", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 3, "type": "tool_started", "run_id": "run-abandoned", "backend": "cursor",
+             "tool": {"id": "task-hard", "name": "task", "input": {"description": "Long worker"}}},
+            {"seq": 4, "type": "tool_started", "run_id": "run-abandoned", "backend": "cursor",
+             "tool": {"id": "task-bg-done", "name": "task", "input": {"description": "Finished bg"}}},
+            {"seq": 5, "type": "tool_finished", "run_id": "run-abandoned", "backend": "cursor", "tool_id": "task-bg-done",
+             "exit_code": 0, "output": json.dumps({"isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"})},
+        ]
+        events_file.write_text("".join(json.dumps(e) + "\n" for e in abandoned_events), encoding="utf-8")
+        self.session.pop("cursor_interrupted_subagents", None)
+        self.session.pop("cursor_session_id", None)
+        self.session["session_id"] = None
+        self.session["active_run"] = {"run_id": "run-abandoned", "backend": "cursor", "provider_context_mode": "chat"}
+        recovered = await agent_server.recover_abandoned_turns_after_start()
+        self.assertEqual(recovered, 1)
+        self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+        self.assertEqual(self.session.get("cursor_interrupted_subagents"), [{
+            "agent_id": "agent-hard",
+            "description": "Long worker",
+            "kind": "generalPurpose",
+        }])
+
+    async def test_server_shutdown_records_interrupted_cursor_subagents(self) -> None:
+        script = self._retried_cli({"hang": 60, "events": self._task("task-sd", "Shutdown worker")})
+        self._sub_agent_stores({"agent-sd": "task-sd"})
+        task = self._start_script(script, "run-shutdown-subagent")
+        try:
+            await self._reach_the_call(task, "task-sd")
+            proc = (agent_server.ACTIVE.get(self.session_id) or {}).get("proc")
+            self.assertIsNotNone(proc)
+            with patch.object(agent_server, "SERVER_SHUTTING_DOWN", True):
+                proc.terminate()
+                await asyncio.wait_for(task, timeout=8)
+        finally:
+            task.cancel()
+
+        self.assertEqual(self.session.get("cursor_interrupted_subagents"), [{
+            "agent_id": "agent-sd",
+            "description": "Shutdown worker",
+            "kind": "generalPurpose",
+        }])
+
     async def test_session_id_is_pinned_across_every_projected_event(self) -> None:
         for event in (
             {

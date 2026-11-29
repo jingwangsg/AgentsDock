@@ -780,13 +780,142 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         sess = self.cursor_chat(cursor_interrupted_subagents=cut_off)
         await server.rewind_session("chat", self.request("third"))
         self.assertEqual(sess["cursor_interrupted_subagents"], cut_off)
-        # A copy of the conversation, then no conversation: the CLI resumes a sub-agent only from the
-        # conversation that started it, so the next message has none to name.
+        # A copy of the conversation, then no conversation: when no interrupted sub-agents exist in the
+        # kept prefix, the copy starts clean without stale records.
         for target, provider_rewind in (("second", "cursor_fork"), ("first", "cursor_reset")):
             sess = self.cursor_chat(cursor_interrupted_subagents=cut_off)
             result = await server.rewind_session("chat", self.request(target))
             self.assertEqual(result["provider_rewind"], provider_rewind)
             self.assertNotIn("cursor_interrupted_subagents", sess)
+
+    def _create_subagent_store(
+        self,
+        agent_id: str,
+        call_id: str,
+        parent_id: str = "native-cursor",
+        transcript_rows: list[dict] | None = None,
+    ) -> tuple[Path, Path]:
+        import hashlib
+        import sqlite3
+        real_cwd = str(Path(self.cwd).resolve())
+        bucket = self.config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        store_dir = bucket / agent_id
+        store_dir.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(store_dir / "store.db") as db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+            db.execute(
+                "INSERT INTO meta VALUES ('0', ?)",
+                (json.dumps({
+                    "agentId": agent_id,
+                    "latestRootBlobId": "root-1",
+                    "subagentInfo": {
+                        "parentAgentId": parent_id,
+                        "rootParentAgentId": parent_id,
+                        "toolCallId": call_id,
+                        "typeName": "generalPurpose",
+                    },
+                }).encode().hex(),),
+            )
+            db.execute("INSERT INTO blobs VALUES ('root-1', ?)", (b"payload",))
+        transcript = (
+            cursor_history.data_root(real_cwd) / "projects" / cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / parent_id / "subagents" / f"{agent_id}.jsonl"
+        )
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(
+            "".join(json.dumps(row) + "\n" for row in (transcript_rows or [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nScan\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "app.py"}}]}},
+            ])),
+            encoding="utf-8",
+        )
+        return store_dir, transcript
+
+    async def test_cursor_fork_copies_and_reparents_interrupted_subagents_for_resume(self) -> None:
+        roots = self.conversation("Earlier question", "Second question")
+        self.started = {"first": {"cursor_root_blob_id": ""}, "second": {"cursor_root_blob_id": roots[4]}}
+        sess = self.cursor_chat()
+        # Rewrite the stored event log so Turn 1 (`first`) ended stopped with an open `task` call.
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "first", "backend": "cursor", "prompt": "Earlier question"},
+            {"seq": 2, "type": "process_started", "run_id": "first", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": ""},
+            {"seq": 3, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-a", "name": "task", "input": {"description": "Scan the server"}}},
+            {"seq": 4, "type": "tool_finished", "run_id": "first", "backend": "cursor", "tool_id": "call-a",
+             "output": server.CURSOR_TOOL_STOPPED_OUTPUT, "exit_code": 1},
+            {"seq": 5, "type": "turn_finished", "run_id": "first", "backend": "cursor", "stopped": True},
+            {"seq": 6, "type": "turn_started", "run_id": "second", "backend": "cursor", "prompt": "Second question"},
+            {"seq": 7, "type": "process_started", "run_id": "second", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": roots[4]},
+            {"seq": 8, "type": "turn_finished", "run_id": "second", "backend": "cursor", "exit_code": 0},
+        ]
+        server.events_path("chat").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        sess["latest_event_seq"] = 8
+        _orig_dir, orig_tx = self._create_subagent_store("agent-orig", "call-a")
+
+        result = await server.rewind_session("chat", self.request("second"))
+        self.assertEqual(result["provider_rewind"], "cursor_fork")
+        copy_parent_id = sess["cursor_session_id"]
+        self.assertNotEqual(copy_parent_id, "native-cursor")
+        interrupted = sess.get("cursor_interrupted_subagents")
+        self.assertIsInstance(interrupted, list)
+        self.assertEqual(len(interrupted), 1)
+        copy_sub_id = interrupted[0]["agent_id"]
+        self.assertNotEqual(copy_sub_id, "agent-orig")
+        self.assertEqual(interrupted[0]["description"], "Scan the server")
+        self.assertEqual(interrupted[0]["kind"], "generalPurpose")
+        self.assertEqual(interrupted[0]["completed_steps"], ["Read: app.py"])
+        self.assertEqual(sess["cursor_subagent_aliases"], {"agent-orig": copy_sub_id})
+
+        # Copied store is reparented to the forked parent conversation and keeps its transcript + original intact.
+        import hashlib
+        import sqlite3
+        real_cwd = str(Path(self.cwd).resolve())
+        bucket = self.config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        with sqlite3.connect(bucket / copy_sub_id / "store.db") as db:
+            meta = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+        self.assertEqual(meta["agentId"], copy_sub_id)
+        self.assertEqual(meta["subagentInfo"]["parentAgentId"], copy_parent_id)
+        self.assertEqual(meta["subagentInfo"]["rootParentAgentId"], copy_parent_id)
+        self.assertEqual(meta["subagentInfo"]["toolCallId"], "call-a")
+        copied_tx = (
+            cursor_history.data_root(real_cwd) / "projects" / cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / copy_parent_id / "subagents" / f"{copy_sub_id}.jsonl"
+        )
+        self.assertTrue(copied_tx.is_file())
+        self.assertEqual(copied_tx.read_text(encoding="utf-8"), orig_tx.read_text(encoding="utf-8"))
+
+        # Rewinding further back to Turn 1 (`cursor_reset`) clears both interrupted sub-agents and aliases.
+        reset_result = await server.rewind_session("chat", self.request("first"))
+        self.assertEqual(reset_result["provider_rewind"], "cursor_reset")
+        self.assertNotIn("cursor_interrupted_subagents", sess)
+        self.assertNotIn("cursor_subagent_aliases", sess)
+
+    async def test_cursor_fork_rolls_back_copied_subagents_when_truncation_fails(self) -> None:
+        roots = self.conversation("Earlier question", "Second question")
+        sess = self.cursor_chat()
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "first", "backend": "cursor", "prompt": "Earlier question"},
+            {"seq": 2, "type": "process_started", "run_id": "first", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": ""},
+            {"seq": 3, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-a", "name": "task", "input": {"description": "Scan the server"}}},
+            {"seq": 4, "type": "turn_stopped", "run_id": "first", "backend": "cursor"},
+            {"seq": 5, "type": "turn_started", "run_id": "second", "backend": "cursor", "prompt": "Second question"},
+            {"seq": 6, "type": "process_started", "run_id": "second", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": roots[4]},
+            {"seq": 7, "type": "turn_finished", "run_id": "second", "backend": "cursor", "exit_code": 0},
+        ]
+        server.events_path("chat").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        sess["latest_event_seq"] = 7
+        self._create_subagent_store("agent-orig", "call-a")
+        stores_before = self.stores()
+
+        with patch.object(server, "truncate_session_events_sync", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            await server.rewind_session("chat", self.request("second"))
+
+        self.assertEqual(self.stores(), stores_before)
+        self.assertEqual(sess["cursor_session_id"], "native-cursor")
+        self.assertNotIn("cursor_subagent_aliases", sess)
 
     async def test_a_standalone_run_does_not_decide_the_cursor_conversation(self) -> None:
         # A standalone run starts the CLI in a session of its own: the chat's store holds nothing of it.

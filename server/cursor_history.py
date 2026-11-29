@@ -4,11 +4,11 @@ Only the CLI's metadata and plaintext user-facing JSONL export are read. Never
 open conversation blobs, decrypt data, invoke the CLI, or migrate native stores.
 Cursor IDE and cloud histories are different formats and are not advertised.
 
-The one write is ``copy_session`` (verified with 2026.11.22): a copy of a
-session's store under another id, whose blob pages SQLite copies undecoded.
-The session's own store is only read.
+The writes are ``copy_session`` and ``copy_subagent_session`` (verified with
+2026.11.22): copies of a session's or sub-agent's store under another id,
+whose blob pages SQLite copies undecoded. The original store is only read.
 
-A chat's rewind (verified with 2026.11.22) is the one reader of conversation
+A chat's rewind (verified with 2026.11.22) is one reader of conversation
 blobs, and only of that chat's own session: ``prompt_roots`` reads its root
 blobs and the messages the latest root lists, to place a turn whose root was
 not recorded. ``latest_root_blob_id`` reads the store's metadata only, and
@@ -16,7 +16,10 @@ not recorded. ``latest_root_blob_id`` reads the store's metadata only, and
 
 A chat's subagent snapshot (verified with 2026.11.22) reads the metadata of the
 stores beside the chat's own and the plaintext JSONL transcript of each of its
-sub-agents: ``subagent_transcripts`` finds them.
+sub-agents: ``subagent_transcripts`` finds them. When a sub-agent is cut off
+mid-step, ``subagent_progress_summary`` also inspects the sub-agent's own
+latest root blob for any in-flight tool call that has not yet been written to
+its transcript.
 """
 from __future__ import annotations
 
@@ -31,7 +34,7 @@ import shutil
 import sqlite3
 import stat
 import unicodedata
-from typing import Iterator
+from typing import Any, Iterator
 
 MAX_METADATA_BYTES = 64 * 1024
 MAX_SCAN_ENTRIES = 10_000
@@ -143,7 +146,12 @@ def store_metadata(database: Path, root: Path) -> dict | None:
         return None
 
 
-def subagent_transcripts(cwd: str, seen: dict[str, dict]) -> dict[str, tuple[dict, Path]]:
+def subagent_transcripts(
+    cwd: str,
+    seen: dict[str, dict],
+    *,
+    preferred_root_parent_id: str | None = None,
+) -> dict[str, tuple[dict, Path]]:
     """The sub-agents of the sessions in ``cwd`` (verified with 2026.11.22): each one's store metadata and
     transcript, under the id of the `task` tool call that started it and under its own id (a `task` call that
     resumes a sub-agent names it). The CLI creates a sub-agent's store within a second of the call.
@@ -151,7 +159,8 @@ def subagent_transcripts(cwd: str, seen: dict[str, dict]) -> dict[str, tuple[dic
     The CLI appends one row to the transcript for each step of the sub-agent once the step's tool calls have
     returned, so it can be read while the sub-agent runs. ``seen`` keeps what was read of each store between
     calls: its metadata is written once, and a caller that polls then opens only the stores created since its
-    last call.
+    last call. When ``preferred_root_parent_id`` is given and multiple stores share a ``tool_call_id`` (after
+    a rewind copied a sub-agent store for a forked conversation), the store belonging to that parent wins.
     """
     # The CLI files a working directory under its path with symbolic links resolved (measured with 2026.11.22:
     # a chat in /tmp/... on macOS has its stores and transcripts under /private/tmp/...).
@@ -183,8 +192,218 @@ def subagent_transcripts(cwd: str, seen: dict[str, dict]) -> dict[str, tuple[dic
             found[name] = (metadata, metadata["transcript"])
             # A store of a CLI whose metadata names no call is still found by its id.
             if isinstance(call_id := metadata.get("tool_call_id"), str) and call_id:
-                found[call_id] = found[name]
+                existing = found.get(call_id)
+                if (
+                    existing is None
+                    or not preferred_root_parent_id
+                    or metadata.get("root_parent_id") == preferred_root_parent_id
+                    or existing[0].get("root_parent_id") != preferred_root_parent_id
+                ):
+                    found[call_id] = found[name]
     return found
+
+
+def _format_subagent_step(tool_name: object, args: object, cwd: str) -> str | None:
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return None
+    name = " ".join(tool_name.split())[:48]
+    detail = ""
+    if isinstance(args, dict):
+        for key in ("description", "path", "file_path", "target_file", "target_directory", "pattern", "glob_pattern", "query"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                detail = value.strip()
+                break
+        if not detail and name.casefold() in {"shell", "bash", "run_terminal_cmd", "run_terminal_command"}:
+            command = args.get("command")
+            if isinstance(command, str) and command.strip():
+                detail = command.strip().splitlines()[0].strip()
+    if detail:
+        cwd_prefix = cwd.rstrip("/") + "/"
+        if detail.startswith(cwd_prefix):
+            detail = detail[len(cwd_prefix):]
+        detail = " ".join(detail.split())[:80]
+        return f"{name}: {detail}"[:120]
+    return name
+
+
+def _decode_protobuf_varint(data: bytes, pos: int) -> tuple[int, int] | None:
+    value = 0
+    shift = 0
+    while pos < len(data) and shift <= 63:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+    return None
+
+
+def _pending_tool_calls_from_root_blob(data: bytes, cwd: str) -> list[str]:
+    """Read in-flight tool calls stored in protobuf field 4 of a sub-agent's latest root blob."""
+    if not isinstance(data, (bytes, bytearray)):
+        return []
+    pos = ROOT_ENTRIES.match(data).end()
+    steps: list[str] = []
+    while pos < len(data):
+        decoded = _decode_protobuf_varint(data, pos)
+        if decoded is None:
+            break
+        tag, pos = decoded
+        field_no = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val = _decode_protobuf_varint(data, pos)
+            if val is None:
+                break
+            _, pos = val
+        elif wire_type == 1:
+            if pos + 8 > len(data):
+                break
+            pos += 8
+        elif wire_type == 2:
+            length_info = _decode_protobuf_varint(data, pos)
+            if length_info is None:
+                break
+            length, pos = length_info
+            if length < 0 or pos + length > len(data):
+                break
+            payload = bytes(data[pos:pos + length])
+            pos += length
+            if field_no == 4:
+                try:
+                    message = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if isinstance(message, dict) and message.get("role") == "assistant" and isinstance(message.get("content"), list):
+                    for block in message["content"]:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get("type") not in {"tool-call", "tool_use"}:
+                            continue
+                        step = _format_subagent_step(
+                            block.get("toolName") or block.get("name"),
+                            block.get("args") if "args" in block else block.get("input"),
+                            cwd,
+                        )
+                        if step and step not in steps:
+                            steps.append(step)
+        elif wire_type == 5:
+            if pos + 4 > len(data):
+                break
+            pos += 4
+        else:
+            break
+    return steps[:4]
+
+
+def _completed_steps_from_transcript(transcript: Path, data_dir: Path, cwd: str) -> list[str]:
+    if not safe_path(transcript, data_dir):
+        return []
+    try:
+        descriptor = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return []
+            raw = stream.read(1024 * 1024)
+    except OSError:
+        return []
+    steps: list[str] = []
+    for line in raw.splitlines():
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        role = row.get("role")
+        message = row.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if role == "user" and isinstance(content, list):
+            if any(
+                isinstance(block, dict) and block.get("type") == "text"
+                and isinstance(block.get("text"), str) and "<user_query>" in block["text"]
+                for block in content
+            ):
+                # Start tracking completed steps for the latest run only.
+                steps = []
+            continue
+        if role == "assistant" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    step = _format_subagent_step(block.get("name"), block.get("input"), cwd)
+                    if step and (not steps or steps[-1] != step):
+                        steps.append(step)
+    if len(steps) > 4:
+        return [steps[0], *steps[-3:]]
+    return steps
+
+
+def subagent_progress_summary(
+    subagent_id: str,
+    cwd: str,
+    *,
+    transcript: Path | None = None,
+) -> dict[str, Any]:
+    """Summarize completed and in-flight tool steps of a stopped sub-agent (verified with 2026.11.22).
+
+    Completed steps come from the sub-agent's latest run in its plaintext JSONL transcript.
+    In-flight tool calls that were cut off before writing to the transcript are read from
+    protobuf field 4 of the sub-agent store's ``latestRootBlobId``. Never raises.
+    """
+    empty: dict[str, Any] = {"completed_steps": [], "interrupted_steps": []}
+    if not isinstance(subagent_id, str) or not IDENTIFIER.fullmatch(subagent_id):
+        return empty
+    real_cwd = os.path.realpath(cwd)
+    root = config_root(real_cwd)
+    data_dir = data_root(real_cwd)
+    bucket = root / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+    database = bucket / subagent_id / "store.db"
+    interrupted_steps: list[str] = []
+    resolved_transcript = transcript
+    if safe_path(database, root) and database.is_file():
+        try:
+            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+            try:
+                connection.execute("PRAGMA query_only = ON")
+                connection.execute("PRAGMA trusted_schema = OFF")
+                connection.set_progress_handler(lambda: 1, 50_000)
+                meta_row = connection.execute(
+                    "SELECT substr(value, 1, 32769) FROM meta WHERE key = '0' AND typeof(value) = 'text'",
+                ).fetchone()
+                if meta_row and len(meta_row[0]) <= 32768:
+                    metadata = json.loads(bytes.fromhex(meta_row[0]))
+                    if isinstance(metadata, dict):
+                        if resolved_transcript is None:
+                            sub_info = metadata.get("subagentInfo")
+                            parent = sub_info.get("rootParentAgentId") if isinstance(sub_info, dict) else None
+                            if isinstance(parent, str) and IDENTIFIER.fullmatch(parent):
+                                candidate = (
+                                    data_dir / "projects" / project_slug(real_cwd)
+                                    / "agent-transcripts" / parent / "subagents" / f"{subagent_id}.jsonl"
+                                )
+                                if safe_path(candidate, data_dir):
+                                    resolved_transcript = candidate
+                        root_blob_id = metadata.get("latestRootBlobId")
+                        if isinstance(root_blob_id, str) and root_blob_id:
+                            blob_row = connection.execute(
+                                "SELECT data FROM blobs WHERE id = ?",
+                                (root_blob_id,),
+                            ).fetchone()
+                            if blob_row and isinstance(blob_row[0], (bytes, bytearray)):
+                                interrupted_steps = _pending_tool_calls_from_root_blob(bytes(blob_row[0]), real_cwd)
+            finally:
+                connection.close()
+        except (OSError, ValueError, RecursionError, sqlite3.Error):
+            pass
+    completed_steps = (
+        _completed_steps_from_transcript(resolved_transcript, data_dir, real_cwd)
+        if resolved_transcript is not None else []
+    )
+    return {"completed_steps": completed_steps, "interrupted_steps": interrupted_steps}
 
 
 @dataclass(frozen=True)
@@ -294,6 +513,82 @@ def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | N
         shutil.rmtree(copy, ignore_errors=True)
         raise
     return session_paths(copy, sidecar, cwd)
+
+
+def copy_subagent_session(
+    subagent_id: str,
+    copy_subagent_id: str,
+    parent_copy_id: str,
+    cwd: str,
+) -> list[Path]:
+    """Copy a sub-agent's store and transcript under another id, reparented to ``parent_copy_id``.
+
+    Verified with Cursor CLI 2026.11.22: the CLI resumes a sub-agent when its store's
+    ``subagentInfo.parentAgentId`` and ``subagentInfo.rootParentAgentId`` match the resumed
+    parent conversation. Returns ``[copy_store_dir, copy_transcript_path]`` (copy directory first).
+    """
+    for value in (subagent_id, copy_subagent_id, parent_copy_id):
+        if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+            raise ValueError("Invalid Cursor sub-agent identifier")
+    real_cwd = os.path.realpath(cwd)
+    root = config_root(real_cwd)
+    data = data_root(real_cwd)
+    bucket = root / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+    source = bucket / subagent_id
+    if not safe_path(source / "store.db", root) or not (source / "store.db").is_file():
+        raise FileNotFoundError("Cursor sub-agent store")
+    copy = bucket / copy_subagent_id
+    if not safe_path(copy, root):
+        raise ValueError("Unsafe Cursor sub-agent copy path")
+    slug = project_slug(real_cwd)
+    copy_transcript = (
+        data / "projects" / slug / "agent-transcripts" / parent_copy_id / "subagents" / f"{copy_subagent_id}.jsonl"
+    )
+    if not safe_path(copy_transcript, data):
+        raise ValueError("Unsafe Cursor sub-agent transcript path")
+
+    copy.mkdir(mode=0o700)
+    transcript_copied = False
+    try:
+        original = sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True)
+        target = sqlite3.connect(copy / "store.db")
+        try:
+            original.backup(target)
+            row = target.execute("SELECT value FROM meta WHERE key = '0'").fetchone()
+            if not row:
+                raise FileNotFoundError("Cursor sub-agent metadata")
+            metadata = json.loads(bytes.fromhex(row[0]))
+            if not isinstance(metadata, dict) or not isinstance(metadata.get("subagentInfo"), dict):
+                raise ValueError("Cursor sub-agent metadata")
+            old_root_parent_id = metadata["subagentInfo"].get("rootParentAgentId")
+            metadata["agentId"] = copy_subagent_id
+            metadata["subagentInfo"]["parentAgentId"] = parent_copy_id
+            metadata["subagentInfo"]["rootParentAgentId"] = parent_copy_id
+            with target:
+                target.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(metadata).encode().hex(),))
+        finally:
+            original.close()
+            target.close()
+        source_meta = source / "meta.json"
+        if source_meta.is_file() and safe_path(source_meta, root):
+            shutil.copyfile(source_meta, copy / "meta.json")
+        if isinstance(old_root_parent_id, str) and IDENTIFIER.fullmatch(old_root_parent_id):
+            old_transcript = (
+                data / "projects" / slug / "agent-transcripts" / old_root_parent_id / "subagents" / f"{subagent_id}.jsonl"
+            )
+            if safe_path(old_transcript, data) and old_transcript.is_file():
+                copy_transcript.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(old_transcript, copy_transcript)
+                transcript_copied = True
+    except BaseException:
+        shutil.rmtree(copy, ignore_errors=True)
+        if transcript_copied:
+            try:
+                copy_transcript.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    return [copy, copy_transcript]
 
 
 def open_store(provider_id: str, cwd: str) -> sqlite3.Connection:

@@ -10861,6 +10861,7 @@ class SessionStore:
                             "cursor_instruction_version",
                             # Sub-agents of the conversation the chat leaves; see save_provider_session.
                             "cursor_interrupted_subagents",
+                            "cursor_subagent_aliases",
                         ):
                             if key in sess:
                                 sess.pop(key, None)
@@ -12037,6 +12038,7 @@ class SessionStore:
                     # The CLI resumes a sub-agent only from the conversation that started it. A run that binds
                     # the chat to a conversation does so before it records the sub-agents its own Stop cut off.
                     sess.pop("cursor_interrupted_subagents", None)
+                    sess.pop("cursor_subagent_aliases", None)
             elif backend == BACKEND_GEMINI:
                 sess["gemini_session_id"] = provider_id
                 if cwd:
@@ -14833,6 +14835,7 @@ SERVER_SHUTTING_DOWN = False
 CURRENT_TURNS: dict[str, dict[str, Any]] = {}
 STOP_REQUESTS: set[str] = set()
 STOPPED_RUNS: set[str] = set()
+CURSOR_HARD_STOPPED_RUNS: set[str] = set()
 # Explicit Stop owns only the short admission edge under the session lifecycle
 # lock.  The provider/subagent teardown can then continue without making
 # unrelated per-chat reads or durable queue admissions wait behind it.  The
@@ -27512,6 +27515,14 @@ async def recover_abandoned_turns_after_start(
                         "provider session."
                     ),
                 )
+            elif (
+                recovered_backend == BACKEND_CURSOR
+                and recovered_context_mode != "standalone"
+            ):
+                await record_cursor_interrupted_subagents_for_stopped_run(
+                    session_id,
+                    run_id,
+                )
             if abandoned.get("secure_peer_envelope_id"):
                 await asyncio.to_thread(
                     SECURE_PEER_RUNTIME.bind_delivery_owner,
@@ -34299,6 +34310,340 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
     }
 
 
+def _resolve_cursor_subagent_alias(agent_id: str, aliases: dict[str, Any] | None) -> str:
+    current = str(agent_id or "").strip()
+    if not current or not isinstance(aliases, dict) or not aliases:
+        return current
+    seen: set[str] = {current}
+    for _ in range(16):
+        nxt = aliases.get(current)
+        if not isinstance(nxt, str) or not nxt.strip() or nxt in seen:
+            break
+        current = nxt.strip()
+        seen.add(current)
+    return current
+
+
+def _cursor_background_receipt(event: dict[str, Any]) -> bool:
+    if event.get("exit_code") != 0:
+        return False
+    try:
+        receipt = json.loads(str(event.get("output") or ""))
+    except ValueError:
+        return False
+    if not isinstance(receipt, dict):
+        return False
+    reason = receipt.get("backgroundReason")
+    return bool(
+        receipt.get("isBackground") is True
+        or (isinstance(reason, str) and bool(reason) and not reason.endswith("_UNSPECIFIED"))
+    )
+
+
+def _subagent_run_ended_in_transcript(transcript: Path, run_index: int) -> bool:
+    try:
+        raw = transcript.read_bytes()
+    except OSError:
+        return False
+    run = -1
+    last_prompt = ""
+    for line in raw.splitlines():
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("role") == "user":
+            message = row.get("message") if isinstance(row.get("message"), dict) else {}
+            content = message.get("content") if isinstance(message.get("content"), list) else []
+            prompt = "".join(
+                str(block.get("text") or "") for block in content if isinstance(block, dict)
+            )
+            if "<user_query>" in prompt and prompt != last_prompt:
+                last_prompt = prompt
+                run += 1
+                if run > run_index:
+                    return False
+            continue
+        if run == run_index or (run < 0 and run_index == 0):
+            if row.get("type") == "turn_ended":
+                return True
+    return False
+
+
+def _enrich_cursor_interrupted_subagent(
+    entry: dict[str, Any],
+    cwd: str,
+    *,
+    transcript: Path | None = None,
+) -> dict[str, Any]:
+    progress = cursor_history.subagent_progress_summary(
+        str(entry.get("agent_id") or ""),
+        cwd,
+        transcript=transcript,
+    )
+    enriched = dict(entry)
+    completed_steps = progress.get("completed_steps")
+    if isinstance(completed_steps, list) and completed_steps:
+        enriched["completed_steps"] = [str(step) for step in completed_steps if str(step).strip()]
+    interrupted_steps = progress.get("interrupted_steps")
+    if isinstance(interrupted_steps, list) and interrupted_steps:
+        joined = "; ".join(str(step) for step in interrupted_steps if str(step).strip())
+        if joined:
+            enriched["interrupted_step"] = joined
+    return enriched
+
+
+def _read_all_session_events_sync(session_id: str) -> list[dict[str, Any]]:
+    path = events_path(session_id)
+    if not path.is_file():
+        return []
+    events: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    events.append(row)
+    except OSError:
+        return []
+    return events
+
+
+def derive_cursor_interrupted_subagents(
+    events: list[dict[str, Any]],
+    *,
+    fallback_cwd: str,
+    provider_id: str | None = None,
+    target_run_id: str | None = None,
+    aliases: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Derive interrupted Cursor sub-agents for a stopped turn from durable session events + native stores.
+
+    When ``target_run_id`` is omitted (used by rewind/Edit), selects the latest non-standalone
+    Cursor turn in ``events`` if it was stopped (skipping non-stopped background/scheduled turns).
+    Returns ``(interrupted_subagents, effective_provider_id)``.
+    """
+    if target_run_id is None:
+        runs: dict[str, dict[str, Any]] = {}
+        run_order: list[str] = []
+        for event in events:
+            rid = str(event.get("run_id") or "")
+            if not rid:
+                continue
+            info = runs.get(rid)
+            if info is None:
+                info = {
+                    "backend": "",
+                    "context_mode": "chat",
+                    "purpose": None,
+                    "stopped": False,
+                    "terminal": False,
+                }
+                runs[rid] = info
+                run_order.append(rid)
+            etype = str(event.get("type") or "")
+            if etype in {"turn_started", "process_started"} and event.get("backend"):
+                info["backend"] = str(event.get("backend") or "").strip().lower()
+            if etype == "turn_started":
+                info["context_mode"] = str(
+                    event.get("provider_context_mode")
+                    or event.get("job_context_mode")
+                    or info["context_mode"]
+                ).strip().lower()
+                info["purpose"] = event.get("purpose")
+            elif etype == "turn_stopped":
+                info["stopped"] = True
+                info["terminal"] = True
+            elif etype == "turn_finished":
+                info["terminal"] = True
+                if event.get("stopped") is True:
+                    info["stopped"] = True
+        for rid in reversed(run_order):
+            info = runs[rid]
+            if info["backend"] != BACKEND_CURSOR or info["context_mode"] == "standalone":
+                continue
+            if info["stopped"]:
+                target_run_id = rid
+                break
+            if info["purpose"] is not None:
+                continue
+            return [], provider_id
+        if target_run_id is None:
+            return [], provider_id
+
+    run_cwd = str(fallback_cwd or DEFAULT_CWD)
+    run_provider_id = str(provider_id or "").strip() or None
+    prior_resumes: dict[str, int] = {}
+    target_calls: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    target_seen = False
+
+    for event in events:
+        etype = str(event.get("type") or "")
+        rid = str(event.get("run_id") or "")
+        if rid == target_run_id:
+            target_seen = True
+            if etype == "turn_started":
+                context_mode = str(
+                    event.get("provider_context_mode")
+                    or event.get("job_context_mode")
+                    or "chat"
+                ).strip().lower()
+                if context_mode == "standalone":
+                    return [], run_provider_id
+            elif etype == "process_started" and event.get("cwd"):
+                run_cwd = str(event.get("cwd") or run_cwd)
+            elif etype == "provider_session" and not run_provider_id:
+                candidate_pid = str(event.get("provider_session_id") or event.get("session_id") or "").strip()
+                if candidate_pid and event.get("backend") in (None, "", BACKEND_CURSOR):
+                    run_provider_id = candidate_pid
+            elif etype == "tool_started":
+                tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
+                call_id = str(tool.get("id") or "")
+                if tool.get("name") == "task" and call_id and call_id not in target_calls:
+                    tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+                    raw_resume = str(tool_input.get("resume") or "").strip()
+                    canonical_resume = _resolve_cursor_subagent_alias(raw_resume, aliases) if raw_resume else ""
+                    run_index = 0
+                    if canonical_resume:
+                        prior_resumes[canonical_resume] = prior_resumes.get(canonical_resume, 0) + 1
+                        run_index = prior_resumes[canonical_resume]
+                    target_calls[call_id] = {
+                        "call_id": call_id,
+                        "tool": tool,
+                        "raw_resume": raw_resume,
+                        "resume": canonical_resume,
+                        "run_index": run_index,
+                        "state": "open",
+                    }
+            elif etype == "tool_finished":
+                call_id = str(event.get("tool_id") or "")
+                entry = target_calls.get(call_id)
+                exit_code = event.get("exit_code")
+                if entry is None or exit_code is None:
+                    continue
+                if _cursor_background_receipt(event):
+                    entry["state"] = "background"
+                elif event.get("output") == CURSOR_TOOL_STOPPED_OUTPUT:
+                    entry["state"] = "open"
+                else:
+                    entry["state"] = "closed"
+        else:
+            if not target_seen and etype == "tool_started":
+                tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
+                if tool.get("name") == "task":
+                    tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+                    raw_resume = str(tool_input.get("resume") or "").strip()
+                    if raw_resume:
+                        canonical = _resolve_cursor_subagent_alias(raw_resume, aliases)
+                        prior_resumes[canonical] = prior_resumes.get(canonical, 0) + 1
+
+    cut_off = [entry for entry in target_calls.values() if entry["state"] in {"open", "background"}]
+    if not cut_off:
+        return [], run_provider_id
+
+    stores = cursor_history.subagent_transcripts(
+        run_cwd,
+        {},
+        preferred_root_parent_id=run_provider_id,
+    )
+    if not stores:
+        return [], run_provider_id
+
+    resolved: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+    for entry in cut_off:
+        found = None
+        for lookup_key in (entry["resume"], entry["raw_resume"], entry["call_id"]):
+            if lookup_key and lookup_key in stores:
+                found = stores[lookup_key]
+                break
+        if found is not None:
+            resolved.append((entry, found[0], found[1]))
+
+    if not resolved:
+        return [], run_provider_id
+
+    if not run_provider_id:
+        roots = {
+            str(store.get("root_parent_id") or "").strip()
+            for _, store, _ in resolved
+            if str(store.get("root_parent_id") or "").strip()
+        }
+        if len(roots) == 1:
+            inferred = next(iter(roots))
+            if cursor_history.find_session(inferred, os.path.realpath(run_cwd)) is not None:
+                run_provider_id = inferred
+    if not run_provider_id:
+        return [], None
+
+    by_agent_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for entry, store, transcript in resolved:
+        if store.get("root_parent_id") != run_provider_id:
+            continue
+        if entry["state"] == "background" and _subagent_run_ended_in_transcript(transcript, entry["run_index"]):
+            continue
+        agent_id = str(store["id"])
+        tool_input = entry["tool"].get("input") if isinstance(entry["tool"].get("input"), dict) else {}
+        base = {
+            "agent_id": agent_id,
+            "description": compact_subagent_text(tool_input.get("description")),
+            "kind": compact_subagent_text(store.get("type_name")),
+        }
+        by_agent_id[agent_id] = _enrich_cursor_interrupted_subagent(base, run_cwd, transcript=transcript)
+    return list(by_agent_id.values()), run_provider_id
+
+
+async def record_cursor_interrupted_subagents_for_stopped_run(
+    session_id: str,
+    run_id: str,
+    *,
+    active_provider_id: str | None = None,
+    mark_hard_stopped: bool = False,
+) -> list[dict[str, Any]]:
+    """Record cut-off Cursor sub-agents for a forced-stopped or restart-recovered run."""
+    if mark_hard_stopped and run_id:
+        if len(CURSOR_HARD_STOPPED_RUNS) >= 512:
+            CURSOR_HARD_STOPPED_RUNS.clear()
+        CURSOR_HARD_STOPPED_RUNS.add(run_id)
+    sess = STORE.sessions.get(session_id)
+    if not isinstance(sess, dict) or sess.get("backend") != BACKEND_CURSOR:
+        return []
+    fallback_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
+    initial_provider_id = (
+        str(sess.get("cursor_session_id") or "").strip()
+        or str(active_provider_id or "").strip()
+        or None
+    )
+    aliases = sess.get("cursor_subagent_aliases") if isinstance(sess.get("cursor_subagent_aliases"), dict) else None
+    events = await asyncio.to_thread(_read_all_session_events_sync, session_id)
+    interrupted, effective_provider_id = await asyncio.to_thread(
+        derive_cursor_interrupted_subagents,
+        events,
+        fallback_cwd=fallback_cwd,
+        provider_id=initial_provider_id,
+        target_run_id=run_id,
+        aliases=aliases,
+    )
+    if effective_provider_id and not str((STORE.sessions.get(session_id) or {}).get("cursor_session_id") or "").strip():
+        await STORE.save_provider_session(session_id, effective_provider_id, BACKEND_CURSOR)
+    if interrupted:
+        async with STORE._lock:
+            current = STORE.sessions.get(session_id)
+            if current is not None and current.get("backend") == BACKEND_CURSOR:
+                current["cursor_interrupted_subagents"] = interrupted
+                await STORE.save()
+    return interrupted
+
+
 def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str, Any]:
     """Fold a Cursor chat's `task` tool calls into the snapshot shape of build_claude_subagent_snapshot.
 
@@ -34309,6 +34654,9 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
     """
     with CURSOR_SUBAGENT_FOLD_LOCKS.setdefault(session_id, threading.Lock()):
         limit = max(1, min(int(limit or 64), SUBAGENT_SNAPSHOT_STATE_LIMIT))
+        sess = STORE.sessions.get(session_id) if isinstance(STORE.sessions.get(session_id), dict) else {}
+        preferred_root_parent_id = str(sess.get("cursor_session_id") or "").strip() or None
+        subagent_aliases = sess.get("cursor_subagent_aliases") if isinstance(sess.get("cursor_subagent_aliases"), dict) else None
         try:
             source = events_path(session_id).open("rb")
         except OSError:
@@ -34363,7 +34711,8 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             continue
                         tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
                         name = compact_subagent_text(tool_input.get("description")) or "Cursor subagent"
-                        resume = str(tool_input.get("resume") or "")
+                        raw_resume = str(tool_input.get("resume") or "")
+                        resume = _resolve_cursor_subagent_alias(raw_resume, subagent_aliases) if raw_resume else ""
                         if resume:
                             resumes[resume] = resumes.get(resume, 0) + 1
                             # The CLI writes the step that a Stop cut off when the sub-agent is resumed, before
@@ -34381,6 +34730,7 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             "log": [{"ts": str(event.get("ts") or ""), "text": f"Starting {name}"}],
                             "cwd": run_cwds[run_id],
                             "resume": resume,
+                            "raw_resume": raw_resume,
                             "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False,
                             # The call that started a sub-agent ran its first run, each call that resumed it the
                             # next one. `run` is the run of the transcript rows read so far, -1 before any prompt.
@@ -34454,9 +34804,20 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
             ended = state["status"] != "running" and states.get(state["resumed_by"], state)["status"] != "running"
             if state["transcript"] is None:
                 if state["cwd"] not in stores:
-                    stores[state["cwd"]] = cursor_history.subagent_transcripts(state["cwd"], cached["stores"])
+                    stores[state["cwd"]] = cursor_history.subagent_transcripts(
+                        state["cwd"],
+                        cached["stores"],
+                        preferred_root_parent_id=preferred_root_parent_id,
+                    )
                 # A call that resumes a sub-agent names it; any other call's sub-agent is found by the call.
-                found = stores[state["cwd"]].get(state["resume"] or state["call_id"])
+                found = (
+                    (
+                        stores[state["cwd"]].get(state["resume"])
+                        or (stores[state["cwd"]].get(state.get("raw_resume") or "") if state.get("raw_resume") else None)
+                    )
+                    if state["resume"]
+                    else stores[state["cwd"]].get(state["call_id"])
+                )
                 if found is None:
                     continue
                 store, state["transcript"] = found
@@ -72130,10 +72491,10 @@ async def _run_cursor_process_impl(
         stderr_diagnostic = cursor_stderr_diagnostic(stderr_bytes)
         stopped = run_id in STOPPED_RUNS
         outstanding_tools = list(tool_calls.items())
-        if stopped and not standalone_provider_context:
-            # A Stop ends the CLI and, inside it, the sub-agents that were still running: those a `task` call
-            # waited for and those a call had left in the background. Each keeps its store, and a later turn can
-            # resume it by the id the store names (measured with 2026.11.22: the same id, store and transcript).
+        if (stopped or SERVER_SHUTTING_DOWN) and not standalone_provider_context:
+            # A Stop or server shutdown ends the CLI and, inside it, the sub-agents that were still running: those a
+            # `task` call waited for and those a call had left in the background. Each keeps its store, and a later turn
+            # can resume it by the id the store names (measured with 2026.11.22: the same id, store and transcript).
             # One whose store the CLI had not created yet has nothing to resume and is left out. So is one that
             # a `resume` named from another conversation in this directory: its store names the conversation that
             # started it, and the CLI resumes it only from there. Kept by id, so that two calls on one sub-agent
@@ -72142,15 +72503,32 @@ async def _run_cursor_process_impl(
                 (str(tool["input"].get("resume") or call_id), tool)
                 for call_id, tool in outstanding_tools if tool["name"] == "task"
             ] + [(task_id, tool) for task_id, tool in background_subagents.items() if task_id in background_tasks]
-            stores = await asyncio.to_thread(cursor_history.subagent_transcripts, cwd, {}) if cut_off else {}
-            interrupted_subagents = list({
-                str(stores[key][0]["id"]): {
-                    "agent_id": str(stores[key][0]["id"]),
-                    "description": compact_subagent_text(tool["input"].get("description")),
-                    "kind": compact_subagent_text(stores[key][0].get("type_name")),
-                }
-                for key, tool in cut_off if key in stores and stores[key][0].get("root_parent_id") == provider_id
-            }.values())
+
+            def _collect_interrupted_subagents() -> list[dict[str, Any]]:
+                if not cut_off:
+                    return []
+                found_stores = cursor_history.subagent_transcripts(
+                    cwd,
+                    {},
+                    preferred_root_parent_id=provider_id,
+                )
+                collected: OrderedDict[str, dict[str, Any]] = OrderedDict()
+                for key, tool in cut_off:
+                    if key not in found_stores:
+                        continue
+                    store, transcript = found_stores[key]
+                    if store.get("root_parent_id") != provider_id:
+                        continue
+                    agent_id = str(store["id"])
+                    base = {
+                        "agent_id": agent_id,
+                        "description": compact_subagent_text(tool["input"].get("description")),
+                        "kind": compact_subagent_text(store.get("type_name")),
+                    }
+                    collected[agent_id] = _enrich_cursor_interrupted_subagent(base, cwd, transcript=transcript)
+                return list(collected.values())
+
+            interrupted_subagents = await asyncio.to_thread(_collect_interrupted_subagents) if cut_off else []
         if outstanding_tools:
             unfinished_reason = (
                 CURSOR_TOOL_STOPPED_OUTPUT
@@ -72479,7 +72857,9 @@ async def _run_cursor_process_impl(
     # holds that prompt. A turn that ended before that (the CLI did not start, or it printed its init line and
     # failed with nothing stored) leaves the record, and the next message carries the note again. A Stop before
     # the model's first tool call or text is not told apart from that: the note is then sent a second time.
-    if interrupted_subagents or (interrupted_subagents_noted and (successful_terminal or prompt_stored)):
+    hard_stopped = run_id in CURSOR_HARD_STOPPED_RUNS
+    CURSOR_HARD_STOPPED_RUNS.discard(run_id)
+    if not hard_stopped and (interrupted_subagents or (interrupted_subagents_noted and (successful_terminal or prompt_stored))):
         async with STORE._lock:
             current = STORE.sessions.get(session_id)
             if current is not None:
@@ -78761,18 +79141,39 @@ async def _start_turn_locked(
             if backend == BACKEND_CURSOR and req.purpose is None and provider_context_mode == "chat" else None
         )
         if interrupted_subagents:
+            has_progress = False
+            bullet_lines: list[str] = []
+            for subagent in interrupted_subagents:
+                progress_parts: list[str] = []
+                completed = subagent.get("completed_steps")
+                if isinstance(completed, list):
+                    clean_completed = [str(step).strip() for step in completed if str(step).strip()]
+                    if clean_completed:
+                        progress_parts.append("completed: " + ", ".join(clean_completed))
+                interrupted_step = str(subagent.get("interrupted_step") or "").strip()
+                if interrupted_step:
+                    progress_parts.append(f"interrupted during: {interrupted_step}")
+                if progress_parts:
+                    has_progress = True
+                progress_suffix = f" ({'; '.join(progress_parts)})" if progress_parts else ""
+                bullet_lines.append(
+                    f"- {subagent['description'] or 'Sub-agent'}"
+                    f"{' (' + subagent['kind'] + ')' if subagent['kind'] else ''}: agent ID {subagent['agent_id']}"
+                    f"{progress_suffix}\n"
+                )
+            progress_guidance = (
+                " Do not repeat steps listed as completed."
+                if has_progress
+                else ""
+            )
             provider_authority_context += (
                 "\n\n[AgentsDock interrupted sub-agents]\n"
                 "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
                 "They ended with it and returned nothing:\n"
-                + "".join(
-                    f"- {subagent['description'] or 'Sub-agent'}"
-                    f"{' (' + subagent['kind'] + ')' if subagent['kind'] else ''}: agent ID {subagent['agent_id']}\n"
-                    for subagent in interrupted_subagents
-                )
+                + "".join(bullet_lines)
                 + "Each one still has the context of its work so far. If the message above still calls for that work, "
                 "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
-                "remains; a command it was running when it was interrupted did not finish. If the message asks for "
+                f"remains; a command it was running when it was interrupted did not finish.{progress_guidance} If the message asks for "
                 "something else, leave them as they are.\n"
                 "[End AgentsDock interrupted sub-agents]\n"
             )
@@ -99302,6 +99703,9 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
             async def perform_rewind() -> dict[str, Any]:
                 nonlocal usage_signal, removed_mail_cards
                 cursor_copy: list[Path] = []
+                cursor_subagent_copies: list[list[Path]] = []
+                copied_interrupted_subagents: list[dict[str, Any]] = []
+                copied_subagent_aliases: dict[str, str] = {}
                 gemini_copy_id: str | None = None
                 if provider_rewind == "gemini_fork":
                     # As for Cursor below: first, inside this task; a failed copy leaves the chat unchanged.
@@ -99317,10 +99721,12 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                 if provider_rewind == "cursor_fork":
                     # First, and inside this task, which runs to its end: a failed copy leaves the chat
                     # unchanged, and a finished copy is adopted below even when the request is cancelled.
+                    rewind_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
+                    old_cursor_session_id = str(sess["cursor_session_id"])
                     try:
                         cursor_copy = await asyncio.to_thread(
-                            cursor_history.copy_session, str(sess["cursor_session_id"]), cursor_copy_id,
-                            existing_cwd(str(sess.get("cwd") or DEFAULT_CWD)), cursor_root,
+                            cursor_history.copy_session, old_cursor_session_id, cursor_copy_id,
+                            rewind_cwd, cursor_root,
                         )
                     except Exception as exc:
                         logger.warning("session rewind: cursor copy failed session=%s error_type=%s", session_id, type(exc).__name__)
@@ -99328,6 +99734,49 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                             "code": "rewind_provider_unavailable",
                             "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
                         }) from exc
+                    # If the turn right before the rewind cutoff was stopped with running sub-agents,
+                    # copy and reparent each sub-agent store to the forked parent conversation so the
+                    # next message (or edited message) can still resume them natively (verified with 2026.11.22).
+                    existing_aliases = (
+                        dict(sess["cursor_subagent_aliases"])
+                        if isinstance(sess.get("cursor_subagent_aliases"), dict) else None
+                    )
+
+                    def _copy_prefix_interrupted_subagents() -> tuple[list[list[Path]], list[dict[str, Any]], dict[str, str]]:
+                        prefix_interrupted, _ = derive_cursor_interrupted_subagents(
+                            prefix,
+                            fallback_cwd=rewind_cwd,
+                            provider_id=old_cursor_session_id,
+                            aliases=existing_aliases,
+                        )
+                        copies: list[list[Path]] = []
+                        updated_entries: list[dict[str, Any]] = []
+                        new_aliases: dict[str, str] = {}
+                        for entry in prefix_interrupted:
+                            old_sub_id = str(entry.get("agent_id") or "")
+                            if not old_sub_id:
+                                continue
+                            copy_sub_id = str(uuid.uuid4())
+                            try:
+                                paths = cursor_history.copy_subagent_session(
+                                    old_sub_id, copy_sub_id, cursor_copy_id, rewind_cwd,
+                                )
+                            except Exception as sub_exc:
+                                logger.warning(
+                                    "session rewind: cursor sub-agent copy skipped session=%s subagent=%s error_type=%s",
+                                    session_id, old_sub_id, type(sub_exc).__name__,
+                                )
+                                continue
+                            copies.append(paths)
+                            updated_entries.append({**entry, "agent_id": copy_sub_id})
+                            new_aliases[old_sub_id] = copy_sub_id
+                        return copies, updated_entries, new_aliases
+
+                    (
+                        cursor_subagent_copies,
+                        copied_interrupted_subagents,
+                        copied_subagent_aliases,
+                    ) = await asyncio.to_thread(_copy_prefix_interrupted_subagents)
                 try:
                     await persist_event_log_floor(session_id, sess)
                     summary = await asyncio.to_thread(
@@ -99341,6 +99790,12 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                         gemini_history.remove_copy_files(Path.home(), gemini_copy_id)
                     if cursor_copy:
                         shutil.rmtree(cursor_copy[0], ignore_errors=True)
+                    for sub_copy in cursor_subagent_copies:
+                        if sub_copy:
+                            shutil.rmtree(sub_copy[0], ignore_errors=True)
+                        if len(sub_copy) > 1:
+                            with suppress(OSError):
+                                sub_copy[1].unlink(missing_ok=True)
                     raise
                 seq_high_water = max(int(summary["max_seq_before"]), int(sess["latest_event_seq"]))
                 summary["through_seq"] = seq_high_water
@@ -99449,11 +99904,18 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     # The copy can predate the instructions this hash stands for: the next turn sends them again.
                     sess.pop("cursor_instruction_hash", None)
                     sess.pop("cursor_instruction_version", None)
-                    # The CLI resumes a sub-agent only from the conversation that started it (2026.11.22 answers
-                    # a `resume` from a copy with "its conversation state is no longer available"), so the chat
-                    # has none left to name. A rewind that leaves the conversation as it is removed no turn that
-                    # reached the CLI, and with that neither the interrupted turn nor one that carried the note.
-                    sess.pop("cursor_interrupted_subagents", None)
+                    if provider_rewind == "cursor_fork" and copied_interrupted_subagents:
+                        sess["cursor_interrupted_subagents"] = copied_interrupted_subagents
+                        merged_aliases = dict(sess.get("cursor_subagent_aliases") or {})
+                        merged_aliases.update(copied_subagent_aliases)
+                        if len(merged_aliases) > 64:
+                            for stale_key in list(merged_aliases.keys())[:-64]:
+                                merged_aliases.pop(stale_key, None)
+                        sess["cursor_subagent_aliases"] = merged_aliases
+                    else:
+                        sess.pop("cursor_interrupted_subagents", None)
+                        if provider_rewind == "cursor_reset":
+                            sess.pop("cursor_subagent_aliases", None)
                 if backend in (BACKEND_CURSOR, BACKEND_GEMINI) and sess.get("memory_seed") and events[target_index].get("forked") is True:
                     # A fork of a Cursor chat gives its parent's history to a conversation's first turn as memory
                     # text. The target is a row copied from the parent, so every run of this chat is removed
@@ -104379,6 +104841,13 @@ async def stop_turn(
                 run_id=run_id,
                 reason=reason,
             )
+        if active.get("backend") == BACKEND_CURSOR and run_id:
+            await record_cursor_interrupted_subagents_for_stopped_run(
+                session_id,
+                run_id,
+                active_provider_id=str(active.get("provider_session_id") or "") or None,
+                mark_hard_stopped=True,
+            )
         released = await release_stopping_slot(
             run_id,
         )
@@ -104654,6 +105123,13 @@ async def stop_turn(
             return await terminal_goal_pause_failure_result(native_interrupt)
         # No request or runner still owns this ACTIVE record. It is stale and
         # safe to clear after the bounded confirmation window.
+        if active.get("backend") == BACKEND_CURSOR and active_run_id:
+            await record_cursor_interrupted_subagents_for_stopped_run(
+                session_id,
+                active_run_id,
+                active_provider_id=str(active.get("provider_session_id") or "") or None,
+                mark_hard_stopped=True,
+            )
         released = await release_stopping_slot(
             active_run_id,
         )
