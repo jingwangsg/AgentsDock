@@ -95183,9 +95183,10 @@ async def force_send_goal_command(session_id: str, queued_id: str) -> dict[str, 
             # without waiting for its CLI to accept it, with the queue left running, so that the command runs as soon
             # as the turn ends. Behind other queued, paused or starting messages a stop would start those first, so
             # the turn runs on. The stop names that turn's run: a turn the queue started meanwhile is not stopped
-            # instead. As in Force Send, only an explicit Stop ends a Claude process's background agents and shells:
-            # a turn with live ones keeps running, and this stop does not retire the process for them
-            # (cascade_claude_subagents=False).
+            # instead. As in Force Send, a turn whose Claude process has live background agents or shells keeps
+            # running: a stop the process does not answer in time retires it, and those tasks with it
+            # (hard_terminalize_on_timeout). Nor does this stop retire the process for agents only the chat's records
+            # still show running (cascade_claude_subagents=False).
             async with QUEUE_LOCK:
                 head = next(iter(QUEUED_TURNS.get(session_id) or ()), {})
                 if (head.get("queued_id") == queued_id and head.get("_paused_after_stop") is not True
