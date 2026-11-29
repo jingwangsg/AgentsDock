@@ -264,4 +264,102 @@ describe('ScheduledJobsPopover', () => {
     expect(screen.getByRole('dialog', { name: 'Delete scheduled job?' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Delete job' })).toBeEnabled()
   })
+
+  it('tracks an active standalone Cursor job run in its run chat and stops that run chat', async () => {
+    const cursorSession: Session = { id: 'chat-cursor', title: 'Cursor', backend: 'cursor' }
+    const runSession: Session = {
+      id: 'run-cursor-1',
+      title: 'Cursor standalone',
+      backend: 'cursor',
+      scheduled_job_run: { job_id: 'job-standalone-cursor', session_id: cursorSession.id }
+    }
+    const stopTurnForSession = vi.fn().mockResolvedValue(undefined)
+    const originalStop = useAppStore.getState().stopTurnForSession
+    useAppStore.setState({
+      sessions: [cursorSession, runSession],
+      selectedSessionId: cursorSession.id,
+      jobs: [{
+        id: 'job-standalone-cursor',
+        session_id: cursorSession.id,
+        title: 'Cursor standalone',
+        prompt: 'Check status',
+        interval_seconds: 3600,
+        context_mode: 'standalone',
+        backend: 'cursor'
+      }],
+      activeSessionIds: new Set([runSession.id]),
+      health: {
+        ok: true,
+        active_runs: [{ session_id: runSession.id, run_id: 'run-standalone-1' }],
+        capabilities: { cursor_backend: { available: true, required: false, version: 2, message: 'Ready', action: null } },
+        runtimes: { cursor: { backend: 'cursor', status: 'ready', available: true, message: 'Ready' } }
+      },
+      snapshots: {
+        [cursorSession.id]: {
+          session: cursorSession,
+          events: [{
+            id: 'evt-ran-1',
+            session_id: cursorSession.id,
+            seq: 1,
+            ts: '2026-11-29T00:00:00Z',
+            type: 'job_ran',
+            job_id: 'job-standalone-cursor',
+            run_id: 'run-standalone-1',
+            run_session_id: runSession.id
+          }],
+          queuedTurns: [],
+          files: [],
+          hasMoreEvents: false,
+          filesTotal: 0,
+          cachedAt: Date.now()
+        }
+      },
+      stopTurnForSession
+    })
+    try {
+      const user = userEvent.setup()
+      render(<ScheduledJobsPopover session={cursorSession} />)
+      await user.click(screen.getByRole('button', { name: 'Scheduled jobs' }))
+
+      const row = screen.getByRole('button', { name: 'Cursor standalone, Every 1h, Running' })
+      expect(row.querySelector('.jobs-menu-status')).toHaveClass('running')
+
+      fireEvent.contextMenu(row)
+      expect(await screen.findByRole('menuitem', { name: 'Run once' })).toHaveAttribute('aria-disabled', 'true')
+      await user.click(await screen.findByRole('menuitem', { name: 'Stop current run' }))
+      await waitFor(() => expect(stopTurnForSession).toHaveBeenCalledWith(runSession.id))
+    } finally {
+      useAppStore.setState({ stopTurnForSession: originalStop })
+    }
+  })
+
+  it('disables Run once and Resume for a Cursor job when Cursor CLI is unavailable', async () => {
+    const cursorSession: Session = { id: 'chat-cursor', title: 'Cursor', backend: 'cursor' }
+    useAppStore.setState({
+      sessions: [cursorSession],
+      selectedSessionId: cursorSession.id,
+      jobs: [{
+        id: 'job-cursor-paused',
+        session_id: cursorSession.id,
+        title: 'Cursor check',
+        prompt: 'Check status',
+        interval_seconds: 3600,
+        enabled: false,
+        context_mode: 'chat',
+        backend: 'cursor'
+      }],
+      health: {
+        ok: true,
+        capabilities: { cursor_backend: { available: true, required: false, version: 2, message: 'Ready', action: null } },
+        runtimes: { cursor: { backend: 'cursor', status: 'missing', available: false, message: 'Cursor CLI not installed' } }
+      }
+    })
+    const user = userEvent.setup()
+    render(<ScheduledJobsPopover session={cursorSession} />)
+    await user.click(screen.getByRole('button', { name: 'Scheduled jobs' }))
+
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'Cursor check, Every 1h, Disabled' }))
+    expect(await screen.findByRole('menuitem', { name: 'Run once' })).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByRole('menuitem', { name: 'Resume schedule' })).toHaveAttribute('aria-disabled', 'true')
+  })
 })

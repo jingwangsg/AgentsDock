@@ -18,7 +18,7 @@ import { APP_FONT_SCALE_MAX, APP_FONT_SCALE_MIN, APP_FONT_SCALE_STEP, fonts } fr
 import { TERMINAL_SCROLLBACK_OPTIONS, updateTerminalSettings, useTerminalSettings } from '../lib/terminalSettings'
 import { TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN } from '../terminal/terminalPage'
 import { orderedSessionSections } from '../lib/session-order'
-import { runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
+import { cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
 import { chatMentionTrigger, insertChatReference, parseStoredChatReferences, reconcileChatReferences, supportedCrossChatTargetBackends, type ChatMentionTrigger } from '../lib/chat-references'
 import { MAX_SCHEDULED_CHAT_REFERENCES, normalizeScheduledJobChatReferences, scheduledJobChatReferencesForWrite, scheduledJobRouteHintsAvailable } from '../lib/scheduled-job-chat-references'
 import { liveChatReferenceTitle } from '../lib/timeline-inline-references'
@@ -468,6 +468,7 @@ export function JobDialog({ visible, session, jobId, onClose }: { visible: boole
   const [enabled, setEnabled] = useState(true)
   const [backend, setBackend] = useState<Backend>('codex')
   const [contextMode, setContextMode] = useState<JobContextMode>('chat')
+  const [archiveSuccessfulRuns, setArchiveSuccessfulRuns] = useState(false)
   const [chatReferences, setChatReferences] = useState<ChatReference[]>([])
   // One joined string: the selector returns a stable primitive, so only a title change re-renders.
   const chipTitles = useAppStore(state => chatReferences.map(reference => liveChatReferenceTitle(reference, state, session?.id)).join('\u0000')).split('\u0000')
@@ -503,6 +504,7 @@ export function JobDialog({ visible, session, jobId, onClose }: { visible: boole
     setEnabled(job?.enabled ?? true)
     setBackend(job?.backend ?? session?.backend ?? 'codex')
     setContextMode(job?.context_mode ?? 'chat')
+    setArchiveSuccessfulRuns(job?.archive_successful_runs === true)
     setChatReferences(job ? parseStoredChatReferences(job.chat_references, job.prompt, job.session_id) : [])
     setJobMention(null)
     setSaving(false)
@@ -517,7 +519,9 @@ export function JobDialog({ visible, session, jobId, onClose }: { visible: boole
   }
   const intervalSeconds = Math.max(10, Number(interval) || 3600)
   const supportsIndependentRuns = health?.capabilities?.scheduled_jobs?.context_modes?.includes('standalone') === true || job?.context_mode === 'standalone'
+  const archiveSuccessfulRunsAvailable = health?.capabilities?.scheduled_jobs?.features?.archive_successful_runs === true || job?.archive_successful_runs === true
   const supportedBackends = selectableChatBackends(health)
+  const cursorUnavailableReason = cursorBackendUnavailableReason(health, runtime)
   const selectedBackend = contextMode === 'chat' ? session.backend : backend
   const backendOptions = contextMode === 'chat'
     ? [session.backend]
@@ -645,9 +649,10 @@ export function JobDialog({ visible, session, jobId, onClose }: { visible: boole
       max_runs: loop ? null : Math.min(999, Math.max(1, Number(maxRuns) || 1)),
       enabled,
       context_mode: supportsIndependentRuns ? contextMode : undefined,
+      ...(archiveSuccessfulRunsAvailable ? { archive_successful_runs: contextMode === 'standalone' ? archiveSuccessfulRuns : false } : {}),
       backend: selectedBackend,
       model: selectedBackend === session.backend ? session.model : null,
-      effort: selectedBackend === session.backend ? session.effort : null,
+      effort: selectedBackend === 'cursor' ? null : (selectedBackend === session.backend ? session.effort : null),
     }
     const operationEpoch = ++saveEpoch.current
     clearError()
@@ -665,6 +670,10 @@ export function JobDialog({ visible, session, jobId, onClose }: { visible: boole
         if (body.max_runs !== (job.max_runs ?? null)) patch.max_runs = body.max_runs
         if (enabled !== (job.enabled ?? true)) patch.enabled = enabled
         if (supportsIndependentRuns && contextMode !== (job.context_mode ?? 'chat')) patch.context_mode = contextMode
+        const nextArchiveSuccessfulRuns = contextMode === 'standalone' ? archiveSuccessfulRuns : false
+        if (archiveSuccessfulRunsAvailable && nextArchiveSuccessfulRuns !== (job.archive_successful_runs === true)) {
+          patch.archive_successful_runs = nextArchiveSuccessfulRuns
+        }
         if (selectedBackend !== (job.backend ?? session.backend)) patch.backend = selectedBackend
         Object.assign(patch, jobNextRunUpdatePatch({
           mode: submittedStartMode,
@@ -692,8 +701,16 @@ export function JobDialog({ visible, session, jobId, onClose }: { visible: boole
   }
   return <Sheet visible={visible} title={job ? 'Edit job' : 'Schedule job'} onClose={onClose} dismissable={!saving} keyboardShouldPersistTaps="always" wide>
     <Label text="Title" /><TextInput testID="job-title" accessibilityLabel="Job title" value={title} onChangeText={setTitle} style={[styles.input, { color: colors.text, backgroundColor: colors.raised, borderColor: colors.border }]} />
-    <Label text="Backend" /><View style={styles.segment}>{backendOptions.map(value => { const unavailable = (value === 'gemini' || value === 'cursor') && Boolean(runtimeSelectionError(health, runtime, value, value === session.backend ? session.model : null)); return <Pressable key={value} accessibilityRole="button" accessibilityLabel={`${backendLabel(value)}${unavailable ? ', unavailable' : ''}`} accessibilityState={{ selected: selectedBackend === value, disabled: unavailable }} disabled={unavailable} onPress={() => setBackend(value)} style={[styles.segmentButton, { backgroundColor: selectedBackend === value ? colors.blue : colors.raised, opacity: unavailable ? 0.4 : 1 }]}><BackendMark backend={value} size={20} /><Text style={{ color: selectedBackend === value ? colors.textOnAccent : colors.text, fontWeight: '700' }}>{backendLabel(value)}</Text></Pressable> })}</View>
-    <Label text="Run context" /><View style={styles.modeRow}><ModeButton label="This chat" selected={contextMode === 'chat'} onPress={() => { setContextMode('chat'); setBackend(session.backend) }} />{supportsIndependentRuns ? <ModeButton label="Independent" selected={contextMode === 'standalone'} onPress={() => setContextMode('standalone')} /> : null}</View>
+    <Label text="Backend" /><View style={styles.segment}>{backendOptions.map(value => { const unavailable = value === 'gemini' ? Boolean(runtimeSelectionError(health, runtime, value)) : value === 'cursor' ? !cursorBackendAvailable(health, runtime) : false; return <Pressable key={value} testID={`job-backend-${value}`} accessibilityRole="button" accessibilityLabel={`${backendLabel(value)}${unavailable ? ', unavailable' : ''}`} accessibilityState={{ selected: selectedBackend === value, disabled: unavailable }} disabled={unavailable} onPress={() => setBackend(value)} style={[styles.segmentButton, { backgroundColor: selectedBackend === value ? colors.blue : colors.raised, opacity: unavailable ? 0.4 : 1 }]}><BackendMark backend={value} size={20} /><Text style={{ color: selectedBackend === value ? colors.textOnAccent : colors.text, fontWeight: '700' }}>{backendLabel(value)}</Text></Pressable> })}</View>
+    {backendOptions.includes('cursor') && !cursorBackendAvailable(health, runtime) && cursorUnavailableReason && selectedBackend !== 'cursor' ? <Text style={[styles.help, { color: colors.muted }]}>{cursorUnavailableReason}</Text> : null}
+    <Label text="Run context" /><View style={styles.modeRow}><ModeButton testID="job-context-chat" label="This chat" selected={contextMode === 'chat'} onPress={() => { setContextMode('chat'); setBackend(session.backend) }} />{supportsIndependentRuns ? <ModeButton testID="job-context-standalone" label="Independent" selected={contextMode === 'standalone'} onPress={() => setContextMode('standalone')} /> : null}</View>
+    <Text style={[styles.help, { color: colors.muted }]}>{contextMode === 'standalone'
+      ? `Starts a new ${backendLabel(selectedBackend)} chat titled after this job for every run; this chat receives the result and link.`
+      : 'Uses this chat’s existing context and adds each result to this timeline.'}</Text>
+    {contextMode === 'standalone' && archiveSuccessfulRunsAvailable ? <>
+      <View style={styles.toggle}><Text style={{ color: colors.text, flex: 1 }}>Archive successful runs</Text><Switch testID="job-archive-successful-runs" accessibilityLabel="Archive successful runs" value={archiveSuccessfulRuns} onValueChange={setArchiveSuccessfulRuns} /></View>
+      <Text style={[styles.help, { color: colors.muted }]}>Archive a run’s chat when the run completes, unless you sent a message in it.</Text>
+    </> : null}
     {runtimeError ? <Text accessibilityRole="alert" style={[styles.help, { color: colors.orange }]}>{runtimeError}{enabled ? ' Pause this job or choose an available runtime before saving.' : ''}</Text> : null}
     <Label text="Schedule" /><View style={styles.modeRow}>{(['interval', 'cron', 'rrule'] as JobScheduleKind[]).map(value => <ModeButton key={value} testID={`job-schedule-kind-${value}`} label={value === 'rrule' ? 'RRULE' : value[0].toUpperCase() + value.slice(1)} selected={scheduleKind === value} onPress={() => setScheduleKind(value)} />)}</View>
     {scheduleKind === 'interval' ? <>

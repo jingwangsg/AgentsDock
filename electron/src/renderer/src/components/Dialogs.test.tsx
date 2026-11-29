@@ -2613,6 +2613,55 @@ describe('JobDialog', () => {
     const backendPicker = within(await screen.findByRole('group', { name: 'Backend' }))
     expect(backendPicker.getByRole('button', { name: /Claude/ })).toHaveClass('active')
   })
+
+  it('creates a standalone Cursor scheduled job with archive_successful_runs from a Cursor chat', async () => {
+    const create = vi.fn().mockResolvedValue({})
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: { jobs: { create } } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      selectedSessionId: 'chat-cursor',
+      sessions: [{ id: 'chat-cursor', title: 'Cursor work', backend: 'cursor' }],
+      health: {
+        ok: true,
+        capabilities: {
+          cursor_backend: { available: true, required: false, version: 2, message: 'Ready', action: null },
+          scheduled_jobs: {
+            available: true,
+            required: false,
+            message: 'Ready',
+            action: null,
+            version: 6,
+            context_modes: ['chat', 'standalone'],
+            features: { standalone_runs_open_new_chat: true, archive_successful_runs: true, route_hint_mentions: true }
+          }
+        },
+        runtime: { cursor: { status: 'ready' } }
+      },
+      drafts: {},
+      modals: { settings: false, newChat: false, resume: false, folder: false, digest: false, job: true, search: false, review: false, importChats: false }
+    })
+    const user = userEvent.setup()
+    render(<JobDialog />)
+
+    await user.type(screen.getByLabelText('Title'), 'Cursor hourly check')
+    await user.type(screen.getByLabelText('Prompt'), 'Inspect build health.')
+    await user.click(screen.getByRole('button', { name: /Independent runs/ }))
+    const backendPicker = within(screen.getByRole('group', { name: 'Backend' }))
+    expect(backendPicker.getByRole('button', { name: /Cursor/ })).toHaveClass('active')
+    await user.click(screen.getByRole('checkbox', { name: 'Archive successful runs' }))
+    await user.click(screen.getByRole('button', { name: 'Save job' }))
+
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      session_id: 'chat-cursor',
+      title: 'Cursor hourly check',
+      prompt: 'Inspect build health.',
+      backend: 'cursor',
+      context_mode: 'standalone',
+      archive_successful_runs: true
+    })))
+  })
 })
 
 const preview = vi.fn()

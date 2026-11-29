@@ -303,6 +303,24 @@ describe('live run state', () => {
     expect(updateActiveSessions(running, event('turn_started'))).toBe(running)
   })
 
+  it('tracks standalone scheduled-job run sessions from job_ran and job_finished events', () => {
+    const empty = new Set<string>()
+    const withStandalone = updateActiveSessions(empty, event('job_ran', {
+      job_id: 'job-cursor-1',
+      run_id: 'run-1',
+      run_session_id: 'run-chat-cursor-1'
+    }))
+    expect([...withStandalone]).toEqual(['run-chat-cursor-1'])
+    expect(updateActiveSessions(withStandalone, event('job_finished', {
+      job_id: 'job-cursor-1',
+      run_id: 'run-1',
+      run_session_id: 'run-chat-cursor-1'
+    })).size).toBe(0)
+    // Chat-mode job_ran has no distinct run_session_id and leaves activeSessionIds to turn_started.
+    expect(updateActiveSessions(empty, event('job_ran', { job_id: 'job-chat-1', run_id: 'run-2' }))).toBe(empty)
+    expect(updateActiveSessions(empty, event('job_ran', { job_id: 'job-chat-1', run_id: 'run-2', run_session_id: 'chat-1' }))).toBe(empty)
+  })
+
   it('does not flash idle for a native-steer logical transition', () => {
     const running = new Set(['chat-1'])
 

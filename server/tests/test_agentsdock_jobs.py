@@ -589,15 +589,30 @@ class AgentsDockJobsCLITests(unittest.TestCase):
                 "--prompt", "Report",
                 "--interval-seconds", "3600",
                 "--backend", "cursor",
+                "--context-mode", "standalone",
+                "--archive-successful-runs",
             ]))
             self.assertEqual(calls[-1][2]["backend"], "cursor")
+            self.assertEqual(calls[-1][2]["context_mode"], "standalone")
+            self.assertIs(calls[-1][2]["archive_successful_runs"], True)
 
             agentsdock_jobs.command_update(parser.parse_args([
                 "update",
                 "job_1",
                 "--backend", "cursor",
+                "--no-archive-successful-runs",
             ]))
-            self.assertEqual(calls[-1][2], {"backend": "cursor"})
+            self.assertEqual(
+                calls[-1][2],
+                {"backend": "cursor", "archive_successful_runs": False},
+            )
+
+            agentsdock_jobs.command_update(parser.parse_args([
+                "update",
+                "job_1",
+                "--archive-successful-runs",
+            ]))
+            self.assertEqual(calls[-1][2], {"archive_successful_runs": True})
 
     def test_update_rrule_uses_scoped_endpoint_and_sets_kind(self) -> None:
         parser = agentsdock_jobs.build_parser()

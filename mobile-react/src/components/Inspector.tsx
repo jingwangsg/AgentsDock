@@ -4,11 +4,11 @@ import { ActivityIndicator } from './material/ActivityIndicator'
 import { Alert, IOS_ONLY_CANCEL } from '../lib/alert'
 import * as Clipboard from 'expo-clipboard'
 import { useShallow } from 'zustand/react/shallow'
-import { Archive, Check, ChevronDown, Copy, Download, FileDiff, FileText, GitFork, Pause, Pencil, Pin, Play, Plus, RefreshCw, Search, SquareTerminal, Trash2, X } from 'lucide-react-native'
-import { describeJobSchedule, effectiveScheduleKind } from '../lib/job-schedule'
+import { Archive, Check, ChevronDown, Copy, Download, FileDiff, FileText, GitFork, Pause, Pencil, Pin, Play, Plus, RefreshCw, Search, Square, SquareTerminal, Trash2, X } from 'lucide-react-native'
+import { activeScheduledJobTargets, describeJobSchedule, effectiveScheduleKind } from '../lib/job-schedule'
 import { dismissAppKeyboard } from '../lib/app-keyboard'
 import { conversationTransferRequest, type ConversationExportFormat } from '../lib/file-transfer'
-import { filesNewestFirst } from '../lib/format'
+import { backendLabel, filesNewestFirst } from '../lib/format'
 import { mobileFileViewerKind } from '../lib/file-viewer'
 import { runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError } from '../lib/runtime-catalog'
 import { PROVIDER_JOBS_ACCESS_MODES, providerJobsAccessDescription, providerJobsAccessLabel, providerJobsAccessState } from '../lib/provider-jobs-access'
@@ -62,6 +62,10 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
     } : undefined
   }))
   const snapshotFiles = useAppStore(state => state.snapshots[sessionId]?.files)
+  const snapshotEvents = useAppStore(state => state.snapshots[sessionId]?.events)
+  const sessions = useAppStore(state => state.sessions)
+  const activeSessionIds = useAppStore(state => state.activeSessionIds)
+  const stoppingSessionIds = useAppStore(state => state.stoppingSessionIds)
   const filesTotal = useAppStore(state => state.snapshots[sessionId]?.filesTotal ?? state.snapshots[sessionId]?.files.length ?? 0)
   const filePaging = useAppStore(state => state.filePaging[sessionId])
   const runtime = useAppStore(state => state.runtime)
@@ -71,6 +75,10 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
   const pendingJobRunIds = useAppStore(state => state.pendingJobRunIds)
   const allPins = useAppStore(state => state.pins)
   const jobs = useMemo(() => allJobs.filter(value => value.session_id === sessionId), [allJobs, sessionId])
+  const activeJobTargets = useMemo(
+    () => activeScheduledJobTargets(jobs, sessionId, sessions, snapshotEvents ?? [], activeSessionIds, health?.active_runs),
+    [activeSessionIds, health?.active_runs, jobs, sessionId, sessions, snapshotEvents],
+  )
   const pins = useMemo(() => allPins.filter(value => value.sessionId === sessionId), [allPins, sessionId])
   const newestFiles = useMemo(() => filesNewestFirst(snapshotFiles ?? []), [snapshotFiles])
   const loadedFileCount = snapshotFiles?.length ?? 0
@@ -80,6 +88,7 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
   const remove = useAppStore(state => state.deleteSession)
   const removePin = useAppStore(state => state.removePin)
   const runJob = useAppStore(state => state.runJob)
+  const stopSessionTurn = useAppStore(state => state.stopSessionTurn)
   const updateJob = useAppStore(state => state.updateJob)
   const refreshJobs = useAppStore(state => state.refreshJobs)
   const deleteJob = useAppStore(state => state.deleteJob)
@@ -160,8 +169,12 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
       jobRunFeedbackTimers.current.set(jobId, timer)
     }
   }
-  const runScheduledJob = async (jobId: string) => {
+  const runScheduledJob = async (jobId: string, runtimeError?: string | null) => {
     if (!scopeIsCurrent() || jobRunsInFlight.current.has(jobId)) return
+    if (runtimeError) {
+      showJobRunFeedback(jobId, { phase: 'failed', message: runtimeError }, 8_000)
+      return
+    }
     jobRunsInFlight.current.add(jobId)
     showJobRunFeedback(jobId, { phase: 'requesting', message: 'Requesting run…' })
     try {
@@ -271,18 +284,28 @@ export function Inspector({ sessionId, onDigest, onJob, onTerminal, onProcesses,
         const requestingRun = feedback?.phase === 'requesting' || pendingJobRunIds.has(job.id)
         const pendingOnServer = job.manual_run_pending === true
         const actionLocked = requestingRun || pendingOnServer
+        const jobBackend = job.context_mode === 'standalone' ? (job.backend ?? session.backend) : session.backend
+        const jobRuntimeError = runtimeSelectionError(health, runtime, jobBackend, jobBackend === session.backend ? session.model : null)
+        const stopTargetSessionId = activeJobTargets.get(job.id) ?? null
+        const jobRunning = stopTargetSessionId !== null
+        const stoppingRun = stopTargetSessionId ? stoppingSessionIds.has(stopTargetSessionId) : false
+        const contextLabel = job.context_mode === 'standalone'
+          ? ` · Independent (${backendLabel(jobBackend)})${job.archive_successful_runs ? ' · auto-archive' : ''}`
+          : ''
         const status = pendingOnServer ? {
           phase: 'deferred' as const,
           message: 'Waiting for this chat to become idle, then the job will run automatically.',
         } : feedback ?? null
-        return <View key={job.id} style={[styles.jobBlock, { opacity: job.enabled === false && !pendingOnServer ? 0.62 : 1 }]}>
+        return <View key={job.id} style={[styles.jobBlock, { opacity: job.enabled === false && !pendingOnServer && !jobRunning ? 0.62 : 1 }]}>
           <View style={styles.jobRow}>
-            <Pressable testID={`scheduled-job-card-${job.id}`} accessibilityRole="button" accessibilityLabel={`Edit scheduled job ${job.title}`} accessibilityState={{ disabled: actionLocked }} disabled={actionLocked} onPress={() => { if (scopeIsCurrent()) onJob(job.id) }} style={styles.jobContent}><Text style={{ color: colors.text, fontSize: 12, fontWeight: '700' }} numberOfLines={1}>{job.title}</Text><Text style={{ color: colors.muted, fontSize: 10 }} numberOfLines={2}>{describeJobSchedule(job)} · {job.max_runs == null ? (effectiveScheduleKind(job) === 'interval' ? 'loops' : 'no extra run limit') : `${job.max_runs} total run${job.max_runs === 1 ? '' : 's'}`} · {job.run_count ?? 0} completed{job.enabled === false ? ' · inactive' : nextRunLabel(job.next_run_at_iso)}</Text></Pressable>
+            <Pressable testID={`scheduled-job-card-${job.id}`} accessibilityRole="button" accessibilityLabel={`Edit scheduled job ${job.title}`} accessibilityState={{ disabled: actionLocked }} disabled={actionLocked} onPress={() => { if (scopeIsCurrent()) onJob(job.id) }} style={styles.jobContent}><Text style={{ color: colors.text, fontSize: 12, fontWeight: '700' }} numberOfLines={1}>{job.title}</Text><Text style={{ color: colors.muted, fontSize: 10 }} numberOfLines={2}>{describeJobSchedule(job)}{contextLabel} · {job.max_runs == null ? (effectiveScheduleKind(job) === 'interval' ? 'loops' : 'no extra run limit') : `${job.max_runs} total run${job.max_runs === 1 ? '' : 's'}`} · {job.run_count ?? 0} completed{jobRunning ? ' · running' : job.enabled === false ? ' · inactive' : nextRunLabel(job.next_run_at_iso)}</Text></Pressable>
             <IconButton icon={Pencil} size={14} disabled={actionLocked} onPress={() => { if (scopeIsCurrent()) onJob(job.id) }} label="Edit job" />
-            <IconButton icon={job.enabled === false ? Play : Pause} size={14} disabled={actionLocked} onPress={() => { if (scopeIsCurrent()) void updateJob(job.id, { enabled: job.enabled === false }, profileGeneration) }} label={job.enabled === false ? 'Enable job' : 'Pause job'} />
-            <Pressable testID={`run-scheduled-job-${job.id}`} accessibilityRole="button" accessibilityLabel={pendingOnServer ? `Scheduled job ${job.title} is waiting to run` : `Run scheduled job ${job.title} now`} accessibilityState={{ busy: requestingRun || pendingOnServer, disabled: actionLocked }} disabled={actionLocked} onPress={() => void runScheduledJob(job.id)} style={({ pressed }) => [styles.runJobButton, { opacity: actionLocked ? 0.5 : pressed ? 0.65 : 1 }]}>{requestingRun || pendingOnServer ? <ActivityIndicator size="small" color={colors.blue} /> : <Play size={14} color={colors.muted} />}</Pressable>
+            <IconButton icon={job.enabled === false ? Play : Pause} size={14} disabled={actionLocked || Boolean(job.enabled === false && jobRuntimeError)} onPress={() => { if (scopeIsCurrent()) void updateJob(job.id, { enabled: job.enabled === false }, profileGeneration) }} label={job.enabled === false ? 'Enable job' : 'Pause job'} />
+            {jobRunning && stopTargetSessionId ? <Pressable testID={`stop-scheduled-job-${job.id}`} accessibilityRole="button" accessibilityLabel={`Stop running scheduled job ${job.title}`} accessibilityState={{ busy: stoppingRun, disabled: stoppingRun }} disabled={stoppingRun} onPress={() => { if (scopeIsCurrent()) void stopSessionTurn(stopTargetSessionId, profileGeneration) }} style={({ pressed }) => [styles.runJobButton, { opacity: stoppingRun ? 0.5 : pressed ? 0.65 : 1 }]}>{stoppingRun ? <ActivityIndicator size="small" color={colors.red} /> : <Square size={13} color={colors.red} />}</Pressable> : null}
+            <Pressable testID={`run-scheduled-job-${job.id}`} accessibilityRole="button" accessibilityLabel={pendingOnServer ? `Scheduled job ${job.title} is waiting to run` : `Run scheduled job ${job.title} now`} accessibilityState={{ busy: requestingRun || pendingOnServer, disabled: actionLocked }} disabled={actionLocked || jobRunning || Boolean(jobRuntimeError)} onPress={() => void runScheduledJob(job.id, jobRuntimeError)} style={({ pressed }) => [styles.runJobButton, { opacity: actionLocked || jobRunning || Boolean(jobRuntimeError) ? 0.45 : pressed ? 0.65 : 1 }]}>{requestingRun || pendingOnServer ? <ActivityIndicator size="small" color={colors.blue} /> : <Play size={14} color={colors.muted} />}</Pressable>
             <IconButton icon={Trash2} size={14} disabled={actionLocked} onPress={() => { if (!scopeIsCurrent()) return; Alert.alert('Delete job?', `“${job.title}” will stop running.`, [{ text: 'Cancel', style: 'cancel' }, { text: 'Delete', style: 'destructive', onPress: () => { if (scopeIsCurrent()) void deleteJob(job.id, profileGeneration) } }]) }} label="Delete job" />
           </View>
+          {jobRuntimeError ? <Text accessibilityRole="alert" style={[styles.jobRunStatus, { color: colors.orange }]}>{jobRuntimeError}</Text> : null}
           {status ? <Text testID={`run-scheduled-job-status-${job.id}`} accessibilityRole="alert" accessibilityLiveRegion="polite" style={[styles.jobRunStatus, { color: status.phase === 'failed' ? colors.red : status.phase === 'started' ? colors.green : colors.blue }]}>{status.message}</Text> : null}
         </View>
       })}

@@ -336,6 +336,25 @@ describe('ChatHeader', () => {
     expect(screen.getByRole('status', { name: 'Claude Running' })).toHaveTextContent('ClaudeRunning')
   })
 
+  it('shows the running and starting status for Cursor', () => {
+    const session = { id: 'chat-cursor', title: 'Cursor chat', backend: 'cursor' as const }
+    useAppStore.setState({
+      sessions: [session],
+      selectedSessionId: session.id,
+      activeSessionIds: new Set([session.id])
+    })
+
+    const view = render(<ChatHeader />)
+    expect(screen.getByRole('status', { name: 'Cursor Running' })).toHaveTextContent('CursorRunning')
+
+    act(() => useAppStore.setState({
+      activeSessionIds: new Set(),
+      turnAdmissionTokens: { [session.id]: 'admit-1' }
+    }))
+    view.rerender(<ChatHeader />)
+    expect(screen.getByRole('status', { name: 'Cursor Starting' })).toHaveTextContent('CursorStarting')
+  })
+
   it('does not fabricate a lifecycle status for an idle Claude chat', () => {
     const session = { id: 'chat', title: 'Chat', backend: 'claude' as const }
     useAppStore.setState({ sessions: [session], selectedSessionId: session.id })
