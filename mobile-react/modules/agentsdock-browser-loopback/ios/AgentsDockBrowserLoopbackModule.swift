@@ -23,6 +23,8 @@ public final class AgentsDockBrowserLoopbackModule: Module {
 
   // Main queue only.
   private var routes: [String: Route] = [:]
+  // Proxies still cancelling their listening sockets, so a replacement route waits before rebinding the same port.
+  private var closing: [String: [LoopbackSocksProxy]] = [:]
   // A profile's last port, reused after release, background, or a reload: a live store then keeps an
   // unchanged proxy setting (WebKit bug 316948: a changed setting can miss pooled connections).
   private var ports: [String: UInt16] = [:]
@@ -33,16 +35,32 @@ public final class AgentsDockBrowserLoopbackModule: Module {
     // On the main queue, so route and release apply in call order.
     AsyncFunction("routeAsync") { (profile: String, tunnelPrefix: String, token: String, directHosts: [String], allHosts: Bool, promise: Promise) in
       guard #available(iOS 17.0, *) else { promise.resolve(false); return }
-      routes[profile]?.proxy.close()
+      var previousProxies = closing[profile] ?? []
+      if let existing = routes[profile]?.proxy, !previousProxies.contains(where: { $0 === existing }) {
+        previousProxies.append(existing)
+      }
       let route = Route(store: WKWebsiteDataStore(forIdentifier: profileStoreIdentifier(profile)), directHosts: directHosts, allHosts: allHosts)
       routes[profile] = route
       route.proxy.queue.sync { route.proxy.route = TunnelRoute(tunnelPrefix: tunnelPrefix, token: token, allHosts: allHosts) }
-      listen(profile, route) { routed in promise.resolve(routed) }
+      if previousProxies.isEmpty {
+        listen(profile, route) { routed in promise.resolve(routed) }
+        return
+      }
+      let group = DispatchGroup()
+      for previous in previousProxies {
+        group.enter()
+        closeTracked(profile, previous) { group.leave() }
+      }
+      group.notify(queue: .main) { [weak self] in
+        guard let self, self.routes[profile] === route else { promise.resolve(false); return }
+        self.listen(profile, route) { routed in promise.resolve(routed) }
+      }
     }.runOnQueue(.main)
 
-    AsyncFunction("releaseAsync") { (profile: String) in
+    AsyncFunction("releaseAsync") { (profile: String, promise: Promise) in
       // The store keeps its proxy setting: a load after release fails instead of leaving from the phone.
-      routes.removeValue(forKey: profile)?.proxy.close()
+      guard let old = routes.removeValue(forKey: profile) else { promise.resolve(nil); return }
+      closeTracked(profile, old.proxy) { promise.resolve(nil) }
     }.runOnQueue(.main)
 
     // TN2277: a suspended app cannot serve its listening socket, and the system may reclaim it.
@@ -55,7 +73,33 @@ public final class AgentsDockBrowserLoopbackModule: Module {
     }
 
     OnDestroy {
-      for route in routes.values { route.proxy.close() }
+      let cleanup = {
+        let activeRoutes = self.routes.values
+        self.routes.removeAll()
+        let closingProxies = self.closing.values.flatMap { $0 }
+        self.closing.removeAll()
+        for route in activeRoutes { route.proxy.close() }
+        for proxy in closingProxies { proxy.close() }
+      }
+      if Thread.isMainThread { cleanup() } else { DispatchQueue.main.async(execute: cleanup) }
+    }
+  }
+
+  /// Closes `proxy` while recording it under `closing[profile]` until its listener has released its port. Main queue.
+  private func closeTracked(_ profile: String, _ proxy: LoopbackSocksProxy, done: @escaping () -> Void) {
+    var list = closing[profile] ?? []
+    if !list.contains(where: { $0 === proxy }) {
+      list.append(proxy)
+      closing[profile] = list
+    }
+    proxy.close { [weak self] in
+      DispatchQueue.main.async {
+        if let self, var current = self.closing[profile] {
+          current.removeAll { $0 === proxy }
+          self.closing[profile] = current.isEmpty ? nil : current
+        }
+        done()
+      }
     }
   }
 

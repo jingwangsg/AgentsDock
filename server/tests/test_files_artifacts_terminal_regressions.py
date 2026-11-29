@@ -548,7 +548,7 @@ class TerminalLifecycleTests(unittest.IsolatedAsyncioTestCase):
         attachments = MagicMock()
         attachments.reserve = AsyncMock(return_value=True)
         attachments.spawn = AsyncMock(return_value=(MagicMock(), 99, "zd_chat"))
-        attachments.release = AsyncMock()
+        attachments.stop_and_release = AsyncMock()
 
         async def never_read(_fd: int) -> bytes:
             await asyncio.Event().wait()
@@ -586,7 +586,7 @@ class TerminalLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(item.get("type") == "error" for item in socket.sent))
         set_dimensions.assert_not_called()
         resize.assert_not_called()
-        attachments.release.assert_awaited_once()
+        attachments.stop_and_release.assert_awaited_once()
 
 
 if __name__ == "__main__":

@@ -47,12 +47,15 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
   screenReader = false,
   copyOnSelect = false,
   onPageEvent,
+  onRendererRestart,
   ...viewProps
 }, ref) {
   const webView = useRef<WebView>(null)
   const keyboardBridge = useRef<TextInput>(null)
   const copySequence = useRef(0)
   const pendingCopy = useRef<CopyRequest | null>(null)
+  const pageReadyRef = useRef(false)
+  const restartRendererRef = useRef<() => boolean>(() => false)
   const [webViewKey, setWebViewKey] = useState(0)
   const options = useMemo<TerminalPageOptions>(() => ({
     background: backgroundHex, foreground: foregroundHex, cursor: cursorHex, selection: selectionHex, dark,
@@ -91,6 +94,10 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
     call('setVisible', visible)
   }, [visible])
 
+  useEffect(() => {
+    pageReadyRef.current = false
+  }, [socketURL, webViewKey])
+
   const paste = async () => {
     const text = await Clipboard.getStringAsync()
     if (!text) return false
@@ -115,7 +122,7 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
     clearFind: async () => call('clearFind'),
     jumpPrompt: async direction => call('jumpPrompt', direction),
     selectText: async on => call('selectText', on),
-    restart: async () => call('restart'),
+    restart: async () => pageReadyRef.current ? call('restart') : restartRendererRef.current(),
     copy: () => new Promise(resolve => {
       if (pendingCopy.current) {
         clearTimeout(pendingCopy.current.timer)
@@ -155,6 +162,7 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
     }
     switch (message.type) {
       case 'ready':
+        pageReadyRef.current = true
         call('configure', optionsRef.current)
         call('setVisible', visibleRef.current)
         return
@@ -200,10 +208,14 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
   }
 
   const restartRenderer = () => {
+    pageReadyRef.current = false
+    onModifiers?.({ ctrl: false, alt: false })
+    onRendererRestart?.()
     emitStatus({ status: 'Reconnecting', message: RESTARTING_RENDERER })
     setWebViewKey(value => value + 1)
     return true
   }
+  restartRendererRef.current = restartRenderer
 
   return <><WebView
     {...viewProps}
@@ -231,7 +243,10 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
     bounces={false}
     webviewDebuggingEnabled={__DEV__}
     onMessage={handleMessage}
-    onError={event => emitStatus({ status: 'Error', message: event.nativeEvent.description || LOAD_FAILED })}
+    onError={event => {
+      pageReadyRef.current = false
+      emitStatus({ status: 'Error', message: event.nativeEvent.description || LOAD_FAILED })
+    }}
     onRenderProcessGone={restartRenderer}
     onContentProcessDidTerminate={restartRenderer}
   />
@@ -254,9 +269,13 @@ export function terminalHTML(config: TerminalPageConfig): string {
   // load-bearing: a "</script" anywhere in the bundle (a string in some dependency) would end the inline script.
   const script = escapeClosingTag(TERMINAL_PAGE_JS, 'script')
   const css = escapeClosingTag(XTERM_CSS, 'style')
-  // xterm.js measures its cell once, when it opens, and a bundled font (iOS) loads asynchronously: the page starts
-  // once it has loaded, or the cell keeps the fallback font's width.
-  const page = TERMINAL_FONT_FACE ? `document.fonts.load('1em ${TERMINAL_FONT_FAMILY}').finally(function(){${script}})` : script
+  // xterm.js measures its cell once, when it opens, and bundled fonts load asynchronously: the page starts
+  // once both the terminal monospace font (iOS) and the prompt glyph fallback font have loaded.
+  const fontLoads = [
+    ...(TERMINAL_FONT_FACE ? [`document.fonts.load('1em ${TERMINAL_FONT_FAMILY}')`] : []),
+    `document.fonts.load('1em "${PROMPT_GLYPH_FONT_FAMILY}"','\\uE0B0')`,
+  ]
+  const page = `Promise.allSettled([${fontLoads.join(',')}]).finally(function(){${script}})`
   // iOS: WebKit enlarges text in landscape unless told not to, which would change xterm's cell and the select layer.
   const textSizeAdjust = Platform.OS === 'ios' ? 'html{-webkit-text-size-adjust:100%}' : ''
   // Bundled fallback so xterm's per-glyph fallback can cover powerline/PUA glyphs

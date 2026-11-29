@@ -8,12 +8,20 @@ describe('browserAddressURL', () => {
   it('keeps web URLs, adds a scheme to bare hosts, and keeps loopback hosts on http', () => {
     expect(browserAddressURL(' https://example.com/a?b=1 ')).toBe('https://example.com/a?b=1')
     expect(browserAddressURL('docs.python.org/3/')).toBe('https://docs.python.org/3/')
+    expect(browserAddressURL('docs.python.org#top')).toBe('https://docs.python.org#top')
     expect(browserAddressURL('localhost:8000')).toBe('http://localhost:8000')
+    expect(browserAddressURL('localhost:8000?a=1')).toBe('http://localhost:8000?a=1')
     expect(browserAddressURL('127.0.0.1:7850/health')).toBe('http://127.0.0.1:7850/health')
+    expect(browserAddressURL('[::1]:8000/status')).toBe('http://[::1]:8000/status')
+    expect(browserAddressURL('gpu-box:8265/jobs')).toBe('http://gpu-box:8265/jobs')
   })
 
-  it('searches plain words and refuses non-web schemes', () => {
+  it('searches plain words and refuses invalid URLs or non-web schemes', () => {
     expect(browserAddressURL('ghostty terminal')).toBe('https://duckduckgo.com/?q=ghostty%20terminal')
+    expect(browserAddressURL('error: connection refused')).toBe('https://duckduckgo.com/?q=error%3A%20connection%20refused')
+    expect(browserAddressURL('site:github.com agentsdock')).toBe('https://duckduckgo.com/?q=site%3Agithub.com%20agentsdock')
+    expect(browserAddressURL('http://')).toBeNull()
+    expect(browserAddressURL('https://bad host')).toBeNull()
     expect(browserAddressURL('javascript:alert(1)')).toBeNull()
     expect(browserAddressURL('file:///etc/passwd')).toBeNull()
     expect(browserAddressURL('   ')).toBeNull()

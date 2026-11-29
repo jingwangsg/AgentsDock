@@ -33,11 +33,12 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal
-from urllib.parse import parse_qsl, urlencode
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping
+from urllib.parse import parse_qsl, quote, unquote, urlencode
 
 import httpx
 import websockets
+import websockets.protocol
 
 import gemini_gateway
 import hub_provider_auth
@@ -1668,6 +1669,33 @@ def swap_token_query(query: str, token: str) -> str:
     return urlencode([(key, token if key == "token" else value) for key, value in pairs])
 
 
+def raw_proxy_path(scope: Mapping[str, Any], remote_id: str, path: str) -> str:
+    """Return the percent-encoded path tail after `{PROXY_PREFIX}/{remote_id}/`."""
+    raw = scope.get("raw_path")
+    if isinstance(raw, (bytes, bytearray)):
+        raw_text = bytes(raw).decode("latin-1")
+    elif isinstance(raw, str):
+        raw_text = raw
+    else:
+        raw_text = ""
+    prefix = f"{PROXY_PREFIX}/{remote_id}/"
+    if raw_text.startswith(prefix):
+        tail = raw_text[len(prefix):].lstrip("/")
+        # Guard against unencoded query/fragment delimiters in synthetic scopes.
+        return quote(tail, safe="%/:@!$&'()*+,;=-._~")
+    return quote(path, safe="/:@!$&'()*+,;=-._~").lstrip("/")
+
+
+def raw_query_string(scope: Mapping[str, Any], fallback: str) -> str:
+    """Return the raw ASGI query string without Starlette's decoded-path resplitting."""
+    raw = scope.get("query_string")
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw).decode("latin-1")
+    if isinstance(raw, str):
+        return raw
+    return fallback
+
+
 def has_upstream_credential(headers: list[tuple[str, str]], query: str) -> bool:
     return (
         any(name.lower() == "authorization" or name.lower() in TOKEN_HEADERS for name, _ in headers)
@@ -2623,6 +2651,8 @@ def register_remote_server_routes(
     # agent_server imports this module, so its GzipWhenAcceptedRoute is passed in for the two reads clients
     # repeat; the default leaves them plain (tests).
     gzip_route: type[APIRoute] = APIRoute,
+    proxy_authorized: Callable[[Request], bool] | None = None,
+    port_tunnel_websocket_authorized: Callable[[WebSocket], bool] | None = None,
 ) -> None:
     async def remote_servers_list(request: Request) -> dict[str, Any]:
         authorize_admin(request)
@@ -2732,15 +2762,18 @@ def register_remote_server_routes(
     # OPTIONS is deliberately absent: the hub middleware lets OPTIONS through unauthenticated.
     @app.api_route(f"{PROXY_PREFIX}/{{remote_id}}/{{path:path}}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)
     async def remote_servers_proxy_http(request: Request, remote_id: str, path: str) -> Response:
+        if proxy_authorized is not None and not proxy_authorized(request):
+            return JSONResponse({"detail": "unauthorized"}, status_code=401)
         server = manager.get(remote_id)
         if server is None:
             return JSONResponse({"detail": {"code": "remote_not_found", "remote_id": remote_id}}, status_code=404)
+        encoded_path = raw_proxy_path(request.scope, remote_id, path)
         headers = upstream_headers(request.scope.get("headers", []), server.token)
-        query = swap_token_query(request.url.query, server.token)
-        bulk = ((request.method == "POST" and UPLOAD_PATH_RE.fullmatch(path) is not None)
-                or (request.method == "GET" and DOWNLOAD_PATH_RE.fullmatch(path) is not None))
+        query = swap_token_query(raw_query_string(request.scope, request.url.query), server.token)
+        bulk = ((request.method == "POST" and UPLOAD_PATH_RE.fullmatch(encoded_path) is not None)
+                or (request.method == "GET" and DOWNLOAD_PATH_RE.fullmatch(encoded_path) is not None))
         port = manager.bulk_port(server) if bulk else server.local_port
-        url = f"http://127.0.0.1:{port}/{path}" + (f"?{query}" if query else "")
+        url = f"http://127.0.0.1:{port}/{encoded_path}" + (f"?{query}" if query else "")
         body_sent = asyncio.Event()
         content = None
         if request.method not in ("GET", "HEAD") and (request.headers.get("content-length") not in (None, "0") or "transfer-encoding" in request.headers):
@@ -2773,7 +2806,7 @@ def register_remote_server_routes(
                 # (uvicorn's default 5 s), or the previous response spent more than
                 # SERVER_KEEPALIVE_SECONDS - READ_KEEPALIVE_SECONDS on the forward. A read changes
                 # nothing on the remote, so it is sent again, once.
-                logger.info("remote %s closed the connection under %s /%s (%s); sending the read again", remote_id, request.method, path, exc)
+                logger.info("remote %s closed the connection under %s /%s (%s); sending the read again", remote_id, request.method, encoded_path, exc)
                 return await http.send(upstream_request, stream=True)
 
         # The upstream request lives only as long as its client. The read timeout is
@@ -2811,7 +2844,7 @@ def register_remote_server_routes(
             # When /api/health also rejects server.token, return 502 so clients do not treat a
             # hub-to-remote credential mismatch as an invalid hub token; route-specific 401s
             # still pass through.
-            health_route = request.method == "GET" and path == "api/health"
+            health_route = request.method == "GET" and encoded_path == "api/health"
             try:
                 mismatch = health_route or await manager.remote_token_rejected(server, port=port)
             except BaseException:
@@ -2825,7 +2858,7 @@ def register_remote_server_routes(
                     {"detail": {"code": "remote_auth_mismatch", "remote_id": remote_id, "message": REMOTE_AUTH_MISMATCH_MESSAGE}},
                     status_code=502,
                 )
-        elif upstream.status_code == 200 and request.method == "GET" and path == "api/health":
+        elif upstream.status_code == 200 and request.method == "GET" and encoded_path == "api/health":
             manager.clear_auth_mismatch(remote_id)
         response = StreamingResponse(upstream.aiter_raw(), status_code=upstream.status_code, background=BackgroundTask(upstream.aclose))
         response.raw_headers = [(name.encode("latin-1"), value.encode("latin-1")) for name, value in downstream_headers(upstream.headers)]
@@ -2833,7 +2866,17 @@ def register_remote_server_routes(
 
     @app.websocket(f"{PROXY_PREFIX}/{{remote_id}}/{{path:path}}")
     async def remote_servers_proxy_ws(ws: WebSocket, remote_id: str, path: str) -> None:
-        if not websocket_authorized(ws):
+        encoded_path = raw_proxy_path(ws.scope, remote_id, path)
+        decoded_path = unquote(encoded_path).lstrip("/")
+        port_tunnel = (
+            PORT_TUNNEL_PATH_RE.fullmatch(encoded_path) is not None
+            or PORT_TUNNEL_PATH_RE.fullmatch(decoded_path) is not None
+        )
+        if port_tunnel and port_tunnel_websocket_authorized is not None:
+            if not port_tunnel_websocket_authorized(ws):
+                await ws.close(code=4401)
+                return
+        elif not websocket_authorized(ws):
             await ws.close(code=1008)
             return
         server = manager.get(remote_id)
@@ -2842,24 +2885,23 @@ def register_remote_server_routes(
             return
         protocols, echo = upstream_ws_protocols(offered_protocols(ws), server.token)
         headers = upstream_headers(ws.scope.get("headers", []), server.token, drop=WS_HANDSHAKE_HEADERS)
-        query = swap_token_query(ws.url.query, server.token)
+        query = swap_token_query(raw_query_string(ws.scope, ws.url.query), server.token)
         sent_credential = has_upstream_credential(headers, query) or echo is not None
         # While a hub-to-remote token mismatch is cached, reject repeat handshakes before
         # accept so clients back off instead of resetting backoff on every open/1011.
         if sent_credential and manager.is_auth_mismatched(server):
             await ws.close(code=1011, reason=REMOTE_AUTH_MISMATCH_WS_REASON)
             return
-        port_tunnel = PORT_TUNNEL_PATH_RE.fullmatch(path) is not None
         if port_tunnel:
             # A remote that predates flow control ignores this.
             query = f"{query}&flow_control=1" if query else "flow_control=1"
-        port = (manager.stream_port(server) if STREAM_PATH_RE.fullmatch(path)
+        port = (manager.stream_port(server) if STREAM_PATH_RE.fullmatch(encoded_path)
                 else manager.surface_port(server) if port_tunnel else server.local_port)
         # websockets connects without manager.http and its down-tunnel check.
         if manager.tunnel_down_on(port) is not None:
             await ws.close(code=1011, reason="remote server unreachable")
             return
-        url = f"ws://127.0.0.1:{port}/{path}" + (f"?{query}" if query else "")
+        url = f"ws://127.0.0.1:{port}/{encoded_path}" + (f"?{query}" if query else "")
         try:
             upstream = await websocket_connect(url, additional_headers=headers, subprotocols=protocols or None, max_size=None, open_timeout=10)
         except websockets.exceptions.InvalidStatus as exc:
@@ -2883,10 +2925,11 @@ def register_remote_server_routes(
             async for message in upstream:
                 if isinstance(message, bytes):
                     await ws.send_bytes(message)
-                    if flow_control:
+                    if flow_control and upstream.state is websockets.protocol.State.OPEN:
                         # After the client took the bytes: one that reads slowly then slows its own tunnel.
                         # load-bearing: a remote that has closed the tunnel takes no acknowledgement, and the
-                        # frames it sent before closing are still to be passed on.
+                        # frames it sent before closing are still to be passed on. Checking State.OPEN avoids
+                        # waiting for close_timeout when >max_queue frames arrived before the close frame.
                         with suppress(websockets.exceptions.ConnectionClosed):
                             await upstream.send(json.dumps({"type": "ack", "bytes": len(message)}))
                 elif port_tunnel and message == PORT_TUNNEL_FLOW_CONTROL:
@@ -2902,20 +2945,54 @@ def register_remote_server_routes(
                 if message.get("bytes") is not None:
                     await upstream.send(message["bytes"])
                 elif message.get("text") is not None:
+                    if port_tunnel:
+                        with suppress(RuntimeError, WebSocketDisconnect):
+                            await ws.close(code=4406, reason="Port tunnels accept binary WebSocket frames only")
+                        return {"type": "proxy.protocol_error", "code": 1000, "reason": ""}
                     await upstream.send(message["text"])
 
         down = asyncio.create_task(pump_down())
         up = asyncio.create_task(pump_up())
         try:
             done, pending = await asyncio.wait({down, up}, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            if up in done:
-                disconnect = up.result() if up.exception() is None else {}
-                await upstream.close(code=valid_close_code(disconnect.get("code")), reason=str(disconnect.get("reason") or "")[:120])
+            up_error = up.exception() if up in done else None
+            if up in done and up_error is None:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                disconnect = up.result()
+                with suppress(websockets.exceptions.WebSocketException, OSError):
+                    await upstream.close(
+                        code=valid_close_code(disconnect.get("code")),
+                        reason=str(disconnect.get("reason") or "")[:120],
+                    )
+            elif up in done and isinstance(up_error, WebSocketDisconnect):
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                with suppress(websockets.exceptions.WebSocketException, OSError):
+                    await upstream.close(
+                        code=valid_close_code(up_error.code),
+                        reason=str(getattr(up_error, "reason", "") or "")[:120],
+                    )
+            elif up in done and not isinstance(up_error, websockets.exceptions.ConnectionClosed):
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                logger.warning("remote websocket proxy %s failed: %s", remote_id, up_error)
+                with suppress(RuntimeError, WebSocketDisconnect):
+                    await ws.close(code=1011, reason="proxy error")
             else:
-                error = down.exception()
+                if down not in done:
+                    # Upstream closed during an upload: let pump_down drain buffered frames before closing ws.
+                    await asyncio.wait({down}, timeout=5.0)
+                    if not down.done():
+                        down.cancel()
+                        await asyncio.gather(down, return_exceptions=True)
+                if up not in done:
+                    up.cancel()
+                    await asyncio.gather(up, return_exceptions=True)
+                error = None if down.cancelled() else down.exception()
                 if error is None or isinstance(error, websockets.exceptions.ConnectionClosed):
                     close_code = valid_close_code(upstream.close_code)
                     close_reason = (upstream.close_reason or "")[:120]
@@ -2926,8 +3003,13 @@ def register_remote_server_routes(
                         await ws.close(code=close_code, reason=close_reason)
                 else:
                     logger.warning("remote websocket proxy %s failed: %s", remote_id, error)
-                    await ws.close(code=1011, reason="proxy error")
+                    with suppress(RuntimeError, WebSocketDisconnect):
+                        await ws.close(code=1011, reason="proxy error")
         finally:
+            for task in (down, up):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(down, up, return_exceptions=True)
             with suppress(Exception):
                 await upstream.close()
 

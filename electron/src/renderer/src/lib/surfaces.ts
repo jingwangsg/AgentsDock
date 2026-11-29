@@ -19,14 +19,41 @@ export function surfaceSubline(surface: Surface, shellCwd?: string | null): stri
   }
 }
 
+function validWebURL(candidate: string): string | null {
+  try {
+    const parsed = new URL(candidate)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname ? candidate : null
+  } catch {
+    return null
+  }
+}
+
 /** Turns what was typed into the address bar into a page to load: a URL, a bare host, or a web search. */
 export function browserAddressURL(raw: string): string | null {
   const value = raw.trim()
   if (!value) return null
-  if (/^https?:\/\//i.test(value)) return value
-  if (/^(localhost|127\.0\.0\.1|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/\S*)?$/i.test(value)) return `http://${value}`
-  if (/^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/i.test(value)) return `https://${value}`
-  // Other schemes (file:, javascript:, …) are not web pages.
-  if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null
+  if (/^https?:\/\//i.test(value)) return validWebURL(value)
+  if (/^\[[0-9a-f:]+\](:\d+)?([/?#]\S*)?$/i.test(value)) {
+    const parsed = validWebURL(`http://${value}`)
+    if (parsed) return parsed
+  }
+  if (/^((?:[\w-]+\.)*localhost|127\.0\.0\.1|\d{1,3}(\.\d{1,3}){3})(:\d+)?([/?#]\S*)?$/i.test(value)) {
+    const parsed = validWebURL(`http://${value}`)
+    if (parsed) return parsed
+  }
+  if (/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]\S*)?$/i.test(value)) {
+    const parsed = validWebURL(`https://${value}`)
+    if (parsed) return parsed
+  }
+  const hostPort = /^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?):(\d+)([/?#]\S*)?$/i.exec(value)
+  if (hostPort) {
+    const port = Number(hostPort[2])
+    if (port >= 1 && port <= 65_535) {
+      const parsed = validWebURL(`http://${value}`)
+      if (parsed) return parsed
+    }
+  }
+  // Other schemes (file:, javascript:, …) are not web pages; queries with spaces search normally.
+  if (!/\s/.test(value) && /^[a-z][a-z0-9+.-]*:/i.test(value)) return null
   return `https://duckduckgo.com/?q=${encodeURIComponent(value)}`
 }

@@ -54,6 +54,7 @@
   "surface.browser.stop": "Stop loading",
   "surface.browser.openExternal": "Open in default browser",
   "surface.browser.loadFailed": "Could not load {url}: {reason}",
+  "surface.browser.crashed": "This page stopped unexpectedly ({reason}). Reload to try again.",
   "surface.browser.empty": "Enter an address above to open a page.",
   "sshTunnel.installDir": "Install directory on the host",
   "sshTunnel.installDirHint": "Use a persistent path on hosts whose home directory is wiped, e.g. a network filesystem. For oci@ and osmo@ hosts the hub can be configured to use the cluster's persistent home instead.",

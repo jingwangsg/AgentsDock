@@ -1,7 +1,7 @@
 // Localized display strings use semantic catalog keys.
 import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
-import { useEffect, useRef, useState, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent, type RefObject } from 'react'
 import * as ContextMenu from '@radix-ui/react-context-menu'
 import { CaseSensitive, ChevronDown, ChevronUp, ClipboardPaste, Copy, Eraser, Regex, Search, TextSelect, WholeWord, X } from 'lucide-react'
 import { Terminal, type IFunctionIdentifier, type IMarker, type ITerminalOptions, type ITheme } from '@xterm/xterm'
@@ -66,6 +66,8 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
   const attachRef = useRef(0)
   const activeRef = useRef(active)
   const surfaceRef = useRef(surface)
+  const openingFindRef = useRef(false)
+  const findInputRef = useRef<HTMLInputElement | null>(null)
   const [opened, setOpened] = useState(active)
   const [ready, setReady] = useState(false)
   // Bumped by "New shell": the terminal and its scrollback stay, only the connection restarts.
@@ -284,6 +286,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
     const fit = fitRef.current
     const host = hostRef.current
     if (!ready || !terminal || !fit || !host || !profileId) return
+    let cancelled = false
     const mine = (payload: { profileId?: string; profileGeneration?: number; sessionId: string }) =>
       payload.profileId === profileId && payload.profileGeneration === profileGeneration && payload.sessionId === surface.id
     const fitNow = () => fitIfLaidOut(host, fit)
@@ -320,7 +323,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
         fitNow()
         // The attach is passive and sends no size: a Mac left on the tab does not take the pty from the phone
         // after a network drop. The size in its URL applies once the user types here.
-        if (activeRef.current && !payload.resync) terminal.focus()
+        if (activeRef.current && !payload.resync && canFocusTerminal(host)) terminal.focus()
       }
     })
     const input = terminal.onData(data => window.agentsDock.terminal.write(profileId, profileGeneration, surface.id, data))
@@ -337,10 +340,12 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
       columns: terminal.cols,
       rows: terminal.rows
     }).catch(error => {
+      if (cancelled) return
       setConnection('error')
       setConnectionError(errorText(error))
     })
     return () => {
+      cancelled = true
       observer.disconnect()
       input.dispose()
       binary.dispose()
@@ -366,7 +371,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
       // The user showed the tab: this device takes the pty's size, even when the fit left it unchanged. Not with
       // the window in the background, as when the app starts or reloads on this tab.
       if (terminal && profileId && document.hasFocus()) window.agentsDock.terminal.resize(profileId, profileGeneration, surface.id, terminal.cols, terminal.rows)
-      terminal?.focus()
+      if (canFocusTerminal(hostRef.current)) terminal?.focus()
     })
     return () => {
       window.cancelAnimationFrame(frame)
@@ -426,7 +431,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
 
   const starting = connection === 'connecting' || connection === 'reconnecting'
   return <div ref={containerRef} className="terminal-surface">
-    <ContextMenu.Root onOpenChange={open => { if (open) setMenuHasSelection(Boolean(terminalRef.current?.hasSelection())) }}>
+    <ContextMenu.Root onOpenChange={open => { if (open) { openingFindRef.current = false; setMenuHasSelection(Boolean(terminalRef.current?.hasSelection())) } }}>
       <ContextMenu.Trigger asChild>
         <div
           ref={hostRef}
@@ -446,18 +451,32 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
         />
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
-        <ContextMenu.Content className="menu-content" onCloseAutoFocus={event => { event.preventDefault(); terminalRef.current?.focus() }}>
+        <ContextMenu.Content
+          className="menu-content"
+          onCloseAutoFocus={event => {
+            event.preventDefault()
+            if (openingFindRef.current) {
+              openingFindRef.current = false
+              // Radix MenuItem dispatches onSelect inside flushSync while its modal FocusScope
+              // is still trapping focusin, so focus the find input once the menu has closed.
+              findInputRef.current?.focus()
+              findInputRef.current?.select()
+              return
+            }
+            if (canFocusTerminal(hostRef.current)) terminalRef.current?.focus()
+          }}
+        >
           <ContextMenu.Item className="menu-item" disabled={!menuHasSelection} onSelect={() => runCommand('copy')}><Copy size={14} />{t('surface.terminal.copy')}</ContextMenu.Item>
           <ContextMenu.Item className="menu-item" onSelect={() => runCommand('paste')}><ClipboardPaste size={14} />{t('surface.terminal.paste')}</ContextMenu.Item>
           <ContextMenu.Item className="menu-item" onSelect={() => runCommand('select-all')}><TextSelect size={14} />{t('surface.terminal.selectAll')}</ContextMenu.Item>
           <ContextMenu.Separator className="menu-separator" />
           <ContextMenu.Item className="menu-item" onSelect={() => runCommand('clear')}><Eraser size={14} />{t('surface.terminal.clear')}</ContextMenu.Item>
-          <ContextMenu.Item className="menu-item" onSelect={() => setFindRequest(request => request + 1)}><Search size={14} />{t('surface.terminal.find')}</ContextMenu.Item>
+          <ContextMenu.Item className="menu-item" onSelect={() => { openingFindRef.current = true; setFindRequest(request => request + 1) }}><Search size={14} />{t('surface.terminal.find')}</ContextMenu.Item>
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>
     <div ref={bellRef} className="terminal-surface-bell" aria-hidden="true" />
-    {findRequest > 0 && searchRef.current && <TerminalFindBar search={searchRef.current} focusRequest={findRequest} onClose={closeFind} />}
+    {findRequest > 0 && searchRef.current && <TerminalFindBar search={searchRef.current} focusRequest={findRequest} inputRef={findInputRef} onClose={closeFind} />}
     {connection !== 'connected' && <div className="terminal-surface-notice" role="status">
       <span>{starting ? t('surface.terminal.connecting') : connectionError ?? t('surface.terminal.exited')}</span>
       {!starting && <button type="button" className="quiet-button" onClick={() => setShellRun(run => run + 1)}>
@@ -467,14 +486,13 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
   </div>
 }
 
-function TerminalFindBar({ search, focusRequest, onClose }: { search: SearchAddon; focusRequest: number; onClose: () => void }) {
+function TerminalFindBar({ search, focusRequest, inputRef, onClose }: { search: SearchAddon; focusRequest: number; inputRef: RefObject<HTMLInputElement | null>; onClose: () => void }) {
   useLocale()
   const [query, setQuery] = useState('')
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [regex, setRegex] = useState(false)
   const [wholeWord, setWholeWord] = useState(false)
   const [results, setResults] = useState<{ index: number; count: number } | null>(null)
-  const inputRef = useRef<HTMLInputElement | null>(null)
 
   const find = (direction: 1 | -1, incremental = false) => {
     if (!query) return
@@ -600,3 +618,19 @@ function terminalTheme(): ITheme {
 }
 
 function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error) }
+
+function canFocusTerminal(host: HTMLElement | null): boolean {
+  if (document.querySelector('[aria-modal="true"]')) return false
+  const activeElement = document.activeElement
+  if (!activeElement || activeElement === document.body || activeElement === document.documentElement) return true
+  if (host && host.contains(activeElement)) return true
+  if (
+    activeElement instanceof HTMLInputElement ||
+    activeElement instanceof HTMLTextAreaElement ||
+    activeElement instanceof HTMLSelectElement ||
+    (activeElement instanceof HTMLElement && activeElement.isContentEditable)
+  ) {
+    return false
+  }
+  return true
+}

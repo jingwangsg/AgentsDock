@@ -25,6 +25,9 @@ final class LoopbackSocksProxy: NSObject, URLSessionWebSocketDelegate {
   var route: TunnelRoute?
   private var listener: NWListener?
   private var waiting: [(UInt16?) -> Void] = [] // start() callers while the listener binds
+  private var cancellingListeners = 0
+  private var deferredStartPort: UInt16?
+  private var closeCompletions: [() -> Void] = []
   private var closed = false
   private var bridges: [Int: TunnelBridge] = [:] // by URLSessionTask.taskIdentifier
   private var pending: [ObjectIdentifier: NWConnection] = [:] // accepted, CONNECT not read yet
@@ -50,51 +53,104 @@ final class LoopbackSocksProxy: NSObject, URLSessionWebSocketDelegate {
       if let listener, listener.state == .ready { ready(listener.port?.rawValue); return }
       waiting.append(ready)
       if listener != nil { return }
-      let parameters = NWParameters.tcp
-      parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
-      // Rebinding the port this listener had needs it while that port's closed connections wait out
-      // TIME_WAIT. A port another live listener holds still fails (EADDRINUSE, measured).
-      parameters.allowLocalEndpointReuse = true
-      guard let next = try? NWListener(using: parameters) else { report(nil); return }
-      listener = next
-      next.stateUpdateHandler = { [weak self] state in
-        guard let self, self.listener === next else { return }
-        switch state {
-        case .ready:
-          self.report(next.port?.rawValue)
-        case .failed:
-          next.cancel()
-          self.listener = nil
-          self.report(nil)
-        default: break
-        }
+      if cancellingListeners > 0 {
+        deferredStartPort = port
+        return
       }
-      next.newConnectionHandler = { [weak self] client in self?.accept(client) }
-      next.start(queue: queue)
+      bindOnQueue(port: port)
     }
+  }
+
+  private func bindOnQueue(port: UInt16) {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+    // Rebinding the port this listener had needs it while that port's closed connections wait out
+    // TIME_WAIT. A port another live listener holds still fails (EADDRINUSE, measured).
+    parameters.allowLocalEndpointReuse = true
+    guard let next = try? NWListener(using: parameters) else { report(nil); return }
+    listener = next
+    next.stateUpdateHandler = { [weak self] state in
+      guard let self, self.listener === next else { return }
+      switch state {
+      case .ready:
+        self.report(next.port?.rawValue)
+      case .failed:
+        self.cancelListenerOnQueue()
+        self.report(nil)
+      default: break
+      }
+    }
+    next.newConnectionHandler = { [weak self] client in self?.accept(client) }
+    next.start(queue: queue)
+  }
+
+  private func cancelListenerOnQueue() {
+    guard let active = listener else { return }
+    listener = nil
+    cancellingListeners += 1
+    var settled = false
+    let finishCancel: () -> Void = { [self] in
+      guard !settled else { return }
+      settled = true
+      active.stateUpdateHandler = nil
+      cancellingListeners -= 1
+      guard cancellingListeners == 0 else { return }
+      if closed {
+        flushCloseCompletions()
+      } else if let port = deferredStartPort {
+        deferredStartPort = nil
+        bindOnQueue(port: port)
+      }
+    }
+    // Keep `self` alive until `.cancelled` fires (or the 2 s fallback elapses) so a replaced proxy
+    // still delivers its close completion and never stalls deferred start() callers.
+    let fallback = DispatchWorkItem(block: finishCancel)
+    queue.asyncAfter(deadline: .now() + 2, execute: fallback)
+    active.stateUpdateHandler = { state in
+      guard case .cancelled = state else { return }
+      fallback.cancel()
+      finishCancel()
+    }
+    active.cancel()
+  }
+
+  private func stopOnQueue() {
+    deferredStartPort = nil
+    cancelListenerOnQueue()
+    for client in pending.values { client.cancel() }
+    pending.removeAll()
+    // A destination such as Ray's dashboard never ends an idle tunnel itself, and the server
+    // counts each open tunnel against the tab's limit.
+    for bridge in bridges.values { bridge.finish() }
+    bridges.removeAll()
+  }
+
+  private func flushCloseCompletions() {
+    guard closed, cancellingListeners == 0, !closeCompletions.isEmpty else { return }
+    let callbacks = closeCompletions
+    closeCompletions = []
+    for callback in callbacks { callback() }
   }
 
   /// Stops listening and ends every open connection and its tunnel.
   func stop() {
     queue.async { [self] in
-      listener?.cancel()
-      listener = nil
-      for client in pending.values { client.cancel() }
-      pending.removeAll()
-      // A destination such as Ray's dashboard never ends an idle tunnel itself, and the server
-      // counts each open tunnel against the tab's limit.
-      for bridge in bridges.values { bridge.finish() }
-      bridges.removeAll()
+      stopOnQueue()
     }
   }
 
   /// stop() for good: the URLSession holds this proxy as its delegate until it is invalidated.
-  func close() {
-    stop()
+  /// `completion` runs once the listening socket has cancelled and released its port.
+  func close(completion: (() -> Void)? = nil) {
     queue.async { [self] in
-      closed = true
-      report(nil)
-      session.invalidateAndCancel()
+      if let completion { closeCompletions.append(completion) }
+      if !closed {
+        stopOnQueue()
+        closed = true
+        report(nil)
+        session.invalidateAndCancel()
+      }
+      flushCloseCompletions()
     }
   }
 
@@ -238,6 +294,7 @@ struct ConnectRequest {
 /// SOCKS5 only, so unlike the Android listener this one has no SOCKS4.
 func readConnectRequest(_ client: NWConnection, _ done: @escaping (ConnectRequest?) -> Void) {
   func read(_ count: Int, _ next: @escaping ([UInt8]) -> Void) {
+    if count == 0 { next([]); return }
     client.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, _ in
       guard let data, data.count == count else { done(nil); return }
       next([UInt8](data))
@@ -255,7 +312,24 @@ func readConnectRequest(_ client: NWConnection, _ done: @escaping (ConnectReques
         func finish(_ host: String) { read(2) { port in done(ConnectRequest(host: host, port: UInt16(port[0]) << 8 | UInt16(port[1]))) } }
         switch header[3] {
         case 1: read(4) { finish(IPv4Address(Data($0))!.debugDescription) }
-        case 3: read(1) { length in read(Int(length[0])) { finish(String(decoding: $0, as: UTF8.self)) } }
+        case 3:
+          read(1) { length in
+            read(Int(length[0])) { domain in
+              read(2) { port in
+                guard !domain.isEmpty else {
+                  // SOCKS5 failure 0x01: general SOCKS server failure (empty domain name).
+                  client.send(
+                    content: Data([5, 1, 0, 1, 0, 0, 0, 0, 0, 0]),
+                    contentContext: .finalMessage,
+                    isComplete: true,
+                    completion: .contentProcessed { _ in done(nil) }
+                  )
+                  return
+                }
+                done(ConnectRequest(host: String(decoding: domain, as: UTF8.self), port: UInt16(port[0]) << 8 | UInt16(port[1])))
+              }
+            }
+          }
         case 4: read(16) { finish(IPv6Address(Data($0))!.debugDescription) }
         default: done(nil)
         }

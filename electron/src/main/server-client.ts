@@ -2250,6 +2250,7 @@ export class AgentServerClient {
     // Input typed while no socket is ready, carried across reconnects; so is a resize (the user showed the tab).
     const pendingInput: Uint8Array<ArrayBuffer>[] = []
     let pendingInputBytes = 0
+    let pendingInputOverflowed = false
     let pendingResize = false
     const acknowledge = (socket: WebSocket): void => {
       clearTimeout(acknowledgeLater)
@@ -2309,6 +2310,7 @@ export class AgentServerClient {
               replayPending = replayBytes === null || replayBytes > 0
               for (const frame of pendingInput.splice(0)) socket.send(frame)
               pendingInputBytes = 0
+              pendingInputOverflowed = false
               if (pendingResize) socket.send(JSON.stringify({ type: 'resize', columns, rows }))
               pendingResize = false
               onState({ sessionId, state: 'connected', name, ...(replayBytes === null ? {} : { replayBytes }) })
@@ -2391,7 +2393,10 @@ export class AgentServerClient {
         for (let start = 0; start < bytes.byteLength; start += TERMINAL_INPUT_FRAME_BYTES) {
           const frame = bytes.subarray(start, start + TERMINAL_INPUT_FRAME_BYTES)
           if (open) link.socket!.send(frame)
-          else if (pendingInputBytes + frame.byteLength <= TERMINAL_PENDING_INPUT_BYTES) {
+          else if (pendingInputOverflowed || pendingInputBytes + frame.byteLength > TERMINAL_PENDING_INPUT_BYTES) {
+            pendingInputOverflowed = true
+            break
+          } else {
             pendingInput.push(frame)
             pendingInputBytes += frame.byteLength
           }

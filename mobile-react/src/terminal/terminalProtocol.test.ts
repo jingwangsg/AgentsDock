@@ -248,3 +248,22 @@ test('a batch short of 16 KiB is acknowledged within 200 ms of its first byte, e
     mock.timers.reset()
   }
 })
+
+test('trailingSequencesStart scans large buffers', () => {
+  const prefix = 'x'.repeat(500_000)
+  const suffix = '\x1b[?u\x1b]11;?\x1b\\\x1b[0c'
+  assert.equal(trailingSequencesStart(`${prefix}${suffix}`), prefix.length)
+})
+
+test('pending input drops all subsequent bytes once the 1 MiB cap overflows instead of splicing a tail', () => {
+  const { link, socket } = connect(true)
+  link.write('a'.repeat(1000 * 1024))
+  link.write('b'.repeat(40 * 1024))
+  link.write('TAIL')
+  socket().open()
+  socket().text(JSON.stringify({ type: 'ready', replay_bytes: 0 }))
+  const flushed = Buffer.concat(socket().sent.map(frame => Buffer.from(frame as Uint8Array))).toString()
+  assert.equal(flushed.length, 1000 * 1024)
+  assert.equal(flushed.endsWith('TAIL'), false)
+  link.close()
+})

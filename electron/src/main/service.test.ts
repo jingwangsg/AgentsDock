@@ -45,8 +45,16 @@ import type {
 import { DEFAULT_SERVER_URL } from '../shared/server-url'
 
 const electronHarness = vi.hoisted(() => ({
+  userDataDir: '/tmp',
   browserPartitions: [] as string[],
-  browserSession: { setProxy: vi.fn(async () => {}), closeAllConnections: vi.fn(async () => {}) },
+  browserSession: {
+    setProxy: vi.fn(async () => {}),
+    closeAllConnections: vi.fn(async () => {}),
+    setPermissionCheckHandler: vi.fn(),
+    setPermissionRequestHandler: vi.fn(),
+    clearStorageData: vi.fn(async () => {}),
+    clearCache: vi.fn(async () => {})
+  },
   notificationSupported: false,
   showOpenDialog: vi.fn(),
   showSaveDialog: vi.fn(),
@@ -61,7 +69,7 @@ const electronHarness = vi.hoisted(() => ({
 }))
 
 vi.mock('electron', () => ({
-  app: { getPath: () => '/tmp' },
+  app: { getPath: () => electronHarness.userDataDir },
   session: { fromPartition: (partition: string) => {
     electronHarness.browserPartitions.push(partition)
     return electronHarness.browserSession
@@ -151,7 +159,14 @@ describe('browser routing ownership', () => {
     ['from this Mac when it takes none', false, []]
   ])('dials a tab\'s connection to another host %s', async (_label, available, tunnels) => {
     const a = Object.assign(fakeClient({
-      health: async () => ({ ok: true, server_identity: 'server-a', capabilities: { browser_tunnel_hosts_v1: { available } } })
+      health: async () => ({
+        ok: true,
+        server_identity: 'server-a',
+        capabilities: {
+          port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
+          browser_tunnel_hosts_v1: { available }
+        }
+      })
     }), { surfaces: vi.fn(async () => [{ id: 'browser_test', kind: 'browser' }]) })
     const { service } = createProfileService({ 'http://a.test:7850': [a] })
     await service.prepareBrowser('browser_test')
@@ -187,6 +202,207 @@ describe('browser routing ownership', () => {
     surfaces.resolve([{ id: 'browser_test', kind: 'browser' }])
     await rejected
     expect(electronHarness.browserPartitions).toHaveLength(count)
+  })
+
+  it('does not let an older in-flight listSurfaces prune a newer browser proxy prepared meanwhile', async () => {
+    const staleList = deferred<Array<{ id: string; kind: 'browser' }>>()
+    let call = 0
+    const a = Object.assign(fakeClient({
+      health: async () => ({ ok: true, server_identity: 'server-a' })
+    }), {
+      surfaces: vi.fn(() => {
+        call += 1
+        return call === 1 ? staleList.promise : Promise.resolve([{ id: 'browser_new', kind: 'browser' }])
+      })
+    })
+    const { service } = createProfileService({ 'http://a.test:7850': [a] })
+    const listing = service.listSurfaces()
+    await settleBackgroundWork()
+    const firstPartition = await service.prepareBrowser('browser_new')
+    staleList.resolve([])
+    await listing
+    // The newer proxy must still be active and reused without re-fetching surfaces.
+    expect(await service.prepareBrowser('browser_new')).toBe(firstPartition)
+    expect(a.surfaces).toHaveBeenCalledTimes(2)
+  })
+
+  it('preserves browser proxy connections across transient health failures and recovers after explicit unavailability or capability drops', async () => {
+    let healthResult: () => Promise<Health> = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    const openedSockets: Array<{ close: ReturnType<typeof vi.fn> }> = []
+    const a = Object.assign(fakeClient({
+      health: () => healthResult(),
+      portTunnelSocket: () => {
+        const close = vi.fn()
+        const ws = Object.assign(new EventTarget(), {
+          readyState: 1,
+          protocol: 'agentsdock-port-tunnel-v1',
+          binaryType: 'arraybuffer',
+          bufferedAmount: 0,
+          send: vi.fn(),
+          close
+        })
+        openedSockets.push({ close })
+        queueMicrotask(() => ws.dispatchEvent(new Event('open')))
+        return ws as unknown as WebSocket
+      }
+    }), { surfaces: vi.fn(async () => [{ id: 'browser_recover', kind: 'browser' }]) })
+    const { service } = createProfileService({ 'http://a.test:7850': [a] })
+    await service.prepareBrowser('browser_recover')
+    const [{ proxyRules }] = electronHarness.browserSession.setProxy.mock.calls.at(-1) as unknown as [{ proxyRules: string }]
+    const proxyPort = Number(new URL(proxyRules).port)
+
+    const openSocksLoopback = async (): Promise<{ ok: boolean; socket: ReturnType<typeof createConnection>; closed: Promise<void> }> => {
+      const socket = createConnection(proxyPort, '127.0.0.1')
+      cleanup.push(() => socket.destroy())
+      const closed = once(socket, 'close').then(() => undefined)
+      await once(socket, 'connect')
+      const greeted = once(socket, 'data')
+      socket.write(Buffer.from([5, 1, 0]))
+      await greeted
+      const outcome = Promise.race([
+        once(socket, 'data').then(() => true),
+        closed.then(() => false)
+      ])
+      socket.write(Buffer.from([5, 1, 0, 1, 127, 0, 0, 1, 0x1f, 0x90]))
+      const ok = await outcome
+      return { ok, socket, closed }
+    }
+
+    const socksDialLoopback = async (): Promise<boolean> => {
+      const attempt = await openSocksLoopback()
+      attempt.socket.destroy()
+      return attempt.ok
+    }
+
+    // Open a live browser connection and trigger transient health failures (network error, timeout, 5xx).
+    const active = await openSocksLoopback()
+    expect(active.ok).toBe(true)
+    const activeUpstream = openedSockets.at(-1)!
+
+    for (const transientError of [
+      new TypeError('fetch failed'),
+      Object.assign(new Error('timed out'), { name: 'TimeoutError' }),
+      new ServerError(503, 'Service Unavailable')
+    ]) {
+      healthResult = async () => { throw transientError }
+      await service.refreshServer('a', 1)
+      expect(active.socket.destroyed).toBe(false)
+      expect(activeUpstream.close).not.toHaveBeenCalled()
+      a.portTunnelSocket.mockClear()
+      expect(await socksDialLoopback()).toBe(true)
+      expect(a.portTunnelSocket).toHaveBeenCalledWith('browser_recover', 8080, undefined)
+    }
+
+    // Explicit server-unavailable response (ok !== true) closes active connections and refuses new tunnels.
+    healthResult = async () => ({
+      ok: false,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    await service.refreshServer('a', 1)
+    await active.closed
+    expect(activeUpstream.close).toHaveBeenCalled()
+    a.portTunnelSocket.mockClear()
+    expect(await socksDialLoopback()).toBe(false)
+    expect(a.portTunnelSocket).not.toHaveBeenCalled()
+
+    // Health recovers: existing proxy port immediately dials tunnels again.
+    healthResult = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    await service.refreshServer('a', 1)
+    const recovered = await openSocksLoopback()
+    expect(recovered.ok).toBe(true)
+    const recoveredUpstream = openedSockets.at(-1)!
+
+    // Drop port forwarding capability: active connections close and new tunnels are refused.
+    healthResult = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: false, version: 1, required: false, message: '', action: null },
+        browser_tunnel_hosts_v1: { available: false }
+      }
+    })
+    await service.refreshServer('a', 1)
+    await recovered.closed
+    expect(recoveredUpstream.close).toHaveBeenCalled()
+    a.portTunnelSocket.mockClear()
+    expect(await socksDialLoopback()).toBe(false)
+    expect(a.portTunnelSocket).not.toHaveBeenCalled()
+
+    // Capability recovers: existing proxy port immediately dials tunnels again.
+    healthResult = async () => ({
+      ok: true,
+      server_identity: 'server-a',
+      capabilities: {
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
+        browser_tunnel_hosts_v1: { available: true }
+      }
+    })
+    await service.refreshServer('a', 1)
+    expect(await socksDialLoopback()).toBe(true)
+    expect(a.portTunnelSocket).toHaveBeenCalledWith('browser_recover', 8080, undefined)
+  })
+
+  it('removes unopened leftover partition directories on disk without allocating Electron sessions', async () => {
+    const tempUserData = mkdtempSync(join(tmpdir(), 'agentsdock-partitions-'))
+    const previousUserData = electronHarness.userDataDir
+    electronHarness.userDataDir = tempUserData
+    cleanup.push(() => {
+      electronHarness.userDataDir = previousUserData
+      rmSync(tempUserData, { recursive: true, force: true })
+    })
+    const a = Object.assign(fakeClient({
+      health: async () => ({
+        ok: true,
+        server_identity: 'server-a',
+        capabilities: { port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null } }
+      })
+    }), {
+      surfaces: vi.fn(async () => [{ id: 'browser_open', kind: 'browser' }]),
+      deleteSurface: vi.fn(async () => ({ deleted: true }))
+    })
+    const { service } = createProfileService({ 'http://a.test:7850': [a], 'http://b.test:7850': [fakeClient()] })
+    const openPartition = await service.prepareBrowser('browser_open')
+    const partitionsDir = join(tempUserData, 'Partitions')
+    mkdirSync(partitionsDir, { recursive: true })
+    const openDir = join(partitionsDir, openPartition.slice('persist:'.length))
+    const leftoverDir = join(partitionsDir, openPartition.slice('persist:'.length).replace('browser_open', 'browser_unopened'))
+    mkdirSync(openDir, { recursive: true })
+    mkdirSync(leftoverDir, { recursive: true })
+
+    // Deleting an unopened browser tab removes its on-disk folder without calling session.fromPartition.
+    electronHarness.browserPartitions.length = 0
+    await service.removeSurface('browser_unopened')
+    expect(existsSync(leftoverDir)).toBe(false)
+    expect(electronHarness.browserPartitions).toEqual([])
+
+    // Removing the profile sweeps another unopened leftover folder without allocating a Chromium Session,
+    // while still clearing the session for the partition that was actually opened.
+    const sweptLeftoverDir = join(partitionsDir, openPartition.slice('persist:'.length).replace('browser_open', 'browser_stale'))
+    mkdirSync(sweptLeftoverDir, { recursive: true })
+    await service.switchServer('b')
+    electronHarness.browserPartitions.length = 0
+    await service.removeServer('a')
+    expect(existsSync(sweptLeftoverDir)).toBe(false)
+    expect(existsSync(openDir)).toBe(false)
+    expect(electronHarness.browserPartitions).toEqual([openPartition])
   })
 })
 
@@ -10262,6 +10478,44 @@ describe('server profile lifecycle', () => {
 
     expect(connections[0].close).toHaveBeenCalledOnce()
     expect(connections[1].close).not.toHaveBeenCalled()
+  })
+
+  it('buffers terminal writes and resize while connectTerminal awaits scope validation and disconnects on renderer reload or crash', async () => {
+    const health = deferred<Health>()
+    const connection = { write: vi.fn(), resize: vi.fn(), scroll: vi.fn(), close: vi.fn() }
+    const a = fakeClient({
+      health: () => health.promise,
+      terminal: () => connection
+    })
+    const { service, settings } = createProfileService({
+      'http://a.test:7850': [a],
+      'http://b.test:7850': [fakeClient()]
+    })
+    settings.setProfileServerIdentity('a', 'server-a')
+    const bootstrap = await service.bootstrap()
+    const wcHandlers = new Map<string, () => void>()
+    const winHandlers = new Map<string, () => void>()
+    service.addWindow({
+      isDestroyed: () => false,
+      on: (event: string, fn: () => void) => { winHandlers.set(event, fn) },
+      webContents: { id: 88, on: (event: string, fn: () => void) => { wcHandlers.set(event, fn) }, send: vi.fn() }
+    } as never)
+
+    const connecting = service.connectTerminal('a', bootstrap.profileGeneration, 'term_buf', { columns: 80, rows: 24 })
+    service.writeTerminal('a', bootstrap.profileGeneration, 'term_buf', 'ls -la\r')
+    service.resizeTerminal('a', bootstrap.profileGeneration, 'term_buf', 132, 40)
+    health.resolve({ ok: true, server_identity: 'server-a' } as Health)
+    await connecting
+
+    expect(connection.write).toHaveBeenCalledWith('ls -la\r')
+    expect(connection.resize).toHaveBeenCalledWith(132, 40)
+
+    wcHandlers.get('did-navigate')?.()
+    expect(connection.close).toHaveBeenCalledTimes(1)
+
+    await service.connectTerminal('a', bootstrap.profileGeneration, 'term_buf', { columns: 80, rows: 24 })
+    wcHandlers.get('render-process-gone')?.()
+    expect(connection.close).toHaveBeenCalledTimes(2)
   })
 
   it('marks the terminal data that carries a replay', async () => {

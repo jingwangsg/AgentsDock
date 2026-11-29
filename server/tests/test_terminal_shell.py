@@ -236,31 +236,33 @@ class TerminalShellInitializationTests(unittest.TestCase):
             "SHELL=/bin/bash PATH=/home/user/.local/bin:/usr/bin:/bin "
             "exec /bin/bash -l",
         )
-        self.assertIn(["set-environment", "-t", session_name, "SHELL", "/bin/bash"], commands)
+        exact_session = agent_server.tmux_exact_session(session_name)
+        exact_target = agent_server.tmux_exact_target(session_name)
+        self.assertIn(["set-environment", "-t", exact_session, "SHELL", "/bin/bash"], commands)
         self.assertIn(
             [
                 "set-environment",
                 "-t",
-                session_name,
+                exact_session,
                 "PATH",
                 "/home/user/.local/bin:/usr/bin:/bin",
             ],
             commands,
         )
         core_commands = {
-            "SHELL": ["set-environment", "-t", session_name, "SHELL", "/bin/bash"],
+            "SHELL": ["set-environment", "-t", exact_session, "SHELL", "/bin/bash"],
             "PATH": [
                 "set-environment",
                 "-t",
-                session_name,
+                exact_session,
                 "PATH",
                 "/home/user/.local/bin:/usr/bin:/bin",
             ],
-            "default-shell": ["set-option", "-t", session_name, "default-shell", "/bin/bash"],
+            "default-shell": ["set-option", "-t", exact_target, "default-shell", "/bin/bash"],
             "default-command": [
                 "set-option",
                 "-t",
-                session_name,
+                exact_target,
                 "default-command",
                 "exec /bin/bash -l",
             ],
@@ -269,12 +271,12 @@ class TerminalShellInitializationTests(unittest.TestCase):
         for command in core_commands.values():
             self.assertTrue(checks_by_command[tuple(command)])
         self.assertFalse(any("-g" in args for args in commands))
-        self.assertIn(["set-option", "-t", session_name, "default-shell", "/bin/bash"], commands)
+        self.assertIn(["set-option", "-t", exact_target, "default-shell", "/bin/bash"], commands)
         self.assertIn(
             [
                 "set-option",
                 "-t",
-                session_name,
+                exact_target,
                 "default-command",
                 "exec /bin/bash -l",
             ],
@@ -395,12 +397,12 @@ class TerminalHistoryScrollingTests(unittest.TestCase):
 
     def test_upward_scroll_enters_copy_mode_without_top_row_indicator(self) -> None:
         result, calls = self.run_scroll(-6, initially_in_mode=False)
-        name = agent_server.terminal_session_name(self.session_id)
+        target = agent_server.tmux_exact_target(agent_server.terminal_session_name(self.session_id))
 
         self.assertTrue(result)
-        self.assertIn(["copy-mode", "-eH", "-t", name], calls)
-        self.assertNotIn(["copy-mode", "-e", "-t", name], calls)
-        self.assertIn(["send-keys", "-X", "-N", "6", "-t", name, "scroll-up"], calls)
+        self.assertIn(["copy-mode", "-eH", "-t", target], calls)
+        self.assertNotIn(["copy-mode", "-e", "-t", target], calls)
+        self.assertIn(["send-keys", "-X", "-N", "6", "-t", target, "scroll-up"], calls)
 
     def test_upward_scroll_falls_back_for_tmux_without_hidden_indicator_support(self) -> None:
         result, calls = self.run_scroll(
@@ -408,12 +410,12 @@ class TerminalHistoryScrollingTests(unittest.TestCase):
             initially_in_mode=False,
             hidden_entry_returncode=1,
         )
-        name = agent_server.terminal_session_name(self.session_id)
+        target = agent_server.tmux_exact_target(agent_server.terminal_session_name(self.session_id))
 
         self.assertTrue(result)
-        self.assertIn(["copy-mode", "-eH", "-t", name], calls)
-        self.assertIn(["copy-mode", "-e", "-t", name], calls)
-        self.assertIn(["send-keys", "-X", "-N", "6", "-t", name, "scroll-up"], calls)
+        self.assertIn(["copy-mode", "-eH", "-t", target], calls)
+        self.assertIn(["copy-mode", "-e", "-t", target], calls)
+        self.assertIn(["send-keys", "-X", "-N", "6", "-t", target, "scroll-up"], calls)
 
     def test_upward_scroll_reuses_existing_copy_mode(self) -> None:
         result, calls = self.run_scroll(-3, initially_in_mode=True)
@@ -444,6 +446,137 @@ class TerminalHistoryScrollingTests(unittest.TestCase):
         self.assertTrue(any(args[-1] == "scroll-down" for args in user_mode_calls))
         self.assertFalse(inactive_result)
         self.assertFalse(any(args[-1] == "scroll-down" for args in inactive_calls))
+
+
+class TerminalCommandRegressionTests(unittest.TestCase):
+    def test_send_terminal_input_inserts_option_terminator_for_dash_prefixed_values(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_tmux(args: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with patch.object(agent_server, "require_existing_terminal_session", return_value="zd_chat"), \
+             patch.object(agent_server, "run_tmux", side_effect=fake_tmux), \
+             patch.object(agent_server, "terminal_snapshot", return_value={"exists": True}):
+            agent_server.send_terminal_input("chat", text="-v", enter=True, key="-X")
+
+        target = agent_server.tmux_exact_target("zd_chat")
+        self.assertIn(["send-keys", "-t", target, "--", "-X"], calls)
+        self.assertIn(["send-keys", "-t", target, "-l", "--", "-v"], calls)
+        self.assertIn(["send-keys", "-t", target, "Enter"], calls)
+
+    def test_kill_window_without_target_kills_active_window_and_validates_bounds(self) -> None:
+        calls: list[list[str]] = []
+        windows_two = {
+            "windows": [
+                {"id": "@1", "index": 0, "name": "zsh", "active": False, "panes": 1},
+                {"id": "@2", "index": 2, "name": "vim", "active": True, "panes": 1},
+            ],
+        }
+        windows_one = {
+            "windows": [
+                {"id": "@1", "index": 0, "name": "zsh", "active": True, "panes": 1},
+            ],
+        }
+
+        def fake_tmux(args: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout="/tmp\n", stderr="")
+
+        with patch.dict(agent_server.STORE.sessions, {"chat": {"id": "chat", "cwd": "/tmp"}}), \
+             patch.dict(agent_server.TMUX_PROBE_CACHE, {"supports_exact_target": True}), \
+             patch.object(agent_server, "require_existing_terminal_session", return_value="zd_chat"), \
+             patch.object(agent_server, "run_tmux", side_effect=fake_tmux), \
+             patch.object(agent_server, "terminal_windows_snapshot", return_value=windows_two):
+            agent_server.terminal_action("chat", "kill-window", None)
+        self.assertIn(["kill-window", "-t", "=zd_chat:2"], calls)
+
+        with patch.dict(agent_server.STORE.sessions, {"chat": {"id": "chat", "cwd": "/tmp"}}), \
+             patch.object(agent_server, "require_existing_terminal_session", return_value="zd_chat"), \
+             patch.object(agent_server, "run_tmux", side_effect=fake_tmux), \
+             patch.object(agent_server, "terminal_windows_snapshot", return_value=windows_one):
+            with self.assertRaises(agent_server.HTTPException) as conflict:
+                agent_server.terminal_action("chat", "kill-window", "")
+            self.assertEqual(conflict.exception.status_code, 409)
+
+        with patch.dict(agent_server.STORE.sessions, {"chat": {"id": "chat", "cwd": "/tmp"}}), \
+             patch.object(agent_server, "require_existing_terminal_session", return_value="zd_chat"), \
+             patch.object(agent_server, "run_tmux", side_effect=fake_tmux), \
+             patch.object(agent_server, "terminal_windows_snapshot", return_value=windows_two):
+            with self.assertRaises(agent_server.HTTPException) as bad:
+                agent_server.terminal_action("chat", "kill-window", "not-a-number")
+            self.assertEqual(bad.exception.status_code, 400)
+
+    def test_tmux_panes_snapshot_returns_empty_when_no_tmux_socket_exists(self) -> None:
+        missing = subprocess.CompletedProcess(
+            ["list-panes"],
+            1,
+            stdout="",
+            stderr="error connecting to /tmp/tmux-1000/default (No such file or directory)\n",
+        )
+        with patch.dict(agent_server.STORE.sessions, {"chat": {"id": "chat", "cwd": "/tmp"}}), \
+             patch.object(agent_server.shutil, "which", return_value="/usr/bin/tmux"), \
+             patch.object(agent_server, "run_tmux", return_value=missing):
+            result = agent_server.tmux_panes_snapshot("chat")
+        self.assertEqual(result["panes"], [])
+
+    def test_run_tmux_uses_utf8_replace_encoding(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_run(_cmd, **kwargs):
+            captured.update(kwargs)
+            return subprocess.CompletedProcess(_cmd, 0, stdout="", stderr="")
+
+        with patch.object(agent_server, "tmux_bin", return_value="tmux"), \
+             patch.object(agent_server.subprocess, "run", side_effect=fake_run):
+            agent_server.run_tmux(["list-sessions"], check=False)
+
+        self.assertEqual(captured.get("encoding"), "utf-8")
+        self.assertEqual(captured.get("errors"), "replace")
+
+    def test_tmux_exact_target_helpers_gate_on_tmux_version(self) -> None:
+        self.assertEqual(agent_server.parse_tmux_version("tmux 3.4"), (3, 4))
+        self.assertEqual(agent_server.parse_tmux_version("tmux 2.1a"), (2, 1))
+        self.assertEqual(agent_server.parse_tmux_version("tmux 1.9a"), (1, 9))
+        self.assertEqual(agent_server.parse_tmux_version("tmux next-3.5"), (3, 5))
+        self.assertIsNone(agent_server.parse_tmux_version("unknown"))
+
+        with patch.dict(agent_server.TMUX_PROBE_CACHE, {"supports_exact_target": True}):
+            self.assertEqual(agent_server.tmux_exact_session("zd_foo"), "=zd_foo")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo"), "=zd_foo:")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo", 2), "=zd_foo:2")
+
+        with patch.dict(agent_server.TMUX_PROBE_CACHE, {"supports_exact_target": False}):
+            self.assertEqual(agent_server.tmux_exact_session("zd_foo"), "zd_foo")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo"), "zd_foo")
+            self.assertEqual(agent_server.tmux_exact_target("zd_foo", 2), "zd_foo:2")
+
+        # Verify working_tmux_bin fails closed to plain targets on < 2.1, unreadable versions, or probe errors.
+        saved_cache = dict(agent_server.TMUX_PROBE_CACHE)
+        try:
+            for stdout, expected_exact in [
+                ("tmux 3.4\n", True),
+                ("tmux 2.1a\n", True),
+                ("tmux 2.0\n", False),
+                ("unknown\n", False),
+            ]:
+                with patch.object(agent_server.shutil, "which", return_value="/usr/bin/tmux"), \
+                     patch.object(
+                         agent_server.subprocess,
+                         "run",
+                         return_value=subprocess.CompletedProcess(["/usr/bin/tmux", "-V"], 0, stdout=stdout, stderr=""),
+                     ):
+                    self.assertEqual(agent_server.working_tmux_bin(use_cache=False), "/usr/bin/tmux")
+                    self.assertEqual(agent_server.TMUX_PROBE_CACHE["supports_exact_target"], expected_exact)
+
+            with patch.object(agent_server.shutil, "which", return_value="/usr/bin/tmux"), \
+                 patch.object(agent_server.subprocess, "run", side_effect=OSError("exec failed")):
+                self.assertIsNone(agent_server.working_tmux_bin(use_cache=False))
+                self.assertFalse(agent_server.TMUX_PROBE_CACHE["supports_exact_target"])
+        finally:
+            agent_server.TMUX_PROBE_CACHE.clear()
+            agent_server.TMUX_PROBE_CACHE.update(saved_cache)
 
 
 if __name__ == "__main__":

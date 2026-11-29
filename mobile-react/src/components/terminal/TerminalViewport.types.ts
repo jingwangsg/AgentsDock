@@ -52,4 +52,5 @@ export type TerminalViewportProps = ViewProps & {
   screenReader?: boolean
   copyOnSelect?: boolean
   onPageEvent?: (event: TerminalPageEvent) => void
+  onRendererRestart?: () => void
 }

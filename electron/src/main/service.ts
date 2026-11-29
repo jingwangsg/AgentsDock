@@ -5,7 +5,7 @@ import { rememberedFolderOrder, sidebarFolders } from '../shared/folders'
 import { applyOpenCodeSessionEvent } from '../shared/opencode'
 import { applyGeminiGoalEvent } from '../shared/gemini-goal'
 import { chmodSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { open, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -183,6 +183,7 @@ import {
 import { PinSyncCoordinator, type PinSyncContext } from './pin-sync'
 import { PORT_TUNNEL_MAX_BRIDGES_PER_TUNNEL, PORT_TUNNEL_SSH_PORT, PortTunnelManager } from './port-tunnel-manager'
 import { BrowserProxy } from './browser-proxy'
+import { BROWSER_PARTITION_PREFIX, configureBrowserTabPermissions } from './webview-guards'
 import { FileUploadGrantRegistry } from './file-upload-grants'
 import { SettingsStore, type CheckedMirrorHub, type ServerProfileRuntimeState } from './settings'
 import { appLog } from './logger'
@@ -554,6 +555,15 @@ export class AppService {
   private historicalPages = new Map<string, TimelinePage>()
   private terminalConnections = new Map<string, TerminalConnection>()
   private terminalLeases = new Map<string, number>()
+  private pendingTerminalInputs = new Map<string, {
+    profileId: string
+    profileGeneration: number
+    lease: number
+    writes: string[]
+    pendingBytes: number
+    overflowed: boolean
+    resize?: { columns: number; rows: number }
+  }>()
   private readonly portTunnels: PortTunnelManager
   /**
    * Tunnels to remote sshds for Zed, apart from the chats' tunnels: Zed's connection must survive a
@@ -564,6 +574,8 @@ export class AppService {
   /** Per server, the chat a Zed tunnel's connections name and the client they use; replaced on every Open in Zed. */
   private readonly zedTunnelTargets = new Map<string, { sessionId: string; client: AgentServerClient }>()
   private readonly browserProxies = new Map<string, { proxy: BrowserProxy; ready: Promise<string> }>()
+  private browserProxySuspended = false
+  private readonly openedBrowserPartitions = new Set<string>()
   private readonly removeTeamHubProfile: (profileId: string) => Promise<void | { rollback(): void; cleanupWarning?: string }>
   private readonly fileUploadGrants: FileUploadGrantRegistry
   private readonly clipboardTempRoot: string
@@ -664,6 +676,12 @@ export class AppService {
       window.webContents.on('did-navigate', () => {
         this.rendererReadyWindows.delete(window)
         this.invalidateRendererFileGrants(rendererId, false)
+        this.disconnectAllTerminalsSafely()
+      })
+      window.webContents.on('render-process-gone', () => {
+        this.rendererReadyWindows.delete(window)
+        this.invalidateRendererFileGrants(rendererId, false)
+        this.disconnectAllTerminalsSafely()
       })
       window.webContents.on('destroyed', () => this.invalidateRendererFileGrants(rendererId, true))
     }
@@ -672,6 +690,7 @@ export class AppService {
       this.windows.delete(window)
       this.rendererReadyWindows.delete(window)
       this.invalidateRendererFileGrants(rendererId, true)
+      if (this.windows.size === 0) this.disconnectAllTerminalsSafely()
     })
   }
 
@@ -2436,6 +2455,7 @@ export class AppService {
       this.canvasCache.removeServerNamespaces(cacheNamespaces)
       this.settings.removeProfile(profileId)
       this.sideQuestions.cancelProfile(profileId)
+      await this.sweepProfileBrowserPartitions(profileId)
     } catch (error) { throw error }
     this.invalidateProfileHealthProbe(profileId)
     this.profileHealthAccessTokens.delete(profileId)
@@ -3055,12 +3075,21 @@ export class AppService {
   async listSurfaces(): Promise<Surface[]> {
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
+    // Snapshot existing browser proxies before the request so an older in-flight listSurfaces()
+    // cannot prune a newer tab created or prepared while this request was running.
+    const knownProxies = new Map(this.browserProxies)
     const surfaces = await scope.client.surfaces()
     this.assertCurrentScope(scope)
-    for (const [id, { proxy }] of this.browserProxies) {
+    const prunedPartitions: string[] = []
+    for (const [id, entry] of knownProxies) {
+      if (this.browserProxies.get(id) !== entry) continue
       if (surfaces.some(surface => surface.id === id && surface.kind === 'browser')) continue
-      proxy.dispose()
+      entry.proxy.dispose()
       this.browserProxies.delete(id)
+      prunedPartitions.push(this.browserPartitionName(scope.profileId, scope.namespace, id))
+    }
+    if (prunedPartitions.length) {
+      await Promise.all(prunedPartitions.map(partition => this.clearBrowserPartition(partition, true)))
     }
     return surfaces
   }
@@ -3079,8 +3108,12 @@ export class AppService {
     if (isStandaloneTerminalId(surfaceId)) this.disconnectTerminal(surfaceId)
     await scope.client.deleteSurface(surfaceId)
     this.assertCurrentScope(scope)
+    const hadProxy = this.browserProxies.has(surfaceId)
     this.browserProxies.get(surfaceId)?.proxy.dispose()
     this.browserProxies.delete(surfaceId)
+    if (hadProxy || surfaceId.startsWith('browser_')) {
+      await this.clearBrowserPartition(this.browserPartitionName(scope.profileId, scope.namespace, surfaceId), hadProxy)
+    }
   }
 
   async prepareBrowser(surfaceId: string): Promise<string> {
@@ -3091,32 +3124,42 @@ export class AppService {
     if (existing) {
       const partition = await existing.ready
       this.assertCurrentScope(scope)
+      if (this.browserProxies.get(surfaceId) !== existing) throw new Error('Browser tab was closed.')
       return partition
     }
     const proxy = new BrowserProxy()
     // load-bearing: read once, here, where the scope has just passed its check. A failed health check clears
     // this.health until the next good one; read per connection, a tab's pages would load from this Mac in between.
     const allHosts = this.health?.capabilities?.browser_tunnel_hosts_v1?.available === true
+    let entry!: { proxy: BrowserProxy; ready: Promise<string> }
+    const assertActiveEntry = (): void => {
+      this.assertCurrentScope(scope)
+      if (this.browserProxies.get(surfaceId) !== entry) throw new Error('Browser tab was closed.')
+    }
     const ready = (async () => {
       const surfaces = await scope.client.surfaces()
-      this.assertCurrentScope(scope)
+      assertActiveEntry()
       if (!surfaces.some(surface => surface.id === surfaceId && surface.kind === 'browser')) {
         throw new Error('Browser tab was not found on this server.')
       }
       const config = await proxy.start(surfaceId, (port, host) => {
         this.assertCurrentScope(scope)
+        if (this.browserProxySuspended) throw new Error('Browser proxy routing is unavailable on this server.')
+        if (this.browserProxies.get(surfaceId) !== entry) throw new Error('Browser tab was closed.')
         return scope.client.portTunnelSocket(surfaceId, port, host)
       }, allHosts)
-      this.assertCurrentScope(scope)
-      const partition = `persist:agentsdock-browser-${encodeURIComponent(scope.profileId)}-${encodeURIComponent(scope.namespace)}-${surfaceId}`
+      assertActiveEntry()
+      const partition = this.browserPartitionName(scope.profileId, scope.namespace, surfaceId)
       const browserSession = session.fromPartition(partition)
+      this.openedBrowserPartitions.add(partition)
+      configureBrowserTabPermissions(browserSession)
       await browserSession.setProxy(config)
-      this.assertCurrentScope(scope)
+      assertActiveEntry()
       await browserSession.closeAllConnections()
-      this.assertCurrentScope(scope)
+      assertActiveEntry()
       return partition
     })()
-    const entry = { proxy, ready }
+    entry = { proxy, ready }
     this.browserProxies.set(surfaceId, entry)
     try { return await ready } catch (error) {
       proxy.dispose()
@@ -3125,7 +3168,100 @@ export class AppService {
     }
   }
 
+  private browserPartitionName(profileId: string, namespace: string, surfaceId: string): string {
+    return `${BROWSER_PARTITION_PREFIX}${encodeURIComponent(profileId)}-${encodeURIComponent(namespace)}-${surfaceId}`
+  }
+
+  private browserPartitionsDirectory(): string | null {
+    try {
+      const userData = app.getPath('userData')
+      return userData ? join(userData, 'Partitions') : null
+    } catch {
+      return null
+    }
+  }
+
+  private async matchingBrowserPartitionDirectories(
+    partitionsDir: string,
+    matches: (entry: string) => boolean
+  ): Promise<string[]> {
+    const dirPrefix = BROWSER_PARTITION_PREFIX.slice('persist:'.length)
+    try {
+      const entries = await readdir(partitionsDir)
+      return entries.filter(entry =>
+        basename(entry) === entry
+        && entry.startsWith(dirPrefix)
+        && !entry.includes('..')
+        && matches(entry)
+      )
+    } catch {
+      return []
+    }
+  }
+
+  private async clearBrowserPartitionSession(partition: string): Promise<void> {
+    if (!partition.startsWith(BROWSER_PARTITION_PREFIX)) return
+    this.openedBrowserPartitions.delete(partition)
+    const browserSession = session.fromPartition(partition)
+    await browserSession.closeAllConnections().catch(() => undefined)
+    await browserSession.clearStorageData().catch(() => undefined)
+    await browserSession.clearCache().catch(() => undefined)
+  }
+
+  private async clearBrowserPartition(partition: string, clearSession: boolean): Promise<void> {
+    if (!partition.startsWith(BROWSER_PARTITION_PREFIX)) return
+    const dirPrefix = BROWSER_PARTITION_PREFIX.slice('persist:'.length)
+    const name = partition.slice('persist:'.length)
+    if (!name.startsWith(dirPrefix) || basename(name) !== name || name.includes('..')) return
+    const partitionsDir = this.browserPartitionsDirectory()
+    const matchingDirs = partitionsDir
+      ? await this.matchingBrowserPartitionDirectories(partitionsDir, entry => entry === name || safeDecode(entry) === name)
+      : []
+    if (clearSession || this.openedBrowserPartitions.has(partition)) {
+      await this.clearBrowserPartitionSession(partition)
+    }
+    if (partitionsDir && matchingDirs.length > 0) {
+      await Promise.all(matchingDirs.map(entry => rm(join(partitionsDir, entry), { recursive: true, force: true }).catch(() => undefined)))
+    }
+  }
+
+  private async sweepProfileBrowserPartitions(profileId: string, namespaces?: readonly string[]): Promise<void> {
+    const dirPrefix = BROWSER_PARTITION_PREFIX.slice('persist:'.length)
+    const profilePrefix = `${dirPrefix}${encodeURIComponent(profileId)}-`
+    const namespacePrefixes = namespaces
+      ? namespaces.map(value => value.trim()).filter(Boolean).map(ns => `${profilePrefix}${encodeURIComponent(ns)}-`)
+      : null
+    if (namespacePrefixes && namespacePrefixes.length === 0) return
+    const matchesName = (name: string): boolean => {
+      if (!name.startsWith(dirPrefix)) return false
+      const candidates = [name, safeDecode(name)]
+      return namespacePrefixes
+        ? candidates.some(candidate => namespacePrefixes.some(prefix => candidate.startsWith(prefix)))
+        : candidates.some(candidate => candidate.startsWith(profilePrefix))
+    }
+    const partitionsToClear = new Set<string>()
+    for (const partition of this.openedBrowserPartitions) {
+      const name = partition.startsWith('persist:') ? partition.slice('persist:'.length) : ''
+      if (matchesName(name)) partitionsToClear.add(partition)
+    }
+    const partitionsDir = this.browserPartitionsDirectory()
+    const matchingDirs = partitionsDir
+      ? await this.matchingBrowserPartitionDirectories(partitionsDir, matchesName)
+      : []
+    for (const partition of partitionsToClear) {
+      await this.clearBrowserPartitionSession(partition)
+    }
+    if (partitionsDir && matchingDirs.length > 0) {
+      await Promise.all(matchingDirs.map(entry => rm(join(partitionsDir, entry), { recursive: true, force: true }).catch(() => undefined)))
+    }
+  }
+
+  private closeBrowserProxyConnections(): void {
+    for (const { proxy } of this.browserProxies.values()) proxy.closeConnections()
+  }
+
   private disposeBrowserProxies(): void {
+    this.browserProxySuspended = false
     for (const { proxy } of this.browserProxies.values()) proxy.dispose()
     this.browserProxies.clear()
   }
@@ -5767,34 +5903,91 @@ export class AppService {
     const scope = this.requireProfileScope(profileId, profileGeneration)
     // Closes the connection this one replaces and takes a new lease.
     this.disconnectTerminal(sessionId)
-    const lease = this.terminalLeases.get(sessionId)
-    await this.ensureValidatedScope(scope)
-    // A disconnect or a newer connect for this tab arrived during the wait; it owns the tab now.
-    if (this.terminalLeases.get(sessionId) !== lease) return
-    const tmux = this.health?.capabilities?.tmux
-    if (!isStandaloneTerminalId(sessionId) && tmux?.available === false) throw new Error(tmux.action || tmux.message || 'tmux is required for terminal sessions.')
-    const connection = scope.client.terminal(
-      sessionId,
-      options,
-      (data, replay) => {
-        if (this.isCurrentScope(scope) && this.terminalLeases.get(sessionId) === lease) {
-          this.emit('terminal:data', { sessionId, data, ...(replay ? { replay: true } : {}), profileId: scope.profileId, profileGeneration: scope.generation })
+    const lease = this.terminalLeases.get(sessionId)!
+    const pending = {
+      profileId: scope.profileId,
+      profileGeneration: scope.generation,
+      lease,
+      writes: [] as string[],
+      pendingBytes: 0,
+      overflowed: false,
+      resize: undefined as { columns: number; rows: number } | undefined
+    }
+    this.pendingTerminalInputs.set(sessionId, pending)
+    try {
+      await this.ensureValidatedScope(scope)
+      // A disconnect or a newer connect for this tab arrived during the wait; it owns the tab now.
+      if (this.terminalLeases.get(sessionId) !== lease) return
+      const tmux = this.health?.capabilities?.tmux
+      if (!isStandaloneTerminalId(sessionId) && tmux?.available === false) throw new Error(tmux.action || tmux.message || 'tmux is required for terminal sessions.')
+      const connection = scope.client.terminal(
+        sessionId,
+        options,
+        (data, replay) => {
+          if (this.isCurrentScope(scope) && this.terminalLeases.get(sessionId) === lease) {
+            this.emit('terminal:data', { sessionId, data, ...(replay ? { replay: true } : {}), profileId: scope.profileId, profileGeneration: scope.generation })
+          }
+        },
+        state => {
+          if (this.isCurrentScope(scope) && this.terminalLeases.get(sessionId) === lease) {
+            this.emit('terminal:state', { ...state, profileId: scope.profileId, profileGeneration: scope.generation })
+          }
         }
-      },
-      state => {
-        if (this.isCurrentScope(scope) && this.terminalLeases.get(sessionId) === lease) {
-          this.emit('terminal:state', { ...state, profileId: scope.profileId, profileGeneration: scope.generation })
-        }
+      )
+      this.assertCurrentScope(scope)
+      if (this.terminalLeases.get(sessionId) !== lease) {
+        connection.close()
+        return
       }
-    )
-    this.assertCurrentScope(scope)
-    this.terminalConnections.set(sessionId, connection)
+      this.terminalConnections.set(sessionId, connection)
+      if (this.pendingTerminalInputs.get(sessionId) === pending) {
+        this.pendingTerminalInputs.delete(sessionId)
+        for (const chunk of pending.writes) connection.write(chunk)
+        if (pending.resize) connection.resize(pending.resize.columns, pending.resize.rows)
+      }
+    } finally {
+      if (this.pendingTerminalInputs.get(sessionId) === pending) this.pendingTerminalInputs.delete(sessionId)
+    }
   }
   writeTerminal(profileId: string, profileGeneration: number, sessionId: string, data: string): void {
-    if (this.profileScopeMatches(profileId, profileGeneration)) this.terminalConnections.get(sessionId)?.write(data)
+    if (!this.profileScopeMatches(profileId, profileGeneration)) return
+    const connection = this.terminalConnections.get(sessionId)
+    if (connection) {
+      connection.write(data)
+      return
+    }
+    const pending = this.pendingTerminalInputs.get(sessionId)
+    if (
+      pending
+      && pending.profileId === profileId
+      && pending.profileGeneration === profileGeneration
+      && this.terminalLeases.get(sessionId) === pending.lease
+    ) {
+      const byteLength = Buffer.byteLength(data, 'utf8')
+      if (pending.overflowed || pending.pendingBytes + byteLength > 1024 * 1024) {
+        pending.overflowed = true
+      } else {
+        pending.writes.push(data)
+        pending.pendingBytes += byteLength
+      }
+    }
   }
   resizeTerminal(profileId: string, profileGeneration: number, sessionId: string, columns: number, rows: number): void {
-    if (this.profileScopeMatches(profileId, profileGeneration)) this.terminalConnections.get(sessionId)?.resize(columns, rows)
+    if (!this.profileScopeMatches(profileId, profileGeneration)) return
+    const connection = this.terminalConnections.get(sessionId)
+    if (connection) {
+      connection.resize(columns, rows)
+      return
+    }
+    const pending = this.pendingTerminalInputs.get(sessionId)
+    if (
+      pending
+      && pending.profileId === profileId
+      && pending.profileGeneration === profileGeneration
+      && this.terminalLeases.get(sessionId) === pending.lease
+    ) {
+      pending.resize = { columns, rows }
+    }
   }
   disconnectTerminalForProfile(profileId: string, profileGeneration: number, sessionId: string): void {
     this.requireProfileScope(profileId, profileGeneration)
@@ -5802,6 +5995,7 @@ export class AppService {
   }
   disconnectTerminal(sessionId: string): void {
     this.terminalLeases.set(sessionId, (this.terminalLeases.get(sessionId) ?? 0) + 1)
+    this.pendingTerminalInputs.delete(sessionId)
     this.terminalConnections.get(sessionId)?.close()
     this.terminalConnections.delete(sessionId)
   }
@@ -6428,6 +6622,8 @@ export class AppService {
       } catch (error) {
         if (!this.isCurrentScope(scope)) return
         this.portTunnels.disposeAll()
+        this.browserProxySuspended = true
+        this.closeBrowserProxyConnections()
         this.health = null
         this.validatedGeneration = null
         this.suspendTimelineSubscriptions()
@@ -6445,12 +6641,16 @@ export class AppService {
       }
     } else {
       // Revalidate privileged requests after failed health, but a transient
-      // HTTP failure does not invalidate an already authenticated chat socket.
-      // Let that transport report its own disconnect instead of closing it.
+      // HTTP failure does not invalidate an already authenticated chat socket
+      // or tear down open browser tab connections.
       const transient = health.reason instanceof TypeError
         || health.reason instanceof Error && health.reason.name === 'TimeoutError'
         || health.reason instanceof ServerError && health.reason.status >= 500
       this.portTunnels.disposeAll()
+      if (!transient) {
+        this.browserProxySuspended = true
+        this.closeBrowserProxyConnections()
+      }
       this.health = null
       this.validatedGeneration = null
       this.suspendTimelineSubscriptions(transient)
@@ -6732,7 +6932,13 @@ export class AppService {
         }, health.capabilities?.team_mail_hints_v1, health.capabilities?.team_mail_hints_v2)
       } catch { this.mailHints.retire() }
     } else this.mailHints.retire()
-    if (!portForwardingCapabilityAvailable(health)) this.portTunnels.disposeAll()
+    if (!portForwardingCapabilityAvailable(health)) {
+      this.browserProxySuspended = true
+      this.portTunnels.disposeAll()
+      this.closeBrowserProxyConnections()
+    } else {
+      this.browserProxySuspended = false
+    }
     const remotes = health.capabilities?.remote_servers_v1
     const remotesKey = remotes && hubRemotesKey(remotes.ids, remotes.hidden, remotes.names)
     if (scope.serverUrl === this.hubUrl() && remotes?.available && remotesKey !== this.lastHubRemotesKey) {
@@ -7882,6 +8088,7 @@ export class AppService {
       } catch (error) {
         failures.push(`workspace cache cleanup failed: ${errorText(error)}`)
       }
+      await this.sweepProfileBrowserPartitions(profileId, namespaces)
       if (failures.length) {
         this.pendingProfileAuthorityNamespaces.set(profileId, namespaces)
         return failures.join(' ')
@@ -8596,12 +8803,22 @@ export class AppService {
     }
   }
 
+  private disconnectAllTerminalsSafely(): void {
+    try { this.disconnectAllTerminals() } catch { /* ignore close errors during window lifecycle */ }
+  }
+
   private disconnectAllTerminals(): void {
     const connections = [...this.terminalConnections]
     this.terminalConnections.clear()
+    for (const sessionId of new Set([...this.terminalLeases.keys(), ...this.pendingTerminalInputs.keys()])) {
+      this.terminalLeases.set(sessionId, (this.terminalLeases.get(sessionId) ?? 0) + 1)
+    }
+    this.pendingTerminalInputs.clear()
     let firstError: unknown
     for (const [sessionId, connection] of connections) {
-      this.terminalLeases.set(sessionId, (this.terminalLeases.get(sessionId) ?? 0) + 1)
+      if (!this.terminalLeases.has(sessionId)) {
+        this.terminalLeases.set(sessionId, 1)
+      }
       try { connection.close() }
       catch (error) { firstError ??= error }
     }

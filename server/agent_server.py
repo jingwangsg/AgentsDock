@@ -28507,8 +28507,16 @@ TMUX_PROBE_CACHE_SECONDS = 30.0
 TMUX_PROBE_CACHE: dict[str, Any] = {
     "path": None,
     "available": False,
+    "supports_exact_target": False,
     "checked_at": 0.0,
 }
+
+
+def parse_tmux_version(version_output: str) -> tuple[int, int] | None:
+    match = re.search(r"(\d+)\.(\d+)", version_output)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
 
 
 def working_tmux_bin(*, use_cache: bool = False) -> str | None:
@@ -28525,6 +28533,7 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         TMUX_PROBE_CACHE.update({
             "path": None,
             "available": False,
+            "supports_exact_target": False,
             "checked_at": now,
         })
         return None
@@ -28532,8 +28541,11 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         probe = subprocess.run(
             [found, "-V"],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=2,
         )
@@ -28541,13 +28553,16 @@ def working_tmux_bin(*, use_cache: bool = False) -> str | None:
         TMUX_PROBE_CACHE.update({
             "path": found,
             "available": False,
+            "supports_exact_target": False,
             "checked_at": now,
         })
         return None
     available = probe.returncode == 0
+    parsed_version = parse_tmux_version(probe.stdout or "") if available else None
     TMUX_PROBE_CACHE.update({
         "path": found,
         "available": available,
+        "supports_exact_target": bool(parsed_version is not None and parsed_version >= (2, 1)),
         "checked_at": now,
     })
     return found if available else None
@@ -28595,12 +28610,30 @@ def terminal_session_name(session_id: str) -> str:
     return f"{prefix}{clean[:80]}"
 
 
+def tmux_exact_session(name: str) -> str:
+    """Return an exact-match tmux session target (requires tmux >= 2.1) so short names never match longer prefixes."""
+    clean = name[1:] if name.startswith("=") else name
+    if not TMUX_PROBE_CACHE.get("supports_exact_target", False):
+        return clean
+    return f"={clean}"
+
+
+def tmux_exact_target(name: str, window: str | int | None = None) -> str:
+    """Return an exact-match tmux window/pane target for session `name` (or plain `name` / `name:window` on tmux < 2.1)."""
+    clean = name[1:] if name.startswith("=") else name
+    if not TMUX_PROBE_CACHE.get("supports_exact_target", False):
+        return clean if window is None else f"{clean}:{window}"
+    return f"={clean}:" if window is None else f"={clean}:{window}"
+
+
 def run_tmux(args: list[str], *, check: bool = True, timeout: float = TMUX_COMMAND_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
             # -u: otherwise a non-UTF-8 server locale makes tmux print "_" for tabs and non-ASCII in -F/-p output.
             [tmux_bin(), "-u", *TMUX_INSTANCE_ARGS, *args],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -28618,7 +28651,7 @@ def run_tmux(args: list[str], *, check: bool = True, timeout: float = TMUX_COMMA
 
 
 def tmux_session_exists(name: str) -> bool:
-    return run_tmux(["has-session", "-t", name], check=False).returncode == 0
+    return run_tmux(["has-session", "-t", tmux_exact_session(name)], check=False).returncode == 0
 
 
 AGENTS_SERVER_SYSTEMD_UNIT = server_instances.service_name(SERVER_INSTANCE_NAME) + ".service"
@@ -29622,13 +29655,30 @@ class TerminalShell:
 
 TERMINAL_SHELLS: dict[str, TerminalShell] = {}
 TERMINAL_SHELLS_LOCK = asyncio.Lock()
+TERMINAL_SHELLS_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+async def _reap_cancelled_terminal_shell_spawn(
+    spawn_task: asyncio.Task[tuple[subprocess.Popen[bytes], int, str]],
+) -> None:
+    try:
+        process, master_fd, _name = await asyncio.shield(spawn_task)
+    except BaseException:
+        return
+    await asyncio.to_thread(stop_terminal_client, process, master_fd)
 
 
 async def kill_terminal_shells() -> None:
-    shells = list(TERMINAL_SHELLS.values())
-    TERMINAL_SHELLS.clear()
-    for shell in shells:
-        await shell.kill()
+    async with TERMINAL_SHELLS_LOCK:
+        shells = list(TERMINAL_SHELLS.values())
+        TERMINAL_SHELLS.clear()
+        pending_cleanups = tuple(
+            task for task in TERMINAL_SHELLS_CLEANUP_TASKS if not task.done()
+        )
+    if shells:
+        await asyncio.gather(*(shell.kill() for shell in shells), return_exceptions=True)
+    if pending_cleanups:
+        await asyncio.gather(*pending_cleanups, return_exceptions=True)
 
 
 async def standalone_terminal_websocket(
@@ -29642,24 +29692,44 @@ async def standalone_terminal_websocket(
     passive: bool = False,
 ) -> None:
     await ws.accept(subprotocol=subprotocol)
-    cols, lines = terminal_dimensions(columns, rows)
-    # The tab lookup and the shell start share one lock with DELETE, so a tab deleted
-    # during an attach cannot be left with a running shell.
-    async with TERMINAL_SHELLS_LOCK:
-        surface = SURFACES.get(terminal_id)
-        if surface is None:
-            await ws.close(code=4404)
-            return
-        shell = TERMINAL_SHELLS.get(terminal_id)
-        if shell is None or shell.exited:
-            process, master_fd, name = await asyncio.to_thread(spawn_terminal_shell, cwd or surface.get("cwd"), cols, lines)
-            shell = TERMINAL_SHELLS[terminal_id] = TerminalShell(process, master_fd, name)
+    shell: TerminalShell | None = None
+    already_closed = False
     try:
+        cols, lines = terminal_dimensions(columns, rows)
+        # The tab lookup and the shell start share one lock with DELETE, so a tab deleted during an
+        # attach cannot keep a running shell.
+        async with TERMINAL_SHELLS_LOCK:
+            surface = SURFACES.get(terminal_id)
+            if surface is None:
+                already_closed = True
+                await ws.close(code=4404)
+                return
+            existing = TERMINAL_SHELLS.get(terminal_id)
+            if existing is None or existing.exited:
+                spawn_task = asyncio.create_task(
+                    asyncio.to_thread(spawn_terminal_shell, cwd or surface.get("cwd"), cols, lines)
+                )
+                try:
+                    process, master_fd, name = await asyncio.shield(spawn_task)
+                except asyncio.CancelledError:
+                    cleanup_task = asyncio.create_task(
+                        _reap_cancelled_terminal_shell_spawn(spawn_task),
+                        name="standalone-terminal-late-spawn-cleanup",
+                    )
+                    TERMINAL_SHELLS_CLEANUP_TASKS.add(cleanup_task)
+                    cleanup_task.add_done_callback(TERMINAL_SHELLS_CLEANUP_TASKS.discard)
+                    with suppress(BaseException):
+                        await await_terminal_task_after_cancellation(cleanup_task)
+                    raise
+                shell = TERMINAL_SHELLS[terminal_id] = TerminalShell(process, master_fd, name)
+            else:
+                shell = existing
         viewer = shell.viewers[ws] = TerminalViewer(cols, lines, flow_control, acked_at=time.monotonic())
         # `replay_bytes`: the exact length of the one binary frame that follows; 0: none follows.
         await shell.send_replay(ws, viewer, {"type": "ready", "session_id": terminal_id, "name": shell.name, "columns": cols, "rows": lines})
         if shell.exited:
             # It ended while `ready` was in flight; the pump's own dismissal may not have reached this viewer yet.
+            already_closed = True
             await shell.dismiss_viewer(ws)
             return
         # A passive attach leaves the pty's size and the active viewer alone.
@@ -29696,14 +29766,27 @@ async def standalone_terminal_websocket(
                     shell.flow_changed.set()
                     if viewer.lagging_since is not None and viewer.acked == viewer.sent:
                         await shell.send_replay(ws, viewer, {"type": "resync"})
-    except (WebSocketDisconnect, OSError, RuntimeError):
-        # OSError: the pty of a shell that ended while this viewer joined. RuntimeError: the pump
-        # closed this socket while a send above was still in flight.
+    except WebSocketDisconnect:
         pass
+    except (OSError, RuntimeError) as exc:
+        # After attaching, OSError comes from the pty of a shell that ended while this viewer joined,
+        # and RuntimeError from the pump closing this socket while a send was in flight. Before a
+        # shell exists, surface spawn failures to the client as an error frame.
+        if shell is None:
+            logger.warning("standalone terminal websocket failed terminal=%s error=%s", terminal_id, exc)
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.send_json({"type": "error", "message": str(exc)[:1000]})
+    except Exception as exc:
+        logger.warning("standalone terminal websocket failed terminal=%s error=%s", terminal_id, exc)
+        with suppress(RuntimeError, WebSocketDisconnect):
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            await ws.send_json({"type": "error", "message": str(detail)[:1000]})
     finally:
-        shell.remove_viewer(ws)
-        with suppress(RuntimeError):
-            await ws.close()
+        if shell is not None:
+            shell.remove_viewer(ws)
+        if not already_closed:
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.close()
 
 
 def utf8_terminal_environment(env: dict[str, str]) -> None:
@@ -29797,10 +29880,12 @@ def terminal_login_command(shell: str, path: str | None = None) -> str:
 def configure_terminal_session_shell(name: str, shell: str, path: str) -> None:
     """Scope shell defaults to one AgentsDock session, never the shared tmux server."""
     login_command = terminal_login_command(shell)
-    run_tmux(["set-environment", "-t", name, "SHELL", shell])
-    run_tmux(["set-environment", "-t", name, "PATH", path])
-    run_tmux(["set-option", "-t", name, "default-shell", shell])
-    run_tmux(["set-option", "-t", name, "default-command", login_command])
+    session_target = tmux_exact_session(name)
+    option_target = tmux_exact_target(name)
+    run_tmux(["set-environment", "-t", session_target, "SHELL", shell])
+    run_tmux(["set-environment", "-t", session_target, "PATH", path])
+    run_tmux(["set-option", "-t", option_target, "default-shell", shell])
+    run_tmux(["set-option", "-t", option_target, "default-command", login_command])
 
 
 def terminal_dimensions(columns: int | None = None, rows: int | None = None) -> tuple[int, int]:
@@ -29819,7 +29904,7 @@ def resize_terminal_window(session_id: str, columns: int, rows: int) -> tuple[in
     name = terminal_session_name(session_id)
     # PTY TIOCSWINSZ alone is not enough when a persistent tmux session has
     # previously been attached from a differently sized Mac or iPad.
-    run_tmux(["resize-window", "-t", name, "-x", str(cols), "-y", str(lines)], check=False)
+    run_tmux(["resize-window", "-t", tmux_exact_target(name), "-x", str(cols), "-y", str(lines)], check=False)
     return cols, lines
 
 
@@ -29877,22 +29962,23 @@ def _ensure_terminal_session_locked(
     configure_terminal_session_shell(name, shell, path)
     # These are session-scoped defaults. Existing user-created windows and
     # panes remain untouched while newly created panes keep useful history.
-    run_tmux(["set-option", "-t", name, "history-limit", "100000"], check=False)
+    option_target = tmux_exact_target(name)
+    run_tmux(["set-option", "-t", option_target, "history-limit", "100000"], check=False)
     mouse_initialized = run_tmux(
-        ["show-options", "-qv", "-t", name, "@agentsdock_mouse_initialized"],
+        ["show-options", "-qv", "-t", option_target, "@agentsdock_mouse_initialized"],
         check=False,
     ).stdout.strip()
     if created or mouse_initialized != "1":
         # Local selection is the useful default in an embedded terminal. Users
         # can opt into tmux mouse capture from the terminal actions menu.
-        run_tmux(["set-option", "-t", name, "mouse", "off"], check=False)
-        run_tmux(["set-option", "-t", name, "@agentsdock_mouse_initialized", "1"], check=False)
-    run_tmux(["set-option", "-t", name, "window-size", "latest"], check=False)
+        run_tmux(["set-option", "-t", option_target, "mouse", "off"], check=False)
+        run_tmux(["set-option", "-t", option_target, "@agentsdock_mouse_initialized", "1"], check=False)
+    run_tmux(["set-option", "-t", option_target, "window-size", "latest"], check=False)
     if columns is not None or rows is not None:
         resize_terminal_window(session_id, columns or 120, rows or 36)
     # AgentsDock renders its own window tabs and terminal controls. The tmux
     # status line would duplicate those controls and consume a row in the PTY.
-    run_tmux(["set-option", "-t", name, "status", "off"], check=False)
+    run_tmux(["set-option", "-t", option_target, "status", "off"], check=False)
     return terminal_snapshot(session_id, created=created)
 
 
@@ -29917,8 +30003,13 @@ def spawn_terminal_shell(cwd: str | None, columns: int, rows: int) -> tuple[subp
     shell = resolve_terminal_login_shell()
     # A person's shell starts at home when the tab names no directory this host has. AGENT_CWD
     # is where agents work by default, not where a shell should land.
-    requested = Path(cwd).expanduser() if cwd else None
-    workdir = str(requested) if requested is not None and requested.is_dir() else existing_cwd(str(Path.home()))
+    requested: Path | None = None
+    if cwd:
+        with suppress(OSError, ValueError):
+            candidate = Path(os.path.abspath(os.path.expanduser(cwd)))
+            if candidate.is_dir():
+                requested = candidate
+    workdir = str(requested) if requested is not None else existing_cwd(str(Path.home()))
     # The login phase runs the profiles; the interactive shell then starts in its directory with
     # the server account's HOME. A container profile that re-exports PWD and HOME (the OCI images
     # do) would otherwise leave the prompt lying and point ~ and ~/.bashrc at the image's /root
@@ -29926,7 +30017,7 @@ def spawn_terminal_shell(cwd: str | None, columns: int, rows: int) -> tuple[subp
     launch = [shell, "-l"]
     if Path(shell).name in TERMINAL_CD_EXEC_SHELL_NAMES:
         home = str(Path.home())
-        launch = [shell, "-l", "-c", f"cd {shlex.quote(workdir)} && exec env HOME={shlex.quote(home)} {shlex.quote(shell)}"]
+        launch = [shell, "-l", "-c", f"cd -- {shlex.quote(workdir)} && exec env HOME={shlex.quote(home)} {shlex.quote(shell)}"]
     master_fd, slave_fd = pty.openpty()
     env = os.environ.copy()
     for secret_name in PROVIDER_SECRET_ENV_NAMES:
@@ -29989,7 +30080,7 @@ def spawn_terminal_client(
         set_pty_dimensions(slave_fd, columns, rows)
         # -u: the app terminal is UTF-8; without it tmux prints "_" for non-ASCII when the server's locale is C.
         process = subprocess.Popen(
-            [tmux_bin(), "-u", *TMUX_INSTANCE_ARGS, "attach-session", "-t", name],
+            [tmux_bin(), "-u", *TMUX_INSTANCE_ARGS, "attach-session", "-t", tmux_exact_session(name)],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -30209,16 +30300,21 @@ class TerminalAttachmentRegistry:
             process, master_fd, _name = spawned
             async with self._lock:
                 current = self._attachments.get(ws)
-                if current is entry:
+                admitted = current is entry and self._admission_open
+                if admitted:
                     current["process"] = process
                     current["master_fd"] = master_fd
-                admitted = current is entry and self._admission_open
             if not admitted:
-                await asyncio.to_thread(
-                    stop_terminal_client,
-                    process,
-                    master_fd,
+                cleanup_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        stop_terminal_client,
+                        process,
+                        master_fd,
+                    ),
+                    name="terminal-attachment-rejected-spawn-cleanup",
                 )
+                entry["cleanup_task"] = cleanup_task
+                await asyncio.shield(cleanup_task)
                 raise TerminalAttachmentAdmissionClosed(
                     "terminal attachment admission is closed"
                 )
@@ -30232,8 +30328,6 @@ class TerminalAttachmentRegistry:
             if not isinstance(cleanup_task, asyncio.Task):
                 cleanup_task = asyncio.create_task(
                     self._reap_cancelled_spawn(
-                        ws,
-                        entry,
                         spawn_task,
                         spawned,
                     ),
@@ -30246,8 +30340,6 @@ class TerminalAttachmentRegistry:
 
     async def _reap_cancelled_spawn(
         self,
-        ws: WebSocket,
-        entry: dict[str, Any],
         spawn_task: asyncio.Task[Any],
         spawned: tuple[subprocess.Popen[bytes], int, str] | None,
     ) -> None:
@@ -30257,21 +30349,42 @@ class TerminalAttachmentRegistry:
             except BaseException:
                 return
         process, master_fd, _name = spawned
+        await asyncio.to_thread(
+            stop_terminal_client,
+            process,
+            master_fd,
+        )
+
+    async def stop_and_release(self, ws: WebSocket) -> None:
+        """Atomically claim and stop any bound client once, then release."""
+        stop_task: asyncio.Task[None] | None = None
         async with self._lock:
-            if self._attachments.get(ws) is entry:
-                entry["process"] = process
-                entry["master_fd"] = master_fd
-        try:
-            await asyncio.to_thread(
-                stop_terminal_client,
-                process,
-                master_fd,
-            )
-        finally:
-            async with self._lock:
-                if self._attachments.get(ws) is entry:
+            entry = self._attachments.get(ws)
+            if entry is not None:
+                process = entry.get("process")
+                master_fd = entry.get("master_fd")
+                if process is not None and isinstance(master_fd, int):
                     entry["process"] = None
                     entry["master_fd"] = None
+                    stop_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            stop_terminal_client,
+                            process,
+                            master_fd,
+                        ),
+                        name="terminal-attachment-stop",
+                    )
+                    entry["cleanup_task"] = stop_task
+        try:
+            if stop_task is not None:
+                try:
+                    await asyncio.shield(stop_task)
+                except asyncio.CancelledError:
+                    with suppress(BaseException):
+                        await await_terminal_task_after_cancellation(stop_task)
+                    raise
+        finally:
+            await self.release(ws)
 
     async def release(self, ws: WebSocket) -> None:
         async with self._lock:
@@ -30373,15 +30486,17 @@ class TerminalAttachmentRegistry:
             )
 
         # A second cancellation or a faulty endpoint must not leave a bound
-        # attachment alive.  Directly reap any exact process still registered.
+        # attachment alive.  Atomically claim and reap any exact process still
+        # registered so each master_fd is closed at most once.
         async with self._lock:
-            remaining = list(self._attachments.items())
-        bound = [
-            (entry.get("process"), entry.get("master_fd"))
-            for _ws, entry in remaining
-            if entry.get("process") is not None
-            and isinstance(entry.get("master_fd"), int)
-        ]
+            bound: list[tuple[subprocess.Popen[bytes], int]] = []
+            for _ws, entry in self._attachments.items():
+                process = entry.get("process")
+                master_fd = entry.get("master_fd")
+                if process is not None and isinstance(master_fd, int):
+                    entry["process"] = None
+                    entry["master_fd"] = None
+                    bound.append((process, master_fd))
         if bound:
             await asyncio.gather(
                 *(
@@ -30458,13 +30573,14 @@ def terminal_snapshot(session_id: str, *, lines: int = 240, created: bool = Fals
     columns = None
     rows = None
     if exists:
-        capture = run_tmux(["capture-pane", "-t", name, "-p", "-J", "-S", f"-{line_count}"]).stdout
+        target = tmux_exact_target(name)
+        capture = run_tmux(["capture-pane", "-t", target, "-p", "-J", "-S", f"-{line_count}"]).stdout
         meta = run_tmux(
             [
                 "display-message",
                 "-p",
                 "-t",
-                name,
+                target,
                 "#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}\t#{session_attached}\t#{pane_width}\t#{pane_height}",
             ],
             check=False,
@@ -30510,12 +30626,13 @@ def require_existing_terminal_session(session_id: str) -> str:
 def send_terminal_input(session_id: str, text: str | None = None, *, enter: bool = True, key: str | None = None) -> dict[str, Any]:
     with terminal_session_lock(session_id):
         name = require_existing_terminal_session(session_id)
+        target = tmux_exact_target(name)
         if key:
-            run_tmux(["send-keys", "-t", name, key])
+            run_tmux(["send-keys", "-t", target, "--", key])
         if text:
-            run_tmux(["send-keys", "-t", name, "-l", text])
+            run_tmux(["send-keys", "-t", target, "-l", "--", text])
         if enter:
-            run_tmux(["send-keys", "-t", name, "Enter"])
+            run_tmux(["send-keys", "-t", target, "Enter"])
         return terminal_snapshot(session_id)
 
 
@@ -30536,8 +30653,9 @@ def scroll_terminal_history(session_id: str, delta: int, *, managed: bool = Fals
     amount = max(1, min(abs(int(delta or 0)), 80))
     if not delta:
         return False
+    target = tmux_exact_target(name)
     pane_in_mode = run_tmux(
-        ["display-message", "-p", "-t", name, "#{pane_in_mode}"],
+        ["display-message", "-p", "-t", target, "#{pane_in_mode}"],
         check=False,
     ).stdout.strip() == "1"
     entered_copy_mode = False
@@ -30546,15 +30664,15 @@ def scroll_terminal_history(session_id: str, delta: int, *, managed: bool = Fals
             # Keep persistent tmux history scrolling without painting tmux's
             # copy-mode position indicator over the terminal's top row. Older
             # tmux versions predate -H, so preserve scrolling with -e there.
-            entered = run_tmux(["copy-mode", "-eH", "-t", name], check=False)
+            entered = run_tmux(["copy-mode", "-eH", "-t", target], check=False)
             if entered.returncode != 0:
-                entered = run_tmux(["copy-mode", "-e", "-t", name], check=False)
+                entered = run_tmux(["copy-mode", "-e", "-t", target], check=False)
             entered_copy_mode = entered.returncode == 0
-        run_tmux(["send-keys", "-X", "-N", str(amount), "-t", name, "scroll-up"], check=False)
+        run_tmux(["send-keys", "-X", "-N", str(amount), "-t", target, "scroll-up"], check=False)
     elif pane_in_mode:
-        run_tmux(["send-keys", "-X", "-N", str(amount), "-t", name, "scroll-down"], check=False)
+        run_tmux(["send-keys", "-X", "-N", str(amount), "-t", target, "scroll-down"], check=False)
     still_in_mode = run_tmux(
-        ["display-message", "-p", "-t", name, "#{pane_in_mode}"],
+        ["display-message", "-p", "-t", target, "#{pane_in_mode}"],
         check=False,
     ).stdout.strip() == "1"
     return still_in_mode and (managed or entered_copy_mode)
@@ -30565,7 +30683,7 @@ def exit_terminal_auto_scroll(session_id: str) -> None:
         return
     name = terminal_session_name(session_id)
     if tmux_session_exists(name):
-        run_tmux(["send-keys", "-X", "-t", name, "cancel"], check=False)
+        run_tmux(["send-keys", "-X", "-t", tmux_exact_target(name), "cancel"], check=False)
 
 
 def _kill_terminal_session_locked(session_id: str) -> dict[str, Any]:
@@ -30576,7 +30694,7 @@ def _kill_terminal_session_locked(session_id: str) -> dict[str, Any]:
     if shutil.which("tmux") is not None:
         existed = tmux_session_exists(name)
         if existed:
-            run_tmux(["kill-session", "-t", name], check=False)
+            run_tmux(["kill-session", "-t", tmux_exact_session(name)], check=False)
     return {
         "session_id": session_id,
         "name": name,
@@ -30601,7 +30719,7 @@ def terminal_windows_snapshot(session_id: str) -> dict[str, Any]:
     result = run_tmux([
         "list-windows",
         "-t",
-        name,
+        tmux_exact_session(name),
         "-F",
         "#{window_id}\t#{window_index}\t#{window_name}\t#{window_active}\t#{window_panes}",
     ])
@@ -30617,7 +30735,7 @@ def terminal_windows_snapshot(session_id: str) -> dict[str, Any]:
             "active": parts[3] == "1",
             "panes": int(parts[4]) if parts[4].isdigit() else 1,
         })
-    mouse = run_tmux(["show-options", "-qv", "-t", name, "mouse"], check=False).stdout.strip()
+    mouse = run_tmux(["show-options", "-qv", "-t", tmux_exact_target(name), "mouse"], check=False).stdout.strip()
     return {
         "session_id": session_id,
         "name": name,
@@ -30630,29 +30748,30 @@ def terminal_windows_snapshot(session_id: str) -> dict[str, Any]:
 def _terminal_action_locked(session_id: str, action: str, target: str | None = None) -> dict[str, Any]:
     name = require_existing_terminal_session(session_id)
     clean_action = str(action or "").strip().lower()
+    pane_target = tmux_exact_target(name)
     active_cwd = run_tmux(
-        ["display-message", "-p", "-t", name, "#{pane_current_path}"],
+        ["display-message", "-p", "-t", pane_target, "#{pane_current_path}"],
         check=False,
     ).stdout.strip()
     workdir = existing_cwd(active_cwd or STORE.sessions[session_id].get("cwd") or DEFAULT_CWD)
     if clean_action == "new-window":
-        run_tmux(["new-window", "-t", name, "-c", workdir])
+        run_tmux(["new-window", "-t", pane_target, "-c", workdir])
     elif clean_action == "split-right":
-        run_tmux(["split-window", "-h", "-t", name, "-c", workdir])
+        run_tmux(["split-window", "-h", "-t", pane_target, "-c", workdir])
     elif clean_action == "split-down":
-        run_tmux(["split-window", "-v", "-t", name, "-c", workdir])
+        run_tmux(["split-window", "-v", "-t", pane_target, "-c", workdir])
     elif clean_action == "next-window":
-        run_tmux(["next-window", "-t", name])
+        run_tmux(["next-window", "-t", pane_target])
     elif clean_action == "previous-window":
-        run_tmux(["previous-window", "-t", name])
+        run_tmux(["previous-window", "-t", pane_target])
     elif clean_action == "select-window":
         clean_target = str(target or "").strip()
         if not re.fullmatch(r"\d+", clean_target):
             raise HTTPException(status_code=400, detail="invalid tmux window")
-        run_tmux(["select-window", "-t", f"{name}:{clean_target}"])
+        run_tmux(["select-window", "-t", tmux_exact_target(name, clean_target)])
     elif clean_action == "kill-window":
         clean_target = str(target or "").strip()
-        if not re.fullmatch(r"\d+", clean_target):
+        if clean_target and not re.fullmatch(r"\d+", clean_target):
             raise HTTPException(status_code=400, detail="invalid tmux window")
         windows = terminal_windows_snapshot(session_id)["windows"]
         if len(windows) <= 1:
@@ -30660,18 +30779,26 @@ def _terminal_action_locked(session_id: str, action: str, target: str | None = N
                 status_code=409,
                 detail="This is the final window. Kill the terminal session instead.",
             )
-        if not any(str(window["index"]) == clean_target for window in windows):
+        if not clean_target:
+            active = next(
+                (window for window in windows if window.get("active")),
+                windows[0] if windows else None,
+            )
+            if active is None:
+                raise HTTPException(status_code=404, detail="tmux window not found")
+            clean_target = str(active["index"])
+        elif not any(str(window["index"]) == clean_target for window in windows):
             raise HTTPException(status_code=404, detail="tmux window not found")
-        run_tmux(["kill-window", "-t", f"{name}:{clean_target}"])
+        run_tmux(["kill-window", "-t", tmux_exact_target(name, clean_target)])
     elif clean_action == "kill-pane":
-        pane_count = run_tmux(["list-panes", "-t", name, "-F", "#{pane_id}"]).stdout.splitlines()
+        pane_count = run_tmux(["list-panes", "-t", pane_target, "-F", "#{pane_id}"]).stdout.splitlines()
         if len(pane_count) <= 1:
             raise HTTPException(status_code=409, detail="This is the last pane. Kill the terminal session instead.")
-        run_tmux(["kill-pane", "-t", name])
+        run_tmux(["kill-pane", "-t", pane_target])
     elif clean_action == "toggle-mouse":
-        current = run_tmux(["show-options", "-qv", "-t", name, "mouse"], check=False).stdout.strip()
-        run_tmux(["set-option", "-t", name, "mouse", "off" if current == "on" else "on"])
-        run_tmux(["set-option", "-t", name, "@agentsdock_mouse_initialized", "1"], check=False)
+        current = run_tmux(["show-options", "-qv", "-t", pane_target, "mouse"], check=False).stdout.strip()
+        run_tmux(["set-option", "-t", pane_target, "mouse", "off" if current == "on" else "on"])
+        run_tmux(["set-option", "-t", pane_target, "@agentsdock_mouse_initialized", "1"], check=False)
     else:
         raise HTTPException(status_code=400, detail="unsupported terminal action")
     return terminal_windows_snapshot(session_id)
@@ -30832,7 +30959,11 @@ def tmux_panes_snapshot(session_id: str, *, include_all: bool = False) -> dict[s
     ], check=False)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip().lower()
-        if "no server running" in stderr:
+        if (
+            "no server running" in stderr
+            or "can't find server" in stderr
+            or ("error connecting to" in stderr and "no such file or directory" in stderr)
+        ):
             return {
                 "session_id": session_id,
                 "panes": [],
@@ -82209,10 +82340,7 @@ async def quiesce_managed_update_service_cgroup(
         return
     retired_terminals = await TERMINAL_ATTACHMENTS.close_admission_and_all()
     if retired_terminals:
-        logger.info(
-            "server update retired terminal attachment transports count=%d",
-            retired_terminals,
-        )
+        logger.info("server update retired terminal attachments=%d", retired_terminals)
     await close_managed_update_provider_managers()
     await wait_for_managed_update_service_cgroup_clear(
         service_cgroup=service_cgroup,
@@ -92279,14 +92407,38 @@ async def reorder_surfaces(req: SurfaceOrderRequest) -> dict[str, Any]:
 
 @app.delete("/api/surfaces/{surface_id}")
 async def delete_surface(surface_id: str) -> dict[str, Any]:
-    async with session_lifecycle_lock(surface_id), TERMINAL_SHELLS_LOCK:
-        if SURFACES.pop(surface_id, None) is None:
-            raise HTTPException(status_code=404, detail="surface not found")
-        shell = TERMINAL_SHELLS.pop(surface_id, None)
-    if shell is not None:
-        await shell.kill()
-    await PORT_TUNNELS.close_session(surface_id, code=PORT_TUNNEL_CLOSE_NOT_FOUND, reason="Browser tab was closed")
-    save_surfaces()
+    shell: TerminalShell | None = None
+    async with session_lifecycle_lock(surface_id):
+        async with TERMINAL_SHELLS_LOCK:
+            if SURFACES.pop(surface_id, None) is None:
+                raise HTTPException(status_code=404, detail="surface not found")
+            shell = TERMINAL_SHELLS.pop(surface_id, None)
+        retire_task = asyncio.create_task(
+            retire_session_port_tunnels(
+                surface_id,
+                code=PORT_TUNNEL_CLOSE_NOT_FOUND,
+                reason="Browser tab was closed",
+            )
+        )
+        try:
+            try:
+                await asyncio.shield(retire_task)
+            except asyncio.CancelledError:
+                with suppress(BaseException):
+                    await join_task_despite_caller_cancellation(retire_task)
+                raise
+        finally:
+            try:
+                if shell is not None:
+                    kill_task = asyncio.create_task(shell.kill())
+                    try:
+                        await asyncio.shield(kill_task)
+                    except asyncio.CancelledError:
+                        with suppress(BaseException):
+                            await join_task_despite_caller_cancellation(kill_task)
+                        raise
+            finally:
+                save_surfaces()
     return {"deleted": True}
 
 
@@ -105219,16 +105371,21 @@ async def session_terminal(
 
         output_task = asyncio.create_task(pump_output())
         input_task = asyncio.create_task(receive_input())
-        done, pending = await asyncio.wait(
-            {output_task, input_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            with suppress(WebSocketDisconnect, RuntimeError, OSError):
-                task.result()
+        try:
+            done, _pending = await asyncio.wait(
+                {output_task, input_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                with suppress(WebSocketDisconnect, RuntimeError, OSError):
+                    task.result()
+        finally:
+            for task in (output_task, input_task):
+                if not task.done():
+                    task.cancel()
+            for task in (output_task, input_task):
+                with suppress(BaseException):
+                    await join_task_despite_caller_cancellation(task)
     except (WebSocketDisconnect, TerminalAttachmentAdmissionClosed):
         pass
     except Exception as exc:
@@ -105236,9 +105393,7 @@ async def session_terminal(
         with suppress(RuntimeError):
             await ws.send_json({"type": "error", "message": str(exc)[:1000]})
     finally:
-        if process is not None and master_fd is not None:
-            await asyncio.to_thread(stop_terminal_client, process, master_fd)
-        await TERMINAL_ATTACHMENTS.release(ws)
+        await TERMINAL_ATTACHMENTS.stop_and_release(ws)
         with suppress(RuntimeError):
             await ws.close()
 
@@ -105730,7 +105885,12 @@ REMOTE_SERVERS = remote_servers.RemoteServerManager(STATE_DIR, source_dir=SERVER
     ssh_aliases=STATE_DIR == Path.home() / ".agentsdock",
     provider_auth_source=None if HUB_PROVIDER_INSTALL else issue_hub_provider_grant)
 remote_servers.register_remote_server_routes(
-    app, manager=REMOTE_SERVERS, authorize_admin=require_native_admin_control, websocket_authorized=websocket_authorized,
+    app,
+    manager=REMOTE_SERVERS,
+    authorize_admin=require_native_admin_control,
+    proxy_authorized=lambda request: bool(AGENT_TOKEN) and request_authorized(request),
+    websocket_authorized=lambda ws: bool(AGENT_TOKEN) and websocket_authorized(ws),
+    port_tunnel_websocket_authorized=port_tunnel_websocket_authorized,
     # Update & redeploy all: the hub's own running chats (as /api/health lists them), CLI updates and restart.
     hub_running_chat_count=lambda: len(BUSY_SESSIONS), hub_update_cli=update_hub_cli, hub_restart=restart_hub_process,
     gzip_route=GzipWhenAcceptedRoute,

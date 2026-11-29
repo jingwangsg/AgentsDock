@@ -684,4 +684,63 @@ describe('TerminalSurface', () => {
     expect(terminalApi.disconnect).toHaveBeenCalledWith('profile-a', 4, 'term_abc')
     expect(xterm.instances[0].dispose).toHaveBeenCalledOnce()
   })
+
+  it('does not steal focus from an active input or modal and ignores stale connect rejections', async () => {
+    let rejectFirst!: (reason: unknown) => void
+    terminalApi.connect
+      .mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { rejectFirst = reject }))
+      .mockResolvedValueOnce(undefined)
+
+    const { rerender } = render(<TerminalSurface surface={surface} active />)
+    await waitFor(() => expect(terminalApi.connect).toHaveBeenCalledTimes(1))
+    const terminal = xterm.instances[0]
+
+    // Rotating profileGeneration cancels the first connect attempt and starts a live one.
+    act(() => { useAppStore.setState({ profileGeneration: 5 }) })
+    await waitFor(() => expect(terminalApi.connect).toHaveBeenCalledTimes(2))
+    act(() => {
+      for (const listener of listeners['terminal:state'] ?? []) {
+        listener({ profileId: 'profile-a', profileGeneration: 5, sessionId: 'term_abc', state: 'connected' })
+      }
+    })
+    // A late rejection from the superseded connect() must not flip the live connection into 'error'.
+    await act(async () => {
+      rejectFirst(new Error('stale failure'))
+      await Promise.resolve()
+    })
+    expect(screen.queryByText('stale failure')).not.toBeInTheDocument()
+
+    // While another input (such as Find or Rename) has focus, reconnect/activate must not steal focus.
+    const externalInput = document.createElement('input')
+    document.body.appendChild(externalInput)
+    externalInput.focus()
+    terminal.focus.mockClear()
+    rerender(<TerminalSurface surface={surface} active={false} />)
+    rerender(<TerminalSurface surface={surface} active />)
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+    act(() => {
+      for (const listener of listeners['terminal:state'] ?? []) {
+        listener({ profileId: 'profile-a', profileGeneration: 5, sessionId: 'term_abc', state: 'connected' })
+      }
+    })
+    expect(terminal.focus).not.toHaveBeenCalled()
+    expect(externalInput).toHaveFocus()
+    externalInput.remove()
+  })
+
+  it('focuses the find input after opening Find from the right-click context menu', async () => {
+    const { view, terminal } = await openConnected()
+    await nextFrame()
+    const host = view.container.querySelector('.terminal-surface-host') as HTMLElement
+    terminal.focus.mockClear()
+
+    fireEvent.contextMenu(host)
+    const findItem = await screen.findByRole('menuitem', { name: /^Find/ })
+    fireEvent.click(findItem)
+
+    const input = await screen.findByRole('textbox', { name: 'Find' })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+    expect(input).toHaveFocus()
+    expect(terminal.focus).not.toHaveBeenCalled()
+  })
 })

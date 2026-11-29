@@ -230,4 +230,108 @@ describe('terminal and browser tabs', () => {
     await useAppStore.getState().refreshSessions()
     await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(1))
   })
+
+  it('merges concurrent out-of-order updateSurface responses per field and protects mutations from stale refreshSurfaces', async () => {
+    const initial: Surface = { id: 'browser_1', kind: 'browser', name: null, folder: 'General', cwd: null, url: null, page_title: null, created_at: '', updated_at: '1' }
+    let resolveUrl!: (value: Surface) => void
+    let resolveTitle!: (value: Surface) => void
+    let resolveList!: (value: Surface[]) => void
+    api.list.mockImplementation(() => new Promise<Surface[]>(resolve => { resolveList = resolve }))
+    api.update
+      .mockImplementationOnce(() => new Promise<Surface>(resolve => { resolveUrl = resolve }))
+      .mockImplementationOnce(() => new Promise<Surface>(resolve => { resolveTitle = resolve }))
+    useAppStore.setState({ surfaces: [initial], activeProfileId: 'p1', profileGeneration: 1 })
+
+    const staleRefresh = useAppStore.getState().refreshSurfaces()
+    const urlReq = useAppStore.getState().updateSurface('browser_1', { url: 'https://example.com' })
+    const titleReq = useAppStore.getState().updateSurface('browser_1', { page_title: 'Example' })
+
+    // Title response resolves first, then older URL response resolves without clobbering page_title.
+    resolveTitle({ ...initial, url: null, page_title: 'Example', updated_at: '3' })
+    await titleReq
+    resolveUrl({ ...initial, url: 'https://example.com', page_title: null, updated_at: '2' })
+    await urlReq
+    resolveList([initial])
+    await staleRefresh
+
+    expect(useAppStore.getState().surfaces[0]).toMatchObject({
+      url: 'https://example.com',
+      page_title: 'Example'
+    })
+  })
+
+  it('does not commit surfacesRevision when refreshSurfaces fails so the next health event retries', async () => {
+    const handlers = new Map<string, (payload: unknown) => void>()
+    const stored: Surface[] = [{ id: 'term_9', kind: 'terminal', name: null, folder: 'General', cwd: '/tmp', url: null, page_title: null, created_at: '', updated_at: '' }]
+    api.list.mockRejectedValueOnce(new Error('transient network error')).mockResolvedValueOnce(stored)
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        surfaces: api,
+        bootstrap: vi.fn().mockResolvedValue({ settings: { serverUrl: 'http://example.test', hasAccessToken: false, serverSetupComplete: true }, health: { ok: true }, sessions: [], jobs: [], runtimeCatalog: null, folderOrder: [], collapsedFolders: [], archivedCollapsed: false }),
+        native: { log: vi.fn().mockResolvedValue(undefined), setBadge: vi.fn().mockResolvedValue(undefined) },
+        events: { on: vi.fn((channel: string, handler: (payload: unknown) => void) => { handlers.set(channel, handler); return () => {} }) }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({ initialized: false, activeProfileId: null, profileGeneration: 0, surfaces: [], surfacesRevision: undefined })
+    await useAppStore.getState().initialize()
+
+    const report = (surfaces_revision: number) => handlers.get('server:connection')?.({ profileId: null, profileGeneration: 0, connected: true, health: { ok: true, surfaces_revision } })
+    report(9)
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(1))
+    expect(useAppStore.getState().surfacesRevision).toBeUndefined()
+
+    report(9)
+    await vi.waitFor(() => expect(useAppStore.getState().surfaces).toEqual(stored))
+    expect(useAppStore.getState().surfacesRevision).toBe(9)
+  })
+
+  it('moves surfaces on deleteFolder and preserves open surfaces when profileGeneration rotates in place', async () => {
+    const handlers = new Map<string, (payload: unknown) => void>()
+    const workSurface: Surface = { id: 'browser_work', kind: 'browser', name: null, folder: 'Work', cwd: null, url: 'https://example.com', page_title: null, created_at: '', updated_at: '' }
+    api.update.mockResolvedValue({ ...workSurface, folder: 'General' })
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        surfaces: api,
+        sessions: { list: vi.fn().mockResolvedValue([]), update: vi.fn().mockResolvedValue(undefined) },
+        preferences: { get: vi.fn().mockResolvedValue([]), set: vi.fn().mockResolvedValue(undefined) },
+        folders: { setOrder: vi.fn().mockResolvedValue(undefined) },
+        bootstrap: vi.fn().mockResolvedValue({ settings: { serverUrl: 'http://example.test', hasAccessToken: false, serverSetupComplete: true }, health: { ok: true }, sessions: [], jobs: [], runtimeCatalog: null, folderOrder: ['General', 'Work'], collapsedFolders: [], archivedCollapsed: false }),
+        native: { log: vi.fn().mockResolvedValue(undefined), setBadge: vi.fn().mockResolvedValue(undefined) },
+        events: { on: vi.fn((channel: string, handler: (payload: unknown) => void) => { handlers.set(channel, handler); return () => {} }) }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      initialized: false,
+      activeProfileId: 'p1',
+      profileGeneration: 1,
+      sessions: [],
+      surfaces: [workSurface],
+      selectedSurfaceId: 'browser_work',
+      surfacesRevision: 5,
+      folderOrder: ['General', 'Work'],
+      sharedFolderOrder: false
+    })
+    await useAppStore.getState().initialize()
+    useAppStore.setState({
+      activeProfileId: 'p1',
+      profileGeneration: 1,
+      sessions: [],
+      surfaces: [workSurface],
+      selectedSurfaceId: 'browser_work',
+      surfacesRevision: 5,
+      folderOrder: ['General', 'Work'],
+      sharedFolderOrder: false
+    })
+
+    await useAppStore.getState().deleteFolder('Work')
+    expect(api.update).toHaveBeenCalledWith('browser_work', { folder: 'General' })
+    expect(useAppStore.getState().surfaces[0].folder).toBe('General')
+
+    handlers.get('server:profiles')?.({ profiles: [], activeProfileId: 'p1', profileGeneration: 2 })
+    expect(useAppStore.getState().surfaces).toEqual([{ ...workSurface, folder: 'General' }])
+    expect(useAppStore.getState().selectedSurfaceId).toBe('browser_work')
+    expect(useAppStore.getState().surfacesRevision).toBe(5)
+  })
 })

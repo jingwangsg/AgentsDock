@@ -9,6 +9,7 @@ export const TERMINAL_FONT_SIZE_MAX = 32
 
 /** The setting, a tab's zoom and a pinch all stay whole pixels within the desktop's bounds. */
 export function clampTerminalFontSize(size: number): number {
+  if (!Number.isFinite(size)) return TERMINAL_FONT_SIZE_MIN
   return Math.min(TERMINAL_FONT_SIZE_MAX, Math.max(TERMINAL_FONT_SIZE_MIN, Math.round(size)))
 }
 

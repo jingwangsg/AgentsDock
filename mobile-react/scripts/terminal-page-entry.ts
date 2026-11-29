@@ -77,6 +77,8 @@ function applyTheme(): void {
     background: options.background, foreground: options.foreground, cursor: options.cursor, cursorAccent: options.background, selectionBackground: options.selection,
   }
   document.documentElement.style.background = options.background
+  document.body.style.background = options.background
+  host.style.background = options.background
   selectLayer.style.color = options.foreground
   selectLayer.style.background = options.background
 }
@@ -114,6 +116,7 @@ try {
   // No WebGL2: xterm.js keeps its DOM renderer.
 }
 applyTheme()
+document.fonts?.addEventListener?.('loadingdone', () => term.clearTextureAtlas())
 
 // Replayed queries. Registered after the addons: the parser asks the newest handler first, and
 // these return true (consumed) only for an already answered query, so live ones are answered.
@@ -284,8 +287,11 @@ const scrollByTouch = (lines: number, touch: Touch) => {
 }
 host.addEventListener('touchstart', event => {
   if (event.touches.length === 2) {
-    const size = term.options.fontSize ?? options.fontSize
-    gesture = { kind: 'pinch', startDistance: fingerDistance(event.touches), startSize: size, size }
+    const startDistance = fingerDistance(event.touches)
+    if (startDistance > 0) {
+      const size = term.options.fontSize ?? options.fontSize
+      gesture = { kind: 'pinch', startDistance, startSize: size, size }
+    }
     event.preventDefault()
   } else if (event.touches.length === 1) {
     const touch = event.touches[0]
@@ -421,7 +427,9 @@ fitIfLaidOut()
 let link: TerminalLink = config.exited ? { write() {}, writeBinary() {}, resize() {}, close() {} } : connect()
 term.onData(data => link.write(withModifiers(data)))
 term.onBinary(data => link.writeBinary(data))
-term.onResize(({ cols, rows }) => link.resize(cols, rows))
+term.onResize(({ cols, rows }) => {
+  if (!outOfSight()) link.resize(cols, rows)
+})
 
 // A hidden tab keeps reading its output but draws nothing: with the terminal out of the layout, xterm.js pauses
 // its renderer until it is shown again.

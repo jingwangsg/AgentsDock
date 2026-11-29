@@ -27,7 +27,6 @@ private const val TUNNEL_OPEN_TIMEOUT_SECONDS = 15L
 private const val READ_CHUNK_BYTES = 64 * 1024
 // The server takes frames up to 1 MiB; past this much unsent data the local reader waits.
 private const val SEND_HIGH_WATER_BYTES = 1024 * 1024L
-private val IPV4_LITERAL = Regex("""\d{1,3}(\.\d{1,3}){3}""")
 
 /**
  * Where connections go: one browser tab's port tunnel on the selected server. `allHosts`
@@ -85,7 +84,7 @@ class LoopbackSocksProxy(private val http: OkHttpClient) {
         return
       }
       val hostQuery = if (isLoopback(request.host)) "" else "?host=${URLEncoder.encode(request.host, "UTF-8")}"
-      val bridge = TunnelBridge(client)
+      val bridge = TunnelBridge(client, output, request)
       tunnel = http.newWebSocket(
         Request.Builder()
           .url("${route.tunnelPrefix}${request.port}/tunnel/ws$hostQuery")
@@ -95,10 +94,8 @@ class LoopbackSocksProxy(private val http: OkHttpClient) {
       )
       if (!bridge.awaitOpen()) {
         tunnel.cancel()
-        request.reply(output, granted = false)
         return
       }
-      request.reply(output, granted = true)
       client.soTimeout = 0
       val buffer = ByteArray(READ_CHUNK_BYTES)
       while (true) {
@@ -119,23 +116,70 @@ class LoopbackSocksProxy(private val http: OkHttpClient) {
 }
 
 /** Writes what the server sends to the local connection, and ends it when the tunnel ends. */
-private class TunnelBridge(private val client: Socket) : WebSocketListener() {
+private class TunnelBridge(
+  private val client: Socket,
+  private val output: OutputStream,
+  private val request: ConnectRequest,
+) : WebSocketListener() {
+  private enum class State { OPENING, OPEN, CLOSED }
+
   private val opened = CountDownLatch(1)
-  @Volatile private var accepted = false
+  private var state = State.OPENING
+  private var granted = false
   @Volatile var finished = false
     private set
 
-  fun awaitOpen(): Boolean = opened.await(TUNNEL_OPEN_TIMEOUT_SECONDS, TimeUnit.SECONDS) && accepted
+  fun awaitOpen(): Boolean {
+    if (!opened.await(TUNNEL_OPEN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+      finish()
+      return false
+    }
+    return synchronized(this) { granted }
+  }
 
   override fun onOpen(webSocket: WebSocket, response: Response) {
-    accepted = response.header("Sec-WebSocket-Protocol") == TUNNEL_PROTOCOL
-    opened.countDown()
+    val accepted = response.header("Sec-WebSocket-Protocol") == TUNNEL_PROTOCOL
+    var cancelSocket = false
+    synchronized(this) {
+      if (state != State.OPENING) {
+        cancelSocket = true
+      } else if (!accepted) {
+        state = State.CLOSED
+        finished = true
+        cancelSocket = true
+        try { request.reply(output, granted = false) } catch (_: IOException) {}
+        opened.countDown()
+        closeQuietly(client)
+      } else {
+        try {
+          // Write the SOCKS reply before returning to OkHttp's reader loop so the first binary frame cannot race ahead of it.
+          request.reply(output, granted = true)
+          granted = true
+          state = State.OPEN
+        } catch (_: IOException) {
+          state = State.CLOSED
+          finished = true
+          cancelSocket = true
+          closeQuietly(client)
+        } finally {
+          opened.countDown()
+        }
+      }
+    }
+    if (cancelSocket) webSocket.cancel()
   }
 
   override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-    try {
-      client.getOutputStream().write(bytes.toByteArray())
-    } catch (_: IOException) {
+    var failed = false
+    synchronized(this) {
+      if (state != State.OPEN) return
+      try {
+        output.write(bytes.toByteArray())
+      } catch (_: IOException) {
+        failed = true
+      }
+    }
+    if (failed) {
       webSocket.cancel()
       finish()
     }
@@ -157,9 +201,17 @@ private class TunnelBridge(private val client: Socket) : WebSocketListener() {
   override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = finish()
 
   private fun finish() {
-    finished = true
-    opened.countDown()
-    closeQuietly(client)
+    synchronized(this) {
+      if (state == State.CLOSED) return
+      val wasOpening = state == State.OPENING
+      state = State.CLOSED
+      finished = true
+      if (wasOpening) {
+        try { request.reply(output, granted = false) } catch (_: IOException) {}
+      }
+      opened.countDown()
+      closeQuietly(client)
+    }
   }
 }
 
@@ -184,13 +236,25 @@ private fun readConnectRequest(input: DataInputStream, output: OutputStream): Co
       readNulTerminated(input) // user id
       // SOCKS4a: an address of 0.0.0.x (x > 0) means the host name follows.
       val named = address[0] == 0.toByte() && address[1] == 0.toByte() && address[2] == 0.toByte() && address[3] != 0.toByte()
-      val host = if (named) readNulTerminated(input) else InetAddress.getByAddress(address).hostAddress!!
-      return if (command == 1) ConnectRequest(4, host, port) else null
+      val host = if (named) {
+        readNulTerminated(input)
+      } else {
+        InetAddress.getByAddress(address).hostAddress!!
+      }
+      if (command != 1) return null
+      if (host.isEmpty()) {
+        // SOCKS4a failure 0x5B: request rejected or failed.
+        output.write(byteArrayOf(0, 0x5B, 0, 0, 0, 0, 0, 0))
+        output.flush()
+        return null
+      }
+      return ConnectRequest(4, host, port)
     }
     5 -> {
       val methods = ByteArray(input.readUnsignedByte()).also(input::readFully)
       if (0.toByte() !in methods) {
         output.write(byteArrayOf(5, 0xFF.toByte()))
+        output.flush()
         return null
       }
       output.write(byteArrayOf(5, 0))
@@ -200,12 +264,22 @@ private fun readConnectRequest(input: DataInputStream, output: OutputStream): Co
       input.readUnsignedByte() // reserved
       val host = when (input.readUnsignedByte()) {
         1 -> InetAddress.getByAddress(ByteArray(4).also(input::readFully)).hostAddress!!
-        3 -> String(ByteArray(input.readUnsignedByte()).also(input::readFully), Charsets.US_ASCII)
+        3 -> {
+          val length = input.readUnsignedByte()
+          String(ByteArray(length).also(input::readFully), Charsets.US_ASCII)
+        }
         4 -> InetAddress.getByAddress(ByteArray(16).also(input::readFully)).hostAddress!!
         else -> return null
       }
       val port = input.readUnsignedShort()
-      return if (command == 1) ConnectRequest(5, host, port) else null
+      if (command != 1) return null
+      if (host.isEmpty()) {
+        // SOCKS5 failure 0x01: general SOCKS server failure (empty domain name).
+        output.write(byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        output.flush()
+        return null
+      }
+      return ConnectRequest(5, host, port)
     }
     else -> return null
   }
@@ -221,12 +295,77 @@ private fun readNulTerminated(input: DataInputStream): String {
   }
 }
 
+private fun parseIpv4(value: String): ByteArray? {
+  val parts = value.split('.')
+  if (parts.size != 4) return null
+  val out = ByteArray(4)
+  for (i in 0 until 4) {
+    val part = parts[i]
+    if (part.isEmpty() || part.length > 3 || (part.length > 1 && part[0] == '0') || !part.all { it in '0'..'9' }) return null
+    val octet = part.toInt()
+    if (octet !in 0..255) return null
+    out[i] = octet.toByte()
+  }
+  return out
+}
+
+private fun parseIpv6Groups(segment: String, allowIpv4Tail: Boolean): List<Int>? {
+  if (segment.isEmpty()) return emptyList()
+  val tokens = segment.split(':')
+  val groups = ArrayList<Int>(8)
+  for ((index, token) in tokens.withIndex()) {
+    if (token.isEmpty()) return null
+    if (allowIpv4Tail && index == tokens.lastIndex && '.' in token) {
+      val ipv4 = parseIpv4(token) ?: return null
+      groups.add(((ipv4[0].toInt() and 0xff) shl 8) or (ipv4[1].toInt() and 0xff))
+      groups.add(((ipv4[2].toInt() and 0xff) shl 8) or (ipv4[3].toInt() and 0xff))
+    } else {
+      if (token.length !in 1..4 || !token.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+      groups.add(token.toInt(16))
+    }
+  }
+  return groups
+}
+
+private fun parseIpv6(value: String): ByteArray? {
+  if (value.isEmpty()) return null
+  val doubleColon = value.indexOf("::")
+  val groups = if (doubleColon < 0) {
+    val full = parseIpv6Groups(value, allowIpv4Tail = true) ?: return null
+    if (full.size != 8) return null
+    full
+  } else {
+    if (value.indexOf("::", doubleColon + 2) >= 0) return null
+    val left = parseIpv6Groups(value.substring(0, doubleColon), allowIpv4Tail = false) ?: return null
+    val right = parseIpv6Groups(value.substring(doubleColon + 2), allowIpv4Tail = true) ?: return null
+    val zeros = 8 - left.size - right.size
+    if (zeros < 1) return null
+    ArrayList<Int>(8).apply {
+      addAll(left)
+      repeat(zeros) { add(0) }
+      addAll(right)
+    }
+  }
+  val bytes = ByteArray(16)
+  for (i in 0 until 8) {
+    bytes[i * 2] = (groups[i] ushr 8).toByte()
+    bytes[i * 2 + 1] = (groups[i] and 0xff).toByte()
+  }
+  return bytes
+}
+
 /** localhost names and loopback literals only; a name is never resolved here. */
 internal fun isLoopback(host: String): Boolean {
-  val name = host.lowercase().trimEnd('.').removePrefix("[").removeSuffix("]")
+  val trimmed = host.lowercase().trimEnd('.')
+  val name = if (trimmed.startsWith("[") && trimmed.endsWith("]")) trimmed.substring(1, trimmed.length - 1) else trimmed
   if (name == "localhost" || name.endsWith(".localhost")) return true
-  if (!IPV4_LITERAL.matches(name) && ':' !in name) return false
-  return try { InetAddress.getByName(name).isLoopbackAddress } catch (_: IOException) { false }
+  parseIpv4(name)?.let { return it[0] == 127.toByte() }
+  if (':' !in name) return false
+  val bytes = parseIpv6(name) ?: return false
+  val isIpv6Loopback = (0 until 15).all { bytes[it] == 0.toByte() } && bytes[15] == 1.toByte()
+  val isIpv4MappedLoopback = (0 until 10).all { bytes[it] == 0.toByte() } &&
+    bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte() && bytes[12] == 127.toByte()
+  return isIpv6Loopback || isIpv4MappedLoopback
 }
 
 private fun closeQuietly(socket: Socket) {

@@ -182,8 +182,11 @@ try {
   sessionsHang = true
   const inFlight = store.client.sessions()
   await waitFor(() => log.at(-1)?.path === '/api/sessions', 'the request did not reach the second address')
+  const revisionBeforeBackground = useAppStore.getState().validationRevision
   appState.__emitAppState('background')
   await assert.rejects(inFlight, AgentServerClientUnvalidatedError)
+  assert.equal(useAppStore.getState().connected, false, 'leaving foreground on a second address marks the connection unvalidated right away')
+  assert.ok(useAppStore.getState().validationRevision > revisionBeforeBackground, 'revoking validation notifies subscribed views immediately')
   sessionsHang = false
   mark = log.length
   appState.__emitAppState('active')

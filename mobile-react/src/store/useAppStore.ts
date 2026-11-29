@@ -162,6 +162,7 @@ let streamGeneration = 0
 let selectionEpoch = 0
 let historyPagingEpoch = 0
 let timelineSeekIntentEpoch = 0
+let surfacesMutationEpoch = 0
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 let periodicRefreshInFlight = false
 let inactiveProbeInFlight = false
@@ -437,6 +438,9 @@ function installConnection(
         if (owner) failedSecondAddressProfileIds.add(owner.id)
         forgetSecondAddresses()
       },
+      onValidationChange: () => {
+        if (connectionIsCurrent(next)) set(state => ({ validationRevision: state.validationRevision + 1 }))
+      },
       // Open at a second address only while the current proof allows exactly this address.
       addressOpen: () => {
         if (!usesSecondAddress(next)) return true
@@ -449,7 +453,7 @@ function installConnection(
   activeConnection = next
   client = next.client
   previous.client.dispose()
-  set(emptyAgentRouteState())
+  set(state => ({ ...emptyAgentRouteState(), validationRevision: state.validationRevision + 1 }))
   return next
 }
 
@@ -764,6 +768,8 @@ interface AppState {
   profiles: PublicServerProfile[]
   activeProfileId: string | null
   profileGeneration: number
+  /** Monotonic revision incremented when client validation changes or a new client is installed. */
+  validationRevision: number
   switchingProfileId: string | null
   workspaceAdopting: boolean
   connected: boolean
@@ -913,7 +919,7 @@ interface AppState {
   updateSurface(surfaceId: string, patch: UpdateSurfaceInput, expectedGeneration?: number): Promise<void>
   reorderSurfaces(ids: string[], expectedGeneration?: number): Promise<void>
   removeSurface(surfaceId: string, expectedGeneration?: number): Promise<void>
-  selectSession(sessionId: string, expectedGeneration?: number): Promise<void>
+  selectSession(sessionId: string, expectedGeneration?: number, options?: { preserveSurface?: boolean }): Promise<void>
   syncSelectedSession(reason?: SyncReason): Promise<void>
   loadOlder(sessionId?: string): Promise<number>
   seekTimelineResult(result: TimelineSearchResult, expectedGeneration?: number): Promise<boolean>
@@ -995,6 +1001,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   profiles: [],
   activeProfileId: null,
   profileGeneration: 0,
+  validationRevision: 0,
   switchingProfileId: null,
   workspaceAdopting: false,
   connected: false,
@@ -1470,6 +1477,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       hubRegistryEdits += 1
     }
+    let removedOwnedSecondAddress = false
     await withProfileMutation(async () => {
       if (profileId === get().activeProfileId) throw new Error('Switch to another server before removing this profile.')
       const removed = get().profiles.find(profile => profile.id === profileId)
@@ -1478,9 +1486,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!profiles.length) throw new Error('At least one server profile is required.')
       await saveProfileSettings({ schemaVersion: 2, activeProfileId: get().activeProfileId ?? profiles[0].id, profiles, fontScale: get().fontScale, appearance: get().appearance })
       if (profileId === get().activeProfileId) throw new Error('The active server changed while removal was being saved.')
+      removedOwnedSecondAddress = get().secondAddressInUse?.profileId === profileId
       set(state => ({ profiles: state.profiles.filter(profile => profile.id !== profileId) }))
       await deleteProfileToken(profileId, removed.credentialVersion).catch(() => undefined)
     })
+    if (removedOwnedSecondAddress) {
+      provenSecondAddresses.delete(profileId)
+      failedSecondAddressProfileIds.delete(profileId)
+      set({ secondAddressInUse: null })
+      activeConnection.client.revokeValidation()
+    }
   },
 
   async reorderServerProfiles(profileIds) {
@@ -1662,7 +1677,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     void Promise.all(saves).catch(error => { if (connectionIsCurrent(scope)) set({ error: errorMessage(error) }) })
       if (selected) {
         try {
-          await get().selectSession(selected)
+          await get().selectSession(selected, undefined, { preserveSurface: true })
         } catch (error) {
           if (isStaleConnectionError(error, scope)) return
           const message = errorMessage(error)
@@ -1951,9 +1966,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     try { scope = captureValidatedConnection(get, expectedGeneration) } catch { return }
     // The list is read after this health, so it is at least this new.
     const revision = get().health?.surfaces_revision ?? null
+    const mutationEpoch = surfacesMutationEpoch
     let surfaces: Surface[]
     try { surfaces = await scope.client.listSurfaces() } catch { return }
-    if (!connectionIsCurrent(scope)) return
+    if (!connectionIsCurrent(scope) || mutationEpoch !== surfacesMutationEpoch) return
     set(state => ({ surfaces, surfacesRevision: revision, selectedSurfaceId: surfaces.some(surface => surface.id === state.selectedSurfaceId) ? state.selectedSurfaceId : null }))
   },
 
@@ -1966,6 +1982,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // the terminal opens in the account's home directory instead (the server default).
     const newest = newestChatInFolder(state.sessions, folder)
     const remote = hubProxyRemoteId(state.serverURL) !== null
+    surfacesMutationEpoch += 1
     try {
       const surface = await scope.client.createSurface({
         kind,
@@ -1974,6 +1991,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...(kind === 'browser' && url ? { url } : {}),
       })
       if (!connectionIsCurrent(scope)) return false
+      surfacesMutationEpoch += 1
       set(current => ({ surfaces: [...current.surfaces.filter(item => item.id !== surface.id), surface], selectedSurfaceId: surface.id }))
       return true
     } catch (error) {
@@ -2002,10 +2020,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   async updateSurface(surfaceId, patch, expectedGeneration) {
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope || !get().surfaces.some(surface => surface.id === surfaceId)) return
+    surfacesMutationEpoch += 1
     set(state => ({ surfaces: state.surfaces.map(surface => surface.id === surfaceId ? { ...surface, ...patch } : surface) }))
     try {
       const updated = await scope.client.updateSurface(surfaceId, patch)
       if (!connectionIsCurrent(scope)) return
+      surfacesMutationEpoch += 1
       set(state => ({ surfaces: state.surfaces.map(surface => surface.id === surfaceId ? updated : surface) }))
     } catch (error) {
       if (isStaleConnectionError(error, scope)) return
@@ -2025,10 +2045,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       const listed = ids.map(id => surfaces.find(surface => surface.id === id) as Surface)[Symbol.iterator]()
       return surfaces.map(surface => chosen.has(surface.id) ? listed.next().value as Surface : surface)
     }
+    surfacesMutationEpoch += 1
     set(state => ({ surfaces: slots(state.surfaces) }))
     try {
       const surfaces = await scope.client.reorderSurfaces(ids)
       if (!connectionIsCurrent(scope)) return
+      surfacesMutationEpoch += 1
       set({ surfaces })
     } catch (error) {
       if (isStaleConnectionError(error, scope)) return
@@ -2040,6 +2062,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   async removeSurface(surfaceId, expectedGeneration) {
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope || !get().surfaces.some(surface => surface.id === surfaceId)) return
+    surfacesMutationEpoch += 1
     set(state => ({
       surfaces: state.surfaces.filter(surface => surface.id !== surfaceId),
       selectedSurfaceId: state.selectedSurfaceId === surfaceId ? null : state.selectedSurfaceId,
@@ -2053,7 +2076,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  async selectSession(sessionId, expectedGeneration) {
+  async selectSession(sessionId, expectedGeneration, options) {
     if (expectedGeneration !== undefined && expectedGeneration !== get().profileGeneration) return
     const scope = captureConnection()
     if (scope.namespaceAdopting) return
@@ -2062,10 +2085,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     historyPagingEpoch += 1
     stopSelectedStream()
     const existing = get().snapshots[sessionId]
-    set({
+    set(state => ({
       selectedSessionId: sessionId,
-      // Opening a chat leaves the terminal or browser tab.
-      selectedSurfaceId: null,
+      // Opening a chat leaves the terminal or browser tab, unless syncing the underlying chat in the background.
+      selectedSurfaceId: options?.preserveSurface ? state.selectedSurfaceId : null,
       historyWindow: null,
       error: null,
       liveConnected: false,
@@ -2073,7 +2096,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       syncStatus: existing ? 'cached' : 'syncing',
       syncError: null,
       loadingSessionId: existing ? null : sessionId,
-    })
+    }))
     void saveCurrentWorkspace(get)
     let snapshot: Snapshot | undefined = existing
     if (!snapshot) {
@@ -3688,7 +3711,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       })
       scheduleCurrentWorkspaceSave(get)
-      if (next) await get().selectSession(next)
+      if (deletedSelectedSession && next) await get().selectSession(next, undefined, { preserveSurface: true })
       else if (deletedSelectedSession) {
         set({ liveConnected: false, syncSessionId: null, syncStatus: 'idle', syncError: null, lastTimelineSyncAt: null })
       }
@@ -5727,12 +5750,13 @@ function installAppLifecycle(
       // return. Its client is closed (addressOpen) from now on, and requests already on their way there are aborted.
       provenSecondAddresses.clear()
       failedSecondAddressProfileIds.clear()
-      if (usesSecondAddress(activeConnection)) activeConnection.client.revokeValidation()
+      const revokedSecondAddress = usesSecondAddress(activeConnection)
+      if (revokedSecondAddress) activeConnection.client.revokeValidation()
       cancelSyncRecovery(set)
       stopForegroundRefreshTimer()
       stopSelectedStream()
       const state = get()
-      if (activeConnection.client.isValidated && !usesSecondAddress(activeConnection)
+      if (activeConnection.client.isValidated && !revokedSecondAddress
         && state.health?.capabilities?.session_summary_events_v1?.available) {
         backgroundTurnIds = new Set([...state.activeSessionIds, ...state.sendingSessionIds])
       }
@@ -5740,9 +5764,10 @@ function installAppLifecycle(
       if (readReceiptTimer) clearTimeout(readReceiptTimer)
       readReceiptTimer = null
       set(state => ({
+        connected: revokedSecondAddress ? false : state.connected,
         connecting: false,
         liveConnected: false,
-        syncStatus: state.selectedSessionId ? (state.connected ? 'cached' : 'offline') : state.syncStatus,
+        syncStatus: state.selectedSessionId ? (state.connected && !revokedSecondAddress ? 'cached' : 'offline') : state.syncStatus,
       }))
       if (get().activeProfileId) void saveCurrentWorkspace(get).catch(() => undefined)
       return

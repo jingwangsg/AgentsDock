@@ -8,6 +8,7 @@ function initialState(): AppState {
   return {
     activeProfileId: 'profile-a',
     profileGeneration: 1,
+    validationRevision: 0,
     connected: true,
     connecting: false,
     workspaceAdopting: false,
