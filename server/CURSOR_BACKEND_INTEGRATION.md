@@ -74,11 +74,35 @@ Each turn launches the exact admitted executable in print mode with
   CLI reports its end under the same id in a `task_notification` line or in
   the result of an `await` call. A turn whose background command never ends
   therefore stays open until Stop or the absolute limit.
-  A start that the idle limit ends is continued in the same turn:
-  the server starts the CLI again on the same conversation with the prompt
-  `go on` and adds a notice to the turn. After 3 continues in a row without a
-  tool call or text the turn fails, and its error says how often it was
-  continued. A start that ended with RESOURCE_EXHAUSTED is retried the same
+  A start that the idle limit or a per-start stream ceiling ends is continued in the
+  same turn (for a stream ceiling, only after session init and when the conversation
+  root advanced on disk). Per-start stream ceilings are `CURSOR_MAX_STREAM_EVENTS`
+  (default 100,000, floor 20,000; counting non-delta lines), `CURSOR_MAX_STREAM_BYTES`
+  (default 512 MiB, floor 32 MiB; counting all raw stdout bytes including
+  `thinking/delta`), `CURSOR_MAX_TOOL_CALLS` (default 4,096 tool calls), and the
+  `PROCESS_STREAM_LIMIT` (`16 MiB`) single-line limit. A crossing line is decoded and
+  processed before ending the start (so a crossing `result` completes cleanly and a
+  crossing `tool_call/completed` persists its real output). Oversized single stdout
+  lines (`> PROCESS_STREAM_LIMIT`) are drained in 64 KiB chunks by
+  `BoundedStreamLineReader`: safe `tool_call/completed` lines (excluding `task`,
+  `await`, goal tools, and backgrounded calls) emit an omitted `tool_finished`
+  placeholder and keep the live CLI running; other oversized lines end the start and
+  auto-continue with single-line guidance naming the file when known. A separate
+  non-continuable per-start cap `CURSOR_MAX_ASSISTANT_TEXT_BYTES` (default 32 MiB,
+  floor 16 MiB) bounds persisted `assistant_text` without auto-continuing.
+  Idle continues (`idle_continues`) and stream-ceiling continues (`ceiling_continues`)
+  are counted separately against `CURSOR_IDLE_CONTINUE_LIMIT` (3): idle continues send
+  `go on`, whereas stream-ceiling continues close open foreground tools and active
+  foreground/background `task` sub-agents with `"Cursor tool stopped before completion."`
+  (marking sub-agents `"stopped"`) and send a truthful `[AgentsDock stream ceiling continue]`
+  prompt naming the ceiling, open tools, background shell commands, and fresh
+  `[AgentsDock interrupted sub-agents]` progress + `resume` guidance (skipped by rewind
+  and native import). After 3 consecutive continues of that kind, the turn fails and
+  names the per-start ceiling, measured counts/bytes, limit, and prior continue count
+  (persisting any interrupted sub-agents from the final start for the next user turn).
+  Every CLI start end logs raw line count, non-delta event count, byte count, and
+  ceiling status (without stream content).
+  A start that ended with RESOURCE_EXHAUSTED is retried the same
   way, after a wait, up to 8 times in a row; when the start waited past the
   response-cutoff threshold on an unfinished model request without a usage or
   rate-limit marker, the retry tells Cursor that the previous response was cut
