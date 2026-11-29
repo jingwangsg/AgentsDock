@@ -71013,6 +71013,9 @@ async def _run_cursor_process_impl(
     conversation_root = rewind_record.get("cursor_root_blob_id", None if sess.get("cursor_session_id") else "")
     # The retries in a row that made no progress, and the seconds waited before them.
     retries, retry_waited = 0, 0
+    # The continues in a row after an idle end that made no progress. Counted apart from the retries: each has
+    # its own limit, and each notice and error names its own count.
+    continues = 0
     # What the starts before the current one took: how many of text_parts, and how much of the absolute turn
     # timeout, their waits included.
     retried_text_parts, retried_seconds = 0, 0.0
@@ -71753,6 +71756,7 @@ async def _run_cursor_process_impl(
         # A start that added a tool call or text made progress: the count of retries in a row begins again.
         if started_tool_ids or finished_tool_ids or len(text_parts) > retried_text_parts:
             retries, retry_waited = 0, 0
+            continues = 0
         # The conversation's root before and after this start tells what the start stored. A conversation that had
         # nothing stored may still have nothing (new_session_root_blob_id); any other store that cannot be read
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
@@ -71776,14 +71780,14 @@ async def _run_cursor_process_impl(
             else None
         )
         # A start that the idle limit ended is continued without a wait, on the same terms: the conversation
-        # could be read, and the count of starts in a row without progress allows it (CURSOR_IDLE_CONTINUE_LIMIT).
-        # The error of a turn that is not continued says how often it was.
+        # could be read, and the count of continues in a row without progress allows it
+        # (CURSOR_IDLE_CONTINUE_LIMIT). The error of a turn that is not continued says how often it was.
         if idle_ended and not stopped:
-            if None not in (root_before, conversation_root) and retries < CURSOR_IDLE_CONTINUE_LIMIT:
+            if None not in (root_before, conversation_root) and continues < CURSOR_IDLE_CONTINUE_LIMIT:
                 retry_wait = 0
-            elif retries:
+            elif continues:
                 timeout_error += (
-                    f" The turn had already been continued automatically {retries} time{'s' if retries > 1 else ''} "
+                    f" The turn had already been continued automatically {continues} time{'s' if continues > 1 else ''} "
                     "in a row without progress."
                 )
         cursor_auth_signal = bool(
@@ -71948,7 +71952,7 @@ async def _run_cursor_process_impl(
             "text": (
                 f"Cursor produced no output for {CURSOR_IDLE_TIMEOUT_SECONDS:g} seconds while no tool call was running, and its "
                 "process was ended. The turn continues automatically in a new process. "
-                f"This is continue {retries + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
+                f"This is continue {continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
                 if idle_ended else
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
@@ -71993,7 +71997,11 @@ async def _run_cursor_process_impl(
             provider_prompt = CURSOR_PROVIDER_RETRY_PROMPT
         if not standalone_provider_context:
             rewind_record = {"cursor_root_blob_id": conversation_root}
-        retries, retry_waited, retried_text_parts = retries + 1, retry_waited + retry_wait, len(text_parts)
+        retried_text_parts = len(text_parts)
+        if idle_ended:
+            continues += 1
+        else:
+            retries, retry_waited = retries + 1, retry_waited + retry_wait
     await collect_manifest(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts, final=True)
     await collect_recent_leftover_manifests(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts)
     await publish_turn_code_diff(session_id, run_id, BACKEND_CURSOR, cwd, diff_baseline, changed_paths)

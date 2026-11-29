@@ -464,9 +464,8 @@ def normalize_cursor_stream_event(raw_line: str) -> dict[str, Any] | None:
             # `complete` with its `taskId`.
             background_reason = outcome_payload.get("backgroundReason")
             started = (
-                _cursor_background_task_id(
-                    outcome_payload.get("shellId", outcome_payload.get("agentId"))
-                )
+                _cursor_background_task_id(outcome_payload.get("shellId"))
+                or _cursor_background_task_id(outcome_payload.get("agentId"))
                 if isinstance(background_reason, str)
                 and background_reason
                 and not background_reason.endswith("_UNSPECIFIED")

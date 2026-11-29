@@ -1779,6 +1779,31 @@ print({last!r}, flush=True)
         self.assertEqual((terminal["type"], terminal["is_error"], terminal["message"]), ("turn_finished", True, error["message"]))
         self.assertNotIn(self.session_id, agent_server.BUSY_SESSIONS)
 
+    async def test_continues_and_retries_are_counted_apart_and_each_notice_names_its_own_count(self) -> None:
+        silent = {"hang": 60}
+        # Four retries after RESOURCE_EXHAUSTED, an idle end, a fifth retry, then a process that stays silent.
+        steps = [{"root": "root-1", **EXHAUSTED}, EXHAUSTED, EXHAUSTED, EXHAUSTED, silent, EXHAUSTED, silent, silent, silent]
+        with self._idle_limit_after_init(0.5), patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,) * 8):
+            events = await self._run_script(self._retried_cli(*steps))
+
+        def retried(number: int) -> str:
+            return (
+                "Cursor's model provider returned RESOURCE_EXHAUSTED. The turn is retried in 0 seconds. "
+                f"This is retry {number} of at most 8 in a row without progress."
+            )
+
+        self.assertEqual(self._notices(events), [
+            retried(1), retried(2), retried(3), retried(4), self.CONTINUED.format(1),
+            retried(5), self.CONTINUED.format(2), self.CONTINUED.format(3),
+        ])
+        self.assertEqual(len(self._cli_starts()), 9)
+        # The error counts the continues, which the retries before them are not.
+        error, = (event for event in events if event["type"] == "error")
+        self.assertEqual(error["message"], (
+            "Cursor produced no output for 0.5 seconds. The turn had already been continued automatically 3 times "
+            "in a row without progress."
+        ))
+
     async def test_stop_at_a_continue_ends_the_turn_as_stopped_and_the_chat_keeps_the_conversation(self) -> None:
         saved = agent_server.cursor_history.LocalSession(
             "cursor-sess-test", self.cwd, None, 0.0, Path(self.cwd) / "transcript.jsonl",

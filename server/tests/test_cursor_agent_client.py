@@ -168,6 +168,10 @@ class NormalizeCursorStreamEventTests(unittest.TestCase):
             ("a sub-agent started in the background", "task", {"success": {
                 "agentId": "agent-b", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
             }}, ("agent-b", None)),
+            # A result names the work in one of the two fields; the other can be present and empty.
+            ("a sub-agent started in the background, with an empty shell id", "task", {"success": {
+                "shellId": None, "agentId": "agent-1", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
+            }}, ("agent-1", None)),
             ("a sub-agent that ran in the foreground", "task", {"success": {
                 "agentId": "agent-f", "isBackground": False, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_UNSPECIFIED",
             }}, (None, None)),
