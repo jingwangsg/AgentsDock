@@ -79255,6 +79255,13 @@ async def _start_turn_locked(
                     )
                     if inferred_provider_id and not current_cursor_id:
                         await STORE.save_provider_session(session_id, inferred_provider_id, BACKEND_CURSOR)
+                        # load-bearing: `sess` was shallow-copied above for executable pinning; keep it in sync
+                        # so `run_cursor` passes `--resume <inferred_provider_id>` and reads the right root blob.
+                        sess["cursor_session_id"] = inferred_provider_id
+                        sess["session_id"] = inferred_provider_id
+                        sess["backend_locked"] = True
+                        sess.pop("cursor_instruction_hash", None)
+                        sess.pop("cursor_instruction_version", None)
                     if derived:
                         interrupted_subagents = derived
                         interrupted_subagents_source_run_id = source_run_id

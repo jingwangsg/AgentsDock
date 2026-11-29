@@ -2281,7 +2281,10 @@ print({last!r}, flush=True)
         # Next user message lazily derives the forced-stopped sub-agent, binds cursor_session_id, and delivers the note ONCE.
         await self._send(hard_script, "Continue forced stop")
         self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
-        self.assertIn("agent ID agent-hard", self._cli_starts()[-1]["prompt"])
+        resumed_start = self._cli_starts()[-1]
+        self.assertIn("agent ID agent-hard", resumed_start["prompt"])
+        self.assertIn("--resume", resumed_start["argv"])
+        self.assertEqual(resumed_start["argv"][resumed_start["argv"].index("--resume") + 1], "cursor-sess-test")
         self.assertEqual(self.session.get("cursor_interrupted_subagents_noted_run_id"), run_hard)
         await self._send(hard_script, "Third message")
         self.assertNotIn("interrupted sub-agents", self._cli_starts()[-1]["prompt"])
@@ -2362,7 +2365,10 @@ print({last!r}, flush=True)
         self.assertEqual(recovered, 1)
         await self._send(kill_script, "Continue after sigkill")
         self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
-        self.assertIn("agent ID agent-kill", self._cli_starts()[-1]["prompt"])
+        kill_resumed = self._cli_starts()[-1]
+        self.assertIn("agent ID agent-kill", kill_resumed["prompt"])
+        self.assertIn("--resume", kill_resumed["argv"])
+        self.assertEqual(kill_resumed["argv"][kill_resumed["argv"].index("--resume") + 1], "cursor-sess-test")
         await self._send(kill_script, "After sigkill")
         self.assertNotIn("interrupted sub-agents", self._cli_starts()[-1]["prompt"])
 
