@@ -906,7 +906,7 @@ button.subagent-row-continuation.resumed:hover { color: #c1e5c6; background: #22
 .subagent-row.completed .subagent-row-status { color: var(--green); }
 .subagent-row.failed .subagent-row-status { color: var(--red); }
 .subagent-row-toggle > strong { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.subagent-row-kind { max-width: 110px; overflow: hidden; padding: 0 4px; color: #8e8e8a; background: #252525; border-radius: 3px; font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-row-kind { padding: 0 4px; color: #8e8e8a; background: #252525; border-radius: 3px; font-size: 9.5px; }
 .subagent-row-elapsed { color: #77736d; font-variant-numeric: tabular-nums; }
 .subagent-row-detail { grid-column: 2 / -1; overflow: hidden; color: #8e8e8a; text-overflow: ellipsis; white-space: nowrap; }
 .subagent-row-log-more { margin: 0 0 2px 22px; padding: 1px 4px; color: #9fc5ea; background: transparent; border: 0; font-size: 10.5px; }
