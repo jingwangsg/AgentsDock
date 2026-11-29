@@ -289,6 +289,49 @@ export function insertNewAgentChatReference(
   return { ...inserted, reference: { ...inserted.reference, target_kind: 'new_agent', new_agent: { ...settings } } }
 }
 
+export const HANDOVER_CHAT_PLACEHOLDER = '{{chat}}'
+export const HANDOVER_SESSION_ID_PLACEHOLDER = '{{session_id}}'
+export const DEFAULT_HANDOVER_TEMPLATE = 'All context from {{chat}} (session {{session_id}}) is handed over to you. Ask it as many rounds of questions as you need. Its Canvas (.canvas.tsx source files), Markdown documents, and other key files must also be handed over: have it send them to you as attachments, place any Canvas files into your Canvas directory and confirm they open, and republish key files in your chat. Before archiving, verify the full list of its Canvas files and published outputs so nothing is missing. If anything is too large or cannot be transferred, ask me how to handle it first and do not archive until I reply. Once you have everything and verified it, archive that chat and take over completely.'
+
+export function validateHandoverTemplate(template: string): { ok: true; value: string } | { ok: false; reason: 'missing_chat_placeholder' } {
+  const trimmed = template.trim()
+  if (!trimmed.includes(HANDOVER_CHAT_PLACEHOLDER)) {
+    return { ok: false, reason: 'missing_chat_placeholder' }
+  }
+  return { ok: true, value: trimmed }
+}
+
+/**
+ * Build a handover prompt whose @<source chat> token is a real structured durable-route
+ * reference with valid whitespace token boundaries on both server and client.
+ */
+export function buildHandoverMessage(
+  source: Pick<Session, 'id' | 'title'>,
+  template = DEFAULT_HANDOVER_TEMPLATE,
+  options?: { handoverArchive?: boolean },
+): { prompt: string; reference: ChatReference } {
+  const raw = template.trim() || DEFAULT_HANDOVER_TEMPLATE
+  const withChat = raw.includes(HANDOVER_CHAT_PLACEHOLDER)
+    ? raw
+    : `${HANDOVER_CHAT_PLACEHOLDER} ${raw}`
+  const withSessionId = withChat.split(HANDOVER_SESSION_ID_PLACEHOLDER).join(source.id)
+  const firstIndex = withSessionId.indexOf(HANDOVER_CHAT_PLACEHOLDER)
+  let prefix = withSessionId.slice(0, firstIndex)
+  let suffix = withSessionId
+    .slice(firstIndex + HANDOVER_CHAT_PLACEHOLDER.length)
+    .split(HANDOVER_CHAT_PLACEHOLDER)
+    .join(source.title)
+  if (prefix.length > 0 && !/[\s([{]$/u.test(prefix)) prefix = `${prefix} `
+  if (suffix.length > 0 && !/^\s/u.test(suffix)) suffix = ` ${suffix}`
+  const base = `${prefix}${suffix}`
+  const start = prefix.length
+  const inserted = insertChatReference(base, { kind: '@', start, end: start, query: '' }, source, 'route')
+  const reference: ChatReference = options?.handoverArchive
+    ? { ...inserted.reference, handover_archive: true }
+    : inserted.reference
+  return { prompt: inserted.text, reference }
+}
+
 // A chat id as AgentsServer issues it: "sess_" and 16 hex digits. A whole chip copies as its id token,
 // "@" and its chat id; a paste turns the token back into the chip, under the chat's current title.
 const CHAT_ID = /^sess_[0-9a-f]{16}$/u
@@ -557,6 +600,7 @@ function sameChatReference(left: ChatReference, right: ChatReference | undefined
     && left.source_text_end === right!.source_text_end
     && left.action === right!.action
     && left.grant_intent === right!.grant_intent
+    && left.handover_archive === right!.handover_archive
     && left.target_kind === right!.target_kind
     && left.target_server_identity === right!.target_server_identity
     && left.target_connection_id === right!.target_connection_id

@@ -16,7 +16,7 @@ import { opencodeBackendAvailable, opencodeBackendUnavailableReason, chatBackend
 import { trackEvent } from '../lib/analytics'
 import { colorThemeOptions, readAppearance, readColorThemes, setAppearanceMode, setColorTheme, type AppearanceMode, type ColorThemeChoice, type ResolvedAppearance } from '../lib/appearance'
 import { t, useLanguagePreference, type LanguagePreference } from '../lib/i18n'
-import { canonicalizeLocalRouteHints, chatMentionTrigger, chatReferenceDisplayText, currentRouteHintReference, insertChatReference, parseStoredChatReferences, reconcileChatReferences, routeHintMentionsAvailable, supportedCrossChatTargetBackends, validChatReferences, type ChatMentionTrigger } from '../lib/chat-references'
+import { buildHandoverMessage, canonicalizeLocalRouteHints, chatMentionTrigger, chatReferenceDisplayText, currentRouteHintReference, insertChatReference, parseStoredChatReferences, reconcileChatReferences, routeHintMentionsAvailable, supportedCrossChatActions, supportedCrossChatTargetBackends, validChatReferences, validateHandoverTemplate, type ChatMentionTrigger } from '../lib/chat-references'
 import { atomicReferenceKeyAction } from '../lib/composer-reference-keys'
 import { atomicComposerReferenceCaret, insertTeamReference, orderedComposerReferenceSpans, parseStoredTeamReferences, reconcileTeamReferences, teamMentionTrigger, teamMessagesAvailable, teamReferenceText, validComposerReferences, validTeamReferences, type TeamMentionTrigger } from '../lib/team-references'
 import { backendLabel, formatTime, runtimeLabel } from '../lib/format'
@@ -44,7 +44,7 @@ import { TerminalSettings } from './TerminalSettings'
 import { ShortcutKey } from './ShortcutTooltip'
 import { WorkingDirectoryInput } from './WorkingDirectoryInput'
 import { ADD_SERVER_EVENT, MANAGE_SERVERS_EVENT } from './ServerSelector'
-import { TeamMentionPalette, type TeamMentionCandidate } from './Composer'
+import { ChatMentionPalette, TeamMentionPalette, useCrossServerMention, type ChatMentionCandidate, type TeamMentionCandidate } from './Composer'
 import { parseServerUpdateIntents, serverUpdateIntentKey, serverUpdateIntentResolved, serverUpdateIntentHealthResolved, serverUpdateStartErrorIsAmbiguous, type ServerUpdateIntent } from '../lib/server-update-intent'
 
 const DEFERRED_SERVER_UPDATES_STORAGE_KEY = 'agentsdock:deferred-server-updates:v1'
@@ -461,6 +461,7 @@ export function Dialogs() {
     <JobDialog />
     <RenameChatDialog />
     <RenameFolderDialog />
+    <HandoverChatDialog />
     <ChatShareDialog />
     <ConfirmActionDialog<Session> eventName="agentsdock:confirm-delete" titleKey="ui.Dialogs.ConfirmDeleteDialog.delete_chat_80aaa1b"
       description={session => t("ui.Dialogs.ConfirmDeleteDialog.and_its_agentsdock_history_will_be_removed_19e5a63", { "chat": String(session.title) })}
@@ -1190,6 +1191,239 @@ export function RenameChatDialog() {
   </DialogShell>
 }
 
+const EMPTY_STRING_SET = new Set<string>()
+const EMPTY_GRANTED_ROUTES: readonly never[] = []
+const NOOP_REVOKE = async () => false
+
+export function HandoverChatDialog() {
+  useLocale()
+  const activeProfileId = useAppStore(state => state.activeProfileId)
+  const profileGeneration = useAppStore(state => state.profileGeneration)
+  const health = useAppStore(state => state.health)
+  const [source, setSource] = useState<Session | null>(null)
+  const [query, setQuery] = useState('')
+  const [selectedIndex, setSelectedIndex] = useState(0)
+  const [candidates, setCandidates] = useState<ChatMentionCandidate[]>([])
+  const [feedbackError, setFeedbackError] = useState<string | null>(null)
+  const [sendingTarget, setSendingTarget] = useState<string | null>(null)
+  const [customTemplate, setCustomTemplate] = useState<string | null>(null)
+  const templateLoadRef = useRef<Promise<string | null> | null>(null)
+  const sendingRef = useRef(false)
+  const scopeKeyRef = useRef(`${activeProfileId}:${profileGeneration}`)
+  scopeKeyRef.current = `${activeProfileId}:${profileGeneration}`
+
+  const loadCustomTemplate = useCallback((capturedScope: string): Promise<string | null> => {
+    const read = window.agentsDock.preferences?.handoverTemplate
+    if (typeof read !== 'function') {
+      setCustomTemplate(null)
+      return Promise.resolve(null)
+    }
+    const promise = read().then(pref => {
+      const value = pref?.template?.trim() || null
+      if (scopeKeyRef.current === capturedScope) setCustomTemplate(value)
+      return value
+    }).catch(() => {
+      if (scopeKeyRef.current === capturedScope) setCustomTemplate(null)
+      return null
+    })
+    templateLoadRef.current = promise
+    return promise
+  }, [])
+
+  useEffect(() => {
+    const open = (event: Event) => {
+      if (sendingRef.current) return
+      const next = (event as CustomEvent<Session>).detail
+      setSource(next)
+      setQuery('')
+      setSelectedIndex(0)
+      setCandidates([])
+      setFeedbackError(null)
+      setSendingTarget(null)
+      void loadCustomTemplate(scopeKeyRef.current)
+    }
+    window.addEventListener('agentsdock:handover-chat', open)
+    return () => window.removeEventListener('agentsdock:handover-chat', open)
+  }, [loadCustomTemplate])
+
+  // Close cleanly if the user switches server profile while the handover picker is open.
+  useEffect(() => {
+    setSource(null)
+    setFeedbackError(null)
+    setSendingTarget(null)
+    setCustomTemplate(null)
+    templateLoadRef.current = null
+    sendingRef.current = false
+  }, [activeProfileId, profileGeneration])
+
+  const liveSource = useAppStore(state => source ? state.sessions.find(candidate => candidate.id === source.id) ?? source : null)
+  const routeHintsSupported = routeHintMentionsAvailable(health)
+  const supportedChatActions = useMemo(() => supportedCrossChatActions(health), [health])
+  const supportedTargetBackends = useMemo(() => supportedCrossChatTargetBackends(health), [health])
+  const crossChatSupported = routeHintsSupported
+    && supportedChatActions.includes('route')
+    && supportedTargetBackends.length > 0
+  const crossServerAvailable = crossChatSupported && health?.capabilities?.cross_server_mail_v1?.available === true
+  const crossServer = useCrossServerMention(Boolean(source), crossServerAvailable)
+  const mention = useMemo<ChatMentionTrigger>(() => ({ kind: '@', start: 0, end: query.length, query }), [query])
+
+  const handleCandidates = useCallback((next: ChatMentionCandidate[]) => {
+    setCandidates(next)
+    setSelectedIndex(current => next.length ? Math.min(current, next.length - 1) : 0)
+  }, [])
+
+  const close = () => {
+    if (sendingRef.current) return
+    setSource(null)
+    setFeedbackError(null)
+  }
+
+  const selectCandidate = useCallback(async (candidate: ChatMentionCandidate) => {
+    if (sendingRef.current || !source) return
+    if (candidate.kind === 'remote') {
+      setFeedbackError(t('ui.handover.crossServerUnsupported', { server: candidate.server.name || candidate.server.server_identity }))
+      return
+    }
+    if (candidate.kind !== 'local') return
+    const state = useAppStore.getState()
+    const currentSource = state.sessions.find(item => item.id === source.id)
+    if (!currentSource || currentSource.archived) {
+      setFeedbackError(t('ui.handover.unavailableSource'))
+      return
+    }
+    if (currentSource.backend === 'opencode') {
+      setFeedbackError(t('opencode.crossChatUnavailable'))
+      return
+    }
+    if (!supportedTargetBackends.includes(currentSource.backend)) {
+      setFeedbackError(t('ui.handover.unavailableSource'))
+      return
+    }
+    const capturedScope = scopeKeyRef.current
+    const targetTitle = candidate.session.title
+    sendingRef.current = true
+    setSendingTarget(targetTitle)
+    setFeedbackError(null)
+    state.setError(null)
+    const activeCustomTemplate = templateLoadRef.current ? await templateLoadRef.current : customTemplate
+    if (scopeKeyRef.current !== capturedScope) {
+      sendingRef.current = false
+      return
+    }
+    let handover: { prompt: string; reference: ChatReference }
+    try {
+      const handoverArchiveSupported = state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true
+      handover = buildHandoverMessage(
+        currentSource,
+        activeCustomTemplate || t('ui.handover.prompt'),
+        { handoverArchive: handoverArchiveSupported }
+      )
+    } catch (error) {
+      sendingRef.current = false
+      setSendingTarget(null)
+      setFeedbackError(error instanceof Error ? error.message : String(error))
+      return
+    }
+    let acceptedQueued = false
+    const accepted = await state.sendPromptForSession(candidate.session.id, handover.prompt, false, {
+      consumeComposer: false,
+      allowBackgroundSession: true,
+      chatReferences: [handover.reference],
+      onAccepted: ({ queued }) => { acceptedQueued = queued }
+    })
+    sendingRef.current = false
+    if (scopeKeyRef.current !== capturedScope) return
+    setSendingTarget(null)
+    if (accepted) {
+      setSource(null)
+      setFeedbackError(null)
+      window.dispatchEvent(new CustomEvent('agentsdock:status-notice', {
+        detail: {
+          message: acceptedQueued
+            ? t('ui.handover.queuedNotice', { target: targetTitle })
+            : t('ui.handover.sentNotice', { target: targetTitle })
+        }
+      }))
+      return
+    }
+    const storeError = useAppStore.getState().error
+    if (storeError) useAppStore.getState().setError(null)
+    setFeedbackError(storeError || t('ui.handover.failed', { target: targetTitle }))
+  }, [customTemplate, source, supportedTargetBackends])
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'ArrowDown' && candidates.length) {
+      event.preventDefault()
+      setSelectedIndex(current => (current + 1) % candidates.length)
+    } else if (event.key === 'ArrowUp' && candidates.length) {
+      event.preventDefault()
+      setSelectedIndex(current => (current - 1 + candidates.length) % candidates.length)
+    } else if (event.key === 'Enter' && candidates.length && !sendingRef.current) {
+      event.preventDefault()
+      const chosen = candidates[Math.min(selectedIndex, candidates.length - 1)]
+      if (chosen) void selectCandidate(chosen)
+    }
+  }
+
+  const sourceTitle = liveSource?.title || source?.title || ''
+  return <DialogShell
+    open={Boolean(source)}
+    onOpenChange={open => { if (!open) close() }}
+    title={t('ui.handover.dialogTitle', { chat: sourceTitle })}
+    description={t('ui.handover.dialogHint', { chat: sourceTitle })}
+    className="handover-dialog"
+    closeDisabled={Boolean(sendingTarget)}
+  >
+    {source && <div className="handover-picker-body">
+      <label className="handover-search-field">
+        <Search size={14} aria-hidden="true" />
+        <input
+          autoFocus
+          type="text"
+          value={query}
+          disabled={Boolean(sendingTarget)}
+          placeholder={t('ui.handover.searchPlaceholder')}
+          aria-label={t('ui.handover.searchPlaceholder')}
+          aria-controls="handover-chat-mention-palette"
+          aria-activedescendant={candidates[selectedIndex] ? `handover-chat-mention-palette-${candidates[selectedIndex].id}` : undefined}
+          onChange={event => {
+            setQuery(event.target.value)
+            setSelectedIndex(0)
+            setFeedbackError(null)
+          }}
+          onKeyDown={handleKeyDown}
+        />
+      </label>
+      {sendingTarget && <div className="handover-status-inline" role="status"><LoaderCircle className="spin" size={14} /><span>{t('ui.handover.sending', { target: sendingTarget })}</span></div>}
+      {feedbackError && <div className="handover-error-inline" role="alert"><CircleAlert size={14} /><span>{feedbackError}</span></div>}
+      <ChatMentionPalette
+        id="handover-chat-mention-palette"
+        mode="handover"
+        mention={mention}
+        selectedId={source.id}
+        selectedIndex={selectedIndex}
+        supported={crossChatSupported}
+        localSupported={crossChatSupported}
+        newAgentSupported={false}
+        supportedTargetBackends={supportedTargetBackends}
+        requestReplySupportedForSource={false}
+        maximumReferencesSelected={Boolean(sendingTarget)}
+        pendingGrantTargetIds={EMPTY_STRING_SET}
+        remainingNewRouteCapacity={null}
+        grantedRoutes={EMPTY_GRANTED_ROUTES}
+        grantsLoading={false}
+        grantsError={null}
+        revokingRouteIds={EMPTY_STRING_SET}
+        crossServer={crossServer}
+        onCandidates={handleCandidates}
+        onHighlight={setSelectedIndex}
+        onSelect={candidate => { void selectCandidate(candidate) }}
+        onRevoke={NOOP_REVOKE}
+      />
+    </div>}
+  </DialogShell>
+}
+
 export function RenameFolderDialog() {
   useLocale()
   const [folder, setFolder] = useState<string | null>(null)
@@ -1236,6 +1470,151 @@ export function RenameFolderDialog() {
       <footer><button type="button" className="quiet-button" disabled={saving} onClick={close}>{t('ui.Dialogs.RenameFolderDialog.cancel')}</button><button className="primary-button" disabled={saving || !folderSegments(name).length}>{saving && <LoaderCircle className="spin" size={14} />}{" "}{t('ui.Dialogs.RenameFolderDialog.rename')}</button></footer>
     </form>
   </DialogShell>
+}
+
+export function HandoverTemplateSettings({ connected, profileId, profileGeneration }: {
+  connected: boolean
+  profileId: string | null
+  profileGeneration: number
+}) {
+  useLocale()
+  const localeDefault = t('ui.handover.prompt')
+  const [supported, setSupported] = useState(true)
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [storedTemplate, setStoredTemplate] = useState<string | null>(null)
+  const [draft, setDraft] = useState(localeDefault)
+  const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const requestRef = useRef(0)
+
+  useEffect(() => {
+    const request = ++requestRef.current
+    setStatusMessage(null)
+    setErrorMessage(null)
+    setSaving(false)
+    if (!connected) {
+      setLoading(false)
+      setSupported(false)
+      setStoredTemplate(null)
+      setDraft(localeDefault)
+      return
+    }
+    const read = window.agentsDock.preferences?.handoverTemplate
+    if (typeof read !== 'function') {
+      setSupported(false)
+      setLoading(false)
+      setStoredTemplate(null)
+      setDraft(localeDefault)
+      return
+    }
+    setLoading(true)
+    void read().then(pref => {
+      if (request !== requestRef.current) return
+      const isSupported = pref.supported !== false
+      setSupported(isSupported)
+      const saved = pref.template?.trim() || null
+      setStoredTemplate(saved)
+      setDraft(saved ?? localeDefault)
+    }).catch(error => {
+      if (request !== requestRef.current) return
+      setErrorMessage(error instanceof Error ? error.message : String(error))
+    }).finally(() => {
+      if (request === requestRef.current) setLoading(false)
+    })
+    return () => { requestRef.current += 1 }
+  }, [connected, localeDefault, profileGeneration, profileId])
+
+  const save = async () => {
+    if (!supported || saving) return
+    const check = validateHandoverTemplate(draft)
+    if (!check.ok) {
+      setErrorMessage(t('ui.handover.templateMissingChat'))
+      setStatusMessage(null)
+      return
+    }
+    const write = window.agentsDock.preferences?.setHandoverTemplate
+    if (typeof write !== 'function') return
+    const request = ++requestRef.current
+    setSaving(true)
+    setErrorMessage(null)
+    setStatusMessage(null)
+    try {
+      const next = await write(check.value)
+      if (request !== requestRef.current) return
+      const saved = next.template?.trim() || null
+      setStoredTemplate(saved)
+      setDraft(saved ?? localeDefault)
+      setStatusMessage(t('ui.handover.templateSaved'))
+    } catch (error) {
+      if (request === requestRef.current) setErrorMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (request === requestRef.current) setSaving(false)
+    }
+  }
+
+  const reset = async () => {
+    if (!supported || saving) return
+    const write = window.agentsDock.preferences?.setHandoverTemplate
+    if (typeof write !== 'function') return
+    const request = ++requestRef.current
+    setSaving(true)
+    setErrorMessage(null)
+    setStatusMessage(null)
+    try {
+      await write(null)
+      if (request !== requestRef.current) return
+      setStoredTemplate(null)
+      setDraft(localeDefault)
+      setStatusMessage(t('ui.handover.templateResetDone'))
+    } catch (error) {
+      if (request === requestRef.current) setErrorMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (request === requestRef.current) setSaving(false)
+    }
+  }
+
+  const dirty = draft.trim() !== (storedTemplate ?? localeDefault).trim()
+  return <div className="handover-template-settings">
+    <div className="handover-template-header">
+      <strong>{t('ui.handover.templateTitle')}</strong>
+      {loading && <LoaderCircle size={13} className="spin" aria-hidden="true" />}
+    </div>
+    <p className="handover-template-desc">{t('ui.handover.templateDescription')}</p>
+    {!supported && connected ? (
+      <p className="handover-template-meta">{t('ui.handover.templateUnsupported')}</p>
+    ) : <>
+      <textarea
+        className="handover-template-input"
+        aria-label={t('ui.handover.templateTitle')}
+        rows={5}
+        value={draft}
+        disabled={!connected || loading || saving}
+        onChange={event => {
+          setDraft(event.target.value)
+          setErrorMessage(null)
+          setStatusMessage(null)
+        }}
+      />
+      <small className="handover-template-meta">{t('ui.handover.templatePlaceholders')}</small>
+      {errorMessage && <p className="handover-template-error" role="alert">{errorMessage}</p>}
+      {statusMessage && <p className="handover-template-status" role="status">{statusMessage}</p>}
+      <div className="handover-template-actions">
+        <button
+          type="button"
+          className="quiet-button"
+          disabled={!connected || loading || saving || (storedTemplate === null && !dirty)}
+          onClick={() => void reset()}
+        >{t('ui.handover.templateReset')}</button>
+        <button
+          type="button"
+          className="primary-button"
+          disabled={!connected || loading || saving || !dirty}
+          onClick={() => void save()}
+        >{saving ? t('ui.handover.templateSaving') : t('ui.handover.templateSave')}</button>
+      </div>
+    </>}
+  </div>
 }
 
 export function SettingsDialog() {
@@ -2877,6 +3256,7 @@ export function SettingsDialog() {
       profileGeneration={profileGeneration}
     />
     <CodexSubagentSettings connected={connected} profileId={activeProfileId} profileGeneration={profileGeneration} />
+    <HandoverTemplateSettings connected={connected} profileId={activeProfileId} profileGeneration={profileGeneration} />
     <footer><button type="button" className="primary-button" onClick={closeSettings}>{t("ui.Dialogs.SettingsDialog.done_11a6767")}</button></footer>
   </div>
   return <>

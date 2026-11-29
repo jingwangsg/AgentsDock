@@ -39,6 +39,13 @@ test('send admission validates exact authority and restores only inside its capt
   assert.match(send, /restoreFailedChatComposer\(/)
 })
 
+test('background handover send honors explicit chatReferences without consuming composer or switching selection', () => {
+  const send = section(store, '  async sendPrompt(', '\n\n  async stopTurn(')
+  assert.match(send, /if \(!options\?\.allowBackgroundSession && get\(\)\.selectedSessionId !== sessionId\) return false/)
+  assert.match(send, /const rawReferences = options\?\.chatReferences \?\? \(consumeComposer/)
+  assert.match(send, /options\?\.onAccepted\?\.\(\{ queued: responseQueued \}\)/)
+})
+
 test('queued edits refresh capability authority, preserve valid spans, and fence stale results', () => {
   const queued = section(store, '  async updateQueued(', '\n  async removeQueued(')
   assert.match(queued, /validatedConnectionOrReport\(get, set, expectedGeneration\)/)

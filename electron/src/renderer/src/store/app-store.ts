@@ -91,11 +91,13 @@ interface ModalState {
 
 interface SendPromptOptions {
   consumeComposer?: boolean
+  allowBackgroundSession?: boolean
   admissionToken?: string
   chatReferences?: ChatReference[]
   teamReferences?: TeamReference[]
   skillSelection?: ProviderCommandSelection
   confirmSteer?: () => boolean
+  onAccepted?: (result: { queued: boolean }) => void
 }
 
 interface PendingTurnSubmissionInput {
@@ -1793,7 +1795,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   async sendPromptForSession(sessionId, promptOverride, steer = false, options) {
     if (get().switchingProfileId) return false
     const target = get().sessions.find(session => session.id === sessionId)
-    if (!target || target.archived || !visibleChatSessionIds(currentChatPaneLayout(get()).panes).includes(sessionId)) return false
+    if (!target || target.archived || (!options?.allowBackgroundSession && !visibleChatSessionIds(currentChatPaneLayout(get()).panes).includes(sessionId))) return false
     const scope = captureProfileScope(get())
     const steeringScope = captureSteeringScope(sessionId, get())
     const preflightSubmission = options?.admissionToken
@@ -1806,18 +1808,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     const consumeComposer = preflightSubmission?.consumeComposer ?? options?.consumeComposer ?? true
     const requestedReferences = (preflightSubmission
       ? preflightSubmission.chatReferences
-      : consumeComposer
-      ? options?.chatReferences ?? get().chatReferencesBySession[sessionId] ?? []
-      : []).map(reference => ({
+      : options?.chatReferences ?? (consumeComposer ? get().chatReferencesBySession[sessionId] ?? [] : [])).map(reference => ({
         ...reference,
         source_text_start: reference.source_text_start - leadingWhitespace,
         source_text_end: reference.source_text_end - leadingWhitespace
       }))
     const requestedTeamReferences = (preflightSubmission
       ? preflightSubmission.teamReferences
-      : consumeComposer
-      ? options?.teamReferences ?? get().teamReferencesBySession[sessionId] ?? []
-      : []).map(reference => ({
+      : options?.teamReferences ?? (consumeComposer ? get().teamReferencesBySession[sessionId] ?? [] : [])).map(reference => ({
         ...reference,
         source_text_start: reference.source_text_start - leadingWhitespace,
         source_text_end: reference.source_text_end - leadingWhitespace
@@ -2047,6 +2045,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (chatReferences.some(reference => reference.target_kind !== 'secure_peer' && reference.grant_intent === true)) {
         void get().refreshAgentRoutes(sessionId)
       }
+      options?.onAccepted?.({ queued: responseQueued })
       return true
     } catch (error) {
       if (!profileScopeMatches(scope, get())) return false

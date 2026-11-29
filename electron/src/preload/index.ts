@@ -482,7 +482,9 @@ const api: AgentsDockAPI = {
     get: (key, fallback) => ipcRenderer.invoke('preferences:get', key, fallback),
     set: (key, value) => ipcRenderer.invoke('preferences:set', key, value),
     getScoped: (scope, key, fallback) => ipcRenderer.invoke('preferences:get-scoped', scope, key, fallback),
-    setScoped: (scope, key, value) => ipcRenderer.invoke('preferences:set-scoped', scope, key, value)
+    setScoped: (scope, key, value) => ipcRenderer.invoke('preferences:set-scoped', scope, key, value),
+    handoverTemplate: () => ipcRenderer.invoke('preferences:handover-template:get'),
+    setHandoverTemplate: template => ipcRenderer.invoke('preferences:handover-template:set', template)
   },
   native: {
     analyticsDisabled: process.env.AGENTSDOCK_DISABLE_ANALYTICS === '1',

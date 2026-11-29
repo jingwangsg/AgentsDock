@@ -3,12 +3,13 @@ import { t, getLocale } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as ContextMenu from '@radix-ui/react-context-menu'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   DndContext, DragOverlay, PointerSensor, closestCenter, pointerWithin, useDraggable, useDroppable, useSensor, useSensors,
   type CollisionDetection, type DragEndEvent, type DragOverEvent, type DragStartEvent
 } from '@dnd-kit/core'
 import {
-  Archive, ArchiveRestore, ArrowDown, ArrowUp, Bell, ChevronDown, ChevronRight, Clock3, Download, Folder, FolderPlus, Globe, GripVertical, Inbox, LoaderCircle, MoreHorizontal,
+  Archive, ArchiveRestore, ArrowDown, ArrowUp, Bell, ChevronDown, ChevronRight, Clock3, Download, Folder, FolderPlus, Forward, Globe, GripVertical, Inbox, LoaderCircle, MoreHorizontal,
   Columns2, Copy, History, PanelLeftClose, Pencil, Pin, PinOff, Plus, RefreshCw, Search, Settings, Share2, SquareTerminal, Trash2, Undo2, UsersRound, X
 } from 'lucide-react'
 import type { Session, Surface } from '@shared/types'
@@ -523,6 +524,20 @@ const SessionRow = memo(function SessionRow({ session, selected, visiblePane, se
           {emergency && <span key={emergency.id} className="sr-only" role="alert">{t('ui.sidebar.emergency', { title: session.title, message: emergency.message })}</span>}
           {visiblePane && <span className="sr-only">{t(visiblePane === 'primary' ? 'ui.sidebar.firstPane' : 'ui.sidebar.secondPane')}</span>}
           {(emergency || needsUserAction || unread) && <span className={`status-dot ${emergency ? 'emergency' : needsUserAction ? 'attention' : 'unread'}`} aria-hidden="true" />}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                className="session-row-menu-button"
+                aria-label={`${t('ui.Sidebar.SessionRow.chat_actions')}: ${session.title}`}
+                title={t('ui.Sidebar.SessionRow.chat_actions')}
+                onPointerDown={event => event.stopPropagation()}
+                onClick={event => event.stopPropagation()}
+                onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation() }}
+              ><MoreHorizontal size={14} /></button>
+            </DropdownMenu.Trigger>
+            <SessionDropdownMenu session={session} unread={unread} folders={folders} />
+          </DropdownMenu.Root>
         </div>
       </ContextMenu.Trigger>
       <SessionContextMenu session={session} unread={unread} folders={folders} />
@@ -539,7 +554,17 @@ function sessionSubline(session: Session, unread: boolean): string {
   return `${parts.join(' • ')}${unread ? ' • new' : ''}`
 }
 
-function SessionContextMenu({ session, unread, folders }: { session: Session; unread: boolean; folders: string[] }) {
+function SessionMenuContent({
+  mode,
+  session,
+  unread,
+  folders
+}: {
+  mode: 'context' | 'dropdown'
+  session: Session
+  unread: boolean
+  folders: string[]
+}) {
   useLocale()
   const shareProfileId = useAppStore(state => state.activeProfileId)
   const shareGeneration = useAppStore(state => state.profileGeneration)
@@ -549,56 +574,94 @@ function SessionContextMenu({ session, unread, folders }: { session: Session; un
   const admitting = useAppStore(state => Boolean(state.turnAdmissionTokens[session.id]))
   const liveForkSupported = useAppStore(state => completedPrefixForkAvailable(state.health, session.backend))
   const forkBlocked = session?.backend === 'opencode' || (running || admitting) && !liveForkSupported
+  const Item = mode === 'context' ? ContextMenu.Item : DropdownMenu.Item
+  const Separator = mode === 'context' ? ContextMenu.Separator : DropdownMenu.Separator
+  const Sub = mode === 'context' ? ContextMenu.Sub : DropdownMenu.Sub
+  const SubTrigger = mode === 'context' ? ContextMenu.SubTrigger : DropdownMenu.SubTrigger
+  const Portal = mode === 'context' ? ContextMenu.Portal : DropdownMenu.Portal
+  const SubContent = mode === 'context' ? ContextMenu.SubContent : DropdownMenu.SubContent
+  const renderItem = (icon: typeof MoreHorizontal, label: string, onSelect: () => void, options?: { danger?: boolean; disabled?: boolean; title?: string }) => {
+    const Icon = icon
+    return <Item className={`menu-item ${options?.danger ? 'danger' : ''}`} disabled={options?.disabled} title={options?.title} onSelect={onSelect}><Icon size={14} />{label}</Item>
+  }
+  return (
+    <>
+      {renderItem(Inbox, unread ? t("ui.Sidebar.SessionContextMenu.mark_as_read_75c4ef2") : t("ui.Sidebar.SessionContextMenu.mark_as_unread_1a9220e"), () => unread ? void useAppStore.getState().markRead(session.id, true) : void useAppStore.getState().markUnread(session.id))}
+      {!session.archived && renderItem(Columns2, t("ui.Sidebar.SessionContextMenu.open_in_split_view_fd78f06"), () => void useAppStore.getState().openSessionInSplit(session.id))}
+      {!session.archived && renderItem(
+        Forward,
+        t('ui.handover.menu'),
+        () => window.dispatchEvent(new CustomEvent('agentsdock:handover-chat', { detail: session })),
+        { disabled: session.backend === 'opencode', title: session.backend === 'opencode' ? t('opencode.crossChatUnavailable') : undefined }
+      )}
+      {renderItem(Pencil, t("ui.Sidebar.SessionContextMenu.rename_chat_a257dec"), () => window.dispatchEvent(new CustomEvent('agentsdock:rename-chat', { detail: session })))}
+      {renderItem(Copy, t('sessionIdCopy.menu'), () => void (async () => {
+        // The ID and a failure of the read belong to the server the menu was opened on. Once the user has
+        // chosen another server there is nothing to copy and nothing to report.
+        const sameServer = () => {
+          const state = useAppStore.getState()
+          return !state.switchingProfileId && state.activeProfileId === shareProfileId && state.profileGeneration === shareGeneration
+        }
+        try {
+          // The chat list carries no provider IDs, and an ID the app stored earlier can predate a rewind
+          // that changed it, so the current one is read from the server.
+          const current = (await window.agentsDock.sessions.listWithProviderIds()).find(candidate => candidate.id === session.id)
+          if (!sameServer()) return
+          const id = current && providerSessionId(current)
+          if (id) await window.agentsDock.native.writeClipboard(id)
+          else useAppStore.getState().setError(t('sessionIdCopy.none'))
+        } catch (error) { if (sameServer()) useAppStore.getState().setError(cleanIPCError(error instanceof Error ? error.message : String(error))) }
+      })())}
+      {renderItem(Share2, t('chatShare.menu'), () => window.dispatchEvent(new CustomEvent('agentsdock:share-chat', {
+        detail: { session, scope: { profileId: shareProfileId, profileGeneration: shareGeneration, serverIdentity: shareIdentity } }
+      })))}
+      {renderItem(Download, t('sessionExport.markdown'), () => void useAppStore.getState().exportSession(session.id, 'markdown'))}
+      {renderItem(Download, t('sessionExport.html'), () => void useAppStore.getState().exportSession(session.id, 'html'))}
+      {renderItem(Download, t('sessionExport.jsonl'), () => void useAppStore.getState().exportSession(session.id, 'jsonl'))}
+      {renderItem(session.pinned ? PinOff : Pin, session.pinned ? t("ui.Sidebar.SessionContextMenu.unpin_chat_e260efa") : t("ui.Sidebar.SessionContextMenu.pin_chat_633b23e"), () => void update({ pinned: !session.pinned }))}
+      {!session.archived && <Sub><SubTrigger className="menu-item"><Folder size={14} />{t("ui.Sidebar.SessionContextMenu.move_to_folder_91d631e")}<ChevronRight size={13} className="submenu-arrow" /></SubTrigger><Portal><SubContent className="menu-content" sideOffset={3}>{folders.map(folder => <Item className="menu-item" key={folder} onSelect={() => void update(sidebarFolderAssignmentPatch(folder))}>{folder}</Item>)}</SubContent></Portal></Sub>}
+      {renderItem(session.archived ? ArchiveRestore : Archive, session.archived ? t("ui.Sidebar.SessionContextMenu.unarchive_chat_b4d36bb") : t("ui.Sidebar.SessionContextMenu.archive_chat_180f1c3"), () => void update({ archived: !session.archived }))}
+      <Separator className="menu-separator" />
+      {renderItem(
+        Undo2,
+        t("ui.Sidebar.SessionContextMenu.fork_chat_bc15630"),
+        () => void useAppStore.getState().forkSession(session.id),
+        {
+          disabled: forkBlocked,
+          title: session?.backend === 'opencode' ? t('opencode.forkUnavailable') : forkBlocked ? t('sessionFork.runningUnavailable') : running || admitting ? t('sessionFork.runningDescription') : undefined
+        }
+      )}
+      {renderItem(
+        History,
+        t('historyReload.menu'),
+        () => window.dispatchEvent(new CustomEvent('agentsdock:confirm-reload-history', { detail: session })),
+        {
+          disabled: running || admitting || session.backend === 'opencode' || session.backend === 'gemini' || session.backend === 'cursor',
+          title: running || admitting ? t('historyReload.busy') : undefined
+        }
+      )}
+      {renderItem(Trash2, t("ui.Sidebar.SessionContextMenu.delete_chat_19f9176"), () => window.dispatchEvent(new CustomEvent('agentsdock:confirm-delete', { detail: session })), { danger: true })}
+    </>
+  )
+}
+
+function SessionContextMenu({ session, unread, folders }: { session: Session; unread: boolean; folders: string[] }) {
   return (
     <ContextMenu.Portal>
       <ContextMenu.Content className="menu-content">
-        <MenuItem icon={unread ? Inbox : Inbox} label={unread ? t("ui.Sidebar.SessionContextMenu.mark_as_read_75c4ef2") : t("ui.Sidebar.SessionContextMenu.mark_as_unread_1a9220e")} onSelect={() => unread ? void useAppStore.getState().markRead(session.id, true) : void useAppStore.getState().markUnread(session.id)} />
-        {!session.archived && <MenuItem icon={Columns2} label={t("ui.Sidebar.SessionContextMenu.open_in_split_view_fd78f06")} onSelect={() => void useAppStore.getState().openSessionInSplit(session.id)} />}
-        <MenuItem icon={Pencil} label={t("ui.Sidebar.SessionContextMenu.rename_chat_a257dec")} onSelect={() => window.dispatchEvent(new CustomEvent('agentsdock:rename-chat', { detail: session }))} />
-        <MenuItem icon={Copy} label={t('sessionIdCopy.menu')} onSelect={() => void (async () => {
-          // The ID and a failure of the read belong to the server the menu was opened on. Once the user has
-          // chosen another server there is nothing to copy and nothing to report.
-          const sameServer = () => {
-            const state = useAppStore.getState()
-            return !state.switchingProfileId && state.activeProfileId === shareProfileId && state.profileGeneration === shareGeneration
-          }
-          try {
-            // The chat list carries no provider IDs, and an ID the app stored earlier can predate a rewind
-            // that changed it, so the current one is read from the server.
-            const current = (await window.agentsDock.sessions.listWithProviderIds()).find(candidate => candidate.id === session.id)
-            if (!sameServer()) return
-            const id = current && providerSessionId(current)
-            if (id) await window.agentsDock.native.writeClipboard(id)
-            else useAppStore.getState().setError(t('sessionIdCopy.none'))
-          } catch (error) { if (sameServer()) useAppStore.getState().setError(cleanIPCError(error instanceof Error ? error.message : String(error))) }
-        })()} />
-        <MenuItem icon={Share2} label={t('chatShare.menu')} onSelect={() => window.dispatchEvent(new CustomEvent('agentsdock:share-chat', {
-          detail: { session, scope: { profileId: shareProfileId, profileGeneration: shareGeneration, serverIdentity: shareIdentity } }
-        }))} />
-        <MenuItem icon={Download} label={t('sessionExport.markdown')} onSelect={() => void useAppStore.getState().exportSession(session.id, 'markdown')} />
-        <MenuItem icon={Download} label={t('sessionExport.html')} onSelect={() => void useAppStore.getState().exportSession(session.id, 'html')} />
-        <MenuItem icon={Download} label={t('sessionExport.jsonl')} onSelect={() => void useAppStore.getState().exportSession(session.id, 'jsonl')} />
-        <MenuItem icon={session.pinned ? PinOff : Pin} label={session.pinned ? t("ui.Sidebar.SessionContextMenu.unpin_chat_e260efa") : t("ui.Sidebar.SessionContextMenu.pin_chat_633b23e")} onSelect={() => void update({ pinned: !session.pinned })} />
-        {!session.archived && <ContextMenu.Sub><ContextMenu.SubTrigger className="menu-item"><Folder size={14} />{t("ui.Sidebar.SessionContextMenu.move_to_folder_91d631e")}<ChevronRight size={13} className="submenu-arrow" /></ContextMenu.SubTrigger><ContextMenu.Portal><ContextMenu.SubContent className="menu-content" sideOffset={3}>{folders.map(folder => <ContextMenu.Item className="menu-item" key={folder} onSelect={() => void update(sidebarFolderAssignmentPatch(folder))}>{folder}</ContextMenu.Item>)}</ContextMenu.SubContent></ContextMenu.Portal></ContextMenu.Sub>}
-        <MenuItem icon={session.archived ? ArchiveRestore : Archive} label={session.archived ? t("ui.Sidebar.SessionContextMenu.unarchive_chat_b4d36bb") : t("ui.Sidebar.SessionContextMenu.archive_chat_180f1c3")} onSelect={() => void update({ archived: !session.archived })} />
-        <ContextMenu.Separator className="menu-separator" />
-        <MenuItem
-          icon={Undo2}
-          label={t("ui.Sidebar.SessionContextMenu.fork_chat_bc15630")}
-          disabled={forkBlocked}
-          title={session?.backend === 'opencode' ? t('opencode.forkUnavailable') : forkBlocked ? t('sessionFork.runningUnavailable') : running || admitting ? t('sessionFork.runningDescription') : undefined}
-          onSelect={() => void useAppStore.getState().forkSession(session.id)}
-        />
-        <MenuItem
-          icon={History}
-          label={t('historyReload.menu')}
-          disabled={running || admitting || session.backend === 'opencode' || session.backend === 'gemini' || session.backend === 'cursor'}
-          title={running || admitting ? t('historyReload.busy') : undefined}
-          onSelect={() => window.dispatchEvent(new CustomEvent('agentsdock:confirm-reload-history', { detail: session }))}
-        />
-        <MenuItem icon={Trash2} label={t("ui.Sidebar.SessionContextMenu.delete_chat_19f9176")} danger onSelect={() => window.dispatchEvent(new CustomEvent('agentsdock:confirm-delete', { detail: session }))} />
+        <SessionMenuContent mode="context" session={session} unread={unread} folders={folders} />
       </ContextMenu.Content>
     </ContextMenu.Portal>
+  )
+}
+
+function SessionDropdownMenu({ session, unread, folders }: { session: Session; unread: boolean; folders: string[] }) {
+  return (
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content className="menu-content" align="end" sideOffset={4} onClick={event => event.stopPropagation()}>
+        <SessionMenuContent mode="dropdown" session={session} unread={unread} folders={folders} />
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
   )
 }
 

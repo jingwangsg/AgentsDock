@@ -25,9 +25,11 @@ const aliases = new Map(Object.entries({
   'agentsdock-browser-loopback': 'tests/component-mocks/browser-tab.ts',
   'lucide-react-native': 'tests/component-mocks/icons.ts',
   'expo-clipboard': 'tests/mocks/expo-clipboard.ts',
+  'expo-document-picker': 'tests/component-mocks/native-wrappers.ts',
   'expo-file-system': 'tests/mocks/expo-file-system.ts',
   'expo-file-system/legacy': 'tests/mocks/expo-file-system.ts',
   'expo-image': 'tests/component-mocks/react-native.ts',
+  'expo-image-picker': 'tests/component-mocks/native-wrappers.ts',
 }).map(([name, path]) => [name, resolve(projectRoot, path)]))
 
 try {
@@ -63,8 +65,8 @@ try {
           if (/(?:^|\/)store\/useAppStore(?:\.[jt]sx?)?$/.test(args.path)) {
             return { path: resolve(projectRoot, 'tests/component-mocks/app-store.ts') }
           }
-          // FilePreview's Markdown, zoomable-image and editor children draw through native modules and a web engine.
-          if (/\/FilePreview\.tsx$/.test(args.importer) && /\/(?:MarkdownContent|FullscreenImageViewer|MobileCodeEditor)$/.test(args.path)) {
+          // FilePreview and Composer's Markdown, zoomable-image, side-chat and editor children draw through native modules and a web engine.
+          if (/\/(?:FilePreview|Composer)\.tsx$/.test(args.importer) && /\/(?:MarkdownContent|FullscreenImageViewer|MobileCodeEditor|SideChatSheet)$/.test(args.path)) {
             return { path: resolve(projectRoot, 'tests/component-mocks/native-wrappers.ts') }
           }
           return undefined

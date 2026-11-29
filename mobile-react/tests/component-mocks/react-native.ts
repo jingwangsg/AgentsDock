@@ -14,6 +14,20 @@ export const KeyboardAvoidingView = 'KeyboardAvoidingView'
 export const Image = 'Image'
 export const TouchableOpacity = 'TouchableOpacity'
 
+export function FlatList<T>({ data = [], renderItem, keyExtractor, ListEmptyComponent, ListFooterComponent, ...props }: {
+  data?: readonly T[]
+  renderItem?: (info: { item: T; index: number }) => unknown
+  keyExtractor?: (item: T, index: number) => string
+  ListEmptyComponent?: unknown
+  ListFooterComponent?: unknown
+  [key: string]: unknown
+}) {
+  const items = data.length && renderItem
+    ? data.map((item, index) => createElement('FlatListItem', { key: keyExtractor ? keyExtractor(item, index) : String(index) }, renderItem({ item, index }) as never))
+    : ListEmptyComponent ?? null
+  return createElement('FlatList', props, items as never, ListFooterComponent as never)
+}
+
 export function Modal({ visible = true, ...props }: Record<string, unknown>) {
   return visible ? createElement('Modal', props) : null
 }

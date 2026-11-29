@@ -1,7 +1,7 @@
 import { createReadStream, openAsBlob } from 'node:fs'
 import { parseProviderUsage, type ProviderUsageSnapshot, type UsageBackend } from '../shared/provider-usage'
 import { parseCodexAuthStatus } from '../shared/codex-auth'
-import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, RuntimeCliUpdate, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
+import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, HandoverTemplatePreference, RuntimeCliUpdate, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
 import { parseCodexProviderConfiguration, parseCodexProviderModels, parseCodexProviderTestResult, validateCodexProviderInput, validateCodexProviderModelTestInput, validateCodexProviderSelection } from '../shared/codex-provider'
 import { randomUUID } from 'node:crypto'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
@@ -854,6 +854,12 @@ export class AgentServerClient {
   }
   codexServerGoals(): Promise<CodexGoalsConfiguration> {
     return this.privilegedNativeRequest('/api/admin/codex/goals')
+  }
+  handoverTemplate(): Promise<HandoverTemplatePreference> {
+    return this.get('/api/preferences/handover-template')
+  }
+  setHandoverTemplate(template: string | null): Promise<HandoverTemplatePreference> {
+    return this.put('/api/preferences/handover-template', { template })
   }
   codexAuth(): Promise<CodexAuthStatus> {
     return this.codexAuthRequest('/api/admin/codex/auth')

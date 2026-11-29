@@ -14,7 +14,7 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { isImportedHistoryRecord, isImportedProviderControlMetadata, mergeProviderInterruptionEvent } from '../shared/provider-origin'
 import type { ChatShareMode, CreateChatShareInput } from '../shared/chat-shares'
 import type { WorkspaceGitAction, WorkspaceGitStatus, WorkspaceGitView } from '../shared/workspace-git'
-import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
+import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, HandoverTemplatePreference, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
 import { buildCanvasPage, type CanvasHostTheme } from './canvas-protocol'
 import { sameCanvasState } from '../shared/canvas'
 import { CanvasCache } from './canvas-cache'
@@ -3016,6 +3016,35 @@ export class AppService {
     ) {
       throw new Error('AgentsServer returned update state for a different server instance. Refresh Settings before retrying.')
     }
+  }
+
+  async handoverTemplate(): Promise<HandoverTemplatePreference> {
+    const scope = this.captureScope()
+    await this.ensureValidatedScope(scope)
+    try {
+      const result = await scope.client.handoverTemplate()
+      this.assertCurrentScope(scope)
+      return { ...result, supported: true }
+    } catch (error) {
+      if (error instanceof ServerError && [404, 405, 501].includes(error.status)) {
+        return {
+          template: null,
+          default_template: '',
+          placeholders: ['{{chat}}', '{{session_id}}'],
+          updated_at: null,
+          supported: false
+        }
+      }
+      throw error
+    }
+  }
+
+  async setHandoverTemplate(template: string | null): Promise<HandoverTemplatePreference> {
+    const scope = this.captureScope()
+    await this.ensureValidatedScope(scope)
+    const result = await scope.client.setHandoverTemplate(template)
+    this.assertCurrentScope(scope)
+    return { ...result, supported: true }
   }
 
   async codexServerGoals(): Promise<CodexGoalsConfiguration> {

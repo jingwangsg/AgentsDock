@@ -16,6 +16,7 @@ import type {
   CodexGoalInput,
   CodexGoalSnapshot,
   CodexGoalsConfiguration,
+  HandoverTemplatePreference,
   CodexOperationAccepted,
   CodexPendingInteraction,
   CodexReviewInput,
@@ -365,6 +366,14 @@ export class AgentServerClient {
   }
   codexServerGoals(): Promise<CodexGoalsConfiguration> {
     return this.request('/api/admin/codex/goals', {}, 30_000, false, 'native-control')
+  }
+  handoverTemplate(): Promise<HandoverTemplatePreference> {
+    return this.request('/api/preferences/handover-template')
+  }
+  setHandoverTemplate(template: string | null): Promise<HandoverTemplatePreference> {
+    return this.request('/api/preferences/handover-template', {
+      method: 'PUT', body: JSON.stringify({ template }),
+    })
   }
   setCodexServerGoals(enabled: boolean): Promise<CodexGoalsConfiguration> {
     return this.request('/api/admin/codex/goals', {

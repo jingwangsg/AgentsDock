@@ -321,6 +321,15 @@ export interface CodexGoalSnapshot {
 }
 
 /** Authoritative server-wide state for Codex's native persisted-goals feature. */
+export interface HandoverTemplatePreference {
+  template: string | null
+  default_template: string
+  default_templates?: Record<string, string>
+  placeholders: string[]
+  updated_at: string | null
+  supported?: boolean
+}
+
 export interface CodexGoalsConfiguration {
   enabled: boolean
   configurable: boolean
@@ -774,6 +783,8 @@ export interface ChatReference {
   action: ChatReferenceAction
   /** Present only on a newly authored local v7 @Chat pending grant. */
   grant_intent?: true
+  /** Explicit user-turn authorization for handover-and-archive on this route. */
+  handover_archive?: true
   /** Optional durable action ceiling for a saved scheduled route hint. */
   route_action?: AgentCrossChatRouteAction
   /**
@@ -1193,6 +1204,7 @@ export interface Event extends SharedChatAttribution {
   handoff_action?: ChatReferenceAction | null
   source_title?: string | null
   target_title?: string | null
+  handover_and_archive?: boolean | null
   handoff_preview?: string | null
   handoff_body_chars?: number | null
   handoff_body_sha256?: string | null
@@ -1709,6 +1721,8 @@ export interface CrossChatHandoffsCapability extends ServerCapability {
     secure_peer_fifo_barriers?: boolean
     async_route_v1?: boolean
     cross_server_chat_references?: boolean
+    handover_template?: boolean
+    handover_archive_routes?: boolean
     [key: string]: JsonValue | undefined
   }
   agent_routes?: {

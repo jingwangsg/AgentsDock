@@ -3,7 +3,7 @@ import { useLocale } from '../lib/i18n'
 import { legacyOutgoingDeliveryStatus, outgoingDeliveryStatus } from '../lib/cross-chat-delivery-status'
 import { timelineCount, timelineEventLabel, timelineStatusLabel } from '../lib/timeline-labels'
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent } from 'react'
-import { AlertTriangle, Bot, Check, ChevronRight, Clock3, Code2, Copy, FileText, History, LoaderCircle, MessageSquareShare, Pencil, Pin, RotateCcw, Siren, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
+import { AlertTriangle, Archive, Bot, Check, ChevronRight, Clock3, Code2, Copy, FileText, History, LoaderCircle, MessageSquareShare, Pencil, Pin, RotateCcw, Siren, Sparkles, Square, TerminalSquare, Wrench, X } from 'lucide-react'
 import { compactToolOutputPreview } from '@shared/event-compaction'
 import { readableToolInput, readableValue } from '../lib/tool-input'
 import { agentFileBelongsToSession } from '@shared/session-files'
@@ -1364,7 +1364,8 @@ function SystemView({ item, sessionId, profileScope, pinned, codexLifecycleActiv
   const routeAudit = event.type === 'agent_handoff_route_created' ? 'created'
     : event.type === 'agent_handoff_route_updated' ? 'updated'
       : event.type === 'agent_handoff_route_deleted' ? 'deleted' : null
-  const routeTargetTitle = useAppStore(state => routeAudit && profileScope
+  const handoverArchived = event.type === 'agent_handoff_chat_archived'
+  const routeTargetTitle = useAppStore(state => (routeAudit || handoverArchived) && profileScope
     && state.activeProfileId === profileScope.profileId
     && state.profileGeneration === profileScope.profileGeneration
     ? state.sessions.find(session => session.id === event.target_session_id)?.title : undefined)
@@ -1391,6 +1392,15 @@ function SystemView({ item, sessionId, profileScope, pinned, codexLifecycleActiv
       {(event.read_mail_removed ?? 0) > 0 && <p>{t('timeline.rewind.readMailRemoved', { count: event.read_mail_removed! })}</p>}
     </div>
   </article>
+  if (handoverArchived) {
+    const archivedTitle = routeTargetTitle?.trim() || event.target_title?.trim() || t('timeline.ui.anotherChat')
+    return <article className="system-row" data-event-id={event.id}>
+      <span className="system-icon"><Archive size={15} /></span>
+      <div><header><strong>{t('timeline.handoverArchived.title')}</strong><time>{formatTime(event.ts)}</time></header>
+        <p>{t(event.handover_and_archive ? 'timeline.handoverArchived.handoverMessage' : 'timeline.handoverArchived.message', { title: archivedTitle })}</p>
+      </div>
+    </article>
+  }
   const error = isTimelineError(event)
   const digest = isHandoffDigestEvent(event)
   const providerBackgroundTask = event.type === 'provider_background_task_update'

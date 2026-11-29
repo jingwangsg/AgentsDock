@@ -354,6 +354,9 @@ export function registerIpc(
   handle('turns:send', input => service.sendTurn(input))
   handle('turns:stop', sessionId => service.stopTurn(sessionId))
 
+  handle('preferences:handover-template:get', () => service.handoverTemplate())
+  handle('preferences:handover-template:set', template => service.setHandoverTemplate(typeof template === 'string' ? template : null))
+
   handle('codex:server-goals:get', () => service.codexServerGoals())
   handle('codex:auth:get', scope => service.codexAuth(scope))
   handle('codex:provider:get', scope => service.codexProvider(scope))

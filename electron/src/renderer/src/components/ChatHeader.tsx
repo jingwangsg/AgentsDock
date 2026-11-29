@@ -4,7 +4,7 @@ import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
 import { useEffect, useMemo, useState } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { Archive, ArchiveRestore, ArrowLeftRight, Check, ChevronRight, Code, Columns2, Copy, Download, Folder, GitFork, History, Layers, LoaderCircle, MoreHorizontal, PanelLeft, PanelRight, PanelRightClose, Pin, RefreshCw, Trash2, X } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowLeftRight, Check, ChevronRight, Code, Columns2, Copy, Download, Folder, Forward, GitFork, History, Layers, LoaderCircle, MoreHorizontal, PanelLeft, PanelRight, PanelRightClose, Pin, RefreshCw, Trash2, X } from 'lucide-react'
 import type { Session } from '@shared/types'
 import { completedPrefixForkAvailable } from '@shared/session-fork'
 import { openInZedInput, sshHostAlias } from '@shared/ssh-host-alias'
@@ -165,6 +165,7 @@ export function ChatHeader({
                 : <DropdownMenu.Label className="menu-label">{t("ui.ChatHeader.ChatHeader.no_other_active_chats_40889ab")}</DropdownMenu.Label>}
             </DropdownMenu.SubContent></DropdownMenu.Portal>
           </DropdownMenu.Sub>}
+          {!session.archived && <DropdownMenu.Item className="menu-item" disabled={session.backend === 'opencode'} title={session.backend === 'opencode' ? t('opencode.crossChatUnavailable') : undefined} onSelect={() => window.dispatchEvent(new CustomEvent('agentsdock:handover-chat', { detail: session }))}><Forward size={14} />{t('ui.handover.menu')}</DropdownMenu.Item>}
           <DropdownMenu.Item className="menu-item" disabled={forkBlocked} title={session?.backend === 'opencode' ? t('opencode.forkUnavailable') : forkBlocked ? t('sessionFork.runningUnavailable') : running || admitting ? t('sessionFork.runningDescription') : undefined} onSelect={() => void useAppStore.getState().forkSession(session.id)}><GitFork size={14} />{t("ui.ChatHeader.ChatHeader.fork_chat_dfbcbb3")}</DropdownMenu.Item>
           <DropdownMenu.Separator className="menu-separator" />
           <DropdownMenu.Item className="menu-item" onSelect={() => void useAppStore.getState().updateSession(session.id, { pinned: !session.pinned })}><Pin size={14} fill={session.pinned ? 'currentColor' : 'none'} />{session.pinned ? t("ui.ChatHeader.ChatHeader.unpin_chat_1944e0e") : t("ui.ChatHeader.ChatHeader.pin_chat_a754adf")}</DropdownMenu.Item>

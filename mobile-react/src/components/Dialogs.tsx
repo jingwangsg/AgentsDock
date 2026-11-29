@@ -19,7 +19,7 @@ import { TERMINAL_SCROLLBACK_OPTIONS, updateTerminalSettings, useTerminalSetting
 import { TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN } from '../terminal/terminalPage'
 import { orderedSessionSections } from '../lib/session-order'
 import { runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
-import { chatMentionTrigger, insertChatReference, parseStoredChatReferences, reconcileChatReferences, supportedCrossChatTargetBackends, type ChatMentionTrigger } from '../lib/chat-references'
+import { chatMentionTrigger, DEFAULT_HANDOVER_TEMPLATE, insertChatReference, parseStoredChatReferences, reconcileChatReferences, supportedCrossChatTargetBackends, validateHandoverTemplate, type ChatMentionTrigger } from '../lib/chat-references'
 import { MAX_SCHEDULED_CHAT_REFERENCES, normalizeScheduledJobChatReferences, scheduledJobChatReferencesForWrite, scheduledJobRouteHintsAvailable } from '../lib/scheduled-job-chat-references'
 import { liveChatReferenceTitle } from '../lib/timeline-inline-references'
 import { capturedConnectionIsCurrent, client, useAppStore } from '../store/useAppStore'
@@ -116,6 +116,7 @@ export function SettingsDialog({ visible, onClose }: { visible: boolean; onClose
     <AndroidUpdateSettings />
     <RuntimeHealthPanel />
     <CodexServerSettings visible={visible} />
+    <HandoverTemplateSettings visible={visible} />
     <Label text="Server address" /><TextInput testID="settings-server-url" accessibilityLabel="Server address" value={url} onChangeText={setURL} autoCapitalize="none" autoCorrect={false} keyboardType="url" placeholder="100.x.y.z:7850" placeholderTextColor={colors.muted} style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.raised }]} />
     <Label text="Access token" /><TextInput testID="settings-access-token" accessibilityLabel="Access token" value={token} onChangeText={setToken} autoCapitalize="none" autoCorrect={false} secureTextEntry placeholder="Server token" placeholderTextColor={colors.muted} style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.raised }]} />
     <Text style={[styles.help, { color: colors.muted }]}>The address stays exactly as typed while editing. It is normalized only after Apply. HTTP is allowed for private LAN and Tailscale servers.</Text>
@@ -157,6 +158,146 @@ export function SettingsDialog({ visible, onClose }: { visible: boolean; onClose
     <PrimaryButton testID="settings-apply" label={connecting ? 'Connecting…' : 'Apply & reconnect'} disabled={connecting || !url.trim()} onPress={() => void apply(url, token).then(onClose)} />
     <Text testID="settings-build" style={[styles.build, { color: colors.muted }]}>AgentsDock {appConfig.expo.version} · build {Platform.OS === 'android' ? appConfig.expo.android.versionCode : appConfig.expo.ios.buildNumber}</Text>
   </Sheet>
+}
+
+/** Settings → Handover message template, stored on the active server and shared with Desktop. */
+export function HandoverTemplateSettings({ visible }: { visible: boolean }) {
+  const colors = usePalette()
+  const profileId = useAppStore(state => state.activeProfileId)
+  const generation = useAppStore(state => state.profileGeneration)
+  const ready = useAppStore(state => state.connected && !state.connecting && !state.workspaceAdopting && !state.switchingProfileId)
+  const [supported, setSupported] = useState(true)
+  const [loading, setLoading] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [storedTemplate, setStoredTemplate] = useState<string | null>(null)
+  const [draft, setDraft] = useState(DEFAULT_HANDOVER_TEMPLATE)
+  const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const epochRef = useRef(0)
+
+  useEffect(() => {
+    if (!visible || !ready || !profileId || typeof client.handoverTemplate !== 'function') return
+    const epoch = ++epochRef.current
+    setLoading(true)
+    setErrorMessage(null)
+    setStatusMessage(null)
+    void client.handoverTemplate().then(pref => {
+      if (epoch !== epochRef.current || !capturedConnectionIsCurrent(client, profileId, generation)) return
+      setSupported(true)
+      const saved = pref.template?.trim() || null
+      setStoredTemplate(saved)
+      setDraft(saved ?? DEFAULT_HANDOVER_TEMPLATE)
+    }).catch(error => {
+      if (epoch !== epochRef.current || !capturedConnectionIsCurrent(client, profileId, generation)) return
+      const status = (error as { status?: number })?.status
+      if (status === 404 || status === 405 || status === 501) {
+        setSupported(false)
+        setStoredTemplate(null)
+        setDraft(DEFAULT_HANDOVER_TEMPLATE)
+      } else {
+        setErrorMessage(dialogError(error))
+      }
+    }).finally(() => {
+      if (epoch === epochRef.current) setLoading(false)
+    })
+    return () => { epochRef.current += 1 }
+  }, [generation, profileId, ready, visible])
+
+  if (!visible || !ready || !profileId) return null
+
+  const dirty = draft.trim() !== (storedTemplate ?? DEFAULT_HANDOVER_TEMPLATE).trim()
+
+  const save = async () => {
+    if (!supported || saving) return
+    const check = validateHandoverTemplate(draft)
+    if (!check.ok) {
+      setErrorMessage('Include {{chat}} in the template so the target chat receives a real @ reference.')
+      setStatusMessage(null)
+      return
+    }
+    const epoch = ++epochRef.current
+    setSaving(true)
+    setErrorMessage(null)
+    setStatusMessage(null)
+    try {
+      const next = await client.setHandoverTemplate(check.value)
+      if (epoch !== epochRef.current || !capturedConnectionIsCurrent(client, profileId, generation)) return
+      const saved = next.template?.trim() || null
+      setStoredTemplate(saved)
+      setDraft(saved ?? DEFAULT_HANDOVER_TEMPLATE)
+      setStatusMessage('Handover template saved on this server.')
+    } catch (error) {
+      if (epoch === epochRef.current) setErrorMessage(dialogError(error))
+    } finally {
+      if (epoch === epochRef.current) setSaving(false)
+    }
+  }
+
+  const reset = async () => {
+    if (!supported || saving) return
+    const epoch = ++epochRef.current
+    setSaving(true)
+    setErrorMessage(null)
+    setStatusMessage(null)
+    try {
+      await client.setHandoverTemplate(null)
+      if (epoch !== epochRef.current || !capturedConnectionIsCurrent(client, profileId, generation)) return
+      setStoredTemplate(null)
+      setDraft(DEFAULT_HANDOVER_TEMPLATE)
+      setStatusMessage('Restored default handover template.')
+    } catch (error) {
+      if (epoch === epochRef.current) setErrorMessage(dialogError(error))
+    } finally {
+      if (epoch === epochRef.current) setSaving(false)
+    }
+  }
+
+  return <>
+    <Label text="Handover message template" />
+    <Text style={[styles.help, { color: colors.muted }]}>Used when handing over a chat from the chat menu and when a handover-and-archive agent completes. Stored on this server and shared with Desktop.</Text>
+    {!supported ? (
+      <Text style={[styles.help, { color: colors.muted }]}>Update AgentsServer to customize and sync the handover template across Mac and Android.</Text>
+    ) : <>
+      <TextInput
+        testID="settings-handover-template"
+        accessibilityLabel="Handover message template"
+        multiline
+        value={draft}
+        editable={!loading && !saving}
+        onChangeText={value => {
+          setDraft(value)
+          setErrorMessage(null)
+          setStatusMessage(null)
+        }}
+        style={[styles.textarea, { color: colors.text, borderColor: colors.border, backgroundColor: colors.raised }]}
+      />
+      <Text style={[styles.help, { color: colors.muted }]}>Placeholders: {'{{chat}}'} (required @ reference chip), {'{{session_id}}'} (source session ID).</Text>
+      {errorMessage ? <Text testID="settings-handover-template-error" style={[styles.help, { color: colors.red }]}>{errorMessage}</Text> : null}
+      {statusMessage ? <Text testID="settings-handover-template-status" style={[styles.help, { color: colors.green }]}>{statusMessage}</Text> : null}
+      <View style={styles.buttonRow}>
+        <Pressable
+          testID="settings-handover-template-reset"
+          accessibilityRole="button"
+          accessibilityLabel="Reset handover template to default"
+          disabled={loading || saving || (storedTemplate === null && !dirty)}
+          onPress={() => void reset()}
+          style={[styles.secondary, { backgroundColor: colors.raised, opacity: loading || saving || (storedTemplate === null && !dirty) ? 0.45 : 1 }]}
+        >
+          <Text style={{ color: colors.text, fontWeight: '700' }}>Reset to default</Text>
+        </Pressable>
+        <Pressable
+          testID="settings-handover-template-save"
+          accessibilityRole="button"
+          accessibilityLabel="Save handover template"
+          disabled={loading || saving || !dirty}
+          onPress={() => void save()}
+          style={[styles.primary, { backgroundColor: colors.blue, opacity: loading || saving || !dirty ? 0.45 : 1 }]}
+        >
+          <Text style={[styles.primaryText, { color: colors.textOnAccent }]}>{saving ? 'Saving…' : 'Save template'}</Text>
+        </Pressable>
+      </View>
+    </>}
+  </>
 }
 
 /** Settings → Terminal, as on the desktop. Every change applies to an open terminal at once. */

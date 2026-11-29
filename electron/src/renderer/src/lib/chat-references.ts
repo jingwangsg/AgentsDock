@@ -364,6 +364,51 @@ export function insertNewAgentChatReference(
   return { ...inserted, reference: { ...inserted.reference, target_kind: 'new_agent', new_agent: { ...settings } } }
 }
 
+export const HANDOVER_CHAT_PLACEHOLDER = '{{chat}}'
+export const HANDOVER_SESSION_ID_PLACEHOLDER = '{{session_id}}'
+export const DEFAULT_HANDOVER_TEMPLATE = 'All context from {{chat}} (session {{session_id}}) is handed over to you. Ask it as many rounds of questions as you need. Its Canvas (.canvas.tsx source files), Markdown documents, and other key files must also be handed over: have it send them to you as attachments, place any Canvas files into your Canvas directory and confirm they open, and republish key files in your chat. Before archiving, verify the full list of its Canvas files and published outputs so nothing is missing. If anything is too large or cannot be transferred, ask me how to handle it first and do not archive until I reply. Once you have everything and verified it, archive that chat and take over completely.'
+
+export function validateHandoverTemplate(template: string): { ok: true; value: string } | { ok: false; reason: 'missing_chat_placeholder' } {
+  const trimmed = template.trim()
+  if (!trimmed.includes(HANDOVER_CHAT_PLACEHOLDER)) {
+    return { ok: false, reason: 'missing_chat_placeholder' }
+  }
+  return { ok: true, value: trimmed }
+}
+
+/**
+ * Build a handover prompt whose @<source chat> token is a real structured durable-route
+ * reference with valid whitespace token boundaries on both server and client.
+ */
+export function buildHandoverMessage(
+  source: Pick<Session, 'id' | 'title'>,
+  template = DEFAULT_HANDOVER_TEMPLATE,
+  options?: { handoverArchive?: boolean }
+): { prompt: string; reference: ChatReference } {
+  const raw = template.trim() || DEFAULT_HANDOVER_TEMPLATE
+  // Defensive fallback: settings validation requires {{chat}}, but if an older
+  // or corrupted value lacks it, prepend {{chat}} so a real @ chip is always sent.
+  const withChat = raw.includes(HANDOVER_CHAT_PLACEHOLDER)
+    ? raw
+    : `${HANDOVER_CHAT_PLACEHOLDER} ${raw}`
+  const withSessionId = withChat.split(HANDOVER_SESSION_ID_PLACEHOLDER).join(source.id)
+  const firstIndex = withSessionId.indexOf(HANDOVER_CHAT_PLACEHOLDER)
+  let prefix = withSessionId.slice(0, firstIndex)
+  let suffix = withSessionId
+    .slice(firstIndex + HANDOVER_CHAT_PLACEHOLDER.length)
+    .split(HANDOVER_CHAT_PLACEHOLDER)
+    .join(source.title)
+  if (prefix.length > 0 && !/[\s([{]$/u.test(prefix)) prefix = `${prefix} `
+  if (suffix.length > 0 && !/^\s/u.test(suffix)) suffix = ` ${suffix}`
+  const base = `${prefix}${suffix}`
+  const start = prefix.length
+  const inserted = insertChatReference(base, { kind: '@', start, end: start, query: '' }, source, 'route', { grantIntent: true })
+  const reference: ChatReference = options?.handoverArchive
+    ? { ...inserted.reference, handover_archive: true }
+    : inserted.reference
+  return { prompt: inserted.text, reference }
+}
+
 export function insertSecurePeerChatReference(
   text: string,
   trigger: ChatMentionTrigger,
@@ -506,6 +551,9 @@ function canonicalChatReference(reference: ChatReference, preserveGrantIntent = 
     source_text_end: reference.source_text_end,
     action: reference.action,
     ...(preserveGrantIntent ? { grant_intent: true as const } : {}),
+    ...(preserveGrantIntent && reference.target_kind === undefined && reference.handover_archive === true
+      ? { handover_archive: true as const }
+      : {}),
     ...(reference.action === 'route'
       && (reference.route_action === 'instruction' || reference.route_action === 'request_reply')
       ? { route_action: reference.route_action }

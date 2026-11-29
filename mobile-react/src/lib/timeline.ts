@@ -631,6 +631,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
       || event.type === 'workspace_checkpoint_restored'
       || event.type === 'provider_background_task_update'
       || event.type.startsWith('agent_handoff_route_')
+      || event.type === 'agent_handoff_chat_archived'
     ) {
       items.push({ kind: 'system', key: `event:${event.id}`, seq: event.seq, event })
       continue
