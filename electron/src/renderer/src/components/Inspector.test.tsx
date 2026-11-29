@@ -910,11 +910,11 @@ describe('Inspector', () => {
           events: [
             { id: 's1', seq: 1, session_id: 'chat-1', run_id: 'run-1', type: 'subagent_state', ts: '2026-07-12T10:00:02Z', backend: 'cursor',
               subagent_id: 'call-1', subagent_tool_id: 'call-1', subagent_name: 'Scan server', subagent_kind: 'generalPurpose',
-              subagent_status: 'stopped', subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a',
+              subagent_status: 'stopped', subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a', subagent_run_index: 0,
               subagent_started_at: '2026-07-12T10:00:01Z', subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Read: a.py' }] },
             { id: 's2', seq: 2, session_id: 'chat-1', run_id: 'run-2', type: 'subagent_state', ts: '2026-07-12T10:00:10Z', backend: 'cursor',
               subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Continue server scan', subagent_kind: 'generalPurpose',
-              subagent_status: 'completed', subagent_activity: 'Subagent completed', subagent_summary: 'Done', subagent_provider_ref: 'agent-a',
+              subagent_status: 'completed', subagent_activity: 'Subagent completed', subagent_summary: 'Done', subagent_provider_ref: 'agent-a', subagent_run_index: 1,
               subagent_started_at: '2026-07-12T10:00:06Z', subagent_log: [{ ts: '2026-07-12T10:00:09Z', text: 'Read: b.py' }] }
           ],
           queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: 2, filesTotal: 0, cachedAt: 1
@@ -931,6 +931,38 @@ describe('Inspector', () => {
     fireEvent.click(screen.getByText('Continue server scan'))
     expect(screen.getByText(/Read: a\.py/)).toBeInTheDocument()
     expect(screen.getByText(/Read: b\.py/)).toBeInTheDocument()
+  })
+
+  it('shows unnumbered Resumed metadata for an unindexed old-hub Cursor continuation in Inspector (C2)', () => {
+    const session = { id: 'chat-1', title: 'Cursor chat', backend: 'cursor' as const }
+    useAppStore.setState({
+      sessions: [session],
+      snapshots: {
+        'chat-1': {
+          session,
+          events: [
+            { id: 's2', seq: 20, session_id: 'chat-1', run_id: 'run-2', type: 'subagent_state', ts: '2026-07-12T10:00:02Z', backend: 'cursor',
+              subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Continue scan', subagent_kind: 'generalPurpose',
+              subagent_status: 'stopped', subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-old',
+              subagent_started_at: '2026-07-12T10:00:01Z', subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Read: b.py' }] },
+            { id: 's3', seq: 30, session_id: 'chat-1', run_id: 'run-3', type: 'subagent_state', ts: '2026-07-12T10:00:10Z', backend: 'cursor',
+              subagent_id: 'call-3', subagent_tool_id: 'call-3', subagent_name: 'Finish scan', subagent_kind: 'generalPurpose',
+              subagent_status: 'completed', subagent_activity: 'Subagent completed', subagent_summary: 'Done', subagent_provider_ref: 'agent-old',
+              subagent_started_at: '2026-07-12T10:00:06Z', subagent_log: [{ ts: '2026-07-12T10:00:09Z', text: 'Read: c.py' }] }
+          ],
+          queuedTurns: [], files: [], hasMoreEvents: true, eventsTotal: 30, filesTotal: 0, cachedAt: 1
+        }
+      }
+    })
+
+    render(<Inspector />)
+    fireEvent.click(screen.getByRole('button', { name: /Subagents 0 active/i }))
+    fireEvent.click(screen.getByRole('button', { name: /History 1 records/i }))
+    expect(screen.getByText(/Cursor · completed · Resumed/)).toBeInTheDocument()
+    expect(screen.queryByText(/2 runs/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('Finish scan'))
+    expect(screen.getByText(/--- Resumed run ---/)).toBeInTheDocument()
+    expect(screen.queryByText(/--- Run 2 ---/)).not.toBeInTheDocument()
   })
 
   it('excludes idle gaps from consolidated elapsed time and keeps an open OutputPanel live when resumed (C4, C6)', () => {

@@ -1023,5 +1023,88 @@ describe('subagentsFromEvents', () => {
       expect(bogusFailed).toHaveLength(2)
       expect(bogusFailed.every(a => a.providerRef == null && a.continuationTotal == null)).toBe(true)
     })
+
+    it('omits N/M numbering on old-hub partial chains and mixed chains without serverRunIndex (C2)', () => {
+      // Old hub (no subagent_run_index), >64 task calls so Run 1's record is absent; Runs 2 and 3 remain.
+      const oldHubPartial = subagentsFromEvents([
+        event(1, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+        event(2, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-2', name: 'task', input: { description: 'Middle pass', resume: 'agent-old' } } }),
+        event(3, 'subagent_state', {
+          run_id: 'run-2', backend: 'cursor', subagent_id: 'call-2', subagent_tool_id: 'call-2',
+          subagent_name: 'Middle pass', subagent_kind: 'generalPurpose', subagent_status: 'stopped',
+          subagent_provider_ref: 'agent-old', subagent_started_at: '2026-07-12T10:01:00Z',
+          subagent_log: [{ ts: '2026-07-12T10:01:02Z', text: 'Read: m.py' }]
+        }),
+        event(4, 'turn_started', { run_id: 'run-3', backend: 'cursor' }),
+        event(5, 'tool_started', { run_id: 'run-3', backend: 'cursor', tool: { id: 'call-3', name: 'task', input: { description: 'Final pass', resume: 'agent-old' } } }),
+        event(6, 'subagent_state', {
+          run_id: 'run-3', backend: 'cursor', subagent_id: 'call-3', subagent_tool_id: 'call-3',
+          subagent_name: 'Final pass', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+          subagent_provider_ref: 'agent-old', subagent_started_at: '2026-07-12T10:02:00Z',
+          subagent_log: [{ ts: '2026-07-12T10:02:02Z', text: 'Read: f.py' }]
+        })
+      ], 'cursor')
+      const old2 = oldHubPartial.find(a => a.id === 'call-2')!
+      const old3 = oldHubPartial.find(a => a.id === 'call-3')!
+      expect(old2).toMatchObject({ resumed: true, resumedByKey: old3.key, resumedByStatus: 'completed' })
+      expect(old2.continuationIndex).toBeUndefined()
+      expect(old2.continuationTotal).toBeUndefined()
+      expect(old3).toMatchObject({ resumed: true, resumedFromKey: old2.key })
+      expect(old3.continuationIndex).toBeUndefined()
+      expect(old3.continuationTotal).toBeUndefined()
+      expect(subagentLogText(old2)).toContain('Resumed from an earlier turn')
+      expect(subagentLogText(old2)).not.toMatch(/Run \d+ of \d+/)
+      expect(subagentLogText(old3)).toContain('Resumed from an earlier turn')
+      expect(subagentLogText(old3)).not.toMatch(/Run \d+ of \d+/)
+
+      const [oldMerged] = consolidateSubagents(oldHubPartial)
+      expect(oldMerged.runCount).toBeUndefined()
+      expect(oldMerged.consolidatedResumed).toBe(true)
+      expect(subagentLogText(oldMerged)).toContain('Resumed across turns')
+      expect(subagentLogText(oldMerged)).toContain('--- Resumed run ---')
+      expect(subagentLogText(oldMerged)).not.toContain('--- Run 1 ---')
+      expect(subagentLogText(oldMerged)).not.toContain('2 runs')
+
+      // Old hub solo resumed record (run 1 absent, only run 2 present).
+      const [soloOld] = subagentsFromEvents([
+        event(1, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+        event(2, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-2', name: 'task', input: { description: 'Solo resumed', resume: 'agent-solo' } } }),
+        event(3, 'subagent_state', {
+          run_id: 'run-2', backend: 'cursor', subagent_id: 'call-2', subagent_tool_id: 'call-2',
+          subagent_name: 'Solo resumed', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+          subagent_provider_ref: 'agent-solo', subagent_started_at: '2026-07-12T10:01:00Z'
+        })
+      ], 'cursor')
+      expect(soloOld.resumed).toBe(true)
+      expect(soloOld.continuationIndex).toBeUndefined()
+      expect(soloOld.continuationTotal).toBeUndefined()
+
+      // Mixed hub (run 2 without subagent_run_index, run 3 with subagent_run_index=2):
+      // run 2 must NOT claim "Run 1 of 3 · Resumed in a later turn".
+      const mixed = subagentsFromEvents([
+        event(3, 'subagent_state', {
+          run_id: 'run-2', backend: 'cursor', subagent_id: 'call-2', subagent_tool_id: 'call-2',
+          subagent_name: 'Old-hub pass', subagent_kind: 'generalPurpose', subagent_status: 'stopped',
+          subagent_provider_ref: 'agent-mixed', subagent_started_at: '2026-07-12T10:01:00Z'
+        }),
+        event(6, 'subagent_state', {
+          run_id: 'run-3', backend: 'cursor', subagent_id: 'call-3', subagent_tool_id: 'call-3',
+          subagent_name: 'New-hub pass', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+          subagent_provider_ref: 'agent-mixed', subagent_run_index: 2, subagent_started_at: '2026-07-12T10:02:00Z'
+        })
+      ], 'cursor')
+      const mix2 = mixed.find(a => a.id === 'call-2')!
+      const mix3 = mixed.find(a => a.id === 'call-3')!
+      expect(mix2.continuationIndex).toBeUndefined()
+      expect(mix2.continuationTotal).toBeUndefined()
+      expect(subagentLogText(mix2)).toContain('Resumed in a later turn')
+      expect(subagentLogText(mix2)).not.toContain('Run 1 of 3')
+      expect(mix3).toMatchObject({ continuationIndex: 3, continuationTotal: 3, resumed: true, resumedFromKey: mix2.key })
+      const [mixedMerged] = consolidateSubagents(mixed)
+      expect(mixedMerged.runCount).toBe(3)
+      expect(subagentLogText(mixedMerged)).toContain('--- Run ---')
+      expect(subagentLogText(mixedMerged)).toContain('--- Run 3 (resumed) ---')
+      expect(subagentLogText(mixedMerged)).not.toContain('--- Run 1 ---')
+    })
   })
 })

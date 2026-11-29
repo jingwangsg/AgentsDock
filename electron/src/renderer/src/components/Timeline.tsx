@@ -325,6 +325,13 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
   // already stopped rendering, and the remount keeps the reader's position.
   const listSourceKey = virtualListRemounts ? `${listBaseKey}:recovery:${virtualListRemounts}` : listBaseKey
   const sourceEvents = historicalWindow?.page.events ?? snapshot.events
+  const historicalSubagentEvents = useMemo(() => {
+    if (!historicalWindow) return undefined
+    const pageEvents = historicalWindow.page.events
+    const pageIds = new Set(pageEvents.map(event => event.id))
+    const states = snapshot.events.filter(event => event.type === 'subagent_state' && !pageIds.has(event.id))
+    return states.length ? [...pageEvents, ...states] : pageEvents
+  }, [historicalWindow, snapshot.events])
   const presentedActiveRunId = useMemo(
     () => activeCodexRunId ?? timelineActiveRunId(sourceEvents),
     [activeCodexRunId, sourceEvents]
@@ -1222,9 +1229,10 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
         rewindIdle={rewindIdle}
         checkpointRestoreSupported={checkpointRestoreSupported}
         steerRewindSupported={steerRewindSupported}
+        subagentEvents={historicalSubagentEvents}
       />
     </div>
-  ), [getLocale(), checkpointRestoreSupported, findFile, historicalWindow, liveTurnState, pinProfileScope, pinnedItemIds, presentedActiveRunId, rewindIdle, sessionId, steerRewindSupported, unreadItemKey])
+  ), [getLocale(), checkpointRestoreSupported, findFile, historicalSubagentEvents, historicalWindow, liveTurnState, pinProfileScope, pinnedItemIds, presentedActiveRunId, rewindIdle, sessionId, steerRewindSupported, unreadItemKey])
 
   return (
     <div className="timeline" onWheelCapture={requestOlderFromUserScroll}>

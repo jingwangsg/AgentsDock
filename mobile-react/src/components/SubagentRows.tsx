@@ -61,7 +61,7 @@ function SubagentRow({ agent, now }: { agent: SubagentActivity; now: number }) {
   const name = subagentDisplayName(agent)
   const logLines = logOpen ? subagentLogText(agent).split('\n') : []
   const hiddenLines = showAll ? 0 : Math.max(0, logLines.length - LOG_PREVIEW_LINES)
-  const showResumedFrom = Boolean(agent.resumedFromKey) || (agent.continuationIndex != null && agent.continuationIndex > 1)
+  const showResumedFrom = Boolean(agent.resumed || agent.resumedFromKey || (agent.continuationIndex != null && agent.continuationIndex > 1))
   const resumedFromLabel = showResumedFrom
     ? (agent.continuationTotal && agent.continuationTotal > 1 && agent.continuationIndex
         ? `Resumed ${agent.continuationIndex}/${agent.continuationTotal}`

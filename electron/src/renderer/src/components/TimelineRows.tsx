@@ -29,13 +29,13 @@ import { CrossChatPeerLink } from './CrossChatPeerLink'
 import { chatMailAttachments, chatMailboxAvailable } from '@shared/chat-inbox'
 import { isSharedChatCollaborator } from '@shared/chat-shares'
 
-export const TimelineRowView = memo(function TimelineRowView({ item, sessionId, profileScope, onFindFile, pinnedItemIds, codexLifecycleActive = false, rewindIdle = false, checkpointRestoreSupported = false, steerRewindSupported = false }: { item: RenderTimelineItem; sessionId: string; profileScope: WorkspaceProfileScope | null; onFindFile: (fileId: string) => void; pinnedItemIds: ReadonlySet<string>; codexLifecycleActive?: boolean; rewindIdle?: boolean; checkpointRestoreSupported?: boolean; steerRewindSupported?: boolean }) {
+export const TimelineRowView = memo(function TimelineRowView({ item, sessionId, profileScope, onFindFile, pinnedItemIds, codexLifecycleActive = false, rewindIdle = false, checkpointRestoreSupported = false, steerRewindSupported = false, subagentEvents }: { item: RenderTimelineItem; sessionId: string; profileScope: WorkspaceProfileScope | null; onFindFile: (fileId: string) => void; pinnedItemIds: ReadonlySet<string>; codexLifecycleActive?: boolean; rewindIdle?: boolean; checkpointRestoreSupported?: boolean; steerRewindSupported?: boolean; subagentEvents?: Event[] }) {
   useLocale()
   if (item.kind === 'message') {
     const pinned = pinnedItemIds.has(`message:${item.events[0]?.id ?? item.event.id}`)
     return <div className={`turn-segment ${item.role}`}><Message item={item} sessionId={sessionId} profileScope={profileScope} pinned={pinned} rewindIdle={rewindIdle} checkpointRestoreSupported={checkpointRestoreSupported} steerRewindSupported={steerRewindSupported} /></div>
   }
-  if (item.kind === 'progress') return <div className="turn-segment activity-segment"><RunActivity item={item} sessionId={sessionId} profileScope={profileScope} /></div>
+  if (item.kind === 'progress') return <div className="turn-segment activity-segment"><RunActivity item={item} sessionId={sessionId} profileScope={profileScope} subagentEvents={subagentEvents} /></div>
   if (item.kind === 'trace') return <div className="turn-segment trace-segment"><TraceDisclosure events={item.events} sessionId={sessionId} promotedCommentaryIds={item.promotedCommentaryIds} includeCommentary={!item.active} /></div>
   if (item.kind === 'media') return <MediaRow item={item} sessionId={sessionId} profileScope={profileScope} onFindFile={onFindFile} pinnedItemIds={pinnedItemIds} />
   if (item.kind === 'job') return <JobView item={item} sessionId={sessionId} profileScope={profileScope} pinnedItemIds={pinnedItemIds} />
@@ -461,13 +461,14 @@ function groupRunActivity(parts: TracePart[]): RunActivitySegment[] {
   return segments
 }
 
-function RunActivity({ item, sessionId, profileScope }: { item: ProgressItem; sessionId: string; profileScope: WorkspaceProfileScope | null }) {
+function RunActivity({ item, sessionId, profileScope, subagentEvents }: { item: ProgressItem; sessionId: string; profileScope: WorkspaceProfileScope | null; subagentEvents?: Event[] }) {
   return <TraceDisclosure
     events={item.events}
     sessionId={sessionId}
     includeCommentary
     runActivity={item}
     profileScope={profileScope}
+    subagentEvents={subagentEvents}
   />
 }
 
@@ -483,7 +484,8 @@ function TraceDisclosure({
   includeCommentary = false,
   runActivity,
   profileScope = null,
-  showCodeChanges = true
+  showCodeChanges = true,
+  subagentEvents
 }: {
   events: Event[]
   sessionId: string
@@ -494,6 +496,7 @@ function TraceDisclosure({
   runActivity?: ProgressItem
   profileScope?: WorkspaceProfileScope | null
   showCodeChanges?: boolean
+  subagentEvents?: Event[]
 }) {
   useLocale()
   const runActivityMode = Boolean(runActivity)
@@ -535,7 +538,7 @@ function TraceDisclosure({
     [events]
   )
   const runSubagents = useAppStore(state => {
-    const sessionEvents = state.snapshots[sessionId]?.events
+    const sessionEvents = subagentEvents ?? state.snapshots[sessionId]?.events
     return runActivityMode && runId && sessionEvents && (backend === 'claude' || backend === 'codex' || backend === 'cursor')
       ? subagentsForRun(sessionEvents, backend, runId, { afterSeq: runActivity?.afterSeq, throughSeq: runActivity?.throughSeq })
       : EMPTY_SUBAGENTS
@@ -832,20 +835,37 @@ interface PendingSubagentFocus {
   sessionId: string
   key: string
   expiresAt: number
+  highlightUntil: number | null
+  originElement: Element | null
+  userMovedFocus: boolean
+  didFocusTarget: boolean
+  rescheduleExpiry: (delayMs: number) => void
+  cleanup: () => void
 }
+
+const SUBAGENT_FOCUS_MOUNT_TIMEOUT_MS = 4000
+const SUBAGENT_FOCUS_HIGHLIGHT_MS = 1800
 
 // load-bearing: Virtuoso unmounts off-screen turns and can transiently recycle
 // a newly mounted turn while smooth scroll re-measures tall intervening items;
-// keep the pending jump target briefly after first consumption so a remounted
-// target SubagentRows still opens and highlights without re-triggering on the
-// same mounted instance.
+// keep the pending jump target alive for the remaining highlight duration so
+// any remounted target SubagentRows re-opens and stays highlighted without
+// stealing focus if the user already moved focus elsewhere (e.g. composer).
 let pendingSubagentFocusSeq = 0
 let pendingSubagentFocus: PendingSubagentFocus | null = null
+
+function clearPendingSubagentFocus(expectedId?: number): void {
+  if (!pendingSubagentFocus) return
+  if (expectedId != null && pendingSubagentFocus.id !== expectedId) return
+  const current = pendingSubagentFocus
+  pendingSubagentFocus = null
+  current.cleanup()
+}
 
 function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; agents: SubagentActivity[]; now: number; runLive: boolean }) {
   const anyActive = agents.some(isSubagentActive)
   const [open, setOpen] = useState(anyActive)
-  const [focusState, setFocusState] = useState<{ key: string; nonce: number; scrolledByTimeline: boolean } | null>(null)
+  const [focusState, setFocusState] = useState<{ key: string; nonce: number; scrolledByTimeline: boolean; shouldFocus: boolean; focusId?: number } | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const agentsRef = useRef(agents)
   agentsRef.current = agents
@@ -859,21 +879,59 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
   }, [anyActive, runLive])
   useEffect(() => () => window.clearTimeout(highlightTimerRef.current), [])
   const activateFocus = useCallback((targetKey: string, scrolledByTimeline: boolean, pendingId?: number) => {
-    if (pendingSubagentFocus?.key === targetKey && pendingSubagentFocus.sessionId === sessionId) {
-      const id = pendingId ?? pendingSubagentFocus.id
+    const nowMs = Date.now()
+    const matchingPending = (
+      pendingSubagentFocus
+      && pendingSubagentFocus.key === targetKey
+      && pendingSubagentFocus.sessionId === sessionId
+      && (pendingId == null || pendingSubagentFocus.id === pendingId)
+    ) ? pendingSubagentFocus : null
+
+    let remainingHighlightMs = SUBAGENT_FOCUS_HIGHLIGHT_MS
+    let shouldFocus = true
+    if (matchingPending) {
+      const id = matchingPending.id
       consumedFocusIdRef.current = id
-      pendingSubagentFocus.expiresAt = Math.min(pendingSubagentFocus.expiresAt, Date.now() + 500)
-      window.setTimeout(() => {
-        if (pendingSubagentFocus?.id === id) pendingSubagentFocus = null
-      }, 500)
+      const active = document.activeElement
+      const activeIsBody = !active || active === document.body || active === document.documentElement
+      const activeIsTarget = Boolean(active?.closest?.('[data-subagent-key]')?.getAttribute('data-subagent-key') === targetKey)
+      const activeIsOrigin = Boolean(active && active === matchingPending.originElement)
+      const userFocusedElsewhere = !activeIsBody && !activeIsTarget && !activeIsOrigin
+      if (userFocusedElsewhere) matchingPending.userMovedFocus = true
+      shouldFocus = !matchingPending.userMovedFocus && (!matchingPending.didFocusTarget || activeIsBody || activeIsTarget)
+
+      if (matchingPending.highlightUntil == null) {
+        const until = nowMs + SUBAGENT_FOCUS_HIGHLIGHT_MS
+        matchingPending.highlightUntil = until
+        matchingPending.expiresAt = until
+        matchingPending.rescheduleExpiry(SUBAGENT_FOCUS_HIGHLIGHT_MS)
+      } else {
+        remainingHighlightMs = matchingPending.highlightUntil - nowMs
+        if (remainingHighlightMs <= 0) {
+          clearPendingSubagentFocus(id)
+          return
+        }
+      }
+    } else {
+      const active = document.activeElement
+      const activeIsBody = !active || active === document.body || active === document.documentElement
+      const activeIsJump = Boolean(active?.classList?.contains('subagent-row-continuation'))
+      shouldFocus = activeIsBody || activeIsJump
     }
+
     setOpen(true)
-    setFocusState(current => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1, scrolledByTimeline }))
+    setFocusState(current => ({
+      key: targetKey,
+      nonce: (current?.nonce ?? 0) + 1,
+      scrolledByTimeline,
+      shouldFocus,
+      focusId: matchingPending?.id ?? pendingId
+    }))
     window.clearTimeout(highlightTimerRef.current)
     highlightTimerRef.current = window.setTimeout(() => {
       highlightTimerRef.current = undefined
       setFocusState(current => current?.key === targetKey ? null : current)
-    }, 1800)
+    }, remainingHighlightMs)
   }, [sessionId])
   useEffect(() => {
     if (!open || !focusState) return
@@ -882,7 +940,14 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
     for (const el of rows) {
       if (el.dataset.subagentKey === focusState.key) {
         el.scrollIntoView?.({ block: focusState.scrolledByTimeline ? 'nearest' : 'center', behavior: 'smooth' })
-        el.querySelector<HTMLButtonElement>('.subagent-row-toggle')?.focus({ preventScroll: true })
+        const pending = pendingSubagentFocus && focusState.focusId === pendingSubagentFocus.id ? pendingSubagentFocus : null
+        if (focusState.shouldFocus && !(pending?.userMovedFocus)) {
+          const toggle = el.querySelector<HTMLButtonElement>('.subagent-row-toggle')
+          if (toggle) {
+            if (pending) pending.didFocusTarget = true
+            toggle.focus({ preventScroll: true })
+          }
+        }
         break
       }
     }
@@ -902,7 +967,7 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
     const pending = pendingSubagentFocus
     if (!pending || pending.sessionId !== sessionId) return
     if (Date.now() > pending.expiresAt) {
-      pendingSubagentFocus = null
+      clearPendingSubagentFocus(pending.id)
       return
     }
     if (consumedFocusIdRef.current === pending.id) return
@@ -933,8 +998,37 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
 const SUBAGENT_LOG_PREVIEW_LINES = 20
 
 function focusSubagentRow(detail: { sessionId: string; key: string; runId?: string; seq?: number }): void {
+  clearPendingSubagentFocus()
   const focusId = ++pendingSubagentFocusSeq
-  pendingSubagentFocus = { id: focusId, sessionId: detail.sessionId, key: detail.key, expiresAt: Date.now() + 4000 }
+  const originElement = document.activeElement
+  const onFocusIn = (ev: globalThis.Event) => {
+    const pending = pendingSubagentFocus
+    if (!pending || pending.id !== focusId) return
+    const target = ev.target instanceof Element ? ev.target : null
+    if (!target || target === pending.originElement) return
+    if (target.closest?.('[data-subagent-key]')?.getAttribute('data-subagent-key') === detail.key) return
+    pending.userMovedFocus = true
+  }
+  document.addEventListener('focusin', onFocusIn, true)
+  let expiryTimer = window.setTimeout(() => clearPendingSubagentFocus(focusId), SUBAGENT_FOCUS_MOUNT_TIMEOUT_MS)
+  pendingSubagentFocus = {
+    id: focusId,
+    sessionId: detail.sessionId,
+    key: detail.key,
+    expiresAt: Date.now() + SUBAGENT_FOCUS_MOUNT_TIMEOUT_MS,
+    highlightUntil: null,
+    originElement,
+    userMovedFocus: false,
+    didFocusTarget: false,
+    rescheduleExpiry: (delayMs: number) => {
+      window.clearTimeout(expiryTimer)
+      expiryTimer = window.setTimeout(() => clearPendingSubagentFocus(focusId), delayMs)
+    },
+    cleanup: () => {
+      document.removeEventListener('focusin', onFocusIn, true)
+      window.clearTimeout(expiryTimer)
+    }
+  }
   window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail: { ...detail, focusId, scrolledByTimeline: false } }))
 }
 
@@ -948,7 +1042,7 @@ function SubagentRow({ sessionId, agent, now, focused = false }: { sessionId: st
   const detail = active ? agent.latestActivity : agent.summary || agent.latestActivity
   const logLines = logOpen ? subagentLogText(agent).split('\n') : []
   const hiddenLines = showAll ? 0 : Math.max(0, logLines.length - SUBAGENT_LOG_PREVIEW_LINES)
-  const showResumedFrom = Boolean(agent.resumedFromKey) || (agent.continuationIndex != null && agent.continuationIndex > 1)
+  const showResumedFrom = Boolean(agent.resumed || agent.resumedFromKey || (agent.continuationIndex != null && agent.continuationIndex > 1))
   const canJumpFrom = Boolean(agent.resumedFromKey && agent.resumedFromLoaded)
   const showResumedBy = Boolean(agent.resumedByKey)
   const canJumpBy = Boolean(agent.resumedByKey && agent.resumedByLoaded)

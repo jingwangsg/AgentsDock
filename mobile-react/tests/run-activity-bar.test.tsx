@@ -93,3 +93,32 @@ test('a 3-run Cursor middle row renders both continuation badges and includes th
     'Final pass, completed, Resumed 3/3, 7s',
   ])
 })
+
+test('an old hub without subagent_run_index shows unnumbered Resumed badges when Run 1 is absent (C2)', async () => {
+  await mount(
+    [
+      event(1, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+      event(2, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-2', name: 'task', input: { description: 'Middle pass', resume: 'agent-old' } } }),
+      event(4, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-3', name: 'task', input: { description: 'Final pass', resume: 'agent-old' } } }),
+      event(6, 'turn_finished', { run_id: 'run-2', backend: 'cursor', exit_code: 0 }),
+    ],
+    [
+      state(3, 'call-2', 'Middle pass', 'stopped', {
+        run_id: 'run-2', ts: '2026-07-10T14:29:12Z', subagent_started_at: '2026-07-10T14:29:02Z',
+        subagent_provider_ref: 'agent-old', subagent_activity: 'Interrupted',
+      }),
+      state(5, 'call-3', 'Final pass', 'completed', {
+        run_id: 'run-2', ts: '2026-07-10T14:29:22Z', subagent_started_at: '2026-07-10T14:29:15Z',
+        subagent_provider_ref: 'agent-old', subagent_summary: 'All done.',
+      }),
+    ],
+    false,
+  )
+  await act(async () => { tree!.root.findByProps({ accessibilityLabel: '2 subagents · 1 completed · 1 stopped' }).props.onPress() })
+  const rendered = texts()
+  assert.doesNotMatch(rendered, /Resumed \d+\/\d+/)
+  assert.deepEqual(labels().slice(1), [
+    'Middle pass, stopped, Resumed, Resumed · completed, 10s',
+    'Final pass, completed, Resumed, 7s',
+  ])
+})

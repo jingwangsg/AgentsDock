@@ -214,7 +214,7 @@ function SubagentList({ agents, onSelect, history = false }: { agents: SubagentA
   useLocale()
   return <div className={`subagent-list${history ? ' subagent-history-list' : ''}`}>{agents.map(agent => <button key={agent.key} onClick={() => onSelect(agent)}>
     <span className={`subagent-state ${agent.status}`} />
-    <div><strong>{subagentDisplayName(agent)}</strong><small>{agent.backend === 'claude' ? 'Claude' : agent.backend === 'cursor' ? 'Cursor' : 'Codex'} · {subagentStatusLabel(agent.status)}{agent.runCount && agent.runCount > 1 ? ` · ${t('ui.inspector.subagentRuns', { count: agent.runCount })}` : ''} · {subagentElapsed(agent)}</small><code>{subagentDetailText(agent)}</code></div>
+    <div><strong>{subagentDisplayName(agent)}</strong><small>{agent.backend === 'claude' ? 'Claude' : agent.backend === 'cursor' ? 'Cursor' : 'Codex'} · {subagentStatusLabel(agent.status)}{agent.runCount && agent.runCount > 1 ? ` · ${t('ui.inspector.subagentRuns', { count: agent.runCount })}` : agent.resumed || agent.consolidatedResumed ? ` · ${t('timeline.subagent.resumedBadge')}` : ''} · {subagentElapsed(agent)}</small><code>{subagentDetailText(agent)}</code></div>
   </button>)}</div>
 }
 
