@@ -48,6 +48,8 @@ const CODEX_COORDINATION_OPERATIONS = new Set([
 ])
 const LOG_LIMIT = 80
 const DEFAULT_NAMES: Record<SubagentBackend, string> = { claude: 'Claude subagent', codex: 'Codex subagent', cursor: 'Cursor subagent' }
+// The server's output for a Cursor tool call that was open when its turn was stopped (CURSOR_TOOL_STOPPED_OUTPUT).
+const CURSOR_TOOL_STOPPED_OUTPUT = 'Cursor tool stopped before completion.'
 
 export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBackend): SubagentActivity[] {
   const agents = new Map<string, SubagentActivity>()
@@ -242,8 +244,8 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
           agent.status = 'running'
           note(agent, event.ts, t('timeline.subagent.runningInBackground'))
         } else {
-          agent.status = event.exit_code === 0 ? 'completed' : 'failed'
-          note(agent, event.ts, t(event.exit_code === 0 ? 'timeline.subagent.completed' : 'timeline.subagent.failed'))
+          agent.status = event.exit_code === 0 ? 'completed' : event.output === CURSOR_TOOL_STOPPED_OUTPUT ? 'stopped' : 'failed'
+          note(agent, event.ts, t(agent.status === 'completed' ? 'timeline.subagent.completed' : agent.status === 'stopped' ? 'timeline.subagent.parentStopped' : 'timeline.subagent.failed'))
         }
       }
     }
