@@ -2306,6 +2306,145 @@ class ClaudeSDKSupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"], "emulator is back")
         self.assertEqual(self.manager.inflight_tasks("chat-bg-dropped"), [])
 
+    async def test_a_task_the_cli_lists_holds_the_run_open_without_its_start_frame(self) -> None:
+        # An agent resumed while no run owned the connection sent its task_started then; a later run sees it
+        # only in the CLI's snapshot. It must hold the run open, and end in the run's receipts.
+        handle = await self.manager.start_run(
+            "chat-bg-resumed", "Review the branch", run_id="resumed-run", options={}, configuration_key="same",
+        )
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "resumed-agent", "task_type": "local_agent", "description": "Review", "status": "running"},
+        ]})
+        await client.emit({"type": "result", "is_error": False, "result": "asked the reviewer"})
+        for _ in range(50):
+            if handle.awaiting_background_tasks:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(handle.awaiting_background_tasks)
+        self.assertFalse(handle.done)
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-resumed"), [("resumed-agent", "local_agent", "Review")])
+        await client.emit({"type": "system", "subtype": "task_notification", "task_id": "resumed-agent", "status": "completed"})
+        await client.emit({"type": "result", "is_error": False, "result": "review done"})
+        self.assertEqual((await asyncio.wait_for(handle.wait_result(), 5))["result"], "review done")
+        self.assertEqual([(item["task_id"], item["task_type"], item["status"]) for item in handle.background_task_receipts],
+                         [("resumed-agent", "local_agent", "completed")])
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-resumed"), [])
+
+    async def test_a_listed_task_gets_tracking_lost_receipt_on_error_retire_and_running_on_stop(self) -> None:
+        # An error result retires the connection: an adopted listed task must get a tracking_lost receipt.
+        err_handle = await self.manager.start_run(
+            "chat-bg-listed-err", "Work", run_id="err-run", options={}, configuration_key="same",
+        )
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "resumed-err", "task_type": "local_agent", "description": "Review", "status": "running"},
+        ]})
+        await client.emit({"type": "result", "is_error": True, "result": "upstream error"})
+        await asyncio.wait_for(err_handle.wait_result(), 5)
+        self.assertTrue(client.disconnected)
+        self.assertEqual([(item["task_id"], item["task_type"], item["status"]) for item in err_handle.background_task_receipts],
+                         [("resumed-err", "local_agent", "tracking_lost")])
+
+        # Stop keeps the connection and task alive: the closing receipt must still name the adopted task as running.
+        stop_handle = await self.manager.start_run(
+            "chat-bg-listed-stop", "Work", run_id="stop-run", options={}, configuration_key="same",
+        )
+        stop_client = self.factory.clients[-1]
+        await stop_client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "resumed-stop", "task_type": "local_agent", "description": "Review", "status": "running"},
+        ]})
+        await stop_handle.interrupt()
+        await stop_client.emit({"type": "result", "is_error": False, "terminal_reason": "aborted_tools", "result": ""})
+        await asyncio.wait_for(stop_handle.wait_result(), 5)
+        self.assertFalse(stop_client.disconnected)
+        self.assertTrue(stop_handle.background_tasks_kept)
+        self.assertEqual([(item["task_id"], item["task_type"], item["status"]) for item in stop_handle.background_task_receipts],
+                         [("resumed-stop", "local_agent", "running")])
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-listed-stop"),
+                         [("resumed-stop", "local_agent", "Review")])
+
+        # release_awaiting_run also keeps the connection and adopted task alive with a running receipt.
+        rel_handle = await self.manager.start_run(
+            "chat-bg-listed-release", "Work", run_id="rel-run", options={}, configuration_key="same",
+        )
+        rel_client = self.factory.clients[-1]
+        await rel_client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "resumed-rel", "task_type": "local_agent", "description": "Review", "status": "running"},
+        ]})
+        await rel_client.emit({"type": "result", "is_error": False, "result": "waiting"})
+        for _ in range(50):
+            if rel_handle.awaiting_background_tasks:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(await self.manager.release_awaiting_run("chat-bg-listed-release", run_id="rel-run"))
+        await asyncio.wait_for(rel_handle.wait_result(), 5)
+        self.assertFalse(rel_client.disconnected)
+        self.assertTrue(rel_handle.background_tasks_kept)
+        self.assertEqual([(item["task_id"], item["task_type"], item["status"]) for item in rel_handle.background_task_receipts],
+                         [("resumed-rel", "local_agent", "running")])
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-listed-release"),
+                         [("resumed-rel", "local_agent", "Review")])
+
+    async def test_awaiting_wake_grace_rearms_when_a_later_listed_task_is_dropped(self) -> None:
+        # Task A dropped -> grace armed -> task B listed -> first grace expires while B runs -> task B dropped ->
+        # grace must re-arm so the run still ends instead of hanging open.
+        with patch.object(claude_sdk_client, "CLAUDE_SDK_AWAITING_WAKE_GRACE_SECONDS", 0.05):
+            handle = await self.manager.start_run(
+                "chat-bg-grace-rearm", "Work", run_id="grace-run", options={}, configuration_key="same",
+            )
+            client = self.factory.clients[-1]
+            await client.emit({"type": "system", "subtype": "task_started", "task_id": "task-a", "task_type": "local_agent"})
+            await client.emit({"type": "result", "is_error": False, "result": "waiting"})
+            for _ in range(50):
+                if handle.awaiting_background_tasks:
+                    break
+                await asyncio.sleep(0)
+            await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+            await asyncio.sleep(0)
+            await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+                {"task_id": "task-b", "task_type": "local_agent", "description": "Second", "status": "running"},
+            ]})
+            await asyncio.sleep(0.08)
+            self.assertFalse(handle.done)
+            await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+            result = await asyncio.wait_for(handle.wait_result(), 2)
+            self.assertEqual(result["result"], "waiting")
+
+    async def test_a_stale_snapshot_after_task_notification_does_not_readd_finished_task(self) -> None:
+        handle = await self.manager.start_run(
+            "chat-bg-stale-snap", "Work", run_id="stale-run", options={}, configuration_key="same",
+        )
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "done-agent", "task_type": "local_agent", "description": "Check", "status": "running"},
+        ]})
+        await client.emit({"type": "system", "subtype": "task_notification", "task_id": "done-agent", "status": "completed"})
+        await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "done-agent", "task_type": "local_agent", "description": "Check", "status": "running"},
+        ]})
+        await client.emit({"type": "result", "is_error": False, "result": "all done"})
+        self.assertEqual((await asyncio.wait_for(handle.wait_result(), 5))["result"], "all done")
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-stale-snap"), [])
+        self.assertEqual([(item["task_id"], item["task_type"], item["status"]) for item in handle.background_task_receipts],
+                         [("done-agent", "local_agent", "completed")])
+
+    async def test_a_snapshot_before_the_run_is_acknowledged_adds_no_task(self) -> None:
+        # A resumed session replays old frames before its acknowledgment; the tasks they list are not running.
+        first = await self.manager.start_run("chat-bg-replay", "First", run_id="run-1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        await client.emit({"type": "result", "is_error": False, "result": "first done"})
+        await asyncio.wait_for(first.wait_result(), 5)
+        client.auto_ack = False
+        second = await self.manager.start_run("chat-bg-replay", "Next", run_id="run-2", options={}, configuration_key="same")
+        await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "old-agent", "task_type": "local_agent", "description": "Old", "status": "running"},
+        ]})
+        await client.emit(replay_ack(second.correlation_id))
+        await client.emit({"type": "result", "is_error": False, "result": "next done"})
+        self.assertEqual((await asyncio.wait_for(second.wait_result(), 5))["result"], "next done")
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-replay"), [])
+
     async def test_a_task_completion_that_arrives_before_the_next_run_is_acknowledged_leaves_the_ledger(self) -> None:
         first = await self.manager.start_run("chat-ledger-gap", "Start the job", run_id="run-1", options={}, configuration_key="same")
         client = self.factory.clients[-1]

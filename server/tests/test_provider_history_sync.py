@@ -8,6 +8,7 @@ no dedup and appended the whole conversation a second time.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -2517,6 +2518,408 @@ class ImportedHistoryRecencyTests(unittest.IsolatedAsyncioTestCase):
         for field in ("updated_at", "latest_event_at", "latest_agent_event_at"):
             with self.subTest(field=field):
                 self.assertEqual(sess[field], self.REPLY_AT)
+
+
+CLAUDE_SESSION = "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
+
+
+def record_id(label: str) -> str:
+    """Claude record ids are UUIDs; history matching ignores other ids."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"own-turn-sync:{label}"))
+
+
+def claude_record(kind: str, text: str, label: str, **extra) -> str:
+    content = [{"type": "text", "text": text}] if kind == "assistant" else text
+    record = {"type": kind, "uuid": record_id(label), "sessionId": CLAUDE_SESSION, "timestamp": "2026-11-29T12:00:00.000Z",
+              "message": {"role": kind, "content": content}, **extra}
+    return json.dumps(record, separators=(",", ":")) + "\n"
+
+
+def mailbox_wake(run_id: str, *, recorded_before_text_hash: bool = False) -> dict:
+    """A mailbox wake turn as the server records it: the timeline shows no input."""
+    prompt = agent_server.CHAT_MAILBOX_WAKE_PROMPT
+    event = {"type": "turn_started", "run_id": run_id, "prompt": "", "purpose": "chat_mailbox_wake",
+             "provider_generated": True, "mailbox_wake_id": "mailwake_" + "0" * 32, "mailbox_wake_through_seq": 1,
+             "provider_input_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest()}
+    if not recorded_before_text_hash:
+        event["provider_input_text_sha256"] = agent_server.history_dedup_key("user", prompt)[1]
+    return event
+
+
+class OwnTurnHistorySyncTests(unittest.IsolatedAsyncioTestCase):
+    """Turns AgentsDock itself ran are never imported back as messages added outside the chat."""
+
+    async def asyncSetUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.enterContext(patch.object(
+            agent_server, "events_path",
+            side_effect=lambda session_id: Path(self.tempdir.name) / f"{session_id}-events.jsonl",
+        ))
+        self.transcript = Path(self.tempdir.name) / "claude.jsonl"
+        self.transcript.write_text("", encoding="utf-8")
+        self.sess = {"id": "own-turns", "backend": agent_server.BACKEND_CLAUDE, "claude_session_id": CLAUDE_SESSION}
+        self.live = {self.sess["id"]: dict(self.sess)}
+        self.events: list[dict] = []
+        self.batches: list[list[tuple[str, dict]]] = []
+
+    def add(self, lines: list[str], events: list[dict]) -> None:
+        with self.transcript.open("a", encoding="utf-8") as stream:
+            stream.write("".join(lines))
+        for event in events:
+            self.events.append({"seq": len(self.events) + 1, "session_id": self.sess["id"], **event})
+
+    async def sync(self) -> dict:
+        with patch.object(agent_server.STORE, "sessions", self.live), \
+                patch.object(agent_server.STORE, "save", AsyncMock()), \
+                patch.object(agent_server, "provider_history_path", return_value=self.transcript), \
+                patch.object(agent_server, "read_events",
+                             side_effect=DurableHistoryCursorTests.fake_read_events(self.events)), \
+                patch.object(agent_server, "last_event_seq_from_file",
+                             side_effect=DurableHistoryCursorTests.last_seq(self.events)), \
+                patch.object(agent_server, "append_durable_event_batch",
+                             side_effect=DurableHistoryCursorTests.fake_append_events(self.events, self.batches)):
+            return await agent_server.sync_provider_history(dict(self.sess))
+
+    def imported(self) -> list[tuple[str, str]]:
+        return [(event_type, payload.get("prompt") if event_type == "turn_started" else payload.get("text"))
+                for batch in self.batches for event_type, payload in batch
+                if event_type in {"turn_started", "assistant_text"}]
+
+    async def opened_after_a_first_turn(self) -> None:
+        self.add([claude_record("user", "Start the review", "u-1"), claude_record("assistant", "Reviewing now", "a-1")],
+                 [{"type": "turn_started", "run_id": "run-1", "prompt": "Start the review"},
+                  {"type": "assistant_text", "run_id": "run-1", "text": "Reviewing now"}])
+        self.assertEqual((await self.sync())["imported"], 0)
+
+    def wake_run(self, run_id: str, reply: str, reply_id: str, **wake) -> tuple[list[str], list[dict]]:
+        return ([claude_record("user", agent_server.CHAT_MAILBOX_WAKE_PROMPT, f"{run_id}-wake"),
+                 claude_record("assistant", reply, reply_id)],
+                [mailbox_wake(run_id, **wake), {"type": "assistant_text", "run_id": run_id, "text": reply}])
+
+    async def test_a_mailbox_wake_turn_is_not_imported_however_it_was_recorded(self) -> None:
+        # Wakes recorded before the text hash carry only the raw prompt's hash; both match the one-line prompt.
+        prompt = agent_server.CHAT_MAILBOX_WAKE_PROMPT
+        self.assertEqual(hashlib.sha256(prompt.encode("utf-8")).hexdigest(), agent_server.history_dedup_key("user", prompt)[1])
+        await self.opened_after_a_first_turn()
+        self.add(*self.wake_run("run-wake-1", "Read the mail", "a-2", recorded_before_text_hash=True))
+        self.add(*self.wake_run("run-wake-2", "Read more mail", "a-3"))
+        result = await self.sync()
+        self.assertEqual((result["imported"], self.imported()), (0, []))
+
+    async def test_a_wake_after_a_restart_with_the_cursor_reloaded_is_not_imported(self) -> None:
+        await self.opened_after_a_first_turn()
+        # A server restart reloads the durable cursor; a restarted CLI continues the same transcript.
+        self.live[self.sess["id"]] = json.loads(json.dumps(self.live[self.sess["id"]]))
+        lines, events = self.wake_run("run-wake", "Read the mail", "a-2")
+        self.add(lines, [{"type": "process_started", "run_id": "run-wake", "backend": "claude"}, *events])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_a_wake_ending_a_replaced_transcript_is_not_imported_without_a_cursor(self) -> None:
+        # Without a usable cursor (first sync, or a transcript replaced under the same path) the sync keeps what
+        # follows the last message it recognizes; a wake there was imported.
+        lines, events = self.wake_run("run-wake", "Read the mail", "a-2")
+        self.add([claude_record("user", "Start the review", "u-1"), claude_record("assistant", "Reviewing now", "a-1"),
+                  lines[0]],
+                 [{"type": "turn_started", "run_id": "run-1", "prompt": "Start the review"},
+                  {"type": "assistant_text", "run_id": "run-1", "text": "Reviewing now"}, events[0]])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_a_wake_after_compaction_is_not_imported_nor_the_summary(self) -> None:
+        await self.opened_after_a_first_turn()
+        self.add([json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "c-1", "sessionId": CLAUDE_SESSION,
+                              "compactMetadata": {"trigger": "manual"}}) + "\n",
+                  claude_record("user", "Summary of the conversation so far", "c-2", isCompactSummary=True)],
+                 [{"type": "claude_compaction_completed", "run_id": "run-compact"}])
+        self.add(*self.wake_run("run-wake", "Read the mail", "a-2"))
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_only_the_reply_no_run_recorded_is_imported_after_a_background_task_ends(self) -> None:
+        await self.opened_after_a_first_turn()
+        self.add(*self.wake_run("run-wake", "Started a background check", "a-2"))
+        # The task ended after the run did: the CLI woke Claude itself, and no run recorded its reply.
+        self.add([claude_record("user", task_notification_text("Background check finished"), "n-1",
+                                origin={"kind": "task-notification"}, promptSource="sdk", queueSkipAttachments=True),
+                  claude_record("assistant", "The background check passed", "a-3")], [])
+        self.assertEqual(self.imported(), [])
+        await self.sync()
+        self.assertEqual(self.imported(), [("assistant_text", "The background check passed")])
+
+    async def test_messages_added_in_the_native_cli_between_wakes_are_imported(self) -> None:
+        await self.opened_after_a_first_turn()
+        self.add(*self.wake_run("run-wake-1", "Read the mail", "a-2"))
+        self.add([claude_record("user", "Typed in the terminal", "u-9"), claude_record("assistant", "Answered there", "a-9")], [])
+        self.add(*self.wake_run("run-wake-2", "Read more mail", "a-3"))
+        await self.sync()
+        self.assertEqual(self.imported(), [("turn_started", "Typed in the terminal"), ("assistant_text", "Answered there")])
+
+    async def test_a_reply_the_cli_records_before_a_message_sent_while_claude_wrote_it_is_not_imported(self) -> None:
+        await self.opened_after_a_first_turn()
+        # The timeline shows the message sent meanwhile first; the CLI records it after the text Claude was writing.
+        self.add([claude_record("user", "Check the logs", "u-2"), claude_record("assistant", "Looking at the logs", "a-2"),
+                  claude_record("user", "Also check the config", "u-3"), claude_record("assistant", "Both look fine", "a-3")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": "Check the logs"},
+                  {"type": "turn_steered", "run_id": "run-2", "prompt": "Also check the config", "native_steer": True,
+                   "provider_user_authored": True},
+                  {"type": "reasoning_summary", "run_id": "run-2", "phase": "commentary", "backend": "claude",
+                   "provider_message_id": record_id("a-2"), "text": "Looking at the logs"},
+                  {"type": "assistant_text", "run_id": "run-2", "backend": "claude", "provider_message_id": record_id("a-3"),
+                   "text": "Both look fine"}])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    def middle_turn(self, kind: str) -> tuple[list[str], list[dict]]:
+        """An AgentsDock turn of the given kind between two wakes, as transcript records and timeline events."""
+        if kind == "delivery":
+            sent = "[AgentsDock delivery kind=status leg=0/2 origin=route]\nThe exchange finished.\n[End delivery]"
+            return ([claude_record("user", sent, "u-3"), claude_record("assistant", "Noted", "a-3")],
+                    [{"type": "turn_started", "run_id": "run-3", "prompt": "The exchange finished.",
+                      "provider_input_text_sha256": agent_server.history_dedup_key("user", sent)[1]},
+                     {"type": "assistant_text", "run_id": "run-3", "text": "Noted"}])
+        started = {"type": "turn_started", "run_id": "run-3", "prompt": "Now check the config",
+                   **({"purpose": "scheduled_job"} if kind == "scheduled job" else {})}
+        if kind == "stopped user turn":
+            return [claude_record("user", "Now check the config", "u-3")], [started, {"type": "turn_stopped", "run_id": "run-3"}]
+        return ([claude_record("user", "Now check the config", "u-3"), claude_record("assistant", "Config is fine", "a-3")],
+                [started, {"type": "assistant_text", "run_id": "run-3", "backend": "claude",
+                           "provider_message_id": record_id("a-3"), "text": "Config is fine"}])
+
+    async def test_a_wake_with_no_record_of_its_own_leaves_the_next_turns_matched(self) -> None:
+        # Every wake sends the same prompt: a later wake's record must not hold a wake that never reached the CLI,
+        # or every turn before that later wake is imported.
+        for kind in ("user turn", "stopped user turn", "scheduled job", "delivery"):
+            with self.subTest(kind=kind):
+                await self.asyncSetUp()
+                await self.opened_after_a_first_turn()
+                self.add([], [mailbox_wake("run-wake-1")])
+                self.add(*self.middle_turn(kind))
+                self.add(*self.wake_run("run-wake-2", "Read the mail", "a-4"))
+                self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_a_wake_prompt_the_reader_dropped_after_a_no_response_reply_leaves_the_next_turns_matched(self) -> None:
+        # A wake answered by Claude's synthetic no-response record leaves no text item, so the reader drops the next
+        # wake's identical prompt as a repeat: that wake has no record of its own.
+        await self.opened_after_a_first_turn()
+        synthetic = json.dumps({"type": "assistant", "uuid": record_id("s-1"), "sessionId": CLAUDE_SESSION,
+                                "message": {"model": "<synthetic>", "role": "assistant", "usage": {"output_tokens": 0},
+                                            "content": [{"type": "text", "text": "No response requested."}]}}) + "\n"
+        self.add([claude_record("user", agent_server.CHAT_MAILBOX_WAKE_PROMPT, "w-1"), synthetic,
+                  claude_record("user", agent_server.CHAT_MAILBOX_WAKE_PROMPT, "w-2")],
+                 [mailbox_wake("run-wake-1"), mailbox_wake("run-wake-2")])
+        self.add(*self.middle_turn("user turn"))
+        self.add(*self.wake_run("run-wake-3", "Read the mail", "a-4"))
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_an_outside_message_with_the_wake_prompt_text_is_still_imported_once(self) -> None:
+        # A sent-text hash cancels one record per wake turn, not every record with that text.
+        await self.opened_after_a_first_turn()
+        self.add(*self.wake_run("run-wake", "Read the mail", "a-2"))
+        self.add([claude_record("user", agent_server.CHAT_MAILBOX_WAKE_PROMPT, "x-1"),
+                  claude_record("assistant", "Typed reply", "x-2")], [])
+        await self.sync()
+        self.assertEqual(self.imported(), [("turn_started", agent_server.CHAT_MAILBOX_WAKE_PROMPT),
+                                           ("assistant_text", "Typed reply")])
+
+    async def test_without_a_cursor_a_wake_matches_by_its_sent_text_when_the_timeline_is_no_prefix(self) -> None:
+        # The first sync keeps what follows the last recognized record; an outside record ahead of the timeline makes
+        # it align from the end, where only the sent text recognizes the wake.
+        lines, events = self.wake_run("run-wake", "Read the mail", "a-2")
+        self.add([claude_record("user", "Typed earlier in the terminal", "x-1"),
+                  claude_record("user", "Start the review", "u-1"), claude_record("assistant", "Reviewing now", "a-1"),
+                  lines[0]],
+                 [{"type": "turn_started", "run_id": "run-1", "prompt": "Start the review"},
+                  {"type": "assistant_text", "run_id": "run-1", "text": "Reviewing now"}, events[0]])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_an_outside_reply_with_the_text_of_a_later_own_reply_is_imported(self) -> None:
+        # Out of order, only the same Claude record id makes two replies one: a timeline reply recorded without its
+        # id still matches its own record in order, never an earlier outside one with the same text.
+        await self.opened_after_a_first_turn()
+        self.add([claude_record("user", "Check the logs", "u-2"), claude_record("assistant", "ok", "x-1"),
+                  claude_record("user", "Next", "u-3"), claude_record("assistant", "ok", "a-3")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": "Check the logs"},
+                  {"type": "turn_started", "run_id": "run-3", "prompt": "Next"},
+                  {"type": "assistant_text", "run_id": "run-3", "backend": "claude", "text": "ok"}])
+        await self.sync()
+        replies = [payload for batch in self.batches for event_type, payload in batch if event_type == "assistant_text"]
+        self.assertEqual([(reply["text"], reply["provider_origin"]["event_id"]) for reply in replies],
+                         [("ok", record_id("x-1"))])
+
+    async def test_a_canvas_comment_turn_recorded_with_its_sent_text_hash_is_not_imported(self) -> None:
+        # Provider history shows a comment's prompt as the comment, so the shown text, not the sent one, matches it.
+        await self.opened_after_a_first_turn()
+        anchor = {"canvas_id": "summary", "tag": "td", "text": "loss 2.41", "html": "<td>loss 2.41</td>"}
+        prompt, display = agentsdock_canvas.comment_prompt(
+            Path("/state/canvases/chat/report.canvas.tsx"), 7, anchor, "edit", "make it shorter", follow_up=True)
+        self.add([claude_record("user", prompt, "u-2"), claude_record("assistant", "Shortened", "a-2")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": display,
+                   "provider_input_text_sha256": agent_server.history_dedup_key("user", prompt)[1]},
+                  {"type": "assistant_text", "run_id": "run-2", "text": "Shortened"}])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_a_turn_shown_with_other_text_than_it_sent_is_not_imported(self) -> None:
+        await self.opened_after_a_first_turn()
+        sent = "[AgentsDock delivery kind=status leg=0/2 origin=route]\nThe exchange finished.\n[End delivery]"
+        self.add([claude_record("user", sent, "u-2"), claude_record("assistant", "Noted", "a-2")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": "The exchange finished.",
+                   "provider_input_text_sha256": agent_server.history_dedup_key("user", sent)[1]},
+                  {"type": "assistant_text", "run_id": "run-2", "text": "Noted"}])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_reply_with_no_run_open_then_a_wake_then_a_wake_that_never_reached_the_cli(self) -> None:
+        await self.opened_after_a_first_turn()
+        self.add([claude_record("user", task_notification_text("Background check finished"), "n-1",
+                                origin={"kind": "task-notification"}, promptSource="sdk", queueSkipAttachments=True),
+                  claude_record("assistant", "The background check passed", "a-2")], [])
+        self.add(*self.wake_run("run-wake-1", "Read the mail", "a-3"))
+        self.add([], [mailbox_wake("run-wake-2")])
+        await self.sync()
+        self.assertEqual(self.imported(), [("assistant_text", "The background check passed")])
+
+    async def test_outside_exchange_then_210_wakes_since_the_last_sync(self) -> None:
+        # Beyond the 400-record pass cap, later wake credits still count as claimants if the skip rule
+        # fires on an unmatched outside item; only the outside exchange may be imported.
+        await self.opened_after_a_first_turn()
+        self.add([claude_record("user", "Typed in the terminal", "x-1"),
+                  claude_record("assistant", "Answered there", "x-2")], [])
+        for number in range(210):
+            self.add(*self.wake_run(f"run-wake-{number}", f"Read mail {number}", f"a-w{number}"))
+        await self.sync()
+        self.assertEqual(self.imported(), [("turn_started", "Typed in the terminal"),
+                                           ("assistant_text", "Answered there")])
+
+    async def test_outside_exchange_then_user_turn_and_delivery_with_shared_shown_text(self) -> None:
+        # An unmatched outside exchange must not skip an ordinary user turn whose shown text equals a later delivery's.
+        await self.opened_after_a_first_turn()
+        sent = "[AgentsDock delivery kind=reply leg=1/1 origin=route]\nok\n[End delivery]"
+        self.add([claude_record("user", "Typed in the terminal", "x-1"),
+                  claude_record("assistant", "Answered there", "x-2")], [])
+        self.add([claude_record("user", "ok", "u-2"), claude_record("assistant", "Done", "a-2")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": "ok"},
+                  {"type": "assistant_text", "run_id": "run-2", "backend": "claude",
+                   "provider_message_id": record_id("a-2"), "text": "Done"}])
+        self.add([claude_record("user", sent, "u-3"), claude_record("assistant", "Noted", "a-3")],
+                 [{"type": "turn_started", "run_id": "run-3", "prompt": "ok",
+                   "provider_input_text_sha256": agent_server.history_dedup_key("user", sent)[1]},
+                  {"type": "assistant_text", "run_id": "run-3", "backend": "claude",
+                   "provider_message_id": record_id("a-3"), "text": "Noted"}])
+        await self.sync()
+        self.assertEqual(self.imported(), [("turn_started", "Typed in the terminal"),
+                                           ("assistant_text", "Answered there")])
+
+    async def test_inversion_with_a_later_unrecorded_identical_mid_turn_message(self) -> None:
+        # Out-of-order Claude record id matching must run before the shared-text skip rule so an inverted
+        # reply does not drop the mid-turn message credit ahead of it.
+        await self.opened_after_a_first_turn()
+        self.add([claude_record("assistant", "Still writing earlier reply", "a-2"),
+                  claude_record("user", "follow up", "u-2"),
+                  claude_record("assistant", "Handled follow up", "a-3")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": "follow up"},
+                  {"type": "assistant_text", "run_id": "run-1", "backend": "claude",
+                   "provider_message_id": record_id("a-2"), "text": "Still writing earlier reply"},
+                  {"type": "assistant_text", "run_id": "run-2", "backend": "claude",
+                   "provider_message_id": record_id("a-3"), "text": "Handled follow up"},
+                  {"type": "turn_started", "run_id": "run-3", "prompt": "follow up"}])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
+    async def test_outside_message_sharing_text_with_later_own_turn_does_not_skip_recorded_wake(self) -> None:
+        # Both with a reply barrier after wake1 and when wake1 has no reply, an external "ok" before wake1
+        # must not skip wake1 even when a trailing unrecorded wake2 shares wake1's text.
+        for wake1_has_reply in (True, False):
+            with self.subTest(wake1_has_reply=wake1_has_reply):
+                await self.asyncSetUp()
+                await self.opened_after_a_first_turn()
+                self.add([claude_record("user", "ok", "x-1"), claude_record("assistant", "Sure", "x-2")], [])
+                if wake1_has_reply:
+                    self.add(*self.wake_run("run-wake-1", "Checked mail", "a-1"))
+                else:
+                    self.add([claude_record("user", agent_server.CHAT_MAILBOX_WAKE_PROMPT, "w-1")],
+                             [mailbox_wake("run-wake-1")])
+                self.add([claude_record("user", "ok", "u-2"), claude_record("assistant", "Handled ok", "a-2")],
+                         [{"type": "turn_started", "run_id": "run-2", "prompt": "ok"},
+                          {"type": "assistant_text", "run_id": "run-2", "backend": "claude",
+                           "provider_message_id": record_id("a-2"), "text": "Handled ok"}])
+                self.add([], [mailbox_wake("run-wake-2")])
+                await self.sync()
+                self.assertEqual(self.imported(), [("turn_started", "ok"), ("assistant_text", "Sure")])
+
+    def test_outside_exchange_with_thousands_of_wake_credits_stays_fast(self) -> None:
+        # Exact LCS lookahead must avoid O(M^2 * C) scans even when thousands of repeated wake credits
+        # follow an unmatched external exchange.
+        wake_text = agent_server.CHAT_MAILBOX_WAKE_PROMPT
+        events = []
+        seq = 10
+        for idx in range(5000):
+            seq += 1
+            events.append({"seq": seq, "type": "turn_started", "prompt": wake_text})
+        items = [user("Typed outside"), assistant("Outside answer")] + [user(wake_text) for _ in range(200)]
+        with patch.object(agent_server, "history_timeline_message_keys", side_effect=fake_history_timeline_scan(events)):
+            fresh, _consumed = agent_server.reconcile_cursor_history_items(
+                "chat-scale", items, timeline_after_seq=10, timeline_through_seq=seq,
+            )
+        self.assertEqual(fresh, [user("Typed outside"), assistant("Outside answer")])
+
+
+class TurnStartSentTextHashTests(unittest.IsolatedAsyncioTestCase):
+    """The sent-text hash a turn records is the hash of what the transcript reader returns for its record."""
+
+    SESSION = "chat-sent-hash"
+
+    async def started(self, request, **admission) -> dict:
+        session = {"id": self.SESSION, "backend": agent_server.BACKEND_CLAUDE, "cwd": "/tmp", "title": "Chat",
+                   "created_at": "2026-11-30T00:00:00Z", "updated_at": "2026-11-30T00:00:00Z"}
+        appended: list[tuple[str, dict]] = []
+
+        async def record(_session_id, event_type, payload=None, *_args, **_kwargs):
+            appended.append((event_type, dict(payload or {})))
+            return {"type": event_type, **(payload or {})}
+
+        async def run_claude(*_args, **_kwargs) -> None:
+            return None
+
+        with (patch.object(agent_server.STORE, "sessions", {self.SESSION: dict(session)}),
+              patch.object(agent_server.STORE, "adopt_auto_title", new=AsyncMock(return_value=False)),
+              patch.object(agent_server.STORE, "update", new=AsyncMock()),
+              patch.object(agent_server, "ACTIVE", {}), patch.object(agent_server, "BUSY_SESSIONS", set()),
+              patch.object(agent_server, "CURRENT_TURNS", {}), patch.object(agent_server, "QUEUED_TURNS", {}),
+              patch.object(agent_server, "RUN_NOW_TURNS", {}), patch.object(agent_server, "SESSION_TURN_TASKS", {}),
+              patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+              patch.object(agent_server, "ensure_runtime_available",
+                           new=AsyncMock(return_value={"status": "ready", "installed": True})),
+              patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=record)),
+              patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record)),
+              patch.object(agent_server, "scrub_tmux_global_secret_environment"),
+              patch.object(agent_server, "run_claude", new=run_claude),
+              patch.object(agent_server, "reconcile_provider_task_exit", new=AsyncMock()),
+              patch.object(agent_server, "discard_owned_git_baselines", new=AsyncMock()),
+              # The mailbox ledger's admission of the wake claim; the rest of the turn start is real.
+              patch.object(agent_server.CROSS_CHAT, "mailbox_call", new=AsyncMock(return_value=True)),
+              patch.object(agent_server, "chat_mailbox_pairs", return_value=[])):
+            await agent_server._start_turn_locked(self.SESSION, request, **admission)
+        return next(payload for event_type, payload in appended if event_type == "turn_started")
+
+    def reader_hash(self, sent: str) -> str:
+        [item] = agent_server.parse_claude_history_events(
+            [{"type": "user", "message": {"content": sent}}], None, expected_session_id=self.SESSION)
+        return agent_server.history_dedup_key("user", item["text"])[1]
+
+    async def test_a_wake_and_a_delivery_record_the_hash_of_their_record_and_a_plain_turn_none(self) -> None:
+        wake = await self.started(
+            agent_server.TurnRequest(prompt=agent_server.CHAT_MAILBOX_WAKE_PROMPT, display_prompt="",
+                                     purpose="chat_mailbox_wake"),
+            queue_if_busy=False, admission_backend=agent_server.BACKEND_CLAUDE,
+            mailbox_wake_claim={"claim_id": "mailwake_" + "1" * 32, "through_seq": 1, "target_session_id": self.SESSION})
+        self.assertEqual(wake["prompt"], "")
+        self.assertEqual(wake["provider_input_text_sha256"], self.reader_hash(agent_server.CHAT_MAILBOX_WAKE_PROMPT))
+        body = "Audit the release artifacts and report blockers."
+        envelope = agent_server.cross_chat_delivery_prompt(
+            {"id": "handoff_1", "source_session_id": "sess_source", "kind": "instruction",
+             "authorization_kind": "explicit_prompt", "source_user_instruction": "Ask the auditor.", "body": body},
+            "Release chat")
+        delivery = await self.started(agent_server.TurnRequest(prompt=envelope, display_prompt=body))
+        self.assertEqual(delivery["prompt"], body)
+        self.assertEqual(delivery["provider_input_text_sha256"], self.reader_hash(envelope))
+        plain = await self.started(agent_server.TurnRequest(prompt="Check the logs"))
+        self.assertNotIn("provider_input_text_sha256", plain)
 
 
 if __name__ == "__main__":

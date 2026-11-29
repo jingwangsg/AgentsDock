@@ -39279,12 +39279,19 @@ def history_search_event_record(
         or str(event.get("session_id") or "").strip()
     )
     if projection_session_id:
-        event = project_legacy_imported_provider_event(
+        projected = project_legacy_imported_provider_event(
             event,
             projection_session_id,
         )
-        if event.get(TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD):
+        # A row a history proof turned into metadata is no search hit either: a hidden import
+        # batch's terminal would otherwise stay findable by its generic replay notice.
+        if projected.get(TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD) or (
+            projected is not event and projected.get("metadata_only") is True
+        ):
             return None
+        event = projected
+    if event.get("imported") is True and event.get("metadata_only") is True:
+        return None
     event_type = str(event.get("type") or "")
     if event_type == "turn_steered" and not is_native_steer_event(event):
         return None
@@ -39404,9 +39411,10 @@ def sync_history_search_index(
     for session_id in target_session_ids & active_session_ids:
         repair_projection = session_id in HISTORY_SEARCH_REPAIR_DIRTY
         if repair_projection:
-            # Refresh an evicted proof only for a repair explicitly requested
-            # by a chat read. Ordinary global indexing never discovers logs.
+            # Refresh an evicted proof for a repair explicitly requested by a chat read.
+            # Ordinary global indexing never scans Codex log directories.
             prepare_codex_goal_history_repair(session_id)
+            prepare_claude_history_metadata_repair(session_id)
         path = events_path(session_id)
         if not path.exists():
             connection.execute("DELETE FROM history_search WHERE session_id = ?", (session_id,))
@@ -39430,6 +39438,7 @@ def sync_history_search_index(
 
         indexed_sessions += 1
         internal_run_ids = fork_internal_run_ids(session_id)
+        claude_repair_prepared = repair_projection
         pending: list[tuple[str, str, str, int, str | None, str]] = []
         committed_offset = offset
         with path.open("rb") as source:
@@ -39449,6 +39458,20 @@ def sync_history_search_index(
                     event = json.loads(raw_line.decode("utf-8", "replace"))
                     if not event_files_belong_to_session(event, session_id):
                         continue
+                    if (
+                        not claude_repair_prepared
+                        and (event.get("imported") is True or str(event.get("run_id") or "").startswith("import_"))
+                    ):
+                        # load-bearing: Claude proofs read only the exact source_path stored in this
+                        # chat's own import checkpoints (no directory discovery). Preparing once on
+                        # the first imported row aligns a cold index build with read paths without
+                        # touching chats that have no imports.
+                        prepare_claude_history_metadata_repair(session_id)
+                        claude_repair_prepared = True
+                        if offset == 0:
+                            # This pass is already indexing from byte 0 with the prepared proof;
+                            # clear the rebuild flag it just raised to avoid a duplicate pass.
+                            HISTORY_SEARCH_REPAIR_DIRTY.discard(session_id)
                     record = history_search_event_record(
                         event,
                         internal_run_ids,
@@ -53073,6 +53096,8 @@ def history_message_match_details(
 def history_messages_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if left["key"][0] != right["key"][0]:
         return False
+    if left.get("sent_key") == right["key"] or right.get("sent_key") == left["key"]:
+        return True
     claude = BACKEND_CLAUDE in (left.get("backend"), right.get("backend"))
     if claude and left["key"][0] == "assistant":
         if any(side.get("backend") not in (None, "", BACKEND_CLAUDE) for side in (left, right)):
@@ -53102,6 +53127,8 @@ def history_message_match_tokens(details: dict[str, Any]) -> list[tuple[str, ...
         tokens.insert(0, (kind, "claude_id", details["message_id"]))
     if details.get("canonical_key", ("", ""))[1]:
         tokens.append((kind, "claude_clean", details["canonical_key"][1]))
+    if details.get("sent_key"):
+        tokens.append((kind, "text", details["sent_key"][1]))
     return tokens
 
 
@@ -53250,6 +53277,12 @@ def history_timeline_message_keys(
                 metadata["provider_session_id"] = metadata.get("provider_session_id") or provider_runs[run_id]
             details = history_message_match_details(key[0], text, metadata)
             details.update(seq=raw_seq, run_id=run_id)
+            sent = event.get("provider_input_text_sha256") or event.get("provider_input_sha256")
+            if key[0] == "user" and history_dedup_key("user", "", source_text_sha256=sent)[1]:
+                # The provider holds the text this turn was sent, which the timeline can show differently (a mailbox
+                # wake as nothing, a delivery as its body): either text is the turn's. Mailbox wakes recorded before
+                # provider_input_text_sha256 carry the hash of their raw one-line instruction, which is the same.
+                details["sent_key"] = ("user", sent)
             if details.get("message_id") and details.get("canonical_key"):
                 # Hash block joins incrementally: retaining complete text for
                 # every ownership credit would undo the scanner's memory cap.
@@ -53338,34 +53371,154 @@ def reconcile_cursor_history_items(
         message_details=message_details,
     )
 
+    from bisect import bisect_left
+
     fresh: list[dict[str, str]] = []
     item_details = [
         history_message_match_details(item.get("kind", ""), item.get("text", ""), item, provider_item=True)
         for item in items
     ]
     credits = [message_details.get(seq, {"key": key}) for seq, key in timeline_messages]
-    # Which provider items in this delta could consume each credit. A credit none of
-    # them consumes while a later credit is consumed has no transcript counterpart at
-    # all (a subagent's progress text, a prompt Claude never received): skip it rather
-    # than let it block every credit after it, which re-imported whole conversations.
-    # A trailing unconsumed credit may still be owned by the next delta and is kept.
-    owners = [[index for index, details in enumerate(item_details) if history_messages_match(details, credit)] for credit in credits]
-    last_owned_credit = max((index for index, owner in enumerate(owners) if owner), default=-1)
+    # Lazily populated on the first mismatch: a token index over credits, each credit's last
+    # matching item index (for O(1) unrecorded-credit skips), and backward Patience DP
+    # suffix_best[i] where suffix_best[i][k - 1] is the largest credit index j admitting an
+    # order-preserving matching of size k between items[i:] and credits[j:]. Exact LCS lookahead
+    # skips a shared-text credit only when skipping strictly increases total matched credits.
+    credit_tokens: dict[tuple[str, ...], list[int]] | None = None
+    last_item_for_credit: list[int] | None = None
+    suffix_best: list[list[int]] | None = None
+
+    def ensure_alignment_index() -> None:
+        nonlocal credit_tokens, last_item_for_credit, suffix_best
+        if suffix_best is not None:
+            return
+        tokens: dict[tuple[str, ...], list[int]] = {}
+        for pos, credit in enumerate(credits):
+            for token in history_message_match_tokens(credit):
+                tokens.setdefault(token, []).append(pos)
+        credit_tokens = tokens
+        profile_matches: dict[tuple[Any, ...], list[int]] = {}
+        matching_credits: list[list[int]] = []
+        item_profiles: list[tuple[Any, ...]] = []
+        for details in item_details:
+            msg_id = details.get("message_id")
+            has_credit_id = bool(msg_id and (details["key"][0], "claude_id", msg_id) in tokens)
+            profile = (
+                details["key"],
+                details.get("backend"),
+                msg_id if has_credit_id else bool(msg_id),
+                details.get("provider_session_id") if details.get("backend") == BACKEND_CLAUDE else "",
+                details.get("sent_key"),
+            )
+            item_profiles.append(profile)
+            matched = profile_matches.get(profile)
+            if matched is None:
+                candidate_positions: set[int] = set()
+                for token in history_message_match_tokens(details):
+                    positions = tokens.get(token)
+                    if positions:
+                        candidate_positions.update(positions)
+                matched = [
+                    pos for pos in sorted(candidate_positions)
+                    if history_messages_match(details, credits[pos])
+                ]
+                profile_matches[profile] = matched
+            matching_credits.append(matched)
+        last_item = [-1] * len(credits)
+        seen_profiles: set[tuple[Any, ...]] = set()
+        for i in range(len(item_details) - 1, -1, -1):
+            profile = item_profiles[i]
+            if profile in seen_profiles:
+                continue
+            seen_profiles.add(profile)
+            for pos in matching_credits[i]:
+                if i > last_item[pos]:
+                    last_item[pos] = i
+        last_item_for_credit = last_item
+        table: list[list[int]] = [[] for _ in range(len(item_details) + 1)]
+        best: list[int] = []
+        for i in range(len(item_details) - 1, -1, -1):
+            positions = matching_credits[i]
+            if positions:
+                for k in range(len(best), -1, -1):
+                    bound = len(credits) if k == 0 else best[k - 1]
+                    idx = bisect_left(positions, bound) - 1
+                    if idx < 0:
+                        continue
+                    candidate = positions[idx]
+                    if k == len(best):
+                        best.append(candidate)
+                    elif candidate > best[k]:
+                        best[k] = candidate
+            table[i] = list(best)
+        suffix_best = table
+
+    def lcs(item_pos: int, credit_pos: int) -> int:
+        row = suffix_best[item_pos]
+        lo, hi = 0, len(row)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if row[mid] >= credit_pos:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
     timeline_index = 0
     consumed_seq = after_seq
+    consumed_out_of_order: set[int] = set()
     for index, details in enumerate(item_details):
         while timeline_index < len(credits):
+            if timeline_index in consumed_out_of_order:
+                consumed_seq = timeline_messages[timeline_index][0]
+                timeline_index += 1
+                continue
             if history_messages_match(details, credits[timeline_index]):
                 consumed_seq = timeline_messages[timeline_index][0]
                 timeline_index += 1
                 break
-            if timeline_index < last_owned_credit and not any(owner > index for owner in owners[timeline_index]):
+            ensure_alignment_index()
+            # 1. No matching item ahead at all while a later credit still matches items[index:]:
+            # skip this unrecorded credit (e.g. subagent progress text) in O(1).
+            if (
+                last_item_for_credit[timeline_index] <= index
+                and suffix_best[index]
+                and suffix_best[index][0] > timeline_index
+            ):
                 timeline_index += 1
                 continue
+            # 2. The CLI can record a message Claude was writing after one the timeline shows ahead of it (a
+            # message sent meanwhile): consume a later credit with the same Claude record id out of order
+            # before deciding whether to skip the current credit.
+            if details.get("message_id"):
+                later = next(
+                    (
+                        position
+                        for position in credit_tokens.get((details["key"][0], "claude_id", details["message_id"]), ())
+                        if position > timeline_index
+                        and position not in consumed_out_of_order
+                        and credits[position].get("message_id") == details["message_id"]
+                        and history_messages_match(details, credits[position])
+                    ),
+                    None,
+                )
+                if later is not None:
+                    consumed_out_of_order.add(later)
+                    break
+            # 3. Skip a shared-text credit (such as a mailbox wake that never reached the CLI) only when
+            # skipping strictly increases the maximum order-preserving credits matchable in items[index:].
+            if lcs(index, timeline_index + 1) > lcs(index + 1, timeline_index):
+                timeline_index += 1
+                continue
+            # 4. Otherwise wait; items[index] is unmatched and imported.
             fresh.append(items[index])
             break
         else:
             fresh.append(items[index])
+
+    while timeline_index < len(credits) and timeline_index in consumed_out_of_order:
+        consumed_seq = timeline_messages[timeline_index][0]
+        timeline_index += 1
 
     if timeline_index == len(timeline_messages):
         # Every credit in the window was consumed or skipped as having no transcript counterpart.
@@ -54632,6 +54785,10 @@ async def copy_fork_history(
     stored_parent_events = source_events if source_events is not None else await asyncio.to_thread(
         lambda: list(iter_session_events(parent_id))
     )
+    # load-bearing: the projection below reads only cached proofs. Without one (after a restart, or
+    # evicted) the parent's hidden imported rows would be copied as visible rows into the child, whose
+    # copy has no import checkpoint to hide them again. The caller holds the parent's lifecycle lock.
+    await asyncio.to_thread(prepare_provider_history_metadata_repair, parent_id, wait_for_slot=False)
     parent_events = [
         # Internal clone keeps the hidden-boundary marker durable so the
         # child's semantic index omits this empty provider-only turn while
@@ -80235,6 +80392,10 @@ async def _start_turn_locked(
                if is_async_route_message(delivery_record or {}) else {}),
             "backend": backend,
             "prompt": display_prompt,
+            # History sync matches the provider's record of this turn by the text it was sent, which the timeline
+            # does not hold when it shows other text (a mailbox wake shows none, a delivery its body).
+            **({"provider_input_text_sha256": history_dedup_key("user", req.prompt)[1]}
+               if display_prompt != req.prompt else {}),
             "file_ids": display_file_ids if display_file_ids is not None else req.file_ids,
             "chat_references": chat_reference_dicts(req.chat_references),
             "team_references": team_reference_dicts(req.team_references),
