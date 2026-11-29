@@ -6396,6 +6396,8 @@ async def forget_event_seq(
     FORK_INTERNAL_RUN_LOCKS.pop(session_id, None)
     CLAUDE_SUBAGENT_FOLD_CACHE.pop(session_id, None)
     CLAUDE_SUBAGENT_FOLD_LOCKS.pop(session_id, None)
+    CURSOR_SUBAGENT_FOLD_CACHE.pop(session_id, None)
+    CURSOR_SUBAGENT_FOLD_LOCKS.pop(session_id, None)
     VISIBLE_COUNT_CACHE.pop(session_id, None)
     VISIBLE_COUNT_LOCKS.pop(session_id, None)
 
@@ -34193,7 +34195,10 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         run_cwds[run_id] = str(event.get("cwd") or "")
                     elif event_type == "tool_started" and run_id in run_cwds:
                         tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
-                        if tool.get("name") != "task":
+                        # load-bearing: a run's log can hold a call's start more than once (the CLI repeats it
+                        # after a reconnect, and each CLI start of a retried turn records it again). The call's
+                        # state, which may have ended already, stays as it is.
+                        if tool.get("name") != "task" or f"{run_id}\x00{tool.get('id')}" in states:
                             continue
                         tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
                         name = compact_subagent_text(tool_input.get("description")) or "Cursor subagent"
@@ -34204,7 +34209,6 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             "seq": int(event.get("seq") or 0),
                             "log": [{"ts": str(event.get("ts") or ""), "text": f"Starting {name}"}],
                             "cwd": run_cwds[run_id],
-                            # A call that resumes a sub-agent names it; any other call's sub-agent is found by the call.
                             "resume": str(tool_input.get("resume") or ""),
                             "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False,
                         }
@@ -34258,15 +34262,19 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
 
         retained = sorted(states.values(), key=lambda state: (state["status"] != "running", -int(state["seq"])))
         selected = retained[:limit]
+        # The sub-agent stores of each working directory, listed at most once per snapshot.
+        stores: dict[str, dict[str, tuple[dict[str, Any], Path]]] = {}
         for state in selected:
-            # A sub-agent that has ended is read once more, for the rows written since the last read.
             if state["transcript_read"]:
                 continue
-            state["transcript_read"] = state["status"] != "running"
+            # A sub-agent that had ended before this read is read once more, for the rows written since the last
+            # one. A store that is not there yet, or a read that fails, is tried again at the next snapshot.
+            ended = state["status"] != "running"
             if state["transcript"] is None:
-                found = cursor_history.subagent_transcript(
-                    state["cwd"], cached["stores"], tool_call_id=state["call_id"], agent_id=state["resume"],
-                )
+                if state["cwd"] not in stores:
+                    stores[state["cwd"]] = cursor_history.subagent_transcripts(state["cwd"], cached["stores"])
+                # A call that resumes a sub-agent names it; any other call's sub-agent is found by the call.
+                found = stores[state["cwd"]].get(state["resume"] or state["call_id"])
                 if found is None:
                     continue
                 store, state["transcript"] = found
@@ -34274,59 +34282,63 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                 state["kind"] = compact_subagent_text(store.get("type_name")) or state["kind"]
             try:
                 with state["transcript"].open("rb") as rows:
-                    rows.seek(state["transcript_offset"])
-                    appended = rows.read()
                     # The rows carry no time: each is given the time the transcript was last written before this read.
                     written_at = iso_from_timestamp(os.fstat(rows.fileno()).st_mtime)
+                    rows.seek(state["transcript_offset"])
+                    # One row at a time: a long sub-agent's transcript is tens of megabytes.
+                    for raw_row in rows:
+                        if not raw_row.endswith(b"\n"):
+                            break
+                        state["transcript_offset"] += len(raw_row)
+                        try:
+                            row = json.loads(raw_row)
+                        except ValueError:
+                            continue
+                        if not isinstance(row, dict):
+                            continue
+                        if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
+                            # A background sub-agent's `task` call returned when it started, so its end is read
+                            # here. A resumed one is left to the turn's end: its transcript also holds the ends
+                            # of its earlier runs.
+                            succeeded = row.get("status") == "success"
+                            state.update(status="completed" if succeeded else "failed", updated_at=written_at,
+                                         end_note="Subagent completed" if succeeded else "Subagent failed")
+                        message = row.get("message") if isinstance(row.get("message"), dict) else {}
+                        blocks = [
+                            block for block in (message.get("content") if isinstance(message.get("content"), list) else [])
+                            if isinstance(block, dict)
+                        ] if row.get("role") == "assistant" else []
+                        steps = []
+                        for block in blocks:
+                            if block.get("type") != "tool_use":
+                                continue
+                            tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                            target = next((
+                                value for key in ("description", "pattern", "glob_pattern", "path", "toolName")
+                                if isinstance(value := tool_input.get(key), str) and value.strip()
+                            ), "")
+                            tool_name = compact_subagent_text(block.get("name")) or "tool"
+                            steps.append(compact_subagent_text(
+                                f"{tool_name}: {target.removeprefix(os.path.join(state['cwd'], ''))}" if target else f"Using {tool_name}"
+                            ))
+                        answer = compact_subagent_text(
+                            "".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text")
+                        )
+                        if answer and not steps:
+                            # A message without a tool call ends the sub-agent's turn: its answer to the parent.
+                            state["summary"] = answer
+                        for text in steps:
+                            if state["log"][-1]["text"] != text:
+                                state["log"].append({"ts": written_at, "text": text})
+                                del state["log"][:-SUBAGENT_SNAPSHOT_LOG_LIMIT]
+                                if state["status"] == "running":
+                                    state["updated_at"] = written_at
             except OSError:
                 continue
-            for raw_row in appended.splitlines(keepends=True):
-                if not raw_row.endswith(b"\n"):
-                    break
-                state["transcript_offset"] += len(raw_row)
-                try:
-                    row = json.loads(raw_row)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
-                    # A background sub-agent's `task` call returned when it started, so its end is read here. A
-                    # resumed one is left to the turn's end: its transcript also holds the ends of its earlier runs.
-                    succeeded = row.get("status") == "success"
-                    state.update(status="completed" if succeeded else "failed", updated_at=written_at,
-                                 end_note="Subagent completed" if succeeded else "Subagent failed")
-                    state["transcript_read"] = True
-                message = row.get("message") if isinstance(row.get("message"), dict) else {}
-                blocks = [
-                    block for block in (message.get("content") if isinstance(message.get("content"), list) else [])
-                    if isinstance(block, dict)
-                ] if row.get("role") == "assistant" else []
-                steps = []
-                for block in blocks:
-                    if block.get("type") != "tool_use":
-                        continue
-                    tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
-                    target = next((
-                        value for key in ("description", "pattern", "glob_pattern", "path", "toolName")
-                        if isinstance(value := tool_input.get(key), str) and value.strip()
-                    ), "")
-                    tool_name = compact_subagent_text(block.get("name")) or "tool"
-                    steps.append(compact_subagent_text(
-                        f"{tool_name}: {target.removeprefix(os.path.join(state['cwd'], ''))}" if target else f"Using {tool_name}"
-                    ))
-                answer = compact_subagent_text(
-                    "".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text")
-                )
-                if answer and not steps:
-                    # A message without a tool call ends the sub-agent's turn: its answer to the parent.
-                    state["summary"] = answer
-                for text in steps:
-                    if state["log"][-1]["text"] != text:
-                        state["log"].append({"ts": written_at, "text": text})
-                        del state["log"][:-SUBAGENT_SNAPSHOT_LOG_LIMIT]
-                        if state["status"] == "running":
-                            state["updated_at"] = written_at
+            # load-bearing: only a read that began after the sub-agent's end and reached the transcript's end
+            # closes it. Set before the read, a store the CLI had not written yet, or one failed read, left the
+            # steps and the answer unread for as long as the fold stayed cached.
+            state["transcript_read"] = ended
         projected = [{
             "seq": int(state["seq"]),
             "id": f"subagent:{session_id}:{state['run_id']}:{state['call_id']}",

@@ -716,6 +716,62 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(state["subagent_provider_ref"], "agent-a")
         self.assertEqual(state["subagent_activity"], "Write: done.txt")
 
+    def test_a_repeated_start_of_a_call_leaves_its_sub_agent_as_it_ended(self) -> None:
+        # The CLI repeats a call's start after a reconnect, and each CLI start of a retried turn records it again.
+        self.start_task("call-a", "Scan the server")
+        self.sub_agent("agent-a", "call-a", [self.step(("Read", {"path": "routes.py"})), self.step(text="Found two routes.")])
+        self.finish_task("call-a", {"conversationSteps": [], "isBackground": False})
+        ended = self.states()["Scan the server"]
+        self.assertEqual(ended["subagent_status"], "completed")
+
+        self.start_task("call-a", "Scan the server")
+        self.add("process_started", backend="cursor", cwd=str(self.cwd))
+        self.start_task("call-a", "Scan the server")
+
+        self.assertEqual(self.states(), {"Scan the server": ended})
+        # The same holds when the whole log is folded at once, as after a server start.
+        agent_server.CURSOR_SUBAGENT_FOLD_CACHE.clear()
+        self.assertEqual(self.states(), {"Scan the server": ended})
+
+    def test_an_ended_sub_agent_is_read_until_its_transcript_was_read_to_the_end(self) -> None:
+        self.start_task("call-a", "Store written late")
+        self.start_task("call-b", "Transcript unreadable at first")
+        late = self.sub_agent("agent-b", "call-b", [])
+        late.unlink()
+        late.mkdir()
+        self.finish_task("call-a", {"conversationSteps": [], "isBackground": False})
+        self.finish_task("call-b", {"conversationSteps": [], "isBackground": False})
+
+        # Neither sub-agent's steps can be read at the first snapshot after they ended.
+        for state in self.states().values():
+            self.assertEqual((state["subagent_status"], state["subagent_summary"], len(state["subagent_log"])), ("completed", None, 2))
+
+        rows = [self.step(("Read", {"path": "routes.py"})), self.step(text="Found two routes."), {"type": "turn_ended", "status": "success"}]
+        self.sub_agent("agent-a", "call-a", rows)
+        late.rmdir()
+        transcript = self.sub_agent("agent-b", "call-b", rows)
+        for state in self.states().values():
+            self.assertEqual(state["subagent_summary"], "Found two routes.")
+            self.assertEqual([entry["text"] for entry in state["subagent_log"]][1:], ["Read: routes.py", "Subagent completed"])
+
+        # Read to its end after the sub-agent ended, a transcript is not opened again.
+        with transcript.open("a") as stream:
+            stream.write(json.dumps(self.step(text="Written after the end.")) + "\n")
+        with patch.object(cursor_history, "subagent_transcripts", wraps=cursor_history.subagent_transcripts) as listed:
+            self.assertEqual({state["subagent_summary"] for state in self.states().values()}, {"Found two routes."})
+        listed.assert_not_called()
+
+    async def test_a_deleted_chat_drops_its_fold(self) -> None:
+        self.start_task("call-a", "Scan the server")
+        self.states()
+        self.assertIn(self.session_id, agent_server.CURSOR_SUBAGENT_FOLD_CACHE)
+        self.assertIn(self.session_id, agent_server.CURSOR_SUBAGENT_FOLD_LOCKS)
+
+        await agent_server.forget_event_seq(self.session_id)
+
+        self.assertNotIn(self.session_id, agent_server.CURSOR_SUBAGENT_FOLD_CACHE)
+        self.assertNotIn(self.session_id, agent_server.CURSOR_SUBAGENT_FOLD_LOCKS)
+
     def test_a_task_tool_outside_a_cursor_run_is_not_a_sub_agent(self) -> None:
         self.add("tool_started", run_id="claude-run", tool={"id": "call-x", "name": "task", "input": {"description": "Not Cursor"}})
         self.start_task("call-a", "Cursor task")

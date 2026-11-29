@@ -57,7 +57,7 @@ Verified private-format adapter for Cursor CLI `2026.09.18-9a7762b`:
      store's root blobs and the messages the latest root lists. It finds the
      message that carries the turn's prompt and the root that lists exactly
      the messages before it; the rewind is refused unless each is the only one.
-   - `subagent_transcript`, for a chat's subagent snapshot, reads `agentId`
+   - `subagent_transcripts`, for a chat's subagent snapshot, reads `agentId`
      and three fields of `subagentInfo` (`typeName`, `toolCallId`,
      `rootParentAgentId`) from the `meta` of the stores beside the chat's own,
      to find the sub-agent that a `task` tool call started or resumed. The
