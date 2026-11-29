@@ -79924,28 +79924,34 @@ def macos_launchd_owns_current_process(label: str | None = None) -> bool | None:
     return launchd_pids == [str(os.getpid())]
 
 
-def hub_launchd_label() -> str | None:
-    """The launchd job that owns this process, whatever its label: the official service or a user's own LaunchAgent.
+async def restart_hub_process(*, kick: bool = True) -> str | None:
+    """Ask launchd to restart this process now (Update & redeploy all's restart, and the hub's own Restart); returns why it cannot.
 
-    launchd puts the label in the job's environment as XPC_SERVICE_NAME; a pid match proves it is this process.
+    `kick=False` only answers whether it can. The launchd job that owns this process may have any label, the
+    official service's or a user's own LaunchAgent: launchd puts it in the job's environment as
+    XPC_SERVICE_NAME, and a pid match proves it is this process. Raises remote_servers.HubRestartUnknown when
+    launchctl does not say whether it is.
     """
     label = os.environ.get("XPC_SERVICE_NAME", "").strip()
-    return label if label and macos_launchd_owns_current_process(label) else None
-
-
-async def restart_hub_process() -> str | None:
-    """Ask launchd to restart this process (Update & redeploy all's restart, and the hub's own Restart); returns why it cannot."""
-    label = await asyncio.to_thread(hub_launchd_label)
-    if not label:
+    owned: bool | None = False
+    if label:
+        # A launchctl that timed out under host load says nothing about this hub, and "not run by launchd"
+        # would be false for it (an update would then redeploy every remote from this process): asked once more.
+        for _ in range(2):
+            owned = await asyncio.to_thread(macos_launchd_owns_current_process, label)
+            if owned is not None:
+                break
+    if owned is None:
+        raise remote_servers.HubRestartUnknown("launchctl did not say whether launchd runs this server (asked twice), so the hub was not restarted.")
+    if not owned:
         return "This server is not run by launchd, so it cannot restart itself; restart it by hand."
-    # kickstart -k sends this process SIGTERM. The detached shell outlives it, and its delay gives the
-    # client's next job poll (every 1.5 s, plus the link's latency) time to read the job's restart line: the
-    # last line of a job that ends with the restart, and the one that tells a client to wait for the new
-    # process when the restart comes first.
-    subprocess.Popen(
-        ["/bin/sh", "-c", f"sleep 5; exec /bin/launchctl kickstart -k gui/{os.getuid()}/{shlex.quote(label)}"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-    )
+    if kick:
+        # kickstart -k sends this process SIGTERM; launchctl, in a session of its own, outlives it. The caller
+        # has waited out remote_servers.HUB_RESTART_DELAY_SECONDS, so a client's poll has read the restart line.
+        subprocess.Popen(
+            ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
     return None
 
 
