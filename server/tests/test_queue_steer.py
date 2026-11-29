@@ -4584,6 +4584,8 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_server, "SESSION_TURN_TASKS", turn_tasks),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-promote", "action": "clear"}}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            # The suite runs without the account's CLIs (tests/__init__.py).
+            patch.object(agent_server, "ensure_runtime_available", new=AsyncMock(return_value={"status": "ready", "installed": True})),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(return_value={"type": "turn_started"})),
             patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
             patch.object(agent_server, "scrub_tmux_global_secret_environment"),
@@ -4621,6 +4623,7 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_server, "RUN_NOW_TURNS", {}),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {session_id: {"queued_id": "queued-goal-precommit", "action": "clear"}}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            patch.object(agent_server, "ensure_runtime_available", new=AsyncMock(return_value={"status": "ready", "installed": True})),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=bind_prematurely_then_fail)),
             patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
         ):
@@ -4681,6 +4684,8 @@ class CursorGoalQueuePendingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_server, "SESSION_TURN_TASKS", {}),
             patch.object(agent_server, "CURSOR_GOAL_PENDING", {}),
             patch.object(agent_server, "managed_server_update_blocker", return_value=None),
+            # The suite runs without the account's CLIs (tests/__init__.py).
+            patch.object(agent_server, "ensure_runtime_available", new=AsyncMock(return_value={"status": "ready", "installed": True})),
             patch.object(agent_server, "append_durable_event", new=AsyncMock(side_effect=fail_durable_turn_started)),
             patch.object(agent_server, "append_event", new=AsyncMock(return_value={})),
             patch.object(agent_server, "release_turn_slot", new=AsyncMock(return_value=True)),

@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-11-29 — Server tests run without the account's home
+
+- The server's test suite read the account's provider data and ran the CLIs installed in its home. It read ~/.codex/auth.json, ~/.codex/config.toml (whose settings changed server defaults in the tests), ~/.claude.json, the Claude and Codex transcripts and ~/.cursor/chats; wrote under ~/.cursor/chats and ~/.sky; and started the Sky, Claude, Codex and Cursor CLIs installed there with the real home, so Sky went online with the account's login. The test package now sets HOME to a new temporary directory before any server module loads, unsets the variables that name provider directories (CODEX_HOME, CODEX_SESSIONS_ROOT, CLAUDE_CONFIG_DIR, CLAUDE_PROJECTS_ROOT, the Cursor and XDG directories, the agent working directory), and removes the home's directories from PATH, except the test interpreter's own. Two remote-server tests asked `ssh -G` for a host, which reads the account's ~/.ssh/config whatever HOME is; they now fix that answer.
+- Two Cursor goal queue tests passed only because the Claude and Cursor CLIs were installed in the account's home. They now stub the CLI check, as other tests do; without those CLIs they failed.
+- Checked with the full suite (6,795 tests in 8 shards) and an audit hook that recorded every file access and process start under the account's home: none in the test process or its Python children, no CLI from the home started, and no child started with the real HOME. The remaining runs of the real `ssh` read only temporary config files given with `-F`. Not checked: CI, which runs the suite with `uv run` from a checkout inside HOME.
+- Availability: source only (tests).
+
 ## 2026-11-29 — A Cursor goal's waiting state clears when its queued turn is removed or paused; the phone hides Cursor goal events
 
 - Desktop app, Cursor chats: after a queued `/goal` turn was removed from the queue, was discarded by the server, or was paused by an explicit Stop, the goal bar stayed in "Starting" or "Clearing" with its buttons disabled until another action refreshed it. The server now clears the waiting state of that queued turn and tells the clients, and the desktop reads the goal again when a queued turn is removed or the queue is paused. The waiting state is kept while the turn is still queued, is being started from the queue, or runs. A goal turn that Stop paused stays in the queue and runs when it is sent again.
