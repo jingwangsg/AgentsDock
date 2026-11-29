@@ -28,7 +28,7 @@ FUNCTIONS = {
     "async_message_target_fields",
     "public_cross_chat_envelope", "reserve_async_provider_route_message", "provider_run_route_ceiling", "provider_run_delegates",
     "submit_provider_route_handoff", "finish_cross_chat_acceptance", "append_cross_chat_event_once",
-    "append_cross_chat_lifecycle", "finish_cross_chat_delivery", "cross_chat_delivery_state",
+    "append_cross_chat_lifecycle", "mail_card_rewound", "finish_cross_chat_delivery", "cross_chat_delivery_state",
     "issued_provider_capability_snapshot", "provider_authority_runtime_env",
     "resolve_provider_tool_arguments",
     "validated_cross_chat_source_user_instruction", "mail_chat_title",

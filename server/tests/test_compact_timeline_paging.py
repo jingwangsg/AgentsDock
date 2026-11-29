@@ -2554,6 +2554,50 @@ class CompactTimelinePagingTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    def delivered_message_events(self, *, answered: bool) -> list[dict[str, object]]:
+        """A message delivered into a working turn: the run goes on in a new part, with no stop and no new run."""
+        return [
+            self.event(1, "turn_started", run_id="run-a", backend="claude", prompt="Initial request"),
+            self.event(2, "reasoning_summary", run_id="run-a", text="Private thinking"),
+            *(
+                self.event(
+                    seq, "reasoning_summary", run_id="run-a", backend="claude",
+                    phase="commentary", text=f"Interim text {seq}.",
+                )
+                for seq in (3, 4, 5, 6)
+            ),
+            self.event(7, "tool_started", run_id="run-a", tool={"name": "exec"}),
+            self.event(8, "tool_finished", run_id="run-a", tool={"name": "exec"}),
+            *([self.event(9, "assistant_text", run_id="run-a", text="A first answer.")] if answered else []),
+            self.event(
+                10, "turn_steered", run_id="run-a", backend="claude",
+                native_steer=True, provider_user_authored=True, prompt="Delivered message",
+            ),
+            self.event(11, "tool_started", run_id="run-a", tool={"name": "exec"}),
+            self.event(12, "tool_finished", run_id="run-a", tool={"name": "exec"}),
+            self.event(13, "assistant_text", run_id="run-a", text="The answer."),
+            self.event(14, "turn_finished", run_id="run-a", backend="claude", result_text="The answer."),
+        ]
+
+    def test_delivered_message_preserves_the_unanswered_part_commentary_in_semantic_page(self) -> None:
+        # The apps keep this text laid out after the message, so a reload must still have it.
+        self.write_events(self.delivered_message_events(answered=False))
+
+        page = agent_server.read_semantic_timeline_page(self.session_id, limit=2, tail=True)
+
+        self.assertEqual(
+            [event["seq"] for event in page["events"] if event.get("phase") == "commentary"],
+            [3, 4, 5, 6],
+        )
+
+    def test_delivered_message_leaves_an_answered_part_commentary_to_trace_sampling(self) -> None:
+        # A part that answered folds its commentary like a completed turn: it is trace detail, not essential.
+        self.write_events(self.delivered_message_events(answered=True))
+
+        page = agent_server.read_semantic_timeline_page(self.session_id, limit=2, tail=True)
+
+        self.assertEqual([event["seq"] for event in page["events"] if event.get("phase") == "commentary"], [])
+
     def test_genuine_stop_preserves_completed_commentary_in_semantic_page(
         self,
     ) -> None:

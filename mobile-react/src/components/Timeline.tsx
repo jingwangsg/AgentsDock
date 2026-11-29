@@ -31,9 +31,9 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     : null
   const projectedHistoryRows = useMemo(
     () => matchingHistoryWindow
-      ? projectPresentableHistory(matchingHistoryWindow.snapshot.events, matchingHistoryWindow.snapshot.files)
+      ? projectPresentableHistory(matchingHistoryWindow.snapshot.events, matchingHistoryWindow.snapshot.files, matchingHistoryWindow.snapshot.session.backend)
       : null,
-    [matchingHistoryWindow?.snapshot.events, matchingHistoryWindow?.snapshot.files],
+    [matchingHistoryWindow?.snapshot.events, matchingHistoryWindow?.snapshot.files, matchingHistoryWindow?.snapshot.session.backend],
   )
   // A compact/failed older-page request can contain transport events without
   // any rows a person can see. Never let that empty window mask a newer live
@@ -69,9 +69,11 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       && projectedHistoryRows
       && snapshot?.events === activeHistoryWindow.snapshot.events
       && snapshot?.files === activeHistoryWindow.snapshot.files
+      // The live snapshot can replace the session while both arrays stay the same.
+      && snapshot?.session.backend === activeHistoryWindow.snapshot.session.backend
       ? projectedHistoryRows
-      : projectTimeline(snapshot?.events ?? [], snapshot?.files ?? []),
-    [activeHistoryWindow, projectedHistoryRows, snapshot?.events, snapshot?.files],
+      : projectTimeline(snapshot?.events ?? [], snapshot?.files ?? [], snapshot?.session.backend),
+    [activeHistoryWindow, projectedHistoryRows, snapshot?.events, snapshot?.files, snapshot?.session.backend],
   )
   const rows = useMemo(() => {
     const next = reuseStableTimelineRows(stableRows.current, projectedRows)

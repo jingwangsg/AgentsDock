@@ -696,8 +696,12 @@ describe('timeline pin state', () => {
       from_seq: 4, through_seq: 8, to_run_id: 'run-b', removed_events: 5, provider_rewind: 'codex_rollback'
     }
     const item: SystemItem = { kind: 'system', id: 'event:rewound', key: 'event:rewound', seq: 9, event }
-    render(<TimelineRowView item={item} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />)
+    const { rerender } = render(<TimelineRowView item={item} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />)
     expect(screen.getByText('Rewound to here')).toBeInTheDocument()
+    expect(screen.queryByText(/Agent mail read in the removed turns/)).not.toBeInTheDocument()
+    // Mail the agent read in the removed turns is not delivered again: the row says how much left the conversation.
+    rerender(<TimelineRowView item={{ ...item, event: { ...event, read_mail_removed: 2 } }} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />)
+    expect(screen.getByText('Agent mail read in the removed turns: 2. It stays read and is not delivered again.')).toBeInTheDocument()
   })
 
   it('renders a structured @Chat route inline and navigates by its immutable session id', async () => {

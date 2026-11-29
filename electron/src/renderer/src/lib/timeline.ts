@@ -69,6 +69,8 @@ export interface ProgressItem {
   stoppedAt?: string
   /** Explicit terminal arrival, including stops with no assistant output. */
   terminalSeq?: number
+  /** The backend the turn's events were read by; a trace page loaded later is read by the same one. */
+  backend?: Event['backend']
   /** Lifecycle rows embedded chronologically in the one live progress surface. */
   lifecycle?: SystemItem[]
   /** A message boundary is not completion of the owning provider run. */
@@ -115,6 +117,8 @@ export interface TurnItem {
   throughSeq?: number
   /** Pre-turn workspace checkpoint, from this run's `code_diff` or hidden `turn_checkpoint`. */
   checkpointCommit?: string
+  /** The run's own backend, or the chat's when the run's start and end are not among the projected events. */
+  backend?: Event['backend']
 }
 
 export interface TimelineProjectionScope {
@@ -122,6 +126,8 @@ export interface TimelineProjectionScope {
   rootThreadId?: string | null
   /** AgentsDock run currently executing on that root thread. */
   activeRunId?: string | null
+  /** The chat's current backend: read for a run whose own backend is not among the projected events. */
+  backend?: Event['backend']
 }
 
 export interface SystemItem {
@@ -320,6 +326,7 @@ export class TimelineProjector {
   private readonly rootThreadByRun = new Map<string, string>()
   private readonly suppressedProviderEchoRuns = new Set<string>()
   private readonly silentInputRuns = new Set<string>()
+  private readonly runBackends = new Map<string, NonNullable<Event['backend']>>()
   private nativeCommentaryRecords: NativeCommentaryRecord[] = []
   private discardedCommentaryThroughSecond = Number.NEGATIVE_INFINITY
   private readonly scope: TimelineProjectionScope
@@ -437,6 +444,13 @@ export class TimelineProjector {
       for (const runId of jobLinkedRunIds(event)) if (!this.unfoldedRuns.has(runId)) this.jobByRun.set(runId, jobId)
     }
 
+    // A chat can hold turns of an earlier backend, so a turn is read by its own: its start, process and end
+    // name it. Collected before the batch is projected, because a window can begin after the turn's start.
+    for (const event of events) {
+      if (event.run_id && event.backend && !this.runBackends.has(event.run_id)
+        && (event.type === 'turn_started' || event.type === 'process_started' || event.type === 'turn_finished')) this.runBackends.set(event.run_id, event.backend)
+    }
+
     const initialProjection = this.itemsValue.length === 0
     this.itemsValue = [...this.itemsValue]
     this.writableKeys = new Set()
@@ -449,6 +463,7 @@ export class TimelineProjector {
   }
 
   private appendEvent(event: Event): void {
+    event = cursorThoughtEvent(event, this.runBackends.get(event.run_id ?? '') ?? this.scope.backend)
     // Providers can deliver public updates through either text event shape.
     // Only an explicit phase makes an assistant text update activity.
     if (event.type === 'assistant_text' && isPublicCommentary(event)) {
@@ -1478,7 +1493,8 @@ export class TimelineProjector {
     const turn: TurnItem = {
       kind: 'turn', id: `turn:${itemKey}`, key: `turn:${itemKey}`, runId: event.run_id,
       providerThreadId: this.providerThreadForRun(event.run_id),
-      seq: event.seq, assistant: [], trace: [], promotedCommentaryIds: [], files: [], startedAt: event.ts, purpose: event.purpose
+      seq: event.seq, assistant: [], trace: [], promotedCommentaryIds: [], files: [], startedAt: event.ts, purpose: event.purpose,
+      backend: this.runBackends.get(runKey) ?? this.scope.backend
     }
     this.turnByRun.set(runKey, turn)
     this.addItem(turn)
@@ -2097,7 +2113,8 @@ function renderTimelineItem(item: TimelineItem): RenderTimelineItem[] {
         startedAt: segment.after ? activityEvents[0]?.ts ?? segment.after.ts : item.startedAt,
         finishedAt: last ? item.finishedAt : segment.finals.at(-1)?.ts,
         stoppedAt: last ? item.stoppedAt : undefined,
-        terminalSeq: last && item.finishedAt ? item.terminalSeq : undefined
+        terminalSeq: last && item.finishedAt ? item.terminalSeq : undefined,
+        backend: item.backend
       })
     }
     if (segment.finals.length) {
@@ -2233,7 +2250,7 @@ export function reconcileRenderTimelineItems(previous: RenderTimelineItem[], nex
       sameReferences(before.finalEvents ?? [], item.finalEvents ?? []) &&
       sameReferences(before.orderingFinalEvents ?? [], item.orderingFinalEvents ?? []) &&
       before.finishedAt === item.finishedAt && before.stoppedAt === item.stoppedAt &&
-      before.terminalSeq === item.terminalSeq &&
+      before.terminalSeq === item.terminalSeq && before.backend === item.backend &&
       sameReferences(before.events, item.events) &&
       sameReferences(before.sourceEvents ?? [], item.sourceEvents ?? []) &&
       sameReferences(before.lifecycle ?? [], item.lifecycle ?? [])) return before
@@ -2257,7 +2274,7 @@ function timelineItemEqual(a: TimelineItem, b: TimelineItem): boolean {
     return a.user === b.user && a.startedAt === b.startedAt && a.finishedAt === b.finishedAt &&
       a.stoppedAt === b.stoppedAt && a.terminalSeq === b.terminalSeq &&
       a.afterSeq === b.afterSeq && a.throughSeq === b.throughSeq &&
-      a.providerThreadId === b.providerThreadId &&
+      a.providerThreadId === b.providerThreadId && a.backend === b.backend &&
       a.purpose === b.purpose && sameReferences(a.assistant, b.assistant) &&
       sameReferences(a.trace, b.trace) &&
       sameReferences(a.promotedCommentaryIds, b.promotedCommentaryIds) &&
@@ -2276,6 +2293,27 @@ export function isPublicCommentary(event: Event): boolean {
   return (event.type === 'reasoning_summary' || event.type === 'assistant_text')
     && event.phase === 'commentary'
     && Boolean(event.text?.trim())
+}
+
+// One thought event per server packet: the projector and the row reconciliation compare events by reference.
+const cursorThoughtEvents = new WeakMap<Event, Event>()
+
+/**
+ * A server from before 2026-11-28 stored each Cursor thought as commentary,
+ * and its chats keep those events. Since then a thought has no phase and the
+ * server puts `backend` on its own Cursor commentary (the provider-retry
+ * notice). So in a Cursor turn, commentary without `backend` is a thought:
+ * this returns it without the phase, and it stays in the trace. `backend` is
+ * the turn's; Codex and OpenCode write their public commentary without one.
+ */
+export function cursorThoughtEvent(event: Event, backend: Event['backend'] | undefined): Event {
+  if (backend !== 'cursor' || event.type !== 'reasoning_summary' || event.phase !== 'commentary' || event.backend) return event
+  let thought = cursorThoughtEvents.get(event)
+  if (!thought) {
+    thought = { ...event, phase: null }
+    cursorThoughtEvents.set(event, thought)
+  }
+  return thought
 }
 
 const claudeTerminalBookkeepingTypes = new Set([

@@ -284,6 +284,50 @@ describe('subagentsFromEvents', () => {
     expect(agents[0]).toMatchObject({ name: 'scroll_audit', backend: 'codex', status: 'running', providerRef: '/root/scroll_audit' })
   })
 
+  it('keeps a background Claude agent running after the user stops its turn, until its task frame or a hard stop', () => {
+    const tool = { id: 'tool-bg', name: 'Agent', input: { description: 'Long review', run_in_background: true } }
+    const stopped = [
+      event(1, 'tool_started', { backend: 'claude', tool }),
+      event(2, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_started', task_id: 'task-bg', tool_use_id: 'tool-bg', description: 'Long review', is_backgrounded: true, task_type: 'local_agent' }) }),
+      event(3, 'tool_finished', { backend: 'claude', tool_id: 'tool-bg', tool, output: 'Async agent launched successfully.' }),
+      event(4, 'turn_finished', { backend: 'claude', stopped: true })
+    ]
+    expect(subagentsFromEvents(stopped)[0].status).toBe('running')
+    // It ends while no turn is open; the server records the frame under the run it started in.
+    const [ended] = subagentsFromEvents([
+      ...stopped,
+      event(5, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_notification', task_id: 'task-bg', status: 'completed', summary: 'REVIEW_DONE' }) })
+    ])
+    expect(ended).toMatchObject({ status: 'completed', summary: 'REVIEW_DONE' })
+    // A hard stop retired the chat's process, and the agent with it.
+    expect(subagentsFromEvents([...stopped.slice(0, 3), event(4, 'turn_stopped', { backend: 'claude' })])[0].status).toBe('stopped')
+  })
+
+  it('ends a background Claude agent from a task_updated frame alone', () => {
+    // Stop on one agent (the CLI's stop_task) and an older CLI's interrupt report the end as a patch.
+    const tool = { id: 'tool-bg', name: 'Agent', input: { description: 'Long review', run_in_background: true } }
+    const running = [
+      event(1, 'tool_started', { backend: 'claude', tool }),
+      event(2, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_started', task_id: 'task-bg', tool_use_id: 'tool-bg', description: 'Long review', is_backgrounded: true, task_type: 'local_agent' }) }),
+      event(3, 'turn_finished', { backend: 'claude', stopped: true }),
+      // A patch without a status (the task moved to the background) changes nothing.
+      event(4, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'task-bg', patch: { is_backgrounded: true } }) })
+    ]
+    expect(subagentsFromEvents(running)[0].status).toBe('running')
+    const [killed] = subagentsFromEvents([
+      ...running,
+      event(5, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'task-bg', patch: { status: 'killed' } }) })
+    ])
+    expect(killed.status).toBe('killed')
+    // A late patch cannot make an ended agent run again.
+    const [still] = subagentsFromEvents([
+      ...running,
+      event(5, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'task-bg', patch: { status: 'killed' } }) }),
+      event(6, 'raw_event', { backend: 'claude', raw: JSON.stringify({ type: 'system', subtype: 'task_updated', task_id: 'task-bg', patch: { status: 'running' } }) })
+    ])
+    expect(still.status).toBe('killed')
+  })
+
   it('uses a stopped parent turn only for a non-authoritative Claude fallback', () => {
     const tool = { id: 'claude-agent', name: 'Agent', input: { description: 'Audit the renderer' } }
     const agents = subagentsFromEvents([

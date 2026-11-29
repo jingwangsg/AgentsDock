@@ -11,6 +11,8 @@ test('chat Markdown connects bounded math tokens to native SVG rendering', () =>
   assert.match(markdown, /installMathMarkdown\(new MarkdownIt/)
   assert.match(markdown, /math_inline:/)
   assert.match(markdown, /math_display:/)
+  // The parser's notice for formulas past its limit is drawn as the text it carries.
+  assert.match(markdown, /math_limit: node => \(\n\s*<NativeText key=\{node\.key\}[^>]*>\{node\.content\}<\/NativeText>/)
   assert.match(markdown, /texToSvg\(source, mathDisplay\)/)
   assert.match(markdown, /<SvgXml/)
   assert.match(markdown, /fallback=\{fallback\}/)

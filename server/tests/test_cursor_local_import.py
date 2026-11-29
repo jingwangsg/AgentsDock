@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import agent_server as server
 import cursor_history
 from cursor_agent_client import build_cursor_cmd
+from tests.test_cursor_agent_client import FAKE_CLI_COMMAND_ENVIRONMENT, IMAGE_START_UP_FILES
 
 
 def text_event(role, text):
@@ -728,6 +729,29 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
         # Nothing of the copies is left.
         self.assertEqual([path.name for path in directory.iterdir()], ["native-cursor"])
         self.assertEqual([path.name for path in transcripts.iterdir()], ["native-cursor"])
+
+    async def test_a_copys_commands_keep_the_servers_home_and_path_through_a_login_shell_that_replaces_them(self):
+        if "zsh" in str(self.root) or "bash" in str(self.root):
+            self.skipTest("the temporary directory's random name spells a shell, where no stand-in is used")
+        for name, start_up in IMAGE_START_UP_FILES.items():
+            (self.root / name).write_text(start_up)
+        # A CLI whose answer is what one of its commands sees.
+        script = self.root / "agent"
+        script.write_text("#!" + sys.executable + FAKE_CLI_COMMAND_ENVIRONMENT + "import json\n"
+                          "print(json.dumps({'type': 'result', 'is_error': False, 'result': json.dumps(command_environment())}))\n")
+        script.chmod(0o700)
+        self.store.sessions["chat"] = {"id": "chat", "backend": "cursor", "cwd": str(self.cwd), "cursor_session_id": "native-cursor", "model": "auto"}
+        with patch.object(server, "resolve_cursor_executable", return_value=str(script)), \
+                patch.dict(os.environ, {"HOME": str(self.root), "SHELL": shutil.which("bash")}):
+            # A question and an edit request are started with different environments.
+            for edit in (False, True):
+                with self.subTest(edit=edit):
+                    seen = json.loads((await server.CopiedSessionSideChat("chat").ask("Question: why?", history=[], edit=edit))["answer"])
+                    # The home the server runs with, not the one the login shell's start-up file sets, and the
+                    # entries of the server's PATH that the file left out.
+                    self.assertEqual(seen["HOME"], str(self.root))
+                    self.assertIn(f"{self.root}/.local/bin", seen["PATH"].split(":"))
+                    self.assertEqual(seen["SHELL"], shutil.which("bash"))
 
     async def test_legacy_and_opt_in_picker(self):
         self.assertEqual((await server.get_local_sessions(limit=100))["sessions"], [])
