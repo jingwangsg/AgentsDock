@@ -675,6 +675,16 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
             *({"type": "tool_use", "name": name, "input": tool_input} for name, tool_input in tools),
         ]}}
 
+    @staticmethod
+    def prompt(text: str) -> dict[str, object]:
+        """The row a run of a sub-agent begins with, as the CLI writes it."""
+        return {"role": "user", "message": {"content": [{"type": "text", "text": (
+            f"<timestamp>Saturday, Nov 28, 2026, 2:23 PM (UTC+8)</timestamp>\n<user_query>\n{text}\n</user_query>"
+        )}]}}
+
+    # A row of context, which the CLI writes before a prompt when what it describes has changed.
+    CONTEXT = {"role": "user", "message": {"content": [{"type": "text", "text": "<available_subagent_types>none</available_subagent_types>"}]}}
+
     def states(self) -> dict[str, dict[str, object]]:
         snapshot = agent_server.build_cursor_subagent_snapshot(self.session_id)
         return {state["subagent_name"]: state for state in snapshot["subagents"]}
@@ -802,6 +812,68 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(state["subagent_status"], "running")
         self.assertEqual(state["subagent_provider_ref"], "agent-a")
         self.assertEqual(state["subagent_activity"], "Write: done.txt")
+
+    def test_each_call_of_a_resumed_sub_agent_shows_the_steps_of_its_own_run(self) -> None:
+        def rows() -> dict[str, tuple[object, ...]]:
+            return {name: (state["subagent_status"], state["subagent_provider_ref"], state["subagent_summary"],
+                           [entry["text"] for entry in state["subagent_log"]]) for name, state in self.states().items()}
+
+        # One transcript for every run, as the CLI keeps it; the run that a Stop cut off has no end row.
+        self.start_task("call-a", "Build the report")
+        transcript = self.sub_agent("agent-a", "call-a", [self.prompt("Build it."), self.step(("Shell", {"description": "Wait"}))])
+        self.finish_task("call-a", agent_server.CURSOR_TOOL_STOPPED_OUTPUT, 1)
+        self.add("turn_finished", backend="cursor", exit_code=143, stopped=True)
+        stopped = ("stopped", "agent-a", None, ["Starting Build the report", "Shell: Wait", "Parent turn stopped"])
+        self.assertEqual(rows(), {"Build the report": stopped})
+
+        # The next turn resumes it: the same id, store and transcript.
+        self.add("process_started", run_id="run-2", backend="cursor", cwd=str(self.cwd))
+        self.add("tool_started", run_id="run-2", tool={"id": "call-b", "name": "task", "input": {"description": "Finish the report", "resume": "agent-a"}})
+        with transcript.open("a") as stream:
+            stream.write("".join(json.dumps(row) + "\n" for row in [
+                self.CONTEXT, self.prompt("Go on from where you were."), self.step(("Write", {"path": str(self.cwd / "report.txt")})),
+            ]))
+        for fold in ("continued", "from the log's start"):
+            with self.subTest(fold=fold, turn="running"):
+                self.assertEqual(rows(), {
+                    "Build the report": stopped,
+                    "Finish the report": ("running", "agent-a", None, ["Starting Finish the report", "Write: report.txt"]),
+                })
+            # As after a server start: each row is read from its transcript's first row.
+            agent_server.CURSOR_SUBAGENT_FOLD_CACHE.clear()
+
+        with transcript.open("a") as stream:
+            stream.write(json.dumps(self.step(text="Report written.")) + "\n" + json.dumps({"type": "turn_ended", "status": "success"}) + "\n")
+        self.add("tool_finished", run_id="run-2", tool_id="call-b", tool={"id": "call-b", "name": "task"},
+                 output=json.dumps({"conversationSteps": [], "isBackground": False}), exit_code=0)
+        for fold in ("continued", "from the log's start"):
+            with self.subTest(fold=fold, turn="ended"):
+                # The stopped call keeps its own steps and no answer: the answer is the resumed run's.
+                self.assertEqual(rows(), {
+                    "Build the report": stopped,
+                    "Finish the report": ("completed", "agent-a", "Report written.", [
+                        "Starting Finish the report", "Write: report.txt", "Subagent completed",
+                    ]),
+                })
+            agent_server.CURSOR_SUBAGENT_FOLD_CACHE.clear()
+
+    def test_a_prompt_the_cli_writes_again_within_a_run_does_not_begin_another_run(self) -> None:
+        self.start_task("call-a", "Scan the server")
+        self.sub_agent("agent-a", "call-a", [
+            self.prompt("Scan it."), self.step(("Read", {"path": "routes.py"})),
+            # The shapes seen within one run of 2026.11.22: context and the run's prompt again, and a row without a prompt.
+            self.CONTEXT, self.prompt("Scan it."), self.step(("Grep", {"pattern": "add_api_route"})),
+            {"role": "user", "message": {"content": [{"type": "text", "text": "Continue."}]}},
+            self.step(text="Found two routes."), {"type": "turn_ended", "status": "success"},
+        ])
+        self.finish_task("call-a", {"conversationSteps": [], "isBackground": False})
+
+        state = self.states()["Scan the server"]
+
+        self.assertEqual(state["subagent_summary"], "Found two routes.")
+        self.assertEqual([entry["text"] for entry in state["subagent_log"]], [
+            "Starting Scan the server", "Read: routes.py", "Grep: add_api_route", "Subagent completed",
+        ])
 
     def test_a_chat_in_a_directory_reached_through_a_symbolic_link_shows_its_sub_agents_steps(self) -> None:
         link = self.root / "link"

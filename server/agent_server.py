@@ -34360,7 +34360,7 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             "log": [{"ts": str(event.get("ts") or ""), "text": f"Starting {name}"}],
                             "cwd": run_cwds[run_id],
                             "resume": str(tool_input.get("resume") or ""),
-                            "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False,
+                            "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False, "prompt": "",
                         }
                         while len(states) > SUBAGENT_SNAPSHOT_STATE_LIMIT:
                             states.pop(next(
@@ -34451,6 +34451,26 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         except ValueError:
                             continue
                         if not isinstance(row, dict):
+                            continue
+                        if row.get("role") == "user":
+                            # A resumed sub-agent keeps its id and its transcript, in which each `task` call's
+                            # run begins with the call's prompt. Within one run the CLI also writes rows without
+                            # a prompt and, after a row of context, the run's own prompt again (both seen with
+                            # 2026.11.22), so only a prompt that differs from the one before it begins another
+                            # call's run. The call that resumed the sub-agent shows the steps since the latest
+                            # such prompt; the call that started it shows those before the first.
+                            content = row["message"].get("content") if isinstance(row.get("message"), dict) else None
+                            prompt = "".join(
+                                str(block.get("text") or "") for block in (content if isinstance(content, list) else [])
+                                if isinstance(block, dict)
+                            ).partition("<user_query>")[2].partition("</user_query>")[0].strip()
+                            if prompt and state["prompt"] and prompt != state["prompt"]:
+                                if not state["resume"]:
+                                    ended = True
+                                    break
+                                state["log"] = [{"ts": state["started_at"], "text": f"Starting {state['name']}"}]
+                                state["summary"] = ""
+                            state["prompt"] = prompt or state["prompt"]
                             continue
                         if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
                             # A background sub-agent's `task` call returned when it started, so its end is read
@@ -71394,6 +71414,11 @@ async def _run_cursor_process_impl(
     # timeout, their waits included.
     retried_text_parts, retried_seconds = 0, 0.0
     cli_ran = provider_session_emitted = False
+    # The sub-agents that a Stop of this turn cut off, and whether the CLI took this turn's prompt: the first set
+    # the chat's record for the next message, the second clears a record this turn's prompt carried the note of
+    # (written in _start_turn_locked).
+    interrupted_subagents: list[dict[str, str]] = []
+    prompt_accepted = False
     # One pass is one start of the CLI; each pass after the first is a retry after the model provider returned
     # RESOURCE_EXHAUSTED. The turn owns what is set above this loop and what is published below it: the working
     # directory, the diff baseline, the prompt, the model, the text, the changed paths, the artifacts and the
@@ -71559,6 +71584,8 @@ async def _run_cursor_process_impl(
         finished_tool_ids: set[str] = set()
         # The work that calls of this start left running in the background, by the id the CLI reports its end under.
         background_tasks: set[str] = set()
+        # The `task` calls among them: such a call's id is its sub-agent's.
+        background_subagents: dict[str, dict[str, Any]] = {}
         stderr_bytes = b""
         hub_token = env.get("CURSOR_AUTH_TOKEN") if HUB_PROVIDER_INSTALL else None
         # Cursor streams reasoning as many token-sized `thinking` deltas, while
@@ -71827,6 +71854,7 @@ async def _run_cursor_process_impl(
                         await terminate_process_tree(proc)
                         break
                     await emit_provider_session(event_provider_id)
+                    prompt_accepted = True
                     await mark_provider_turn_ready(session_id, run_id, provider_id)
                     async with ACTIVE_LOCK:
                         owned = ACTIVE.get(session_id) or {}
@@ -71977,6 +72005,8 @@ async def _run_cursor_process_impl(
                         background_tasks.discard(normalized.get("background_task_ended"))
                         if normalized.get("background_task_started"):
                             background_tasks.add(normalized["background_task_started"])
+                            if tool["name"] == "task":
+                                background_subagents[normalized["background_task_started"]] = tool
                         if (
                             not standalone_provider_context
                             and kind == "tool_finished"
@@ -72066,6 +72096,24 @@ async def _run_cursor_process_impl(
         stderr_diagnostic = cursor_stderr_diagnostic(stderr_bytes)
         stopped = run_id in STOPPED_RUNS
         outstanding_tools = list(tool_calls.items())
+        if stopped and not standalone_provider_context:
+            # A Stop ends the CLI and, inside it, the sub-agents that were still running: those a `task` call
+            # waited for and those a call had left in the background. Each keeps its store, and a later turn can
+            # resume it by the id the store names (measured with 2026.11.22: the same id, store and transcript).
+            # One whose store the CLI had not created yet has nothing to resume and is left out.
+            cut_off = [
+                (str(tool["input"].get("resume") or call_id), tool)
+                for call_id, tool in outstanding_tools if tool["name"] == "task"
+            ] + [(task_id, tool) for task_id, tool in background_subagents.items() if task_id in background_tasks]
+            stores = await asyncio.to_thread(cursor_history.subagent_transcripts, cwd, {}) if cut_off else {}
+            interrupted_subagents = [
+                {
+                    "agent_id": str(stores[key][0]["id"]),
+                    "description": compact_subagent_text(tool["input"].get("description")),
+                    "kind": compact_subagent_text(stores[key][0].get("type_name")),
+                }
+                for key, tool in cut_off if key in stores
+            ]
         if outstanding_tools:
             unfinished_reason = (
                 CURSOR_TOOL_STOPPED_OUTPUT
@@ -72383,6 +72431,19 @@ async def _run_cursor_process_impl(
         await finish_cursor_goal_run(session_id, run_id=run_id)
         if goal_cleanup_state is not None:
             goal_cleanup_state["finished"] = True
+
+    # The record the next message's note is written from. Set before the turn releases the chat, so that a message
+    # sent with Send now finds it. A turn whose prompt carried the note clears the record once the CLI took the
+    # prompt; a turn that never reached the CLI leaves it for the next message.
+    if interrupted_subagents or (prompt_accepted and sess.get("_cursor_interrupted_subagents_noted")):
+        async with STORE._lock:
+            current = STORE.sessions.get(session_id)
+            if current is not None:
+                if interrupted_subagents:
+                    current["cursor_interrupted_subagents"] = interrupted_subagents
+                else:
+                    current.pop("cursor_interrupted_subagents", None)
+                await STORE.save()
 
     terminal_payload = {
         "run_id": run_id,
@@ -78648,6 +78709,28 @@ async def _start_turn_locked(
                 "Your successful non-empty final answer will be delivered once to the explicitly referenced chat. "
                 "Do not send it manually.\n[End AgentsDock final-result handoff]\n"
             )
+        # The sub-agents that a Stop of an earlier Cursor turn cut off, named once to the next message the user
+        # sends. A scheduled job, a mailbox wake or a delivery from another chat is not that message and leaves
+        # the record for it. Appended like the handoff above: the timeline's row keeps the user's own text.
+        interrupted_subagents = (
+            sess.get("cursor_interrupted_subagents")
+            if backend == BACKEND_CURSOR and req.purpose is None and provider_context_mode == "chat" else None
+        )
+        if interrupted_subagents:
+            provider_authority_context += (
+                "\n\n[AgentsDock interrupted sub-agents]\n"
+                "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
+                "They ended with it and returned nothing:\n"
+                + "".join(
+                    f"- {subagent['description']} ({subagent['kind']}): agent ID {subagent['agent_id']}\n"
+                    for subagent in interrupted_subagents
+                )
+                + "Each one still has the context of its work so far. If the message above still calls for that work, "
+                "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
+                "remains; a command it was running when it was interrupted did not finish. If the message asks for "
+                "something else, leave them as they are.\n"
+                "[End AgentsDock interrupted sub-agents]\n"
+            )
         provider_runtime_env = await provider_authority_runtime_env(
             run_id,
             authority_path,
@@ -78978,7 +79061,7 @@ async def _start_turn_locked(
                 session_id,
                 run_id,
                 provider_prompt,
-                dict(sess),
+                {**sess, "_cursor_interrupted_subagents_noted": bool(interrupted_subagents)},
                 manifest_path,
                 **(
                     {"standalone_provider_context": True}
@@ -99320,6 +99403,11 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     # The copy can predate the instructions this hash stands for: the next turn sends them again.
                     sess.pop("cursor_instruction_hash", None)
                     sess.pop("cursor_instruction_version", None)
+                    # The CLI resumes a sub-agent only from the conversation that started it (2026.11.22 answers
+                    # a `resume` from a copy with "its conversation state is no longer available"), so the chat
+                    # has none left to name. A rewind that leaves the conversation as it is removed no turn that
+                    # reached the CLI, and with that neither the interrupted turn nor one that carried the note.
+                    sess.pop("cursor_interrupted_subagents", None)
                 if backend in (BACKEND_CURSOR, BACKEND_GEMINI) and sess.get("memory_seed") and events[target_index].get("forked") is True:
                     # A fork of a Cursor chat gives its parent's history to a conversation's first turn as memory
                     # text. The target is a row copied from the parent, so every run of this chat is removed
