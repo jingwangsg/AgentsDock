@@ -213,4 +213,79 @@ describe('BrowserProxy', () => {
     proxy.dispose()
     await closed
   })
+
+  it('supports more than 16 distinct loopback ports on one browser proxy', async () => {
+    const { socket, connect, ports, hosts } = await connectProxy(() => new EchoWebSocket(), false)
+    for (let port = 9001; port <= 9017; port += 1) {
+      const next = port === 9001 ? socket : await connect()
+      expect(await socksConnect(next, '127.0.0.1', port)).toBe(0)
+      const echoed = once(next, 'data')
+      next.write(`loopback-${port}`)
+      expect((await echoed)[0].toString()).toBe(`loopback-${port}`)
+    }
+    expect(ports).toEqual(Array.from({ length: 17 }, (_, index) => 9001 + index))
+    expect(hosts.every(host => host === undefined)).toBe(true)
+  })
+
+  it('treats trailing-dot .localhost and IPv4-mapped IPv6 loopback as server loopback', async () => {
+    const { socket, connect, ports, hosts } = await connectProxy(() => new EchoWebSocket(), true)
+    expect(await socksConnect(socket, 'app.localhost.', 8081)).toBe(0)
+    const echoed = once(socket, 'data')
+    socket.write('dot-localhost')
+    expect((await echoed)[0].toString()).toBe('dot-localhost')
+
+    const mapped = await connect()
+    let response = once(mapped, 'data')
+    mapped.write(Buffer.from([5, 1, 0]))
+    await response
+    response = once(mapped, 'data')
+    // IPv6 ::ffff:127.0.0.1
+    mapped.write(Buffer.from([5, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1, 0x1f, 0x92]))
+    expect((await response)[0][1]).toBe(0)
+    const mappedEcho = once(mapped, 'data')
+    mapped.write('ipv4-mapped')
+    expect((await mappedEcho)[0].toString()).toBe('ipv4-mapped')
+
+    expect(ports).toEqual([8081, 8082])
+    expect(hosts).toEqual([undefined, undefined])
+  })
+
+  it('delivers a full 1 MB direct-dial response to a slow reader without truncating on upstream FIN', async () => {
+    const host = Object.values(networkInterfaces()).flat().find(address => address?.family === 'IPv4' && !address.internal)?.address
+    if (!host) throw new Error('This network acceptance test needs a local IPv4 interface.')
+    const size = 1024 * 1024
+    const server = createServer(upstream => {
+      upstream.once('data', () => {
+        upstream.end(Buffer.alloc(size, 0x41))
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, host, resolve))
+    try {
+      const port = (server.address() as { port: number }).port
+      const { socket } = await connectProxy()
+      let response = once(socket, 'data')
+      socket.write(Buffer.from([5, 1, 0]))
+      await response
+      response = once(socket, 'data')
+      socket.write(Buffer.from([5, 1, 0, 1, ...host.split('.').map(Number), port >> 8, port & 255]))
+      expect((await response)[0][1]).toBe(0)
+
+      socket.pause()
+      socket.write('GET / HTTP/1.0\r\n\r\n')
+      await new Promise(resolve => setTimeout(resolve, 120))
+      let received = 0
+      socket.on('data', chunk => { received += chunk.length })
+      const ended = once(socket, 'end')
+      socket.resume()
+      await ended
+      expect(received).toBe(size)
+    } finally { server.close() }
+  })
+
+  it('installs a persistent error handler on the proxy listener after startup', async () => {
+    const { proxy } = await connectProxy()
+    const server = (proxy as unknown as { server: EventTarget & { emit: (event: string, err: Error) => boolean } | null }).server
+    expect(server).not.toBeNull()
+    expect(() => server!.emit('error', Object.assign(new Error('EMFILE'), { code: 'EMFILE' }))).not.toThrow()
+  })
 })

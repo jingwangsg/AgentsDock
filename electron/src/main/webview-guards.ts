@@ -1,0 +1,68 @@
+import type { BrowserWindow, Session } from 'electron'
+import { isToggleSidebarChord } from '../shared/shortcuts'
+
+export const BROWSER_PARTITION_PREFIX = 'persist:agentsdock-browser-'
+
+export function isWebPageURL(value: string): boolean {
+  try {
+    return ['http:', 'https:'].includes(new URL(value).protocol)
+  } catch {
+    return false
+  }
+}
+
+export function isAllowedBrowserPartition(partition: unknown): partition is string {
+  return typeof partition === 'string' && partition.startsWith(BROWSER_PARTITION_PREFIX)
+}
+
+export function isAllowedBrowserNavigationURL(value: string): boolean {
+  return value === 'about:blank' || isWebPageURL(value)
+}
+
+export function denySessionPermissions(
+  target: Pick<Session, 'setPermissionCheckHandler' | 'setPermissionRequestHandler'>
+): void {
+  target.setPermissionCheckHandler(() => false)
+  target.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
+}
+
+export function installBrowserWebviewGuards(
+  window: Pick<BrowserWindow, 'webContents'>,
+  platform: NodeJS.Platform = process.platform
+): void {
+  // Browser tabs are plain web pages inside <webview>: no preload, no Node, sandboxed like the app.
+  window.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload
+    webPreferences.nodeIntegration = false
+    webPreferences.contextIsolation = true
+    webPreferences.sandbox = true
+    if (!isAllowedBrowserPartition(params.partition)) {
+      event.preventDefault()
+      return
+    }
+    // A tab shows about:blank until it has an address.
+    if (!isAllowedBrowserNavigationURL(params.src)) event.preventDefault()
+  })
+  window.webContents.on('did-attach-webview', (_event, guest) => {
+    guest.on('will-navigate', (event, url) => {
+      if (!isAllowedBrowserNavigationURL(url)) event.preventDefault()
+    })
+    guest.on('will-redirect', (event, url) => {
+      if (!isAllowedBrowserNavigationURL(url)) event.preventDefault()
+    })
+    // Pop-ups open in the tab itself; window.open() with no address would only blank the page.
+    guest.setWindowOpenHandler(({ url }) => {
+      if (isWebPageURL(url)) void guest.loadURL(url).catch(() => undefined)
+      return { action: 'deny' }
+    })
+    // Keys typed into the page stay in its guest process. Menu accelerators still fire, but the
+    // sidebar toggle is not one, so relay that chord to the renderer like a menu command.
+    guest.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return
+      const chord = { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift }
+      if (!isToggleSidebarChord(chord, platform === 'darwin' ? 'mac' : 'other')) return
+      event.preventDefault()
+      window.webContents.send('native:menu', { command: 'toggle-sidebar' })
+    })
+  })
+}

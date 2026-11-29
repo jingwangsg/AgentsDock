@@ -18,7 +18,8 @@ import { CoordinatedUpdateManager, fileCoordinatedUpdateStore, type SignedServer
 import { installWindowCloseFlush } from './window-close'
 import { parseMediaURL } from '../shared/media-url'
 import { CANVAS_SCHEME, canvasErrorPage, canvasNotFoundResponse, parseCanvasURL } from './canvas-protocol'
-import { isToggleSidebarChord, shortcutAccelerator } from '../shared/shortcuts'
+import { shortcutAccelerator } from '../shared/shortcuts'
+import { denySessionPermissions, installBrowserWebviewGuards } from './webview-guards'
 import { workspacePathFromInternalLink } from '../shared/workspace-link-url'
 import { LazyTeamHubService } from './team-hub-lazy-service'
 import { TeamHubService } from './team-hub-service'
@@ -171,8 +172,10 @@ if (!app.requestSingleInstanceLock()) {
         }
       })
       appLog('main', 'IPC registered')
-      session.defaultSession.setPermissionCheckHandler(() => false)
-      session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
+      denySessionPermissions(session.defaultSession)
+      app.on('session-created', created => {
+        if (created !== session.defaultSession) denySessionPermissions(created)
+      })
       session.defaultSession.protocol.handle('agentsdock-media', async request => {
         const resource = parseMediaURL(request.url)
         if (!service || !resource) return mediaNotFoundResponse()
@@ -351,31 +354,7 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' }
   })
   window.webContents.on('will-navigate', event => event.preventDefault())
-  // Browser tabs are plain web pages inside <webview>: no preload, no Node, sandboxed like the app.
-  window.webContents.on('will-attach-webview', (event, webPreferences, params) => {
-    delete webPreferences.preload
-    webPreferences.nodeIntegration = false
-    webPreferences.contextIsolation = true
-    webPreferences.sandbox = true
-    // A tab shows about:blank until it has an address.
-    if (params.src !== 'about:blank' && !isWebPageURL(params.src)) event.preventDefault()
-  })
-  window.webContents.on('did-attach-webview', (_event, guest) => {
-    // Pop-ups open in the tab itself; window.open() with no address would only blank the page.
-    guest.setWindowOpenHandler(({ url }) => {
-      if (isWebPageURL(url)) void guest.loadURL(url)
-      return { action: 'deny' }
-    })
-    // Keys typed into the page stay in its guest process. Menu accelerators still fire, but the
-    // sidebar toggle is not one, so relay that chord to the renderer like a menu command.
-    guest.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown') return
-      const chord = { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift }
-      if (!isToggleSidebarChord(chord, process.platform === 'darwin' ? 'mac' : 'other')) return
-      event.preventDefault()
-      window.webContents.send('native:menu', { command: 'toggle-sidebar' })
-    })
-  })
+  installBrowserWebviewGuards(window)
   installWindowCloseFlush(window, {
     onTimeout: requestId => appLog('persistence', 'renderer close flush timed out', { requestId })
   })
@@ -522,14 +501,6 @@ function createMenu(window: () => BrowserWindow | null): void {
       { label: t('native.documentation'), click: () => void openExternalURL('https://github.com/ZhengyiLuo/AgentsDock') }
     ] }
   ])))
-}
-
-function isWebPageURL(value: string): boolean {
-  try {
-    return ['http:', 'https:'].includes(new URL(value).protocol)
-  } catch {
-    return false
-  }
 }
 
 function isExternalURL(value: string): boolean {

@@ -3494,6 +3494,8 @@ describe('AgentServerClient live stream', () => {
     connection.write('d')
     // 1 MiB waits at most: of these sixteen 64 KiB frames the last no longer fits and is dropped.
     connection.write('x'.repeat(1024 * 1024))
+    // Once offline buffering overflows, subsequent short writes must also drop instead of splicing past the gap.
+    connection.write('after-overflow')
     expect(second.sent).toEqual([])
     second.emit('message', JSON.stringify({ type: 'ready', name: 'zsh' }))
     connection.write('e')

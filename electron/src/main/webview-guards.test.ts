@@ -1,0 +1,86 @@
+// @vitest-environment node
+import { EventEmitter } from 'node:events'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  denySessionPermissions,
+  installBrowserWebviewGuards,
+  isAllowedBrowserNavigationURL,
+  isAllowedBrowserPartition
+} from './webview-guards'
+
+describe('webview-guards', () => {
+  it('denies all permission checks and requests on a browser session', () => {
+    let checkHandler: (() => boolean) | undefined
+    let requestHandler: ((_wc: unknown, _perm: unknown, cb: (allowed: boolean) => void) => void) | undefined
+    denySessionPermissions({
+      setPermissionCheckHandler(handler) { checkHandler = handler as () => boolean },
+      setPermissionRequestHandler(handler) { requestHandler = handler as typeof requestHandler }
+    })
+    expect(checkHandler?.()).toBe(false)
+    const cb = vi.fn()
+    requestHandler?.({}, 'media', cb)
+    expect(cb).toHaveBeenCalledWith(false)
+  })
+
+  it('rejects non-browser partitions and non-web URLs in will-attach-webview and guest navigations', async () => {
+    expect(isAllowedBrowserPartition('persist:agentsdock-browser-abc')).toBe(true)
+    expect(isAllowedBrowserPartition('persist:other')).toBe(false)
+    expect(isAllowedBrowserPartition(undefined)).toBe(false)
+    expect(isAllowedBrowserNavigationURL('about:blank')).toBe(true)
+    expect(isAllowedBrowserNavigationURL('https://example.com')).toBe(true)
+    expect(isAllowedBrowserNavigationURL('file:///etc/passwd')).toBe(false)
+    expect(isAllowedBrowserNavigationURL('javascript:alert(1)')).toBe(false)
+
+    const webContents = Object.assign(new EventEmitter(), { send: vi.fn() })
+    installBrowserWebviewGuards({ webContents } as never, 'darwin')
+
+    const badPartitionEvent = { preventDefault: vi.fn() }
+    const badPrefs: Record<string, unknown> = { preload: '/evil.js' }
+    webContents.emit('will-attach-webview', badPartitionEvent, badPrefs, {
+      partition: 'persist:not-browser',
+      src: 'https://example.com'
+    })
+    expect(badPartitionEvent.preventDefault).toHaveBeenCalledOnce()
+    expect(badPrefs.preload).toBeUndefined()
+    expect(badPrefs.sandbox).toBe(true)
+
+    const badSrcEvent = { preventDefault: vi.fn() }
+    webContents.emit('will-attach-webview', badSrcEvent, {}, {
+      partition: 'persist:agentsdock-browser-1',
+      src: 'file:///etc/passwd'
+    })
+    expect(badSrcEvent.preventDefault).toHaveBeenCalledOnce()
+
+    const okEvent = { preventDefault: vi.fn() }
+    webContents.emit('will-attach-webview', okEvent, {}, {
+      partition: 'persist:agentsdock-browser-1',
+      src: 'about:blank'
+    })
+    expect(okEvent.preventDefault).not.toHaveBeenCalled()
+
+    let windowOpenHandler: ((details: { url: string }) => { action: string }) | undefined
+    const loadURL = vi.fn().mockRejectedValue(new Error('ERR_ABORTED'))
+    const guest = Object.assign(new EventEmitter(), {
+      loadURL,
+      setWindowOpenHandler(handler: typeof windowOpenHandler) { windowOpenHandler = handler }
+    })
+    webContents.emit('did-attach-webview', {}, guest)
+
+    const navBlocked = { preventDefault: vi.fn() }
+    guest.emit('will-navigate', navBlocked, 'file:///etc/passwd')
+    expect(navBlocked.preventDefault).toHaveBeenCalledOnce()
+
+    const navAllowed = { preventDefault: vi.fn() }
+    guest.emit('will-navigate', navAllowed, 'https://example.com/ok')
+    expect(navAllowed.preventDefault).not.toHaveBeenCalled()
+
+    const redirectBlocked = { preventDefault: vi.fn() }
+    guest.emit('will-redirect', redirectBlocked, 'javascript:alert(1)')
+    expect(redirectBlocked.preventDefault).toHaveBeenCalledOnce()
+
+    // Rejected guest.loadURL from setWindowOpenHandler must not become an unhandled rejection.
+    expect(windowOpenHandler?.({ url: 'https://example.com/popup' })).toEqual({ action: 'deny' })
+    expect(loadURL).toHaveBeenCalledWith('https://example.com/popup')
+    await Promise.resolve()
+  })
+})

@@ -875,7 +875,7 @@ export function App() {
       <ChatFontApplier />
       <Sidebar key={`sidebar:${activeRenderKey}`} hidden={!sidebarVisible} />
       <section className={`conversation-pane${teamspaceOpen ? ' teamspace-pane' : surfaceOpen ? '' : splitOpen ? ' split-open' : selectedSession ? ' workspace-editor-open' : ''}${canvasOpen ? ' canvas-open' : ''}`} aria-busy={Boolean(switchingProfileId)} inert={switchingProfileId ? true : undefined}>
-        <SurfaceStack surfaces={surfaces} selectedId={surfaceOpen ? selectedSurfaceId : null} sidebarVisible={sidebarVisible} onSidebarToggle={toggleSidebar} />
+        <SurfaceStack key={`surfaces:${activeRenderKey}`} surfaces={surfaces} selectedId={surfaceOpen ? selectedSurfaceId : null} sidebarVisible={sidebarVisible} onSidebarToggle={toggleSidebar} />
         {teamspaceOpen
           ? <TeamNetwork
             key={`teamspace:${activeRenderKey}`}

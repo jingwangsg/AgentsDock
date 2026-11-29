@@ -54,6 +54,7 @@
   "surface.browser.stop": "停止加载",
   "surface.browser.openExternal": "在默认浏览器中打开",
   "surface.browser.loadFailed": "无法加载 {url}：{reason}",
+  "surface.browser.crashed": "此页面意外停止（{reason}）。请重新加载重试。",
   "surface.browser.empty": "在上方输入网址以打开页面。",
   "sshTunnel.installDir": "主机上的安装目录",
   "sshTunnel.installDirHint": "如果主机的 home 目录会被清空，请填一个持久化路径，例如网络文件系统。oci@ 和 osmo@ 主机可以在 hub 上配置为默认使用集群的持久 home。",

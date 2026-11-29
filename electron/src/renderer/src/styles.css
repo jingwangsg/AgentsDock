@@ -665,7 +665,7 @@ body.column-resizing { cursor: col-resize; user-select: none; }
 .surface-header .editable-title > svg { flex: 0 0 auto; }
 .terminal-surface { min-width: 0; min-height: 0; position: relative; overflow: hidden; background: #111212; }
 /* z-index 0 keeps xterm.js's own layers (decorations at 6–8) below the find bar and notices. */
-.terminal-surface-host { position: absolute; z-index: 0; inset: 0; padding: 8px 6px 6px 12px; }
+.terminal-surface-host { position: absolute; z-index: 0; inset: 8px 6px 6px 12px; }
 .terminal-surface-host canvas { display: block; }
 .terminal-surface-bell { position: absolute; z-index: 1; inset: 0; background: var(--text); opacity: 0; pointer-events: none; }
 .terminal-find { position: absolute; z-index: 3; top: 8px; right: 14px; display: flex; align-items: center; gap: 2px; padding: 4px 6px; color: var(--muted); background: var(--overlay-surface); border: 1px solid var(--overlay-border); border-radius: var(--radius-control); box-shadow: var(--shadow-popover); }

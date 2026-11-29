@@ -46,7 +46,14 @@ import { DEFAULT_SERVER_URL } from '../shared/server-url'
 
 const electronHarness = vi.hoisted(() => ({
   browserPartitions: [] as string[],
-  browserSession: { setProxy: vi.fn(async () => {}), closeAllConnections: vi.fn(async () => {}) },
+  browserSession: {
+    setProxy: vi.fn(async () => {}),
+    closeAllConnections: vi.fn(async () => {}),
+    setPermissionCheckHandler: vi.fn(),
+    setPermissionRequestHandler: vi.fn(),
+    clearStorageData: vi.fn(async () => {}),
+    clearCache: vi.fn(async () => {})
+  },
   notificationSupported: false,
   showOpenDialog: vi.fn(),
   showSaveDialog: vi.fn(),
@@ -187,6 +194,28 @@ describe('browser routing ownership', () => {
     surfaces.resolve([{ id: 'browser_test', kind: 'browser' }])
     await rejected
     expect(electronHarness.browserPartitions).toHaveLength(count)
+  })
+
+  it('does not let an older in-flight listSurfaces prune a newer browser proxy prepared meanwhile', async () => {
+    const staleList = deferred<Array<{ id: string; kind: 'browser' }>>()
+    let call = 0
+    const a = Object.assign(fakeClient({
+      health: async () => ({ ok: true, server_identity: 'server-a' })
+    }), {
+      surfaces: vi.fn(() => {
+        call += 1
+        return call === 1 ? staleList.promise : Promise.resolve([{ id: 'browser_new', kind: 'browser' }])
+      })
+    })
+    const { service } = createProfileService({ 'http://a.test:7850': [a] })
+    const listing = service.listSurfaces()
+    await settleBackgroundWork()
+    const firstPartition = await service.prepareBrowser('browser_new')
+    staleList.resolve([])
+    await listing
+    // The newer proxy must still be active and reused without re-fetching surfaces.
+    expect(await service.prepareBrowser('browser_new')).toBe(firstPartition)
+    expect(a.surfaces).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -10215,6 +10244,44 @@ describe('server profile lifecycle', () => {
 
     expect(connections[0].close).toHaveBeenCalledOnce()
     expect(connections[1].close).not.toHaveBeenCalled()
+  })
+
+  it('buffers terminal writes and resize while connectTerminal awaits scope validation and disconnects on renderer reload or crash', async () => {
+    const health = deferred<Health>()
+    const connection = { write: vi.fn(), resize: vi.fn(), scroll: vi.fn(), close: vi.fn() }
+    const a = fakeClient({
+      health: () => health.promise,
+      terminal: () => connection
+    })
+    const { service, settings } = createProfileService({
+      'http://a.test:7850': [a],
+      'http://b.test:7850': [fakeClient()]
+    })
+    settings.setProfileServerIdentity('a', 'server-a')
+    const bootstrap = await service.bootstrap()
+    const wcHandlers = new Map<string, () => void>()
+    const winHandlers = new Map<string, () => void>()
+    service.addWindow({
+      isDestroyed: () => false,
+      on: (event: string, fn: () => void) => { winHandlers.set(event, fn) },
+      webContents: { id: 88, on: (event: string, fn: () => void) => { wcHandlers.set(event, fn) }, send: vi.fn() }
+    } as never)
+
+    const connecting = service.connectTerminal('a', bootstrap.profileGeneration, 'term_buf', { columns: 80, rows: 24 })
+    service.writeTerminal('a', bootstrap.profileGeneration, 'term_buf', 'ls -la\r')
+    service.resizeTerminal('a', bootstrap.profileGeneration, 'term_buf', 132, 40)
+    health.resolve({ ok: true, server_identity: 'server-a' } as Health)
+    await connecting
+
+    expect(connection.write).toHaveBeenCalledWith('ls -la\r')
+    expect(connection.resize).toHaveBeenCalledWith(132, 40)
+
+    wcHandlers.get('did-navigate')?.()
+    expect(connection.close).toHaveBeenCalledTimes(1)
+
+    await service.connectTerminal('a', bootstrap.profileGeneration, 'term_buf', { columns: 80, rows: 24 })
+    wcHandlers.get('render-process-gone')?.()
+    expect(connection.close).toHaveBeenCalledTimes(2)
   })
 
   it('marks the terminal data that carries a replay', async () => {
