@@ -1265,25 +1265,34 @@ OPENCODE_MAX_TOOL_CALLS = max(
     32,
     int(agentsdock_setting("OPENCODE_MAX_TOOL_CALLS", "4096")),
 )
+# Runaway-stream ceilings per CLI start (against the 6 h turn budget).
+# Measured on Cursor CLI 2026.11.22:
+# - gemini-4-neon-xhigh multi-tool burst: 0.95 MiB/min (342 MiB over 6 h); editToolCall/completed embeds
+#   both beforeFullFileContent and afterFullFileContent (~227 KiB per tiny edit on a 100 KiB file, up to
+#   696 KiB per edit on a 324 KiB file; sustained edit capture 0.27 MiB/min = 97 MiB over 6 h).
+# - claude-sonnet-5-thinking-high: 16.5 chars per thinking/delta (~319 lines/min, 54.5 KiB/min = 19 MiB
+#   over 6 h). Cursor excludes reasoning_delta from stream_event_count (still counted in stream_bytes) so
+#   event counts reflect complete events (~10-15k max over 6 h at CURSOR_MAX_TOOL_CALLS=4096).
+# 100,000 events and 512 MiB stay comfortably above normal 6 h turns while still catching runaway floods.
 OPENCODE_MAX_STREAM_EVENTS = max(
     100,
-    int(agentsdock_setting("OPENCODE_MAX_STREAM_EVENTS", "20000")),
+    int(agentsdock_setting("OPENCODE_MAX_STREAM_EVENTS", "100000")),
 )
 OPENCODE_MAX_STREAM_BYTES = max(
     1_000_000,
-    int(agentsdock_setting("OPENCODE_MAX_STREAM_BYTES", str(64 * 1024 * 1024))),
+    int(agentsdock_setting("OPENCODE_MAX_STREAM_BYTES", str(512 * 1024 * 1024))),
 )
 OPENCODE_PROMPT_POLICY_VERSION = "1"
 CURSOR_MAX_STREAM_EVENTS = max(
     100,
-    int(agentsdock_setting("CURSOR_MAX_STREAM_EVENTS", "20000")),
+    int(agentsdock_setting("CURSOR_MAX_STREAM_EVENTS", "100000")),
 )
 CURSOR_MAX_STREAM_BYTES = max(
     16 * 1024 * 1024,
     int(
         agentsdock_setting(
             "CURSOR_MAX_STREAM_BYTES",
-            str(32 * 1024 * 1024),
+            str(512 * 1024 * 1024),
         )
     ),
 )
@@ -71637,8 +71646,11 @@ async def _run_cursor_process_impl(
             return
 
         stdin_task: asyncio.Task[None] | None = None
+        stream_lines = 0
         stream_event_count = 0
         stream_bytes = 0
+        stream_ceiling_kind: str | None = None
+        stream_ceiling_detail: str | None = None
         provider_id: str | None = sess.get("cursor_session_id")
         started_monotonic = time.monotonic()
         last_event_monotonic = started_monotonic
@@ -71868,17 +71880,14 @@ async def _run_cursor_process_impl(
                         )
                         model_response_started_monotonic = None
                     break
-                stream_event_count += 1
+                stream_lines += 1
                 stream_bytes += len(raw)
-                if (
-                    stream_event_count > CURSOR_MAX_STREAM_EVENTS
-                    or stream_bytes > CURSOR_MAX_STREAM_BYTES
-                ):
-                    stream_error = (
-                        "Cursor exceeded the bounded per-turn stream ceiling "
-                        f"({CURSOR_MAX_STREAM_EVENTS} events / "
-                        f"{CURSOR_MAX_STREAM_BYTES} bytes)."
+                if stream_bytes > CURSOR_MAX_STREAM_BYTES:
+                    stream_ceiling_kind = "bytes"
+                    stream_ceiling_detail = (
+                        f"stream byte ceiling ({stream_bytes} bytes; limit {CURSOR_MAX_STREAM_BYTES} bytes)"
                     )
+                    stream_error = f"Cursor exceeded the bounded per-turn {stream_ceiling_detail}."
                     await terminate_process_tree(proc)
                     break
                 event_monotonic = time.monotonic()
@@ -71894,6 +71903,15 @@ async def _run_cursor_process_impl(
                             "Cursor requested interactive approval, which is not "
                             "supported by the headless backend."
                         )
+                        await terminate_process_tree(proc)
+                        break
+                    stream_event_count += 1
+                    if stream_event_count > CURSOR_MAX_STREAM_EVENTS:
+                        stream_ceiling_kind = "events"
+                        stream_ceiling_detail = (
+                            f"stream event ceiling ({stream_event_count} events; limit {CURSOR_MAX_STREAM_EVENTS} events)"
+                        )
+                        stream_error = f"Cursor exceeded the bounded per-turn {stream_ceiling_detail}."
                         await terminate_process_tree(proc)
                         break
                     continue
@@ -71918,13 +71936,25 @@ async def _run_cursor_process_impl(
                     )
                     await terminate_process_tree(proc)
                     break
+                kind = normalized["kind"] if normalized is not None else None
+                # Token-sized thinking deltas collapse into one buffered reasoning block and are
+                # bounded by stream_bytes; count only non-delta lines toward CURSOR_MAX_STREAM_EVENTS.
+                if kind != "reasoning_delta":
+                    stream_event_count += 1
+                    if stream_event_count > CURSOR_MAX_STREAM_EVENTS:
+                        stream_ceiling_kind = "events"
+                        stream_ceiling_detail = (
+                            f"stream event ceiling ({stream_event_count} events; limit {CURSOR_MAX_STREAM_EVENTS} events)"
+                        )
+                        stream_error = f"Cursor exceeded the bounded per-turn {stream_ceiling_detail}."
+                        await terminate_process_tree(proc)
+                        break
                 if normalized is None:
                     continue
                 await append_active_stdout(
                     session_id,
                     cursor_live_event_summary(normalized),
                 )
-                kind = normalized["kind"]
                 event_provider_id = str(
                     normalized.get("session_id") or ""
                 ).strip()
@@ -72221,6 +72251,15 @@ async def _run_cursor_process_impl(
                     run_id,
                     concise_error_message(exc),
                 )
+            logger.info(
+                "Cursor stream ended session=%s run=%s lines=%d events=%d bytes=%d ceiling=%s",
+                session_id,
+                run_id,
+                stream_lines,
+                stream_event_count,
+                stream_bytes,
+                stream_ceiling_kind or "none",
+            )
 
         stderr_diagnostic = cursor_stderr_diagnostic(stderr_bytes)
         stopped = run_id in STOPPED_RUNS
@@ -72315,10 +72354,14 @@ async def _run_cursor_process_impl(
             and not usage_limit_hint
             and max_interrupted_response_seconds >= CURSOR_RESPONSE_CUTOFF_SECONDS
         )
+        stream_ceiling_ended = stream_ceiling_kind is not None
         # A start that added a tool call or text made progress: the count of retries in a row begins again.
+        # Do not reset continues when this start ended on a stream ceiling, or a runaway start that emits
+        # tool calls or text before hitting the ceiling would continue indefinitely.
         if started_tool_ids or finished_tool_ids or len(text_parts) > retried_text_parts:
             retries, retry_waited = 0, 0
-            continues = 0
+            if not stream_ceiling_ended:
+                continues = 0
             # The model answered the turn's prompt, so the conversation holds it.
             prompt_stored = True
         # The conversation's root before and after this start tells what the start stored. A conversation that had
@@ -72326,7 +72369,7 @@ async def _run_cursor_process_impl(
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
         # named one.
         root_before = conversation_root
-        if (resource_exhausted or idle_ended) and provider_id:
+        if (resource_exhausted or idle_ended or (stream_ceiling_ended and provider_started)) and provider_id:
             try:
                 conversation_root = await asyncio.to_thread(
                     cursor_history.latest_root_blob_id if root_before else cursor_history.new_session_root_blob_id,
@@ -72346,17 +72389,27 @@ async def _run_cursor_process_impl(
             and None not in (root_before, conversation_root) and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
             else None
         )
-        # A start that the idle limit ended is continued without a wait, on the same terms: the conversation
-        # could be read, and the count of continues in a row without progress allows it
-        # (CURSOR_IDLE_CONTINUE_LIMIT). The error of a turn that is not continued says how often it was.
-        if idle_ended and not stopped:
-            if None not in (root_before, conversation_root) and continues < CURSOR_IDLE_CONTINUE_LIMIT:
+        # A start that the idle limit or per-start stream ceiling ended is continued without a wait, on the same
+        # terms: the conversation could be read, and the count of continues in a row allows it
+        # (CURSOR_IDLE_CONTINUE_LIMIT). A stream-ceiling continue additionally requires the conversation root to
+        # have advanced (so we resume stored progress with "go on" rather than replaying a giant start from scratch).
+        # The error of a turn that is not continued says how often it was.
+        if (idle_ended or (stream_ceiling_ended and provider_started)) and not stopped:
+            if (
+                None not in (root_before, conversation_root)
+                and continues < CURSOR_IDLE_CONTINUE_LIMIT
+                and (idle_ended or conversation_root != root_before)
+            ):
                 retry_wait = 0
             elif continues:
-                timeout_error += (
+                already_continued = (
                     f" The turn had already been continued automatically {continues} time{'s' if continues > 1 else ''} "
-                    "in a row without progress."
+                    + ("in a row." if stream_ceiling_ended else "in a row without progress.")
                 )
+                if idle_ended and timeout_error:
+                    timeout_error += already_continued
+                elif stream_ceiling_ended and stream_error:
+                    stream_error += already_continued
         cursor_auth_signal = bool(
             not stopped
             and not resource_exhausted
@@ -72462,7 +72515,7 @@ async def _run_cursor_process_impl(
                 "exit_code": proc.returncode,
                 **run_event_metadata(run_id),
             })
-        elif stream_error and not stopped:
+        elif stream_error and not stopped and retry_wait is None:
             await append_event(session_id, "error", {"run_id": run_id, "message": f"Cursor stream failed: {stream_error}", **run_event_metadata(run_id)})
         elif protocol_error and not stopped:
             await append_event(session_id, "error", {
@@ -72589,6 +72642,10 @@ async def _run_cursor_process_impl(
                 "process was ended. The turn continues automatically in a new process. "
                 f"This is continue {continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
                 if idle_ended else
+                f"Cursor reached the per-start {stream_ceiling_detail}, and its process was ended. "
+                "The turn continues automatically in a new process. "
+                f"This is continue {continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row."
+                if stream_ceiling_ended else
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint}{cutoff_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
@@ -72632,7 +72689,7 @@ async def _run_cursor_process_impl(
         if not standalone_provider_context:
             rewind_record = {"cursor_root_blob_id": conversation_root}
         retried_text_parts = len(text_parts)
-        if idle_ended:
+        if idle_ended or stream_ceiling_ended:
             continues += 1
         else:
             retries, retry_waited = retries + 1, retry_waited + retry_wait
@@ -73785,6 +73842,7 @@ async def run_opencode(
     accumulated_text_chars = 0
     stream_event_count = 0
     stream_bytes = 0
+    stream_ceiling_kind: str | None = None
     provider_id: str | None = resumed_provider_id or None
     started_monotonic = time.monotonic()
     last_event_monotonic = started_monotonic
@@ -74072,14 +74130,19 @@ async def run_opencode(
                 break
             stream_event_count += 1
             stream_bytes += len(raw)
-            if (
-                stream_event_count > OPENCODE_MAX_STREAM_EVENTS
-                or stream_bytes > OPENCODE_MAX_STREAM_BYTES
-            ):
+            if stream_bytes > OPENCODE_MAX_STREAM_BYTES:
+                stream_ceiling_kind = "bytes"
                 stream_error = (
-                    "OpenCode exceeded the bounded per-turn stream ceiling "
-                    f"({OPENCODE_MAX_STREAM_EVENTS} events / "
-                    f"{OPENCODE_MAX_STREAM_BYTES} bytes)."
+                    "OpenCode exceeded the bounded per-turn stream byte ceiling "
+                    f"({stream_bytes} bytes; limit {OPENCODE_MAX_STREAM_BYTES} bytes)."
+                )
+                await terminate_process_tree(proc)
+                break
+            if stream_event_count > OPENCODE_MAX_STREAM_EVENTS:
+                stream_ceiling_kind = "events"
+                stream_error = (
+                    "OpenCode exceeded the bounded per-turn stream event ceiling "
+                    f"({stream_event_count} events; limit {OPENCODE_MAX_STREAM_EVENTS} events)."
                 )
                 await terminate_process_tree(proc)
                 break
@@ -74426,6 +74489,14 @@ async def run_opencode(
                 run_id,
                 concise_error_message(exc),
             )
+        logger.info(
+            "OpenCode stream ended session=%s run=%s events=%d bytes=%d ceiling=%s",
+            session_id,
+            run_id,
+            stream_event_count,
+            stream_bytes,
+            stream_ceiling_kind or "none",
+        )
 
     stderr_diagnostic = opencode_stderr_diagnostic(
         redact_opencode_private_text(stderr_bytes.decode("utf-8", "replace"))

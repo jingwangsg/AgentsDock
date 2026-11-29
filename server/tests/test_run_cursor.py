@@ -168,6 +168,9 @@ if "write" in step:
     pathlib.Path(step["write"]).write_text("changed\\n")
 init = {"type": "system", "subtype": "init", "session_id": SESSION, "cwd": ".", "model": "Auto"}
 for event in [*([init] if step.get("init", True) else []), *step.get("events", [])]:
+    if isinstance(event, str):
+        print(event, flush=True)
+        continue
     if isinstance(event, dict) and list(event.keys()) == ["advance"]:
         print(f"ADVANCE_CLOCK {event['advance']}", flush=True)
         continue
@@ -3115,40 +3118,281 @@ time.sleep(5)
 
     async def test_stream_event_ceiling_bounds_durable_output(self) -> None:
         agent_server.CURSOR_MAX_STREAM_EVENTS = 3
-        events = await self._run_script(_event_script([
-            _init_event(),
-            {
-                "type": "thinking",
-                "subtype": "delta",
-                "text": "one",
+        def assistant_msg(text: str) -> dict:
+            return {
+                "type": "assistant",
                 "session_id": "cursor-sess-test",
-            },
-            {
-                "type": "thinking",
-                "subtype": "delta",
-                "text": "two",
-                "session_id": "cursor-sess-test",
-            },
-            {
-                "type": "thinking",
-                "subtype": "delta",
-                "text": "three",
-                "session_id": "cursor-sess-test",
-            },
-            _result_event(),
-        ]))
+                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            }
+        with self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run_script(_event_script([
+                _init_event(),
+                assistant_msg("one"),
+                assistant_msg("two"),
+                assistant_msg("three"),
+                _result_event(),
+            ]))
         terminal = next(event for event in events if event["type"] == "turn_finished")
         self.assertTrue(terminal["is_error"])
-        # Deltas are buffered into one reasoning block, so the ceiling is
-        # asserted on retained content rather than event count: the two
-        # deltas admitted before the ceiling are published, and the third
-        # one never reaches durable output.
-        reasoning = [
-            event for event in events if event["type"] == "reasoning_summary"
+        texts = [event["text"] for event in events if event["type"] == "assistant_text"]
+        self.assertEqual(texts, ["one", "two"])
+        error_events = [event for event in events if event["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertEqual(
+            error_events[0]["message"],
+            "Cursor stream failed: Cursor exceeded the bounded per-turn stream event ceiling (4 events; limit 3 events).",
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("lines=4 events=4", stream_logs[0])
+        self.assertIn("ceiling=events", stream_logs[0])
+
+    async def test_thinking_deltas_are_excluded_from_event_ceiling_but_bounded_by_byte_ceiling(self) -> None:
+        if "CURSOR_MAX_STREAM_EVENTS" not in os.environ:
+            self.assertEqual(self.previous_max_stream_events, 100_000)
+        if "CURSOR_MAX_STREAM_BYTES" not in os.environ:
+            self.assertEqual(self.previous_max_stream_bytes, 512 * 1024 * 1024)
+
+        def delta(text: str) -> dict:
+            return {
+                "type": "thinking",
+                "subtype": "delta",
+                "text": text,
+                "session_id": "cursor-sess-test",
+            }
+
+        # 1. Many token-sized thinking deltas do not increment stream_event_count (bounded by stream_bytes instead).
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 3
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        stream_events = [
+            _init_event(),
+            *(delta("tok") for _ in range(10)),
+            {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"},
+            _result_event("Done."),
         ]
+        expected_bytes = sum(len((json.dumps(ev) + "\n").encode("utf-8")) for ev in stream_events)
+        with self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run_script(
+                _event_script(stream_events),
+                prompt="private-stream-prompt-marker",
+                run_id="run-stream-deltas-excluded",
+            )
+        terminal = next(event for event in events if event["type"] == "turn_finished")
+        self.assertFalse(terminal["is_error"])
+        reasoning = [event for event in events if event["type"] == "reasoning_summary"]
         self.assertEqual(len(reasoning), 1)
-        self.assertEqual(reasoning[0]["text"], "onetwo")
-        self.assertNotIn("three", reasoning[0]["text"])
+        self.assertEqual(reasoning[0]["text"], "tok" * 10)
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn(f"lines=13 events=3 bytes={expected_bytes} ceiling=none", stream_logs[0])
+        self.assertNotIn("private-stream-prompt-marker", stream_logs[0])
+        self.assertNotIn("tok", stream_logs[0])
+
+        # 2. Thinking deltas are still strictly bounded by CURSOR_MAX_STREAM_BYTES (no content in log).
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 700
+        with self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run_script(
+                _event_script([
+                    _init_event(),
+                    *(delta("SECRET_DELTA_" + ("x" * 100)) for _ in range(10)),
+                    _result_event("Done."),
+                ]),
+                run_id="run-stream-deltas-bytes-bounded",
+            )
+        terminal = next(event for event in events if event["type"] == "turn_finished")
+        self.assertTrue(terminal["is_error"])
+        error_events = [event for event in events if event["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertRegex(
+            error_events[0]["message"],
+            r"^Cursor stream failed: Cursor exceeded the bounded per-turn stream byte ceiling \(\d+ bytes; limit 700 bytes\)\.$",
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("ceiling=bytes", stream_logs[0])
+        self.assertNotIn("SECRET_DELTA_", stream_logs[0])
+
+        # 3. Non-JSON floods before session init hit CURSOR_MAX_STREAM_EVENTS and fail immediately without continuing.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 3
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"init": False, "events": ["junk-1", "junk-2", "junk-3", "junk-4", "junk-5"]}),
+                run_id="run-stream-nonjson-preinit",
+            )
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 1)
+        error_events = [event for event in events if event["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertEqual(
+            error_events[0]["message"],
+            "Cursor stream failed: Cursor exceeded the bounded per-turn stream event ceiling (4 events; limit 3 events).",
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("lines=4 events=4", stream_logs[0])
+        self.assertIn("ceiling=events", stream_logs[0])
+
+    async def test_stream_ceiling_auto_continues_and_fails_with_exact_limit_after_consecutive_hits(self) -> None:
+        def assistant_msg(text: str) -> dict:
+            return {
+                "type": "assistant",
+                "session_id": "cursor-sess-test",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            }
+
+        done = {"events": [_result_event("Done.")], "root": "root-done"}
+        big_msg = assistant_msg("PAYLOAD_" + ("a" * 1200))
+
+        # 1. Hitting the byte ceiling after progress ends the CLI start and continues automatically with "go on".
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1200
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [*TOOL_CALL, big_msg], "root": "root-1"},
+                    done,
+                ),
+                prompt="private-continue-prompt",
+                run_id="run-stream-byte-ceiling-continue",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual([e for e in events if e["type"] == "error"], [])
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(starts[1]["prompt"], "go on")
+        notices = self._notices(events)
+        self.assertEqual(len(notices), 1)
+        self.assertRegex(
+            notices[0],
+            r"^Cursor reached the per-start stream byte ceiling \(\d+ bytes; limit 1200 bytes\), and its process was ended\. "
+            r"The turn continues automatically in a new process\. This is continue 1 of at most 3 in a row\.$",
+        )
+        commentary_events = [e for e in events if e.get("phase") == "commentary"]
+        self.assertEqual(commentary_events[0].get("backend"), agent_server.BACKEND_CURSOR)
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 2)
+        self.assertIn("ceiling=bytes", stream_logs[0])
+        self.assertIn("ceiling=none", stream_logs[1])
+        for line in stream_logs:
+            self.assertNotIn("private-continue-prompt", line)
+            self.assertNotIn("PAYLOAD_", line)
+
+        # 2. Hitting the event ceiling also auto-continues cleanly in a new process.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 3
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [*TOOL_CALL, assistant_msg("overflow")], "root": "root-1"},
+                    done,
+                ),
+                run_id="run-stream-event-ceiling-continue",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual([e for e in events if e["type"] == "error"], [])
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(starts[1]["prompt"], "go on")
+        self.assertEqual(
+            self._notices(events),
+            [
+                "Cursor reached the per-start stream event ceiling (4 events; limit 3 events), and its process was ended. "
+                "The turn continues automatically in a new process. This is continue 1 of at most 3 in a row."
+            ],
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 2)
+        self.assertIn("ceiling=events", stream_logs[0])
+        self.assertIn("ceiling=none", stream_logs[1])
+
+        # 3. Consecutive byte-ceiling hits exhaust CURSOR_IDLE_CONTINUE_LIMIT even when each start emitted tools/text.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1200
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            steps = [
+                {"events": [*TOOL_CALL, big_msg], "root": f"root-{idx}"}
+                for idx in range(1, agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 2)
+            ]
+            events = await self._run_script(self._retried_cli(*steps), run_id="run-stream-byte-ceiling-exhausted")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 1)
+        self.assertEqual(len(self._notices(events)), agent_server.CURSOR_IDLE_CONTINUE_LIMIT)
+        error_events = [event for event in events if event["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertRegex(
+            error_events[0]["message"],
+            r"^Cursor stream failed: Cursor exceeded the bounded per-turn stream byte ceiling \(\d+ bytes; limit 1200 bytes\)\. "
+            r"The turn had already been continued automatically 3 times in a row\.$",
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 1)
+        self.assertTrue(all("ceiling=bytes" in line for line in stream_logs))
+
+        # 4. Consecutive event-ceiling hits fail after 3 continues with exact event count and limit.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 3
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            steps = [
+                {"events": [assistant_msg("a"), assistant_msg("b"), assistant_msg("c")], "root": f"root-{idx}"}
+                for idx in range(1, agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 2)
+            ]
+            events = await self._run_script(self._retried_cli(*steps), run_id="run-stream-event-ceiling-exhausted")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 1)
+        error_events = [event for event in events if event["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertEqual(
+            error_events[0]["message"],
+            "Cursor stream failed: Cursor exceeded the bounded per-turn stream event ceiling (4 events; limit 3 events). "
+            "The turn had already been continued automatically 3 times in a row.",
+        )
+
+        # 5. A non-ceiling retry that made progress resets continues so a later ceiling hit starts at continue 1 of 3.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 3
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [*TOOL_CALL, assistant_msg("hit-1")], "root": "root-1"},
+                    {"events": [*TOOL_CALL], "root": "root-2", **EXHAUSTED},
+                    {"events": [*TOOL_CALL, assistant_msg("hit-2")], "root": "root-3"},
+                    done,
+                ),
+                run_id="run-stream-ceiling-continues-reset",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        notices = self._notices(events)
+        self.assertEqual(len(notices), 3)
+        self.assertIn("continue 1 of at most 3 in a row.", notices[0])
+        self.assertIn("RESOURCE_EXHAUSTED", notices[1])
+        self.assertIn("continue 1 of at most 3 in a row.", notices[2])
+
+        # 6. If the conversation root did not advance on disk, a stream-ceiling hit must fail instead of replaying from scratch.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1200
+        with self._stepped_clock():
+            events = await self._run_script(
+                self._retried_cli({"events": [*TOOL_CALL, big_msg]}, root="root-0"),
+                session_patch={"cursor_session_id": "cursor-sess-test", "session_id": "cursor-sess-test"},
+                run_id="run-stream-ceiling-unmoved-root",
+            )
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 1)
+        self.assertEqual(self._notices(events), [])
+        error_events = [event for event in events if event["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertRegex(
+            error_events[0]["message"],
+            r"^Cursor stream failed: Cursor exceeded the bounded per-turn stream byte ceiling \(\d+ bytes; limit 1200 bytes\)\.$",
+        )
 
     async def test_thinking_deltas_publish_one_block_per_completed_thought(
         self,

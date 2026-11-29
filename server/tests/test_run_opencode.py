@@ -1676,6 +1676,50 @@ while True:
         self.assertTrue(errors)
         self.assertIn("changed sessionID", errors[-1]["message"])
 
+    async def test_stream_ceilings_name_exceeded_limit_and_log_counts(self) -> None:
+        if "OPENCODE_MAX_STREAM_EVENTS" not in os.environ:
+            self.assertEqual(agent_server.OPENCODE_MAX_STREAM_EVENTS, 100_000)
+        if "OPENCODE_MAX_STREAM_BYTES" not in os.environ:
+            self.assertEqual(agent_server.OPENCODE_MAX_STREAM_BYTES, 512 * 1024 * 1024)
+
+        with patch.object(agent_server, "OPENCODE_MAX_STREAM_EVENTS", 2), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run(_event_script([
+                _step_start(),
+                _text_event("first"),
+                _text_event("second"),
+                _step_finish("stop"),
+            ]))
+        terminal = next(e for e in events if e["type"] == "turn_finished")
+        self.assertTrue(terminal["is_error"])
+        errors = [e for e in events if e["type"] == "error"]
+        self.assertEqual(
+            errors[-1]["message"],
+            "OpenCode stream failed: OpenCode exceeded the bounded per-turn stream event ceiling (3 events; limit 2 events).",
+        )
+        stream_logs = [line for line in logs.output if "OpenCode stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("events=3", stream_logs[0])
+        self.assertIn("ceiling=events", stream_logs[0])
+
+        with patch.object(agent_server, "OPENCODE_MAX_STREAM_BYTES", 400), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run(_event_script([
+                _step_start(),
+                _text_event("SECRET_OPENCODE_" + ("x" * 500)),
+                _step_finish("stop"),
+            ]))
+        terminal = next(e for e in events if e["type"] == "turn_finished")
+        self.assertTrue(terminal["is_error"])
+        errors = [e for e in events if e["type"] == "error"]
+        self.assertRegex(
+            errors[-1]["message"],
+            r"^OpenCode stream failed: OpenCode exceeded the bounded per-turn stream byte ceiling \(\d+ bytes; limit 400 bytes\)\.$",
+        )
+        stream_logs = [line for line in logs.output if "OpenCode stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("events=2", stream_logs[0])
+        self.assertIn("ceiling=bytes", stream_logs[0])
+        self.assertNotIn("SECRET_OPENCODE_", stream_logs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

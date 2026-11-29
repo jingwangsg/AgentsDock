@@ -74,11 +74,16 @@ Each turn launches the exact admitted executable in print mode with
   CLI reports its end under the same id in a `task_notification` line or in
   the result of an `await` call. A turn whose background command never ends
   therefore stays open until Stop or the absolute limit.
-  A start that the idle limit ends is continued in the same turn:
-  the server starts the CLI again on the same conversation with the prompt
-  `go on` and adds a notice to the turn. After 3 continues in a row without a
-  tool call or text the turn fails, and its error says how often it was
-  continued. A start that ended with RESOURCE_EXHAUSTED is retried the same
+  A start that the idle limit or per-start stream ceiling (`CURSOR_MAX_STREAM_EVENTS`,
+  counting non-delta lines, or `CURSOR_MAX_STREAM_BYTES`, counting all raw stdout bytes)
+  ends is continued in the same turn (for a stream ceiling, only after session init and
+  when the conversation root advanced on disk): the server starts the CLI again on the
+  same conversation with the prompt `go on` and adds a notice to the turn naming the
+  ceiling and counts. After 3 idle continues in a row without a tool call or text, or 3
+  stream-ceiling continues in a row, the turn fails, and its error names the limit,
+  measured count/bytes, and how often it was continued. Every CLI start end logs raw line
+  count, non-delta event count, byte count, and ceiling status (without stream content).
+  A start that ended with RESOURCE_EXHAUSTED is retried the same
   way, after a wait, up to 8 times in a row; when the start waited past the
   response-cutoff threshold on an unfinished model request without a usage or
   rate-limit marker, the retry tells Cursor that the previous response was cut
