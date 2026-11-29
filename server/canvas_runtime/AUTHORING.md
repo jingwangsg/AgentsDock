@@ -24,7 +24,10 @@ summary.
    exports and prop types.
 3. Write one complete, descriptive `<name>.canvas.tsx` directly in the Canvas
    directory given in the system prompt. Source files outside it are ordinary
-   code files, not Canvases.
+   code files, not Canvases. For a long or multi-page Canvas, build the file
+   incrementally instead of in one huge write: write the layout, navigation,
+   and overview first, then add each subpage or large section in follow-up
+   edits before running the check command.
 4. Import only from `@zed/canvas`, including React hooks and types.
    Default-export the top-level React component. Embed data directly. Use the
    SDK's Markdown, layouts, tables, charts, forms and diffs. Raw HTML and SVG are

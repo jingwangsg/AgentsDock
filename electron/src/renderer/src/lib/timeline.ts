@@ -1643,8 +1643,9 @@ function deduplicateEvents(events: Event[]): Event[] {
 const CONTEXT_DIGEST_HEADINGS = ['# AgentsDock Context Digest']
 
 function isNativeMailboxWakeInput(event: Event): boolean {
+  // Every backend: the server starts a mailbox wake turn with the same marker and an empty prompt for each of them.
+  // Limited to Codex and Claude, a Cursor chat showed an empty "You" row for each wake.
   return event.type === 'turn_started' && event.imported !== true
-    && (event.backend === 'codex' || event.backend === 'claude')
     && typeof event.run_id === 'string' && Boolean(event.run_id.trim()) && !event.run_id.startsWith('import_')
     && event.purpose === 'chat_mailbox_wake' && event.prompt === '' && event.provider_generated === true
     && !hasProviderUserProvenance(event)

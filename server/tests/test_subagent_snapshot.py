@@ -655,15 +655,16 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         self.add("tool_finished", run_id=run_id, tool_id=call_id, tool={"id": call_id, "name": "task"},
                  output=output if isinstance(output, str) else json.dumps(output, separators=(",", ":")), exit_code=exit_code)
 
-    def sub_agent(self, agent_id: str, call_id: str, rows: list[dict[str, object]]) -> Path:
+    def sub_agent(self, agent_id: str, call_id: str, rows: list[dict[str, object]], *, parent: str | None = None) -> Path:
         # The CLI files a working directory under its path with symbolic links resolved.
         cwd = os.path.realpath(self.cwd)
+        owner = parent or self.parent_id
         self.fixture(agent_id, cwd=cwd, metadata={"subagentInfo": {
-            "parentAgentId": self.parent_id, "rootParentAgentId": self.parent_id,
+            "parentAgentId": owner, "rootParentAgentId": owner,
             "toolCallId": call_id, "typeName": "generalPurpose",
         }})
         transcript = (self.config / "projects" / cursor_history.project_slug(cwd) / "agent-transcripts"
-                      / self.parent_id / "subagents" / f"{agent_id}.jsonl")
+                      / owner / "subagents" / f"{agent_id}.jsonl")
         transcript.parent.mkdir(parents=True, exist_ok=True)
         transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return transcript
@@ -1013,6 +1014,53 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
             self.session_id: {"id": self.session_id, "backend": agent_server.BACKEND_CLAUDE},
         }, clear=True):
             self.assertEqual(agent_server.build_subagent_snapshot(self.session_id)["subagents"], [])
+
+    def test_preferred_parent_and_aliases_resolve_copied_subagent_across_edit_and_resume(self) -> None:
+        # Original store under parent-1 and copied store under parent-2 share the same tool_call_id (`call-a`).
+        self.sub_agent("agent-orig", "call-a", [
+            self.prompt("Scan server", "2:21"),
+            self.step(("Read", {"path": "orig.py"})),
+        ], parent="parent-1")
+        self.sub_agent("agent-copy", "call-a", [
+            self.prompt("Scan server", "2:21"),
+            self.step(("Read", {"path": "orig.py"})),
+            self.prompt("Continue 1", "2:22"),
+            self.step(("Read", {"path": "part2.py"})),
+            self.prompt("Continue after edit", "2:23"),
+            self.step(("Read", {"path": "part3.py"})),
+            self.step(text="All three parts finished."),
+        ], parent="parent-2")
+
+        self.start_task("call-a", "Scan server", run_id="run-1")
+        self.add("turn_stopped", run_id="run-1", backend="cursor")
+        self.add("process_started", run_id="run-2", backend="cursor", cwd=str(self.cwd))
+        self.start_task("call-b", "Continue 1", run_id="run-2", resume="agent-orig")
+        self.add("turn_stopped", run_id="run-2", backend="cursor")
+        self.add("process_started", run_id="run-3", backend="cursor", cwd=str(self.cwd))
+        self.start_task("call-c", "Continue after edit", run_id="run-3", resume="agent-copy")
+        self.add("tool_finished", run_id="run-3", tool_id="call-c", exit_code=0)
+        self.add("turn_finished", run_id="run-3", backend="cursor", exit_code=0)
+
+        with patch.dict(agent_server.STORE.sessions, {
+            self.session_id: {
+                "id": self.session_id,
+                "backend": agent_server.BACKEND_CURSOR,
+                "cursor_session_id": "parent-2",
+                "cursor_subagent_aliases": {"agent-orig": "agent-copy"},
+            },
+        }, clear=True):
+            by_name = self.states()
+
+        self.assertEqual(by_name["Scan server"]["subagent_provider_ref"], "agent-copy")
+        self.assertEqual(by_name["Continue 1"]["subagent_provider_ref"], "agent-copy")
+        self.assertEqual(by_name["Continue after edit"]["subagent_provider_ref"], "agent-copy")
+        self.assertEqual(by_name["Scan server"]["subagent_run_index"], 0)
+        self.assertEqual(by_name["Continue 1"]["subagent_run_index"], 1)
+        self.assertEqual(by_name["Continue after edit"]["subagent_run_index"], 2)
+        self.assertIn("Read: orig.py", [e["text"] for e in by_name["Scan server"]["subagent_log"]])
+        self.assertIn("Read: part2.py", [e["text"] for e in by_name["Continue 1"]["subagent_log"]])
+        self.assertIn("Read: part3.py", [e["text"] for e in by_name["Continue after edit"]["subagent_log"]])
+        self.assertEqual(by_name["Continue after edit"]["subagent_summary"], "All three parts finished.")
 
 
 if __name__ == "__main__":
