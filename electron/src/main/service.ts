@@ -236,6 +236,13 @@ const CLI_UPDATE_RUNNING = 'A CLI update is already running on this server.'
 /** How long Update & redeploy all keeps asking a server that answers so: the server stops a CLI itself after 10 minutes. */
 const CLI_UPDATE_RUNNING_WAIT_MS = 11 * 60_000
 const CLI_UPDATE_RUNNING_RETRY_MS = 5_000
+/**
+ * How long a hub that does not answer is asked again: for a job's poll, and for the question which job it runs.
+ * A hub that restarts for its Update & redeploy all goes on with the job when it is ready within 300 s of the
+ * request (UPDATE_ALL_READY_SECONDS in server/remote_servers.py). This window begins with the first request that
+ * got no answer, at the earliest 5 s after that request, so it covers every job the hub goes on with.
+ */
+const HUB_NO_ANSWER_MS = 300_000
 const INITIAL_SEMANTIC_ITEM_LIMIT = 48
 const DELTA_EVENT_LIMIT = 480
 const HISTORY_PAGE_SEMANTIC_ITEM_LIMIT = 120
@@ -1831,14 +1838,12 @@ export class AppService {
       } catch (error) {
         // A poll without an answer is not the job's end. A hub with `update_all_hub_first` restarts in the middle of
         // its Update & redeploy all, about 5 s after the request, and its new process goes on with the job under
-        // this id; and any single request can be lost. The poll is repeated for two minutes, in every phase.
-        // Only the hub's 404 ends the follow at once: that hub does not have the job. The two minutes end when a
-        // poll sent after them gets no answer either, so a Mac that slept through them asks once more.
+        // this id; and any single request can be lost. The poll is repeated for HUB_NO_ANSWER_MS, in every phase.
+        // Only the hub's 404 ends the follow at once: that hub does not have the job. The window ends when a poll
+        // sent after it gets no answer either, so a Mac that slept through it asks once more.
         if (error instanceof ServerError && error.status === 404) throw error
-        unansweredUntil ||= sent + 120_000
-        if (sent > unansweredUntil) {
-          throw new Error(`The hub has not answered for 2 minutes (${errorText(error)}). Its job may still be running: open the server list again to follow it.`)
-        }
+        unansweredUntil ||= sent + HUB_NO_ANSWER_MS
+        if (sent > unansweredUntil) throw new Error(t('hub.jobNoAnswer', { minutes: HUB_NO_ANSWER_MS / 60_000, error: errorText(error) }))
         await new Promise(resolve => setTimeout(resolve, 1_000))
         continue
       }
@@ -2068,10 +2073,10 @@ export class AppService {
       const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
       try {
         // A hub that does not answer may be in the restart that begins its Update & redeploy all, and the job
-        // is there again when the hub is: the question is repeated for two minutes, by the rule of the job's
-        // polls (followHubJob). A hub that answers 404, or does not come back, has no job to follow.
+        // is there again when the hub is: the question is repeated for HUB_NO_ANSWER_MS, by the rule of the
+        // job's polls (followHubJob). A hub that answers 404, or does not come back, has no job to follow.
         let jobId: string | null | undefined
-        const askUntil = Date.now() + 120_000
+        const askUntil = Date.now() + HUB_NO_ANSWER_MS
         for (;;) {
           try {
             jobId = (await client.listRemoteServers()).running_job_id
@@ -2132,11 +2137,9 @@ export class AppService {
       const probe = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
       try {
         // Another device's deploy or update may have every remote in the middle of its install. The hub knows;
-        // the flags above do not, and this Mac's launchctl does not ask the hub. The sentence is the hub's own
-        // for a restart asked of it. A hub that does not answer runs no job.
-        if (await probe.listRemoteServers().then(list => list.running_job_id, () => null)) {
-          throw new Error('A remote deployment is running; restart the hub after it finishes.')
-        }
+        // the flags above do not, and this Mac's launchctl does not ask the hub. The sentence says what the hub
+        // answers to a restart asked of it. A hub that does not answer runs no job.
+        if (await probe.listRemoteServers().then(list => list.running_job_id, () => null)) throw new Error(t('hub.restartJobRunning'))
         if (!force) {
           const running = await probe.health().then(health => health.active?.length ?? 0, () => null)
           if (running !== 0) return { restarted: false, running }

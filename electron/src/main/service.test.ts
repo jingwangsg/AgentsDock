@@ -11016,7 +11016,7 @@ describe('server profile lifecycle', () => {
 
   })
 
-  it('gives up on a hub that has not answered for two minutes only with a poll that was sent after them', async () => {
+  it('gives up on a hub that has not answered for five minutes only with a poll that was sent after them', async () => {
     const installing = { phase: 'install', message: 'r1: Installing', server: 'r1', label: 'r1' }
     const running = () => ({ job_id: 'job-7', phase: 'install', done: false, error: null, server: null, log: [installing], results: {} })
     const hub = Object.assign(fakeClient({
@@ -11025,9 +11025,10 @@ describe('server profile lifecycle', () => {
     const { service, settings } = createProfileService({ 'http://a.test:7850': [fakeClient(), fakeClient()], [DEFAULT_SERVER_URL]: Array(8).fill(hub) })
     settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
 
-    // Nothing answers any more. The clock jumps while the first unanswered poll is out (a Mac that slept): the
-    // next poll is still sent, and the follow gives up when that one gets no answer either. It says that the job
-    // may still be running.
+    // Nothing answers any more. Five minutes: the hub goes on with its job when it is ready within 300 s of the
+    // request, so a follow that waits as long gives up on no job that still runs on. The clock jumps while the
+    // first unanswered poll is out (a Mac that slept): the next poll is still sent, and the follow gives up when
+    // that one gets no answer either. It says that the job may still be running.
     const clock = vi.spyOn(Date, 'now')
     try {
       let now = 1_000_000
@@ -11035,12 +11036,13 @@ describe('server profile lifecycle', () => {
       const refusedAt: number[] = []
       hub.remoteDeployStatus.mockImplementationOnce(async () => running()).mockImplementation(async () => {
         refusedAt.push(now)
-        if (refusedAt.length === 1) now += 500_000
+        // 299 s without an answer are not yet the end; then the clock passes the window.
+        now += refusedAt.length === 1 ? 299_000 : 2_000
         throw new Error('connect ECONNREFUSED 127.0.0.1:7850')
       })
       await expect(service.updateAndRedeployAll(true, () => undefined)).rejects.toThrow(
-        'The hub has not answered for 2 minutes (connect ECONNREFUSED 127.0.0.1:7850). Its job may still be running: open the server list again to follow it.')
-      expect(refusedAt).toHaveLength(2)
+        'The hub has not answered for 5 minutes (connect ECONNREFUSED 127.0.0.1:7850). Its job may still be running: open the server list again to follow it.')
+      expect(refusedAt).toHaveLength(3)
     } finally {
       clock.mockRestore()
     }

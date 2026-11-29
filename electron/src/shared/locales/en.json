@@ -84,6 +84,8 @@
   "hub.restartTitle": "Restart: restart the hub so it runs the server code on its Mac",
   "hub.restarted": "Restarted.",
   "hub.restartAnyway": "Restart anyway",
+  "hub.restartJobRunning": "A remote deployment is running; restart the hub after it finishes.",
+  "hub.jobNoAnswer": "The hub has not answered for {minutes} minutes ({error}). Its job may still be running: open the server list again to follow it.",
   "hub.pairing.title": "Pair a phone",
   "hub.pairing.unavailable": "No reachable address found",
   "hub.pairing.copyToken": "Copy token",
