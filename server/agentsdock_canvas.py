@@ -12,7 +12,6 @@ Also usable as a CLI for agents:  agentsdock_canvas.py check <file.canvas.tsx>
 from __future__ import annotations
 
 import asyncio
-import functools
 import gzip
 import hashlib
 import json
@@ -38,6 +37,7 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # A Canvas embeds its data: a 2.3 MiB research report compiled in 2 s to 6.6 MiB of JavaScript.
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 SOURCE_TOO_LARGE = f"Canvas source is larger than {MAX_SOURCE_BYTES // (1024 * 1024)} MiB"
+RUNTIME_CHANGED = "The Canvas runtime on the server changed while this Canvas was compiled. Reload the Canvas."
 MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_COMMENTS_BYTES = 4 * 1024 * 1024
 MAX_COMMENT_CHARS = 8_000
@@ -56,23 +56,38 @@ AGENT_FILES = ("AUTHORING.md", "sdk.d.ts")
 
 # ---------------------------------------------------------------- runtime
 
-@functools.lru_cache(maxsize=1)
+# (mtime and size of each runtime file, their digest): see runtime_version().
+_runtime_digest: tuple[tuple[tuple[int, int], ...], str] | None = None
+
+
 def runtime_version() -> str | None:
     """sha256 over RUNTIME_FILES (each name, then its bytes, in that order).
 
     Clients cache shell.html and vendor.js per version and the build cache is
     keyed on it, so a change to any runtime file must change the version; a
-    digest does that without a hand-maintained file. Cached for the process:
-    the files change only with a redeploy, which restarts the server.
+    digest does that without a hand-maintained file. The digest is kept only
+    while every file's mtime and size are unchanged, not for the process: the
+    served assets, a chat's copies of the guide and the compiler read these
+    files at each use, and they can change under a running server (the hub
+    runs from a checkout that a merge rewrites). With a digest kept for the
+    process, a Canvas compiled against the new files carried the old version,
+    and a client rendered it with the vendor.js it had stored under that one.
     """
-    digest = hashlib.sha256()
+    global _runtime_digest
     try:
-        for name in RUNTIME_FILES:
-            digest.update(name.encode("utf-8"))
-            digest.update((RUNTIME_DIR / name).read_bytes())
+        stats = [(RUNTIME_DIR / name).stat() for name in RUNTIME_FILES]
+        stamp = tuple((stat.st_mtime_ns, stat.st_size) for stat in stats)
+        # One read of the global: builds run on worker threads beside the event loop's health answers.
+        kept = _runtime_digest
+        if kept is None or kept[0] != stamp:
+            digest = hashlib.sha256()
+            for name in RUNTIME_FILES:
+                digest.update(name.encode("utf-8"))
+                digest.update((RUNTIME_DIR / name).read_bytes())
+            kept = _runtime_digest = (stamp, digest.hexdigest())
     except OSError:
         return None
-    return digest.hexdigest()
+    return kept[1]
 
 
 def runtime_asset_bytes(asset: str) -> bytes:
@@ -528,6 +543,10 @@ def build(path: Path) -> dict[str, Any]:
         cached = None
     if not (isinstance(cached, dict) and cached.get("source_sha256") == digest and cached.get("runtime_version") == version):
         javascript, diagnostics, ran = compile_source(source)
+        # load-bearing: the runtime files can change while the compiler runs (see runtime_version). That
+        # compile matches neither version; cached, it would be served if the files returned to the earlier one.
+        if runtime_version() != version:
+            javascript, diagnostics, ran = "", RUNTIME_CHANGED, False
         cached = {
             "source_sha256": digest,
             "runtime_version": version,

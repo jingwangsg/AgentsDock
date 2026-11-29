@@ -293,18 +293,73 @@ class CanvasTests(unittest.TestCase):
         assert completed.stdout.startswith("OK:")
 
 
-    def test_runtime_version_follows_the_runtime_files(self) -> None:
+    def runtime_copy(self) -> Path:
+        """The runtime files in a directory a test can change, as a merge changes the checkout a server runs from."""
+        runtime = self.tmp_path / "runtime"
+        libraries = ("esbuild", "typescript", "types")
+        shutil.copytree(canvas.RUNTIME_DIR, runtime, ignore=shutil.ignore_patterns(*libraries))
+        for name in libraries:
+            (runtime / name).symlink_to(canvas.RUNTIME_DIR / name)
+        return runtime
+
+    def test_runtime_version_follows_the_runtime_files_in_a_running_process(self) -> None:
         version = canvas.runtime_version()
         assert version and len(version) == 64
-        runtime = self.tmp_path / "runtime"
-        shutil.copytree(canvas.RUNTIME_DIR, runtime, ignore=shutil.ignore_patterns("esbuild", "typescript", "types"))
+        runtime = self.runtime_copy()
         with patch.object(canvas, "RUNTIME_DIR", runtime):
-            canvas.runtime_version.cache_clear()
             assert canvas.runtime_version() == version
-            (runtime / "markdown.js").write_bytes(b"// changed\n")
-            canvas.runtime_version.cache_clear()
-            assert canvas.runtime_version() != version
-        canvas.runtime_version.cache_clear()
+            # Health and the canvases list ask on every request: unchanged files are not read again.
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("a runtime file was read again")):
+                assert canvas.runtime_version() == version
+                assert canvas.capability(self.tmp_path)["runtime_version"] == version
+            later = (runtime / "markdown.js").read_bytes() + b"// a later runtime\n"
+            (runtime / "markdown.js").write_bytes(later)
+            changed = canvas.runtime_version()
+            assert changed and changed != version
+            # What clients are told and what they are served belong to the same files.
+            assert canvas.capability(self.tmp_path)["runtime_version"] == changed
+            assert canvas.runtime_asset_bytes("vendor.js").endswith(later)
+        assert canvas.runtime_version() == version
+
+    @needs_node
+    def test_a_canvas_compiled_after_the_runtime_changed_carries_the_new_version(self) -> None:
+        # The hub ran from a checkout into which a new SDK export was merged. Without a restart it compiled a
+        # Canvas against the new declarations under the earlier version, for which clients held the earlier vendor.js.
+        runtime = self.runtime_copy()
+        path = self.tmp_path / "later.canvas.tsx"
+        path.write_text("import { Text, later } from '@zed/canvas';\nexport default function Report() { return <Text>{later()}</Text>; }\n")
+        with patch.object(canvas, "RUNTIME_DIR", runtime):
+            before = canvas.build(path)
+            assert "later" in before["diagnostics"], before["diagnostics"]
+            (runtime / "sdk.d.ts").write_text((runtime / "sdk.d.ts").read_text(encoding="utf-8") + "export function later(): string;\n", encoding="utf-8")
+            modules = json.loads((runtime / "modules.json").read_text(encoding="utf-8"))
+            modules["@zed/canvas"].append("later")
+            (runtime / "modules.json").write_text(json.dumps(modules), encoding="utf-8")
+            after = canvas.build(path)
+            # Not the result stored for the earlier runtime, and not its version.
+            assert after["diagnostics"] is None, after["diagnostics"]
+            assert after["runtime_version"] == canvas.runtime_version() != before["runtime_version"]
+            assert json.loads(canvas.build_cache_path(path).read_text())["runtime_version"] == after["runtime_version"]
+
+    def test_a_compile_during_which_the_runtime_changed_is_not_cached(self) -> None:
+        runtime = self.runtime_copy()
+        path = self.tmp_path / "demo.canvas.tsx"
+        path.write_text(VALID_SOURCE)
+
+        def compiled_while_a_file_is_replaced(_source: str) -> tuple[str, str | None, bool]:
+            (runtime / "markdown.js").write_bytes(b"// replaced during the compile\n")
+            return "compiled", None, True
+
+        with patch.object(canvas, "RUNTIME_DIR", runtime):
+            with patch.object(canvas, "compile_source", compiled_while_a_file_is_replaced):
+                straddled = canvas.build(path)
+            # Neither the earlier nor the later runtime produced this bundle.
+            assert straddled["javascript"] == "" and straddled["diagnostics"] == canvas.RUNTIME_CHANGED
+            assert not canvas.build_cache_path(path).exists()
+            with patch.object(canvas, "compile_source", lambda _source: ("compiled", None, True)):
+                settled = canvas.build(path)
+            assert settled["javascript"] == "compiled" and settled["runtime_version"] == canvas.runtime_version()
+            assert json.loads(canvas.build_cache_path(path).read_text())["runtime_version"] == settled["runtime_version"]
 
     @needs_node
     def test_canvas_importing_markdown_compiles_and_the_served_vendor_js_installs_it(self) -> None:
