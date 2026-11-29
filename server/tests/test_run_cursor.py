@@ -2708,8 +2708,67 @@ print({last!r}, flush=True)
         self.assertEqual(prog["completed_steps"], ["Shell: Check schema"])
         self.assertEqual(prog["interrupted_steps"], ["Shell: Run the migration"])
 
+        # Real Cursor CLI 2026.11.22 format: on resume, the CLI synthesizes an interrupted error tool-result
+        # in ROOT_ENTRIES for the cut-off Shell call (and on Stop SIGTERM writes failure.exitCode == -1).
+        # Ordinary non-zero exits (exitCode == 1) and non-interruption errors must still count as completed.
+        b_call_err = bytes([0x21]) * 32
+        b_res_err = bytes([0x22]) * 32
+        b_call_cut = bytes([0x23]) * 32
+        b_res_cut_synth = bytes([0x24]) * 32
+        b_res_cut_sig = bytes([0x25]) * 32
+        root_synth = (
+            b"\x0a\x20" + b_user
+            + b"\x0a\x20" + b_call1 + b"\x0a\x20" + b_res1
+            + b"\x0a\x20" + b_call_err + b"\x0a\x20" + b_res_err
+            + b"\x0a\x20" + b_call_cut + b"\x0a\x20" + b_res_cut_synth
+        )
+        root_sig = (
+            b"\x0a\x20" + b_user
+            + b"\x0a\x20" + b_call1 + b"\x0a\x20" + b_res1
+            + b"\x0a\x20" + b_call_cut + b"\x0a\x20" + b_res_cut_sig
+        )
+        with sqlite3.connect(bucket / "agent-s4" / "store.db") as db:
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_call_err.hex(), json.dumps({"role": "assistant", "content": [{"type": "tool-call", "toolCallId": "tc-err", "toolName": "Shell", "args": {"description": "Run tests"}}]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_res_err.hex(), json.dumps({
+                    "role": "tool",
+                    "content": [{"type": "tool-result", "toolCallId": "tc-err", "toolName": "Shell", "result": "Exit code: 1\n\ntest_interrupted failed"}],
+                    "providerOptions": {"cursor": {"highLevelToolCallResult": {"output": {"failure": {"exitCode": 1}}, "isError": False}}},
+                }).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_call_cut.hex(), json.dumps({"role": "assistant", "content": [{"type": "tool-call", "toolCallId": "tc-cut", "toolName": "Shell", "args": {"description": "Run the migration"}}]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_res_cut_synth.hex(), json.dumps({
+                    "role": "tool",
+                    "content": [{"type": "tool-result", "toolCallId": "tc-cut", "toolName": "Shell", "result": "Error: Shell command was interrupted before it completed. It may still be running."}],
+                    "providerOptions": {"cursor": {"highLevelToolCallResult": {"output": ["Error: Shell command was interrupted before it completed. It may still be running."], "isError": True, "rawErrorMessages": ["Error: Shell command was interrupted before it completed. It may still be running."]}}},
+                }).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_res_cut_sig.hex(), json.dumps({
+                    "role": "tool",
+                    "content": [{"type": "tool-result", "toolCallId": "tc-cut", "toolName": "Shell", "result": "Exit code: -1\n\nCommand output:\n\n```\n\n```"}],
+                    "providerOptions": {"cursor": {"highLevelToolCallResult": {"output": {"failure": {"exitCode": -1}}, "isError": False}}},
+                }).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES ('root-s4', ?)", (root_synth,))
+        prog_synth = agent_server.cursor_history.subagent_progress_summary("agent-s4", self.cwd)
+        self.assertEqual(prog_synth["completed_steps"], ["Shell: Check schema", "Shell: Run tests"])
+        self.assertEqual(prog_synth["interrupted_steps"], ["Shell: Run the migration"])
+
+        with sqlite3.connect(bucket / "agent-s4" / "store.db") as db:
+            db.execute("INSERT OR REPLACE INTO blobs VALUES ('root-s4', ?)", (root_sig,))
+        prog_sig = agent_server.cursor_history.subagent_progress_summary("agent-s4", self.cwd)
+        self.assertEqual(prog_sig["completed_steps"], ["Shell: Check schema"])
+        self.assertEqual(prog_sig["interrupted_steps"], ["Shell: Run the migration"])
+
         # Synthetic fallback (no message blobs in store.db, only protobuf field 4 + .jsonl ending in cut-off step):
         with sqlite3.connect(bucket / "agent-s4" / "store.db") as db:
+            db.execute("INSERT OR REPLACE INTO blobs VALUES ('root-s4', ?)", (root_data,))
             db.execute("DELETE FROM blobs WHERE id != 'root-s4'")
         prog_fallback = agent_server.cursor_history.subagent_progress_summary("agent-s4", self.cwd)
         self.assertEqual(prog_fallback["completed_steps"], ["Shell: Check schema"])

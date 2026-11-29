@@ -332,6 +332,64 @@ def _bound_completed_steps(steps: list[str]) -> list[str]:
     return deduped
 
 
+_INTERRUPTED_TOOL_RESULT_RE = re.compile(
+    r"(?:"
+    r"was\s+interrupted"
+    r"|interrupted\s+before\s+it\s+completed"
+    r"|command\s+interrupted"
+    r"|(?:tool\s+call|execution|operation|request|run)\s+(?:was\s+)?(?:interrupted|aborted|cancell?ed)"
+    r"|^error:\s*(?:interrupted|aborted|cancell?ed)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> bool:
+    """Return True when a ``tool-result`` blob records a Stop/resume interruption, not completion.
+
+    Verified with Cursor CLI 2026.11.22: when Stop kills an in-flight Shell tool call, the store
+    records ``failure.exitCode == -1`` (``Exit code: -1``), and resuming the sub-agent synthesizes
+    an error ``tool-result`` (``highLevelToolCallResult.isError == True`` with
+    ``"Error: Shell command was interrupted before it completed. It may still be running."``).
+    Ordinary non-zero exits (e.g. ``exitCode == 1``) or non-interruption errors stay completed.
+    """
+    provider_opts = msg.get("providerOptions")
+    cursor_opts = provider_opts.get("cursor") if isinstance(provider_opts, dict) else None
+    high_level = cursor_opts.get("highLevelToolCallResult") if isinstance(cursor_opts, dict) else None
+    is_error = bool(
+        block.get("isError") is True
+        or block.get("is_error") is True
+        or (isinstance(high_level, dict) and high_level.get("isError") is True)
+    )
+    texts: list[str] = []
+    if isinstance(high_level, dict):
+        hl_output = high_level.get("output")
+        if isinstance(hl_output, dict):
+            failure = hl_output.get("failure")
+            if isinstance(failure, dict) and failure.get("exitCode") == -1:
+                return True
+        elif isinstance(hl_output, list):
+            texts.extend(item for item in hl_output if isinstance(item, str))
+        raw_errors = high_level.get("rawErrorMessages")
+        if isinstance(raw_errors, list):
+            texts.extend(item for item in raw_errors if isinstance(item, str))
+    for field in ("result", "content"):
+        value = block.get(field)
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, list):
+            for entry in value:
+                if isinstance(entry, dict) and isinstance(entry.get("text"), str):
+                    texts.append(entry["text"])
+    for text in texts:
+        stripped = text.strip()
+        if stripped == "Exit code: -1" or stripped.startswith("Exit code: -1\n"):
+            return True
+    if is_error and any(_INTERRUPTED_TOOL_RESULT_RE.search(text) for text in texts):
+        return True
+    return False
+
+
 def _steps_from_root_blob(
     connection: sqlite3.Connection,
     root_data: bytes,
@@ -339,12 +397,13 @@ def _steps_from_root_blob(
     *,
     target_run_index: int | None = None,
 ) -> tuple[bool, list[str], list[str]]:
-    """Read verified completed (tool-call + tool-result) and in-flight steps from a sub-agent root blob.
+    """Read verified completed (tool-call + non-interrupted tool-result) and in-flight steps.
 
     Returns ``(has_message_blobs, completed_steps, interrupted_steps)``. When ``has_message_blobs`` is
-    True, ``completed_steps`` contains only tool calls that actually have a matching ``tool-result``
-    blob in ``ROOT_ENTRIES`` (so a step cut off by Stop and later flushed to ``.jsonl`` on resume is
-    never misreported as completed after rewind).
+    True, ``completed_steps`` contains only tool calls that have a matching non-interrupted
+    ``tool-result`` blob in ``ROOT_ENTRIES`` (so a step cut off by Stop—whether left without a
+    result, marked ``exitCode: -1``, or given Cursor CLI's synthetic interrupted-error result on
+    resume before rewind—is reported under ``interrupted_steps``, never ``completed_steps``).
     """
     entries_end = ROOT_ENTRIES.match(root_data).end()
     if entries_end == 0:
@@ -369,7 +428,7 @@ def _steps_from_root_blob(
     run_index = -1
     last_prompt: str | None = None
     run_calls: list[tuple[str, str]] = []
-    completed_call_ids: set[str] = set()
+    call_outcomes: dict[str, str] = {}
 
     for msg in messages:
         role = msg.get("role")
@@ -384,7 +443,7 @@ def _steps_from_root_blob(
                     run_index += 1
                     if target_run_index is None:
                         run_calls = []
-                        completed_call_ids = set()
+                        call_outcomes = {}
                     elif run_index > target_run_index:
                         break
                 continue
@@ -411,8 +470,11 @@ def _steps_from_root_blob(
                 if block.get("type") in {"tool-result", "tool_result"}:
                     call_id = str(block.get("toolCallId") or block.get("tool_use_id") or "").strip()
                     if call_id:
-                        completed_call_ids.add(call_id)
+                        call_outcomes[call_id] = (
+                            "interrupted" if _is_interrupted_tool_result(msg, block) else "completed"
+                        )
 
+    completed_call_ids = {cid for cid, outcome in call_outcomes.items() if outcome == "completed"}
     completed_raw: list[str] = []
     interrupted_steps: list[str] = []
     for call_id, step in run_calls:
