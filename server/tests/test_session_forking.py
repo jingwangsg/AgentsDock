@@ -762,6 +762,7 @@ class ForkSessionFallbackTests(unittest.IsolatedAsyncioTestCase):
                 "opencode_permission_mode",
                 "provider_jobs_access",
                 "archived",
+                "handover_and_archive",
             }),
         )
 
