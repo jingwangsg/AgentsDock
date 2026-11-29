@@ -237,16 +237,24 @@ private fun readConnectRequest(input: DataInputStream, output: OutputStream): Co
       // SOCKS4a: an address of 0.0.0.x (x > 0) means the host name follows.
       val named = address[0] == 0.toByte() && address[1] == 0.toByte() && address[2] == 0.toByte() && address[3] != 0.toByte()
       val host = if (named) {
-        readNulTerminated(input).also { if (it.isEmpty()) return null }
+        readNulTerminated(input)
       } else {
         InetAddress.getByAddress(address).hostAddress!!
       }
-      return if (command == 1) ConnectRequest(4, host, port) else null
+      if (command != 1) return null
+      if (host.isEmpty()) {
+        // SOCKS4a failure 0x5B: request rejected or failed.
+        output.write(byteArrayOf(0, 0x5B, 0, 0, 0, 0, 0, 0))
+        output.flush()
+        return null
+      }
+      return ConnectRequest(4, host, port)
     }
     5 -> {
       val methods = ByteArray(input.readUnsignedByte()).also(input::readFully)
       if (0.toByte() !in methods) {
         output.write(byteArrayOf(5, 0xFF.toByte()))
+        output.flush()
         return null
       }
       output.write(byteArrayOf(5, 0))
@@ -258,14 +266,20 @@ private fun readConnectRequest(input: DataInputStream, output: OutputStream): Co
         1 -> InetAddress.getByAddress(ByteArray(4).also(input::readFully)).hostAddress!!
         3 -> {
           val length = input.readUnsignedByte()
-          if (length == 0) return null
           String(ByteArray(length).also(input::readFully), Charsets.US_ASCII)
         }
         4 -> InetAddress.getByAddress(ByteArray(16).also(input::readFully)).hostAddress!!
         else -> return null
       }
       val port = input.readUnsignedShort()
-      return if (command == 1) ConnectRequest(5, host, port) else null
+      if (command != 1) return null
+      if (host.isEmpty()) {
+        // SOCKS5 failure 0x01: general SOCKS server failure (empty domain name).
+        output.write(byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        output.flush()
+        return null
+      }
+      return ConnectRequest(5, host, port)
     }
     else -> return null
   }

@@ -314,8 +314,21 @@ func readConnectRequest(_ client: NWConnection, _ done: @escaping (ConnectReques
         case 1: read(4) { finish(IPv4Address(Data($0))!.debugDescription) }
         case 3:
           read(1) { length in
-            guard length[0] > 0 else { done(nil); return }
-            read(Int(length[0])) { finish(String(decoding: $0, as: UTF8.self)) }
+            read(Int(length[0])) { domain in
+              read(2) { port in
+                guard !domain.isEmpty else {
+                  // SOCKS5 failure 0x01: general SOCKS server failure (empty domain name).
+                  client.send(
+                    content: Data([5, 1, 0, 1, 0, 0, 0, 0, 0, 0]),
+                    contentContext: .finalMessage,
+                    isComplete: true,
+                    completion: .contentProcessed { _ in done(nil) }
+                  )
+                  return
+                }
+                done(ConnectRequest(host: String(decoding: domain, as: UTF8.self), port: UInt16(port[0]) << 8 | UInt16(port[1])))
+              }
+            }
           }
         case 4: read(16) { finish(IPv6Address(Data($0))!.debugDescription) }
         default: done(nil)

@@ -104,7 +104,7 @@ class LoopbackSocksProxyTest {
     }
   }
 
-  @Test fun emptySocks5DomainAndSocks4aHostCloseWithoutTunnel() {
+  @Test fun emptySocks5DomainAndSocks4aHostReplyFailureAndCloseWithoutTunnel() {
     proxy.route = TunnelRoute("browser_test", server.url("/api/sessions/browser_test/ports/").toString(), "token", allHosts = true)
     val port = proxy.start()
 
@@ -114,6 +114,8 @@ class LoopbackSocksProxyTest {
       assertEquals(listOf<Byte>(5, 0), ByteArray(2).also(input::readFully).toList())
       // SOCKS5 CONNECT with domain address type (3) and zero-length host.
       page.getOutputStream().write(byteArrayOf(5, 1, 0, 3, 0, 0, 80))
+      val reply = ByteArray(10).also(input::readFully)
+      assertEquals(listOf<Byte>(5, 1, 0, 1, 0, 0, 0, 0, 0, 0), reply.toList())
       assertEquals(-1, input.read())
     }
 
@@ -121,6 +123,8 @@ class LoopbackSocksProxyTest {
       val input = DataInputStream(page.getInputStream())
       // SOCKS4a CONNECT (0.0.0.1) with empty userid and empty host name.
       page.getOutputStream().write(byteArrayOf(4, 1, 0, 80, 0, 0, 0, 1, 0, 0))
+      val reply = ByteArray(8).also(input::readFully)
+      assertEquals(listOf<Byte>(0, 0x5B, 0, 0, 0, 0, 0, 0), reply.toList())
       assertEquals(-1, input.read())
     }
 
