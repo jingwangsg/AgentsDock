@@ -35,7 +35,8 @@ test('streamed subagent_state feeds the slice, never the timeline, and a rewind 
 
 test('the snapshot is fetched on open and turn end, and polled every 5 s while a child of the open chat runs', () => {
   assert.match(store, /const SUBAGENT_POLL_MS = 5_000/)
-  assert.match(store, /void get\(\)\.refreshFiles\(sessionId\)\n\s*void get\(\)\.refreshSubagents\(sessionId\)/)
+  assert.match(store, /scope\.client\.subagents\(sessionId\)\.catch\(\(\) => null\)/)
+  assert.match(store, /void get\(\)\.refreshFiles\(sessionId\)\n\s*if \(!subagentsPromise\) void get\(\)\.refreshSubagents\(sessionId\)/)
   assert.match(store, /subagentsFromEvents\(\[\.\.\.openChatEventsWhileActive\(state\) \?\? \[\], \.\.\.states\], [^)]*\)\.some\(isSubagentActive\)/)
   assert.match(store, /const wanted = sessionId && state\.connected && liveChild \? sessionId : null/)
   assert.match(store, /if \(sessionId && !wanted && \(turnEnded \|\| wasPolling\)\) void state\.refreshSubagents\(sessionId\)/)

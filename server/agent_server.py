@@ -18623,6 +18623,7 @@ async def enqueue_turn(
                 )
             ],
             "created_at": now_iso(),
+            **({"_cursor_goal_control": True} if cursor_goal_pending is not None else {}),
             # Managed replacement may preserve queued turns only after their
             # durable event exists.
             "_durable": False,
@@ -18727,6 +18728,7 @@ async def enqueue_turn(
                     reciprocal_route_grant,
                     route_grant_mutation,
                 ),
+                **({"cursor_goal_control": True} if cursor_goal_pending is not None else {}),
             })
             queue_event_committed = True
             # The fsynced turn_queued event is the authoritative ownership
@@ -18927,7 +18929,6 @@ async def enqueue_turn(
             raise
         item["_durable"] = True
         if cursor_goal_pending is not None:
-            item["_cursor_goal_control"] = True
             CURSOR_GOAL_PENDING[session_id] = {
                 **cursor_goal_pending,
                 "queued_id": queued_id,
@@ -25771,6 +25772,7 @@ async def _run_queued_turn_now_once(
             ),
             "remaining": remaining,
             "superseded_queued_ids": [],
+            **({"cursor_goal_control": True} if prepared.get("_cursor_goal_control") else {}),
         })
         promotion_committed = True
         prepared.pop("_update_transitioning", None)
@@ -26863,6 +26865,7 @@ def queued_turn_from_event(event: dict[str, Any], sess: dict[str, Any], position
         "replays_interrupted_message": bool(event.get("replays_interrupted_message")),
         "steering_lineage": steering_lineage,
         "client_capabilities": client_capabilities,
+        **({"_cursor_goal_control": True} if event.get("cursor_goal_control") else {}),
         **({"_migrated_digest_capabilities": True} if migrated_digest_capabilities else {}),
         "provider_cross_chat_route_snapshot": route_snapshot,
         "provider_team_mail_route_snapshot": team_mail_grants.snapshot(event.get("provider_team_mail_route_snapshot")),
@@ -27051,6 +27054,8 @@ def scan_queued_turns_from_events(
                     pending[queued_id]["steer_interrupted_run_id"] = event.get("interrupted_run_id")
                 elif event_type == "turn_queue_run_now":
                     pending[queued_id].pop("steer_interrupted_run_id", None)
+                if event.get("cursor_goal_control"):
+                    pending[queued_id]["_cursor_goal_control"] = True
                 if event.get("replays_interrupted_message") is not None:
                     pending[queued_id]["replays_interrupted_message"] = bool(event.get("replays_interrupted_message"))
                 if event.get("steering_lineage") is not None:
@@ -79754,7 +79759,7 @@ async def _start_turn_locked(
             "digest_detail": req.digest_detail,
             "source_session_id": req.source_session_id,
             "target_session_id": req.target_session_id,
-            "steer_interrupted_run_id": req.steer_interrupted_run_id,
+            "steer_interrupted_run_id": server_steer_interrupted_run_id,
             "cross_chat_envelope_id": req.cross_chat_envelope_id,
             "cross_chat_exchange_id": req.cross_chat_exchange_id,
             "cross_chat_exchange_leg_id": req.cross_chat_exchange_leg_id,

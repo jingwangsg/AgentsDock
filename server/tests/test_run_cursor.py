@@ -2908,6 +2908,188 @@ print({last!r}, flush=True)
         self.assertIn("agent ID agent-crash", prompt)
         self.assertNotIn("The message above was sent with Send now", prompt)
 
+    async def test_scan_queued_turns_restores_cursor_goal_control_and_strips_stale_steer_id(self) -> None:
+        # Durable queue crash recovery must restore _cursor_goal_control from turn_queued /
+        # turn_queue_run_now (so CURSOR_GOAL_CLEAR_PROMPT never gets default-continue wording after
+        # a restart between turn_queue_run_now and _start_next_queued_turn_locked) and strip
+        # steer_interrupted_run_id on turn_queue_paused and idle turn_queue_run_now.
+        events_file = agent_server.events_path(self.session_id)
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        events_file.write_text(
+            "\n".join(json.dumps(ev) for ev in [
+                {
+                    "seq": 1,
+                    "type": "turn_queued",
+                    "queued_id": "q-goal-clear",
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "prompt": agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    "request_prompt": agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    "cursor_goal_control": True,
+                    "position": 1,
+                },
+                {
+                    "seq": 2,
+                    "type": "turn_queue_run_now",
+                    "queued_id": "q-goal-clear",
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "prompt": agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    "request_prompt": agent_server.CURSOR_GOAL_CLEAR_PROMPT,
+                    "interrupted_run_id": "run-cut-off",
+                    "cursor_goal_control": True,
+                },
+                {
+                    "seq": 3,
+                    "type": "turn_queued",
+                    "queued_id": "q-paused",
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "prompt": "Later follow-up",
+                    "request_prompt": "Later follow-up",
+                    "position": 2,
+                },
+                {
+                    "seq": 4,
+                    "type": "turn_queue_run_now",
+                    "queued_id": "q-paused",
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "prompt": "Later follow-up",
+                    "request_prompt": "Later follow-up",
+                    "interrupted_run_id": "run-cut-off",
+                },
+                {
+                    "seq": 5,
+                    "type": "turn_queue_paused",
+                    "queued_ids": ["q-paused"],
+                },
+                {
+                    "seq": 6,
+                    "type": "turn_queued",
+                    "queued_id": "q-idle",
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "prompt": "Run when idle",
+                    "request_prompt": "Run when idle",
+                    "position": 3,
+                },
+                {
+                    "seq": 7,
+                    "type": "turn_queue_run_now",
+                    "queued_id": "q-idle",
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "prompt": "Run when idle",
+                    "request_prompt": "Run when idle",
+                    "interrupted_run_id": "run-cut-off",
+                },
+                {
+                    "seq": 8,
+                    "type": "turn_queue_run_now",
+                    "queued_id": "q-idle",
+                    "backend": agent_server.BACKEND_CURSOR,
+                    "prompt": "Run when idle",
+                    "request_prompt": "Run when idle",
+                    "interrupted_run_id": None,
+                },
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        recovered = agent_server.scan_queued_turns_from_events([(self.session_id, dict(self.session))])
+        items = {item["queued_id"]: item for item in recovered.get(self.session_id, [])}
+        self.assertTrue(items["q-goal-clear"].get("_cursor_goal_control"))
+        self.assertEqual(items["q-goal-clear"].get("steer_interrupted_run_id"), "run-cut-off")
+        self.assertTrue(items["q-paused"].get("_paused_after_stop"))
+        self.assertNotIn("steer_interrupted_run_id", items["q-paused"])
+        self.assertNotIn("steer_interrupted_run_id", items["q-idle"])
+
+        # Also verify enqueue_turn persists cursor_goal_control on turn_queued, and launching the
+        # recovered goal-clear item with CURSOR_GOAL_PENDING empty keeps neutral wording.
+        script = self._retried_cli({"events": [_result_event()]})
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            session_id="cursor-sess-test",
+            cursor_interrupted_subagents=list(self.NOTED),
+            cursor_interrupted_subagents_run_id="run-cut-off",
+        )
+        agent_server.CURSOR_GOAL_PENDING.pop(self.session_id, None)
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
+        agent_server.QUEUED_TURNS[self.session_id] = deque([items["q-goal-clear"]])
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"):
+            await agent_server._start_next_queued_turn_locked(
+                self.session_id,
+                admission_backend=agent_server.BACKEND_CURSOR,
+            )
+            for _ in range(400):
+                events = self._read_events()
+                if (
+                    self.session_id not in agent_server.BUSY_SESSIONS
+                    and any(ev.get("type") == "turn_finished" for ev in events)
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                self.fail("recovered goal-clear turn did not finish")
+        prompt = self._cli_starts()[-1]["prompt"]
+        self.assertIn("An earlier turn of this conversation was interrupted", prompt)
+        self.assertNotIn("The message above was sent with Send now", prompt)
+
+        # Verify enqueue_turn with cursor_goal_pending writes cursor_goal_control to durable turn_queued.
+        agent_server.BUSY_SESSIONS.add(self.session_id)
+        try:
+            enqueued = await agent_server.enqueue_turn(
+                self.session_id,
+                agent_server.TurnRequest(prompt=agent_server.CURSOR_GOAL_CLEAR_PROMPT, backend=agent_server.BACKEND_CURSOR),
+                self.session,
+                cursor_goal_pending={"goal": None, "summary": None},
+            )
+            self.assertTrue(enqueued["event"].get("cursor_goal_control"))
+        finally:
+            agent_server.BUSY_SESSIONS.discard(self.session_id)
+            agent_server.QUEUED_TURNS.pop(self.session_id, None)
+            agent_server.CURSOR_GOAL_PENDING.pop(self.session_id, None)
+
+    async def test_direct_start_turn_locked_ignores_req_steer_interrupted_run_id_in_metadata_and_event(self) -> None:
+        # Even for internal callers passing req.steer_interrupted_run_id directly to _start_turn_locked,
+        # RUN_METADATA and turn_started must emit only server_steer_interrupted_run_id.
+        script = self._retried_cli({"events": [_result_event()]})
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            session_id="cursor-sess-test",
+            cursor_interrupted_subagents=list(self.NOTED),
+            cursor_interrupted_subagents_run_id="run-cut-off",
+        )
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"):
+            res = await agent_server._start_turn_locked(
+                self.session_id,
+                agent_server.TurnRequest(
+                    prompt="Direct internal turn.",
+                    backend=agent_server.BACKEND_CURSOR,
+                    steer_interrupted_run_id="run-cut-off",
+                ),
+            )
+            run_id = res["run_id"]
+            self.assertIsNone((agent_server.RUN_METADATA.get(run_id) or {}).get("steer_interrupted_run_id"))
+            for _ in range(400):
+                events = [ev for ev in self._read_events() if ev.get("run_id") == run_id]
+                if (
+                    self.session_id not in agent_server.BUSY_SESSIONS
+                    and any(ev.get("type") == "turn_finished" for ev in events)
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                self.fail("direct turn did not finish")
+        started_event = next(ev for ev in self._read_events() if ev.get("type") == "turn_started" and ev.get("run_id") == run_id)
+        self.assertIsNone(started_event.get("steer_interrupted_run_id"))
+        prompt = self._cli_starts()[-1]["prompt"]
+        self.assertIn("An earlier turn of this conversation was interrupted", prompt)
+        self.assertNotIn("The message above was sent with Send now", prompt)
+
     @staticmethod
     def _encode_varint(value: int) -> bytes:
         out = bytearray()

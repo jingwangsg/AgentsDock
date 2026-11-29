@@ -15,16 +15,28 @@ const fixture = {
     profileGeneration: 1,
     pins: [],
     snapshots: {},
+    historyWindow: null,
+    loadingSessionId: null,
+    loadingOlder: {},
+    syncSessionId: 'chat',
+    syncStatus: 'live',
+    syncError: null,
+    fontScale: 1,
     subagentsBySession: {},
     subagentSnapshotMetaBySession: {},
     selectedSessionId: 'chat',
     sessions: [{ id: 'chat', title: 'Cursor', backend: 'cursor' }],
     loadRunTrace: async () => ({ events: [], has_more: false, next_after: null }),
+    loadOlder: async () => 0,
+    exitHistory() {},
+    retryConnection: async () => {},
   },
   setState(patch) {
     fixture.state = { ...fixture.state, ...patch }
     for (const listener of listeners) listener()
   },
+  flashListProps: null,
+  scrollToEndCalls: [],
 }
 globalThis.__timelineSubagentsFixture = fixture
 globalThis.__timelineSubagentsListeners = listeners
@@ -36,8 +48,20 @@ const mocks = {
     export const useColorScheme = () => 'dark';
     export const AccessibilityInfo = { announceForAccessibility() {} };
     export const Alert = { alert() {} };`,
-  '@shopify/flash-list': `import { useEffect, useState } from 'react'; export function useRecyclingState(initial, deps) { const [value, setValue] = useState(initial); useEffect(() => setValue(initial), deps); return [value, setValue]; }`,
-  'lucide-react-native': `export const AlertTriangle='AlertTriangle', Bot='Bot', Check='Check', ChevronDown='ChevronDown', ChevronRight='ChevronRight', Clock3='Clock3', Code2='Code2', Copy='Copy', FileText='FileText', History='History', Pencil='Pencil', Pin='Pin', RotateCcw='RotateCcw', Siren='Siren', Sparkles='Sparkles', Square='Square', Wrench='Wrench', MessageSquareShare='MessageSquareShare', X='X';`,
+  '@shopify/flash-list': `import { createElement, forwardRef, useEffect, useImperativeHandle, useState } from 'react';
+    export function useRecyclingState(initial, deps) { const [value, setValue] = useState(initial); useEffect(() => setValue(initial), deps); return [value, setValue]; }
+    export const FlashList = forwardRef((props, ref) => {
+      const fixture = globalThis.__timelineSubagentsFixture;
+      fixture.flashListProps = props;
+      useImperativeHandle(ref, () => ({
+        scrollToEnd(opts) { fixture.scrollToEndCalls.push(opts); },
+        scrollToIndex() {},
+        recomputeViewableItems() {},
+      }), []);
+      const items = props.data || [];
+      return createElement('FlashList', props, items.map((item, index) => createElement('FlashListItem', { key: props.keyExtractor ? props.keyExtractor(item, index) : String(index) }, props.renderItem({ item, index }))));
+    });`,
+  'lucide-react-native': `export const AlertTriangle='AlertTriangle', ArrowDown='ArrowDown', ArrowUp='ArrowUp', Bot='Bot', Check='Check', ChevronDown='ChevronDown', ChevronRight='ChevronRight', Clock3='Clock3', Code2='Code2', Copy='Copy', FileText='FileText', History='History', Pencil='Pencil', Pin='Pin', RefreshCw='RefreshCw', RotateCcw='RotateCcw', Siren='Siren', Sparkles='Sparkles', Square='Square', Wrench='Wrench', MessageSquareShare='MessageSquareShare', X='X';`,
   'react-native-svg': `export default 'Svg'; export const Defs='Defs', LinearGradient='LinearGradient', Rect='Rect', Stop='Stop';`,
   'expo-clipboard': `export async function setStringAsync() {}`,
   'expo-haptics': `export const NotificationFeedbackType = { Success: 'success', Error: 'error' }; export async function notificationAsync() {}`,
@@ -45,6 +69,7 @@ const mocks = {
     const fixture = globalThis.__timelineSubagentsFixture;
     const listeners = globalThis.__timelineSubagentsListeners;
     export const client = {};
+    export function noteUserScroll() {}
     export const useAppStore = selector => useSyncExternalStore(
       cb => { listeners.add(cb); return () => listeners.delete(cb); },
       () => selector(fixture.state),
@@ -53,12 +78,13 @@ const mocks = {
   './AppText': `export const Text = 'Text';`,
   './MarkdownContent': `import { createElement } from 'react'; export const MarkdownContent = props => createElement('MarkdownContent', props);`,
   './MediaGrid': `import { createElement } from 'react'; export const MediaGrid = props => createElement('MediaGrid', props);`,
+  './ui': `import { createElement } from 'react'; export const Loading = props => createElement('Loading', props); export const IconButton = props => createElement('Pressable', { accessibilityRole: 'button', accessibilityLabel: props.label, onPress: props.onPress }, props.children);`,
 }
 const outfile = path.resolve('build/tmp', `timeline-subagents-tests-${process.pid}.mjs`)
 await mkdir(path.dirname(outfile), { recursive: true })
 await build({
   stdin: {
-    contents: `export { TimelineRowView } from './src/components/TimelineRows'; export { projectTimeline } from './src/lib/timeline'; export { subagentSnapshotMeta } from './src/lib/run-subagents';`,
+    contents: `export { Timeline } from './src/components/Timeline'; export { TimelineRowView } from './src/components/TimelineRows'; export { projectTimeline } from './src/lib/timeline'; export { subagentSnapshotMeta } from './src/lib/run-subagents';`,
     resolveDir: process.cwd(),
     loader: 'ts',
   },
@@ -87,7 +113,7 @@ after(async () => {
   delete globalThis.__timelineSubagentsFixture
   delete globalThis.__timelineSubagentsListeners
 })
-const { TimelineRowView, projectTimeline, subagentSnapshotMeta } = await import(pathToFileURL(outfile).href)
+const { Timeline, TimelineRowView, projectTimeline, subagentSnapshotMeta } = await import(pathToFileURL(outfile).href)
 
 const ev = (seq, run_id, type, extra = {}) => ({
   id: `ev-${seq}`,
@@ -392,5 +418,212 @@ test('R7 & R8: TraceRowView hides active earlier-turn children and incomplete tr
     assert.ok(buttons(renderer).includes('1 subagent · 1 completed'))
   } finally {
     await act(async () => renderer.unmount())
+  }
+})
+
+test('Timeline re-anchors to bottom on first /subagents hydration unless user scrolled away or detached', async () => {
+  const frames = []
+  let nextFrame = 1
+  const origRAF = globalThis.requestAnimationFrame
+  const origCAF = globalThis.cancelAnimationFrame
+  globalThis.requestAnimationFrame = cb => {
+    const id = nextFrame++
+    frames.push({ id, cb, cancelled: false })
+    return id
+  }
+  globalThis.cancelAnimationFrame = id => {
+    const entry = frames.find(f => f.id === id)
+    if (entry) entry.cancelled = true
+  }
+  const flushFrames = async () => {
+    while (frames.length) {
+      const batch = frames.splice(0, frames.length)
+      for (const entry of batch) {
+        if (!entry.cancelled) {
+          await act(async () => { entry.cb(Date.now()) })
+        }
+      }
+    }
+  }
+  const scrollEvent = distanceFromBottom => ({
+    nativeEvent: {
+      contentOffset: { y: 1000 - distanceFromBottom },
+      contentSize: { height: 1500 },
+      layoutMeasurement: { height: 500 },
+    },
+  })
+
+  const events = [
+    ev(1, 'run-1', 'turn_started', { backend: 'claude', prompt: 'Turn 1' }),
+    ev(2, 'run-1', 'tool_started', { backend: 'claude', tool: { id: 'a-1', name: 'Agent', input: { description: 'Worker 1' } } }),
+    ev(3, 'run-1', 'tool_finished', { backend: 'claude', tool_id: 'a-1', output: 'done' }),
+    ev(4, 'run-1', 'assistant_message', { backend: 'claude', text: 'Done 1' }),
+    ev(5, 'run-1', 'turn_finished', { backend: 'claude', exit_code: 0 }),
+    ev(6, 'run-2', 'turn_started', { backend: 'claude', prompt: 'Turn 2' }),
+    ev(7, 'run-2', 'assistant_message', { backend: 'claude', text: 'Done 2' }),
+    ev(8, 'run-2', 'turn_finished', { backend: 'claude', exit_code: 0 }),
+  ]
+  const doneWorker = ev(3, 'run-1', 'subagent_state', {
+    id: 'subagent:chat-hyd:run-1:a-1',
+    session_id: 'chat-hyd',
+    backend: 'claude',
+    subagent_id: 'a-1',
+    subagent_tool_id: 'a-1',
+    subagent_name: 'Worker 1',
+    subagent_kind: 'agent',
+    subagent_status: 'completed',
+  })
+
+  try {
+    // 1. Cached open: /subagents hydrates asynchronously after mount -> re-anchors even if a passive
+    // resize onScroll shifts distanceFromBottom >= 120 during the two-frame layout settle.
+    fixture.scrollToEndCalls = []
+    fixture.setState({
+      selectedSessionId: 'chat-hyd',
+      sessions: [{ id: 'chat-hyd', title: 'Hydration', backend: 'claude' }],
+      snapshots: { 'chat-hyd': { session: { id: 'chat-hyd', backend: 'claude' }, events, files: [], latestSeq: 8, hasMore: false } },
+      historyWindow: null,
+      subagentsBySession: {},
+      subagentSnapshotMetaBySession: {},
+    })
+    let renderer
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Timeline, {
+        sessionId: 'chat-hyd',
+        scrollRequest: 0,
+        keyboardVisible: false,
+        keyboardSettleRequest: 0,
+        bottomInset: 0,
+        onReview() {},
+      }))
+    })
+    try {
+      await act(async () => {
+        fixture.setState({
+          subagentsBySession: { 'chat-hyd': { 'a-1': doneWorker } },
+          subagentSnapshotMetaBySession: { 'chat-hyd': { complete: true, truncatedFloorSeq: null } },
+        })
+      })
+      // Passive native resize onScroll before rAF settle pushes distanceFromBottom past 120.
+      await act(async () => {
+        fixture.flashListProps.onScroll(scrollEvent(420))
+      })
+      assert.ok(buttons(renderer).includes('Scroll to latest message'), 'passive resize flipped nearBottom before settle')
+      await flushFrames()
+      assert.deepEqual(fixture.scrollToEndCalls, [{ animated: false }], 'hydration re-anchors to bottom once')
+      assert.ok(!buttons(renderer).includes('Scroll to latest message'), 're-anchor restores nearBottom and hides Scroll to latest message')
+    } finally {
+      await act(async () => renderer.unmount())
+    }
+
+    // 2. User scrolled away BEFORE /subagents hydrates -> must NOT jump back to bottom.
+    fixture.scrollToEndCalls = []
+    fixture.setState({
+      subagentsBySession: {},
+      subagentSnapshotMetaBySession: {},
+    })
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Timeline, {
+        sessionId: 'chat-hyd',
+        scrollRequest: 0,
+        keyboardVisible: false,
+        keyboardSettleRequest: 0,
+        bottomInset: 0,
+        onReview() {},
+      }))
+    })
+    try {
+      await act(async () => {
+        fixture.flashListProps.onScrollBeginDrag(scrollEvent(50))
+        fixture.flashListProps.onScroll(scrollEvent(420))
+        fixture.flashListProps.onScrollEndDrag()
+      })
+      await flushFrames()
+      assert.equal(fixture.scrollToEndCalls.length, 0)
+      await act(async () => {
+        fixture.setState({
+          subagentsBySession: { 'chat-hyd': { 'a-1': doneWorker } },
+          subagentSnapshotMetaBySession: { 'chat-hyd': { complete: true, truncatedFloorSeq: null } },
+        })
+      })
+      await flushFrames()
+      assert.equal(fixture.scrollToEndCalls.length, 0, 'must not scroll to bottom when user already scrolled away')
+      assert.ok(buttons(renderer).includes('Scroll to latest message'))
+    } finally {
+      await act(async () => renderer.unmount())
+    }
+
+    // 3. User starts dragging during the two-frame settle -> cancels pending re-anchor.
+    fixture.scrollToEndCalls = []
+    fixture.setState({
+      subagentsBySession: {},
+      subagentSnapshotMetaBySession: {},
+    })
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Timeline, {
+        sessionId: 'chat-hyd',
+        scrollRequest: 0,
+        keyboardVisible: false,
+        keyboardSettleRequest: 0,
+        bottomInset: 0,
+        onReview() {},
+      }))
+    })
+    try {
+      await act(async () => {
+        fixture.setState({
+          subagentsBySession: { 'chat-hyd': { 'a-1': doneWorker } },
+          subagentSnapshotMetaBySession: { 'chat-hyd': { complete: true, truncatedFloorSeq: null } },
+        })
+      })
+      await act(async () => {
+        fixture.flashListProps.onScrollBeginDrag(scrollEvent(200))
+      })
+      await flushFrames()
+      assert.equal(fixture.scrollToEndCalls.length, 0, 'user drag cancels pending hydration scrollToEnd')
+    } finally {
+      await act(async () => renderer.unmount())
+    }
+
+    // 4. Detached search history window -> hydration must NOT scroll to end.
+    fixture.scrollToEndCalls = []
+    fixture.setState({
+      historyWindow: {
+        profileGeneration: 1,
+        sessionId: 'chat-hyd',
+        detached: true,
+        anchorEventId: 'ev-1',
+        anchorSeq: 1,
+        anchorRevision: 1,
+        snapshot: { session: { id: 'chat-hyd', backend: 'claude' }, events, files: [], latestSeq: 8, hasMore: false },
+      },
+      subagentsBySession: {},
+      subagentSnapshotMetaBySession: {},
+    })
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(Timeline, {
+        sessionId: 'chat-hyd',
+        scrollRequest: 0,
+        keyboardVisible: false,
+        keyboardSettleRequest: 0,
+        bottomInset: 0,
+        onReview() {},
+      }))
+    })
+    try {
+      await act(async () => {
+        fixture.setState({
+          subagentsBySession: { 'chat-hyd': { 'a-1': doneWorker } },
+          subagentSnapshotMetaBySession: { 'chat-hyd': { complete: true, truncatedFloorSeq: null } },
+        })
+      })
+      await flushFrames()
+      assert.equal(fixture.scrollToEndCalls.length, 0, 'detached search window must not re-anchor to bottom')
+    } finally {
+      await act(async () => renderer.unmount())
+    }
+  } finally {
+    globalThis.requestAnimationFrame = origRAF
+    globalThis.cancelAnimationFrame = origCAF
   }
 })

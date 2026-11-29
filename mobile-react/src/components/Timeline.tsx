@@ -51,6 +51,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   )
   const loading = useAppStore(state => state.loadingSessionId === sessionId)
   const loadingOlder = useAppStore(state => Boolean(state.loadingOlder[sessionId]))
+  const hasSubagentSnapshot = useAppStore(state => Boolean(state.subagentSnapshotMetaBySession[sessionId]))
   const loadOlder = useAppStore(state => state.loadOlder)
   const syncSessionId = useAppStore(state => state.syncSessionId)
   const syncStatus = useAppStore(state => state.syncStatus)
@@ -94,6 +95,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   const momentumInteractionToken = useRef<number | null>(null)
   const scrollSettleFrame = useRef<number | null>(null)
   const lastObservedLiveSeq = useRef(latestLiveSeq)
+  const lastSubagentHydrated = useRef(hasSubagentSnapshot)
   const consumedSeekRevision = useRef<number | null>(null)
   const seekAlignmentToken = useRef(0)
   const seekAlignmentTimers = useRef<Array<ReturnType<typeof setTimeout>>>([])
@@ -130,12 +132,56 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       keyboardBottomAnchor.current = false
       userScrolling.current = false
       lastObservedLiveSeq.current = latestLiveSeq
+      lastSubagentHydrated.current = hasSubagentSnapshot
       consumedSeekRevision.current = null
       cancelSeekAlignment()
       setSearchTargetAlignmentLocked(false)
     }
-  }, [cancelSeekAlignment, latestLiveSeq, sessionId])
+  }, [cancelSeekAlignment, hasSubagentSnapshot, latestLiveSeq, sessionId])
   useEffect(() => cancelSeekAlignment, [cancelSeekAlignment])
+  const hasRows = rows.length > 0
+  useEffect(() => {
+    // Cached or delayed /subagents hydration can add ~42 px strips to visible
+    // historical traces while FlashList holds contentOffset under
+    // autoscrollToBottomThreshold: -1. Re-anchor once when sub-agent metadata
+    // first arrives if the user has not scrolled away from the live edge.
+    if (!hasSubagentSnapshot) {
+      lastSubagentHydrated.current = false
+      return
+    }
+    if (!hasRows) return
+    const wasHydrated = lastSubagentHydrated.current
+    lastSubagentHydrated.current = true
+    if (
+      wasHydrated
+      || activeHistoryWindow?.detached
+      || loadingOlder
+      || olderRequestInFlight.current
+      || !nearBottomRef.current
+      || userScrolling.current
+    ) return
+    const interactionToken = scrollInteractionToken.current
+    let secondFrame: number | null = null
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        if (
+          interactionToken === scrollInteractionToken.current
+          && !activeHistoryWindow?.detached
+          && !loadingOlder
+          && !olderRequestInFlight.current
+          && !userScrolling.current
+        ) {
+          nearBottomRef.current = true
+          setNearBottom(true)
+          list.current?.scrollToEnd({ animated: false })
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(firstFrame)
+      if (secondFrame != null) cancelAnimationFrame(secondFrame)
+    }
+  }, [activeHistoryWindow?.detached, hasRows, hasSubagentSnapshot, loadingOlder, sessionId])
   useEffect(() => {
     // FlashList preserves the viewport while rows above it resize, which is
     // essential for older-page loading. At the live edge we want the inverse:
