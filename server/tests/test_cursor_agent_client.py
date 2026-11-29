@@ -124,7 +124,7 @@ class NormalizeCursorStreamEventTests(unittest.TestCase):
               "query_type": "permission", "response": {"answer": "SECRET"}},
              "provider_interaction"),
             ({"type": "system", "subtype": "task_notification", "session_id": SESSION_ID,
-              "task_id": "secret-task", "title": "SECRET", "detail": "SECRET"},
+              "task_id": "task-7", "title": "SECRET", "detail": "SECRET"},
              "background_task_notice"),
             ({"type": "system", "subtype": "background_shell_timeout", "session_id": SESSION_ID,
               "aborted_count": 2, "timeout_ms": 60_000}, "background_task_timeout"),
@@ -136,7 +136,43 @@ class NormalizeCursorStreamEventTests(unittest.TestCase):
                 serialized = json.dumps(normalized)
                 self.assertNotIn("SECRET", serialized)
                 self.assertNotIn("secret.invalid", serialized)
-                self.assertNotIn("secret-task", serialized)
+
+    def test_background_work_is_named_when_a_call_leaves_it_running_and_when_it_ends(self) -> None:
+        # The shapes the CLI printed on 2026.11.22, with other values.
+        def finished(tool: str, result: dict) -> dict:
+            return normalize_cursor_stream_event(json.dumps({
+                "type": "tool_call", "subtype": "completed", "call_id": "call-1", "session_id": SESSION_ID,
+                "tool_call": {f"{tool}ToolCall": {"args": {}, "result": result}},
+            }))
+
+        def named(event: dict) -> tuple:
+            return event.get("background_task_started"), event.get("background_task_ended")
+
+        for case, tool, result, expected in (
+            ("a command started in the background", "shell", {"success": {
+                "exitCode": 0, "shellId": 643373, "pid": 4711, "backgroundReason": "SHELL_BACKGROUND_REASON_USER_REQUEST",
+            }, "isBackground": True}, ("643373", None)),
+            ("a command moved to the background at its timeout", "shell", {"success": {
+                "exitCode": 0, "shellId": 910324, "pid": 4712, "msToWait": 5000, "backgroundReason": "SHELL_BACKGROUND_REASON_TIMEOUT",
+            }, "isBackground": False}, ("910324", None)),
+            ("a command that ended", "shell", {"success": {"exitCode": 0, "stdout": ""}, "isBackground": False}, (None, None)),
+            ("a sub-agent started in the background", "task", {"success": {
+                "agentId": "agent-b", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
+            }}, ("agent-b", None)),
+            ("a sub-agent that ran in the foreground", "task", {"success": {
+                "agentId": "agent-f", "isBackground": False, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_UNSPECIFIED",
+            }}, (None, None)),
+            ("a wait that found the work still running", "await", {"success": {"stillRunning": {"taskId": "643373"}}}, (None, None)),
+            ("a wait that found the work ended", "await", {"success": {"complete": {"taskId": "643373", "exitCode": 0}}}, (None, "643373")),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(named(finished(tool, result)), expected)
+        # The notice of the end carries the same id, as a string.
+        notice = normalize_cursor_stream_event(json.dumps({
+            "type": "system", "subtype": "task_notification", "session_id": SESSION_ID,
+            "task_id": "643373", "status": "success", "title": "Run the tests",
+        }))
+        self.assertEqual(notice, {"kind": "background_task_notice", "session_id": SESSION_ID, "task_id": "643373"})
 
     def test_glob_tool_call_started_and_completed(self) -> None:
         started = (

@@ -194,6 +194,20 @@ def _cursor_tool_result_outcome(
     return outcome, payload
 
 
+def _cursor_background_task_id(value: Any) -> str | None:
+    """The id of work the CLI runs in the background, as one string.
+
+    A shell command's result names it as the number ``shellId``, a sub-agent's as
+    ``agentId``; ``task_notification`` and the result of an ``await`` call name
+    either as a string.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    clean = str(value)
+    return clean if 0 < len(clean) <= CURSOR_CALL_ID_MAX_CHARS else None
+
+
 def _bounded_cursor_query_type(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -278,11 +292,15 @@ def normalize_cursor_stream_event(raw_line: str) -> dict[str, Any] | None:
                 "model": event.get("model"),
             }
         if subtype == "task_notification":
+            # The end of work that a tool call left running in the background. The
+            # title and detail quote the command or the sub-agent's answer and
+            # stay private; the id matches the call's `background_task_started`.
             return {
                 "kind": "background_task_notice",
                 "session_id": _cursor_lifecycle_session_id(
                     event, "system task_notification"
                 ),
+                "task_id": _cursor_background_task_id(event.get("task_id")),
             }
         if subtype == "background_shell_timeout":
             return {
@@ -432,6 +450,29 @@ def normalize_cursor_stream_event(raw_line: str) -> dict[str, Any] | None:
                         default=1,
                     ),
                 }
+            # Measured on CLI 2026.11.22. A call that left its work running names
+            # the reason in `backgroundReason`: a shell command started in the
+            # background or moved there at its timeout (`shellId`), a sub-agent
+            # started in the background (`agentId`). A sub-agent that ran in the
+            # foreground has the reason `..._UNSPECIFIED`, a command that ended
+            # has none. An `await` call that found the work ended reports
+            # `complete` with its `taskId`.
+            background_reason = outcome_payload.get("backgroundReason")
+            started = (
+                _cursor_background_task_id(
+                    outcome_payload.get("shellId", outcome_payload.get("agentId"))
+                )
+                if isinstance(background_reason, str)
+                and background_reason
+                and not background_reason.endswith("_UNSPECIFIED")
+                else None
+            )
+            awaited = outcome_payload.get("complete")
+            ended = (
+                _cursor_background_task_id(awaited.get("taskId"))
+                if isinstance(awaited, dict)
+                else None
+            )
             return {
                 "kind": "tool_finished",
                 "session_id": session_id,
@@ -443,6 +484,8 @@ def normalize_cursor_stream_event(raw_line: str) -> dict[str, Any] | None:
                     outcome_payload,
                     default=0,
                 ),
+                **({"background_task_started": started} if started else {}),
+                **({"background_task_ended": ended} if ended else {}),
             }
         raise CursorEventParseError("unrecognized tool_call subtype")
 

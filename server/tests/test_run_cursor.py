@@ -1588,31 +1588,85 @@ sys.exit(7)
         "The turn continues automatically in a new process. This is continue {} of at most 3 in a row without progress."
     )
 
+    @staticmethod
+    def _silent_between(before: list[dict], seconds: float, after: list[dict]) -> str:
+        """A CLI that prints `before` after its init line, nothing for `seconds`, then `after` and its result."""
+        first = "\n".join(json.dumps(event) for event in [_init_event(), *before])
+        last = "\n".join(json.dumps(event) for event in [*after, _result_event("Done.")])
+        return f"""#!/usr/bin/env python3
+import sys, time
+sys.stdin.read()
+print({first!r}, flush=True)
+time.sleep({seconds!r})
+print({last!r}, flush=True)
+"""
+
+    @staticmethod
+    def _call(tool: str, call_id: str, result: dict | None = None) -> list[dict]:
+        """The start line and the end line of one tool call."""
+        return [
+            {"type": "tool_call", "subtype": subtype, "call_id": call_id, "session_id": "cursor-sess-test",
+             "tool_call": {f"{tool}ToolCall": {"args": {}, **body}}}
+            for subtype, body in (("started", {}), ("completed", {"result": result or {"success": {}}}))
+        ]
+
     async def test_a_start_that_waits_for_a_tool_call_it_began_is_not_idle(self) -> None:
         # The CLI's lines around a sub-agent, as measured on 2026.11.22: one when it starts, one when it ends,
         # nothing in between. Here the sub-agent runs for four idle limits.
-        started, completed = (
-            json.dumps({
-                "type": "tool_call", "subtype": subtype, "call_id": "task-1", "session_id": "cursor-sess-test",
-                "tool_call": {"taskToolCall": {"args": {"description": "Fix the tests"}, **result}},
-            })
-            for subtype, result in (("started", {}), ("completed", {"result": {"success": {}}}))
-        )
-        script = f"""#!/usr/bin/env python3
-import sys, time
-sys.stdin.read()
-print({json.dumps(_init_event())!r}, {started!r}, sep="\\n", flush=True)
-time.sleep(2)
-print({completed!r}, {json.dumps(_result_event("Done."))!r}, sep="\\n", flush=True)
-"""
+        started, completed = self._call("task", "task-1")
         with self._idle_limit_after_init(0.5):
-            events = await self._run_script(script)
+            events = await self._run_script(self._silent_between([started], 2, [completed]))
         # No warning either: the chat must not read as idle while the sub-agent works.
         self.assertEqual([event["type"] for event in events], [
             "process_started", "tool_started", "tool_finished", "provider_session", "turn_finished",
         ])
         self.assertEqual((events[2]["tool_id"], events[2]["exit_code"]), ("task-1", 0))
         self.assertEqual((events[-1]["is_error"], events[-1]["result_text"]), (False, "Done."))
+
+    # Work that a call left running in the background, and the CLI's notice of its end: the shapes the CLI
+    # printed on 2026.11.22, with other values.
+    BACKGROUND = {
+        "a command started in the background": ("shell", {"success": {
+            "exitCode": 0, "shellId": 7, "pid": 4711, "backgroundReason": "SHELL_BACKGROUND_REASON_USER_REQUEST",
+        }, "isBackground": True}),
+        "a command moved to the background at its timeout": ("shell", {"success": {
+            "exitCode": 0, "shellId": 7, "pid": 4711, "backgroundReason": "SHELL_BACKGROUND_REASON_TIMEOUT",
+        }, "isBackground": False}),
+        "a sub-agent started in the background": ("task", {"success": {
+            "agentId": "7", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST",
+        }}),
+    }
+    BACKGROUND_ENDED = {"type": "system", "subtype": "task_notification", "session_id": "cursor-sess-test", "task_id": "7", "status": "success"}
+
+    async def test_a_start_that_waits_for_work_a_call_left_in_the_background_is_not_idle(self) -> None:
+        # The call ends at once. Nothing follows until the work ends, three idle limits later, also when the
+        # model has stopped calling tools; ending the CLI would end the work.
+        # A run that is ended as idle starts the work again each time: the absolute timeout ends such a run here.
+        agent_server.CURSOR_TURN_TIMEOUT_SECONDS = 20
+        for case, (tool, result) in self.BACKGROUND.items():
+            with self.subTest(case=case), self._idle_limit_after_init(0.5):
+                self.session.pop("cursor_session_id", None)  # The case before bound the chat when it finished.
+                script = self._silent_between(self._call(tool, "call-1", result), 1.5, [self.BACKGROUND_ENDED])
+                events = await self._run_script(script, run_id=f"run-{case}")
+                self.assertEqual([event["type"] for event in events], [
+                    "process_started", "tool_started", "tool_finished", "provider_session", "turn_finished",
+                ])
+                self.assertEqual((events[-1]["is_error"], events[-1]["result_text"]), (False, "Done."))
+
+    async def test_background_work_that_the_cli_reported_as_ended_no_longer_holds_the_idle_limit(self) -> None:
+        tool, result = self.BACKGROUND["a command started in the background"]
+        awaited = self._call("await", "call-2", {"success": {"complete": {"taskId": "7", "exitCode": 0}}})
+        for case, ended in (("a notice", [self.BACKGROUND_ENDED]), ("an await call", awaited)):
+            with self.subTest(case=case), self._idle_limit_after_init(0.5):
+                self.session.pop("cursor_session_id", None)  # The case before bound the chat when it finished.
+                # The first start goes silent after the work has ended: the idle limit ends it.
+                script = self._retried_cli(
+                    {"events": [*self._call(tool, "call-1", result), *ended], "root": "root-1", "hang": 60},
+                    {"events": [_result_event("Done.")]},
+                )
+                events = await self._run_script(script, run_id=f"run-{case}")
+                self.assertEqual(self._notices(events), [self.CONTINUED.format(1)])
+                self.assertEqual((len(self._cli_starts()), events[-1]["is_error"]), (2, False))
 
     async def test_a_start_line_repeated_for_an_ended_tool_call_does_not_open_the_call_again(self) -> None:
         # When the CLI resumes its stream after a reconnect it repeats the lines of the step it resumes

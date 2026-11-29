@@ -70960,6 +70960,8 @@ async def _run_cursor_process_impl(
         tool_calls: dict[str, dict[str, Any]] = {}
         started_tool_ids: set[str] = set()
         finished_tool_ids: set[str] = set()
+        # The work that calls of this start left running in the background, by the id the CLI reports its end under.
+        background_tasks: set[str] = set()
         stderr_bytes = b""
         hub_token = env.get("CURSOR_AUTH_TOKEN") if HUB_PROVIDER_INSTALL else None
         # Cursor streams reasoning as many token-sized `thinking` deltas, while
@@ -71129,7 +71131,12 @@ async def _run_cursor_process_impl(
                     # each, and a list of the slow ones would miss the next one the CLI adds. A call that never ends
                     # is bounded by the absolute turn timeout above and by Stop. A shell call also ends at its own
                     # `timeout` argument; a sub-agent has no limit of its own.
-                    if tool_calls:
+                    # The same holds for work a call left running in the background: the CLI stays alive and prints
+                    # nothing until that work ends, also after the model has stopped calling tools, and ending the
+                    # CLI ends the work. Such work counts until the CLI reports its end: in the result of an
+                    # `await` call, or in a `task_notification` line, which for work that ended while the model
+                    # was still working comes only when the model stops calling tools.
+                    if tool_calls or background_tasks:
                         last_event_monotonic = now_monotonic
                         continue
                     if idle >= CURSOR_IDLE_WARN_SECONDS and not idle_warning_emitted:
@@ -71370,6 +71377,9 @@ async def _run_cursor_process_impl(
                             "exit_code": exit_code,
                         })
                         tool_calls.pop(call_id, None)
+                        background_tasks.discard(normalized.get("background_task_ended"))
+                        if normalized.get("background_task_started"):
+                            background_tasks.add(normalized["background_task_started"])
                         if (
                             not standalone_provider_context
                             and kind == "tool_finished"
@@ -71391,6 +71401,8 @@ async def _run_cursor_process_impl(
                             )
                             await terminate_process_tree(proc)
                             break
+                elif kind == "background_task_notice":
+                    background_tasks.discard(normalized.get("task_id"))
                 elif kind == "turn_finished":
                     terminal_event_seen = True
                     turn_is_error = bool(normalized.get("is_error"))
