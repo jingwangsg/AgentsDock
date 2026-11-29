@@ -2765,6 +2765,62 @@ class OwnTurnHistorySyncTests(unittest.IsolatedAsyncioTestCase):
                   {"type": "assistant_text", "run_id": "run-2", "text": "Noted"}])
         self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
 
+    async def test_reply_with_no_run_open_then_a_wake_then_a_wake_that_never_reached_the_cli(self) -> None:
+        await self.opened_after_a_first_turn()
+        self.add([claude_record("user", task_notification_text("Background check finished"), "n-1",
+                                origin={"kind": "task-notification"}, promptSource="sdk", queueSkipAttachments=True),
+                  claude_record("assistant", "The background check passed", "a-2")], [])
+        self.add(*self.wake_run("run-wake-1", "Read the mail", "a-3"))
+        self.add([], [mailbox_wake("run-wake-2")])
+        await self.sync()
+        self.assertEqual(self.imported(), [("assistant_text", "The background check passed")])
+
+    async def test_outside_exchange_then_210_wakes_since_the_last_sync(self) -> None:
+        # Beyond the 400-record pass cap, later wake credits still count as claimants if the skip rule
+        # fires on an unmatched outside item; only the outside exchange may be imported.
+        await self.opened_after_a_first_turn()
+        self.add([claude_record("user", "Typed in the terminal", "x-1"),
+                  claude_record("assistant", "Answered there", "x-2")], [])
+        for number in range(210):
+            self.add(*self.wake_run(f"run-wake-{number}", f"Read mail {number}", f"a-w{number}"))
+        await self.sync()
+        self.assertEqual(self.imported(), [("turn_started", "Typed in the terminal"),
+                                           ("assistant_text", "Answered there")])
+
+    async def test_outside_exchange_then_user_turn_and_delivery_with_shared_shown_text(self) -> None:
+        # An unmatched outside exchange must not skip an ordinary user turn whose shown text equals a later delivery's.
+        await self.opened_after_a_first_turn()
+        sent = "[AgentsDock delivery kind=reply leg=1/1 origin=route]\nok\n[End delivery]"
+        self.add([claude_record("user", "Typed in the terminal", "x-1"),
+                  claude_record("assistant", "Answered there", "x-2")], [])
+        self.add([claude_record("user", "ok", "u-2"), claude_record("assistant", "Done", "a-2")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": "ok"},
+                  {"type": "assistant_text", "run_id": "run-2", "backend": "claude",
+                   "provider_message_id": record_id("a-2"), "text": "Done"}])
+        self.add([claude_record("user", sent, "u-3"), claude_record("assistant", "Noted", "a-3")],
+                 [{"type": "turn_started", "run_id": "run-3", "prompt": "ok",
+                   "provider_input_text_sha256": agent_server.history_dedup_key("user", sent)[1]},
+                  {"type": "assistant_text", "run_id": "run-3", "backend": "claude",
+                   "provider_message_id": record_id("a-3"), "text": "Noted"}])
+        await self.sync()
+        self.assertEqual(self.imported(), [("turn_started", "Typed in the terminal"),
+                                           ("assistant_text", "Answered there")])
+
+    async def test_inversion_with_a_later_unrecorded_identical_mid_turn_message(self) -> None:
+        # Out-of-order Claude record id matching must run before the shared-text skip rule so an inverted
+        # reply does not drop the mid-turn message credit ahead of it.
+        await self.opened_after_a_first_turn()
+        self.add([claude_record("assistant", "Still writing earlier reply", "a-2"),
+                  claude_record("user", "follow up", "u-2"),
+                  claude_record("assistant", "Handled follow up", "a-3")],
+                 [{"type": "turn_started", "run_id": "run-2", "prompt": "follow up"},
+                  {"type": "assistant_text", "run_id": "run-1", "backend": "claude",
+                   "provider_message_id": record_id("a-2"), "text": "Still writing earlier reply"},
+                  {"type": "assistant_text", "run_id": "run-2", "backend": "claude",
+                   "provider_message_id": record_id("a-3"), "text": "Handled follow up"},
+                  {"type": "turn_started", "run_id": "run-3", "prompt": "follow up"}])
+        self.assertEqual(((await self.sync())["imported"], self.imported()), (0, []))
+
 
 class TurnStartSentTextHashTests(unittest.IsolatedAsyncioTestCase):
     """The sent-text hash a turn records is the hash of what the transcript reader returns for its record."""

@@ -52777,6 +52777,7 @@ def reconcile_cursor_history_items(
     # than let it block every credit after it, which re-imported whole conversations.
     # A trailing unconsumed credit may still be owned by the next delta and is kept.
     owners = [[index for index, details in enumerate(item_details) if history_messages_match(details, credit)] for credit in credits]
+    owner_sets = [set(owner) for owner in owners]
     last_owned_credit = max((index for index, owner in enumerate(owners) if owner), default=-1)
     timeline_index = 0
     consumed_seq = after_seq
@@ -52791,19 +52792,15 @@ def reconcile_cursor_history_items(
                 consumed_seq = timeline_messages[timeline_index][0]
                 timeline_index += 1
                 break
-            # A credit waits only while more items ahead can consume it than later credits claim among those
-            # same items. Equal texts (every mailbox wake sends one prompt) otherwise let a later turn's item hold a
-            # credit that has no item of its own, and every item before that turn is imported.
+            # 1. No matching item ahead at all: skip this unrecorded credit before scanning later credits.
             ahead = [owner for owner in owners[timeline_index] if owner > index]
-            if timeline_index < last_owned_credit and len(ahead) <= sum(
-                1 for position in range(timeline_index + 1, len(credits))
-                if position not in consumed_out_of_order and any(owner in ahead for owner in owners[position])
-            ):
+            if timeline_index < last_owned_credit and not ahead:
                 timeline_index += 1
                 continue
+            # 2. The CLI can record a message Claude was writing after one the timeline shows ahead of it (a
+            # message sent meanwhile): consume a later credit with the same Claude record id out of order
+            # before deciding whether to skip the current credit.
             if details.get("message_id"):
-                # The CLI can record a message Claude was writing after one the timeline shows ahead of it (a
-                # message sent meanwhile): the same Claude record id is the same message in either order.
                 later = next((position for position in range(timeline_index + 1, len(credits))
                               if position not in consumed_out_of_order
                               and credits[position].get("message_id") == details["message_id"]
@@ -52811,6 +52808,26 @@ def reconcile_cursor_history_items(
                 if later is not None:
                     consumed_out_of_order.add(later)
                     break
+            # 3. Skip a shared-text credit (such as a mailbox wake that never reached the CLI) only when the
+            # item at hand can itself be consumed by a later credit and later credits already cover every
+            # matching item ahead. Unmatched external items must leave the current credit waiting for its own
+            # record ahead instead of dropping it.
+            if (
+                timeline_index < last_owned_credit
+                and any(
+                    position not in consumed_out_of_order and index in owner_sets[position]
+                    for position in range(timeline_index + 1, len(credits))
+                )
+            ):
+                ahead_set = set(ahead)
+                if len(ahead) <= sum(
+                    1 for position in range(timeline_index + 1, len(credits))
+                    if position not in consumed_out_of_order
+                    and any(owner in ahead_set for owner in owners[position])
+                ):
+                    timeline_index += 1
+                    continue
+            # 4. Otherwise wait; items[index] is unmatched and imported.
             fresh.append(items[index])
             break
         else:

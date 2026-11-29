@@ -1256,6 +1256,7 @@ class ClaudeSDKRunHandle:
         self._background_tasks_kept = False
         self._deferred_result: Any = None
         self._awaiting_wake_grace_armed = False
+        self._awaiting_wake_grace_token = 0
         # The Result the CLI sent before taking an injected follow-up.
         self._result_after_steer: Any = None
         # Follow-ups injected into this run that the CLI has not taken yet: no
@@ -1357,6 +1358,43 @@ class ClaudeSDKRunHandle:
 
     def _observe_background_task(self, message: Any) -> None:
         subtype, task_id, task_type, status, _ = _task_lifecycle_fields(message)
+        if subtype == "background_tasks_changed":
+            data = _message_field(message, "data", {})
+            data = data if isinstance(data, dict) else {}
+            tasks = _message_field(message, "tasks") or data.get("tasks")
+            if not isinstance(tasks, list):
+                return
+            for task in tasks:
+                if not isinstance(task, dict):
+                    continue
+                listed_type = str(task.get("task_type") or "")
+                listed_status = str(task.get("status") or "")
+                if listed_type not in _DEFERRING_TASK_TYPES or listed_status in _TERMINAL_TASK_STATUSES:
+                    continue
+                listed_id = _receipt_field(task.get("task_id"))
+                if listed_id is None:
+                    self._background_task_overflow_count += 1
+                    continue
+                previous = self._background_tasks.get(listed_id)
+                if previous is not None:
+                    if previous["task_type"] == "unknown" and _receipt_field(listed_type, 64):
+                        self._background_tasks[listed_id] = {**previous, "task_type": listed_type}
+                    continue
+                if len(self._background_tasks) >= CLAUDE_BACKGROUND_TASK_RECEIPT_LIMIT:
+                    self._background_task_overflow_count += 1
+                    old_terminal = next((key for key, item in self._background_tasks.items()
+                                         if item["status"] in _TERMINAL_TASK_STATUSES), None)
+                    if old_terminal is None:
+                        continue
+                    del self._background_tasks[old_terminal]
+                item = {"task_id": listed_id, "task_type": _receipt_field(listed_type, 64) or "unknown",
+                        "status": "running", "owner_run_id": self.run_id}
+                for field, source in (("provider_session_id", "session_id"), ("tool_use_id", "tool_use_id")):
+                    clean = _receipt_field(task.get(source) or _message_field(message, source) or data.get(source))
+                    if clean is not None:
+                        item[field] = clean
+                self._background_tasks[listed_id] = item
+            return
         if subtype not in {"task_started", "task_updated", "task_notification"} or not task_id:
             return
         data = _message_field(message, "data", {})
@@ -1672,6 +1710,7 @@ class _WaitGraceExpired:
     generation: int
     run_id: str
     kind: str  # "awaiting_wake" | "steer_replay"
+    token: int = 0
 
 
 class ClaudeSDKSupervisor:
@@ -2417,7 +2456,7 @@ class ClaudeSDKSupervisor:
             name=f"claude-sdk-ack:{self.chat_id}:{handle.run_id}",
         )
 
-    def _schedule_wait_grace(self, run_id: str, kind: str, seconds: float) -> None:
+    def _schedule_wait_grace(self, run_id: str, kind: str, seconds: float, *, token: int = 0) -> None:
         generation = self._generation
         commands = self._commands
         assert commands is not None
@@ -2426,7 +2465,7 @@ class ClaudeSDKSupervisor:
             try:
                 await asyncio.sleep(seconds)
                 await commands.put(_WaitGraceExpired(
-                    generation=generation, run_id=run_id, kind=kind,
+                    generation=generation, run_id=run_id, kind=kind, token=token,
                 ))
             except asyncio.CancelledError:
                 return
@@ -3580,6 +3619,7 @@ class ClaudeSDKSupervisor:
             if had_inflight_tasks and not forced_run_end and not interrupted_alone:
                 active._awaiting_background_tasks = True
                 active._awaiting_wake_grace_armed = False
+                active._awaiting_wake_grace_token += 1
                 active._deferred_result = command.message
                 if self._awaiting_observer is not None:
                     # Off the actor: the observer may answer with a command
@@ -3610,15 +3650,24 @@ class ClaudeSDKSupervisor:
         active._observe_background_task(command.message)
         if subtype == "task_started" and task_id and task_type in _DEFERRING_TASK_TYPES:
             self._inflight_tasks[task_id] = (task_type, description)
+            active._awaiting_wake_grace_armed = False
+            active._awaiting_wake_grace_token += 1
         elif subtype == "background_tasks_changed":
             # An acknowledged run's snapshot is no replay: every task it lists runs now. One started while no run
             # owned the connection (Claude woke itself after a run ended and resumed an agent) sent its task_started
             # then, which the ledger does not take. Untracked, it let this run end, and the idle process be evicted,
-            # while it still ran.
+            # while it still ran. Never re-add a task this run already observed finish.
+            added_listed = False
             for listed_id, task in listed.items():
                 listed_type = str(task.get("task_type") or "")
-                if listed_id and listed_id not in self._inflight_tasks and listed_type in _DEFERRING_TASK_TYPES:
+                existing = active._background_tasks.get(listed_id)
+                if (listed_id and listed_id not in self._inflight_tasks and listed_type in _DEFERRING_TASK_TYPES
+                        and not (existing is not None and existing["status"] in _TERMINAL_TASK_STATUSES)):
                     self._inflight_tasks[listed_id] = (listed_type, str(task.get("description") or ""))
+                    added_listed = True
+            if added_listed:
+                active._awaiting_wake_grace_armed = False
+                active._awaiting_wake_grace_token += 1
         if (
             active._awaiting_background_tasks
             and not self._inflight_tasks
@@ -3628,9 +3677,11 @@ class ClaudeSDKSupervisor:
             # top-level frame, then a Result) normally follows; a dropped task
             # sends none, so the wait is bounded.
             active._awaiting_wake_grace_armed = True
+            active._awaiting_wake_grace_token += 1
             self._schedule_wait_grace(
                 active.run_id, "awaiting_wake",
                 CLAUDE_SDK_AWAITING_WAKE_GRACE_SECONDS,
+                token=active._awaiting_wake_grace_token,
             )
         active._deliver(command.message)
 
@@ -3654,12 +3705,15 @@ class ClaudeSDKSupervisor:
                 keep_background_tracking=bool(self._inflight_tasks),
             )
             return
+        if command.token != active._awaiting_wake_grace_token:
+            return
         if (
             not active._awaiting_background_tasks
             or active._deferred_result is None
             or self._inflight_tasks
             or active._unconfirmed_steer_ids
         ):
+            active._awaiting_wake_grace_armed = False
             return
         logger.warning(
             "Claude's background tasks ended without waking the model for chat %s; "
