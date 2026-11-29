@@ -50,7 +50,8 @@ def load_routes():
         "CLAUDE_GOAL_PROJECTIONS": {}, "CLAUDE_GOAL_PATHS": {}, "CLAUDE_GOAL_LOCKS": {},
         "CLAUDE_GOAL_PENDING": {}, "ACTIVE": {}, "ACTIVE_LOCK": asyncio.Lock(),
         "CURRENT_TURNS": {}, "STEERING_WAIT_TASKS": {}, "SCHEDULED_JOB_STOP_HOLDS": set(),
-        "QUEUED_TURNS": {}, "QUEUE_START_TASKS": {}, "suppress": suppress,
+        "QUEUED_TURNS": {}, "QUEUE_START_TASKS": {}, "QUEUE_LOCK": asyncio.Lock(), "suppress": suppress,
+        "queue_promotion_owner_locked": lambda session_id: None,
         "run_queued_turn_now": AsyncMock(return_value={"ok": True}),
         "stop_turn": AsyncMock(return_value={"ok": True}), "unqueue_turn": AsyncMock(),
         "claude_live_background_task_count": lambda session_id: 0,
@@ -124,6 +125,19 @@ class ClaudeGoalRouteTests(unittest.IsolatedAsyncioTestCase):
             cascade_claude_subagents=False, pause_queued_turns_on_stop=False)
         # The command has not started yet, so the request binds no run as the goal's pending one.
         self.assertEqual(self.ns["CLAUDE_GOAL_PENDING"], {})
+        # A turn the queue started while Force Send ran is not stopped: the stop names the run seen before it.
+        self.ns["stop_turn"].reset_mock()
+
+        async def deferred_after_the_turn_changed(session_id, queued_id):
+            self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "earlier-run"}
+            return {"ok": False, "deferred": True, "queued_id": queued_id}
+        self.ns["run_queued_turn_now"].side_effect = deferred_after_the_turn_changed
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.ns["stop_turn"].await_args.kwargs["expected_run_id"], "starting-run")
+        self.ns["run_queued_turn_now"].side_effect = None
+        self.ns["CURRENT_TURNS"]["chat"] = {"run_id": "starting-run"}
         # Background agents or shells keep the turn running, as Force Send keeps it: the command waits for the turn.
         self.ns["stop_turn"].reset_mock()
         self.ns["claude_live_background_task_count"] = lambda session_id: 2
@@ -142,6 +156,12 @@ class ClaudeGoalRouteTests(unittest.IsolatedAsyncioTestCase):
             self.ns["QUEUED_TURNS"]["chat"] = queue
             response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
             self.assertEqual(response.status_code, 200, response.text)
+        # So would a stop while the queue is starting an earlier message it already took from the queue.
+        self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-row"}]
+        self.ns["queue_promotion_owner_locked"] = lambda session_id: {"queued_id": "earlier"}
+        response = await self.client.put("/api/sessions/chat/claude/goal", json={"condition": "Reply DONE"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.ns["queue_promotion_owner_locked"] = lambda session_id: None
         # A turn admitted without a run yet cannot be stopped by its run.
         self.ns["CURRENT_TURNS"]["chat"] = {}
         self.ns["QUEUED_TURNS"]["chat"] = [{"queued_id": "goal-row"}]
@@ -170,6 +190,14 @@ class ClaudeGoalRouteTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.wait_for(stopped.wait(), 5)
         self.ns["unqueue_turn"].assert_not_awaited()
+        # Cancelled before the stop began, the command was not sent and leaves the queue.
+        async with self.ns["QUEUE_LOCK"]:
+            request = asyncio.create_task(self.ns["force_send_goal_command"]("chat", "goal-row"))
+            await asyncio.sleep(0.05)
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+        self.ns["unqueue_turn"].assert_awaited_once_with("chat", "goal-row")
 
     async def test_a_goal_the_queue_started_first_binds_its_run_and_an_unsent_one_leaves_the_queue(self):
         self.ns["start_turn"].return_value = {"queued": True, "queued_id": "goal-row"}

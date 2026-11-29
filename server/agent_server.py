@@ -94642,8 +94642,25 @@ async def force_send_goal_command(session_id: str, queued_id: str) -> dict[str, 
     outcome, or {} when the queue started the command first. When Force Send raises, or the request is cancelled
     before the command was sent, the command leaves the queue: the request reports a failure, so the command must not
     run after the current turn."""
+    stop_run_id = ""
     try:
+        async with ACTIVE_LOCK:
+            running_run_id = str((CURRENT_TURNS.get(session_id) or {}).get("run_id") or "")
         outcome = await run_queued_turn_now(session_id, queued_id)
+        if outcome.get("deferred") and running_run_id and not claude_live_background_task_count(session_id):
+            # Force Send deferred without interrupting the running turn, for example because that turn's CLI is still
+            # starting, and put the command back in its place in the queue. When the command is next, stop that turn
+            # without waiting for its CLI to accept it, with the queue left running, so that the command runs as soon
+            # as the turn ends. Behind other queued, paused or starting messages a stop would start those first, so
+            # the turn runs on. The stop names that turn's run: a turn the queue started meanwhile is not stopped
+            # instead. As in Force Send, only an explicit Stop ends a Claude process's background agents and shells:
+            # a turn with live ones keeps running, and this stop does not retire the process for them
+            # (cascade_claude_subagents=False).
+            async with QUEUE_LOCK:
+                head = next(iter(QUEUED_TURNS.get(session_id) or ()), {})
+                if (head.get("queued_id") == queued_id and head.get("_paused_after_stop") is not True
+                        and queue_promotion_owner_locked(session_id) is None):
+                    stop_run_id = running_run_id
     except BaseException as exc:  # load-bearing: a cancelled request's command must not stay queued either
         if isinstance(exc, HTTPException) and exc.status_code == 404:
             # The running turn may have ended first, and the queue started the command itself.
@@ -94661,23 +94678,11 @@ async def force_send_goal_command(session_id: str, queued_id: str) -> dict[str, 
             with suppress(Exception):
                 await unqueue_turn(session_id, queued_id)
         raise
-    if outcome.get("deferred"):
-        # Force Send deferred without interrupting the running turn, for example because that turn's CLI is still
-        # starting, and put the command back in its place in the queue. When the command is next, stop the turn without
-        # waiting for its CLI to accept it, with the queue left running, so that the command runs as soon as the turn
-        # ends. Behind other queued messages or a paused row, a stop would start those instead, so the turn runs on.
-        # Bound to that turn's run: a command the queue started meanwhile is not stopped instead. As in Force Send,
-        # only an explicit Stop ends a Claude process's background agents and shells: a turn with live ones keeps
-        # running, and this stop does not retire the process for them (cascade_claude_subagents=False).
-        async with ACTIVE_LOCK:
-            run_id = str((CURRENT_TURNS.get(session_id) or {}).get("run_id") or "")
-        head = next(iter(QUEUED_TURNS.get(session_id) or ()), {})
-        if (run_id and head.get("queued_id") == queued_id and head.get("_paused_after_stop") is not True
-                and not claude_live_background_task_count(session_id)):
-            # load-bearing: shielded and outside the withdrawal above: once this stop begins, the turn ends as
-            # stopped, so a cancelled request leaves the command queued to run next.
-            await asyncio.shield(stop_turn(session_id, expected_run_id=run_id, require_provider_turn_ready=False,
-                                           cascade_claude_subagents=False, pause_queued_turns_on_stop=False))
+    if stop_run_id:
+        # load-bearing: shielded and outside the withdrawal above: once this stop begins, the turn ends as stopped,
+        # so a cancelled request leaves the command queued to run next.
+        await asyncio.shield(stop_turn(session_id, expected_run_id=stop_run_id, require_provider_turn_ready=False,
+                                       cascade_claude_subagents=False, pause_queued_turns_on_stop=False))
     return outcome
 
 
