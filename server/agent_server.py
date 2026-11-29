@@ -26560,7 +26560,14 @@ async def _start_next_queued_turn_locked(
         if e.status_code in (409, 503):
             already_notified = bool(item.get("_turn_deferred_notified"))
             item["_turn_deferred_notified"] = True
-            deferred_detail = str(e.detail or "")
+            detail = e.detail
+            if isinstance(detail, dict):
+                # runtime_unavailable and Force Send conflicts carry their
+                # sentence in "message"; the timeline shows this text as is.
+                detail = " ".join(
+                    str(part) for part in (detail.get("message"), detail.get("action")) if part
+                ) or concise_error_message(detail)
+            deferred_detail = str(detail or "")
             item["_last_deferred_detail"] = deferred_detail
             # Pure wait states (capacity, memory, goals or maintenance in
             # progress) are not admission failures of this row.
@@ -26574,7 +26581,7 @@ async def _start_next_queued_turn_locked(
             if not already_notified:
                 await append_event(session_id, "turn_deferred", {
                     "queued_id": item.get("queued_id"),
-                    "message": f"Queued turn deferred: {e.detail}",
+                    "message": f"Queued turn deferred: {deferred_detail}",
                 })
             schedule_queued_turn_retry(session_id)
             return
@@ -60987,6 +60994,68 @@ OPENCODE_REQUIRED_CLI_FLAGS = (
 )
 OPENCODE_SUPPORTED_CLI_VERSION = "1.18.29"
 
+# Resolved executable -> (inode, size, mtime_ns) the file had when its compatibility
+# probe last passed; None once a probe answered "incompatible".
+CLI_VERIFIED_FILES: dict[str, tuple[int, int, int] | None] = {}
+
+
+def cli_file_identity(executable: str) -> tuple[int, int, int] | None:
+    try:
+        stat = os.stat(executable)
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def cli_file_verified(executable: Any) -> bool:
+    """Whether this path still holds the file that last passed its compatibility probe."""
+
+    identity = cli_file_identity(str(executable or ""))
+    return identity is not None and CLI_VERIFIED_FILES.get(str(executable)) == identity
+
+
+def cli_no_answer(executable: str, exc: BaseException) -> str:
+    """Log a probe command that gave no answer; return why, without the executable's directory."""
+
+    logger.warning("CLI probe got no answer: %s", concise_error_message(exc))
+    reason = (
+        f"did not answer within {exc.timeout:g} seconds"
+        if isinstance(exc, subprocess.TimeoutExpired)
+        else f"could not be started ({getattr(exc, 'strerror', None) or type(exc).__name__})"
+    )
+    return f"`{Path(executable).name}` {reason}"
+
+
+def runtime_unchecked_message(backend: str, reason: str) -> str:
+    return (
+        f"{runtime_display_name(backend)} could not be checked: {reason}. "
+        "No result was read from the CLI; the check runs again on the next attempt."
+    )
+
+
+def records_cli_compatibility(probe):
+    """Make a compatibility probe tell "no answer" apart from "incompatible".
+
+    A command that times out or cannot be started has read nothing about the
+    CLI's flags (2026-11-29: `cursor-agent --help` exceeded the limit on a host
+    at load 178 and the CLI was reported as lacking every required flag). That
+    outcome returns ``missing=None`` and leaves the earlier result in place; an
+    answer replaces it.
+    """
+
+    @functools.wraps(probe)
+    def run(executable: str) -> tuple[bool, tuple[str, ...] | None, str]:
+        # Read before the probe: a file replaced while it runs must not inherit its result.
+        identity = cli_file_identity(executable)
+        try:
+            compatible, missing, error = probe(executable)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, None, cli_no_answer(executable, exc)
+        CLI_VERIFIED_FILES[executable] = identity if compatible else None
+        return compatible, missing, error
+
+    return run
+
 
 def opencode_executable_candidates() -> tuple[str, ...]:
     """Return the configured OpenCode executable ceiling in preference order."""
@@ -61003,6 +61072,7 @@ def opencode_executable_candidates() -> tuple[str, ...]:
     )))
 
 
+@records_cli_compatibility
 def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], str]:
     """Require the exact headless contract used by the OpenCode runner.
 
@@ -61010,10 +61080,7 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
     cwd/config resolution, even though current 1.18.29 also honors cwd.
     """
 
-    try:
-        result = runtime_command([executable, "run", "--help"])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, OPENCODE_REQUIRED_CLI_FLAGS, concise_error_message(exc)
+    result = runtime_command([executable, "run", "--help"])
     # `opencode run --help` writes to stderr, not stdout, so probing only one
     # stream reports a compatible binary as missing every flag.
     output = f"{result.stdout}\n{result.stderr}"
@@ -61036,10 +61103,7 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
     # Permission precedence, session-fork isolation, event projection, and
     # native file ingestion were security-tested against this exact build.
     # Fail closed on upgrades until their behavior is explicitly revalidated.
-    try:
-        version_result = runtime_command([executable, "--version"])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, (), f"OpenCode CLI version probe failed: {concise_error_message(exc)}"
+    version_result = runtime_command([executable, "--version"])
     version = f"{version_result.stdout}\n{version_result.stderr}".strip()
     if version_result.returncode != 0:
         return False, (), "OpenCode CLI version probe failed"
@@ -61056,12 +61120,12 @@ def opencode_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], 
 
 
 def opencode_executable_resolution(
-) -> tuple[str | None, str | None, tuple[str, ...], str]:
+) -> tuple[str | None, str | None, tuple[str, ...] | None, str]:
     """Probe candidates once and return compatible + diagnostic details."""
 
     path = runner_env().get("PATH")
     first_installed: str | None = None
-    first_missing: tuple[str, ...] = ()
+    first_missing: tuple[str, ...] | None = ()
     first_error = ""
     for candidate in opencode_executable_candidates():
         resolved = shutil.which(candidate, path=path)
@@ -61119,6 +61183,7 @@ def cursor_executable_candidates() -> tuple[str, ...]:
     return tuple(dict.fromkeys((configured, *CURSOR_EXECUTABLE_CANDIDATES)))
 
 
+@records_cli_compatibility
 def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], str]:
     """Require the exact headless contract used by the Cursor runner.
 
@@ -61128,10 +61193,7 @@ def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], st
     all-or-nothing and read-only.
     """
 
-    try:
-        result = runtime_command([executable, "--help"])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, CURSOR_REQUIRED_CLI_FLAGS, concise_error_message(exc)
+    result = runtime_command([executable, "--help"])
     output = f"{result.stdout}\n{result.stderr}"
     lower_output = output.lower()
     has_print = "--print" in output or re.search(
@@ -61155,10 +61217,7 @@ def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], st
         )
     if missing:
         return False, missing, "required headless flags are unavailable"
-    try:
-        identity_result = runtime_command([executable, "about"])
-    except (OSError, subprocess.SubprocessError):
-        return False, (), "Cursor identity probe could not run"
+    identity_result = runtime_command([executable, "about"])
     identity_output = f"{identity_result.stdout}\n{identity_result.stderr}"
     if (
         identity_result.returncode != 0
@@ -61170,12 +61229,12 @@ def cursor_cli_compatibility(executable: str) -> tuple[bool, tuple[str, ...], st
 
 
 def cursor_executable_resolution(
-) -> tuple[str | None, str | None, tuple[str, ...], str]:
+) -> tuple[str | None, str | None, tuple[str, ...] | None, str]:
     """Probe candidates once and return compatible + diagnostic details."""
 
     path = runner_env().get("PATH")
     first_installed: str | None = None
-    first_missing: tuple[str, ...] = ()
+    first_missing: tuple[str, ...] | None = ()
     first_error = ""
     for candidate in cursor_executable_candidates():
         resolved = shutil.which(candidate, path=path)
@@ -61365,6 +61424,10 @@ class RuntimeCatalogBudgetExpired(RuntimeError):
     """A refresh ran out of time; this is not evidence of a broken runtime."""
 
 
+class RuntimeProbeUnanswered(RuntimeCatalogBudgetExpired):
+    """A probe command gave no answer; the message says which and why."""
+
+
 def runtime_catalog_budget_expired() -> bool:
     deadline = RUNTIME_CATALOG_DEADLINE.get()
     return deadline is not None and time.monotonic() >= deadline
@@ -61457,6 +61520,10 @@ def require_claude_oauth_token() -> None:
 
 def cursor_auth_probe_state(
     executable: str,
+    *,
+    # The runtime diagnostic keeps its earlier result when the check gets no
+    # answer; a turn that already failed reports "error".
+    raise_timeout: bool = False,
 ) -> Literal["ready", "unauthenticated", "error"]:
     """Return Cursor authentication state from provider-owned output.
 
@@ -61473,7 +61540,9 @@ def cursor_auth_probe_state(
         try:
             cursor_catalog_command([executable, "--list-models"])
             return "ready"
-        except (OSError, subprocess.SubprocessError, hub_provider_auth.HubLoginError):
+        except (OSError, subprocess.SubprocessError, hub_provider_auth.HubLoginError) as exc:
+            if raise_timeout and isinstance(exc, subprocess.TimeoutExpired):
+                raise
             return "error"
     api_key_configured = cursor_api_key_configured()
     command = (
@@ -61483,7 +61552,9 @@ def cursor_auth_probe_state(
     )
     try:
         result = runtime_command(command)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        if raise_timeout and isinstance(exc, subprocess.TimeoutExpired):
+            raise
         return "error"
     combined = f"{result.stdout}\n{result.stderr}"
     if api_key_configured:
@@ -61577,6 +61648,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             compatibility_error,
         ) = opencode_executable_resolution()
         if resolved is None and installed_opencode is not None:
+            if missing_flags is None:
+                raise RuntimeProbeUnanswered(compatibility_error)
             missing = ", ".join(missing_flags)
             message = (
                 "OpenCode CLI is installed but is incompatible with this "
@@ -61608,6 +61681,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             )
         try:
             version_result = runtime_command([resolved, "--version"])
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning(
                 "opencode version probe failed: %s", type(exc).__name__
@@ -61657,6 +61732,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             compatibility_error,
         ) = cursor_executable_resolution()
         if resolved is None and installed_cursor is not None:
+            if missing_flags is None:
+                raise RuntimeProbeUnanswered(compatibility_error)
             version: str | None = None
             try:
                 version_result = runtime_command(
@@ -61703,6 +61780,8 @@ def probe_runtime(backend: str) -> dict[str, Any]:
 
     try:
         version_result = runtime_command([resolved, "--version"])
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("%s version probe failed: %s", backend, type(exc).__name__)
         return runtime_diagnostic_payload(
@@ -61725,7 +61804,10 @@ def probe_runtime(backend: str) -> dict[str, Any]:
 
     if backend == BACKEND_CURSOR:
         _record_cursor_cli_version(version)
-        auth_state = cursor_auth_probe_state(resolved)
+        try:
+            auth_state = cursor_auth_probe_state(resolved, raise_timeout=True)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
         return runtime_diagnostic_payload(
             backend,
             auth_state,
@@ -61851,18 +61933,26 @@ def runtime_diagnostic(backend: str, *, force: bool = False) -> dict[str, Any]:
         if runtime_catalog_budget_expired():
             raise RuntimeCatalogBudgetExpired()
         probed = probe_runtime(backend)
-    except RuntimeCatalogBudgetExpired:
+    except RuntimeCatalogBudgetExpired as unfinished:
         # Do not cache an incomplete check or make old evidence look fresh.
         # In particular, budget starvation must not mark another provider
         # missing, incompatible, or signed out for the diagnostic cache TTL.
         with RUNTIME_DIAGNOSTICS_LOCK:
             current = dict(RUNTIME_DIAGNOSTICS.get(backend) or {})
-        if current:
+        # A ready Cursor or OpenCode result admits turns on one compatibility-
+        # probed file, so it stands only while that file is unchanged.
+        if current and (
+            backend not in (BACKEND_CURSOR, BACKEND_OPENCODE)
+            or current.get("status") != "ready"
+            or cli_file_verified(current.get("_executable"))
+        ):
             return current
         return runtime_diagnostic_payload(
             backend, "unknown", installed=None, authenticated=None,
             message=(
-                f"{runtime_display_name(backend)} check did not finish before the "
+                runtime_unchecked_message(backend, str(unfinished))
+                if isinstance(unfinished, RuntimeProbeUnanswered)
+                else f"{runtime_display_name(backend)} check did not finish before the "
                 "runtime refresh deadline. Try Re-check again."
             ),
         )
@@ -62025,7 +62115,16 @@ async def ensure_runtime_available(backend: str, *, session: dict[str, Any] | No
             compatible, missing_flags, error = await asyncio.to_thread(
                 opencode_cli_compatibility, str(diagnostic["_executable"]),
             )
-            if not compatible:
+            if missing_flags is None:
+                # No answer is not a verdict: the admitted file keeps its
+                # result while it is unchanged.
+                if not cli_file_verified(diagnostic["_executable"]):
+                    diagnostic = runtime_diagnostic_payload(
+                        backend, "unknown", installed=True, authenticated=None,
+                        executable=str(diagnostic["_executable"]),
+                        message=runtime_unchecked_message(backend, error),
+                    )
+            elif not compatible:
                 detail = error or "missing required flags: " + ", ".join(missing_flags)
                 diagnostic = runtime_diagnostic_payload(
                     backend, "error", installed=True, authenticated=None,
