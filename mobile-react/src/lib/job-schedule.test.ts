@@ -1,5 +1,5 @@
-import type { Job } from '../types'
-import { defaultScheduleWallTime, describeJobSchedule, effectiveScheduleKind, formatScheduleWallTime, JOB_INTERVAL_PRESETS_SECONDS, jobLoopsForever, jobNextRunUpdatePatch, jobScheduleFields, jobScheduleUpdatePatch, mergeScheduleWallTimePickerValue, parseScheduleWallTime, scheduleWallTimeUtcDay, validateJobNextRun, validateJobSchedule } from './job-schedule'
+import type { Event as AgentEvent, Job, Session } from '../types'
+import { activeScheduledJobTargets, defaultScheduleWallTime, describeJobSchedule, effectiveScheduleKind, formatScheduleWallTime, JOB_INTERVAL_PRESETS_SECONDS, jobLoopsForever, jobNextRunUpdatePatch, jobScheduleFields, jobScheduleUpdatePatch, mergeScheduleWallTimePickerValue, parseScheduleWallTime, scheduleWallTimeUtcDay, validateJobNextRun, validateJobSchedule } from './job-schedule'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message)
@@ -106,5 +106,84 @@ const changedRulePatch = jobScheduleUpdatePatch(recurrence, jobScheduleFields('r
   timezone: 'UTC',
 }))
 assert(Object.keys(changedRulePatch).join(',') === 'rrule' && changedRulePatch.rrule === 'FREQ=DAILY', 'editing an RRULE should patch only the changed recurrence field')
+
+const cursorJobs: Job[] = [
+  { id: 'job-chat', session_id: 'chat-cursor', title: 'Chat job', prompt: 'Ping', interval_seconds: 3600, context_mode: 'chat', backend: 'cursor' },
+  { id: 'job-standalone', session_id: 'chat-cursor', title: 'Standalone cursor', prompt: 'Ping', interval_seconds: 3600, context_mode: 'standalone', backend: 'cursor', archive_successful_runs: true },
+]
+const cursorRunChat: Pick<Session, 'id' | 'scheduled_job_run'> = {
+  id: 'run-cursor-1',
+  scheduled_job_run: { job_id: 'job-standalone', session_id: 'chat-cursor' },
+}
+const chatRunningEvents: AgentEvent[] = [
+  { id: 'e1', session_id: 'chat-cursor', seq: 1, ts: '2026-11-29T00:00:00Z', type: 'turn_started', run_id: 'run-chat-1', purpose: 'scheduled_job', job_id: 'job-chat' },
+]
+const chatTargets = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }],
+  chatRunningEvents,
+  new Set(['chat-cursor']),
+  [{ session_id: 'chat-cursor', run_id: 'run-chat-1' }],
+)
+assert(chatTargets.get('job-chat') === 'chat-cursor' && !chatTargets.has('job-standalone'), 'active chat-mode Cursor job should map to the owning chat')
+
+const unrelatedTargets = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }],
+  chatRunningEvents,
+  new Set(['chat-cursor']),
+  [{ session_id: 'chat-cursor', run_id: 'run-unrelated' }],
+)
+assert(unrelatedTargets.size === 0, 'unrelated turn on the owning chat must not mark an old scheduled job as running')
+
+const standaloneTargets = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }, cursorRunChat],
+  [{ id: 'e2', session_id: 'chat-cursor', seq: 2, ts: '2026-11-29T00:01:00Z', type: 'job_ran', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1', context_mode: 'standalone' }],
+  new Set(['run-cursor-1']),
+  [{ session_id: 'run-cursor-1', run_id: 'run-s1' }],
+)
+assert(standaloneTargets.get('job-standalone') === 'run-cursor-1', 'active standalone Cursor job should map to its run_session_id while parent chat is idle')
+
+const finishedStandaloneTargets = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }, cursorRunChat],
+  [
+    { id: 'e2', session_id: 'chat-cursor', seq: 2, ts: '2026-11-29T00:01:00Z', type: 'job_ran', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1', context_mode: 'standalone' },
+    { id: 'e3', session_id: 'chat-cursor', seq: 3, ts: '2026-11-29T00:02:00Z', type: 'job_finished', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1' },
+  ],
+  new Set(),
+  [],
+)
+assert(finishedStandaloneTargets.size === 0, 'finished standalone Cursor job must not remain marked running')
+
+const followupTurnInCompletedRunChat = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }, cursorRunChat],
+  [
+    { id: 'e2', session_id: 'chat-cursor', seq: 2, ts: '2026-11-29T00:01:00Z', type: 'job_ran', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1', context_mode: 'standalone' },
+    { id: 'e3', session_id: 'chat-cursor', seq: 3, ts: '2026-11-29T00:02:00Z', type: 'job_finished', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1' },
+  ],
+  new Set(['run-cursor-1']),
+  [],
+)
+assert(followupTurnInCompletedRunChat.size === 0, 'a follow-up user turn in a completed standalone run chat must not mark the scheduled job as running or stoppable')
+
+const followupWithActiveRuns = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }, cursorRunChat],
+  [
+    { id: 'e2', session_id: 'chat-cursor', seq: 2, ts: '2026-11-29T00:01:00Z', type: 'job_ran', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1', context_mode: 'standalone' },
+  ],
+  new Set(['run-cursor-1']),
+  [{ session_id: 'run-cursor-1', run_id: 'run-user-followup' }],
+)
+assert(followupWithActiveRuns.size === 0, 'a different active run_id in a standalone run chat must not mark the scheduled job as running')
 
 console.log('job schedule regressions passed')

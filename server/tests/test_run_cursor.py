@@ -6425,8 +6425,11 @@ class CursorFileDeliveryInstructionTests(unittest.TestCase):
             )
         current = agent_server.cursor_instruction_hash("chat-x", {}, manifest)
 
-        self.assertEqual(agent_server.CURSOR_PROMPT_POLICY_VERSION, "6")
+        self.assertEqual(agent_server.CURSOR_PROMPT_POLICY_VERSION, "7")
         self.assertNotEqual(previous, current)
+        self.assertIn("`/loop`", agent_server.CURSOR_PROMPT_PRELUDE)
+        self.assertIn("`notify_on_output`", agent_server.CURSOR_PROMPT_PRELUDE)
+        self.assertIn("Jobs helper", agent_server.CURSOR_PROMPT_PRELUDE)
 
 
 class CursorCanvasInstructionTests(unittest.TestCase):

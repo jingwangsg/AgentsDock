@@ -201,6 +201,8 @@ def command_create(args: argparse.Namespace) -> Any:
         "context_mode": args.context_mode,
         "chat_routes": list(args.chat_route or []),
     }
+    if args.archive_successful_runs:
+        payload["archive_successful_runs"] = True
     encoded_chat_id = urllib.parse.quote(chat_id, safe="")
     return {"job": checked_job(api_request("POST", f"/api/agent/sessions/{encoded_chat_id}/jobs", payload))}
 
@@ -248,6 +250,8 @@ def command_update(args: argparse.Namespace) -> Any:
         patch["loop"] = args.loop
     if args.enabled is not None:
         patch["enabled"] = args.enabled
+    if args.archive_successful_runs is not None:
+        patch["archive_successful_runs"] = args.archive_successful_runs
     if args.chat_route is not None:
         patch["chat_routes"] = list(args.chat_route)
     elif args.clear_chat_routes:
@@ -331,6 +335,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="continue in the parent chat (default) or start a new chat for every run",
     )
     create_parser.add_argument(
+        "--archive-successful-runs",
+        action="store_true",
+        help="for standalone runs, archive each run chat after a successful run unless the user writes in it",
+    )
+    create_parser.add_argument(
         "--chat-route",
         action="append",
         type=chat_route_selection,
@@ -368,6 +377,17 @@ def build_parser() -> argparse.ArgumentParser:
     enabled_group = update_parser.add_mutually_exclusive_group()
     enabled_group.add_argument("--enable", dest="enabled", action="store_true")
     enabled_group.add_argument("--disable", dest="enabled", action="store_false")
+    archive_group = update_parser.add_mutually_exclusive_group()
+    archive_group.add_argument(
+        "--archive-successful-runs",
+        dest="archive_successful_runs",
+        action="store_true",
+    )
+    archive_group.add_argument(
+        "--no-archive-successful-runs",
+        dest="archive_successful_runs",
+        action="store_false",
+    )
     update_routes = update_parser.add_mutually_exclusive_group()
     update_routes.add_argument(
         "--chat-route",
@@ -388,6 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
         handler=command_update,
         loop=None,
         enabled=None,
+        archive_successful_runs=None,
         chat_route=None,
         clear_chat_routes=False,
     )

@@ -23,20 +23,30 @@ const EMPTY_EVENTS: AgentEvent[] = []
 export function ScheduledJobsPopover({ session }: { session: Session }) {
   useLocale()
   const allJobs = useAppStore(state => state.jobs)
+  const sessions = useAppStore(state => state.sessions)
   const health = useAppStore(state => state.health)
   const runtimeCatalog = useAppStore(state => state.runtimeCatalog)
   const events = useAppStore(state => state.snapshots[session.id]?.events ?? EMPTY_EVENTS)
-  const sessionActive = useAppStore(state => state.activeSessionIds.has(session.id))
-  const activeRunId = useAppStore(state => {
-    const run = state.health?.active_runs?.find(candidate => candidate.session_id === session.id)
+  const activeSessionIds = useAppStore(state => state.activeSessionIds)
+  const sessionActive = activeSessionIds.has(session.id)
+  const activeRuns = health?.active_runs
+  const activeRunId = useMemo(() => {
+    const run = activeRuns?.find(candidate => candidate.session_id === session.id)
     return typeof run?.run_id === 'string' && run.run_id.trim() ? run.run_id.trim() : null
-  })
+  }, [activeRuns, session.id])
   const jobs = useMemo(() => allJobs.filter(job => job.session_id === session.id), [allJobs, session.id])
   const stoppableJobId = useMemo(() => activeScheduledJobId(events, activeRunId), [activeRunId, events])
+  const standaloneRunningTargets = useMemo(
+    () => activeStandaloneJobTargets(jobs, session.id, sessions, events, activeSessionIds, activeRuns),
+    [activeRuns, activeSessionIds, events, jobs, session.id, sessions]
+  )
   const runningJobIds = useMemo(() => {
-    if (activeRunId) return new Set(stoppableJobId ? [stoppableJobId] : [])
-    return currentRunningJobIds(events, sessionActive)
-  }, [activeRunId, events, sessionActive, stoppableJobId])
+    const ids = activeRunId
+      ? new Set(stoppableJobId ? [stoppableJobId] : [])
+      : currentRunningJobIds(events, sessionActive, session.id)
+    for (const jobId of standaloneRunningTargets.keys()) ids.add(jobId)
+    return ids
+  }, [activeRunId, events, session.id, sessionActive, standaloneRunningTargets, stoppableJobId])
   const [open, setOpen] = useState(false)
   const [pendingAction, setPendingAction] = useState<string | null>(null)
   const [deleteCandidate, setDeleteCandidate] = useState<Job | null>(null)
@@ -96,9 +106,9 @@ export function ScheduledJobsPopover({ session }: { session: Session }) {
     replaceJob(updated)
     trackEvent(enable ? 'scheduled_job_resumed' : 'scheduled_job_paused')
   }
-  const stopJob = async () => {
-    await useAppStore.getState().stopTurnForSession(session.id)
-    if (!useAppStore.getState().activeSessionIds.has(session.id)) trackEvent('scheduled_job_run_cancelled')
+  const stopJob = async (targetSessionId: string) => {
+    await useAppStore.getState().stopTurnForSession(targetSessionId)
+    if (!useAppStore.getState().activeSessionIds.has(targetSessionId)) trackEvent('scheduled_job_run_cancelled')
   }
   const requestDelete = (job: Job) => {
     setOpen(false)
@@ -137,7 +147,8 @@ export function ScheduledJobsPopover({ session }: { session: Session }) {
             const status: JobMenuStatus = running ? 'running' : job.enabled === false ? 'disabled' : 'scheduled'
             const statusLabel = jobStatusLabel(status)
             const runtimeError = scheduledJobRuntimeError(job, session, health, runtimeCatalog)
-            const stoppable = stoppableJobId === job.id
+            const stopTargetSessionId = stoppableJobId === job.id ? session.id : (standaloneRunningTargets.get(job.id) ?? null)
+            const stoppable = stopTargetSessionId !== null
             const runPending = job.manual_run_pending === true
             const busy = pendingAction !== null
             return <ContextMenu.Root key={job.id}>
@@ -148,7 +159,7 @@ export function ScheduledJobsPopover({ session }: { session: Session }) {
               </button></ContextMenu.Trigger>
               <ContextMenu.Portal><ContextMenu.Content className="menu-content jobs-row-menu" onCloseAutoFocus={event => event.preventDefault()}>
                 <ContextMenu.Item className="menu-item" disabled={busy || running || runPending || Boolean(runtimeError)} title={runtimeError || undefined} onSelect={() => void perform(`${job.id}:run`, () => runJob(job))}>{pendingAction === `${job.id}:run` ? <LoaderCircle className="spin" size={14} /> : <Play size={14} aria-hidden="true" />}{runPending ? t('ui.ScheduledJobsPopover.runPending') : t('ui.ScheduledJobsPopover.runOnce')}</ContextMenu.Item>
-                {stoppable && <ContextMenu.Item className="menu-item" disabled={busy} onSelect={() => void perform(`${job.id}:stop`, stopJob)}>{pendingAction === `${job.id}:stop` ? <LoaderCircle className="spin" size={14} /> : <Square size={14} aria-hidden="true" />}{t('ui.ScheduledJobsPopover.stopCurrentRun')}</ContextMenu.Item>}
+                {stoppable && <ContextMenu.Item className="menu-item" disabled={busy} onSelect={() => void perform(`${job.id}:stop`, () => stopJob(stopTargetSessionId))}>{pendingAction === `${job.id}:stop` ? <LoaderCircle className="spin" size={14} /> : <Square size={14} aria-hidden="true" />}{t('ui.ScheduledJobsPopover.stopCurrentRun')}</ContextMenu.Item>}
                 <ContextMenu.Item className="menu-item" disabled={busy || Boolean(job.enabled === false && runtimeError)} title={job.enabled === false ? runtimeError || undefined : undefined} onSelect={() => void perform(`${job.id}:toggle`, () => toggleJob(job))}>{pendingAction === `${job.id}:toggle` ? <LoaderCircle className="spin" size={14} /> : job.enabled === false ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}{job.enabled === false ? t('ui.ScheduledJobsPopover.resumeSchedule') : t('ui.ScheduledJobsPopover.pauseSchedule')}</ContextMenu.Item>
                 <ContextMenu.Separator className="menu-separator" />
                 <ContextMenu.Item className="menu-item" onSelect={() => editJob(job)}><Pencil size={14} aria-hidden="true" />{t("ui.ScheduledJobsPopover.edit_scheduled_job_457a92b")}</ContextMenu.Item>
@@ -242,12 +253,72 @@ function activeScheduledJobId(events: AgentEvent[], activeRunId: string | null):
   return latest?.running ? latest.jobId : null
 }
 
-function currentRunningJobIds(events: AgentEvent[], sessionActive: boolean): Set<string> {
+function activeStandaloneJobTargets(
+  jobs: readonly Job[],
+  ownerSessionId: string,
+  sessions: readonly Session[],
+  events: readonly AgentEvent[],
+  activeSessionIds: ReadonlySet<string>,
+  activeRuns: Health['active_runs']
+): Map<string, string> {
+  const activeRunSessions = new Set<string>(activeSessionIds)
+  const activeRunIdBySession = new Map<string, string>()
+  for (const run of activeRuns ?? []) {
+    const sid = typeof run?.session_id === 'string' ? run.session_id.trim() : ''
+    if (!sid) continue
+    activeRunSessions.add(sid)
+    const runId = typeof run?.run_id === 'string' ? run.run_id.trim() : ''
+    if (runId) activeRunIdBySession.set(sid, runId)
+  }
+  const ownedJobIds = new Set(jobs.map(job => job.id))
+  const targets = new Map<string, string>()
+  if (!activeRunSessions.size || !ownedJobIds.size) return targets
+  const latestByRunChat = new Map<string, { jobId: string; runSessionId: string; order: number; running: boolean; runId: string | null }>()
+  for (const event of events) {
+    const jobId = String(event.job_id || event.job?.id || '').trim()
+    const runSessionId = String(event.run_session_id || '').trim()
+    if (!jobId || !runSessionId || runSessionId === ownerSessionId || !ownedJobIds.has(jobId)) continue
+    const running = jobEventRunningState(event)
+    if (running == null) continue
+    const order = Math.max(
+      Number(event.seq || 0),
+      Number(event.job_status_seq || 0),
+      Number(event.job_latest_status_seq || 0),
+      Number(event.job_run_status_seq || 0)
+    )
+    const runId = String(event.run_id || event.job_status_run_id || event.job_latest_status_run_id || event.job_latest_run_id || '').trim() || null
+    const key = `${jobId}:${runSessionId}`
+    const current = latestByRunChat.get(key)
+    if (!current || order >= current.order) latestByRunChat.set(key, { jobId, runSessionId, order, running, runId })
+  }
+  for (const candidate of sessions) {
+    const marker = candidate.scheduled_job_run
+    if (!marker || marker.session_id !== ownerSessionId || !ownedJobIds.has(marker.job_id) || !activeRunSessions.has(candidate.id)) {
+      continue
+    }
+    const latest = latestByRunChat.get(`${marker.job_id}:${candidate.id}`)
+    if (latest && !latest.running) continue
+    const activeRunId = activeRunIdBySession.get(candidate.id)
+    if (activeRunId && latest?.runId && activeRunId !== latest.runId) continue
+    targets.set(marker.job_id, candidate.id)
+  }
+  for (const state of latestByRunChat.values()) {
+    if (!state.running || !activeRunSessions.has(state.runSessionId) || targets.has(state.jobId)) continue
+    const activeRunId = activeRunIdBySession.get(state.runSessionId)
+    if (activeRunId && state.runId && activeRunId !== state.runId) continue
+    targets.set(state.jobId, state.runSessionId)
+  }
+  return targets
+}
+
+function currentRunningJobIds(events: AgentEvent[], sessionActive: boolean, ownerSessionId: string): Set<string> {
   if (!sessionActive) return new Set()
   const latest = new Map<string, { order: number; running: boolean }>()
   for (const event of events) {
     const jobId = String(event.job_id || event.job?.id || '').trim()
     if (!jobId) continue
+    const runSessionId = String(event.run_session_id || '').trim()
+    if (runSessionId && runSessionId !== ownerSessionId) continue
     const running = jobEventRunningState(event)
     if (running == null) continue
     const order = Math.max(

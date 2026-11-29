@@ -1811,7 +1811,8 @@ PROVIDER_TOOL_DESCRIPTION = (
     "with arguments=[mentions] to discover selected @@ references. Read @@bulletin with "
     "[bulletin, --mention, N], or mail from @@NAME with [inbox, --mention, N], using its "
     "returned mention_index; then [read, MESSAGE_ID, --team, TEAM_ID] for full content. "
-    "Reading needs no manual Route operation and must not send or post a message."
+    "Reading needs no manual Route operation and must not send or post a message. "
+    "Jobs: list|get|runs|create|update|delete."
 )
 API_CONTRACT_VERSION = 28
 SESSION_ORDER_STEP = 1000.0
@@ -2089,7 +2090,7 @@ SYSTEM_PROMPT = CLAUDE_PROMPT_PRELUDE
 # v8: static provider-authority usage and cross-chat delivery provenance moved
 # from every per-turn prompt into these thread instructions (context diet).
 CODEX_THREAD_POLICY_VERSION = "11"
-CURSOR_PROMPT_POLICY_VERSION = "6"
+CURSOR_PROMPT_POLICY_VERSION = "7"
 # Native permissions remain in force; the private run profile adds only MCP.
 CURSOR_FILE_DELIVERY_ADDENDUM = """\
 Delivering files in this Cursor session:
@@ -2129,7 +2130,7 @@ You are operating through AgentsDock, backed by AgentsServer.
 - This is AgentsDock, not Slack: create files locally and deliver them through the AgentsDock provider tool below, never through Slack sharing. A configured Slack MCP server's tools, including its file search and listing tools, remain available for Slack tasks.
 - Link editor-readable files with Markdown paths relative to the chat working directory, optionally with `#L42`; do not use `file://`. After creating a git worktree, tell the user its absolute path as a Markdown link: `[/abs/path](/abs/path)`.
 - Publish user-facing files, images included, only through the run-bound AgentsDock provider tool; chat Markdown cannot display a local image (`![](path)` renders broken). Say “attached” only after a successful JSON receipt; if the tool returns an error, quote it and give the absolute path. Older-server fallback, only when the tool is absent: write `{{"files":["/absolute/path.ext"]}}` to `{manifest_path}` and say only “submitted for attachment.” Use absolute paths and playable `.mp4`/`.mov` videos.
-- Never rely on provider-local timers, loops, or detached processes to wake this AgentsDock chat or deliver a later reply. Manage durable scheduled jobs only when explicitly asked and only through the Jobs helper in the run-bound provider tool; query it instead of relying on a prompt snapshot.
+- Never use Cursor's `/loop` skill, `notify_on_output` sleep loops, or other provider-local timers or detached processes to wake this AgentsDock chat or deliver a later reply. Manage durable scheduled jobs only when explicitly asked and only through the Jobs helper in the run-bound provider tool; query it instead of relying on a prompt snapshot.
 - Use the Chats helper through the run-bound provider tool for cross-chat messages.
 - The persistent terminal is tmux session `{terminal_session}`; inspect it read-only unless the user explicitly asks you to operate it.
 - Check installed skills and project playbooks before claiming a specialized environment or remote path is unavailable.
@@ -13944,15 +13945,19 @@ class JobStore:
                 team_references=team_references,
             )
             run_session_id = session_id
+            parent = parent_session or {}
+            parent_backend = str(parent.get("backend") or DEFAULT_BACKEND)
+            run_backend = (
+                str(job.get("backend") or parent_backend)
+                if context_mode == "standalone"
+                else parent_backend
+            )
             if context_mode == "standalone":
                 # Like a Codex cron automation, every run starts a new chat
                 # titled after the job, with the parent's settings, whether or
                 # not the parent is busy; the user can continue it afterwards.
                 # report_standalone_job_run archives it only when the job
                 # archives successful runs.
-                parent = parent_session or {}
-                parent_backend = str(parent.get("backend") or DEFAULT_BACKEND)
-                run_backend = str(job.get("backend") or parent_backend)
                 same_backend = run_backend == parent_backend
                 run_chat = await STORE.create(CreateSessionRequest(
                     title=str(job.get("title") or jid),
@@ -14021,6 +14026,7 @@ class JobStore:
             "job": ran_job,
             "job_id": jid,
             "run_id": result["run_id"],
+            "backend": run_backend,
             "job_scheduled_run_at": scheduled_run_at,
             "manual_run": manual,
             "context_mode": context_mode,
@@ -49412,6 +49418,7 @@ async def report_standalone_job_run(session_id: str, event: dict[str, Any]) -> N
         "job_title": title,
         "run_id": event.get("run_id"),
         "run_session_id": session_id,
+        "backend": event.get("backend") or (STORE.sessions.get(session_id) or {}).get("backend"),
         "job_scheduled_run_at": event.get("job_scheduled_run_at"),
         "exit_code": event.get("exit_code"),
         "is_error": event.get("is_error"),

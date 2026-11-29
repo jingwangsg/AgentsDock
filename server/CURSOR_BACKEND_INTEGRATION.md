@@ -185,17 +185,25 @@ resume.
   `import_history = false` and describe this as provider-context resume.
 - A Cursor fork never inherits the provider ID. It preserves the permission
   mode and receives bounded memory once on its first successful turn.
-- `provider_context_mode = "standalone"` is supported for scheduled/manual
-  jobs, including a one-off Cursor backend override from a Claude/Codex parent.
-  Provider identity, instruction hash, and memory-consumption state remain
-  isolated from the parent chat.
+- `context_mode = "chat"` and `context_mode = "standalone"` are both supported
+  for scheduled and manual jobs (`interval`, `cron`, `rrule`, `archive_successful_runs`,
+  `@Chat` / `@@Team` route hints, and `provider_jobs_access`), including a
+  standalone Cursor run started from a Claude or Codex parent chat. Each
+  standalone run starts a fresh chat with isolated provider identity,
+  instruction hash, and memory state, and reports its `backend` and outcome
+  back to the owning chat.
+- Cursor CLI `2026.11.22` does not provide a local durable scheduled-job CLI
+  or print-mode timer wakeup (its `/loop` skill uses Cloud Agent timers or
+  interactive `notify_on_output` shell loops that do not survive `-p` turns).
+  AgentsServer's `JobStore` scheduler and run-bound MCP `jobs` helper
+  (`agentsdock_jobs.py`) are therefore the authoritative durable scheduling
+  path for Cursor chats.
 
 ## Cross-chat and digest compatibility
 
-Cursor can be a route-granted *source* and can use server ACL helper commands
-to contact supported Claude/Codex targets. Cursor is not advertised in
-`cross_chat_handoffs_v1.supported_target_backends` for direct handoff delivery
-because it lacks a trusted instruction channel.
+Cursor can act as both a route-granted source and a same-server target
+(`cross_chat_handoffs_v1.supported_target_backends` advertises `cursor` when
+Cursor runtime diagnostics are ready) via its run-bound MCP helper.
 
 The older context-digest workflow is provider-neutral and supports Cursor as
 source or target: generation and delivery are ordinary turns in the selected

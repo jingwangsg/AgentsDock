@@ -165,7 +165,42 @@ class StandaloneRunChatTests(unittest.IsolatedAsyncioTestCase):
         ran = [call.args for call in events.await_args_list if call.args[1] == "job_ran"]
         self.assertEqual(len(ran), 1)
         self.assertEqual(ran[0][2]["run_session_id"], run_chat_id)
+        self.assertEqual(ran[0][2]["backend"], "gemini")
         self.assertEqual(ran[0][2]["message"], "Scheduled job ran in a new chat: Monitor standalone")
+
+    async def test_cursor_standalone_run_isolates_cross_backend_settings_and_reports_backend(self) -> None:
+        store = agent_server.JobStore()
+        store.jobs = {
+            "job_cursor_standalone": {
+                **due_job("job_cursor_standalone", "standalone"),
+                "backend": agent_server.BACKEND_CURSOR,
+            }
+        }
+        sessions = {PARENT: parent_session()}
+        start_turn = AsyncMock(return_value={"run_id": "run_cursor_standalone"})
+        events = AsyncMock()
+        with (
+            patch.object(agent_server.STORE, "sessions", sessions),
+            patch.object(agent_server.STORE, "save", new_callable=AsyncMock),
+            patch.object(agent_server, "BUSY_SESSIONS", set()),
+            patch.object(agent_server, "start_turn", start_turn),
+            patch.object(agent_server, "append_event", events),
+            patch.object(store, "save", new_callable=AsyncMock),
+        ):
+            result = await store.run_job("job_cursor_standalone")
+
+        self.assertEqual(result["run_id"], "run_cursor_standalone")
+        run_chat_id = start_turn.await_args.args[0]
+        run_chat = sessions[run_chat_id]
+        self.assertEqual(run_chat["backend"], agent_server.BACKEND_CURSOR)
+        self.assertIsNone(run_chat["model"])
+        self.assertIsNone(run_chat["effort"])
+        self.assertEqual(run_chat["cwd"], "/tmp/work")
+        self.assertEqual(run_chat["system_prompt"], "Be brief.")
+        ran = [call.args for call in events.await_args_list if call.args[1] == "job_ran"]
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(ran[0][2]["backend"], agent_server.BACKEND_CURSOR)
+        self.assertEqual(ran[0][2]["run_session_id"], run_chat_id)
 
     async def test_failed_admission_deletes_the_empty_run_chat(self) -> None:
         store = agent_server.JobStore()
@@ -277,6 +312,7 @@ class StandaloneRunReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session_id, PARENT)
         self.assertEqual(payload["run_session_id"], "sess_run")
         self.assertEqual(payload["run_id"], "run_standalone")
+        self.assertEqual(payload["backend"], agent_server.BACKEND_CODEX)
         self.assertEqual(payload["result_text"], "Training is at step 1200.")
         self.assertEqual(agent_server.scheduled_job_run_status({"type": "job_finished", **payload}), "completed")
         # Like a Codex cron run, the run chat stays in the chat list by default.

@@ -2082,7 +2082,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (result.stopped) {
           const activeSessionIds = new Set(state.activeSessionIds)
           activeSessionIds.delete(id)
-          return { activeSessionIds, stoppingSessionIds }
+          return {
+            activeSessionIds,
+            health: healthWithLiveActivity(state.health, id, { active: false }),
+            stoppingSessionIds
+          }
         }
         return {
           stoppingSessionIds,
@@ -4775,6 +4779,18 @@ function updateActiveSessionsWithHint(current: Set<string>, event: Event, active
   // the provider turn alive, so treating this as a real stop makes the header
   // flash idle before the steered logical run is projected.
   if (isNativeSteerTransitionStop(event)) return current
+  if ((event.type === 'job_ran' || event.type === 'job_finished')
+    && typeof event.run_session_id === 'string'
+    && event.run_session_id.trim()
+    && event.run_session_id.trim() !== event.session_id) {
+    const runSessionId = event.run_session_id.trim()
+    const desired = event.type === 'job_ran'
+    if (desired === current.has(runSessionId)) return current
+    const next = new Set(current)
+    if (desired) next.add(runSessionId)
+    else next.delete(runSessionId)
+    return next
+  }
   const terminal = event.type === 'turn_finished' || event.type === 'turn_stopped'
   if (event.type !== 'turn_started' && !terminal) return current
   const desired = activeHint ?? event.type === 'turn_started'
@@ -5145,8 +5161,18 @@ function flushLiveEvents(forceAll = false): void {
         if ((liveEventActivityEpochs.get(event) ?? liveActivityAuthorityEpoch) < liveActivityAuthorityEpoch) continue
         const hint = liveEventActivityHints.get(event)
         activeSessionIds = updateActiveSessionsWithHint(activeSessionIds, event, hint?.active)
-        if (hint && !isImportedHistoryRecord(event) && !isImportedProviderControlMetadata(event)) {
-          health = healthWithLiveActivity(health, event.session_id, hint)
+        if (!isImportedHistoryRecord(event) && !isImportedProviderControlMetadata(event)) {
+          if (hint) {
+            health = healthWithLiveActivity(health, event.session_id, hint)
+          } else if ((event.type === 'job_ran' || event.type === 'job_finished')
+            && typeof event.run_session_id === 'string'
+            && event.run_session_id.trim()
+            && event.run_session_id.trim() !== event.session_id) {
+            health = healthWithLiveActivity(health, event.run_session_id.trim(), {
+              active: event.type === 'job_ran',
+              runId: typeof event.run_id === 'string' ? event.run_id : undefined
+            })
+          }
         }
       }
       if (!snapshot) continue
@@ -5344,6 +5370,8 @@ function liveEventRequiresPromptFlush(event: Event): boolean {
     || event.type === 'turn_started'
     || event.type === 'turn_finished'
     || event.type === 'turn_stopped'
+    || event.type === 'job_ran'
+    || event.type === 'job_finished'
     || event.type === 'error'
     || event.type.startsWith('emergency_alert_')
 }

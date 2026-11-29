@@ -3,6 +3,7 @@ import { rememberedFolderOrder, sharesFolderOrder, sidebarFolderOrder, unreadCou
 import { sessionNeedsProviderInteraction } from '../lib/claude-controls'
 import { newIdempotencyKey } from '../lib/team-network'
 import { remoteChatTitlesFrom } from '../lib/live-chat-title'
+import { isImportedHistoryRecord, isImportedProviderControlMetadata } from '../lib/provider-origin'
 import { AppState as NativeAppState, Linking } from 'react-native'
 import NetInfo from '@react-native-community/netinfo'
 import * as Notifications from 'expo-notifications'
@@ -952,6 +953,7 @@ interface AppState {
   endTurnAdmission(sessionId: string, token: string): void
   sendPrompt(steer?: boolean, expectedGeneration?: number, expectedSessionId?: string, options?: SendPromptOptions): Promise<boolean>
   stopTurn(expectedGeneration?: number, expectedSessionId?: string): Promise<void>
+  stopSessionTurn(sessionId: string, expectedGeneration?: number): Promise<void>
   attachFiles(files: UploadRef[], expectedGeneration?: number, expectedSessionId?: string): Promise<void>
   removeUpload(fileId: string, expectedGeneration?: number, expectedSessionId?: string): void
   removeFailedUpload(fileUri: string, expectedGeneration?: number, expectedSessionId?: string): void
@@ -3290,6 +3292,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const id = expectedSessionId ?? get().selectedSessionId
     if (!id) return
     if (get().selectedSessionId !== id) return
+    await get().stopSessionTurn(id, expectedGeneration)
+  },
+
+  async stopSessionTurn(sessionId, expectedGeneration) {
+    const id = sessionId.trim()
+    if (!id) return
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope) return
     const inFlightKey = `${scope.generation}:${id}`
@@ -3312,7 +3320,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         return
       }
       activeSessionRevision += 1
-      set(state => { const active = new Set(state.activeSessionIds); active.delete(id); return { activeSessionIds: active } })
+      set(state => {
+        const active = new Set(state.activeSessionIds)
+        active.delete(id)
+        const health = state.health
+          ? {
+              ...state.health,
+              ...(state.health.active ? { active: state.health.active.filter(sid => sid !== id) } : {}),
+              ...(state.health.active_sessions ? { active_sessions: state.health.active_sessions.filter(sid => sid !== id) } : {}),
+              ...(state.health.active_runs ? { active_runs: state.health.active_runs.filter(run => run.session_id !== id) } : {}),
+            }
+          : state.health
+        return { activeSessionIds: active, health }
+      })
     } catch (error) { if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) }) }
     finally {
       stopTurnInFlight.delete(inFlightKey)
@@ -5935,7 +5955,15 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
   if (event.type === 'subagent_state') set(state => ({ subagentsBySession: withSubagentStates(state.subagentsBySession, sessionId, [event]) }))
   const nativeSteerSupersession = isNativeSteerSupersession(event)
   const terminalEvent = ['turn_finished', 'turn_stopped', 'error'].includes(event.type) && !nativeSteerSupersession
-  if (event.type === 'turn_started' || event.type === 'process_started' || terminalEvent) {
+  const standaloneRunSessionId = !isImportedHistoryRecord(event)
+    && !isImportedProviderControlMetadata(event)
+    && (event.type === 'job_ran' || event.type === 'job_finished')
+    && typeof event.run_session_id === 'string'
+    && event.run_session_id.trim()
+    && event.run_session_id.trim() !== sessionId
+    ? event.run_session_id.trim()
+    : null
+  if (event.type === 'turn_started' || event.type === 'process_started' || terminalEvent || standaloneRunSessionId) {
     activeSessionRevision += 1
   }
   set(state => {
@@ -5948,6 +5976,12 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
     } else if (terminalEvent && active.has(sessionId)) {
       active = new Set(active)
       active.delete(sessionId)
+    } else if (standaloneRunSessionId && event.type === 'job_ran' && !active.has(standaloneRunSessionId)) {
+      active = new Set(active)
+      active.add(standaloneRunSessionId)
+    } else if (standaloneRunSessionId && event.type === 'job_finished' && active.has(standaloneRunSessionId)) {
+      active = new Set(active)
+      active.delete(standaloneRunSessionId)
     }
     const updateSessionMetadata = !SESSION_METADATA_PASSIVE_EVENT_TYPES.has(event.type)
     const updatedSessions = updateSessionMetadata

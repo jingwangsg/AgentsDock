@@ -1208,6 +1208,7 @@ export interface Job {
   loop?: boolean | null
   enabled?: boolean | null
   context_mode?: JobContextMode | null
+  archive_successful_runs?: boolean | null
   backend?: Backend | null
   model?: string | null
   effort?: string | null
@@ -1303,6 +1304,8 @@ export interface ScheduledJobsCapability extends ServerCapability {
   features?: {
     next_run_reset?: boolean
     interval_next_run_reanchors?: boolean
+    standalone_runs_open_new_chat?: boolean
+    archive_successful_runs?: boolean
     [key: string]: JsonValue | undefined
   }
 }
@@ -1751,12 +1754,13 @@ export interface Health {
   api_contract_version?: number
   active?: string[]
   active_sessions?: string[]
+  active_runs?: Array<{ session_id?: string | null; run_id?: string | null; backend?: Backend | null }>
   max_active_agent_runs?: number
   default_cwd?: string | null
   queued?: Record<string, number>
   runtimes?: Record<string, RuntimeDiagnostic>
   capabilities?: HealthCapabilities
-  [key: string]: JsonValue | Record<string, RuntimeDiagnostic> | HealthCapabilities | undefined
+  [key: string]: JsonValue | Array<{ session_id?: string | null; run_id?: string | null; backend?: Backend | null }> | Record<string, RuntimeDiagnostic> | HealthCapabilities | undefined
 }
 
 export interface ServerUpdateStatus {
@@ -1921,6 +1925,7 @@ export interface CreateJobInput {
   max_runs?: number | null
   enabled: boolean
   context_mode?: JobContextMode
+  archive_successful_runs?: boolean
   backend?: Backend | null
   model?: string | null
   effort?: string | null
@@ -1940,5 +1945,6 @@ export interface UpdateJobInput {
   max_runs?: number | null
   enabled?: boolean | null
   context_mode?: JobContextMode
+  archive_successful_runs?: boolean
   backend?: Backend | null
 }
