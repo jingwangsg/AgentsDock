@@ -80,6 +80,9 @@ test('a followed job that ends well reports the restart of an update-all and cle
     await act(async () => { progress({ phase: 'health', message: 'Waiting for the server behind the tunnel…' }) })
     await act(async () => { finish({ failures: null, restarted }) })
     assert.equal(texts(tree.root).includes('Updated and restarted.'), shown)
+    // An update-all keeps its last lines beside "Updated and restarted."; one server's deploy that ended well leaves
+    // nothing under the button.
+    assert.equal(texts(tree.root).includes('Waiting for the server behind the tunnel…'), shown)
     assert.equal(texts(tree.root).includes('A deployment or update is running on the hub.'), false)
     assert.equal(button(tree.root, updateAllLabel).props.disabled, false)
     await act(async () => { tree.unmount() })

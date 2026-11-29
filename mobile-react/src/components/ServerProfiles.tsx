@@ -477,6 +477,8 @@ export function ServerProfilesManager({
       setUpdateAllLog(current => [...current.slice(-5), entry])
     }).then(result => {
       if (!open || !result) return
+      // One server's deploy that ended well leaves no status line, so its progress lines go too.
+      if (!result.failures && !result.restarted) setUpdateAllLog([])
       setUpdateAll(result.failures ? { working: false, failed: true, text: `Some steps failed: ${result.failures}` }
         : result.restarted ? { working: false, text: 'Updated and restarted.' } : null)
     }, error => {
