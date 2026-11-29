@@ -352,7 +352,7 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
         ? cliFailures?.length
           ? { kind: 'redeploy', failed: true, text: t('hub.redeployedCliFailures', { failures: cliFailures.join('; ') }) }
           : { kind: 'redeploy', text: t('hub.redeployed') }
-        : { kind: 'redeploy', confirm: true, text: running === null ? t('hub.redeployUnchecked') : t('hub.redeployRunning', { count: running }) })
+        : { kind: 'redeploy', confirm: true, text: running === null ? t('hub.redeployUnchecked') : running === 0 ? t('hub.redeployBackground') : t('hub.redeployRunning', { count: running }) })
     } catch (error) {
       noteRow(profile.id, { kind: 'redeploy', failed: true, text: cleanIPCError(errorMessage(error)) })
     } finally {
@@ -487,7 +487,9 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
           <small role="status">{t('updateAll.running', {
             servers: updateAllConfirm.map(server => server.running === null
               ? t('updateAll.unchecked', { server: server.name })
-              : t('updateAll.count', { server: server.name, count: server.running })).join(', ')
+              : server.running === 0
+                ? t('updateAll.background', { server: server.name })
+                : t('updateAll.count', { server: server.name, count: server.running })).join(', ')
           })}</small>
           <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void updateAll(true)}>{t('updateAll.anyway')}</button>
           <button type="button" className="quiet-button" onClick={() => setUpdateAllConfirm(null)}>{t('editor.cancel')}</button>

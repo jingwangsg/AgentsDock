@@ -1901,8 +1901,9 @@ export class AppService {
 
   /**
    * Server list "Redeploy": the hub uploads its server code to one of its remotes and restarts it there
-   * (server/remote_servers.py), whichever profile is active. The restart stops the remote's running chats,
-   * so without `force` it only reports them: a count, or null when the remote could not be checked.
+   * (server/remote_servers.py), whichever profile is active. The restart stops the remote's running chats and
+   * background work, so without `force` it stops at a remote with any and reports its running chats: a count
+   * (0: background work only), or null when the remote could not be checked.
    * `confirmed`: the user accepted that they stop, so the hub's deploy does not wait for them. Update &
    * redeploy all skips this check with `force` and passes its own answer.
    */
@@ -1918,18 +1919,15 @@ export class AppService {
     const serverUrl = this.settings.serverUrl(profileId)
     if (!hub || !isHubRemoteUrl(hub.serverUrl, serverUrl)) throw new Error('Only servers the hub deployed can be redeployed.')
     if (this.remoteDeploy) throw new Error('A remote server deployment is already running.')
-    if (!force) {
-      const probe = this.clientFactory(serverUrl, await this.settings.accessTokenForConnectionAsync(profileId))
-      // Unreachable (for example the hub's tunnel is down) says nothing about the chats running there.
-      const running = await probe.health().then(health => health.active?.length ?? 0, () => null)
-      probe.dispose()
-      if (running !== 0) return { redeployed: false, running }
-    }
     // The hub profile's own token: a rotated hub token is not copied into existing remote profiles.
     const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
     let cliFailures: string[] | undefined
     try {
       const remoteId = serverUrl.slice(`${normalizeServerURL(hub.serverUrl)}/api/remote/`.length)
+      if (!force) {
+        const { running, waits } = await this.remoteRunningWork(client, remoteId)
+        if (waits) return { redeployed: false, running }
+      }
       const job = await this.followHubJob(client, (await client.startRemoteRedeploy(remoteId, confirmed)).job_id, onProgress)
       if (job.error) throw new Error(job.error)
       cliFailures = job.cli_failures
@@ -1938,6 +1936,18 @@ export class AppService {
     }
     this.requestInactiveProfileHealthSweep()
     return { redeployed: true, running: 0, cliFailures }
+  }
+
+  /**
+   * What a redeploy of one of the hub's remotes would stop, as the hub reports it: the remote's running chats
+   * (null: it did not answer the hub; for example the tunnel is down) and `waits`, whether the user is asked
+   * first. The hub's `deploy_waits` is the test its deploy waits by, so it also counts background agents, shells
+   * and queued messages without a running chat; a hub from before the field knows only the running chats.
+   */
+  private async remoteRunningWork(hub: AgentServerClient, remoteId: string): Promise<{ running: number | null; waits: boolean }> {
+    const status = await hub.remoteServerStatus(remoteId).catch(() => null)
+    const running = status?.health ? status.health.active?.length ?? 0 : null
+    return { running, waits: running !== 0 || status?.deploy_waits === true }
   }
 
   /**
@@ -2041,7 +2051,8 @@ export class AppService {
   /**
    * Server list "Update & redeploy all": launchd restarts the hub on the server code on disk, the hub redeploys
    * each of its remotes from it, and Claude Code and Codex update on all of them. The restarts stop running
-   * chats, so without `force` it stops at the servers that have some (null: could not be checked) and returns them.
+   * chats and background work, so without `force` it stops at the servers that have some and returns them with
+   * their running chats (0: a remote with background work only; null: could not be checked).
    */
   async updateAndRedeployAll(
     force: boolean,
@@ -2057,15 +2068,17 @@ export class AppService {
     try {
       const remotes = this.settings.listProfiles().filter(profile => isHubRemoteUrl(hub.serverUrl, profile.serverUrl))
       if (!force) {
-        const running = (await Promise.all([hub, ...remotes].map(async profile => {
-          // Unreachable, or with an unreadable token, says nothing about the chats running there.
-          const count = await this.settings.accessTokenForConnectionAsync(profile.id).then(async token => {
-            const probe = this.clientFactory(profile.serverUrl, token)
-            try { return (await probe.health()).active?.length ?? 0 } finally { probe.dispose() }
-          }).catch(() => null)
-          return { name: profile.name, running: count }
-        }))).filter(server => server.running !== 0)
-        if (running.length) return running
+        const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
+        try {
+          const running = (await Promise.all([
+            // The hub restarts without a wait, so it is asked about by its running chats. Unreachable says nothing about them.
+            client.health().then(health => health.active?.length ?? 0, () => null).then(count => ({ name: hub.name, running: count, waits: count !== 0 })),
+            ...remotes.map(async remote => ({ name: remote.name, ...await this.remoteRunningWork(client, hubRemoteId(hub.serverUrl, remote.serverUrl) ?? '') }))
+          ])).filter(server => server.waits).map(({ name, running }) => ({ name, running }))
+          if (running.length) return running
+        } finally {
+          client.dispose()
+        }
       }
 
       onProgress({ profileId: hub.id, step: 'restart' })

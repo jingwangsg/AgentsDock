@@ -278,7 +278,7 @@ describe('ServerManagement', () => {
 
     // A double click on the icon only checks twice; confirming is a separate button.
     await user.dblClick(screen.getByRole('button', { name: 'Redeploy OSMO' }))
-    expect(await screen.findByText('2 running chats will stop.')).toBeInTheDocument()
+    expect(await screen.findByText('2 running chats and their background work will stop.')).toBeInTheDocument()
     expect(remoteRedeploy.mock.calls.every(([, force]) => force === false)).toBe(true)
     await user.click(screen.getByRole('button', { name: 'Redeploy anyway' }))
 
@@ -319,7 +319,7 @@ describe('ServerManagement', () => {
     expect(screen.queryByRole('button', { name: 'Restart OSMO' })).toBeNull()
 
     await user.click(screen.getByRole('button', { name: 'Restart This Mac' }))
-    expect(await screen.findByText('2 running chats will stop.')).toBeInTheDocument()
+    expect(await screen.findByText('2 running chats and their background work will stop.')).toBeInTheDocument()
     expect(restartLocalServer).toHaveBeenCalledExactlyOnceWith(false)
     // A remote's redeploy is a hub job the restart would end.
     await user.click(screen.getByRole('button', { name: 'Redeploy OSMO' }))
@@ -346,7 +346,7 @@ describe('ServerManagement', () => {
     const emit = (value: ServerUpdateAllProgress) => act(() => progressListeners.forEach(listener => listener(value)))
     remoteUpdateAll.mockImplementation(async (force: boolean) => force
       ? new Promise(resolve => { finish = () => resolve([]) })
-      : [{ name: 'This Mac', running: 2 }, { name: 'OSMO', running: null }])
+      : [{ name: 'This Mac', running: 2 }, { name: 'OSMO', running: null }, { name: 'GB300', running: 0 }])
     remoteRedeploy.mockResolvedValue({ redeployed: false, running: 1 })
     useAppStore.setState({ profiles: [hub, osmo, gb300], activeProfileId: osmo.id })
     const user = userEvent.setup()
@@ -357,11 +357,12 @@ describe('ServerManagement', () => {
     // A row's earlier confirmation goes, so it cannot start a redeploy during the run.
     await user.click(screen.getByRole('button', { name: 'Update & redeploy all' }))
     expect(screen.queryByRole('button', { name: 'Redeploy anyway' })).toBeNull()
-    expect(await screen.findByText("Running chats will stop on: This Mac (2), OSMO (couldn't check).")).toBeInTheDocument()
+    // GB300 has no running chat, but background work the redeploy would stop.
+    expect(await screen.findByText("Running chats and background work will stop on: This Mac (2), OSMO (couldn't check), GB300 (background work).")).toBeInTheDocument()
     expect(remoteUpdateAll).toHaveBeenCalledExactlyOnceWith(false)
     await user.click(screen.getByRole('button', { name: 'Update anyway' }))
     await waitFor(() => expect(remoteUpdateAll).toHaveBeenLastCalledWith(true))
-    expect(screen.queryByText(/Running chats will stop/)).toBeNull()
+    expect(screen.queryByText(/will stop on/)).toBeNull()
 
     emit({ profileId: 'hub', step: 'restart' })
     expect(screen.getByText('Restarting…')).toBeInTheDocument()
@@ -408,6 +409,20 @@ describe('ServerManagement', () => {
     expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Redeploy GB300' })).toBeEnabled()
     expect(runningJobListeners.size).toBe(0)
+  })
+
+  it('asks before redeploying a remote that has background work but no running chat, and redeploys once confirmed', async () => {
+    remoteRedeploy.mockImplementation(async (_profileId: string, force: boolean) => force ? { redeployed: true, running: 0 } : { redeployed: false, running: 0 })
+    useAppStore.setState({ profiles: [hub, osmo], activeProfileId: hub.id })
+    const user = userEvent.setup()
+    render(<ServerManagement />)
+
+    await user.click(screen.getByRole('button', { name: 'Redeploy OSMO' }))
+    expect(await screen.findByText('No chat is running, but background work on this server will stop.')).toBeInTheDocument()
+    expect(remoteRedeploy).toHaveBeenCalledExactlyOnceWith('osmo', false)
+    await user.click(screen.getByRole('button', { name: 'Redeploy anyway' }))
+    await waitFor(() => expect(remoteRedeploy).toHaveBeenLastCalledWith('osmo', true))
+    expect(await screen.findByText('Redeployed.')).toBeInTheDocument()
   })
 
   it('asks before redeploying a remote whose running chats could not be checked', async () => {

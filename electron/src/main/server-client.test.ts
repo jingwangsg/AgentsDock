@@ -2815,6 +2815,20 @@ describe('AgentServerClient live stream', () => {
     ])
   })
 
+  it('asks the hub what a redeploy of one of its remotes would wait for', async () => {
+    const calls: Array<{ method: string; url: string }> = []
+    await withLocalHTTPServer(async (request, response) => {
+      calls.push({ method: request.method ?? '', url: request.url ?? '' })
+      response.setHeader('Content-Type', 'application/json')
+      response.end(JSON.stringify({ server: {}, tunnel: {}, health: { ok: true, active: [] }, deploy_waits: true }))
+    }, async baseURL => {
+      const client = new AgentServerClient(baseURL, 'chat-secret')
+      await expect(client.remoteServerStatus('abc123def456')).resolves.toMatchObject({ health: { active: [] }, deploy_waits: true })
+    })
+
+    expect(calls).toEqual([{ method: 'GET', url: '/api/admin/remote-servers/abc123def456/status' }])
+  })
+
   it('moves a remote through the hub admin route with the snake_case body', async () => {
     const calls: Array<{ method: string; url: string; body: string }> = []
     await withLocalHTTPServer(async (request, response) => {

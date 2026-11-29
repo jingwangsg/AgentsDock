@@ -2290,7 +2290,10 @@ export interface ServerSetupProgress {
   message: string
 }
 
-/** A server whose running chats a restart would stop; `running` is null when they could not be checked. */
+/**
+ * A server whose work a restart would stop; `running` is its running chats: null when they could not be checked,
+ * 0 for a remote with no running chat but background work (agents, shells, queued messages).
+ */
 export interface ServerRunningChats {
   name: string
   running: number | null
