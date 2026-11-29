@@ -1057,7 +1057,7 @@ sys.exit(7)
                 side_effect=[outcome],
             ) as lookup, patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", ()):
                 events = await self._run_script(script)
-                lookup.assert_called_once_with("cursor-sess-test", self.cwd)
+                lookup.assert_called_once_with("cursor-sess-test", os.path.realpath(self.cwd))
                 self.assertTrue(next(e for e in events if e["type"] == "turn_finished")["is_error"])
                 self.assertNotIn("cursor_instruction_hash", self.session)
                 self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test" if outcome is saved else None)
@@ -1739,6 +1739,55 @@ print({last!r}, flush=True)
         # The next message resumes the conversation that holds this turn's work.
         self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
         self.assertNotIn(self.session_id, agent_server.BUSY_SESSIONS)
+
+    async def test_a_first_turn_that_fails_keeps_its_stored_conversation_for_the_next_message(self) -> None:
+        saved = agent_server.cursor_history.LocalSession(
+            "cursor-sess-test", self.cwd, None, 0.0, Path(self.cwd) / "transcript.jsonl",
+        )
+        for case, first in (
+            ("the CLI crashed", {"events": TOOL_CALL, "exit": 7}),
+            ("the provider reported an error", {"events": [*TOOL_CALL, _result_event("provider failure", is_error=True)]}),
+            ("the stream could not be read", {"events": [*TOOL_CALL, {"type": "unknown", "session_id": "cursor-sess-test"}]}),
+        ):
+            with self.subTest(case=case), patch.object(agent_server.cursor_history, "find_session", return_value=saved) as lookup:
+                for key in ("cursor_session_id", "session_id", "cursor_instruction_hash"):
+                    self.session.pop(key, None)  # The case before bound the chat and recorded its instructions.
+                script = self._retried_cli({"root": "root-1", **first}, {"events": [_result_event("Done.")]})
+                events = await self._run_script(script, run_id=f"run-{case}")
+                self.assertEqual([event["type"] for event in events][-3:], ["error", "provider_session", "turn_finished"])
+                self.assertTrue(events[-1]["is_error"])
+                # The CLI files the conversation under the working directory with symbolic links resolved.
+                lookup.assert_called_once_with("cursor-sess-test", os.path.realpath(self.cwd))
+                self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+                # The failed turn's instructions do not count as delivered: the next turn sends them again.
+                self.assertNotIn("cursor_instruction_hash", self.session)
+                await self._run_script(script, run_id=f"run-{case}-next", prompt="what did you find?")
+                resumed = self._cli_starts()[1]
+                self.assertEqual(resumed["argv"][resumed["argv"].index("--resume") + 1], "cursor-sess-test")
+                self.assertTrue(resumed["prompt"].endswith("[Current user prompt]\nwhat did you find?"))
+
+    async def test_stop_in_a_first_turn_keeps_its_stored_conversation_for_the_next_message(self) -> None:
+        saved = agent_server.cursor_history.LocalSession(
+            "cursor-sess-test", self.cwd, None, 0.0, Path(self.cwd) / "transcript.jsonl",
+        )
+        with patch.object(agent_server.cursor_history, "find_session", return_value=saved):
+            task = self._start_script(self._retried_cli({"events": TOOL_CALL, "root": "root-1", "hang": 60}), "run-stop-first")
+            try:
+                for _ in range(1000):
+                    if any(event["type"] == "tool_finished" for event in self._read_events()):
+                        break
+                    await asyncio.sleep(0.01)
+                result = await asyncio.wait_for(agent_server.stop_turn(
+                    self.session_id, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False,
+                ), timeout=8)
+                await asyncio.wait_for(task, timeout=8)
+            finally:
+                task.cancel()
+        self.assertTrue(result["stopped"])
+        events = self._read_events()
+        self.assertEqual([event["type"] for event in events][-2:], ["provider_session", "turn_finished"])
+        self.assertEqual((events[-1]["stopped"], events[-1]["is_error"]), (True, False))
+        self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
 
     async def test_session_id_is_pinned_across_every_projected_event(self) -> None:
         for event in (

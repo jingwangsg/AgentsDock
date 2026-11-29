@@ -71673,15 +71673,19 @@ async def _run_cursor_process_impl(
             and terminal_event_seen
             and provider_started
         )
-        # A provider limit or the idle limit can end the first turn after tools have already run.
+        # A first turn can end in any other way after tools have already run: a provider limit, the idle limit,
+        # another timeout, a crash, Stop. The chat keeps the conversation, so that its next message resumes it.
         # Bind that ID only if Cursor saved a conversation for this exact workspace.
         resumable_failure = False
-        if ((resource_exhausted or idle_ended) and provider_started and provider_id and not sess.get("cursor_session_id")
+        if (not successful_terminal and provider_started and provider_id and not sess.get("cursor_session_id")
                 and not standalone_provider_context
                 # load-bearing: a retry that starts another conversation must not leave the chat bound to this one.
                 and (retry_wait is None or conversation_root != root_before)):
             with suppress(OSError):
-                resumable_failure = await asyncio.to_thread(cursor_history.find_session, provider_id, cwd) is not None
+                # The CLI files a conversation under its working directory with symbolic links resolved.
+                resumable_failure = await asyncio.to_thread(
+                    cursor_history.find_session, provider_id, os.path.realpath(cwd),
+                ) is not None
         if provider_id and (successful_terminal or resumable_failure):
             persisted = await persist_run_provider_session(
                 session_id,
