@@ -203,6 +203,75 @@ class ImportedOwnContentReadPathTests(unittest.IsolatedAsyncioTestCase):
         ).fetchall()}
         self.assertEqual(indexed_seqs, {2, 10, 11})
 
+    def test_upgrading_from_v8_search_index_rebuilds_and_prunes_hidden_rows(self):
+        db_path = self.events.parent / "history_search.sqlite3"
+        stamp = self.events.stat()
+        seed = sqlite3.connect(str(db_path))
+        try:
+            seed.executescript("""
+                CREATE VIRTUAL TABLE history_search USING fts5(
+                    text, session_id UNINDEXED, event_id UNINDEXED,
+                    seq UNINDEXED, ts UNINDEXED, role UNINDEXED,
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                CREATE TABLE history_search_state (
+                    session_id TEXT PRIMARY KEY, inode INTEGER NOT NULL,
+                    offset INTEGER NOT NULL, mtime_ns INTEGER NOT NULL
+                );
+                CREATE TABLE history_search_meta (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE history_search_sessions (
+                    session_id TEXT PRIMARY KEY, active INTEGER NOT NULL
+                );
+            """)
+            # Pre-fix v8 index already at EOF with hidden wake (seq 6) and duplicate imported reply (seq 9).
+            seed.execute("INSERT INTO history_search_meta VALUES ('index_version', '8')")
+            seed.execute("INSERT INTO history_search_sessions VALUES (?, 1)", (PARENT,))
+            seed.execute(
+                "INSERT INTO history_search_state VALUES (?,?,?,?)",
+                (PARENT, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns),
+            )
+            seed.executemany(
+                "INSERT INTO history_search VALUES (?,?,?,?,?,?)",
+                [
+                    (SHOWN, PARENT, "2", 2, "2026-11-29T12:01:00Z", "assistant"),
+                    (agent_server.CHAT_MAILBOX_WAKE_PROMPT, PARENT, "6", 6, "2026-11-29T12:00:00.100Z", "user"),
+                    (SHOWN, PARENT, "9", 9, "2026-11-29T12:01:00.100Z", "assistant"),
+                    (UNSEEN, PARENT, "10", 10, "2026-11-29T12:02:00.100Z", "assistant"),
+                ],
+            )
+            seed.commit()
+        finally:
+            seed.close()
+
+        with patch.object(agent_server, "HISTORY_SEARCH_DB", db_path), \
+                patch.object(agent_server, "STATE_DIR", db_path.parent):
+            # Opening or syncing an upgraded v8 DB must migrate, rebuild from byte 0, and drop hidden copies.
+            sessions_count, events_count = agent_server.run_history_search_sync({PARENT}, {PARENT}, prune=True)
+            self.assertEqual((sessions_count, events_count), (1, 3))
+            self.assertEqual(
+                agent_server.search_all_timelines(agent_server.CHAT_MAILBOX_WAKE_PROMPT, eligible_session_ids={PARENT})["results"],
+                [],
+            )
+            shown_hits = agent_server.search_all_timelines(SHOWN, eligible_session_ids={PARENT})["results"]
+            self.assertEqual([(hit["seq"], hit["match_count"]) for hit in shown_hits], [(2, 1)])
+            unseen_hits = agent_server.search_all_timelines(UNSEEN, eligible_session_ids={PARENT})["results"]
+            self.assertEqual([(hit["seq"], hit["match_count"]) for hit in unseen_hits], [(10, 1)])
+
+        verify = sqlite3.connect(str(db_path))
+        try:
+            version = verify.execute(
+                "SELECT value FROM history_search_meta WHERE key = 'index_version'"
+            ).fetchone()[0]
+            indexed_seqs = {int(seq) for (seq,) in verify.execute(
+                "SELECT seq FROM history_search WHERE session_id = ?", (PARENT,),
+            ).fetchall()}
+        finally:
+            verify.close()
+        self.assertEqual(version, agent_server.HISTORY_SEARCH_INDEX_VERSION)
+        self.assertEqual(indexed_seqs, {2, 10, 11})
+
     async def test_timeline_pages_leave_out_hidden_rows(self):
         for page_mode in (None, "semantic"):
             with self.subTest(page_mode=page_mode):
