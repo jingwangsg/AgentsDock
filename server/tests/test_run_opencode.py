@@ -1681,6 +1681,8 @@ while True:
             self.assertEqual(agent_server.OPENCODE_MAX_STREAM_EVENTS, 100_000)
         if "OPENCODE_MAX_STREAM_BYTES" not in os.environ:
             self.assertEqual(agent_server.OPENCODE_MAX_STREAM_BYTES, 512 * 1024 * 1024)
+        self.assertGreaterEqual(agent_server.OPENCODE_MAX_STREAM_EVENTS, 20_000)
+        self.assertGreaterEqual(agent_server.OPENCODE_MAX_STREAM_BYTES, 64 * 1024 * 1024)
 
         with patch.object(agent_server, "OPENCODE_MAX_STREAM_EVENTS", 2), self.assertLogs(agent_server.logger, level="INFO") as logs:
             events = await self._run(_event_script([

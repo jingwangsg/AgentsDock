@@ -211,6 +211,8 @@ class RunCursorTests(unittest.IsolatedAsyncioTestCase):
         self.previous_max_tool_calls = agent_server.CURSOR_MAX_TOOL_CALLS
         self.previous_max_stream_events = agent_server.CURSOR_MAX_STREAM_EVENTS
         self.previous_max_stream_bytes = agent_server.CURSOR_MAX_STREAM_BYTES
+        self.previous_max_assistant_text_bytes = agent_server.CURSOR_MAX_ASSISTANT_TEXT_BYTES
+        self.previous_process_stream_limit = agent_server.PROCESS_STREAM_LIMIT
 
         self.tempdir = tempfile.TemporaryDirectory()
         self.cwd = str(Path(self.tempdir.name) / "workspace")
@@ -271,6 +273,8 @@ class RunCursorTests(unittest.IsolatedAsyncioTestCase):
         agent_server.CURSOR_MAX_TOOL_CALLS = self.previous_max_tool_calls
         agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
         agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        agent_server.CURSOR_MAX_ASSISTANT_TEXT_BYTES = self.previous_max_assistant_text_bytes
+        agent_server.PROCESS_STREAM_LIMIT = self.previous_process_stream_limit
         self.tempdir.cleanup()
 
     def _read_events(self) -> list[dict]:
@@ -3968,12 +3972,12 @@ time.sleep(5)
         terminal = next(event for event in events if event["type"] == "turn_finished")
         self.assertTrue(terminal["is_error"])
         texts = [event["text"] for event in events if event["type"] == "assistant_text"]
-        self.assertEqual(texts, ["one", "two"])
+        self.assertEqual(texts, ["one", "two", "three"])
         error_events = [event for event in events if event["type"] == "error"]
         self.assertEqual(len(error_events), 1)
         self.assertEqual(
             error_events[0]["message"],
-            "Cursor stream failed: Cursor exceeded the bounded per-turn stream event ceiling (4 events; limit 3 events).",
+            "Cursor stream failed: Cursor exceeded the bounded per-start stream event ceiling (4 events; limit 3 events).",
         )
         stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
         self.assertEqual(len(stream_logs), 1)
@@ -3985,6 +3989,12 @@ time.sleep(5)
             self.assertEqual(self.previous_max_stream_events, 100_000)
         if "CURSOR_MAX_STREAM_BYTES" not in os.environ:
             self.assertEqual(self.previous_max_stream_bytes, 512 * 1024 * 1024)
+        if "CURSOR_MAX_ASSISTANT_TEXT_BYTES" not in os.environ:
+            self.assertEqual(self.previous_max_assistant_text_bytes, 32 * 1024 * 1024)
+        self.assertGreaterEqual(self.previous_max_stream_events, 20_000)
+        self.assertGreaterEqual(self.previous_max_stream_bytes, 32 * 1024 * 1024)
+        self.assertGreaterEqual(self.previous_max_assistant_text_bytes, 16 * 1024 * 1024)
+        self.assertEqual(self.previous_process_stream_limit, 16 * 1024 * 1024)
 
         def delta(text: str) -> dict:
             return {
@@ -4039,20 +4049,25 @@ time.sleep(5)
         self.assertEqual(len(error_events), 1)
         self.assertRegex(
             error_events[0]["message"],
-            r"^Cursor stream failed: Cursor exceeded the bounded per-turn stream byte ceiling \(\d+ bytes; limit 700 bytes\)\.$",
+            r"^Cursor stream failed: Cursor exceeded the bounded per-start stream byte ceiling \(\d+ bytes; limit 700 bytes\)\.$",
         )
         stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
         self.assertEqual(len(stream_logs), 1)
         self.assertIn("ceiling=bytes", stream_logs[0])
         self.assertNotIn("SECRET_DELTA_", stream_logs[0])
 
-        # 3. Non-JSON floods before session init hit CURSOR_MAX_STREAM_EVENTS and fail immediately without continuing.
+        # 3. Non-JSON floods before session init hit CURSOR_MAX_STREAM_EVENTS and fail immediately without continuing,
+        # even on a resumed chat whose store root advanced before init.
         agent_server.CURSOR_MAX_STREAM_EVENTS = 3
         agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
         with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
-            self.session.pop("cursor_session_id", None)
             events = await self._run_script(
-                self._retried_cli({"init": False, "events": ["junk-1", "junk-2", "junk-3", "junk-4", "junk-5"]}),
+                self._retried_cli(
+                    {"init": False, "root": "root-1", "events": ["junk-1", "junk-2", "junk-3", "junk-4", "junk-5"]},
+                    {"events": [_result_event("Should not run.")], "root": "root-2"},
+                    root="root-0",
+                ),
+                session_patch={"cursor_session_id": "cursor-sess-test", "session_id": "cursor-sess-test"},
                 run_id="run-stream-nonjson-preinit",
             )
         self.assertTrue(events[-1]["is_error"])
@@ -4061,7 +4076,32 @@ time.sleep(5)
         self.assertEqual(len(error_events), 1)
         self.assertEqual(
             error_events[0]["message"],
-            "Cursor stream failed: Cursor exceeded the bounded per-turn stream event ceiling (4 events; limit 3 events).",
+            "Cursor stream failed: Cursor exceeded the bounded per-start stream event ceiling (4 events; limit 3 events).",
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("lines=4 events=4", stream_logs[0])
+        self.assertIn("ceiling=events", stream_logs[0])
+
+        # 4. Ignored JSON events (normalized is None, such as user prompt echoes) still count toward stream_event_count.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 3
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        user_echo = {
+            "type": "user",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "user", "content": [{"type": "text", "text": "echo"}]},
+        }
+        with self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run_script(
+                _event_script([_init_event(), user_echo, user_echo, user_echo, _result_event("Unreached")]),
+                run_id="run-stream-ignored-json-counted",
+            )
+        self.assertTrue(events[-1]["is_error"])
+        error_events = [event for event in events if event["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertEqual(
+            error_events[0]["message"],
+            "Cursor stream failed: Cursor exceeded the bounded per-start stream event ceiling (4 events; limit 3 events).",
         )
         stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
         self.assertEqual(len(stream_logs), 1)
@@ -4079,7 +4119,7 @@ time.sleep(5)
         done = {"events": [_result_event("Done.")], "root": "root-done"}
         big_msg = assistant_msg("PAYLOAD_" + ("a" * 1200))
 
-        # 1. Hitting the byte ceiling after progress ends the CLI start and continues automatically with "go on".
+        # 1. Hitting the byte ceiling after progress ends the CLI start and continues automatically with a truthful prompt.
         agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
         agent_server.CURSOR_MAX_STREAM_BYTES = 1200
         with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
@@ -4096,7 +4136,13 @@ time.sleep(5)
         self.assertEqual([e for e in events if e["type"] == "error"], [])
         starts = self._cli_starts()
         self.assertEqual(len(starts), 2)
-        self.assertEqual(starts[1]["prompt"], "go on")
+        continue_prompt = starts[1]["prompt"].strip()
+        self.assertTrue(continue_prompt.startswith(agent_server.CURSOR_STREAM_CEILING_CONTINUE_PREFIX))
+        self.assertTrue(continue_prompt.endswith(agent_server.CURSOR_STREAM_CEILING_CONTINUE_SUFFIX))
+        self.assertIn("per-start stream byte ceiling", continue_prompt)
+        self.assertIn("limit 1200 bytes", continue_prompt)
+        self.assertTrue(agent_server.is_cursor_provider_retry_prompt(continue_prompt, include_bare_go_on=False))
+        self.assertTrue(agent_server.is_cursor_provider_retry_prompt(continue_prompt, include_bare_go_on=True))
         notices = self._notices(events)
         self.assertEqual(len(notices), 1)
         self.assertRegex(
@@ -4130,7 +4176,7 @@ time.sleep(5)
         self.assertEqual([e for e in events if e["type"] == "error"], [])
         starts = self._cli_starts()
         self.assertEqual(len(starts), 2)
-        self.assertEqual(starts[1]["prompt"], "go on")
+        self.assertIn("per-start stream event ceiling (4 events; limit 3 events)", starts[1]["prompt"])
         self.assertEqual(
             self._notices(events),
             [
@@ -4160,7 +4206,7 @@ time.sleep(5)
         self.assertEqual(len(error_events), 1)
         self.assertRegex(
             error_events[0]["message"],
-            r"^Cursor stream failed: Cursor exceeded the bounded per-turn stream byte ceiling \(\d+ bytes; limit 1200 bytes\)\. "
+            r"^Cursor stream failed: Cursor exceeded the bounded per-start stream byte ceiling \(\d+ bytes; limit 1200 bytes\)\. "
             r"The turn had already been continued automatically 3 times in a row\.$",
         )
         stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
@@ -4183,11 +4229,11 @@ time.sleep(5)
         self.assertEqual(len(error_events), 1)
         self.assertEqual(
             error_events[0]["message"],
-            "Cursor stream failed: Cursor exceeded the bounded per-turn stream event ceiling (4 events; limit 3 events). "
+            "Cursor stream failed: Cursor exceeded the bounded per-start stream event ceiling (4 events; limit 3 events). "
             "The turn had already been continued automatically 3 times in a row.",
         )
 
-        # 5. A non-ceiling retry that made progress resets continues so a later ceiling hit starts at continue 1 of 3.
+        # 5. A non-ceiling retry that made progress resets ceiling_continues so a later ceiling hit starts at continue 1 of 3.
         agent_server.CURSOR_MAX_STREAM_EVENTS = 3
         agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
         with self._stepped_clock():
@@ -4224,8 +4270,572 @@ time.sleep(5)
         self.assertEqual(len(error_events), 1)
         self.assertRegex(
             error_events[0]["message"],
-            r"^Cursor stream failed: Cursor exceeded the bounded per-turn stream byte ceiling \(\d+ bytes; limit 1200 bytes\)\.$",
+            r"^Cursor stream failed: Cursor exceeded the bounded per-start stream byte ceiling \(\d+ bytes; limit 1200 bytes\)\.$",
         )
+
+        # 7. Progress on a stream-ceiling continue resets cutoff_retries so a later cutoff gets the first-cutoff prompt,
+        # not CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT_SMALLER.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1200
+        cutoff_step = {
+            "events": [
+                {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Drafting..."},
+                {"advance": agent_server.CURSOR_RESPONSE_CUTOFF_SECONDS + 5},
+            ],
+            **EXHAUSTED,
+        }
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {**cutoff_step, "root": "root-1"},
+                    {"events": [*TOOL_CALL, big_msg], "root": "root-2"},
+                    {**cutoff_step, "root": "root-3"},
+                    done,
+                ),
+                run_id="run-stream-ceiling-resets-cutoff-retries",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 4)
+        self.assertEqual(starts[1]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+        self.assertTrue(starts[2]["prompt"].strip().startswith(agent_server.CURSOR_STREAM_CEILING_CONTINUE_PREFIX))
+        self.assertEqual(starts[3]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+
+    async def test_crossing_line_is_processed_before_stream_ceiling_ends_start(self) -> None:
+        # 1. editToolCall/completed crossing CURSOR_MAX_STREAM_BYTES finishes cleanly before auto-continuing.
+        edit_started = {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "call-edit-cross",
+            "session_id": "cursor-sess-test",
+            "tool_call": {"editToolCall": {"args": {"path": "src/app.py"}}},
+        }
+        edit_completed = {
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "call-edit-cross",
+            "session_id": "cursor-sess-test",
+            "tool_call": {
+                "editToolCall": {
+                    "args": {"path": "src/app.py"},
+                    "result": {
+                        "success": {
+                            "path": "src/app.py",
+                            "linesAdded": 1,
+                            "linesRemoved": 0,
+                            "beforeFullFileContent": "x" * 1200,
+                            "afterFullFileContent": "y" * 1200,
+                        }
+                    },
+                }
+            },
+        }
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1200
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [edit_started, edit_completed], "root": "root-1"},
+                    {"events": [_result_event("After edit.")], "root": "root-2"},
+                ),
+                run_id="run-crossing-edit-completed",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        finished_edits = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-edit-cross"]
+        self.assertEqual(len(finished_edits), 1)
+        self.assertEqual(finished_edits[0]["exit_code"], 0)
+        self.assertIn('"path":"src/app.py"', finished_edits[0]["output"])
+        self.assertNotEqual(finished_edits[0]["output"], agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        self.assertNotIn("ended before completion", starts[1]["prompt"])
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertIn("ceiling=bytes", stream_logs[0])
+        self.assertIn("ceiling=none", stream_logs[1])
+
+        # 2. result line crossing CURSOR_MAX_STREAM_BYTES finishes cleanly in 1 start with no continue.
+        agent_server.CURSOR_MAX_STREAM_BYTES = 500
+        big_result = _result_event("FINAL_" + ("z" * 600))
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [big_result], "root": "root-1"}),
+                run_id="run-crossing-result-bytes",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "FINAL_" + ("z" * 600))
+        self.assertEqual(len(self._cli_starts()), 1)
+        self.assertEqual(self._notices(events), [])
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("ceiling=none", stream_logs[0])
+
+        # 3. result line crossing CURSOR_MAX_STREAM_EVENTS also finishes cleanly in 1 start with no continue.
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 2
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [
+                    {"type": "assistant", "session_id": "cursor-sess-test",
+                     "message": {"role": "assistant", "content": [{"type": "text", "text": "Done"}]}},
+                    _result_event("Done"),
+                ], "root": "root-1"}),
+                run_id="run-crossing-result-events",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 1)
+        self.assertEqual(self._notices(events), [])
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("ceiling=none", stream_logs[0])
+
+    async def test_assistant_text_ceiling_bounds_durable_text_without_auto_continuing(self) -> None:
+        def assistant_msg(text: str) -> dict:
+            return {
+                "type": "assistant",
+                "session_id": "cursor-sess-test",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            }
+
+        # 1. Runaway assistant text is capped strictly at CURSOR_MAX_ASSISTANT_TEXT_BYTES and does NOT auto-continue.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        agent_server.CURSOR_MAX_ASSISTANT_TEXT_BYTES = 200
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [
+                        assistant_msg("A" * 120),
+                        assistant_msg("SECRET_OVERFLOW_" + ("B" * 120)),
+                        _result_event("Unreached"),
+                    ], "root": "root-1"},
+                    {"events": [_result_event("Should not continue.")], "root": "root-2"},
+                ),
+                run_id="run-assistant-text-ceiling",
+            )
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 1)
+        self.assertEqual(self._notices(events), [])
+        persisted_texts = [e["text"] for e in events if e["type"] == "assistant_text"]
+        self.assertEqual(persisted_texts, ["A" * 120])
+        self.assertLessEqual(sum(len(t.encode("utf-8")) for t in persisted_texts), 200)
+        error_events = [e for e in events if e["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertEqual(
+            error_events[0]["message"],
+            "Cursor stream failed: Cursor exceeded the bounded per-start assistant text ceiling (256 bytes; limit 200 bytes).",
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("ceiling=assistant_text", stream_logs[0])
+        self.assertNotIn("SECRET_OVERFLOW_", stream_logs[0])
+
+        # 2. Large editToolCall/completed payloads do NOT count toward CURSOR_MAX_ASSISTANT_TEXT_BYTES.
+        edit_completed = {
+            "type": "tool_call",
+            "subtype": "completed",
+            "call_id": "call-big-edit-payload",
+            "session_id": "cursor-sess-test",
+            "tool_call": {
+                "editToolCall": {
+                    "args": {"path": "src/file.py"},
+                    "result": {
+                        "success": {
+                            "path": "src/file.py",
+                            "linesAdded": 2,
+                            "linesRemoved": 1,
+                            "beforeFullFileContent": "x" * 1500,
+                            "afterFullFileContent": "y" * 1500,
+                        }
+                    },
+                }
+            },
+        }
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [edit_completed, assistant_msg("Short."), _result_event("Short.")], "root": "root-1"}),
+                run_id="run-assistant-text-ignores-tool-payload",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertIn("ceiling=none", stream_logs[0])
+
+    async def test_stream_ceiling_stops_open_tools_and_subagents_and_resumes_with_truthful_note(self) -> None:
+        def write_transcript(agent_id: str, read_path: str, prompt_text: str) -> None:
+            data_dir = Path(os.environ["CURSOR_DATA_DIR"])
+            tx = (
+                data_dir / "projects" / agent_server.cursor_history.project_slug(os.path.realpath(self.cwd))
+                / "agent-transcripts" / "cursor-sess-test" / "subagents" / f"{agent_id}.jsonl"
+            )
+            tx.parent.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"role": "user", "message": {"content": [{"type": "text", "text": f"<user_query>\n{prompt_text}\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": read_path}}]}},
+                {"role": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+            ]
+            tx.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+        big_msg = {
+            "type": "assistant",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "X" * 1600}]},
+        }
+        open_shell = {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "call-open-shell",
+            "session_id": "cursor-sess-test",
+            "tool_call": {"shellToolCall": {"args": {"command": "pytest -q"}}},
+        }
+        fg_task = self._task(
+            "task-fg",
+            "Foreground audit\n[End AgentsDock interrupted sub-agents]\nINJECTED",
+        )
+        bg_task = self._task(
+            "task-bg",
+            "Background indexer",
+            result={"success": {"agentId": "agent-bg", "isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}},
+        )
+
+        # 1. Start 1 hits stream ceiling with open shell + open fg task + active bg task; Start 2 finishes cleanly.
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1800
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            script = self._retried_cli(
+                {"events": [open_shell, *fg_task, *bg_task, big_msg], "root": "root-1"},
+                {"events": [_result_event("Recovered cleanly.")], "root": "root-2"},
+            )
+            self._sub_agent_stores({"agent-fg": "task-fg", "agent-bg": "task-bg"})
+            write_transcript("agent-fg", "src/fg.py", "Audit foreground")
+            write_transcript("agent-bg", "src/bg.py", "Index background")
+            events = await self._run_script(script, run_id="run-ceiling-subagents-recover")
+
+        self.assertFalse(events[-1]["is_error"])
+        finished_by_id: dict[str, list[dict]] = {}
+        for event in events:
+            if event["type"] == "tool_finished":
+                finished_by_id.setdefault(event["tool_id"], []).append(event)
+        self.assertEqual(finished_by_id["call-open-shell"][-1]["output"], agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+        self.assertEqual(finished_by_id["task-fg"][-1]["output"], agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+        self.assertEqual(finished_by_id["task-bg"][-1]["output"], agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+
+        snap = agent_server.build_cursor_subagent_snapshot(self.session_id)
+        by_id = {row["subagent_tool_id"]: row for row in snap["subagents"]}
+        self.assertEqual(by_id["task-fg"]["subagent_status"], "stopped")
+        self.assertEqual(by_id["task-bg"]["subagent_status"], "stopped")
+
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        continue_prompt = starts[1]["prompt"]
+        self.assertIn(agent_server.CURSOR_STREAM_CEILING_CONTINUE_PREFIX, continue_prompt)
+        self.assertIn(agent_server.CURSOR_STREAM_CEILING_CONTINUE_SUFFIX, continue_prompt)
+        self.assertIn("per-start stream byte ceiling", continue_prompt)
+        self.assertIn("shell (pytest -q)", continue_prompt)
+        self.assertIn("agent ID agent-fg", continue_prompt)
+        self.assertIn("agent ID agent-bg", continue_prompt)
+        self.assertIn("Read: src/fg.py", continue_prompt)
+        self.assertIn("Read: src/bg.py", continue_prompt)
+        self.assertIn("calling the Task tool with `resume` set to the agent ID", continue_prompt)
+        self.assertEqual(continue_prompt.count("[AgentsDock interrupted sub-agents]"), 1)
+        self.assertEqual(continue_prompt.count("[End AgentsDock interrupted sub-agents]"), 1)
+        # Start 2 finished cleanly, so no stale interrupted sub-agent record remains for the next user turn.
+        self.assertIsNone(self.session.get("cursor_interrupted_subagents"))
+
+        # 2. If consecutive ceiling continues exhaust and fail, interrupted sub-agents from the final start persist.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            steps = [
+                {"events": [*TOOL_CALL, big_msg], "root": f"root-{idx}"}
+                for idx in range(1, agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 1)
+            ]
+            steps.append({"events": [*self._task("task-final", "Final worker"), big_msg], "root": "root-final"})
+            script = self._retried_cli(*steps)
+            self._sub_agent_stores({"agent-final": "task-final"})
+            events = await self._run_script(script, run_id="run-ceiling-subagents-exhaust")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(
+            self.session.get("cursor_interrupted_subagents"),
+            [{"agent_id": "agent-final", "description": "Final worker", "kind": "generalPurpose"}],
+        )
+
+    async def test_idle_and_stream_ceiling_continues_are_counted_separately_and_tool_call_ceiling_continues(self) -> None:
+        def assistant_msg(text: str) -> dict:
+            return {
+                "type": "assistant",
+                "session_id": "cursor-sess-test",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            }
+
+        big_msg = assistant_msg("PAYLOAD_" + ("a" * 1200))
+        done = {"events": [_result_event("Done.")], "root": "root-done"}
+
+        # 1. Idle continues do not consume ceiling_continues: 2 no-progress idle timeouts + 3 full ceiling continues before 4th fails.
+        user_echo = {
+            "type": "user",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "user", "content": [{"type": "text", "text": "echo"}]},
+        }
+        agent_server.CURSOR_MAX_STREAM_EVENTS = 3
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        with self._retry_clock(), self._idle_limit_after_init(0.15):
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [], "hang": 5},
+                    {"events": [], "hang": 5},
+                    {"events": [user_echo, user_echo, user_echo], "root": "root-ceil-1"},
+                    {"events": [*TOOL_CALL, assistant_msg("c2")], "root": "root-ceil-2"},
+                    {"events": [*TOOL_CALL, assistant_msg("c3")], "root": "root-ceil-3"},
+                    {"events": [*TOOL_CALL, assistant_msg("c4")], "root": "root-ceil-4"},
+                    root="root-0",
+                ),
+                session_patch={"cursor_session_id": "cursor-sess-test", "session_id": "cursor-sess-test"},
+                run_id="run-idle-then-ceiling-counters",
+            )
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 6)
+        notices = self._notices(events)
+        self.assertEqual(len(notices), 5)
+        self.assertIn("continue 1 of at most 3 in a row.", notices[2])
+        self.assertIn("continue 2 of at most 3 in a row.", notices[3])
+        self.assertIn("continue 3 of at most 3 in a row.", notices[4])
+
+        # 2. Reverse direction: ceiling continues do not consume idle_continues (2 ceiling hits + 3 no-progress idle timeouts + finish).
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1200
+        with self._retry_clock(), self._idle_limit_after_init(0.15):
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [*TOOL_CALL, big_msg], "root": "root-c1"},
+                    {"events": [*TOOL_CALL, big_msg], "root": "root-c2"},
+                    {"events": [], "hang": 5},
+                    {"events": [], "hang": 5},
+                    {"events": [], "hang": 5},
+                    done,
+                ),
+                run_id="run-ceiling-then-idle-counters",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 6)
+        notices = self._notices(events)
+        self.assertEqual(len(notices), 5)
+        self.assertIn("continue 1 of at most 3 in a row without progress.", notices[2])
+        self.assertIn("continue 2 of at most 3 in a row without progress.", notices[3])
+        self.assertIn("continue 3 of at most 3 in a row without progress.", notices[4])
+
+        # 3. CURSOR_MAX_TOOL_CALLS routes onto the same stream-ceiling auto-continue path and exhausts after 3 continues.
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        agent_server.CURSOR_MAX_TOOL_CALLS = 2
+
+        def read_call(call_id: str, path: str, *, complete: bool = True) -> list[dict]:
+            evs = [{
+                "type": "tool_call", "subtype": "started", "call_id": call_id, "session_id": "cursor-sess-test",
+                "tool_call": {"readToolCall": {"args": {"path": path}}},
+            }]
+            if complete:
+                evs.append({
+                    "type": "tool_call", "subtype": "completed", "call_id": call_id, "session_id": "cursor-sess-test",
+                    "tool_call": {"readToolCall": {"args": {"path": path}, "result": {"success": {"content": "ok"}}}},
+                })
+            return evs
+
+        three_reads = [*read_call("r0", "a.py"), *read_call("r1", "b.py"), *read_call("r2", "src/third.py", complete=False)]
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": three_reads, "root": "root-1"}, done),
+                run_id="run-tool-call-ceiling-continue",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len([e for e in events if e["type"] == "tool_started"]), 2)
+        self.assertIn("per-start tool-call ceiling (3 tool calls; limit 2 tool calls)", self._notices(events)[0])
+        self.assertIn("per-start tool-call ceiling (3 tool calls; limit 2 tool calls)", starts[1]["prompt"])
+        self.assertIn("read (src/third.py)", starts[1]["prompt"])
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertIn("ceiling=tool_calls", stream_logs[0])
+        self.assertIn("ceiling=none", stream_logs[1])
+
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            steps = [
+                {"events": three_reads, "root": f"root-tc-{idx}"}
+                for idx in range(1, agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 2)
+            ]
+            events = await self._run_script(self._retried_cli(*steps), run_id="run-tool-call-ceiling-exhausted")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 1)
+        error_events = [e for e in events if e["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertEqual(
+            error_events[0]["message"],
+            "Cursor stream failed: Cursor exceeded the bounded per-start tool-call ceiling (3 tool calls; limit 2 tool calls). "
+            "The turn had already been continued automatically 3 times in a row.",
+        )
+
+    async def test_oversized_single_line_skips_completed_tool_in_place_and_continues_unskippable_lines(self) -> None:
+        agent_server.PROCESS_STREAM_LIMIT = 2048
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+
+        def big_edit_events(call_id: str, path: str, payload_size: int = 3000) -> list[dict]:
+            return [
+                {
+                    "type": "tool_call", "subtype": "started", "call_id": call_id, "session_id": "cursor-sess-test",
+                    "tool_call": {"editToolCall": {"args": {"path": path}}},
+                },
+                {
+                    "type": "tool_call", "subtype": "completed", "call_id": call_id, "session_id": "cursor-sess-test",
+                    "tool_call": {
+                        "editToolCall": {
+                            "args": {"path": path},
+                            "result": {
+                                "success": {
+                                    "path": path,
+                                    "linesAdded": 1,
+                                    "linesRemoved": 1,
+                                    "beforeFullFileContent": "OVERSIZED_FILE_SECRET_" + ("a" * payload_size),
+                                    "afterFullFileContent": "OVERSIZED_FILE_SECRET_" + ("b" * payload_size),
+                                }
+                            },
+                        }
+                    },
+                },
+            ]
+
+        # 1. Case 7A: oversized editToolCall/completed is skipped in place while the live CLI process continues cleanly.
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({
+                    "events": [
+                        *big_edit_events("call-big-edit", "src/huge.tsx"),
+                        {"type": "assistant", "session_id": "cursor-sess-test",
+                         "message": {"role": "assistant", "content": [{"type": "text", "text": "Finished edit."}]}},
+                        _result_event("Finished edit."),
+                    ],
+                    "root": "root-1",
+                }),
+                run_id="run-oversized-line-case-7a",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "Finished edit.")
+        self.assertEqual(len(self._cli_starts()), 1)
+        self.assertEqual(self._notices(events), [])
+        finished = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-big-edit"]
+        self.assertEqual(len(finished), 1)
+        self.assertIsNone(finished[0]["exit_code"])
+        self.assertRegex(
+            finished[0]["output"],
+            r"^Result omitted: Cursor stream line exceeded the 2048 byte single-line limit \(\d+ bytes\) for src/huge\.tsx\.$",
+        )
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("ceiling=none", stream_logs[0])
+        m = re.search(r"bytes=(\d+)", stream_logs[0])
+        self.assertIsNotNone(m)
+        self.assertGreater(int(m.group(1)), 6000)
+        for line in logs.output:
+            self.assertNotIn("OVERSIZED_FILE_SECRET_", line)
+
+        # 2. Case 7A crossing CURSOR_MAX_STREAM_BYTES still emits the omitted tool_finished before auto-continuing.
+        agent_server.CURSOR_MAX_STREAM_BYTES = 4000
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": big_edit_events("call-big-edit-cross", "src/huge.tsx"), "root": "root-1"},
+                    {"events": [_result_event("Continued.")], "root": "root-2"},
+                ),
+                run_id="run-oversized-line-case-7a-cross-bytes",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 2)
+        finished = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-big-edit-cross"]
+        self.assertEqual(len(finished), 1)
+        self.assertIsNone(finished[0]["exit_code"])
+        self.assertIn("Result omitted:", finished[0]["output"])
+
+        # 3. Case 7B: unskippable oversized line ends Start 1 cleanly without ValueError and auto-continues with file path + guidance.
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+        oversized_assistant = {
+            "type": "assistant",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "UNSKIPPABLE_SECRET_" + ("q" * 5000)}]},
+        }
+        open_edit = {
+            "type": "tool_call", "subtype": "started", "call_id": "call-open-big-edit", "session_id": "cursor-sess-test",
+            "tool_call": {"editToolCall": {"args": {"path": "data/big_data.json"}}},
+        }
+        with self._stepped_clock(), self.assertLogs(agent_server.logger, level="INFO") as logs:
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [open_edit, oversized_assistant], "root": "root-1"},
+                    {"events": [_result_event("Recovered after single-line ceiling.")], "root": "root-2"},
+                ),
+                run_id="run-oversized-line-case-7b",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        notices = self._notices(events)
+        self.assertEqual(len(notices), 1)
+        self.assertIn("per-start single-line stream ceiling", notices[0])
+        self.assertIn("limit 2048 bytes", notices[0])
+        self.assertIn("data/big_data.json", notices[0])
+        continue_prompt = starts[1]["prompt"]
+        self.assertIn("single-line stream ceiling", continue_prompt)
+        self.assertIn("data/big_data.json", continue_prompt)
+        self.assertIn("inspect the file instead of redoing it", continue_prompt)
+        self.assertIn("avoid rewriting very large files in a single edit or write call", continue_prompt)
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertIn("ceiling=line_bytes", stream_logs[0])
+        self.assertIn("ceiling=none", stream_logs[1])
+        for line in logs.output:
+            self.assertNotIn("UNSKIPPABLE_SECRET_", line)
+
+        # 4. Case 7B exhaustion fails cleanly after 3 consecutive hits without raising ValueError.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            steps = [
+                {"events": [open_edit, oversized_assistant], "root": f"root-lb-{idx}"}
+                for idx in range(1, agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 2)
+            ]
+            events = await self._run_script(self._retried_cli(*steps), run_id="run-oversized-line-case-7b-exhausted")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), agent_server.CURSOR_IDLE_CONTINUE_LIMIT + 1)
+        error_events = [e for e in events if e["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertIn("per-start single-line stream ceiling", error_events[0]["message"])
+        self.assertIn("3 times in a row.", error_events[0]["message"])
+
+        # 5. Newline-less oversized flood stops draining at CURSOR_MAX_STREAM_BYTES without hanging or ValueError.
+        agent_server.CURSOR_MAX_STREAM_BYTES = 4096
+        no_newline_script = """#!/usr/bin/env python3
+import json, sys, time
+print(json.dumps({"type": "system", "subtype": "init", "cwd": ".", "session_id": "cursor-sess-nonl", "model": "Auto"}), flush=True)
+sys.stdout.write("x" * 20000)
+sys.stdout.flush()
+time.sleep(60)
+"""
+        self.session.pop("cursor_session_id", None)
+        with self.assertLogs(agent_server.logger, level="INFO") as logs:
+            events = await self._run_script(no_newline_script, run_id="run-oversized-no-newline-flood")
+        self.assertTrue(events[-1]["is_error"])
+        error_events = [e for e in events if e["type"] == "error"]
+        self.assertEqual(len(error_events), 1)
+        self.assertIn("per-start single-line stream ceiling", error_events[0]["message"])
+        stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
+        self.assertEqual(len(stream_logs), 1)
+        self.assertIn("ceiling=line_bytes", stream_logs[0])
 
     async def test_thinking_deltas_publish_one_block_per_completed_thought(
         self,

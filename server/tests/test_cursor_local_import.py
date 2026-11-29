@@ -320,7 +320,12 @@ class CursorDiscoveryTests(CursorFixture, unittest.TestCase):
         self.assertEqual(before, [path.read_bytes() for path in paths])
 
     def test_cutoff_retry_prompts_are_omitted_from_native_import_while_user_go_on_is_kept(self):
-        for retry_prompt in sorted(server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS):
+        stream_ceiling_prompt = (
+            f"{server.CURSOR_STREAM_CEILING_CONTINUE_PREFIX}\n"
+            "AgentsDock ended the previous Cursor CLI process.\n"
+            f"{server.CURSOR_STREAM_CEILING_CONTINUE_SUFFIX}"
+        )
+        for retry_prompt in (*sorted(server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS), stream_ceiling_prompt):
             with self.subTest(retry_prompt=retry_prompt[:24]):
                 event = text_event("user", f"<user_query>\n{retry_prompt}\n</user_query>")
                 self.assertIsNone(server.cursor_history_event_item(event))
