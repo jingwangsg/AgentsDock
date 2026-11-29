@@ -1761,6 +1761,20 @@ Each one still has the context of its work so far. If the message above still ca
 The parenthetical progress clause and the `"Do not repeat steps listed as
 completed."` sentence are appended only when `completed_steps` or
 `interrupted_steps` were captured (otherwise the note keeps its shorter form).
+
+When a user Send now directly interrupts the turn that owned those sub-agents
+(or chains across Send-now turns before the first Send-now turn stored its
+prompt, excluding Cursor goal set/clear turns and never trusting a client-sent
+`steer_interrupted_run_id`), the server uses the same sanitized sub-agent lines
+and progress clause with default-continue wording:
+
+```text
+[AgentsDock interrupted sub-agents]
+The message above was sent with Send now, which interrupted the running turn while these sub-agents were still in progress. They ended with that turn and returned nothing:
+- <description> (<type>): agent ID <id> (completed: <steps>; interrupted during: <step>)
+Each one still has the context of its work so far. Unless the message above cancels, stops, or replaces that work with a different direction, continue each one alongside handling the message above by calling the Task tool with `resume` set to the agent ID and a prompt that says what remains; a command it was running when it was interrupted did not finish. Do not repeat steps listed as completed. If the message cancels that work or redirects you away from it, leave them stopped.
+[End AgentsDock interrupted sub-agents]
+```
 A sub-agent without a description is listed as "Sub-agent", one without a
 type without the parentheses. The model decides whether to resume. The
 timeline's `turn_started.prompt` holds the user's own text; the block is in no

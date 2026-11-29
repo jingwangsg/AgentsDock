@@ -88,6 +88,7 @@ import { serverSearchQuery } from '../lib/server-search'
 import { geminiBackendSupported, runtimeSelectionError } from '../lib/runtime-catalog'
 import { clearCodeReviewFallbacks } from '../lib/code-review'
 import { SessionMutationReconciler, type SessionReadToken } from '../lib/session-mutation-reconciler'
+import { subagentSnapshotMeta, type SubagentSnapshotMeta } from '../lib/run-subagents'
 import { APP_FONT_SCALE_DEFAULT, clampAppFontScale } from '../lib/typography'
 import { isWelcomeSession, withoutWelcomeRecord } from '../lib/welcome-session'
 import { isNativeSteerSupersession, projectPresentableHistory } from '../lib/timeline'
@@ -821,6 +822,8 @@ interface AppState {
   activeSessionIds: Set<string>
   /** Latest `subagent_state` record per subagent id, per chat; fed by the stream and the snapshot route, never the timeline. */
   subagentsBySession: Record<string, Record<string, Event>>
+  /** Completeness / 64-item truncation floor from the latest `/subagents` snapshot per chat. */
+  subagentSnapshotMetaBySession: Record<string, SubagentSnapshotMeta>
   turnAdmissionTokens: Record<string, string>
   sendingSessionIds: Set<string>
   stoppingSessionIds: Set<string>
@@ -1045,6 +1048,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeSessionIds: new Set(),
   onScreenSessionId: null,
   subagentsBySession: {},
+  subagentSnapshotMetaBySession: {},
   turnAdmissionTokens: {},
   sendingSessionIds: new Set(),
   stoppingSessionIds: new Set(),
@@ -2157,6 +2161,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Trusted cached snapshots can reconcile through the server's fast
       // append-only delta path. Full tails are reserved for cold/manual loads.
       const fullTail = reason === 'manual' || !existingAtStart
+      const shouldRefreshSubagents = reason === 'selection' || reason === 'manual' || reason === 'foreground'
       const supportsSemanticPaging = (get().health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
       const streamIsLive = get().liveConnected && hasSelectedStream(sessionId)
       const exposeProgress = !streamIsLive && (fullTail || get().syncStatus !== 'live')
@@ -2164,6 +2169,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       try {
         let fullTailSemanticPaging: boolean | null = existingAtStart?.semanticPaging ?? null
         const after = snapshotLatestSeq(existingAtStart)
+        const subagentsPromise = fullTail && shouldRefreshSubagents && !get().workspaceAdopting
+          ? scope.client.subagents(sessionId).catch(() => null)
+          : null
         let page: TimelinePage
         if (fullTail) ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging))
         else page = await scope.client.sessionPage(sessionId, { after, limit: TAIL_LIMIT, tail: false, visible: true })
@@ -2174,6 +2182,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ({ page, semanticPaging: fullTailSemanticPaging } = await fetchTimelineTail(scope, sessionId, supportsSemanticPaging))
           fetchedFullTail = true
         }
+        const prefetchedSubagents = subagentsPromise ? await subagentsPromise : null
         if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope) || epoch !== selectionEpoch || get().selectedSessionId !== sessionId) return
 
         const current = get().snapshots[sessionId]
@@ -2185,21 +2194,40 @@ export const useAppStore = create<AppState>((set, get) => ({
         const next = snapshotFromPage(current, page, {
           session: reconciledSession, fetchedFullTail, fullTailSemanticPaging, historyDiverged, eventIdsAtStart,
         })
-        set(state => ({
-          snapshots: snapshotMapWith(state.snapshots, sessionId, next),
-          queuedRunStatus: reconcileQueuedRunStatus(state.queuedRunStatus, sessionId, next.queuedTurns),
-          sessions: state.sessions.map(value => value.id === sessionId ? reconciledSession : value),
-          loadingSessionId: null,
-          syncSessionId: sessionId,
-          syncStatus: hasSelectedStream(sessionId) ? (state.liveConnected ? 'live' : 'reconnecting') : 'syncing',
-          syncError: null,
-          lastTimelineSyncAt: now,
-        }))
+        set(state => {
+          const subagentsBySession = prefetchedSubagents
+            ? withSubagentStates(state.subagentsBySession, sessionId, prefetchedSubagents.subagents)
+            : state.subagentsBySession
+          const nextMeta = prefetchedSubagents ? subagentSnapshotMeta(prefetchedSubagents) : null
+          const prevMeta = state.subagentSnapshotMetaBySession[sessionId]
+          const metaUnchanged = !nextMeta || Boolean(
+            prevMeta
+            && prevMeta.complete === nextMeta.complete
+            && prevMeta.truncatedFloorSeq === nextMeta.truncatedFloorSeq,
+          )
+          return {
+            snapshots: snapshotMapWith(state.snapshots, sessionId, next),
+            ...(subagentsBySession === state.subagentsBySession ? {} : { subagentsBySession }),
+            ...(metaUnchanged || !nextMeta ? {} : {
+              subagentSnapshotMetaBySession: {
+                ...state.subagentSnapshotMetaBySession,
+                [sessionId]: nextMeta,
+              },
+            }),
+            queuedRunStatus: reconcileQueuedRunStatus(state.queuedRunStatus, sessionId, next.queuedTurns),
+            sessions: state.sessions.map(value => value.id === sessionId ? reconciledSession : value),
+            loadingSessionId: null,
+            syncSessionId: sessionId,
+            syncStatus: hasSelectedStream(sessionId) ? (state.liveConnected ? 'live' : 'reconnecting') : 'syncing',
+            syncError: null,
+            lastTimelineSyncAt: now,
+          }
+        })
         cancelSyncRecovery(set)
         scheduleLiveSnapshotSave(scope, next, true)
-        if (reason === 'selection' || reason === 'manual' || reason === 'foreground') {
+        if (shouldRefreshSubagents) {
           void get().refreshFiles(sessionId)
-          void get().refreshSubagents(sessionId)
+          if (!subagentsPromise) void get().refreshSubagents(sessionId)
         }
 
         if (!hasSelectedStream(sessionId)) startSelectedStream(sessionId, next.latestSeq ?? snapshotLatestSeq(next), epoch, set, get)
@@ -2824,19 +2852,36 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (inFlight) return inFlight
     const scope = captureConnection()
     if (!get().connected || get().workspaceAdopting) return
-    const promise = (async () => {
+    let promise: Promise<void> | null = null
+    promise = (async () => {
       try {
         const snapshot = await scope.client.subagents(sessionId)
         if (!connectionIsCurrent(scope)) return
         // An unchanged snapshot (a 304) adds nothing newer: no store write, so no subscriber runs.
         set(state => {
           const subagentsBySession = withSubagentStates(state.subagentsBySession, sessionId, snapshot.subagents)
-          return subagentsBySession === state.subagentsBySession ? state : { subagentsBySession }
+          const nextMeta = subagentSnapshotMeta(snapshot)
+          const prevMeta = state.subagentSnapshotMetaBySession[sessionId]
+          const metaUnchanged = Boolean(
+            prevMeta
+            && prevMeta.complete === nextMeta.complete
+            && prevMeta.truncatedFloorSeq === nextMeta.truncatedFloorSeq,
+          )
+          if (subagentsBySession === state.subagentsBySession && metaUnchanged) return state
+          return {
+            ...(subagentsBySession === state.subagentsBySession ? {} : { subagentsBySession }),
+            ...(metaUnchanged ? {} : {
+              subagentSnapshotMetaBySession: {
+                ...state.subagentSnapshotMetaBySession,
+                [sessionId]: nextMeta,
+              },
+            }),
+          }
         })
       } catch {
         // Advisory rows: the last known state stays on screen and the next poll or turn end retries.
       } finally {
-        subagentsRefreshInFlight.delete(sessionId)
+        if (subagentsRefreshInFlight.get(sessionId) === promise) subagentsRefreshInFlight.delete(sessionId)
       }
     })()
     subagentsRefreshInFlight.set(sessionId, promise)
@@ -3720,10 +3765,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         delete uploadFailed[sessionId]
         const subagentsBySession = { ...state.subagentsBySession }
         delete subagentsBySession[sessionId]
+        const subagentSnapshotMetaBySession = { ...state.subagentSnapshotMetaBySession }
+        delete subagentSnapshotMetaBySession[sessionId]
         return {
           sessions,
           snapshots,
           subagentsBySession,
+          subagentSnapshotMetaBySession,
           drafts,
           chatReferencesBySession,
           teamReferencesBySession,
@@ -4566,6 +4614,7 @@ async function prepareServerProfileActivation(
     selectionEpoch += 1
     syncInFlight = null
     olderPageInFlight.clear()
+    subagentsRefreshInFlight.clear()
     clearCodeReviewFallbacks()
     sessionMutations.clear()
     foregroundRepairInFlight = null
@@ -4601,6 +4650,8 @@ async function prepareServerProfileActivation(
       selectedSurfaceId: null,
       selectedSessionId: selected,
       snapshots: selected && snapshot ? { [selected]: snapshot } : {},
+      subagentsBySession: {},
+      subagentSnapshotMetaBySession: {},
       historyWindow: null,
       loadingSessionId: null,
       loadingOlder: {},
@@ -5009,6 +5060,7 @@ async function acceptHealthIdentity(
         : firstListedSession(sessions)?.id ?? null
       const snapshot = selected ? await loadSnapshot(targetNamespace, selected) : null
       if (!connectionIsCurrent(scope)) return
+      subagentsRefreshInFlight.clear()
       set(state => ({
         profiles: state.profiles.map(value => value.id === profile.id
           ? publicProfile(updated, value.hasAccessToken, {
@@ -5031,6 +5083,8 @@ async function acceptHealthIdentity(
         chatDefaults: workspace.chatDefaults ?? DEFAULT_CHAT_DEFAULTS,
         selectedSessionId: selected,
         snapshots: selected && snapshot ? { [selected]: snapshot } : {},
+        subagentsBySession: {},
+        subagentSnapshotMetaBySession: {},
         historyWindow: null,
         loadingOlder: {},
         filePaging: {},
@@ -5952,7 +6006,9 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
     set(state => {
       const subagentsBySession = { ...state.subagentsBySession }
       delete subagentsBySession[sessionId]
-      return { subagentsBySession }
+      const subagentSnapshotMetaBySession = { ...state.subagentSnapshotMetaBySession }
+      delete subagentSnapshotMetaBySession[sessionId]
+      return { subagentsBySession, subagentSnapshotMetaBySession }
     })
     void get().refreshSubagents(sessionId)
   }

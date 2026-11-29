@@ -1357,6 +1357,8 @@ class SessionRuntimeValidationTests(unittest.IsolatedAsyncioTestCase):
                     "cursor_instruction_hash": "legacy-hash",
                     "cursor_instruction_version": "legacy-version",
                     "cursor_interrupted_subagents": [{"agent_id": "agent-a", "description": "Scan the server", "kind": "generalPurpose"}],
+                    "cursor_interrupted_subagents_run_id": "run-corrupt",
+                    "cursor_interrupted_subagents_noted_run_id": "run-noted",
                 }
             }))
             store = agent_server.SessionStore()
@@ -1386,6 +1388,8 @@ class SessionRuntimeValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cursor_instruction_version", session)
         # The sub-agents of the conversation the chat no longer resumes.
         self.assertNotIn("cursor_interrupted_subagents", session)
+        self.assertNotIn("cursor_interrupted_subagents_run_id", session)
+        self.assertNotIn("cursor_interrupted_subagents_noted_run_id", session)
         save.assert_awaited()
 
     async def test_update_rejects_incompatible_effort_without_mutating_session(self) -> None:

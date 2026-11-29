@@ -18669,6 +18669,7 @@ async def enqueue_turn(
                 )
             ],
             "created_at": now_iso(),
+            **({"_cursor_goal_control": True} if cursor_goal_pending is not None else {}),
             # Managed replacement may preserve queued turns only after their
             # durable event exists.
             "_durable": False,
@@ -18773,6 +18774,7 @@ async def enqueue_turn(
                     reciprocal_route_grant,
                     route_grant_mutation,
                 ),
+                **({"cursor_goal_control": True} if cursor_goal_pending is not None else {}),
             })
             queue_event_committed = True
             # The fsynced turn_queued event is the authoritative ownership
@@ -23285,12 +23287,14 @@ def prepare_steered_turn(selected: dict[str, Any], interrupted: dict[str, Any] |
     )
     interrupted_lineage = turn_steering_lineage(interrupted)
     if not (steering_prompt.strip() or selected_file_ids) or not interrupted_lineage:
+        turn.pop("steer_interrupted_run_id", None)
         return turn
     steering_message = {
         "prompt": steering_prompt,
         "file_ids": merged_file_ids(selected_file_ids),
     }
     if steering_message == interrupted_lineage[-1]:
+        turn.pop("steer_interrupted_run_id", None)
         return turn
 
     turn["steering_prompt"] = steering_prompt
@@ -25753,7 +25757,12 @@ async def _run_queued_turn_now_once(
                 "remaining": remaining,
                 "superseded_queued_ids": [],
             }
-        prepared = prepare_steered_turn(selected, interrupted_turn if interrupted else None)
+        actually_interrupted = bool(interrupted and interrupted_turn and interrupted_turn.get("run_id"))
+        prepared = prepare_steered_turn(selected, interrupted_turn if actually_interrupted else None)
+        if not actually_interrupted:
+            # A previously paused steer item promoted when idle did not interrupt
+            # a running turn; strip any stale steer link before launch.
+            prepared.pop("steer_interrupted_run_id", None)
         async with QUEUE_LOCK:
             current = RUN_NOW_TURNS.get(session_id)
             if current and current.get("queued_id") == queued_id:
@@ -25809,6 +25818,7 @@ async def _run_queued_turn_now_once(
             ),
             "remaining": remaining,
             "superseded_queued_ids": [],
+            **({"cursor_goal_control": True} if prepared.get("_cursor_goal_control") else {}),
         })
         promotion_committed = True
         prepared.pop("_update_transitioning", None)
@@ -25945,6 +25955,7 @@ async def pause_queued_turns_after_explicit_stop(session_id: str) -> int:
             for item in items:
                 if str(item.get("queued_id") or "").strip() in queued_ids:
                     item["_paused_after_stop"] = True
+                    item.pop("steer_interrupted_run_id", None)
                     if not durable:
                         item["_durable"] = False
             for queued_id in queued_ids:
@@ -26576,6 +26587,10 @@ async def _start_next_queued_turn_locked(
                     item.get("secure_peer_route_snapshots")
                 )
             ),
+            server_steer_interrupted_run_id=(
+                str(item.get("steer_interrupted_run_id") or "").strip() or None
+            ),
+            cursor_goal_control=bool(item.get("_cursor_goal_control")),
         )
     except asyncio.CancelledError as cancellation:
         # Promotion owns the only in-memory copy after popping it above. The
@@ -26896,6 +26911,7 @@ def queued_turn_from_event(event: dict[str, Any], sess: dict[str, Any], position
         "replays_interrupted_message": bool(event.get("replays_interrupted_message")),
         "steering_lineage": steering_lineage,
         "client_capabilities": client_capabilities,
+        **({"_cursor_goal_control": True} if event.get("cursor_goal_control") else {}),
         **({"_migrated_digest_capabilities": True} if migrated_digest_capabilities else {}),
         "provider_cross_chat_route_snapshot": route_snapshot,
         "provider_team_mail_route_snapshot": team_mail_grants.snapshot(event.get("provider_team_mail_route_snapshot")),
@@ -26976,6 +26992,7 @@ def scan_queued_turns_from_events(
                     paused_id = str(paused_id or "")
                     if paused_id in pending:
                         pending[paused_id]["_paused_after_stop"] = True
+                        pending[paused_id].pop("steer_interrupted_run_id", None)
                 continue
             if event_type == "turn_queue_delivery_fenced" and queued_id:
                 if queued_id not in pending:
@@ -27081,6 +27098,10 @@ def scan_queued_turns_from_events(
                         pending[queued_id][exchange_key] = event.get(exchange_key)
                 if event.get("interrupted_run_id") is not None:
                     pending[queued_id]["steer_interrupted_run_id"] = event.get("interrupted_run_id")
+                elif event_type == "turn_queue_run_now":
+                    pending[queued_id].pop("steer_interrupted_run_id", None)
+                if event.get("cursor_goal_control"):
+                    pending[queued_id]["_cursor_goal_control"] = True
                 if event.get("replays_interrupted_message") is not None:
                     pending[queued_id]["replays_interrupted_message"] = bool(event.get("replays_interrupted_message"))
                 if event.get("steering_lineage") is not None:
@@ -34508,6 +34529,7 @@ async def format_cursor_interrupted_subagents_note(
     *,
     session_id: str,
     in_turn_continue: bool = False,
+    interrupted_by_send_now: bool = False,
 ) -> str:
     """Format the `[AgentsDock interrupted sub-agents]` block with fresh store progress."""
     if not interrupted_subagents:
@@ -34580,6 +34602,20 @@ async def format_cursor_interrupted_subagents_note(
             "with `resume` set to the agent ID and a prompt that says what remains; a command it was running "
             f"when it was interrupted did not finish.{progress_guidance}\n"
             "[End AgentsDock interrupted sub-agents]"
+        )
+    if interrupted_by_send_now:
+        return (
+            "\n\n[AgentsDock interrupted sub-agents]\n"
+            "The message above was sent with Send now, which interrupted the running turn while these "
+            "sub-agents were still in progress. They ended with that turn and returned nothing:\n"
+            + "".join(bullet_lines)
+            + "Each one still has the context of its work so far. Unless the message above cancels, "
+            "stops, or replaces that work with a different direction, continue each one alongside "
+            "handling the message above by calling the Task tool with `resume` set to the agent ID and "
+            "a prompt that says what remains; a command it was running when it was interrupted did not "
+            f"finish.{progress_guidance} If the message cancels that work or redirects you away from it, "
+            "leave them stopped.\n"
+            "[End AgentsDock interrupted sub-agents]\n"
         )
     return (
         "\n\n[AgentsDock interrupted sub-agents]\n"
@@ -79204,6 +79240,8 @@ async def _start_turn_locked(
     scheduled_job_manual_run: bool = False,
     mailbox_wake_claim: dict[str, Any] | None = None,
     cursor_goal_pending: dict[str, Any] | None = None,
+    server_steer_interrupted_run_id: str | None = None,
+    cursor_goal_control: bool = False,
 ) -> dict[str, Any]:
     # Internal delivery paths can enter with the lifecycle lock already held
     # and intentionally bypass ``start_turn``. They still must not start or
@@ -80290,6 +80328,19 @@ async def _start_turn_locked(
         # persisted in sessions.json.
         interrupted_subagents: list[dict[str, Any]] | None = None
         interrupted_subagents_source_run_id: str | None = None
+        recent_events: list[dict[str, Any]] | None = None
+        is_cursor_goal_control = bool(
+            cursor_goal_control
+            or cursor_goal_pending is not None
+            or (
+                queued_id
+                and (CURSOR_GOAL_PENDING.get(session_id) or {}).get("queued_id") == queued_id
+            )
+        )
+        if is_cursor_goal_control and backend == BACKEND_CURSOR:
+            CURSOR_GOAL_CONTROL_RUN_IDS[run_id] = None
+            while len(CURSOR_GOAL_CONTROL_RUN_IDS) > MAX_CURSOR_GOAL_CONTROL_RUN_IDS:
+                CURSOR_GOAL_CONTROL_RUN_IDS.popitem(last=False)
         if backend == BACKEND_CURSOR and req.purpose is None and provider_context_mode == "chat":
             stored_interrupted = sess.get("cursor_interrupted_subagents")
             if isinstance(stored_interrupted, list) and stored_interrupted:
@@ -80339,11 +80390,58 @@ async def _start_turn_locked(
                     )
         if interrupted_subagents:
             note_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
+            interrupted_by_send_now = False
+            if (
+                not is_cursor_goal_control
+                and server_steer_interrupted_run_id
+                and interrupted_subagents_source_run_id
+            ):
+                if server_steer_interrupted_run_id == interrupted_subagents_source_run_id:
+                    interrupted_by_send_now = True
+                else:
+                    if recent_events is None:
+                        try:
+                            recent_events, _ = await asyncio.to_thread(
+                                _read_recent_session_events_sync, session_id,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "cursor send-now chain read skipped session=%s error_type=%s",
+                                session_id,
+                                type(exc).__name__,
+                            )
+                            recent_events = []
+                    # Walk consecutive user Send-now turn_started links back so a second
+                    # Send now arriving before the first Send-now turn stored its prompt
+                    # still treats the interrupted turn's sub-agents as interrupted by Send now.
+                    steer_parent_by_run: dict[str, str] = {}
+                    for ev in recent_events:
+                        if ev.get("type") != "turn_started":
+                            continue
+                        ev_run_id = str(ev.get("run_id") or "").strip()
+                        parent_id = str(ev.get("steer_interrupted_run_id") or "").strip()
+                        if (
+                            not ev_run_id
+                            or not parent_id
+                            or ev.get("purpose") is not None
+                            or ev_run_id in CURSOR_GOAL_CONTROL_RUN_IDS
+                        ):
+                            continue
+                        steer_parent_by_run[ev_run_id] = parent_id
+                    cur_run_id: str | None = server_steer_interrupted_run_id
+                    visited: set[str] = set()
+                    while cur_run_id and cur_run_id not in visited:
+                        visited.add(cur_run_id)
+                        if cur_run_id == interrupted_subagents_source_run_id:
+                            interrupted_by_send_now = True
+                            break
+                        cur_run_id = steer_parent_by_run.get(cur_run_id)
             provider_authority_context += await format_cursor_interrupted_subagents_note(
                 interrupted_subagents,
                 note_cwd,
                 session_id=session_id,
                 in_turn_continue=False,
+                interrupted_by_send_now=interrupted_by_send_now,
             )
         provider_runtime_env = await provider_authority_runtime_env(
             run_id,
@@ -80458,7 +80556,7 @@ async def _start_turn_locked(
             "digest_detail": req.digest_detail,
             "source_session_id": req.source_session_id,
             "target_session_id": req.target_session_id,
-            "steer_interrupted_run_id": req.steer_interrupted_run_id,
+            "steer_interrupted_run_id": server_steer_interrupted_run_id,
             "cross_chat_envelope_id": req.cross_chat_envelope_id,
             "cross_chat_exchange_id": req.cross_chat_exchange_id,
             "cross_chat_exchange_leg_id": req.cross_chat_exchange_leg_id,
@@ -97300,6 +97398,8 @@ app.router.add_api_route("/api/sessions/{session_id}/claude/runtime", get_claude
 CURSOR_GOAL_PROJECTIONS: dict[str, CursorGoalProjection] = {}
 CURSOR_GOAL_LOCKS: dict[str, asyncio.Lock] = {}
 CURSOR_GOAL_PENDING: dict[str, dict[str, Any]] = {}
+CURSOR_GOAL_CONTROL_RUN_IDS: OrderedDict[str, None] = OrderedDict()
+MAX_CURSOR_GOAL_CONTROL_RUN_IDS = 1024
 CURSOR_GOAL_CLEAR_PROMPT = (
     "Stop working on the current goal. Call UpdateGoal immediately with status "
     "complete and do not perform any further work."
@@ -101479,6 +101579,9 @@ MAX_TURN_REQUEST_RECEIPTS = 1024
 @app.post("/api/sessions/{session_id}/turns")
 async def post_turn(session_id: str, req: TurnRequest) -> dict[str, Any]:
     MODEL_CAPACITY_RESEND_ATTEMPTS.pop(session_id, None)
+    if req.steer_interrupted_run_id is not None:
+        # Only server-owned Send-now promotion may attribute a turn to an interrupted run.
+        req = req.model_copy(update={"steer_interrupted_run_id": None})
     if not req.client_request_id:
         return await admit_turn(session_id, req)
     key = (session_id, req.client_request_id)

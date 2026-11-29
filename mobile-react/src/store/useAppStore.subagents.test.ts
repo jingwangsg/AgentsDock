@@ -60,6 +60,7 @@ const appState = NativeAppState as typeof NativeAppState & { __emitAppState(stat
 let emit: ((event: Event) => void) | null = null
 const subagentCalls: string[] = []
 let subagentRecords: Event[] = []
+let subagentTotalCount: number | null = null
 // While set, subagent requests stay pending so overlapping polls can be observed.
 let gate: Promise<void> | null = null
 let openGate: () => void = () => {}
@@ -79,7 +80,7 @@ client.subagents = async (sessionId): Promise<SubagentSnapshot> => {
   subagentCalls.push(sessionId)
   if (gate) await gate
   const subagents = subagentRecords.filter(record => record.session_id === sessionId)
-  return { session_id: sessionId, subagents, count: subagents.length, active_count: 0, latest_seq: subagents.at(-1)?.seq ?? null }
+  return { session_id: sessionId, subagents, count: subagentTotalCount ?? subagents.length, active_count: 0, latest_seq: subagents.at(-1)?.seq ?? null }
 }
 
 const originalSetInterval = globalThis.setInterval
@@ -313,6 +314,108 @@ try {
   assert.equal(subagentCalls.length, callsBeforeReturn + 1, 'with one closing fetch')
   cursorSlice = useAppStore.getState().subagentsBySession[sessionB.id]
   assert.equal(cursorSlice?.['call-a']?.subagent_summary, 'Found two routes.')
+
+  // R8: subagentSnapshotMetaBySession tracks snapshot completeness & truncation floor,
+  // stays write-free on identical snapshots, and resets cleanly on history_rewound.
+  assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionB.id], { complete: true, truncatedFloorSeq: null })
+  subagentTotalCount = 70
+  await useAppStore.getState().refreshSubagents(sessionB.id)
+  assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionB.id], { complete: false, truncatedFloorSeq: 14 })
+  let truncWrites = 0
+  const unsubTrunc = useAppStore.subscribe(() => { truncWrites += 1 })
+  await useAppStore.getState().refreshSubagents(sessionB.id)
+  unsubTrunc()
+  assert.equal(truncWrites, 0, 'repeated identical truncated snapshot triggers zero store writes')
+  subagentTotalCount = null
+  subagentRecords = []
+  liveB(cursorEvent(15, 'history_rewound'))
+  await flush()
+  assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionB.id], { complete: true, truncatedFloorSeq: null })
+
+  // Cold tail open fetches /subagents in parallel with fetchTimelineTail and commits
+  // snapshots[sessionId], subagentsBySession[sessionId], and subagentSnapshotMetaBySession[sessionId]
+  // atomically in the same store update (no post-mount strip growth).
+  const sessionC = session('chat-c')
+  const coldSubagent = { ...event(9, 'subagent_state', { run_id: 'run-cold', subagent_id: 'cold-1', subagent_status: 'completed' }), session_id: sessionC.id }
+  subagentRecords = [coldSubagent]
+  useAppStore.setState(state => ({ sessions: [...state.sessions, sessionC] }))
+  const prevSessionPage = client.sessionPage
+  let sessionPageStarted = false
+  let subagentsStartedDuringPage = false
+  const callsBeforeCold = subagentCalls.length
+  client.sessionPage = async id => {
+    if (id === sessionC.id) {
+      sessionPageStarted = true
+      await Promise.resolve()
+      subagentsStartedDuringPage = subagentCalls.length > callsBeforeCold
+      return page(sessionC)
+    }
+    return prevSessionPage(id)
+  }
+  let sawSnapshotWithoutMeta = false
+  const unsubCold = useAppStore.subscribe(state => {
+    if (state.snapshots[sessionC.id] && !state.subagentSnapshotMetaBySession[sessionC.id]) {
+      sawSnapshotWithoutMeta = true
+    }
+  })
+  try {
+    await useAppStore.getState().selectSession(sessionC.id)
+    await flush()
+  } finally {
+    unsubCold()
+    client.sessionPage = prevSessionPage
+  }
+  assert.equal(sessionPageStarted, true, 'cold open fetches timeline tail')
+  assert.equal(subagentsStartedDuringPage, true, 'cold open launches /subagents in parallel with fetchTimelineTail')
+  assert.equal(sawSnapshotWithoutMeta, false, 'cold open commits snapshot and subagent metadata in the same store update')
+  assert.equal(subagentCalls.length, callsBeforeCold + 1, 'cold open does not trigger a duplicate follow-up /subagents fetch')
+  assert.equal(useAppStore.getState().subagentsBySession[sessionC.id]?.['cold-1']?.subagent_status, 'completed')
+  assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionC.id], { complete: true, truncatedFloorSeq: null })
+
+  // Adopting a workspace on identity confirmation clears stale subagent state.
+  const prevHealth = client.health
+  const prevSessions = client.sessions
+  const prevRuntime = client.runtime
+  client.runtime = async () => ({ backends: [], active_backend: 'claude' } as unknown as Awaited<ReturnType<typeof client.runtime>>)
+  client.sessions = async () => []
+  try {
+    useAppStore.setState(state => ({
+      profiles: state.profiles.map(p => p.id === 'uninitialized' ? { ...p, serverIdentity: null, serverConfigured: true } : p),
+      connected: false,
+      connecting: false,
+      selectedSessionId: null,
+      subagentsBySession: { [sessionC.id]: { 'cold-1': coldSubagent } },
+      subagentSnapshotMetaBySession: { [sessionC.id]: { complete: true, truncatedFloorSeq: null } },
+    }))
+    client.health = async () => ({ ok: true, server_identity: 'adopted-server-1', api_contract_version: 8, active: [] })
+    await useAppStore.getState().reconnect()
+    await flush()
+    assert.equal(useAppStore.getState().profiles[0]?.serverIdentity, 'adopted-server-1', 'reconnect adopted the server identity')
+    assert.deepEqual(useAppStore.getState().subagentsBySession, {}, 'adoptWorkspace clears subagentsBySession')
+    assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession, {}, 'adoptWorkspace clears subagentSnapshotMetaBySession')
+
+    // Switching server profiles clears both subagentsBySession and subagentSnapshotMetaBySession.
+    useAppStore.setState(state => ({
+      profiles: [
+        ...state.profiles,
+        {
+          id: 'profile-2', name: 'Second hub', serverURL: 'http://127.0.0.1:7851', serverIdentity: 'server-2', serverConfigured: true,
+          credentialVersion: 1, createdAt: timestamp, updatedAt: timestamp,
+          hasAccessToken: false, connectionState: 'cached', cachedUnreadCount: 0,
+        },
+      ],
+      subagentsBySession: { [sessionC.id]: { 'cold-1': coldSubagent } },
+      subagentSnapshotMetaBySession: { [sessionC.id]: { complete: true, truncatedFloorSeq: null } },
+    }))
+    const switched = await useAppStore.getState().switchServerProfile('profile-2')
+    assert.equal(switched, true)
+    assert.deepEqual(useAppStore.getState().subagentsBySession, {}, 'switchServerProfile clears subagentsBySession')
+    assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession, {}, 'switchServerProfile clears subagentSnapshotMetaBySession')
+  } finally {
+    client.health = prevHealth
+    client.sessions = prevSessions
+    client.runtime = prevRuntime
+  }
 } finally {
   globalThis.setInterval = originalSetInterval
   globalThis.clearInterval = originalClearInterval

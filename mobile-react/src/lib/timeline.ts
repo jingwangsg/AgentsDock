@@ -31,6 +31,10 @@ export interface TraceRow {
   events: Event[]
   promotedCommentaryIds: string[]
   runId?: string | null
+  /** Exclusive lower sequence bound for a steered display slice of a multi-slice run. */
+  afterSeq?: number
+  /** Inclusive upper sequence bound for a steered display slice of a multi-slice run. */
+  throughSeq?: number
   active: boolean
   /** A genuine user Stop; the trace carries the stopped state instead of a separate row. */
   stoppedAt?: string
@@ -69,6 +73,8 @@ interface Turn {
   files: AgentFile[]
   finishedAt?: string
   finishedSeq?: number
+  afterSeq?: number
+  throughSeq?: number
   failedAt?: string
   stoppedAt?: string
   /** Pre-turn workspace checkpoint, from this run's `code_diff` or hidden `turn_checkpoint`. */
@@ -688,8 +694,10 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
         if (!prior.assistant.length) promoteInterruptedCommentary(prior)
         prior.finishedAt ||= event.ts
         prior.finishedSeq ||= event.seq
+        prior.throughSeq = event.seq - 1
       }
       const turn = createTurn(event, `turn:${runId}:start:${event.seq}`)
+      turn.afterSeq = event.seq
       turns.set(runId, turn)
       turn.user = event
       for (const id of event.file_ids ?? []) {
@@ -960,6 +968,8 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
         events: traceEvents,
         promotedCommentaryIds: item.promotedCommentaryIds,
         runId: item.runId,
+        ...(item.afterSeq != null ? { afterSeq: item.afterSeq } : {}),
+        ...(item.throughSeq != null ? { throughSeq: item.throughSeq } : {}),
         active: traceActive,
         ...(item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
         backend: turnBackend,
