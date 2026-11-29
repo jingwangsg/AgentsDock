@@ -7775,7 +7775,7 @@ class CrossChatStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.interrupted = asyncio.Event()
                 self.interrupt_calls = 0
 
-            async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+            async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
                 self.interrupt_calls += 1
                 self.interrupted.set()
                 return True

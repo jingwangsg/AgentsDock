@@ -56,7 +56,7 @@ class FakeClaudeRun:
     async def wait_result(self) -> object:
         return {"type": "result", "result": "done", "session_id": "provider"}
 
-    async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+    async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
         self.interrupt_calls += 1
         return True
 
@@ -74,7 +74,7 @@ class FollowUpClaudeRun(FakeClaudeRun):
         self.interrupt_would_keep_follow_up = True
         self.interrupt_modes: list[bool] = []
 
-    async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+    async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
         self.interrupt_modes.append(keep_follow_up)
         await super().interrupt()
         return self.kept if keep_follow_up else True
@@ -7542,7 +7542,7 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         registered_promotions: list[asyncio.Task[Any]] = []
 
         class InterruptEndsTheTurn(FakeClaudeRun):
-            async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+            async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
                 self.interrupt_calls += 1
                 turn_ends.set()
                 # As live: the turn has ended and its promotion is registered before the delete waits for turns.
@@ -7604,7 +7604,7 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         reached_lock: list[bool] = []
 
         class MessageArrivesDuringInterrupt(FakeClaudeRun):
-            async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+            async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
                 self.interrupt_calls += 1
                 # The interrupted turn ends.
                 agent_server.ACTIVE.pop("chat-claude", None)

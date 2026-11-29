@@ -33706,6 +33706,24 @@ async def reconcile_codex_subagents(
             if isinstance(thread.get("status"), dict)
             else ""
         )
+        if not latest_turn and thread_status_type in {"idle", "notLoaded"} and previous:
+            # thread/list normally omits turns. Idle also occurs between spawn and
+            # turn/start, and after a failed or interrupted turn.
+            previous_status = normalize_subagent_status(previous.get("subagent_status"))
+            if previous_status in {"starting", "running", "tracking_lost"}:
+                list_turns = getattr(manager, "list_turns", None)
+                if callable(list_turns):
+                    try:
+                        recent = await list_turns(child_thread_id, limit=1, items_view="summary", sort_direction="desc")
+                    except Exception:
+                        # An unavailable read cannot prove this child is safe to unload.
+                        continue
+                    status = codex_child_status_from_turn(recent[0]) if recent else None
+                    if thread_status_type == "notLoaded" and status in {None, "running"}:
+                        status = "tracking_lost"
+                    status = status or previous_status
+            else:
+                status = previous_status
         if status is None and thread_status_type == "notLoaded":
             previous_status = normalize_subagent_status(previous.get("subagent_status"))
             status = previous_status if previous_status not in {"starting", "running"} else "completed"
@@ -34261,9 +34279,16 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                         ))
                     continue
 
+                if event_type in {"turn_started", "process_started"} and event.get("backend"):
+                    cached["claude_run"] = run_id if event["backend"] == BACKEND_CLAUDE else None
                 if event_type == "tool_started":
                     tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
-                    if str(tool.get("name") or "").strip().lower() != "agent":
+                    name = str(tool.get("name") or "").strip().lower()
+                    # Older Claude CLIs used Task. Cursor uses the same name in mixed histories.
+                    claude_task = tool.get("name") == "Task" and (
+                        event.get("backend") == BACKEND_CLAUDE or run_id and run_id == cached.get("claude_run")
+                    )
+                    if name != "agent" and not claude_task:
                         continue
                     tool_id = str(tool.get("id") or "")
                     tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
@@ -34285,6 +34310,10 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                     if state is None:
                         continue
                     if event.get("is_error") is True:
+                        # Ctrl+B followed by Stop can reject the parent's wait after
+                        # the CLI confirmed that the child moved into the background.
+                        if state["background"] and state["saw_task_started"]:
+                            continue
                         state["status"] = "failed"
                         note(state, event, "Subagent failed")
                     elif state["background"] or state["saw_task_started"]:
@@ -34428,7 +34457,7 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                     continue
 
                 if event_type in {"turn_finished", "turn_stopped", "error"}:
-                    if event_type == "turn_stopped":
+                    if event_type == "turn_stopped" or event.get("stopped") is True:
                         terminal_status, activity = "stopped", "Parent turn stopped"
                     elif event_type == "error":
                         terminal_status, activity = "failed", "Parent turn ended with an error"
@@ -34440,7 +34469,12 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                         if state["run_id"] != run_id or state["status"] not in {"starting", "running"}:
                             continue
                         if event_type == "turn_finished" and state["background"]:
-                            continue
+                            if event.get("transport") != CLAUDE_TRANSPORT_PRINT:
+                                continue
+                            if not event.get("stopped"):
+                                state["status"] = "tracking_lost"
+                                note(state, event, "Claude process exited without a final subagent status")
+                                continue
                         state["status"] = terminal_status
                         note(state, event, activity)
                     continue
@@ -58900,7 +58934,9 @@ async def project_codex_subagent_item(
     if item_type == "subAgentActivity":
         child_thread_id = str(item.get("agentThreadId") or "").strip()
         kind = str(item.get("kind") or "").strip().lower()
-        status = "stopped" if kind == "interrupted" else "running"
+        # A late interaction can arrive after the child answered. It updates
+        # activity only; the previous outcome stays until a new start.
+        status = {"started": "running", "interrupted": "stopped"}.get(kind)
         activity = {
             "started": "Subagent started",
             "interacted": "Subagent activity",
@@ -59232,6 +59268,10 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
         child_activity = ""
         if method == "thread/status/changed":
             child_status = codex_child_status_from_thread(params.get("status"))
+            # A freshly spawned child is idle before its first turn and an interrupted
+            # child also goes idle. Only its turn or collaboration receipt gives the outcome.
+            if child_status == "completed":
+                return
             if not child_status:
                 return
             child_activity = f"Subagent {child_status}"
@@ -59260,8 +59300,8 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
         # The parent chat is idle. A child that reports itself active now is
         # provider-local churn (a loaded rollout, a late replay), not chat
         # work: never manufacture a running card for a finished run. Terminal
-        # transitions are still recorded once, detached from the finished
-        # run's id.
+        # transitions still update the child under the turn that spawned it,
+        # so clients can place the final row even after discarding earlier events.
         normalized_status = normalize_subagent_status(child_status)
         if normalized_status in {"starting", "running"}:
             return
@@ -59278,9 +59318,7 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
             session_id,
             thread_id,
             child_status,
-            run_id=None,
             activity=child_activity,
-            inherit_run_id=False,
         )
         return
 
@@ -60252,7 +60290,7 @@ async def claude_sdk_manager() -> ClaudeSDKSupervisorManager:
                 control_timeout_seconds=CLAUDE_MCP_CONTROL_TIMEOUT_SECONDS,
                 usage_observer=observe_claude_provider_usage,
                 awaiting_observer=release_waiting_claude_run,
-                unowned_task_observer=record_unowned_claude_task_end,
+                unowned_task_observer=record_unowned_claude_task_event,
             )
             CLAUDE_SDK_MANAGER = manager
         return manager
@@ -60386,15 +60424,8 @@ async def release_waiting_claude_run(session_id: str, run_id: str | None = None)
     return released
 
 
-async def record_unowned_claude_task_end(session_id: str, message: Any) -> None:
-    """Record that a Claude background agent ended while no run was open.
-
-    A run's consumer records task frames as raw events, which the subagent
-    snapshot folds. An agent that outlives a stopped or released run can end
-    with no consumer; its row would then show it running for good. The event
-    names the run the agent started in, under which clients list it.
-    """
-
+async def record_unowned_claude_task_event(session_id: str, message: Any, wake_run_id: str | None = None) -> None:
+    """Attach a native task end to its agent, or a wake's new agent to the run whose task woke Claude."""
     raw = claude_sdk_subagent_lifecycle_raw(message)
     if raw is None:
         return
@@ -60418,7 +60449,9 @@ async def record_unowned_claude_task_end(session_id: str, message: Any) -> None:
             str(state.get("run_id") or "") for state in snapshot["subagents"]
             if state.get("subagent_id") == raw["task_id"]
         ), None)
-        # None: a shell or workflow, which has no row.
+        if owner_run_id is None and raw["subtype"] == "task_started" and raw["task_type"] == "local_agent":
+            owner_run_id = wake_run_id
+        # Shells and workflows belong to background activity, outside the subagent list.
         if owner_run_id is not None:
             await append_event(session_id, "raw_event", {
                 "run_id": owner_run_id,
@@ -60844,6 +60877,7 @@ async def interrupt_claude_sdk_run_bounded(
     *,
     timeout: float | None = None,
     keep_follow_up: bool = False,
+    preserve_subagents: bool = False,
 ) -> bool:
     """Interrupt one SDK run without trusting third-party cancellation.
 
@@ -60861,7 +60895,7 @@ async def interrupt_claude_sdk_run_bounded(
             else timeout
         ),
     )
-    task = asyncio.create_task(run.interrupt(keep_follow_up=keep_follow_up))
+    task = asyncio.create_task(run.interrupt(keep_follow_up=keep_follow_up, preserve_subagents=preserve_subagents))
 
     def consume_result(completed: asyncio.Task[Any]) -> None:
         if not completed.cancelled():
@@ -106004,6 +106038,7 @@ async def run_explicit_stop_operation(
             session_id,
             schedule_queue=False,
             keep_follow_up=True,
+            cascade_codex_subagents=False,
             _admission_ready=admission_ready,
         )
     )
@@ -106608,7 +106643,7 @@ async def stop_turn(
         follow_up_kept = False
         try:
             follow_up_kept = await interrupt_claude_sdk_run_bounded(
-                claude_sdk_run, keep_follow_up=True,
+                claude_sdk_run, keep_follow_up=True, preserve_subagents=True,
             )
         except Exception as exc:
             logger.warning(
@@ -107257,7 +107292,7 @@ async def stop_turn(
                     )
             if not claude_run_released:
                 await interrupt_claude_sdk_run_bounded(
-                    claude_sdk_run,
+                    claude_sdk_run, preserve_subagents=keep_follow_up,
                 )
             # Reported as native_interrupt: the provider ended the run on
             # request, by release or by interrupt.

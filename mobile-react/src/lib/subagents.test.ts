@@ -25,6 +25,19 @@ assert.deepEqual(subagentsFromEvents([
   event(3, 'subagent_state', { subagent_id: 'child', subagent_status: 'running' }),
 ]), [], 'unsupported backends never produce rows')
 
+for (const name of ['Agent', 'Task']) {
+  const tool = { id: 'call-child', name, input: { description: 'Verify output' } }
+  const rows = [
+    event(1, 'tool_started', { backend: 'claude', tool }),
+    event(2, 'tool_finished', { backend: 'claude', tool, tool_id: tool.id, is_error: true }),
+    event(3, 'turn_finished', { backend: 'claude', stopped: true }),
+  ]
+  const child = event(4, 'subagent_state', { backend: 'claude', subagent_id: 'native-child',
+    subagent_tool_id: tool.id, subagent_status: 'running' })
+  assert.equal(subagentsFromEvents(rows, 'claude')[0]?.status, 'failed')
+  assert.equal(subagentsFromEvents([...rows, child], 'claude')[0]?.status, 'running')
+}
+
 // keeps separator-only task labels visible
 for (const task of ['___', '---']) {
   const [agent] = subagentsFromEvents([event(1, 'subagent_state', {

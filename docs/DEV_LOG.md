@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-11-30 — Claude and Codex subagents finish after a chat Stop
+
+- A chat Stop now interrupts the parent Codex turn and leaves its native child threads working. A second Stop on the idle chat also leaves them working. After the child finishes, its row stays under the turn that started it. An idle thread and a late interaction no longer turn an interrupted child into a successful one or a completed child back into a running one.
+- On the interactive Claude transport, Stop first asks Claude Code to move each open foreground Agent or Task call into the background using that call's tool-use ID. It then interrupts the parent. Foreground shell commands still receive Stop. When an unfinished background task wakes Claude after its parent turn has ended, a new agent can be listed and stopped individually before the user sends another message. The server and both clients distinguish a rejected parent wait from the child's own result.
+- Checked with Claude Code 2.1.332 and Codex CLI 0.172.0 on an isolated server. The child waited on a file while the parent was stopped, then wrote a completion marker and returned its answer. Checked repeated Stop, Send now and ordinary follow-ups. In separate trials both providers emitted a terminal child event before the first subagent snapshot read. An individually interrupted child remained stopped, and a later explicit resume of an interrupted child used its original native ID. A Claude agent launched by a native wake appeared in both background activity and the subagent snapshot and subsequently completed.
+- In the built Electron app in an offscreen window, pressing Stop on a Codex turn showed one running child, then one completed child. On an isolated Android emulator, pressing Stop on a Claude turn previously showed a failed child while it was still working. With the updated Hermes bundle the parent showed stopped, the child showed running, and the same row changed to completed.
+- Current interactive transports were exercised live. The legacy one-shot Claude process exits on Stop. A replay test covers the stopped status for its historical Task records. Older CLI versions and a physical iOS device were outside the live test.
+
 ## 2026-11-30 — Chat menu "Handover to…" and "@New agent" Handover & archive across Server, Desktop, and Mobile
 
 - Added full-stack support for one-click chat handover and opt-in worker handover-and-archive across `server/`, `electron/`, and `mobile-react/`:

@@ -15,6 +15,19 @@ const event = (seq: number, type: string, patch: Partial<Event> = {}): Event => 
 })
 
 describe('subagentsFromEvents', () => {
+  it.each(['Agent', 'Task'])('shows a running Claude %s after Stop interrupts its foreground wait', name => {
+    const tool = { id: 'call-child', name, input: { description: 'Verify output' } }
+    const rows = [
+      event(1, 'tool_started', { backend: 'claude', tool }),
+      event(2, 'tool_finished', { backend: 'claude', tool, tool_id: tool.id, is_error: true }),
+      event(3, 'turn_finished', { backend: 'claude', stopped: true }),
+    ]
+    const child = event(4, 'subagent_state', { backend: 'claude', subagent_id: 'native-child',
+      subagent_tool_id: tool.id, subagent_status: 'running' })
+    expect(subagentsFromEvents(rows, 'claude')[0]?.status).toBe('failed')
+    expect(subagentsFromEvents([...rows, child], 'claude')[0]?.status).toBe('running')
+  })
+
   it('does not mislabel OpenCode tasks or their backend-less continuations as Codex agents', () => {
     expect(subagentsFromEvents([
       event(1, 'turn_started', { backend: 'opencode' }),

@@ -169,7 +169,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       && backend === 'codex'
       && CODEX_COORDINATION_OPERATIONS.has(normalizedAgentOperation)
     )
-    const isClaudeAgentTool = toolName === 'agent' && backend === 'claude' && !isCoordinationOnlyAgent
+    const isClaudeAgentTool = (toolName === 'agent' || tool?.name === 'Task') && backend === 'claude' && !isCoordinationOnlyAgent
     const isCursorTaskTool = toolName === 'task' && backend === 'cursor'
 
     if (event.type === 'subagent_state' && event.subagent_id) {
@@ -194,9 +194,9 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
         ))
         .sort((a, b) => (agentStartSeqs.get(b.key) ?? 0) - (agentStartSeqs.get(a.key) ?? 0))[0] : undefined
       const existing = agents.get(key) || (existingKey ? agents.get(existingKey) : undefined) || fallback
-      // A retired Claude execution cannot become live again from a delayed
-      // snapshot. A new owner has its own key, even if a task ID is reused.
-      if (backend === 'claude' && existing && !ACTIVE_STATUSES.has(existing.status)
+      // Stop can reject the parent Agent tool while its child runs in the background.
+      // A newer snapshot supersedes that inferred failure. A native terminal receipt still wins.
+      if (backend === 'claude' && existing && authoritativeKeys.has(existing.key) && !ACTIVE_STATUSES.has(existing.status)
         && ACTIVE_STATUSES.has(normalizedStatus(event.subagent_status))) continue
       const agent = existing ? rekey(existing, key) : ensure(key, {
         id: childId,
@@ -376,6 +376,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
           const nextStatus = normalizedStatus(raw.status)
           if (!ACTIVE_STATUSES.has(agent.status) && ACTIVE_STATUSES.has(nextStatus)) continue
           agent.status = nextStatus
+          if (!ACTIVE_STATUSES.has(nextStatus)) authoritativeKeys.add(agent.key)
           agent.summary = compactText(raw.summary)
           note(agent, event.ts, raw.summary || t('timeline.subagent.status', { status: subagentStatusLabel(agent.status) }))
         }
@@ -383,10 +384,15 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
         // An agent stopped on its own (the CLI's stop_task), or ended by an older CLI, can end with this frame alone.
         const agent = agents.get(taskKeys.get(taskAlias('claude', taskId, runId)) || claudeTaskKeys.get(taskId) || '')
         const patch = asRecord(raw.patch)
+        if (agent && patch.is_backgrounded === true) {
+          agent.background = true
+          authoritativeKeys.add(agent.key)
+        }
         if (agent && patch.status) {
           const nextStatus = normalizedStatus(patch.status)
           if (!ACTIVE_STATUSES.has(agent.status) && ACTIVE_STATUSES.has(nextStatus)) continue
           agent.status = nextStatus
+          if (!ACTIVE_STATUSES.has(nextStatus)) authoritativeKeys.add(agent.key)
           agent.summary = compactText(patch.summary) || agent.summary
           note(agent, event.ts, patch.summary || t('timeline.subagent.status', { status: subagentStatusLabel(agent.status) }))
         }

@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -246,32 +247,58 @@ class CodexSubagentLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["pending"], [])
         self.assertEqual(agent_server.CODEX_SUBAGENT_STATE["child-a"]["subagent_status"], "stopped")
 
-    async def test_explicit_parent_stop_cascades_even_when_parent_is_idle(self) -> None:
+    async def test_explicit_stop_leaves_a_native_child_running_when_parent_is_idle(self) -> None:
         manager = FakeSubagentManager()
-        cascade = AsyncMock(return_value={
-            "descendants": 2,
-            "requested": ["child-a"],
-            "interrupted": ["child-a"],
-            "pending": [],
-            "errors": [],
-        })
         with (
             patch.object(agent_server, "ACTIVE", {}),
             patch.object(agent_server, "BUSY_SESSIONS", set()),
             patch.object(agent_server, "CODEX_APP_SERVER_MANAGER", manager),
-            patch.object(agent_server, "stop_codex_descendant_subagents", cascade),
             patch.object(agent_server, "cancel_codex_interactions", AsyncMock()),
+            patch.object(agent_server, "append_event", AsyncMock(side_effect=self.append)),
+            patch.object(agent_server.STORE, "save", AsyncMock()),
             patch.object(agent_server, "schedule_next_queued_turn"),
         ):
-            result = await agent_server.stop_turn("chat")
+            await agent_server.run_explicit_stop_operation("chat", asyncio.Event())
+            result = await agent_server.run_explicit_stop_operation("chat", asyncio.Event())
 
-        cascade.assert_awaited_once_with(
-            "chat",
-            "parent-thread",
-            manager=manager,
-        )
-        self.assertTrue(result["stopped"])
-        self.assertEqual(result["subagents"]["interrupted"], ["child-a"])
+        self.assertFalse(result["subagents"]["requested"])
+        self.assertEqual(manager.interrupts, [])
+
+    async def test_idle_after_interrupted_turn_preserves_the_child_outcome(self) -> None:
+        await self._seed_running_child()
+        manager = FakeSubagentManager()
+        manager.descendants = [{"id": "child-a", "status": {"type": "idle"}}]
+        with (
+            patch.object(agent_server, "append_event", AsyncMock(side_effect=self.append)),
+            patch.object(agent_server.STORE, "save", AsyncMock()),
+        ):
+            await agent_server.project_codex_notification({
+                "method": "turn/completed", "params": {"threadId": "child-a", "turn": {"status": "interrupted"}},
+            })
+            await agent_server.project_codex_notification({
+                "method": "thread/status/changed", "params": {"threadId": "child-a", "status": {"type": "idle"}},
+            })
+            await agent_server.reconcile_codex_subagents("chat", manager)
+
+        self.assertEqual(agent_server.build_subagent_snapshot("chat")["subagents"][0]["subagent_status"], "stopped")
+
+    async def test_idle_snapshot_and_activity_are_not_child_turn_outcomes(self) -> None:
+        await self._seed_running_child()
+        manager = FakeSubagentManager()
+        manager.descendants = [{"id": "child-a", "status": {"type": "idle"}}]
+        with (
+            patch.object(agent_server, "append_event", AsyncMock(side_effect=self.append)),
+            patch.object(agent_server.STORE, "save", AsyncMock()),
+        ):
+            await agent_server.reconcile_codex_subagents("chat", manager)
+            self.assertEqual(agent_server.CODEX_SUBAGENT_STATE["child-a"]["subagent_status"], "running")
+            for status in ("completed", "failed", "stopped"):
+                await agent_server.emit_codex_subagent_state("chat", "child-a", status)
+                await agent_server.project_codex_subagent_item(
+                    "chat", "parent-thread", {"type": "subAgentActivity", "agentThreadId": "child-a", "kind": "interacted"},
+                    run_id=None, completed=True,
+                )
+                self.assertEqual(agent_server.CODEX_SUBAGENT_STATE["child-a"]["subagent_status"], status)
 
     async def test_targeted_stop_does_not_touch_sibling(self) -> None:
         manager = FakeSubagentManager()
