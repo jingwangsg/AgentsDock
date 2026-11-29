@@ -67,12 +67,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
         } catch (t: Throwable) {
           if (activeTabId == tabId) {
             proxy.route = null
-            if (proxyOverrideInstalled) {
-              proxy.dropConnections()
-            } else {
-              activeTabId = null
-              proxy.stop()
-            }
+            proxy.dropConnections()
           } else if (activeTabId == null && !proxyOverrideInstalled && proxy.route == null) {
             proxy.stop()
           }
@@ -87,12 +82,12 @@ class AgentsDockBrowserLoopbackModule : Module() {
         main.post {
           try {
             ProxyController.getInstance().setProxyOverride(config, Runnable::run) {
-              synchronized(proxy) {
-                if (activeTabId == tabId) {
-                  proxyOverrideInstalled = true
-                }
-              }
               promise.resolve(true)
+            }
+            synchronized(proxy) {
+              if (activeTabId == tabId) {
+                proxyOverrideInstalled = true
+              }
             }
           } catch (t: Throwable) {
             synchronized(proxy) {
