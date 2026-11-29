@@ -13,7 +13,7 @@ const remote = profile('r1', 'http://hub.test:7850/api/remote/r1')
 
 const texts = (root: ReactTestInstance) => root.findAll(node => (node.type as unknown) === 'Text').flatMap(node => node.children.filter(child => typeof child === 'string'))
 const button = (root: ReactTestInstance, label: string) => root.find(node => (node.type as unknown) === 'Pressable' && node.props.accessibilityLabel === label)
-const updateAllLabel = 'Redeploy every remote server from the hub, update the supported CLIs on each server, then restart the hub'
+const updateAllLabel = 'Restart the hub, redeploy every remote server from it, and update the supported CLIs on each server'
 
 type Followed = { failures: string | null; restarted: boolean } | null
 
@@ -34,7 +34,7 @@ async function openServers(onFollowRunningJob: (onProgress: (entry: RemoteDeploy
       onSetRemoteHidden={async () => undefined}
       onRenameRemote={async () => undefined}
       onUpdateCli={async () => ''}
-      onUpdateAll={async () => ({ running: [], failures: null })}
+      onUpdateAll={async () => ({ running: [], failures: null, hubFirst: true })}
       onFollowRunningJob={onFollowRunningJob}
     />)
   })
@@ -87,6 +87,27 @@ test('a followed job that ends well reports the restart of an update-all and cle
     assert.equal(button(tree.root, updateAllLabel).props.disabled, false)
     await act(async () => { tree.unmount() })
   }
+})
+
+test('an update that redeploys the remotes at once shows one line per server, its latest', async () => {
+  let progress!: (entry: RemoteDeployProgressEntry) => void
+  const tree = await openServers(onProgress => {
+    progress = onProgress
+    return new Promise(() => undefined)
+  })
+  await act(async () => {
+    progress({ phase: 'hub-restart', message: 'Restarting the hub…' })
+    progress({ phase: 'hub-restart', message: 'The hub restarted.' })
+    progress({ phase: 'connect', message: 'r1: Probing r1…', server: 'r1' })
+    progress({ phase: 'connect', message: 'r2: Probing r2…', server: 'r2' })
+    progress({ phase: 'cli', message: 'hub: Updating Claude Code…', server: 'hub' })
+    // r1 writes many lines while r2 waits: r2's line and the hub's stay.
+    for (let step = 1; step <= 8; step += 1) progress({ phase: 'install', message: `r1: setup step ${step}`, server: 'r1' })
+    progress({ phase: 'cli', message: 'hub: Claude Code 9.9', server: 'hub' })
+  })
+  const shown = texts(tree.root).filter(text => typeof text === 'string' && /^(r1|r2|hub): |hub…$|restarted\.$/.test(text))
+  assert.deepEqual(shown, ['Restarting the hub…', 'The hub restarted.', 'r1: setup step 8', 'r2: Probing r2…', 'hub: Claude Code 9.9'])
+  await act(async () => { tree.unmount() })
 })
 
 test('a hub that runs no job leaves the list as it is', async () => {

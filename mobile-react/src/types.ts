@@ -1415,6 +1415,8 @@ export interface RemoteServerDeployLogEntry {
   phase: string
   message: string
   at: string
+  /** An Update & redeploy all line about one server: the remote's id on the hub, or "hub". The message names the server too. */
+  server?: string
 }
 
 export interface RemoteServerDeployJob {
@@ -1453,6 +1455,11 @@ export interface RemoteServersCapability {
   hidden?: string[]
   /** The remotes' names in `ids` order: a rename elsewhere changes this, not `ids`. */
   names?: string[]
+  /**
+   * Update & redeploy all restarts this hub first: the process launchd starts then redeploys every remote at once,
+   * under the same job id. Absent from a hub whose job restarts it last.
+   */
+  update_all_hub_first?: boolean
 }
 
 export interface SessionRewindCapability {

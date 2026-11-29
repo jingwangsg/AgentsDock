@@ -18,7 +18,7 @@ const answer = (text: string) => Alert.__calls.at(-1)!.buttons!.find(button => b
 
 type Running = Array<{ id: string | null; name: string; running: number | null }>
 
-async function openServers(redeploy: (force: boolean) => { redeployed: boolean; running: number | null }, updateAll: (force: boolean) => Running) {
+async function openServers(redeploy: (force: boolean) => { redeployed: boolean; running: number | null }, updateAll: (force: boolean) => Running, hubFirst = true) {
   Alert.__reset()
   let tree!: ReturnType<typeof create>
   await act(async () => {
@@ -36,7 +36,7 @@ async function openServers(redeploy: (force: boolean) => { redeployed: boolean; 
       onSetRemoteHidden={async () => undefined}
       onRenameRemote={async () => undefined}
       onUpdateCli={async () => ''}
-      onUpdateAll={async force => ({ running: updateAll(force), failures: null })}
+      onUpdateAll={async force => ({ running: updateAll(force), failures: null, hubFirst })}
     />)
   })
   return tree
@@ -75,10 +75,17 @@ test('Update & redeploy all names a server that has background work but no runni
     forces.push(force)
     return force ? [] : [{ id: null, name: 'hub', running: 2 }, { id: 'r1', name: 'r1', running: 0 }, { id: 'r2', name: 'r2', running: null }]
   })
-  await act(async () => { press(tree.root, 'Redeploy every remote server from the hub, update the supported CLIs on each server, then restart the hub') })
-  assert.equal(Alert.__calls.at(-1)!.message, "Running chats and background work will stop on: hub (2), r1 (background work), r2 (couldn't check).")
+  await act(async () => { press(tree.root, 'Restart the hub, redeploy every remote server from it, and update the supported CLIs on each server') })
+  // The question says what happens first.
+  assert.equal(Alert.__calls.at(-1)!.message, "Running chats and background work will stop on: hub (2), r1 (background work), r2 (couldn't check). The hub restarts first, then the remote servers are redeployed.")
   await act(async () => { answer('Update anyway') })
   assert.deepEqual(forces, [false, true])
   assert.ok(texts(tree.root).includes('Updated and restarted.'))
   await act(async () => { tree.unmount() })
+
+  // A hub from before that order restarts last in its job, and the question says so.
+  const earlier = await openServers(() => ({ redeployed: true, running: 0 }), force => force ? [] : [{ id: null, name: 'hub', running: 1 }], false)
+  await act(async () => { press(earlier.root, 'Restart the hub, redeploy every remote server from it, and update the supported CLIs on each server') })
+  assert.equal(Alert.__calls.at(-1)!.message, 'Running chats and background work will stop on: hub (1). The remote servers are redeployed first, then the hub restarts.')
+  await act(async () => { earlier.unmount() })
 })

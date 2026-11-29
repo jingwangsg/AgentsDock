@@ -452,9 +452,13 @@ export class AgentServerClient {
   startRemoteRedeploy(remoteId: string, force: boolean): Promise<{ job_id: string }> {
     return this.request(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST', body: JSON.stringify({ force }) }, 30_000, false, 'native-control')
   }
-  /** Update & redeploy all on the hub; without force, the servers with running chats come back instead of a job. */
+  /**
+   * Update & redeploy all on the hub; without force, the servers with running chats come back instead of a job.
+   * `hub_first`: a hub with `update_all_hub_first` restarts before it redeploys its remotes; an earlier hub ignores
+   * the field and restarts last.
+   */
   startHubUpdateAll(force: boolean): Promise<{ job_id: string } | { running: ServerRunningChats[] }> {
-    return this.request('/api/admin/remote-servers/update-all', { method: 'POST', body: JSON.stringify({ force }) }, 30_000, false, 'native-control')
+    return this.request('/api/admin/remote-servers/update-all', { method: 'POST', body: JSON.stringify({ force, hub_first: true }) }, 30_000, false, 'native-control')
   }
   cancelServerUpdate(scheduleId: string): Promise<ServerUpdateStatus> {
     return this.post('/api/admin/update/cancel', { schedule_id: scheduleId })
