@@ -105,6 +105,7 @@ def load_projection():
         "timeline_search_value": lambda value: str(value or ""),
         "TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD": "_agentsdock_imported_prompt_hidden",
         "CLAUDE_METADATA_REPAIR_CACHE": SimpleNamespace(project_event=lambda *_: None, is_hidden=lambda *_: False),
+        "prepare_claude_history_metadata_repair": lambda *_args, **_kwargs: None,
         "CODEX_GOAL_HISTORY_REPAIR_CACHE": SimpleNamespace(is_hidden=Mock(return_value=False)),
         "CODEX_NATIVE_HISTORY_REPAIR_CACHE": SimpleNamespace(project_event=lambda *_: None, forget=lambda *_: None),
         "codex_public_item_origin": codex_public_item_origin,
