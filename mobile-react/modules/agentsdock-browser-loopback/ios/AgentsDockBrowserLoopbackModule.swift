@@ -57,6 +57,12 @@ public final class AgentsDockBrowserLoopbackModule: Module {
       }
     }.runOnQueue(.main)
 
+    AsyncFunction("suspendAsync") { (profile: String, promise: Promise) in
+      // The store keeps its proxy setting: closing the listener refuses loads fail-closed until re-routed.
+      guard let old = routes.removeValue(forKey: profile) else { promise.resolve(nil); return }
+      closeTracked(profile, old.proxy) { promise.resolve(nil) }
+    }.runOnQueue(.main)
+
     AsyncFunction("releaseAsync") { (profile: String, promise: Promise) in
       // The store keeps its proxy setting: a load after release fails instead of leaving from the phone.
       guard let old = routes.removeValue(forKey: profile) else { promise.resolve(nil); return }

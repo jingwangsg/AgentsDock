@@ -26,6 +26,7 @@ private val LOOPBACK_RULES = listOf("localhost", "*.localhost", "127.0.0.0/8", "
 class AgentsDockBrowserLoopbackModule : Module() {
   private val proxy = LoopbackSocksProxy(OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build())
   private val main = Handler(Looper.getMainLooper())
+  private var activeTabId: String? = null
 
   override fun definition() = ModuleDefinition {
     Name(MODULE_NAME)
@@ -37,9 +38,10 @@ class AgentsDockBrowserLoopbackModule : Module() {
         promise.resolve(false)
         return@AsyncFunction
       }
-      // Expo runs route and release one at a time, in call order, on its AsyncFunctionQueue thread, and
-      // BrowserView releases a tab before it routes the next.
+      // Expo runs route, suspend, and release one at a time, in call order, on its AsyncFunctionQueue thread,
+      // and BrowserView releases a tab before it routes the next.
       synchronized(proxy) {
+        val previousRoute = proxy.route
         val nextRoute = TunnelRoute(tabId, tunnelPrefix, token, allHosts)
         val config = try {
           // Chromium hands a SOCKS5 proxy the host name unresolved (its bare socks:// is SOCKS5 too), so
@@ -56,17 +58,22 @@ class AgentsDockBrowserLoopbackModule : Module() {
             rules.apply { LOOPBACK_RULES.forEach { addBypassRule(it) } }.setReverseBypassEnabled(true).build()
           }
         } catch (t: Throwable) {
-          if (proxy.route == null) proxy.stop()
+          if (activeTabId == null && proxy.route == null) proxy.stop()
           promise.reject("PROXY_OVERRIDE_FAILED", t.message ?: "Failed to configure WebView proxy override", t)
           return@AsyncFunction
         }
+        activeTabId = tabId
         proxy.route = nextRoute
+        if (previousRoute != null && previousRoute != nextRoute) {
+          proxy.dropConnections()
+        }
         main.post {
           try {
             ProxyController.getInstance().setProxyOverride(config, Runnable::run) { promise.resolve(true) }
           } catch (t: Throwable) {
             synchronized(proxy) {
-              if (proxy.route === nextRoute) {
+              if (proxy.route === nextRoute && activeTabId == tabId) {
+                activeTabId = null
                 proxy.route = null
                 proxy.stop()
               }
@@ -77,12 +84,26 @@ class AgentsDockBrowserLoopbackModule : Module() {
       }
     }
 
+    AsyncFunction("suspendAsync") { tabId: String, promise: Promise ->
+      // Keep the proxy override and local listener installed while rejecting connects (route = null),
+      // so a mounted WebView cannot fall through directly to the phone's own localhost during disconnect
+      // or server re-validation.
+      synchronized(proxy) {
+        if (activeTabId == tabId) {
+          proxy.route = null
+          proxy.dropConnections()
+        }
+      }
+      promise.resolve(null)
+    }
+
     AsyncFunction("releaseAsync") { tabId: String, promise: Promise ->
       synchronized(proxy) {
-        if (proxy.route?.tabId != tabId) {
+        if (activeTabId != tabId) {
           promise.resolve(null)
           return@AsyncFunction
         }
+        activeTabId = null
         proxy.route = null
         proxy.stop()
         main.post {
@@ -97,7 +118,8 @@ class AgentsDockBrowserLoopbackModule : Module() {
 
     OnDestroy {
       val hadRoute = synchronized(proxy) {
-        val active = proxy.route != null
+        val active = activeTabId != null || proxy.route != null
+        activeTabId = null
         proxy.route = null
         proxy.stop()
         active

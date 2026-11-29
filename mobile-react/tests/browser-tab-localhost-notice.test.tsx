@@ -4,7 +4,7 @@ import React from 'react'
 import { act, create } from 'react-test-renderer'
 import { Platform } from 'react-native'
 import { BrowserView } from '../src/components/BrowserView'
-import { injectedScripts, releaseCalls, resetBrowserTabMock, setRouteHandler, setRouteResult } from './component-mocks/browser-tab'
+import { injectedScripts, releaseCalls, resetBrowserTabMock, setRouteHandler, setRouteResult, suspendCalls } from './component-mocks/browser-tab'
 import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import type { Surface } from '../src/types'
 
@@ -65,22 +65,25 @@ test('keeps the mounted WebView alive across disconnect, reconnect, validationRe
   const initialWebView = tree!.root.find(node => node.type === 'WebView')
   assert.ok(initialWebView)
 
-  // Disconnecting releases proxy routing, but leaves the mounted WebView in place so page state survives transient drops.
+  // Disconnecting suspends routing fail-closed without clearing the proxy override while the WebView stays mounted.
   await act(async () => { useAppStore.setState({ connected: false }) })
-  assert.equal(releaseCalls.length, 1)
+  assert.equal(suspendCalls.length, 1)
+  assert.equal(releaseCalls.length, 0)
   assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
   assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
 
   // Reconnecting with a pending route keeps the existing WebView mounted while installing the new route.
   setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
   await act(async () => { useAppStore.setState({ connected: true }) })
+  assert.equal(releaseCalls.length, 0)
   assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
   await act(async () => { resolveRoute(true) })
   assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
 
-  // Bumping validationRevision or toggling allHosts re-routes without unmounting the WebView.
+  // Bumping validationRevision or toggling allHosts replaces routing atomically without releasing the proxy override.
   setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
   await act(async () => { useAppStore.setState({ validationRevision: 2 }) })
+  assert.equal(releaseCalls.length, 0)
   assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
   await act(async () => { resolveRoute(true) })
 
@@ -90,12 +93,14 @@ test('keeps the mounted WebView alive across disconnect, reconnect, validationRe
       health: { ok: true, capabilities: { browser_tunnel_hosts_v1: { available: true, version: 1 } } } as never,
     })
   })
+  assert.equal(releaseCalls.length, 0)
   assert.equal(tree!.root.find(node => node.type === 'WebView'), initialWebView)
   await act(async () => { resolveRoute(true) })
 
-  // Switching to a different profile waits for the new profile's route before mounting a fresh WebView.
+  // Switching to a different profile releases the old profile's proxy override and waits for the new route.
   setRouteHandler(() => new Promise<boolean>(resolve => { resolveRoute = resolve }))
   await act(async () => { useAppStore.setState({ activeProfileId: 'profile-b' }) })
+  assert.equal(releaseCalls.length, 1)
   assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
   await act(async () => { resolveRoute(true) })
   assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)

@@ -180,8 +180,10 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       const existingKey = (
         taskKeys.get(taskAlias(backend, childId, runId))
         || (projectedToolId ? toolKeys.get(toolAlias(backend, runId, projectedToolId)) : undefined)
+        || (backend === 'cursor' ? toolKeys.get(toolAlias(backend, runId, childId)) : undefined)
       )
-      const fallback = [...agents.values()]
+      const allowFuzzyFallback = backend !== 'cursor' && !(backend === 'claude' && projectedToolId)
+      const fallback = allowFuzzyFallback ? [...agents.values()]
         .filter(candidate => (
           candidate.backend === backend
           && candidate.status === 'running'
@@ -190,7 +192,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
           && (!runId || candidate.runId === runId)
           && (agentStartSeqs.get(candidate.key) ?? Number.MAX_SAFE_INTEGER) <= event.seq
         ))
-        .sort((a, b) => (agentStartSeqs.get(b.key) ?? 0) - (agentStartSeqs.get(a.key) ?? 0))[0]
+        .sort((a, b) => (agentStartSeqs.get(b.key) ?? 0) - (agentStartSeqs.get(a.key) ?? 0))[0] : undefined
       const existing = agents.get(key) || (existingKey ? agents.get(existingKey) : undefined) || fallback
       // A retired Claude execution cannot become live again from a delayed
       // snapshot. A new owner has its own key, even if a task ID is reused.
@@ -616,25 +618,30 @@ export function subagentActiveElapsedMs(agent: SubagentActivity, now = Date.now(
 }
 
 const EMPTY_SUBAGENTS: SubagentActivity[] = []
-const runViewCache = new WeakMap<Event[], {
-  backend: SubagentBackend
-  locale: string
+const runViewCache = new WeakMap<Event[], Map<string, {
   byRun: Map<string, SubagentActivity[]>
   segments: Map<string, SubagentActivity[]>
-}>()
+}>>()
 
 /**
  * Per-run view over one store events array. Every turn on screen subscribes to
- * this, so parse once per array and hand runs without children one shared
- * empty array; their selector output stays identical and they never re-render.
+ * this, so parse once per (array, backend, locale) and hand runs without children
+ * one shared empty array; their selector output stays identical and they never
+ * re-render, even when a single chat holds turns from multiple backends.
  */
 export function subagentsForRun(
   events: Event[], ownerBackend: SubagentBackend, runId: string,
   segment: { afterSeq?: number; throughSeq?: number } = {},
 ): SubagentActivity[] {
   const locale = getLocale()
-  let entry = runViewCache.get(events)
-  if (!entry || entry.backend !== ownerBackend || entry.locale !== locale) {
+  let byKey = runViewCache.get(events)
+  if (!byKey) {
+    byKey = new Map()
+    runViewCache.set(events, byKey)
+  }
+  const cacheKey = `${ownerBackend}\0${locale}`
+  let entry = byKey.get(cacheKey)
+  if (!entry) {
     const byRun = new Map<string, SubagentActivity[]>()
     for (const agent of subagentsFromEvents(events, ownerBackend)) {
       const run = byRun.get(agent.runId)
@@ -643,8 +650,8 @@ export function subagentsForRun(
     }
     // Spawn order, like the CLI's Task rows; the session-wide list is newest-first.
     for (const run of byRun.values()) run.sort((a, b) => Date.parse(a.startedAt || '0') - Date.parse(b.startedAt || '0'))
-    entry = { backend: ownerBackend, locale, byRun, segments: new Map() }
-    runViewCache.set(events, entry)
+    entry = { byRun, segments: new Map() }
+    byKey.set(cacheKey, entry)
   }
   const run = entry.byRun.get(runId) ?? EMPTY_SUBAGENTS
   // A message in the middle of a turn splits its activity into stretches; a child

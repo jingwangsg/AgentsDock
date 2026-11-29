@@ -620,6 +620,30 @@ for (const [terminalType, patch] of [
     assert.ok(!subagentLogText(mix2).includes('Run 1 of 3'))
     matches(mix3, { continuationIndex: 3, continuationTotal: 3, resumed: true, resumedFromKey: mix2.key }, 'mixed hub run 3 keeps exact 3/3')
   }
+
+  // Partial history page: running Cursor tool call-a must not be merged into truncated Cursor subagent_state call-b.
+  {
+    const partial = subagentsFromEvents([
+      event(1, 'tool_started', {
+        run_id: 'run-1', backend: 'cursor', tool_id: 'call-a',
+        tool: { id: 'call-a', name: 'Task', input: { description: 'First task', subagent_type: 'explore' } }
+      }),
+      event(2, 'tool_finished', {
+        run_id: 'run-1', backend: 'cursor', tool_id: 'call-a', exit_code: 0,
+        tool: { id: 'call-a', name: 'Task' },
+        output: JSON.stringify({ isBackground: true })
+      }),
+      event(3, 'subagent_state', {
+        run_id: 'run-1', backend: 'cursor', subagent_id: 'call-b', subagent_tool_id: 'call-b',
+        subagent_name: 'Second task', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+        subagent_started_at: '2026-07-12T10:00:00Z'
+      })
+    ], 'cursor')
+    assert.equal(partial.length, 2)
+    assert.deepEqual(partial.map(a => a.id).sort(), ['call-a', 'call-b'])
+    matches(partial.find(a => a.id === 'call-a'), { name: 'First task', status: 'running' }, 'partial page preserves call-a')
+    matches(partial.find(a => a.id === 'call-b'), { name: 'Second task', status: 'completed' }, 'partial page keeps call-b separate')
+  }
 }
 
 console.log('subagent parser regressions passed')

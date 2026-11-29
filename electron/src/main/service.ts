@@ -507,7 +507,9 @@ export class AppService {
   private pendingNotificationRoutes: ProfileNotificationRoute[] = []
   private timelineLeaseSequence = 0
   private timelineReconcileInFlight = new Set<string>()
-  private subagentSnapshotInFlight = new Map<string, Promise<SubagentSnapshot | null>>()
+  private subagentSnapshotInFlight = new Map<string, Promise<{ snapshot: SubagentSnapshot | null; seq: number }>>()
+  private subagentSnapshotSeq = new Map<string, number>()
+  private subagentSnapshotAppliedSeq = new Map<string, number>()
   private subagentPollTimers = new Map<string, ReturnType<typeof setInterval>>()
   private healthFailureCount = 0
   private readonly activityHealth = new ActivityHealthProjection()
@@ -812,6 +814,8 @@ export class AppService {
     this.refreshInFlight.clear()
     this.runtimeRefreshInFlight.clear()
     this.subagentSnapshotInFlight.clear()
+    this.subagentSnapshotSeq.clear()
+    this.subagentSnapshotAppliedSeq.clear()
     cleanup(() => this.invalidateAllProfileHealthProbes())
     cleanup(() => this.stopAllInactiveEmergencyStreams())
     this.profileHealthAccessTokens.clear()
@@ -4050,19 +4054,18 @@ export class AppService {
     const clean = query.trim()
     if (clean.length < 2) return []
     const scope = this.captureScope()
-    const local = this.cache.searchEvents(scope.namespace, sessionId, clean, limit)
     try {
       await this.ensureValidatedScope(scope)
       const remote = await scope.client.searchTimeline(sessionId, clean, limit)
       this.assertCurrentScope(scope)
-      return mergeTimelineSearchResults(remote, local, limit, false)
+      return mergeTimelineSearchResults(remote, [], limit, false)
     } catch (error) {
       if (!this.isCurrentScope(scope)) throw staleProfileError()
       appLog('search', 'server history search unavailable; using local cache', {
         sessionId,
         error: error instanceof Error ? error.message : String(error)
       })
-      return local
+      return this.cache.searchEvents(scope.namespace, sessionId, clean, limit)
     }
   }
 
@@ -4071,20 +4074,19 @@ export class AppService {
     if (clean.length < 2) return []
     const scope = this.captureScope()
     const activeSessionIds = new Set(this.sessions.filter(session => !session.archived).map(session => session.id))
-    const local = this.cache.searchSessions(scope.namespace, clean, limit)
-      .filter(result => activeSessionIds.has(result.session_id))
     try {
       await this.ensureValidatedScope(scope)
       const remote = (await scope.client.searchSessions(clean, limit))
         .filter(result => activeSessionIds.has(result.session_id))
       this.assertCurrentScope(scope)
-      return mergeTimelineSearchResults(remote, local, limit, true)
+      return mergeTimelineSearchResults(remote, [], limit, true)
     } catch (error) {
       if (!this.isCurrentScope(scope)) throw staleProfileError()
       appLog('search', 'server-wide history search unavailable; using local cache', {
         error: error instanceof Error ? error.message : String(error)
       })
-      return local
+      return this.cache.searchSessions(scope.namespace, clean, limit)
+        .filter(result => activeSessionIds.has(result.session_id))
     }
   }
 
@@ -4466,8 +4468,10 @@ export class AppService {
       if (event.type === 'turn_started' || event.type === 'turn_finished' || event.type === 'turn_stopped') {
         this.syncSubagentPolling(scope, sessionId, lease)
         // A Cursor sub-agent's steps and answer are in no stream event: the poll that ends with the turn
-        // leaves the last ones unread.
-        if (event.type !== 'turn_started' && event.backend === 'cursor') this.scheduleSubagentSnapshotRefresh(scope, sessionId, lease)
+        // leaves the last ones unread. Force a fresh request rather than reusing an in-flight pre-completion poll.
+        if (event.type !== 'turn_started' && event.backend === 'cursor') {
+          this.scheduleSubagentSnapshotRefresh(scope, sessionId, lease, { fresh: true })
+        }
       }
     }, (connected, error) => {
       if (!this.isCurrentTimeline(scope, sessionId, lease)) return
@@ -7481,23 +7485,26 @@ export class AppService {
 
   private async fetchSubagentSnapshot(
     scope: ConnectionScope,
-    sessionId: string
-  ): Promise<SubagentSnapshot | null> {
+    sessionId: string,
+    options?: { fresh?: boolean }
+  ): Promise<{ snapshot: SubagentSnapshot | null; seq: number }> {
     const key = `${scope.generation}:${sessionId}`
     const existing = this.subagentSnapshotInFlight.get(key)
-    if (existing) return existing
-    const task = (async (): Promise<SubagentSnapshot | null> => {
+    if (existing && !options?.fresh) return existing
+    const seq = (this.subagentSnapshotSeq.get(key) ?? 0) + 1
+    this.subagentSnapshotSeq.set(key, seq)
+    const task = (async (): Promise<{ snapshot: SubagentSnapshot | null; seq: number }> => {
       try {
         const snapshot = await scope.client.subagents(sessionId)
         this.assertCurrentScope(scope)
-        return snapshot
+        return { snapshot, seq }
       } catch (error) {
-        if (error instanceof ServerError && [404, 405, 501].includes(error.status)) return null
+        if (error instanceof ServerError && [404, 405, 501].includes(error.status)) return { snapshot: null, seq }
         appLog('timeline', 'subagent snapshot refresh failed', {
           sessionId,
           error: errorText(error)
         })
-        return null
+        return { snapshot: null, seq }
       }
     })()
     this.subagentSnapshotInFlight.set(key, task)
@@ -7510,10 +7517,14 @@ export class AppService {
   private scheduleSubagentSnapshotRefresh(
     scope: ConnectionScope,
     sessionId: string,
-    lease: number
+    lease: number,
+    options?: { fresh?: boolean }
   ): void {
     queueMicrotask(() => {
-      void this.refreshSubagentSnapshot(scope, sessionId, lease).catch(error => {
+      const refresh = options
+        ? this.refreshSubagentSnapshot(scope, sessionId, lease, options)
+        : this.refreshSubagentSnapshot(scope, sessionId, lease)
+      void refresh.catch(error => {
         appLog('timeline', 'background subagent snapshot persistence failed', {
           profileId: scope.profileId,
           generation: scope.generation,
@@ -7527,12 +7538,16 @@ export class AppService {
   private async refreshSubagentSnapshot(
     scope: ConnectionScope,
     sessionId: string,
-    lease: number
+    lease: number,
+    options?: { fresh?: boolean }
   ): Promise<void> {
     const session = this.cache.snapshot(scope.namespace, sessionId)?.session
     if (session?.backend !== 'codex' && session?.backend !== 'claude' && session?.backend !== 'cursor') return
-    const subagents = await this.fetchSubagentSnapshot(scope, sessionId)
+    const { snapshot: subagents, seq } = await this.fetchSubagentSnapshot(scope, sessionId, options)
     if (!subagents || !this.isCurrentTimeline(scope, sessionId, lease)) return
+    const key = `${scope.generation}:${sessionId}`
+    if (seq < (this.subagentSnapshotAppliedSeq.get(key) ?? 0)) return
+    this.subagentSnapshotAppliedSeq.set(key, seq)
     const persistable = persistableSubagentSnapshotEvents(subagents, sessionId)
     if (persistable.dropped > 0) appLog('timeline', 'discarded malformed subagent snapshot events', {
       profileId: scope.profileId,
@@ -8098,6 +8113,8 @@ export class AppService {
     this.refreshInFlight.clear()
     this.runtimeRefreshInFlight.clear()
     this.subagentSnapshotInFlight.clear()
+    this.subagentSnapshotSeq.clear()
+    this.subagentSnapshotAppliedSeq.clear()
     this.filesRefreshInFlight.clear()
     this.filesRefreshedAt.clear()
     this.fileDownloads.clear()
