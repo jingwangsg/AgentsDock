@@ -381,6 +381,20 @@ class ClaudeSubagentSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(r["subagent_id"], r["subagent_status"]) for r in snapshot["subagents"]],
                          [("child", "running")])
 
+    def test_incremental_poll_remembers_the_backend_of_a_legacy_task(self) -> None:
+        self.write_events([self.event(1, "turn_started", backend="claude")])
+        snapshot = lambda: agent_server.build_claude_subagent_snapshot(self.session_id)["subagents"]
+        self.assertEqual(snapshot(), [])
+        path = agent_server.events_path(self.session_id)
+        for event in (
+            self.event(2, "tool_started", tool={"id": "kept", "name": "Task", "input": {}}),
+            self.event(3, "turn_started", run_id="other", backend="cursor"),
+            self.event(4, "tool_started", run_id="other", tool={"id": "foreign", "name": "Task", "input": {}}),
+        ):
+            with path.open("a") as rows:
+                rows.write(json.dumps(event) + "\n")
+            self.assertEqual([row["subagent_id"] for row in snapshot()], ["kept"])
+
     def test_stopped_print_turn_closes_legacy_claude_tasks_without_confusing_cursor_tasks(self) -> None:
         self.write_events([
             self.event(1, "process_started", backend="claude", transport="print"),

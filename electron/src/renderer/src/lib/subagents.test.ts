@@ -15,6 +15,27 @@ const event = (seq: number, type: string, patch: Partial<Event> = {}): Event => 
 })
 
 describe('subagentsFromEvents', () => {
+  it('separates a moved Claude child from its rejected parent wait and hard stops', () => {
+    const tool = { id: 'parent-wait', name: 'Agent', input: { description: 'Inspect output' } }
+    const raw = (seq: number, subtype: string, data: Record<string, unknown>) => event(seq, 'raw_event', {
+      backend: 'claude', raw: JSON.stringify({ type: 'system', subtype, task_id: 'child', tool_use_id: tool.id, ...data }),
+    })
+    const moved = [
+      event(1, 'tool_started', { backend: 'claude', tool }),
+      raw(2, 'task_started', { task_type: 'local_agent', description: 'Inspect output' }),
+      raw(3, 'task_updated', { patch: { is_backgrounded: true } }),
+      event(4, 'tool_finished', { backend: 'claude', tool_id: tool.id, tool, is_error: true, output: 'rejected' }),
+    ]
+    const [live] = subagentsFromEvents([...moved, event(5, 'turn_finished', { stopped: true })], 'claude')
+    expect(live.status).toBe('running')
+    expect(live.latestActivity).toBe('Inspect output')
+    expect(live.log.map(item => item.text)).not.toContain('rejected')
+    for (const [type, status] of [['turn_stopped', 'stopped'], ['error', 'failed']]) {
+      expect(subagentsFromEvents([...moved, event(5, type)], 'claude')[0].status).toBe(status)
+    }
+    expect(subagentsFromEvents([moved[1]], 'claude')[0].seq).toBe(2)
+  })
+
   it.each(['Agent', 'Task'])('shows a running Claude %s after Stop interrupts its foreground wait', name => {
     const tool = { id: 'call-child', name, input: { description: 'Verify output' } }
     const rows = [

@@ -820,6 +820,11 @@ continue after Stop, a second Stop, Send now, or a follow-up. A terminal child
 updates its row under the originating turn even if the parent is idle. To
 continue an interrupted child, address its existing thread with the native
 follow-up tool. An explicit child interrupt or close still applies to that child.
+Deleting the chat interrupts its surviving child turns and unsubscribes its loaded
+threads, including children the provider spawned internally. If the provider
+cannot confirm cleanup, the server returns 409 and the chat can be deleted again.
+Rewind and workspace checkpoint restore return 409 while the chat owns a live
+Codex child. Finish or stop the child before retrying.
 
 Server chat admission and a Codex thread's spawned-agent slots are separate.
 AgentsServer does not inject a default subagent count. Codex's supported setting

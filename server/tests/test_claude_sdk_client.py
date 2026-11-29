@@ -4177,6 +4177,48 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[:2] for call in client.calls if call[0] in ("background_agent", "interrupt")],
                          [("background_agent", "open-agent"), ("interrupt",)])
 
+    async def test_stop_still_interrupts_when_backgrounding_the_agent_is_refused_or_fails(self) -> None:
+        for index, outcome in enumerate([False, TimeoutError(), RuntimeError("unsupported request")]):
+            with self.subTest(outcome=outcome):
+                handle = await self.manager.start_run("move-fails", "Delegate", run_id=f"run-{index}", options={}, configuration_key="same")
+                client = self.factory.clients[-1]
+                message = {"type": "assistant", "content": [{"type": "tool_use", "name": "Agent", "id": "agent-call"}]}
+                await client.emit(message)
+                self.assertEqual(await asyncio.wait_for(handle.__anext__(), 5), message)
+                with patch.object(client, "background_agent", return_value=False,
+                                  side_effect=outcome if isinstance(outcome, Exception) else None) as move:
+                    self.assertTrue(await handle.interrupt(preserve_subagents=True))
+                move.assert_awaited_once_with("agent-call")
+                self.assertEqual(client.calls[-1], ("interrupt",))
+                await client.emit({"type": "result", "is_error": True, "terminal_reason": "aborted_tools"})
+                await asyncio.wait_for(handle.wait_result(), 5)
+
+    async def test_replayed_task_frames_on_a_fresh_connection_cannot_own_a_wake(self) -> None:
+        notified = asyncio.Event()
+
+        async def observe_end(_chat_id, message, _wake_run_id):
+            if message.get("task_id") == "old":
+                notified.set()
+
+        self.manager = ClaudeSDKSupervisorManager(client_factory=self.factory, unowned_task_observer=observe_end)
+        self.factory.auto_ack = False
+        handle = await self.manager.start_run("resumed", "Continue", run_id="next", options={}, configuration_key="new")
+        client = self.factory.clients[-1]
+        supervisor = self.manager._supervisors["resumed"]
+        for subtype, task in [("task_started", "old"), ("task_notification", "old"), ("task_started", "another-old")]:
+            await client.emit({"type": "system", "subtype": subtype, "task_id": task, "task_type": "local_agent",
+                               **({"status": "completed"} if subtype == "task_notification" else {})})
+        await asyncio.wait_for(notified.wait(), 5)
+        self.assertFalse(handle.acknowledged)
+        self.assertIsNone(supervisor._wake_source_run)
+        self.assertEqual(self.manager.inflight_tasks("resumed"), [])
+        await client.emit(replay_ack(handle.correlation_id))
+        await asyncio.wait_for(handle.wait_acknowledged(), 5)
+        self.assertIsNone(supervisor._wake_source_run)
+        self.assertEqual(self.manager.inflight_tasks("resumed"), [])
+        await client.emit({"type": "result", "result": "done"})
+        await asyncio.wait_for(handle.wait_result(), 5)
+
     async def test_an_interrupt_ends_the_turn_and_the_next_run_adopts_its_agent(self) -> None:
         # 2026-11-28: Stop ended a turn's three background agents. The CLI
         # leaves them running on an interrupt that asks for it (2.1.332); the
@@ -4439,10 +4481,11 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
         class Query:
             def __init__(self) -> None:
                 self.requests: list[dict[str, Any]] = []
+                self.reply = {"backgrounded": True}
 
             async def _send_control_request(self, request: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
                 self.requests.append(request)
-                return {"backgrounded": True} if request["subtype"] == "background_tasks" else {}
+                return self.reply if request["subtype"] == "background_tasks" else {}
 
         client = claude_sdk_client.default_claude_sdk_client_factory(ClaudeAgentOptions())
         client._query = Query()
@@ -4452,6 +4495,9 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
             {"subtype": "background_tasks", "tool_use_id": "only-agent"},
             {"subtype": "interrupt", "spare_background_tasks": True},
         ])
+        for reply in (None, False, [], {}):
+            client._query.reply = reply
+            self.assertFalse(await client.background_agent("only-agent"))
 
     async def test_double_stop_before_replay_ack_keeps_shared_cli_and_surviving_background_tasks(self) -> None:
         # Turn 1 Stop spares 1 live background agent on the shared Claude CLI.

@@ -689,7 +689,7 @@ def default_claude_sdk_client_factory(options: Any) -> ClaudeSDKClientProtocol:
             response = await self._query._send_control_request(
                 {"subtype": "background_tasks", "tool_use_id": tool_use_id}, timeout=1.5,
             )
-            return response.get("backgrounded") is True
+            return isinstance(response, dict) and response.get("backgrounded") is True
 
         async def send_queued_now(self) -> dict[str, Any]:
             # Claude Code's Send now for messages already queued at the CLI.

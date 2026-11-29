@@ -1,5 +1,7 @@
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import agent_server
@@ -263,6 +265,111 @@ class CodexSubagentLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result["subagents"]["requested"])
         self.assertEqual(manager.interrupts, [])
+
+    async def test_delete_after_stop_retires_only_the_chats_children_and_releases_update_blockers(self) -> None:
+        manager = FakeSubagentManager()
+        manager.ready, manager.generation = True, 1
+        manager.descendants.extend([
+            {"id": "other-root", "parentThreadId": "parent-thread"},
+            {"id": "other-child", "parentThreadId": "other-root"},
+        ])
+        loaded = {"parent-thread", "child-a", "child-b", "other-root", "other-child"}
+        # A child spawned inside the app-server can be loaded there even though
+        # this transport only recorded the parent subscription.
+        manager.is_thread_loaded = lambda thread_id: thread_id != "child-a" and thread_id in loaded
+        async def unsubscribe(thread_id: str) -> None:
+            loaded.discard(thread_id)
+            for thread in manager.descendants:
+                if thread["id"] == thread_id:
+                    thread["status"] = {"type": "notLoaded"}
+
+        manager.unsubscribe_thread = AsyncMock(side_effect=unsubscribe)
+        other = {"id": "other", "backend": "codex", "codex_thread_id": "other-root"}
+        agent_server.STORE.sessions["other"] = other
+        agent_server.CODEX_SUBAGENT_STATE.update({
+            child: {"session_id": owner, "subagent_id": child, "subagent_status": "running", "backend": "codex"}
+            for child, owner in (("child-a", "chat"), ("other-child", "other"))
+        })
+        agent_server.CODEX_SUBAGENT_SESSION_INDEX.update({"child-a": "chat", "other-child": "other"})
+        with tempfile.TemporaryDirectory() as temp, patch.multiple(
+            agent_server, STATE_DIR=Path(temp), SESSIONS_FILE=Path(temp) / "sessions.json",
+            CODEX_APP_SERVER_MANAGER=manager, CODEX_THREAD_SESSION_INDEX={"parent-thread": "chat", "other-root": "other"},
+            CODEX_SUBAGENT_LIVE_GENERATIONS={"child-a": 1, "other-child": 1},
+            CODEX_SUBAGENT_LIVE_MANAGERS={"child-a": manager, "other-child": manager},
+            DELETED_SESSION_TOMBSTONES=set(), SCHEDULED_JOB_STOP_HOLDS=set(),
+            ensure_dirs=lambda: None, kill_terminal_session=lambda *_: None,
+        ), patch.object(agent_server.JOBS, "delete_for_session", AsyncMock(return_value=0)):
+            await agent_server.run_explicit_stop_operation("chat", asyncio.Event())
+            self.assertEqual(manager.interrupts, [])
+            self.assertIn("Codex subagent child-a", agent_server.active_codex_work_labels())
+            result = await agent_server.delete_session("chat")
+            self.assertTrue(result["deleted"])
+            self.assertEqual(manager.interrupts, [("child-a", "turn-a")])
+            self.assertEqual(loaded, {"other-root", "other-child"})
+            self.assertNotIn("Codex subagent child-a", agent_server.active_codex_work_labels())
+            self.assertIn("Codex subagent other-child", agent_server.active_codex_work_labels())
+            for index in (agent_server.CODEX_SUBAGENT_SESSION_INDEX, agent_server.CODEX_SUBAGENT_STATE,
+                          agent_server.CODEX_SUBAGENT_LIVE_GENERATIONS, agent_server.CODEX_SUBAGENT_LIVE_MANAGERS):
+                self.assertEqual(set(index), {"other-child"})
+
+    async def test_delete_does_not_interrupt_a_child_adopted_during_its_turn_read(self) -> None:
+        manager = FakeSubagentManager()
+        manager.is_thread_loaded = lambda _: True
+        manager.unsubscribe_thread = AsyncMock()
+
+        async def adopt_before_interrupt(thread_id, **_kwargs):
+            self.assertEqual(thread_id, "child-a")
+            agent_server.STORE.sessions["new"] = {"id": "new", "backend": "codex", "codex_thread_id": thread_id}
+            return [{"id": "t", "status": "inProgress"}]
+
+        manager.list_turns = adopt_before_interrupt
+        result = await agent_server.stop_codex_descendant_subagents("chat", "parent-thread", manager=manager, unload=True)
+        self.assertEqual(result["requested"], [])
+        self.assertEqual(manager.interrupts, [])
+        manager.unsubscribe_thread.assert_not_awaited()
+
+    async def test_failed_child_cleanup_is_retryable_after_the_root_was_unbound(self) -> None:
+        await self._seed_running_child()
+        self.session.update(codex_thread_id=None, session_id=None)
+        manager = FakeSubagentManager()
+        manager.ready = True
+        loaded = {"child-a", "unrelated"}
+        running = True
+
+        async def loaded_page(method: str, params: dict) -> dict:
+            self.assertEqual(method, "thread/loaded/list")
+            return ({"data": ["unrelated"], "nextCursor": "next"} if not params.get("cursor") else
+                    {"data": sorted(loaded - {"unrelated"}), "nextCursor": None})
+
+        async def turns(thread_id: str, **_kwargs) -> list[dict]:
+            self.assertEqual(thread_id, "child-a")
+            return [{"id": "t", "status": "inProgress" if running else "interrupted"}]
+
+        async def interrupt(thread_id: str, turn_id: str) -> None:
+            nonlocal running
+            self.assertEqual((thread_id, turn_id), ("child-a", "t"))
+            running = False
+
+        manager.request = loaded_page
+        manager.list_turns = turns
+        manager.unsubscribe_thread = AsyncMock(side_effect=loaded.discard)
+        with tempfile.TemporaryDirectory() as temp, patch.multiple(
+            agent_server, STATE_DIR=Path(temp), SESSIONS_FILE=Path(temp) / "sessions.json", CODEX_APP_SERVER_MANAGER=manager,
+            DELETED_SESSION_TOMBSTONES=set(), ensure_dirs=lambda: None, kill_terminal_session=lambda *_: None,
+        ), patch.object(agent_server.JOBS, "delete_for_session", AsyncMock(return_value=0)):
+            with patch.object(manager, "interrupt_turn", new=AsyncMock(side_effect=RuntimeError("busy"))):
+                with self.assertRaises(agent_server.HTTPException) as rejected:
+                    await agent_server.delete_session("chat")
+            self.assertEqual(rejected.exception.status_code, 409)
+            self.assertIn("chat", agent_server.STORE.sessions)
+            self.assertIn("child-a", agent_server.CODEX_SUBAGENT_STATE)
+            manager.unsubscribe_thread.assert_not_awaited()
+
+            manager.interrupt_turn = interrupt
+            self.assertTrue((await agent_server.delete_session("chat"))["deleted"])
+        self.assertFalse(running)
+        self.assertEqual(loaded, {"unrelated"})
+        self.assertNotIn("child-a", agent_server.CODEX_SUBAGENT_STATE)
 
     async def test_idle_after_interrupted_turn_preserves_the_child_outcome(self) -> None:
         await self._seed_running_child()
