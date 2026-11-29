@@ -26,7 +26,7 @@ export function RunActivityBar({ sessionId }: { sessionId: string }) {
   const subagents = useMemo(
     // The phone drops streamed Claude raw packets, so the snapshot route's state
     // records are merged with the timeline's tool lifecycle; the parser sorts by seq.
-    // During a live Send-now turn, stopped subagents from the interrupted turn stay
+    // During a live Cursor Send-now turn, stopped subagents from the interrupted turn stay
     // visible until resumed by the new turn.
     () => activeRunSubagents(events, subagentStates, backend, active),
     [active, backend, events, subagentStates],

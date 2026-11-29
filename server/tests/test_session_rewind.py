@@ -777,16 +777,28 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         roots = self.conversation("Earlier question", "Second question")
         self.started = {"first": {"cursor_root_blob_id": ""}, "second": {"cursor_root_blob_id": roots[4]}}
         # Only a turn whose CLI never started is removed: the chat stays in its conversation.
-        sess = self.cursor_chat(cursor_interrupted_subagents=cut_off)
+        sess = self.cursor_chat(
+            cursor_interrupted_subagents=cut_off,
+            cursor_interrupted_subagents_run_id="run-a",
+            cursor_interrupted_subagents_noted_run_id="run-prev",
+        )
         await server.rewind_session("chat", self.request("third"))
         self.assertEqual(sess["cursor_interrupted_subagents"], cut_off)
+        self.assertEqual(sess["cursor_interrupted_subagents_run_id"], "run-a")
+        self.assertEqual(sess["cursor_interrupted_subagents_noted_run_id"], "run-prev")
         # A copy of the conversation, then no conversation: when no interrupted sub-agents exist in the
         # kept prefix, the copy starts clean without stale records.
         for target, provider_rewind in (("second", "cursor_fork"), ("first", "cursor_reset")):
-            sess = self.cursor_chat(cursor_interrupted_subagents=cut_off)
+            sess = self.cursor_chat(
+                cursor_interrupted_subagents=cut_off,
+                cursor_interrupted_subagents_run_id="run-a",
+                cursor_interrupted_subagents_noted_run_id="run-prev",
+            )
             result = await server.rewind_session("chat", self.request(target))
             self.assertEqual(result["provider_rewind"], provider_rewind)
             self.assertNotIn("cursor_interrupted_subagents", sess)
+            self.assertNotIn("cursor_interrupted_subagents_run_id", sess)
+            self.assertNotIn("cursor_interrupted_subagents_noted_run_id", sess)
 
     def _create_subagent_store(
         self,

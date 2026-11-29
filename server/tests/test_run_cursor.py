@@ -239,6 +239,21 @@ class RunCursorTests(unittest.IsolatedAsyncioTestCase):
         agent_server.RUN_METADATA = {}
 
     async def asyncTearDown(self) -> None:
+        start_task = agent_server.QUEUE_START_TASKS.pop(self.session_id, None)
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+            with suppress(BaseException):
+                await start_task
+        for task in list(agent_server.SESSION_TURN_TASKS.pop(self.session_id, ())):
+            if not task.done():
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+        agent_server.EVENT_DELIVERY_LOCKS.pop(self.session_id, None)
+        agent_server.SESSION_LIFECYCLE_LOCKS.pop(self.session_id, None)
+        agent_server.CURSOR_GOAL_LOCKS.pop(self.session_id, None)
+        agent_server.CURSOR_GOAL_PENDING.pop(self.session_id, None)
+        agent_server.CURSOR_GOAL_CONTROL_RUN_IDS.clear()
         agent_server.STORE.sessions = self.previous_sessions
         agent_server.ACTIVE = self.previous_active
         agent_server.BUSY_SESSIONS = self.previous_busy
@@ -2280,12 +2295,12 @@ print({last!r}, flush=True)
         "- Scan the server (generalPurpose): agent ID agent-a\n"
         "- Scan the clients (generalPurpose): agent ID agent-r\n"
         "- Sub-agent: agent ID agent-x\n"
-        "Unless the message above explicitly asks to stop, cancel, or drop them, continue their work "
-        "while also incorporating the message above: call the Task tool with `resume` set to each agent "
-        "ID and a prompt that says what remains (a command it was running when interrupted did not "
-        "finish). If resuming an agent ID fails because its conversation state is unavailable, start a "
-        "new sub-agent to finish its task instead. Only leave them stopped if the message above "
-        "explicitly tells you to cancel or abandon that work.\n"
+        "Each one still has the context of its work so far. Unless the message above cancels, "
+        "stops, or replaces that work with a different direction, continue each one alongside "
+        "handling the message above by calling the Task tool with `resume` set to the agent ID and "
+        "a prompt that says what remains; a command it was running when it was interrupted did not "
+        "finish. If the message cancels that work or redirects you away from it, "
+        "leave them stopped.\n"
         "[End AgentsDock interrupted sub-agents]"
     )
 
@@ -2468,8 +2483,48 @@ print({last!r}, flush=True)
         self.assertNotIn("cursor_interrupted_subagents", self.session)
         self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
 
+    async def _send_promoted_queue_item(
+        self,
+        script: str,
+        prompt: str,
+        *,
+        steer_interrupted_run_id: str | None = None,
+        cursor_goal_control: bool = False,
+    ) -> dict:
+        """Promote a queued item through start_next_queued_turn -> _start_turn_locked (server Send-now path)."""
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
+        agent_server.QUEUED_TURNS.pop(self.session_id, None)
+        agent_server.RUN_NOW_TURNS.pop(self.session_id, None)
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        queued_id = f"queued-{len(self._read_events()) + 1}"
+        item: dict[str, object] = {
+            "queued_id": queued_id,
+            "prompt": prompt,
+            "file_ids": [],
+            "backend": agent_server.BACKEND_CURSOR,
+        }
+        if steer_interrupted_run_id is not None:
+            item["steer_interrupted_run_id"] = steer_interrupted_run_id
+        if cursor_goal_control:
+            item["_cursor_goal_control"] = True
+        agent_server.RUN_NOW_TURNS[self.session_id] = item
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"):
+            await agent_server.start_next_queued_turn(self.session_id)
+            for _ in range(1000):
+                events = [ev for ev in self._read_events() if ev.get("queued_id") == queued_id]
+                started = next((ev for ev in events if ev.get("type") == "turn_started"), None)
+                if started and self.session_id not in agent_server.BUSY_SESSIONS:
+                    run_id = started["run_id"]
+                    if any(ev.get("type") == "turn_finished" and ev.get("run_id") == run_id for ev in self._read_events()):
+                        return started
+                await asyncio.sleep(0.01)
+        self.fail("the promoted turn did not end")
+
     async def test_send_now_direct_interrupt_defaults_to_resuming_sub_agents_with_explicit_drop_carveout(self) -> None:
-        script = self._retried_cli(*[{"events": [_result_event()]}] * 4)
+        script = self._retried_cli(*[{"events": [_result_event()]}] * 5)
         self.session.update(
             cursor_session_id="cursor-sess-test",
             session_id="cursor-sess-test",
@@ -2477,9 +2532,10 @@ print({last!r}, flush=True)
             cursor_interrupted_subagents_run_id="run-cut-off",
         )
 
-        # Direct Send now on the run that owned the interrupted sub-agents gets default-resume wording.
-        turn = await self._send(script, "Also check README.", steer_interrupted_run_id="run-cut-off")
+        # Direct server Send now on the run that owned the interrupted sub-agents gets default-continue wording.
+        turn = await self._send_promoted_queue_item(script, "Also check README.", steer_interrupted_run_id="run-cut-off")
         self.assertEqual(turn["prompt"], "Also check README.")
+        self.assertEqual(turn.get("steer_interrupted_run_id"), "run-cut-off")
         self.assertTrue(
             self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
                 "[Current user prompt]\nAlso check README." + self.SEND_NOW_NOTE,
@@ -2495,7 +2551,7 @@ print({last!r}, flush=True)
             cursor_interrupted_subagents=list(self.NOTED),
             cursor_interrupted_subagents_run_id="run-earlier-stop",
         )
-        await self._send(script, "Check status.", steer_interrupted_run_id="run-other-job")
+        await self._send_promoted_queue_item(script, "Check status.", steer_interrupted_run_id="run-other-job")
         self.assertTrue(
             self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
                 "[Current user prompt]\nCheck status." + self.NOTE,
@@ -2504,16 +2560,50 @@ print({last!r}, flush=True)
         self.assertNotIn("cursor_interrupted_subagents", self.session)
         self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
 
-        # Legacy persisted sessions without cursor_interrupted_subagents_run_id still recognize Send now.
+        # Missing cursor_interrupted_subagents_run_id (R4: no legacy fallback) stays neutral.
         self.session.update(cursor_interrupted_subagents=list(self.NOTED))
         self.session.pop("cursor_interrupted_subagents_run_id", None)
-        await self._send(script, "One more detail.", steer_interrupted_run_id="run-legacy")
+        await self._send_promoted_queue_item(script, "One more detail.", steer_interrupted_run_id="run-legacy")
         self.assertTrue(
             self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
-                "[Current user prompt]\nOne more detail." + self.SEND_NOW_NOTE,
+                "[Current user prompt]\nOne more detail." + self.NOTE,
             )
         )
         self.assertNotIn("cursor_interrupted_subagents", self.session)
+
+        # Client-spoofed steer_interrupted_run_id via POST /turns while idle (R10) stays neutral and is stripped.
+        self.session.update(
+            cursor_interrupted_subagents=list(self.NOTED),
+            cursor_interrupted_subagents_run_id="run-cut-off",
+        )
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"):
+            admitted = await agent_server.post_turn(
+                self.session_id,
+                agent_server.TurnRequest(
+                    prompt="Spoofed steer.",
+                    backend=agent_server.BACKEND_CURSOR,
+                    steer_interrupted_run_id="run-cut-off",
+                ),
+            )
+            for _ in range(1000):
+                events = [ev for ev in self._read_events() if ev.get("run_id") == admitted["run_id"]]
+                if self.session_id not in agent_server.BUSY_SESSIONS and any(ev["type"] == "turn_finished" for ev in events):
+                    spoofed_started = next(ev for ev in events if ev["type"] == "turn_started")
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                self.fail("spoofed turn did not finish")
+        self.assertIsNone(spoofed_started.get("steer_interrupted_run_id"))
+        self.assertTrue(
+            self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
+                "[Current user prompt]\nSpoofed steer." + self.NOTE,
+            )
+        )
 
         # Normal Stop + next message (no steer_interrupted_run_id) keeps neutral wording.
         self.session.update(
@@ -2528,6 +2618,295 @@ print({last!r}, flush=True)
         )
         self.assertNotIn("cursor_interrupted_subagents", self.session)
         self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
+
+    async def test_send_now_end_to_end_via_run_queued_turn_now_and_double_send_now_chain(self) -> None:
+        # Drive real run_queued_turn_now -> start_next_queued_turn -> _start_turn_locked (no mock on _start_turn_locked).
+        # Turn 1 hangs with agent-a; Send now M1 interrupts Turn 1 and hangs after init without storing prompt;
+        # Send now M2 interrupts Turn 2 before prompt_stored; Turn 3 still receives default-continue wording (R1, R11).
+        script = self._retried_cli(
+            {"hang": 60, "events": self._task("task-a", "Scan the server")},
+            {"hang": 60, "events": []},
+            {"events": [_result_event()]},
+        )
+        self._sub_agent_stores({"agent-a": "task-a"})
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        agent_server.QUEUED_TURNS[self.session_id] = deque([
+            {"queued_id": "queued-m1", "prompt": "First remark.", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
+            {"queued_id": "queued-m2", "prompt": "Second remark.", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
+        ])
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"), patch.object(
+            agent_server, "STEERING_SESSIONS", set(),
+        ), patch.object(agent_server, "STEERING_WAIT_TASKS", {}), patch.object(
+            agent_server, "RUN_NOW_REQUESTS", {},
+        ), patch.object(agent_server, "RUN_NOW_COMPLETED_RESULTS", OrderedDict()):
+            task1 = self._start_script(script, "run-initial")
+            try:
+                await self._reach_the_call(task1, "task-a")
+                res1 = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-m1"), timeout=8)
+                self.assertEqual((res1["ok"], res1["interrupted"]), (True, True))
+                await asyncio.wait_for(task1, timeout=8)
+                # Wait until Turn 2 (queued-m1) has launched and reached provider-turn-ready (emitted init).
+                run2_id = None
+                for _ in range(500):
+                    started_m1 = next(
+                        (ev for ev in self._read_events() if ev.get("type") == "turn_started" and ev.get("queued_id") == "queued-m1"),
+                        None,
+                    )
+                    active = agent_server.ACTIVE.get(self.session_id) or {}
+                    if started_m1 and active.get("run_id") == started_m1["run_id"] and active.get("provider_turn_ready"):
+                        run2_id = started_m1["run_id"]
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertIsNotNone(run2_id, "Turn 2 started and became provider-ready")
+                # Turn 2 received the direct Send-now default-continue block.
+                self.assertEqual(started_m1.get("steer_interrupted_run_id"), "run-initial")
+                self.assertIn("The message above was sent with Send now", self._cli_starts()[-1]["prompt"])
+
+                # Send now M2 interrupts Turn 2 before it stores its prompt or emits text/tool calls.
+                res2 = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-m2"), timeout=8)
+                self.assertEqual((res2["ok"], res2["interrupted"]), (True, True))
+
+                # Wait for Turn 3 (queued-m2) to finish.
+                for _ in range(800):
+                    started_m2 = next(
+                        (ev for ev in self._read_events() if ev.get("type") == "turn_started" and ev.get("queued_id") == "queued-m2"),
+                        None,
+                    )
+                    if started_m2 and self.session_id not in agent_server.BUSY_SESSIONS:
+                        if any(ev.get("type") == "turn_finished" and ev.get("run_id") == started_m2["run_id"] for ev in self._read_events()):
+                            break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("Turn 3 (queued-m2) did not finish")
+            finally:
+                task1.cancel()
+
+        self.assertEqual(started_m2.get("steer_interrupted_run_id"), run2_id)
+        self.assertIn("The message above was sent with Send now", self._cli_starts()[-1]["prompt"])
+        self.assertIn("agent ID agent-a", self._cli_starts()[-1]["prompt"])
+        self.assertNotIn("cursor_interrupted_subagents", self.session)
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_noted_run_id"), "run-initial")
+
+    async def test_cursor_goal_set_and_clear_force_sends_stay_neutral_and_never_chain_send_now(self) -> None:
+        # Goal set (/goal ...) and goal clear (CURSOR_GOAL_CLEAR_PROMPT) go through start_cursor_goal_turn ->
+        # run_queued_turn_now, and must NEVER get default-continue wording or chain Send now (R5).
+        script = self._retried_cli(
+            {"hang": 60, "events": self._task("task-a", "Scan the server")},
+            {"events": [_result_event()]},
+            {"hang": 60, "events": self._task("task-b", "Scan the clients")},
+            {"events": [_result_event()]},
+            {"hang": 60, "events": self._task("task-c", "Check logs")},
+            {"hang": 60, "events": []},
+            {"events": [_result_event()]},
+        )
+        self._sub_agent_stores({"agent-a": "task-a", "agent-b": "task-b", "agent-c": "task-c"})
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"), patch.object(
+            agent_server, "CURSOR_CLI_VERSION", (2026, 11, 22),
+        ), patch.object(
+            agent_server, "STEERING_SESSIONS", set(),
+        ), patch.object(agent_server, "STEERING_WAIT_TASKS", {}), patch.object(
+            agent_server, "RUN_NOW_REQUESTS", {},
+        ), patch.object(agent_server, "RUN_NOW_COMPLETED_RESULTS", OrderedDict()):
+            async def wait_goal_turn_finished(accepted: dict, label: str) -> str:
+                for _ in range(500):
+                    events = self._read_events()
+                    started = next(
+                        (
+                            ev for ev in events
+                            if ev.get("type") == "turn_started"
+                            and (
+                                (accepted.get("run_id") and ev.get("run_id") == accepted["run_id"])
+                                or (accepted.get("queued_id") and ev.get("queued_id") == accepted["queued_id"])
+                            )
+                        ),
+                        None,
+                    )
+                    if started and self.session_id not in agent_server.BUSY_SESSIONS and any(
+                        ev.get("type") == "turn_finished" and ev.get("run_id") == started["run_id"]
+                        for ev in events
+                    ):
+                        return str(started["run_id"])
+                    await asyncio.sleep(0.01)
+                self.fail(f"{label} turn did not finish")
+
+            # 1. Goal set (/goal ...) interrupting a turn with sub-agents gets neutral wording.
+            task_a = self._start_script(script, "run-before-goal-set")
+            try:
+                await self._reach_the_call(task_a, "task-a")
+                goal_set = await asyncio.wait_for(
+                    agent_server.start_cursor_goal_turn(
+                        self.session_id, "/goal Ship release", queue_if_busy=True, pending_action="start",
+                    ),
+                    timeout=8,
+                )
+                await asyncio.wait_for(task_a, timeout=8)
+                await wait_goal_turn_finished(goal_set, "goal start")
+            finally:
+                task_a.cancel()
+            goal_set_prompt = self._cli_starts()[-1]["prompt"]
+            self.assertIn("An earlier turn of this conversation was interrupted", goal_set_prompt)
+            self.assertNotIn("The message above was sent with Send now", goal_set_prompt)
+
+            # 2. Goal clear interrupting a turn with sub-agents also gets neutral wording.
+            task_b = self._start_script(script, "run-before-goal-clear")
+            try:
+                await self._reach_the_call(task_b, "task-b")
+                goal_clear = await asyncio.wait_for(
+                    agent_server.start_cursor_goal_turn(
+                        self.session_id, agent_server.CURSOR_GOAL_CLEAR_PROMPT, queue_if_busy=True, pending_action="clear",
+                    ),
+                    timeout=8,
+                )
+                await asyncio.wait_for(task_b, timeout=8)
+                await wait_goal_turn_finished(goal_clear, "goal clear")
+            finally:
+                task_b.cancel()
+            goal_clear_prompt = self._cli_starts()[-1]["prompt"]
+            self.assertIn("An earlier turn of this conversation was interrupted", goal_clear_prompt)
+            self.assertNotIn("The message above was sent with Send now", goal_clear_prompt)
+
+            # 3. A user Send now interrupting an unstored goal-clear turn does NOT chain across the goal turn.
+            task_c = self._start_script(script, "run-before-chained-goal")
+            try:
+                await self._reach_the_call(task_c, "task-c")
+                goal_turn = await asyncio.wait_for(
+                    agent_server.start_cursor_goal_turn(
+                        self.session_id, agent_server.CURSOR_GOAL_CLEAR_PROMPT, queue_if_busy=True, pending_action="clear",
+                    ),
+                    timeout=8,
+                )
+                await asyncio.wait_for(task_c, timeout=8)
+                for _ in range(500):
+                    started_goal = next(
+                        (
+                            ev for ev in self._read_events()
+                            if ev.get("type") == "turn_started"
+                            and (
+                                (goal_turn.get("run_id") and ev.get("run_id") == goal_turn["run_id"])
+                                or (goal_turn.get("queued_id") and ev.get("queued_id") == goal_turn["queued_id"])
+                            )
+                        ),
+                        None,
+                    )
+                    active = agent_server.ACTIVE.get(self.session_id) or {}
+                    if started_goal and active.get("run_id") == started_goal["run_id"] and active.get("provider_turn_ready"):
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("goal clear turn did not become provider-ready")
+                agent_server.QUEUED_TURNS[self.session_id] = deque([
+                    {"queued_id": "queued-after-goal", "prompt": "Follow up.", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
+                ])
+                res = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-after-goal"), timeout=8)
+                self.assertEqual((res["ok"], res["interrupted"]), (True, True))
+                for _ in range(800):
+                    started = next(
+                        (ev for ev in self._read_events() if ev.get("type") == "turn_started" and ev.get("queued_id") == "queued-after-goal"),
+                        None,
+                    )
+                    if started and self.session_id not in agent_server.BUSY_SESSIONS and any(
+                        ev.get("type") == "turn_finished" and ev.get("run_id") == started["run_id"]
+                        for ev in self._read_events()
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("follow-up turn after goal turn did not finish")
+            finally:
+                task_c.cancel()
+            after_goal_prompt = self._cli_starts()[-1]["prompt"]
+            self.assertIn("An earlier turn of this conversation was interrupted", after_goal_prompt)
+            self.assertNotIn("The message above was sent with Send now", after_goal_prompt)
+
+    async def test_paused_steered_item_resumed_when_idle_strips_stale_steer_id_and_stays_neutral(self) -> None:
+        # A queued item that was prepared as a steer, paused by explicit Stop, and later promoted when idle
+        # must strip its stale steer_interrupted_run_id and receive neutral wording (R11).
+        script = self._retried_cli({"events": [_result_event()]})
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            session_id="cursor-sess-test",
+            cursor_interrupted_subagents=list(self.NOTED),
+            cursor_interrupted_subagents_run_id="run-explicit-stop",
+        )
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
+        agent_server.RUN_NOW_TURNS[self.session_id] = {
+            "queued_id": "queued-paused-steer",
+            "prompt": "Run later when idle.",
+            "file_ids": [],
+            "backend": agent_server.BACKEND_CURSOR,
+            "steer_interrupted_run_id": "run-explicit-stop",
+        }
+        paused = await agent_server.pause_queued_turns_after_explicit_stop(self.session_id)
+        self.assertEqual(paused, 1)
+        self.assertNotIn("steer_interrupted_run_id", agent_server.RUN_NOW_TURNS[self.session_id])
+
+        # Even if a stale steer_interrupted_run_id somehow survived on a queued item until idle run_queued_turn_now, strip it.
+        agent_server.RUN_NOW_TURNS.pop(self.session_id, None)
+        agent_server.QUEUED_TURNS[self.session_id] = deque([{
+            "queued_id": "queued-paused-steer",
+            "prompt": "Run later when idle.",
+            "file_ids": [],
+            "backend": agent_server.BACKEND_CURSOR,
+            "steer_interrupted_run_id": "run-explicit-stop",
+            "_paused_after_stop": True,
+        }])
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"), patch.object(
+            agent_server, "STEERING_SESSIONS", set(),
+        ), patch.object(agent_server, "STEERING_WAIT_TASKS", {}), patch.object(
+            agent_server, "RUN_NOW_REQUESTS", {},
+        ), patch.object(agent_server, "RUN_NOW_COMPLETED_RESULTS", OrderedDict()):
+            res = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-paused-steer"), timeout=8)
+            self.assertTrue(res["ok"])
+            for _ in range(500):
+                started = next(
+                    (ev for ev in self._read_events() if ev.get("type") == "turn_started" and ev.get("queued_id") == "queued-paused-steer"),
+                    None,
+                )
+                if started and self.session_id not in agent_server.BUSY_SESSIONS and any(
+                    ev.get("type") == "turn_finished" and ev.get("run_id") == started["run_id"]
+                    for ev in self._read_events()
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                self.fail("idle resumed turn did not finish")
+        self.assertIsNone(started.get("steer_interrupted_run_id"))
+        self.assertTrue(
+            self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
+                "[Current user prompt]\nRun later when idle." + self.NOTE,
+            )
+        )
+
+    async def test_derived_crash_record_stays_neutral_on_send_now_against_later_unrelated_turn(self) -> None:
+        # Crash/shutdown left no eager record; lazy derivation recovers run-crash's sub-agent.
+        # A Send now against a later unrelated turn (run-later) must stay neutral (R4 / collision check).
+        script = self._retried_cli({"events": [_result_event()]})
+        self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test")
+        self._sub_agent_stores({"agent-crash": "task-crash"})
+        events_file = agent_server.events_path(self.session_id)
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        events_file.write_text(
+            "\n".join(json.dumps(ev) for ev in [
+                {"seq": 1, "type": "turn_started", "run_id": "run-crash", "backend": "cursor", "prompt": "Start scan"},
+                {"seq": 2, "type": "tool_started", "run_id": "run-crash", "tool": {"id": "task-crash", "name": "task", "input": {"description": "Crash scan"}}},
+                {"seq": 3, "type": "turn_started", "run_id": "run-later", "backend": "cursor", "purpose": "scheduled_job", "prompt": "Cron"},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        await self._send_promoted_queue_item(script, "Interrupt cron.", steer_interrupted_run_id="run-later")
+        prompt = self._cli_starts()[-1]["prompt"]
+        self.assertIn("An earlier turn of this conversation was interrupted", prompt)
+        self.assertIn("agent ID agent-crash", prompt)
+        self.assertNotIn("The message above was sent with Send now", prompt)
 
     @staticmethod
     def _encode_varint(value: int) -> bytes:

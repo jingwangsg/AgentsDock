@@ -88,6 +88,7 @@ import { serverSearchQuery } from '../lib/server-search'
 import { geminiBackendSupported, runtimeSelectionError } from '../lib/runtime-catalog'
 import { clearCodeReviewFallbacks } from '../lib/code-review'
 import { SessionMutationReconciler, type SessionReadToken } from '../lib/session-mutation-reconciler'
+import { subagentSnapshotMeta, type SubagentSnapshotMeta } from '../lib/run-subagents'
 import { APP_FONT_SCALE_DEFAULT, clampAppFontScale } from '../lib/typography'
 import { isWelcomeSession, withoutWelcomeRecord } from '../lib/welcome-session'
 import { isNativeSteerSupersession, projectPresentableHistory } from '../lib/timeline'
@@ -821,6 +822,8 @@ interface AppState {
   activeSessionIds: Set<string>
   /** Latest `subagent_state` record per subagent id, per chat; fed by the stream and the snapshot route, never the timeline. */
   subagentsBySession: Record<string, Record<string, Event>>
+  /** Completeness / 64-item truncation floor from the latest `/subagents` snapshot per chat. */
+  subagentSnapshotMetaBySession: Record<string, SubagentSnapshotMeta>
   turnAdmissionTokens: Record<string, string>
   sendingSessionIds: Set<string>
   stoppingSessionIds: Set<string>
@@ -1045,6 +1048,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeSessionIds: new Set(),
   onScreenSessionId: null,
   subagentsBySession: {},
+  subagentSnapshotMetaBySession: {},
   turnAdmissionTokens: {},
   sendingSessionIds: new Set(),
   stoppingSessionIds: new Set(),
@@ -2831,7 +2835,23 @@ export const useAppStore = create<AppState>((set, get) => ({
         // An unchanged snapshot (a 304) adds nothing newer: no store write, so no subscriber runs.
         set(state => {
           const subagentsBySession = withSubagentStates(state.subagentsBySession, sessionId, snapshot.subagents)
-          return subagentsBySession === state.subagentsBySession ? state : { subagentsBySession }
+          const nextMeta = subagentSnapshotMeta(snapshot)
+          const prevMeta = state.subagentSnapshotMetaBySession[sessionId]
+          const metaUnchanged = Boolean(
+            prevMeta
+            && prevMeta.complete === nextMeta.complete
+            && prevMeta.truncatedFloorSeq === nextMeta.truncatedFloorSeq,
+          )
+          if (subagentsBySession === state.subagentsBySession && metaUnchanged) return state
+          return {
+            ...(subagentsBySession === state.subagentsBySession ? {} : { subagentsBySession }),
+            ...(metaUnchanged ? {} : {
+              subagentSnapshotMetaBySession: {
+                ...state.subagentSnapshotMetaBySession,
+                [sessionId]: nextMeta,
+              },
+            }),
+          }
         })
       } catch {
         // Advisory rows: the last known state stays on screen and the next poll or turn end retries.
@@ -3720,10 +3740,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         delete uploadFailed[sessionId]
         const subagentsBySession = { ...state.subagentsBySession }
         delete subagentsBySession[sessionId]
+        const subagentSnapshotMetaBySession = { ...state.subagentSnapshotMetaBySession }
+        delete subagentSnapshotMetaBySession[sessionId]
         return {
           sessions,
           snapshots,
           subagentsBySession,
+          subagentSnapshotMetaBySession,
           drafts,
           chatReferencesBySession,
           teamReferencesBySession,
@@ -5952,7 +5975,9 @@ function applyLiveEvent(scope: ConnectionScope, event: Event, set: (value: Parti
     set(state => {
       const subagentsBySession = { ...state.subagentsBySession }
       delete subagentsBySession[sessionId]
-      return { subagentsBySession }
+      const subagentSnapshotMetaBySession = { ...state.subagentSnapshotMetaBySession }
+      delete subagentSnapshotMetaBySession[sessionId]
+      return { subagentsBySession, subagentSnapshotMetaBySession }
     })
     void get().refreshSubagents(sessionId)
   }

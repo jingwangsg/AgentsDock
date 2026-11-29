@@ -49,8 +49,8 @@ import {
 } from '../lib/trace-detail'
 import { useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
-import { historicalRunSubagents } from '../lib/run-subagents'
-import { isSubagentActive } from '../lib/subagents'
+import { historicalRunSubagents, sameSubagentList, EMPTY_SUBAGENTS } from '../lib/run-subagents'
+import type { SubagentActivity } from '../lib/subagents'
 import { fonts } from '../lib/typography'
 import { Text } from './AppText'
 import { ChatReferenceChips, CrossChatExchangeCard, CrossChatHandoffCard, CrossChatMessageCard } from './CrossChatTimelineCards'
@@ -291,8 +291,6 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const loadRunTrace = useAppStore(state => state.loadRunTrace)
   const sessionBackend = useAppStore(state => state.snapshots[sessionId]?.session.backend ?? state.sessions.find(candidate => candidate.id === sessionId)?.backend)
-  const sessionEvents = useAppStore(state => state.snapshots?.[sessionId]?.events ?? EMPTY_TRACE_EVENTS)
-  const subagentStates = useAppStore(state => state.subagentsBySession?.[sessionId] ?? EMPTY_SUBAGENT_STATES)
   const backend = row.backend ?? sessionBackend
   const [open, setOpen] = useRecyclingState(false, [row.key])
   const [loadedEvents, setLoadedEvents] = useState<Event[] | null>(null)
@@ -307,18 +305,27 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
     () => row.runId?.trim() || row.events.find(event => event.run_id?.trim())?.run_id?.trim() || null,
     [row.events, row.runId],
   )
-  const historicalSubagents = useMemo(
-    () => historicalRunSubagents(sessionEvents, subagentStates, backend, runId, row.key, row.events),
-    [backend, row.events, row.key, runId, sessionEvents, subagentStates],
-  )
-  const anyHistoricalSubagentActive = historicalSubagents.some(isSubagentActive)
-  const [subagentNow, setSubagentNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!anyHistoricalSubagentActive) return
-    setSubagentNow(Date.now())
-    const timer = setInterval(() => setSubagentNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [anyHistoricalSubagentActive])
+  const prevHistoricalSubagents = useRef<SubagentActivity[]>(EMPTY_SUBAGENTS)
+  const historicalSubagents = useAppStore(state => {
+    const snap = state.snapshots?.[sessionId]
+    const next = historicalRunSubagents(
+      snap?.events ?? EMPTY_TRACE_EVENTS,
+      state.subagentsBySession?.[sessionId] ?? EMPTY_SUBAGENT_STATES,
+      row.backend ?? snap?.session.backend ?? state.sessions.find(candidate => candidate.id === sessionId)?.backend,
+      runId,
+      {
+        afterSeq: row.afterSeq,
+        throughSeq: row.throughSeq,
+        snapshotMeta: state.subagentSnapshotMetaBySession?.[sessionId],
+        semanticPaging: snap?.semanticPaging,
+      },
+    )
+    if (sameSubagentList(prevHistoricalSubagents.current, next)) {
+      return prevHistoricalSubagents.current
+    }
+    prevHistoricalSubagents.current = next
+    return next
+  })
   const traceAnchor = useMemo(
     // Anchor with the newest sampled event. A caller with no real occurrence
     // passes an empty sample and lets the API omit anchor_seq entirely.
@@ -480,7 +487,7 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
       </Pressable>
       {historicalSubagents.length ? (
         <View style={styles.traceSubagents}>
-          <SubagentRows key={row.key} agents={historicalSubagents} now={subagentNow} runLive={false} />
+          <SubagentRows key={row.key} agents={historicalSubagents} now={0} runLive={false} />
         </View>
       ) : null}
       {traceSummary.canonicalDiff && runId ? <CodeChangesCard event={traceSummary.canonicalDiff} onOpen={openReview} /> : null}

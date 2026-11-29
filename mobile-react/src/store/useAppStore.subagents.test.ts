@@ -60,6 +60,7 @@ const appState = NativeAppState as typeof NativeAppState & { __emitAppState(stat
 let emit: ((event: Event) => void) | null = null
 const subagentCalls: string[] = []
 let subagentRecords: Event[] = []
+let subagentTotalCount: number | null = null
 // While set, subagent requests stay pending so overlapping polls can be observed.
 let gate: Promise<void> | null = null
 let openGate: () => void = () => {}
@@ -79,7 +80,7 @@ client.subagents = async (sessionId): Promise<SubagentSnapshot> => {
   subagentCalls.push(sessionId)
   if (gate) await gate
   const subagents = subagentRecords.filter(record => record.session_id === sessionId)
-  return { session_id: sessionId, subagents, count: subagents.length, active_count: 0, latest_seq: subagents.at(-1)?.seq ?? null }
+  return { session_id: sessionId, subagents, count: subagentTotalCount ?? subagents.length, active_count: 0, latest_seq: subagents.at(-1)?.seq ?? null }
 }
 
 const originalSetInterval = globalThis.setInterval
@@ -313,6 +314,23 @@ try {
   assert.equal(subagentCalls.length, callsBeforeReturn + 1, 'with one closing fetch')
   cursorSlice = useAppStore.getState().subagentsBySession[sessionB.id]
   assert.equal(cursorSlice?.['call-a']?.subagent_summary, 'Found two routes.')
+
+  // R8: subagentSnapshotMetaBySession tracks snapshot completeness & truncation floor,
+  // stays write-free on identical snapshots, and resets cleanly on history_rewound.
+  assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionB.id], { complete: true, truncatedFloorSeq: null })
+  subagentTotalCount = 70
+  await useAppStore.getState().refreshSubagents(sessionB.id)
+  assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionB.id], { complete: false, truncatedFloorSeq: 14 })
+  let truncWrites = 0
+  const unsubTrunc = useAppStore.subscribe(() => { truncWrites += 1 })
+  await useAppStore.getState().refreshSubagents(sessionB.id)
+  unsubTrunc()
+  assert.equal(truncWrites, 0, 'repeated identical truncated snapshot triggers zero store writes')
+  subagentTotalCount = null
+  subagentRecords = []
+  liveB(cursorEvent(15, 'history_rewound'))
+  await flush()
+  assert.deepEqual(useAppStore.getState().subagentSnapshotMetaBySession[sessionB.id], { complete: true, truncatedFloorSeq: null })
 } finally {
   globalThis.setInterval = originalSetInterval
   globalThis.clearInterval = originalClearInterval
