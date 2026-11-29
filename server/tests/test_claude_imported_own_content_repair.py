@@ -76,14 +76,45 @@ class ImportedOwnContentRepairTests(unittest.TestCase):
                            source_record("user", "wake-two", WAKE, "2026-11-29T15:40:17.828Z")],
         }
         native = {"session_id": CHAT, "backend": "claude"}
+        wake_sha = hashlib.sha256(WAKE.encode()).hexdigest()
+        sent_sha = hashlib.sha256(" ".join(SENT.split()).encode()).hexdigest()
+        self.wake1_start = {**native, "seq": 1, "run_id": "run-wake-1", "type": "turn_started", "prompt": "",
+                            "purpose": "chat_mailbox_wake", "provider_generated": True,
+                            "mailbox_wake_id": "mailwake_" + "a" * 32, "mailbox_wake_through_seq": 1,
+                            "provider_input_sha256": wake_sha, "ts": "2026-11-29T12:01:54Z"}
+        self.wake1_owner = {**native, "seq": 2, "run_id": "run-wake-1", "type": "provider_session",
+                            "provider_session_id": PROVIDER, "ts": "2026-11-29T12:01:55Z"}
+        self.wake1_end = {**native, "seq": 3, "run_id": "run-wake-1", "type": "turn_finished", "exit_code": 0,
+                          "ts": "2026-11-29T12:02:00Z"}
+        self.delivery_start = {**native, "seq": 4, "run_id": "run-delivery", "type": "turn_started",
+                               "prompt": "The delivered body.", "provider_input_text_sha256": sent_sha,
+                               "ts": "2026-11-29T12:04:59Z"}
+        self.delivery_owner = {**native, "seq": 5, "run_id": "run-delivery", "type": "provider_session",
+                               "provider_session_id": PROVIDER, "ts": "2026-11-29T12:05:00Z"}
+        self.delivery_end = {**native, "seq": 6, "run_id": "run-delivery", "type": "turn_finished", "exit_code": 0,
+                             "ts": "2026-11-29T12:05:05Z"}
+        self.reply_start = {**native, "seq": 7, "run_id": "run-reply", "type": "turn_started",
+                            "prompt": "Check it", "ts": "2026-11-29T15:35:00Z"}
+        self.reply_owner = {**native, "seq": 8, "run_id": "run-reply", "type": "provider_session",
+                            "provider_session_id": PROVIDER, "ts": "2026-11-29T15:35:01Z"}
+        self.reply_native = {**native, "seq": 9, "run_id": "run-reply", "type": "reasoning_summary",
+                             "phase": "commentary", "text": SHOWN_REPLY, "provider_message_id": "shown-reply",
+                             "ts": "2026-11-29T15:35:40Z"}
+        self.reply_end = {**native, "seq": 100, "run_id": "run-reply", "type": "turn_finished", "exit_code": 0,
+                          "ts": "2026-11-29T15:36:00Z"}
+        self.wake2_start = {**native, "seq": 101, "run_id": "run-wake-2", "type": "turn_started", "prompt": "",
+                            "purpose": "chat_mailbox_wake", "provider_generated": True,
+                            "mailbox_wake_id": "mailwake_" + "b" * 32, "mailbox_wake_through_seq": 2,
+                            "provider_input_sha256": wake_sha, "ts": "2026-11-29T15:40:16Z"}
+        self.wake2_owner = {**native, "seq": 102, "run_id": "run-wake-2", "type": "provider_session",
+                            "provider_session_id": PROVIDER, "ts": "2026-11-29T15:40:17Z"}
+        self.wake2_end = {**native, "seq": 103, "run_id": "run-wake-2", "type": "turn_finished", "exit_code": 0,
+                          "ts": "2026-11-29T15:40:25Z"}
         self.native = [
-            {**native, "seq": 1, "run_id": "run-wake", "type": "turn_started", "prompt": "",
-             "purpose": "chat_mailbox_wake", "provider_input_sha256": hashlib.sha256(WAKE.encode()).hexdigest()},
-            {**native, "seq": 2, "run_id": "run-wake", "type": "turn_finished", "exit_code": 0},
-            {**native, "seq": 3, "run_id": "run-delivery", "type": "turn_started", "prompt": "The delivered body.",
-             "provider_input_text_sha256": hashlib.sha256(" ".join(SENT.split()).encode()).hexdigest()},
-            {**native, "seq": 4, "run_id": "run-reply", "type": "reasoning_summary", "phase": "commentary",
-             "text": SHOWN_REPLY, "provider_message_id": "shown-reply"},
+            self.wake1_start, self.wake1_owner, self.wake1_end,
+            self.delivery_start, self.delivery_owner, self.delivery_end,
+            self.reply_start, self.reply_owner, self.reply_native, self.reply_end,
+            self.wake2_start, self.wake2_owner, self.wake2_end,
         ]
         one, two = self.batches["import_one"], self.batches["import_two"]
         self.wake = imported_row(11, "import_one", "turn_started", WAKE, one[0])
@@ -133,8 +164,9 @@ class ImportedOwnContentRepairTests(unittest.TestCase):
 
     def test_each_class_is_hidden_and_a_reply_never_shown_stays_visible(self):
         self.assertTrue(self.prepare())
-        # Wake prompts by the raw hash, the delivery by the normalized one; the shown reply by its uuid; the
-        # first batch is all hidden, so are its two markers. The second batch keeps the reply never shown.
+        # Wake prompts by the raw hash, the delivery by the normalized one; the shown reply by its uuid and
+        # sync-normalized text; the first batch is all hidden, so are its two markers. The second batch keeps
+        # the reply never shown.
         self.assertEqual(self.hidden(), ALL)
         for row in (self.wake, self.delivery, self.wake_two):
             projected = self.project(row)
@@ -148,6 +180,18 @@ class ImportedOwnContentRepairTests(unittest.TestCase):
                              {"imported": True, "metadata_only": True})
         for row in (self.unseen, self.markers["import_two"], self.terminals["import_two"]):
             self.assertIs(self.project(row), row)
+
+    def test_whitespace_normalized_reply_and_dual_hash_wake_are_hidden(self):
+        # Whitespace differences between native and imported reply text still match under _dedup_key.
+        self.reply_native["text"] = "A reply   the chat\nshowed."
+        # Post-59561d2a wakes carry both provider_input_sha256 and provider_input_text_sha256; one source
+        # record must not double-count against the same native wake run.
+        self.wake1_start["provider_input_text_sha256"] = hashlib.sha256(" ".join(WAKE.split()).encode()).hexdigest()
+        # Stopped or failed completed wake runs still hide the server-generated wake input.
+        self.wake2_end.update(stopped=True, exit_code=None)
+        self.write()
+        self.prepare()
+        self.assertEqual(self.hidden(), ALL)
 
     def test_transcript_over_the_old_whole_file_limit_is_read_only_in_its_checkpoint_ranges(self):
         size = self.source.stat().st_size
@@ -205,13 +249,13 @@ class ImportedOwnContentRepairTests(unittest.TestCase):
              None, {12, 21, 23}),
             ("row marked as typed by the user", lambda: self.wake.update(provider_user_authored=True), None, {12, 21, 23}),
             # Native evidence.
-            ("no native turn sent this text", lambda: self.native[0].update(provider_input_sha256="0" * 64),
-             None, {12, 21}),
-            ("delivery hash in the raw form", lambda: self.native[2].update(
-                provider_input_sha256=self.native[2].pop("provider_input_text_sha256")), None, {11, 21, 23}),
-            ("reply shown only by an imported row", lambda: self.native[3].update(imported=True),
+            ("no native turn sent this text", lambda: self.wake1_start.update(provider_input_sha256="0" * 64),
+             None, {12, 21, 23}),
+            ("delivery hash in the raw form", lambda: self.delivery_start.update(
+                provider_input_sha256=self.delivery_start.pop("provider_input_text_sha256")), None, {11, 21, 23}),
+            ("reply shown only by an imported row", lambda: self.reply_native.update(imported=True),
              None, {10, 11, 12, 13, 23}),
-            ("reply id on a private reasoning row", lambda: self.native[3].pop("phase"), None, {10, 11, 12, 13, 23}),
+            ("reply id on a private reasoning row", lambda: self.reply_native.pop("phase"), None, {10, 11, 12, 13, 23}),
             # Checkpoint evidence: that batch stays as stored.
             ("checkpoint of another file generation", None,
              lambda: checkpoint("import_one")["cursor"].update(source_ino=1), {21, 23}),
@@ -237,34 +281,71 @@ class ImportedOwnContentRepairTests(unittest.TestCase):
                 self.prepare()
                 self.assertEqual(self.hidden(), hidden)
 
-    def test_copies_are_identified_by_hash_or_uuid_not_by_their_native_run(self):
-        # The earlier wake and reply proofs also need a completed native run whose interval holds the source
-        # time and, for a reply, the same text. The sent-input hash or the Claude record uuid, with the row's
-        # own source record in its checkpoint range, already identifies these copies.
-        def split_reply():
-            self.native[3]["text"] = "A reply"
-            self.native.append({**self.native[3], "seq": 5, "text": "the chat showed."})
-
+    def test_narrowed_rules_keep_decorated_stopped_failed_and_unmatched_copies_visible(self):
         def decorated_reply():
             self.batches["import_two"][0]["message"]["content"][0]["text"] = "\u2705 " + SHOWN_REPLY
             self.shown["text"] = "\u2705 " + SHOWN_REPLY
 
+        def split_reply():
+            self.reply_native["text"] = "A reply"
+            self.native.insert(9, {**self.reply_native, "seq": 99, "text": "the chat showed."})
+
+        def second_source_wake_in_same_window():
+            self.batches["import_one"].append(
+                source_record("user", "wake-one-quote", WAKE, "2026-11-29T12:01:56.000Z"))
+
+        def two_imported_wakes_for_one_native_wake():
+            second = source_record("user", "wake-one-second", WAKE, "2026-11-29T12:01:56.000Z")
+            self.batches["import_one"].append(second)
+            self.extra_row = imported_row(12_5, "import_one", "turn_started", WAKE, second)
+
         cases = [
-            ("reply run stopped", lambda: self.native.append({"session_id": CHAT, "backend": "claude", "seq": 5,
-                                                              "run_id": "run-reply", "type": "turn_finished",
-                                                              "stopped": True})),
-            ("reply split over two native rows", split_reply),
-            ("reply decorated in the transcript", decorated_reply),
-            ("wake run never finished", lambda: self.native.pop(1)),
-            ("wake recorded before its native turn", lambda: self.native[0].update(ts="2026-11-29T13:00:00Z")),
+            # Replies: equal sync-normalized text + succeeded native run required.
+            ("decorated reply copy", decorated_reply, {10, 11, 12, 13, 23}),
+            ("native reply text differs", lambda: self.reply_native.update(text="Different reply text."),
+             {10, 11, 12, 13, 23}),
+            ("reply split over two native rows", split_reply, {10, 11, 12, 13, 23}),
+            ("reply run stopped", lambda: self.reply_end.update(stopped=True), {10, 11, 12, 13, 23}),
+            ("reply run failed", lambda: self.reply_end.update(exit_code=1), {10, 11, 12, 13, 23}),
+            ("reply run never finished", lambda: self.native.remove(self.reply_end), {10, 11, 12, 13, 23}),
+            ("reply run in other provider session", lambda: self.reply_owner.update(provider_session_id="other"),
+             {10, 11, 12, 13, 23}),
+            ("imported reply phase mismatch", lambda: self.shown.update(phase="final_answer"), {10, 11, 12, 13, 23}),
+            # Prompts: matched completed native run, at most one wake per native wake run.
+            ("wake with no matching native wake run",
+             lambda: [self.native.remove(r) for r in (self.wake2_start, self.wake2_owner, self.wake2_end)],
+             {10, 11, 12, 13, 21}),
+            ("wake native run never finished", lambda: self.native.remove(self.wake1_end), {12, 21, 23}),
+            ("wake recorded before native run started",
+             lambda: self.wake1_start.update(ts="2026-11-29T12:01:56Z"), {12, 21, 23}),
+            ("wake missing provider_generated", lambda: self.wake1_start.pop("provider_generated"), {12, 21, 23}),
+            ("wake missing mailbox_wake_id", lambda: self.wake1_start.update(mailbox_wake_id="bad"), {12, 21, 23}),
+            ("wake native run in other provider session",
+             lambda: self.wake1_owner.update(provider_session_id="other"), {12, 21, 23}),
+            ("second matching source wake in same native window", second_source_wake_in_same_window, {12, 21, 23}),
+            ("non-wake delivery run stopped", lambda: self.delivery_end.update(stopped=True), {11, 21, 23}),
+            ("non-wake delivery run failed", lambda: self.delivery_end.update(exit_code=1), {11, 21, 23}),
         ]
-        for name, mutate in cases:
+        for name, mutate, expected_hidden in cases:
             with self.subTest(name):
                 self.setUp()
                 mutate()
                 self.write()
                 self.prepare()
-                self.assertEqual(self.hidden(), ALL)
+                self.assertEqual(self.hidden(), expected_hidden)
+
+        # Two imported wakes pointing at the same single native wake run offset neither.
+        with self.subTest("two imported wakes claiming one native wake run"):
+            self.setUp()
+            two_imported_wakes_for_one_native_wake()
+            self.write()
+            rows = [*self.native, self.markers["import_one"], self.wake, self.extra_row, self.delivery,
+                    self.terminals["import_one"], self.markers["import_two"], self.shown, self.unseen,
+                    self.wake_two, self.terminals["import_two"]]
+            self.events.write_bytes(encode(rows))
+            self.prepare()
+            self.assertEqual(self.hidden(), {12, 21, 23})
+            self.assertFalse(self.cache.is_hidden(CHAT, self.extra_row))
 
     def test_open_chat_appends_keep_the_proof_and_a_replaced_or_truncated_transcript_hides_nothing(self):
         real = repair._append_only_records

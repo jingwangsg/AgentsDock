@@ -72,7 +72,8 @@ def _text_key(text: str) -> str:
 
 def _dedup_key(text: str) -> str:
     """The whitespace-normalized hash that history matching compares (agent_server.history_dedup_key)."""
-    return _text_key(" ".join(text.split()))
+    normalized = " ".join(text.split())
+    return _text_key(normalized) if normalized else ""
 
 
 def _target(event: dict) -> tuple[int, str, str] | None:
@@ -1193,37 +1194,49 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
                                 normalize_user: Callable[[dict], str | None]) -> tuple[frozenset, frozenset, frozenset]:
     """Old imported copies of this chat's own content: (prompt targets, reply targets, batch companions).
 
-    Two classes. An imported prompt whose hash is the sent-input hash of a native turn of this chat (a
-    mailbox wake, which the timeline shows as nothing, or a delivery, shown as its body). An imported
-    reply whose Claude record uuid is the provider_message_id of a reply this chat shows. The row's own
-    source record (uuid, session, timestamp, text) must occur exactly once in the transcript range its
-    batch checkpoint covers. The checkpoint digests hash the whole prefix before each offset and cannot
-    be checked from a range: the range is tied to its checkpoint by the transcript's (dev, ino), record
-    boundaries at both ends and these records. A batch whose rows are all hidden hides its two markers.
+    Two classes. An imported prompt whose hash and source timestamp match one completed native turn of
+    this chat in the same provider session (a mailbox wake validated by _mailbox_wake_identity, or a
+    succeeded turn with provider_input_text_sha256); each native turn offsets at most one record and one
+    imported prompt. An imported reply whose Claude record uuid equals the provider_message_id of one
+    shown reply from a succeeded native turn of this chat in the same provider session, with equal
+    sync-normalized text (decorated copies stay visible). The row's own source record (uuid, session,
+    timestamp, text) must occur exactly once in the transcript range its batch checkpoint covers. The
+    checkpoint digests hash the whole prefix before each offset and cannot be checked from a range: the
+    range is tied to its checkpoint by the transcript's (dev, ino), record boundaries at both ends and
+    these records. A batch whose rows are all hidden hides its two markers.
     """
     ledger = regular_stamp(events)
     if ledger[2] > MAX_LEDGER_BYTES:
         raise _Unproven()
     # A person typed it in a client: a verbatim quote of AgentsDock's own text stays the user's.
     typed = ("clientUserMessageId", "clientId", "client_user_message_id", "client_id")
-    sent_raw, sent_text, shown = set(), set(), set()
+    native_starts, native_ends, native_owners, native_replies = {}, {}, {}, []
+    native_id_counts = {}
     markers, terminals, rows, prompts, replies = {}, {}, {}, [], []
     for _offset, event in _append_only_records(events, ledger[:2], 0, ledger[2]):
         if event is None or event.get("session_id") not in (None, "", session_id):
             continue
         run, kind = event.get("run_id"), event.get("type")
         if not isinstance(run, str) or not run.startswith("import_"):
-            if event.get("imported") is True:
+            if event.get("imported") is True or not isinstance(run, str) or not run:
                 continue
             if kind == "turn_started":
-                for hashes, value in ((sent_raw, event.get("provider_input_sha256")),
-                                      (sent_text, event.get("provider_input_text_sha256"))):
-                    if isinstance(value, str) and _DIGEST.fullmatch(value):
-                        hashes.add(value)
-            elif ((kind == "assistant_text" or kind == "reasoning_summary" and event.get("phase") == "commentary")
-                    and isinstance(event.get("provider_message_id"), str)):
-                shown.add(event["provider_message_id"])
-            if len(sent_raw) + len(sent_text) + len(shown) > MAX_KEYS:
+                native_starts.setdefault(run, []).append(event)
+            elif kind == "turn_finished":
+                native_ends.setdefault(run, []).append(event)
+            elif kind == "provider_session":
+                native_owners.setdefault(run, []).append(event)
+            elif (kind in ("assistant_text", "reasoning_summary")
+                    and (event.get("phase") in ("commentary", "final_answer")
+                         or (kind == "assistant_text" and event.get("phase") is None))
+                    and isinstance(event.get("provider_message_id"), str)
+                    and 0 < len(event["provider_message_id"]) <= 256
+                    and isinstance(event.get("text"), str) and event["text"].strip()
+                    and len(event["text"]) <= MAX_LINE_BYTES):
+                mid = event["provider_message_id"]
+                native_id_counts[mid] = native_id_counts.get(mid, 0) + 1
+                native_replies.append((run, event, _dedup_key(event["text"])))
+            if len(native_starts) + len(native_ends) + len(native_owners) + len(native_replies) > MAX_KEYS:
                 raise _Unproven()
             continue
         rows[run] = rows.get(run, 0) + 1
@@ -1236,6 +1249,7 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
         elif (kind == "turn_started" and (target := _target(event)) is not None and identity
                 and origin.get("provider") == "claude" and identity[1] == provider_id
                 and all(isinstance(value, str) and 0 < len(value) <= 256 for value in identity)
+                and _timestamp(identity[2]) is not None
                 and event.get("provider_user_authored") is not True and not any(event.get(field) for field in typed)):
             # Each native hash is compared in its own form: a mailbox wake records the raw hash of its
             # input (provider_input_sha256), a turn since provider_input_text_sha256 the normalized one.
@@ -1243,9 +1257,65 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
         elif kind == "assistant_text" and (target := _assistant_target(event)) is not None:
             source = event.get("source_text_sha256")
             replies.append((target, source if isinstance(source, str) and _DIGEST.fullmatch(source)
-                            else _dedup_key(event["text"])))
+                            else _dedup_key(event["text"]), event.get("phase")))
         if len(markers) + len(prompts) + len(replies) > MAX_TARGETS:
             raise _Unproven()
+    completed_runs = {}
+    for run, run_starts in native_starts.items():
+        run_ends = native_ends.get(run, ())
+        if len(run_starts) != 1 or len(run_ends) != 1:
+            continue
+        start, end = run_starts[0], run_ends[0]
+        if start.get("backend") not in (None, "", "claude") or end.get("backend") not in (None, "", "claude"):
+            continue
+        run_owners = native_owners.get(run, ())
+        provider_ids = {row.get("provider_session_id") for row in (start, end, *run_owners)
+                        if row.get("provider_session_id") not in (None, "")}
+        start_time, end_time = _timestamp(start.get("ts")), _timestamp(end.get("ts"))
+        if (provider_ids != {provider_id}
+                or start_time is None or end_time is None or start_time > end_time
+                or type(start.get("seq")) is not int or type(end.get("seq")) is not int
+                or start["seq"] >= end["seq"]
+                or any(type(row.get("seq")) is not int or not start["seq"] <= row["seq"] <= end["seq"]
+                       for row in run_owners)):
+            continue
+        succeeded = end.get("exit_code") == 0 and end.get("stopped") is not True
+        completed_runs[run] = (start, end, start_time, end_time, succeeded)
+    raw_prompt_runs, norm_prompt_runs = {}, {}
+    for run, (start, _end, start_time, end_time, succeeded) in completed_runs.items():
+        if start.get("purpose") == "chat_mailbox_wake":
+            # Like _MailboxWakeInputs, a mailbox wake's generated input stays internal even if the
+            # wake run stopped or failed; completion bounds ownership, not success.
+            wake = _mailbox_wake_identity(start)
+            if wake is None:
+                continue
+            raw_prompt_runs.setdefault(wake[2], []).append((run, start_time, end_time))
+            text_hash = start.get("provider_input_text_sha256")
+            if isinstance(text_hash, str) and _DIGEST.fullmatch(text_hash):
+                norm_prompt_runs.setdefault(text_hash, []).append((run, start_time, end_time))
+        elif succeeded:
+            text_hash = start.get("provider_input_text_sha256")
+            if isinstance(text_hash, str) and _DIGEST.fullmatch(text_hash):
+                norm_prompt_runs.setdefault(text_hash, []).append((run, start_time, end_time))
+    shown = {}
+    for run, event, dedup_key in native_replies:
+        mid = event["provider_message_id"]
+        if native_id_counts.get(mid) != 1 or not dedup_key:
+            continue
+        info = completed_runs.get(run)
+        if info is None:
+            continue
+        start, end, start_time, end_time, succeeded = info
+        if not succeeded or event.get("provider_session_id") not in (None, "", provider_id):
+            continue
+        if (event.get("phase") is None
+                and (not isinstance(end.get("result_text"), str) or _dedup_key(end["result_text"]) != dedup_key)):
+            continue
+        native_time = _timestamp(event.get("ts"))
+        if (native_time is None or not start_time <= native_time <= end_time
+                or type(event.get("seq")) is not int or not start["seq"] < event["seq"] < end["seq"]):
+            continue
+        shown[mid] = (run, event, dedup_key, start_time, end_time)
     batches = {}
     for run, found in markers.items():
         ends = terminals.get(run, [])
@@ -1265,16 +1335,53 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
                 and (start == 0 and previous == "" or checkpoint.get("previous_present") is True
                      and isinstance(previous, str) and _DIGEST.fullmatch(previous))):
             batches[run] = (found[0]["seq"], ends[0], start, end, cursor)
-    wanted = {}
+    prompt_counts, reply_counts = {}, {}
+    for target, identity, _dedup in prompts:
+        key = (target[1], identity)
+        prompt_counts[key] = prompt_counts.get(key, 0) + 1
+    for target, _dedup, _phase in replies:
+        key = (target[2], target[4])
+        reply_counts[key] = reply_counts.get(key, 0) + 1
+    wanted, prompt_run_claims, reply_uuid_claims = {}, {}, {}
+    watched_raw, watched_norm, watched_prompt_runs = set(), set(), set()
     for target, identity, text_key in prompts:
-        batch = batches.get(target[1])
-        if batch and batch[0] < target[0] < batch[1] and (target[2] in sent_raw or text_key in sent_text):
-            wanted.setdefault(target[1], {}).setdefault(identity[0], []).append(("user", target, identity, target[2]))
-    for target, text_key in replies:
-        _kind, seq, run, _digest, identity = target
-        batch = batches.get(run)
-        if batch and batch[0] < seq < batch[1] and identity[1] == provider_id and identity[0] in shown:
-            wanted.setdefault(run, {}).setdefault(identity[0], []).append(("assistant", target, identity, text_key))
+        seq, batch_run, raw_key = target
+        batch = batches.get(batch_run)
+        if not batch or not batch[0] < seq < batch[1] or prompt_counts[(batch_run, identity)] != 1:
+            continue
+        source_time = _timestamp(identity[2])
+        matched_runs = {
+            native_run
+            for runs in (raw_prompt_runs.get(raw_key, ()), norm_prompt_runs.get(text_key, ()))
+            for native_run, start_time, end_time in runs
+            if start_time <= source_time <= end_time
+        }
+        if len(matched_runs) != 1:
+            continue
+        native_run = next(iter(matched_runs))
+        prompt_run_claims[native_run] = prompt_run_claims.get(native_run, 0) + 1
+        watched_raw.add(raw_key)
+        if text_key:
+            watched_norm.add(text_key)
+        watched_prompt_runs.add(native_run)
+        wanted.setdefault(batch_run, {}).setdefault(identity[0], []).append(("user", target, identity, raw_key, native_run))
+    for target, text_key, imported_phase in replies:
+        _kind, seq, batch_run, _digest, identity = target
+        batch = batches.get(batch_run)
+        if (not batch or not batch[0] < seq < batch[1] or identity[1] != provider_id
+                or reply_counts[(batch_run, identity)] != 1):
+            continue
+        native_match = shown.get(identity[0])
+        if native_match is None:
+            continue
+        _native_run, native_event, native_dedup_key, start_time, end_time = native_match
+        expected_phase = native_event.get("phase") or "final_answer"
+        source_time = _timestamp(identity[2])
+        if (text_key != native_dedup_key or imported_phase not in (None, expected_phase)
+                or source_time is None or not start_time <= source_time <= end_time):
+            continue
+        reply_uuid_claims[identity[0]] = reply_uuid_claims.get(identity[0], 0) + 1
+        wanted.setdefault(batch_run, {}).setdefault(identity[0], []).append(("assistant", target, identity, text_key, None))
     if not wanted:
         return frozenset(), frozenset(), frozenset()
     paths = {batches[run][4].get("source_path") for run in wanted}
@@ -1293,32 +1400,64 @@ def _prove_imported_own_content(session_id: str, provider_id: str, events: Path,
               and batches[run][3] <= transcript[2]}
     if sum(batches[run][3] - batches[run][2] for run in wanted) > MAX_CHECKPOINT_RANGE_BYTES:
         raise _Unproven()
-    targets, replays, hidden = set(), set(), {}
+    found_by_batch, source_hits_per_prompt_run = {}, {}
     for run, records in wanted.items():
         _first, _last, start, end, _cursor = batches[run]
         found, last = {}, start
         for last, record in _append_only_records(source, transcript[:2], start, end):
-            if record is not None and record.get("uuid") in records:
+            if record is None:
+                continue
+            if record.get("uuid") in records:
                 found.setdefault(record["uuid"], []).append(record)
+            if (watched_prompt_runs and record.get("type") == "user"
+                    and record.get("sessionId") == provider_id
+                    and not any(record.get(flag) is True for flag in (
+                        "isMeta", "isCompactSummary", "isSidechain", "provider_user_authored"))
+                    and not any(record.get(field) for field in typed)):
+                text = normalize_user(record)
+                if isinstance(text, str) and text and len(text) <= MAX_LINE_BYTES:
+                    rk, nk = _text_key(text), _dedup_key(text)
+                    if rk in watched_raw or nk in watched_norm:
+                        rt = _timestamp(record.get("timestamp"))
+                        if rt is not None:
+                            matched_source_runs = {
+                                nrun
+                                for runs in (raw_prompt_runs.get(rk, ()), norm_prompt_runs.get(nk, ()))
+                                for nrun, st, et in runs
+                                if nrun in watched_prompt_runs and st <= rt <= et
+                            }
+                            for nrun in matched_source_runs:
+                                source_hits_per_prompt_run[nrun] = source_hits_per_prompt_run.get(nrun, 0) + 1
         if last != end:
             raise _Unproven()
+        found_by_batch[run] = found
+    targets, replays, hidden = set(), set(), {}
+    for run, records in wanted.items():
+        found = found_by_batch[run]
         for uuid, candidates in records.items():
             if len(found.get(uuid, ())) != 1:
                 continue
             record = found[uuid][0]
             message = record.get("message")
             content = message.get("content") if isinstance(message, dict) else None
-            for kind, target, identity, key in candidates:
+            for kind, target, identity, key, native_run in candidates:
                 if (record.get("type") != kind or record.get("isSidechain") is True
+                        or record.get("isMeta") is True
                         or any(record.get(field) for field in typed)
                         or (record.get("sessionId"), record.get("timestamp")) != identity[1:]):
                     continue
                 if kind == "user":
+                    if (record.get("isCompactSummary") is True or record.get("provider_user_authored") is True
+                            or prompt_run_claims.get(native_run) != 1
+                            or source_hits_per_prompt_run.get(native_run) != 1):
+                        continue
                     text = normalize_user(record)
                     if not isinstance(text, str) or _text_key(text) != key:
                         continue
                     targets.add(target)
                 else:
+                    if reply_uuid_claims.get(uuid) != 1:
+                        continue
                     text = content if isinstance(content, str) else "\n".join(
                         block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"
                         and isinstance(block.get("text"), str)) if isinstance(content, list) else ""

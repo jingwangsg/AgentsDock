@@ -1,4 +1,4 @@
-"""Server read paths over old imported copies of a Claude chat's own content.
+"""Server read paths and search-index build over old imported copies of a Claude chat's own content.
 
 One parent chat: a batch holding only a mailbox wake prompt (hidden with its two markers), and a batch
 holding a reply the chat showed (hidden) beside a reply it never showed (kept).
@@ -6,6 +6,7 @@ holding a reply the chat showed (hidden) beside a reply it never showed (kept).
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -14,14 +15,36 @@ import agent_server
 from claude_history_repair import ClaudeMetadataRepairCache
 
 PARENT, PROVIDER = "parent-chat", "12345678-1234-4234-8234-123456789abc"
+PLAIN_CHAT = "plain-chat"
 SHOWN, UNSEEN = "A reply the chat showed.", "A reply never shown."
+
+
+def _search_db() -> sqlite3.Connection:
+    connection = sqlite3.connect(":memory:")
+    connection.executescript("""
+        CREATE VIRTUAL TABLE history_search USING fts5(
+            text, session_id UNINDEXED, event_id UNINDEXED,
+            seq UNINDEXED, ts UNINDEXED, role UNINDEXED,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE history_search_state (
+            session_id TEXT PRIMARY KEY, inode INTEGER NOT NULL,
+            offset INTEGER NOT NULL, mtime_ns INTEGER NOT NULL
+        );
+        CREATE TABLE history_search_sessions (
+            session_id TEXT PRIMARY KEY, active INTEGER NOT NULL
+        );
+    """)
+    return connection
 
 
 class ImportedOwnContentReadPathTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root, events = Path(temporary.name) / "projects", Path(temporary.name) / "events.jsonl"
+        root = Path(temporary.name) / "projects"
+        self.events = Path(temporary.name) / "events.jsonl"
+        self.plain_events = Path(temporary.name) / "plain.jsonl"
         transcript = root / "-tmp-project" / f"{PROVIDER}.jsonl"
         transcript.parent.mkdir(parents=True)
         wake = agent_server.CHAT_MAILBOX_WAKE_PROMPT
@@ -55,26 +78,45 @@ class ImportedOwnContentReadPathTests(unittest.IsolatedAsyncioTestCase):
         one, two = len(lines[0]), sum(map(len, lines))
         rows = [
             {**common, "seq": 1, "run_id": "run-wake", "type": "turn_started", "prompt": "",
-             "purpose": "chat_mailbox_wake", "provider_input_sha256": hashlib.sha256(wake.encode()).hexdigest()},
+             "purpose": "chat_mailbox_wake", "provider_generated": True,
+             "mailbox_wake_id": "mailwake_" + "a" * 32, "mailbox_wake_through_seq": 1,
+             "provider_input_sha256": hashlib.sha256(wake.encode()).hexdigest(), "ts": "2026-11-29T12:00:00Z"},
             {**common, "seq": 2, "run_id": "run-wake", "type": "reasoning_summary", "phase": "commentary",
-             "text": SHOWN, "provider_message_id": records[1]["uuid"]},
-            {**common, "seq": 3, "run_id": "run-wake", "type": "turn_finished", "exit_code": 0},
-            marker(4, "import_one", 0, one), imported(5, "import_one", "turn_started", wake, records[0]),
-            {**common, "seq": 6, "run_id": "import_one", "type": "turn_finished", "imported": True, "result_text": "",
+             "text": SHOWN, "provider_message_id": records[1]["uuid"], "ts": "2026-11-29T12:01:00Z"},
+            {**common, "seq": 3, "run_id": "run-wake", "type": "provider_session",
+             "provider_session_id": PROVIDER, "ts": "2026-11-29T12:01:01Z"},
+            {**common, "seq": 4, "run_id": "run-wake", "type": "turn_finished", "exit_code": 0,
+             "ts": "2026-11-29T12:01:05Z"},
+            marker(5, "import_one", 0, one), imported(6, "import_one", "turn_started", wake, records[0]),
+            {**common, "seq": 7, "run_id": "import_one", "type": "turn_finished", "imported": True, "result_text": "",
              "message": "Imported history replay finished."},
-            marker(7, "import_two", one, two), imported(8, "import_two", "assistant_text", SHOWN, records[1]),
-            imported(9, "import_two", "assistant_text", UNSEEN, records[2]),
-            {**common, "seq": 10, "run_id": "import_two", "type": "turn_finished", "imported": True, "result_text": "",
+            marker(8, "import_two", one, two), imported(9, "import_two", "assistant_text", SHOWN, records[1]),
+            imported(10, "import_two", "assistant_text", UNSEEN, records[2]),
+            {**common, "seq": 11, "run_id": "import_two", "type": "turn_finished", "imported": True, "result_text": "",
              "message": "Imported history replay finished."},
         ]
-        events.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.events.write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
+        self.plain_events.write_text(json.dumps({
+            "session_id": PLAIN_CHAT, "backend": "claude", "seq": 1, "run_id": "run-plain",
+            "type": "turn_started", "prompt": "Plain question", "ts": "2026-11-29T12:10:00Z",
+        }, separators=(",", ":")) + "\n")
         self.rows = {row["seq"]: row for row in rows}
-        # A fresh cache: nothing is proven until a read path prepares it, as after a restart.
-        for patcher in (patch.dict(agent_server.STORE.sessions, {PARENT: {
-                            "id": PARENT, "backend": "claude", "claude_session_id": PROVIDER, "title": "Parent"}}),
-                        patch.object(agent_server, "events_path", return_value=events),
+        self.repair_dirty = set()
+        self.search_dirty = set()
+
+        def session_events_path(session_id: str) -> Path:
+            return self.plain_events if session_id == PLAIN_CHAT else self.events
+
+        # A fresh cache: nothing is proven until a read or index-build path prepares it, as after a restart.
+        for patcher in (patch.dict(agent_server.STORE.sessions, {
+                            PARENT: {"id": PARENT, "backend": "claude", "claude_session_id": PROVIDER, "title": "Parent"},
+                            PLAIN_CHAT: {"id": PLAIN_CHAT, "backend": "claude", "claude_session_id": "other-prov", "title": "Plain"},
+                        }),
+                        patch.object(agent_server, "events_path", side_effect=session_events_path),
                         patch.object(agent_server, "CLAUDE_PROJECTS_ROOT", root),
-                        patch.object(agent_server, "CLAUDE_METADATA_REPAIR_CACHE", ClaudeMetadataRepairCache())):
+                        patch.object(agent_server, "CLAUDE_METADATA_REPAIR_CACHE", ClaudeMetadataRepairCache()),
+                        patch.object(agent_server, "HISTORY_SEARCH_REPAIR_DIRTY", self.repair_dirty),
+                        patch.object(agent_server, "HISTORY_SEARCH_DIRTY", self.search_dirty)):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -84,23 +126,76 @@ class ImportedOwnContentReadPathTests(unittest.IsolatedAsyncioTestCase):
                           side_effect=lambda _session_id, imported: len(imported)) as append_imported:
             await agent_server.copy_fork_history(PARENT, "child-chat")
         copied = {payload["original_seq"]: payload for _kind, payload in append_imported.await_args.args[1]}
-        self.assertEqual((copied[5]["prompt"], copied[5].get("provider_history_repair")), ("", "source_proven_import"))
-        self.assertEqual((copied[8]["text"], copied[8].get("metadata_only")), ("", True))
-        self.assertEqual((copied[9]["text"], copied[9].get("metadata_only")), (UNSEEN, None))
+        self.assertEqual((copied[6]["prompt"], copied[6].get("provider_history_repair")), ("", "source_proven_import"))
+        self.assertEqual((copied[9]["text"], copied[9].get("metadata_only")), ("", True))
+        self.assertEqual((copied[10]["text"], copied[10].get("metadata_only")), (UNSEEN, None))
 
     def test_search_and_client_egress_leave_out_hidden_rows(self):
         agent_server.prepare_claude_history_metadata_repair(PARENT)
         indexed = {seq for seq, row in self.rows.items()
                    if agent_server.history_search_event_record(row, expected_session_id=PARENT)}
         # Native rows, the reply never shown and the terminal of the batch that keeps it remain findable.
-        self.assertEqual(indexed, {2, 9, 10})
+        self.assertEqual(indexed, {2, 10, 11})
         safe = {seq: agent_server.client_safe_event(row) for seq, row in self.rows.items()}
-        self.assertEqual(safe[5]["prompt"], "")
-        self.assertNotIn("_agentsdock_imported_prompt_hidden", safe[5])
-        self.assertEqual((safe[8]["text"], safe[8]["metadata_only"]), ("", True))
-        self.assertTrue(safe[4]["metadata_only"] and safe[6]["metadata_only"])
-        for seq in (7, 9, 10):
+        self.assertEqual(safe[6]["prompt"], "")
+        self.assertNotIn("_agentsdock_imported_prompt_hidden", safe[6])
+        self.assertEqual((safe[9]["text"], safe[9]["metadata_only"]), ("", True))
+        self.assertTrue(safe[5]["metadata_only"] and safe[7]["metadata_only"])
+        for seq in (8, 10, 11):
             self.assertNotIn("metadata_only", safe[seq])
+
+    def test_cold_search_index_build_prepares_claude_proof_and_omits_hidden_rows(self):
+        connection = _search_db()
+        self.addCleanup(connection.close)
+        prepared_sessions = []
+        real_prepare = agent_server.prepare_claude_history_metadata_repair
+
+        def spy_prepare(session_id: str, *args, **kwargs):
+            prepared_sessions.append(session_id)
+            return real_prepare(session_id, *args, **kwargs)
+
+        with patch.object(agent_server, "prepare_claude_history_metadata_repair", side_effect=spy_prepare):
+            sessions_count, events_count = agent_server.sync_history_search_index(
+                connection, {PARENT, PLAIN_CHAT}, {PARENT, PLAIN_CHAT},
+            )
+        self.assertEqual(sessions_count, 2)
+        self.assertEqual(events_count, 4)
+        # Only the chat with imported rows prepares its Claude proof; plain chats are untouched.
+        self.assertEqual(prepared_sessions, [PARENT])
+        self.assertNotIn(PARENT, self.repair_dirty)
+        indexed = {int(seq): text for seq, text in connection.execute(
+            "SELECT seq, text FROM history_search WHERE session_id = ?", (PARENT,),
+        ).fetchall()}
+        self.assertEqual(set(indexed), {2, 10, 11})
+        for text in indexed.values():
+            self.assertNotIn(agent_server.CHAT_MAILBOX_WAKE_PROMPT, text)
+        self.assertEqual(indexed[2], SHOWN)
+        self.assertEqual(indexed[10], UNSEEN)
+        # Re-running sync on the already-indexed DB is a no-op.
+        self.assertEqual(agent_server.sync_history_search_index(connection, {PARENT}, {PARENT}), (0, 0))
+
+    def test_dirty_search_index_rebuild_refreshes_evicted_claude_proof(self):
+        connection = _search_db()
+        self.addCleanup(connection.close)
+        stamp = self.events.stat()
+        # Simulate a stale FTS row indexed before the proof ran, after the proof cache was evicted.
+        connection.execute(
+            "INSERT INTO history_search VALUES (?,?,?,?,?,?)",
+            (agent_server.CHAT_MAILBOX_WAKE_PROMPT, PARENT, "6", 6, None, "user"),
+        )
+        connection.execute(
+            "INSERT INTO history_search_state VALUES (?,?,?,?)",
+            (PARENT, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns),
+        )
+        connection.commit()
+        self.repair_dirty.add(PARENT)
+        sessions_count, events_count = agent_server.sync_history_search_index(connection, {PARENT}, {PARENT})
+        self.assertEqual((sessions_count, events_count), (1, 3))
+        self.assertNotIn(PARENT, self.repair_dirty)
+        indexed_seqs = {int(seq) for (seq,) in connection.execute(
+            "SELECT seq FROM history_search WHERE session_id = ?", (PARENT,),
+        ).fetchall()}
+        self.assertEqual(indexed_seqs, {2, 10, 11})
 
     async def test_timeline_pages_leave_out_hidden_rows(self):
         for page_mode in (None, "semantic"):
@@ -108,7 +203,7 @@ class ImportedOwnContentReadPathTests(unittest.IsolatedAsyncioTestCase):
                 page = await agent_server.get_session(PARENT, page_mode=page_mode, prefetch=True)
                 shown = {event["seq"]: str(event.get("prompt") or event.get("text") or "")
                          for event in page["events"] if event.get("imported") and not event.get("metadata_only")}
-                self.assertEqual({seq: text for seq, text in shown.items() if text}, {9: UNSEEN})
+                self.assertEqual({seq: text for seq, text in shown.items() if text}, {10: UNSEEN})
 
     async def test_export_leaves_out_hidden_rows(self):
         body = (await agent_server.export_session(PARENT, format="markdown")).body.decode()

@@ -38805,9 +38805,10 @@ def sync_history_search_index(
     for session_id in target_session_ids & active_session_ids:
         repair_projection = session_id in HISTORY_SEARCH_REPAIR_DIRTY
         if repair_projection:
-            # Refresh an evicted proof only for a repair explicitly requested
-            # by a chat read. Ordinary global indexing never discovers logs.
+            # Refresh an evicted proof for a repair explicitly requested by a chat read.
+            # Ordinary global indexing never scans Codex log directories.
             prepare_codex_goal_history_repair(session_id)
+            prepare_claude_history_metadata_repair(session_id)
         path = events_path(session_id)
         if not path.exists():
             connection.execute("DELETE FROM history_search WHERE session_id = ?", (session_id,))
@@ -38831,6 +38832,7 @@ def sync_history_search_index(
 
         indexed_sessions += 1
         internal_run_ids = fork_internal_run_ids(session_id)
+        claude_repair_prepared = repair_projection
         pending: list[tuple[str, str, str, int, str | None, str]] = []
         committed_offset = offset
         with path.open("rb") as source:
@@ -38850,6 +38852,20 @@ def sync_history_search_index(
                     event = json.loads(raw_line.decode("utf-8", "replace"))
                     if not event_files_belong_to_session(event, session_id):
                         continue
+                    if (
+                        not claude_repair_prepared
+                        and (event.get("imported") is True or str(event.get("run_id") or "").startswith("import_"))
+                    ):
+                        # load-bearing: Claude proofs read only the exact source_path stored in this
+                        # chat's own import checkpoints (no directory discovery). Preparing once on
+                        # the first imported row aligns a cold index build with read paths without
+                        # touching chats that have no imports.
+                        prepare_claude_history_metadata_repair(session_id)
+                        claude_repair_prepared = True
+                        if offset == 0:
+                            # This pass is already indexing from byte 0 with the prepared proof;
+                            # clear the rebuild flag it just raised to avoid a duplicate pass.
+                            HISTORY_SEARCH_REPAIR_DIRTY.discard(session_id)
                     record = history_search_event_record(
                         event,
                         internal_run_ids,
