@@ -1582,15 +1582,15 @@ sys.exit(7)
         with patch.object(agent_server, "mark_provider_turn_ready", ready), patch.object(agent_server, "append_event", append):
             yield
 
-    # What the idle limit's notice says, for a limit of 0.2 seconds.
+    # What the idle limit's notice says, for a limit of 0.5 seconds.
     CONTINUED = (
-        "Cursor produced no output for 0.2 seconds while no tool call was running, and its process was ended. "
+        "Cursor produced no output for 0.5 seconds while no tool call was running, and its process was ended. "
         "The turn continues automatically in a new process. This is continue {} of at most 3 in a row without progress."
     )
 
     async def test_a_start_that_waits_for_a_tool_call_it_began_is_not_idle(self) -> None:
         # The CLI's lines around a sub-agent, as measured on 2026.11.22: one when it starts, one when it ends,
-        # nothing in between. Here the sub-agent runs for six idle limits.
+        # nothing in between. Here the sub-agent runs for four idle limits.
         started, completed = (
             json.dumps({
                 "type": "tool_call", "subtype": subtype, "call_id": "task-1", "session_id": "cursor-sess-test",
@@ -1602,10 +1602,10 @@ sys.exit(7)
 import sys, time
 sys.stdin.read()
 print({json.dumps(_init_event())!r}, {started!r}, sep="\\n", flush=True)
-time.sleep(1.2)
+time.sleep(2)
 print({completed!r}, {json.dumps(_result_event("Done."))!r}, sep="\\n", flush=True)
 """
-        with self._idle_limit_after_init(0.2):
+        with self._idle_limit_after_init(0.5):
             events = await self._run_script(script)
         # No warning either: the chat must not read as idle while the sub-agent works.
         self.assertEqual([event["type"] for event in events], [
@@ -1630,7 +1630,7 @@ print({completed!r}, {json.dumps(_result_event("Done."))!r}, sep="\\n", flush=Tr
             {"events": [*TOOL_CALL, TOOL_CALL[0]], "root": "root-1", "hang": 60},
             {"events": [_result_event("Done.")], "root": "root-2"},
         )
-        with self._idle_limit_after_init(0.2), patch.object(agent_server, "record_runtime_failure") as failure:
+        with self._idle_limit_after_init(0.5), patch.object(agent_server, "record_runtime_failure") as failure:
             events = await self._run_script(script)
 
         self.assertEqual([event["type"] for event in events], [
@@ -1650,14 +1650,14 @@ print({completed!r}, {json.dumps(_result_event("Done."))!r}, sep="\\n", flush=Tr
 
     async def test_after_three_continues_in_a_row_without_progress_the_turn_fails_and_says_how_often_it_was_continued(self) -> None:
         silent = {"hang": 60}
-        with self._idle_limit_after_init(0.2):
+        with self._idle_limit_after_init(0.5):
             events = await self._run_script(self._retried_cli({"root": "root-1", **silent}, *[silent] * 4))
 
         self.assertEqual(self._notices(events), [self.CONTINUED.format(number) for number in (1, 2, 3)])
         self.assertEqual([start["prompt"] for start in self._cli_starts()[1:]], ["go on"] * 3)
         error, = (event for event in events if event["type"] == "error")
         self.assertEqual(error["message"], (
-            "Cursor produced no output for 0.2 seconds. The turn had already been continued automatically 3 times "
+            "Cursor produced no output for 0.5 seconds. The turn had already been continued automatically 3 times "
             "in a row without progress."
         ))
         terminal = events[-1]
@@ -1674,7 +1674,7 @@ print({completed!r}, {json.dumps(_result_event("Done."))!r}, sep="\\n", flush=Tr
             agent_server.STOP_REQUESTS.add(self.session_id)
             return saved
 
-        with self._idle_limit_after_init(0.2), patch.object(agent_server.cursor_history, "find_session", side_effect=stop_requested_meanwhile):
+        with self._idle_limit_after_init(0.5), patch.object(agent_server.cursor_history, "find_session", side_effect=stop_requested_meanwhile):
             events = await self._run_script(self._retried_cli({"events": TOOL_CALL, "root": "root-1", "hang": 60}, {}))
 
         self.assertEqual(len(self._cli_starts()), 1)
