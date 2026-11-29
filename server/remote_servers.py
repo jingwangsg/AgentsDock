@@ -41,6 +41,7 @@ import websockets
 
 import gemini_gateway
 import hub_provider_auth
+import remote_deploy_drain
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
@@ -1545,6 +1546,21 @@ class RedeployRequest(BaseModel):
     force: bool = False
 
 
+def deploy_waits(health: dict[str, Any]) -> bool:
+    """Whether a deploy nobody confirmed would wait for work on the server with this health.
+
+    remote_deploy_drain.busy is the wait's own test, so the question a client asks before a deploy and the
+    wait cover the same work: running chats, and background agents, shells and queued messages without one."""
+    try:
+        return bool(remote_deploy_drain.busy(health))
+    except RuntimeError:
+        # Counts the drain cannot verify: a deploy nobody confirmed fails on them, a confirmed one does not read them.
+        return True
+    except (KeyError, TypeError):
+        # A server from before these counts were part of its health: only its running chats are known.
+        return bool(health.get("active"))
+
+
 def parse_probe(lines: list[str]) -> dict[str, Any]:
     for line in lines:
         if line.startswith(PROBE_PREFIX):
@@ -2099,15 +2115,17 @@ class RemoteServerManager:
     # -- update all -----------------------------------------------------------
 
     async def servers_with_running_chats(self, hub_running_count: int) -> list[dict[str, Any]]:
-        """Servers an update-all would interrupt: the hub and every remote it redeploys, with their running chat counts (None: unreachable).
+        """Servers an update-all would interrupt: the hub with its running chats, and every remote whose redeploy would wait.
 
+        `running` is the server's running chat count: None for a remote that cannot be reached, 0 for one
+        with no running chat but other work its deploy would wait for (see deploy_waits).
         The remotes are probed at once: a frozen remote holds its probe for HEALTH_REQUEST_TIMEOUT, and
         the client's request has its own 30 s limit."""
         running: list[dict[str, Any]] = [{"id": None, "running": hub_running_count}] if hub_running_count else []
         redeployed = list(self.servers.values())
         for server, health in zip(redeployed, await asyncio.gather(*(self.probe_health(server) for server in redeployed))):
             count = len(health.get("active") or []) if health is not None else None
-            if count != 0:
+            if count != 0 or deploy_waits(health):
                 running.append({"id": server.id, "name": server.name, "running": count})
         return running
 
@@ -2661,7 +2679,7 @@ def register_remote_server_routes(
 
     @app.post(f"{ADMIN_PATH}/update-all")
     async def remote_servers_update_all(request: Request, body: UpdateAllRequest) -> JSONResponse:
-        """Redeploy every remote, update the CLIs everywhere, restart the hub. Without force, servers with running chats stop it."""
+        """Redeploy every remote, update the CLIs everywhere, restart the hub. Without force, the servers it would interrupt stop it."""
         authorize_admin(request)
         if not body.force:
             running = await manager.servers_with_running_chats(hub_running_chat_count())
@@ -2700,7 +2718,10 @@ def register_remote_server_routes(
         server = manager.get(remote_id)
         if server is None:
             raise HTTPException(status_code=404, detail="Unknown remote server.")
-        return {"server": public_view(server, manager.tunnel_status(remote_id)), "tunnel": manager.tunnel_status(remote_id), "health": await manager.probe_health(server)}
+        health = await manager.probe_health(server)
+        # deploy_waits: what a client asks the user about before a Redeploy (None: the server did not answer).
+        return {"server": public_view(server, manager.tunnel_status(remote_id)), "tunnel": manager.tunnel_status(remote_id), "health": health,
+                "deploy_waits": deploy_waits(health) if health is not None else None}
 
     @app.delete(f"{ADMIN_PATH}/{{remote_id}}", status_code=204)
     async def remote_servers_remove(request: Request, remote_id: str) -> Response:

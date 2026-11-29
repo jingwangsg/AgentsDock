@@ -2439,6 +2439,70 @@ time.sleep(30)
 
         asyncio.run(main())
 
+    def test_the_question_before_a_deploy_covers_the_work_the_deploy_would_wait_for(self) -> None:
+        hooks = hub_hooks()
+
+        def health(active=(), stop_fences=0, **counts) -> dict:
+            # As /api/health reports a server's work: remote_deploy_drain.busy reads these counts.
+            snapshot = dict.fromkeys(("active_count", "provider_background_count", "restart_blocking_queued_count",
+                                      "server_maintenance_count", "mutation_count", "deleting_session_count"), 0)
+            snapshot.update({"codex_goals_reconfiguring": False, "active_count": len(active), **counts})
+            return {"active": list(active), "claude_stop_fence_count": stop_fences,
+                    "capabilities": {"server_restart": {"blocker_snapshot": snapshot}}}
+
+        async def main() -> None:
+            manager, remote, _dead, hub_port, close = await hub_with_fake(self.tmp_path, hooks=hooks)
+            # The remote's server has work the whole time: its bootstrap waits unless the deploy was confirmed.
+            calls = self.fake_host(existing_port=7850, busy=True)
+            manager.servers = {remote.id: remote}
+            answers: list[dict | None] = []
+            try:
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{hub_port}") as client:
+                    with mock.patch.object(manager, "probe_health", mock.AsyncMock(side_effect=lambda server: answers[0])):
+                        async def asked() -> tuple[list, bool | None]:
+                            """What the two questions answer: update-all's list, and one server's Redeploy."""
+                            status = (await client.get(f"/api/admin/remote-servers/{remote.id}/status")).json()
+                            assert status["health"] == answers[0]
+                            return await manager.servers_with_running_chats(0), status["deploy_waits"]
+
+                        listed = lambda count: [{"id": remote.id, "name": remote.name, "running": count}]
+                        # No running chat, one background agent or shell: the deploy would wait, so both ask.
+                        answers[:] = [health(provider_background_count=1)]
+                        assert await asked() == (listed(0), True)
+                        # The same for the other work the deploy waits for.
+                        for work in ({"restart_blocking_queued_count": 1}, {"stop_fences": 1}, {"codex_goals_reconfiguring": True}):
+                            answers[:] = [health(**work)]
+                            assert await asked() == (listed(0), True), work
+                        answers[:] = [health(active=["c1", "c2"], provider_background_count=3)]
+                        assert await asked() == (listed(2), True)
+                        # Counts the deploy cannot verify would fail it unless it is confirmed.
+                        answers[:] = [health(mutation_count=-1)]
+                        assert await asked() == (listed(0), True)
+                        # An idle server is not asked about; one that does not answer is, as unknown.
+                        answers[:] = [health()]
+                        assert await asked() == ([], False)
+                        answers[:] = [None]
+                        assert await asked() == (listed(None), None)
+                        # A server from before the counts: its running chats are all that is known.
+                        answers[:] = [{"active": ["c1"]}]
+                        assert await asked() == (listed(1), True)
+                        answers[:] = [{"active": []}]
+                        assert await asked() == ([], False)
+
+                        # Update & redeploy all stops at the background work, and once confirmed cuts over.
+                        answers[:] = [health(provider_background_count=1)]
+                        blocked = await client.post("/api/admin/remote-servers/update-all", json={})
+                        assert blocked.status_code == 200 and blocked.json() == {"running": listed(0)} and not manager.jobs
+                        started = await client.post("/api/admin/remote-servers/update-all", json={"force": True})
+                        assert started.status_code == 202, started.text
+                        job = manager.jobs[started.json()["job_id"]]
+                        await asyncio.wait_for(job.task, 30)
+                    assert json.loads(calls.read_text().splitlines()[-1])["force"] and job.error is None and job.restarting, job.log
+            finally:
+                await close()
+
+        asyncio.run(main())
+
     def test_the_hub_restart_route_asks_launchd_and_reports_why_it_cannot(self) -> None:
         hooks = hub_hooks()
 
