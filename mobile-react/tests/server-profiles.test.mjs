@@ -127,4 +127,6 @@ test('Update & redeploy all runs on the hub from any server, asks first when cha
   assert.match(client, /startHubUpdateAll\(force: boolean\)[\s\S]*?this\.request\('\/api\/admin\/remote-servers\/update-all', \{ method: 'POST', body: JSON\.stringify\(\{ force \}\) \}/)
   // Only a new instance id proves the hub restarted; the stopping process may still answer.
   assert.match(store, /if \(!job \|\| job\.restarting\) \{[\s\S]*?if \(current !== null && current !== before\) break/)
+  // A job the hub already runs when the sheet opens is followed, so the button does not look idle meanwhile.
+  assert.match(appShell, /onFollowRunningJob=\{followRunningHubJob\}/)
 })

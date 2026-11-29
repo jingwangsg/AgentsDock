@@ -2796,19 +2796,37 @@ describe('AgentServerClient live stream', () => {
     expect(calls[0].headers['x-agentsdock-token']).toBe('chat-secret')
   })
 
-  it('starts a remote redeploy through the hub admin route', async () => {
-    const calls: Array<{ method: string; url: string }> = []
+  it('starts a remote redeploy through the hub admin route, with whether the user confirmed that its chats stop', async () => {
+    const calls: Array<{ method: string; url: string; body: string }> = []
     await withLocalHTTPServer(async (request, response) => {
-      calls.push({ method: request.method ?? '', url: request.url ?? '' })
+      calls.push({ method: request.method ?? '', url: request.url ?? '', body: await incomingBody(request) })
       response.statusCode = 202
       response.setHeader('Content-Type', 'application/json')
       response.end(JSON.stringify({ job_id: 'job-2' }))
     }, async baseURL => {
       const client = new AgentServerClient(baseURL, 'chat-secret')
-      await expect(client.startRemoteRedeploy('abc123def456')).resolves.toEqual({ job_id: 'job-2' })
+      await expect(client.startRemoteRedeploy('abc123def456', true)).resolves.toEqual({ job_id: 'job-2' })
+      await expect(client.startRemoteRedeploy('abc123def456', false)).resolves.toEqual({ job_id: 'job-2' })
     })
 
-    expect(calls).toEqual([{ method: 'POST', url: '/api/admin/remote-servers/abc123def456/redeploy' }])
+    expect(calls).toEqual([
+      { method: 'POST', url: '/api/admin/remote-servers/abc123def456/redeploy', body: '{"force":true}' },
+      { method: 'POST', url: '/api/admin/remote-servers/abc123def456/redeploy', body: '{"force":false}' }
+    ])
+  })
+
+  it('asks the hub what a redeploy of one of its remotes would wait for', async () => {
+    const calls: Array<{ method: string; url: string }> = []
+    await withLocalHTTPServer(async (request, response) => {
+      calls.push({ method: request.method ?? '', url: request.url ?? '' })
+      response.setHeader('Content-Type', 'application/json')
+      response.end(JSON.stringify({ server: {}, tunnel: {}, health: { ok: true, active: [] }, deploy_waits: true }))
+    }, async baseURL => {
+      const client = new AgentServerClient(baseURL, 'chat-secret')
+      await expect(client.remoteServerStatus('abc123def456')).resolves.toMatchObject({ health: { active: [] }, deploy_waits: true })
+    })
+
+    expect(calls).toEqual([{ method: 'GET', url: '/api/admin/remote-servers/abc123def456/status' }])
   })
 
   it('moves a remote through the hub admin route with the snake_case body', async () => {

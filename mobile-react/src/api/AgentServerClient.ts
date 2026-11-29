@@ -397,7 +397,8 @@ export class AgentServerClient {
   // active server can deploy and proxy other AgentsServer installs it
   // reaches by SSH. Never returns a remote's own token; the client keeps
   // using the hub's own token for the `/api/remote/{id}` profile it saves.
-  remoteServers(): Promise<{ servers: RemoteServer[] }> {
+  /** `running_job_id`: the deploy or update-all job the hub runs now; a hub from before the field sends none. */
+  remoteServers(): Promise<{ servers: RemoteServer[]; running_job_id?: string | null }> {
     return this.request('/api/admin/remote-servers', {}, 30_000, false, 'native-control')
   }
   startRemoteDeploy(input: { ssh_host: string; install_dir?: string; name?: string; password?: string }): Promise<{ job_id: string }> {
@@ -440,8 +441,16 @@ export class AgentServerClient {
       method: 'PATCH', body: JSON.stringify({ name }),
     }, 30_000, false, 'native-control')
   }
-  startRemoteRedeploy(remoteId: string): Promise<{ job_id: string }> {
-    return this.request(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST' }, 30_000, false, 'native-control')
+  /**
+   * One remote as the hub sees it: its health (null: it did not answer the hub) and `deploy_waits`, whether a deploy
+   * nobody confirmed would wait for work there. A hub from before the field sends none.
+   */
+  remoteServerStatus(remoteId: string): Promise<{ health: Health | null; deploy_waits?: boolean | null }> {
+    return this.request(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/status`, {}, 30_000, false, 'native-control')
+  }
+  /** `force`: the user confirmed that the remote's running work stops. Without it the hub's deploy waits for that work. */
+  startRemoteRedeploy(remoteId: string, force: boolean): Promise<{ job_id: string }> {
+    return this.request(`/api/admin/remote-servers/${encodeURIComponent(remoteId)}/redeploy`, { method: 'POST', body: JSON.stringify({ force }) }, 30_000, false, 'native-control')
   }
   /** Update & redeploy all on the hub; without force, the servers with running chats come back instead of a job. */
   startHubUpdateAll(force: boolean): Promise<{ job_id: string } | { running: ServerRunningChats[] }> {

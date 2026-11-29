@@ -180,6 +180,12 @@ let pendingJobsRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let quickCreateSessionInFlight: { scope: ConnectionScope; promise: Promise<boolean> } | null = null
 /** The hub job `deployHubRemoteServer` or `moveHubRemote` is currently polling, if any; lets cancelHubDeploy reach both the poll loop and the server-side job. */
 let hubDeployInFlight: { client: AgentServerClient; jobId: string; cancelled: boolean } | null = null
+/** The one poll loop of `followRunningHubJob`, however often the Servers sheet opens while the hub's job runs. */
+let hubJobFollow: {
+  listeners: Set<(entry: RemoteServerDeployLogEntry) => void>
+  log: RemoteServerDeployLogEntry[]
+  result: Promise<{ failures: string | null; restarted: boolean } | null>
+} | null = null
 /** The `server_instance_id` whose catalog `runtime` holds; a profile switch clears `runtime` itself. */
 let runtimeServerInstance: string | undefined
 
@@ -857,8 +863,9 @@ interface AppState {
   ): Promise<{ id: string; cliFailures?: string[] }>
   cancelHubDeploy(): Promise<void>
   /**
-   * Server list "Redeploy", whichever server is active. The restart stops the remote's running chats, so
-   * without `force` it only reports them: a count, or null when the remote could not be checked.
+   * Server list "Redeploy", whichever server is active. The restart stops the remote's running chats and
+   * background work, so without `force` it stops at a remote with any and reports its running chats: a count
+   * (0: background work only), or null when the remote could not be checked.
    */
   redeployHubRemote(profileId: string, force: boolean, onProgress: (entry: RemoteServerDeployLogEntry) => void): Promise<{ redeployed: boolean; running: number | null; cliFailures?: string[] }>
   /**
@@ -884,6 +891,13 @@ interface AppState {
    * checked); otherwise it resolves once the hub is back, with the steps that failed.
    */
   updateAndRedeployAll(force: boolean, onProgress: (entry: RemoteServerDeployLogEntry) => void): Promise<{ running: Array<ServerRunningChats & { name: string }>; failures: string | null }>
+  /**
+   * The Servers sheet opening: follows the deploy or Update & redeploy all the hub already runs (started on
+   * another device, or by this app before the sheet closed or the app restarted) to its end, as
+   * `updateAndRedeployAll` follows its own. Resolves to null when the hub runs none or cannot be asked;
+   * `restarted`: the job ended with the hub's restart.
+   */
+  followRunningHubJob(onProgress: (entry: RemoteServerDeployLogEntry) => void): Promise<{ failures: string | null; restarted: boolean } | null>
   /** Server list "Update CLI" on any saved server; resolves with the CLI's last output line. */
   updateServerCli(profileId: string, backend: Backend): Promise<string>
   updateServerProfile(profileId: string, patch: UpdateServerProfileInput): Promise<void>
@@ -1234,17 +1248,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     const remote = profile ? /^(.*)\/api\/remote\/([A-Za-z0-9_-]{1,128})$/.exec(normalizeServerURL(profile.serverURL)) : null
     const hubProfile = remote ? get().profiles.find(value => normalizeServerURL(value.serverURL) === remote[1]) : undefined
     if (!profile || !remote || !hubProfile) throw new Error('Only servers the hub deployed can be redeployed.')
-    if (!force) {
-      const probe = new AgentServerClient(normalizeServerURL(profile.serverURL), await loadProfileToken(profile.id, profile.credentialVersion))
-      // Unreachable (for example the hub's tunnel is down) says nothing about the chats running there.
-      const running = await probe.health().then(health => health.active?.length ?? 0, () => null).finally(() => probe.dispose())
-      if (running !== 0) return { redeployed: false, running }
-    }
     // The hub profile's own token: a changed hub token is not copied into existing remote profiles.
     const hub = new AgentServerClient(remote[1], await loadProfileToken(hubProfile.id, hubProfile.credentialVersion))
     let cliFailures: string[] | undefined
     try {
-      const job = await followHubJob(hub, (await hub.startRemoteRedeploy(remote[2])).job_id, onProgress)
+      if (!force) {
+        // The hub reports what the redeploy would stop. Unreachable (for example its tunnel is down) says nothing
+        // about the work there. `deploy_waits` is the test the hub's deploy waits by, so it also counts background
+        // agents, shells and queued messages without a running chat; a hub from before the field knows only the chats.
+        const status = await hub.remoteServerStatus(remote[2]).catch(() => null)
+        const running = status?.health ? status.health.active?.length ?? 0 : null
+        if (running !== 0 || status?.deploy_waits === true) return { redeployed: false, running }
+      }
+      // `force` is the user's answer to that question: the hub's deploy then does not wait for the work.
+      const job = await followHubJob(hub, (await hub.startRemoteRedeploy(remote[2], force)).job_id, onProgress)
       if (job.error) throw new Error(job.error)
       cliFailures = job.cli_failures
     } finally {
@@ -1330,35 +1347,47 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (hubDeployInFlight) throw new Error('A remote server deployment is already running.')
     const client = new AgentServerClient(normalizeServerURL(hub.serverURL), await loadProfileToken(hub.id, hub.credentialVersion))
     try {
-      const instanceId = () => client.health().then(health => health.server_instance_id ?? null, () => null)
-      const before = await instanceId()
+      const before = await hubInstanceId(client)
       const started = await client.startHubUpdateAll(force)
       if ('running' in started) return { running: started.running.map(server => ({ ...server, name: server.name ?? hub.name })), failures: null }
-      let lastPhase = ''
-      let job: RemoteServerDeployJob | null = null
-      try {
-        job = await followHubJob(client, started.job_id, entry => { lastPhase = entry.phase; onProgress(entry) })
-      } catch (error) {
-        // The hub kickstarts itself a few seconds after its job finishes; on a slow link the poll that would
-        // have read the finished job can arrive after the stop. The restart line was already seen, so wait.
-        if (lastPhase !== 'restart') throw error
-      }
-      if (!job || job.restarting) {
-        // Only a new instance id proves the restart: the stopping process may still answer. Two minutes: the
-        // same wait the hub allows a redeployed remote to come back.
-        const deadline = Date.now() + 120_000
-        for (;;) {
-          const current = await instanceId()
-          if (current !== null && current !== before) break
-          if (Date.now() > deadline) throw new Error('The hub did not come back within 2 minutes of its restart.')
-          await new Promise(resolve => setTimeout(resolve, 1_500))
-        }
-      }
+      const { failures } = await followHubJobThroughRestart(client, started.job_id, before, onProgress)
       void get().probeInactiveProfiles()
-      return { running: [], failures: job?.error ?? null }
+      return { running: [], failures }
     } finally {
       client.dispose()
     }
+  },
+
+  async followRunningHubJob(onProgress) {
+    const joined = hubJobFollow
+    if (joined) {
+      // The sheet opened again while the job runs: no second poll loop (each answer carries the whole log); this
+      // caller starts from the lines the loop has read.
+      for (const entry of joined.log) onProgress(entry)
+      joined.listeners.add(onProgress)
+      return joined.result
+    }
+    const follow: NonNullable<typeof hubJobFollow> = { listeners: new Set([onProgress]), log: [], result: Promise.resolve(null) }
+    // Set before the first await, so a second caller in the same tick joins.
+    hubJobFollow = follow
+    follow.result = (async () => {
+      const hub = hubProfile(get())
+      if (!hub) return null
+      const client = new AgentServerClient(normalizeServerURL(hub.serverURL), await loadProfileToken(hub.id, hub.credentialVersion))
+      try {
+        const jobId = await client.remoteServers().then(list => list.running_job_id, () => null)
+        if (!jobId) return null
+        const result = await followHubJobThroughRestart(client, jobId, await hubInstanceId(client), entry => {
+          follow.log.push(entry)
+          for (const listener of follow.listeners) listener(entry)
+        })
+        void get().probeInactiveProfiles()
+        return result
+      } finally {
+        client.dispose()
+      }
+    })().finally(() => { if (hubJobFollow === follow) hubJobFollow = null })
+    return follow.result
   },
 
   async updateServerCli(profileId, backend) {
@@ -4668,6 +4697,45 @@ async function followHubJob(
     if (job.done) return job
     await new Promise(resolve => setTimeout(resolve, 1_500))
   }
+}
+
+/** The hub process answering now; null while it does not answer (stopped for a restart). */
+function hubInstanceId(client: AgentServerClient): Promise<string | null> {
+  return client.health().then(health => health.server_instance_id ?? null, () => null)
+}
+
+/**
+ * Follows a hub job to its end, and one that ends with the hub's restart (Update & redeploy all) until the hub
+ * answers as a new instance. `before`: the hub's instance id while the job ran.
+ */
+async function followHubJobThroughRestart(
+  client: AgentServerClient,
+  jobId: string,
+  before: string | null,
+  onProgress: (entry: RemoteServerDeployLogEntry) => void,
+): Promise<{ failures: string | null; restarted: boolean }> {
+  let lastPhase = ''
+  let job: RemoteServerDeployJob | null = null
+  try {
+    job = await followHubJob(client, jobId, entry => { lastPhase = entry.phase; onProgress(entry) })
+  } catch (error) {
+    // The hub kickstarts itself a few seconds after its job finishes; on a slow link the poll that would
+    // have read the finished job can arrive after the stop. The restart line was already seen, so wait.
+    if (lastPhase !== 'restart') throw error
+  }
+  if (!job || job.restarting) {
+    // Only a new instance id proves the restart: the stopping process may still answer. Two minutes: the
+    // same wait the hub allows a redeployed remote to come back.
+    const deadline = Date.now() + 120_000
+    for (;;) {
+      const current = await hubInstanceId(client)
+      if (current !== null && current !== before) break
+      if (Date.now() > deadline) throw new Error('The hub did not come back within 2 minutes of its restart.')
+      await new Promise(resolve => setTimeout(resolve, 1_500))
+    }
+    return { failures: job?.error ?? null, restarted: true }
+  }
+  return { failures: job.error, restarted: false }
 }
 
 async function probeServerHealth(serverURL: string, token: string): Promise<Health> {

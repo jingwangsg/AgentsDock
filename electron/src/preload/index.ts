@@ -199,7 +199,8 @@ const api: AgentsDockAPI = {
     rename: (profileId, name) => ipcRenderer.invoke('remote-servers:rename', profileId, name),
     move: (profileId, input) => ipcRenderer.invoke('remote-servers:move', profileId, input),
     redeploy: (profileId, force) => ipcRenderer.invoke('remote-servers:redeploy', profileId, force),
-    updateAll: force => ipcRenderer.invoke('remote-servers:update-all', force)
+    updateAll: force => ipcRenderer.invoke('remote-servers:update-all', force),
+    followRunningJob: () => ipcRenderer.invoke('remote-servers:follow-running-job')
   },
   hub: {
     adoptLocalToken: pastedToken => ipcRenderer.invoke('hub:adopt-local-token', pastedToken),
