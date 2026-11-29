@@ -4838,6 +4838,13 @@ describe('timeline pin state', () => {
       view.rerender(<>{row(turn2)}{row(turn3)}</>)
       expect(screen.getByRole('button', { name: '1 subagent · 1 completed' })).toHaveAttribute('aria-expanded', 'true')
       expect(view.container.querySelector('.subagent-row.completed.focused')).not.toBeNull()
+
+      // Simulating a Virtuoso transient unmount + remount while smooth scroll re-measures tall items
+      // still re-opens and highlights Turn 3 within the settle grace window.
+      view.rerender(<>{row(turn2)}</>)
+      view.rerender(<>{row(turn2)}{row(turn3)}</>)
+      expect(screen.getByRole('button', { name: '1 subagent · 1 completed' })).toHaveAttribute('aria-expanded', 'true')
+      expect(view.container.querySelector('.subagent-row.completed.focused')).not.toBeNull()
     })
   })
 })

@@ -828,13 +828,18 @@ function RunActivityHeader({ sessionId, item, events, open, detailsId, onToggle,
 const SUBAGENT_SUMMARY_ORDER: SubagentStatus[] = ['running', 'completed', 'failed', 'stopped', 'killed', 'tracking_lost']
 
 interface PendingSubagentFocus {
+  id: number
   sessionId: string
   key: string
   expiresAt: number
 }
 
-// load-bearing: Virtuoso unmounts off-screen turns; keep the pending jump target
-// until the target SubagentRows mounts after Timeline.scrollToIndex brings it in.
+// load-bearing: Virtuoso unmounts off-screen turns and can transiently recycle
+// a newly mounted turn while smooth scroll re-measures tall intervening items;
+// keep the pending jump target briefly after first consumption so a remounted
+// target SubagentRows still opens and highlights without re-triggering on the
+// same mounted instance.
+let pendingSubagentFocusSeq = 0
 let pendingSubagentFocus: PendingSubagentFocus | null = null
 
 function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; agents: SubagentActivity[]; now: number; runLive: boolean }) {
@@ -845,6 +850,7 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
   const agentsRef = useRef(agents)
   agentsRef.current = agents
   const highlightTimerRef = useRef<number | undefined>(undefined)
+  const consumedFocusIdRef = useRef<number>(0)
   // A finished child stays listed while its turn continues, as in the CLI;
   // only the turn's own end folds the list into the summary line.
   useEffect(() => {
@@ -852,9 +858,14 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
     else if (!runLive) setOpen(false)
   }, [anyActive, runLive])
   useEffect(() => () => window.clearTimeout(highlightTimerRef.current), [])
-  const activateFocus = useCallback((targetKey: string, scrolledByTimeline: boolean) => {
+  const activateFocus = useCallback((targetKey: string, scrolledByTimeline: boolean, pendingId?: number) => {
     if (pendingSubagentFocus?.key === targetKey && pendingSubagentFocus.sessionId === sessionId) {
-      pendingSubagentFocus = null
+      const id = pendingId ?? pendingSubagentFocus.id
+      consumedFocusIdRef.current = id
+      pendingSubagentFocus.expiresAt = Math.min(pendingSubagentFocus.expiresAt, Date.now() + 500)
+      window.setTimeout(() => {
+        if (pendingSubagentFocus?.id === id) pendingSubagentFocus = null
+      }, 500)
     }
     setOpen(true)
     setFocusState(current => ({ key: targetKey, nonce: (current?.nonce ?? 0) + 1, scrolledByTimeline }))
@@ -878,11 +889,11 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
   }, [focusState, open])
   useEffect(() => {
     const onFocus = (raw: globalThis.Event) => {
-      const detail = (raw as CustomEvent<{ sessionId?: string; key?: string; scrolledByTimeline?: boolean }>).detail
+      const detail = (raw as CustomEvent<{ sessionId?: string; key?: string; scrolledByTimeline?: boolean; focusId?: number }>).detail
       if (!detail?.key) return
       if (detail.sessionId && detail.sessionId !== sessionId) return
       if (!agentsRef.current.some(agent => agent.key === detail.key)) return
-      activateFocus(detail.key, Boolean(detail.scrolledByTimeline))
+      activateFocus(detail.key, Boolean(detail.scrolledByTimeline), detail.focusId)
     }
     window.addEventListener('agentsdock:focus-subagent', onFocus)
     return () => window.removeEventListener('agentsdock:focus-subagent', onFocus)
@@ -894,8 +905,9 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
       pendingSubagentFocus = null
       return
     }
+    if (consumedFocusIdRef.current === pending.id) return
     if (agents.some(agent => agent.key === pending.key)) {
-      activateFocus(pending.key, true)
+      activateFocus(pending.key, true, pending.id)
     }
   }, [activateFocus, agents, sessionId])
   const counts = new Map<SubagentStatus, number>()
@@ -921,8 +933,9 @@ function SubagentRows({ sessionId, agents, now, runLive }: { sessionId: string; 
 const SUBAGENT_LOG_PREVIEW_LINES = 20
 
 function focusSubagentRow(detail: { sessionId: string; key: string; runId?: string; seq?: number }): void {
-  pendingSubagentFocus = { sessionId: detail.sessionId, key: detail.key, expiresAt: Date.now() + 4000 }
-  window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail: { ...detail, scrolledByTimeline: false } }))
+  const focusId = ++pendingSubagentFocusSeq
+  pendingSubagentFocus = { id: focusId, sessionId: detail.sessionId, key: detail.key, expiresAt: Date.now() + 4000 }
+  window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail: { ...detail, focusId, scrolledByTimeline: false } }))
 }
 
 function SubagentRow({ sessionId, agent, now, focused = false }: { sessionId: string; agent: SubagentActivity; now: number; focused?: boolean }) {
