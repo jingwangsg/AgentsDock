@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import subprocess
@@ -54,6 +55,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 def stop(*args):
     (state / ("interrupted" if (state / "busy").exists() else "stopped")).touch()
+    if (state / "slow-stop").exists():
+        time.sleep(float((state / "slow-stop").read_text()))
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -126,6 +129,31 @@ class RemoteDeployDrainTests(unittest.TestCase):
         _, stderr = child.communicate(timeout=25)
         self.assertEqual(child.returncode, 0, stderr)
         self.assertTrue((self.state / "stopped").is_file())
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_the_wait_for_the_stopping_server_covers_its_graceful_shutdown_budget(self):
+        # A confirmed deploy signals a server with running turns and open streams, which may use all of its own
+        # budget to stop: uvicorn's window, every bounded lifespan phase, and the margin of its restart watchdog.
+        source = (ROOT / "agent_server.py").read_text()
+        uvicorn, phases, phase = (float(re.search(rf"^{name} = ([0-9.]+)$", source, re.MULTILINE).group(1)) for name in (
+            "DEFAULT_UVICORN_GRACEFUL_SHUTDOWN_SECONDS", "SERVER_SHUTDOWN_PHASE_COUNT", "SERVER_SHUTDOWN_PHASE_TIMEOUT_SECONDS"))
+        self.assertGreaterEqual(remote_deploy_drain.STOP_WAIT_SECONDS, uvicorn + phases * phase + 5)
+
+    def test_a_server_that_outlasts_the_stop_wait_fails_the_deploy_and_still_stops(self):
+        # The server needs 3 s to exit after the signal.
+        (self.state / "slow-stop").write_text("3")
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 1), self.assertRaises(RuntimeError) as failed:
+            remote_deploy_drain.stop_when_idle(int(self.port), self.state, "test-token", int(self.port))
+        self.assertIn("has not stopped", str(failed.exception))
+        # The signal is not taken back: the process exits by itself, and the fence is gone.
+        self.assertEqual(self.server.wait(timeout=10), 0)
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_a_server_that_stops_within_the_wait_lets_the_deploy_go_on(self):
+        (self.state / "slow-stop").write_text("2")
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 8):
+            remote_deploy_drain.stop_when_idle(int(self.port), self.state, "test-token", int(self.port))
+        self.assertEqual(self.server.wait(timeout=10), 0)
         self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
 
     def test_work_that_does_not_finish_ends_an_unconfirmed_deploy(self):

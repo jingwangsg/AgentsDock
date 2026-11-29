@@ -19,6 +19,14 @@ from server_instances import exclusive_lock
 # How long a deploy nobody confirmed waits for running work. A goal or a background task can run for hours:
 # without a limit it holds the deploy, and in Update & redeploy all every later server and the hub restart.
 IDLE_WAIT_SECONDS = 600
+# How long the signaled server may take to exit. A confirmed deploy signals a server with running turns and open
+# streams, which may use its whole graceful shutdown budget in agent_server.py: uvicorn's window, every bounded
+# lifespan phase and the margin of its restart watchdog, DEFAULT_UVICORN_GRACEFUL_SHUTDOWN_SECONDS (20) +
+# SERVER_SHUTDOWN_PHASE_COUNT (20) * SERVER_SHUTDOWN_PHASE_TIMEOUT_SECONDS (5) + 5 = 125 s. A signal from outside
+# does not arm that watchdog, so a server may also take longer. Past this wait the deploy fails before the
+# source is replaced or start.sh runs, while the signaled process goes on exiting; the hub's tunnel then starts
+# the previous source at the next request that finds no listener (remote_servers.Tunnel._schedule_revive).
+STOP_WAIT_SECONDS = 130
 
 
 def state_locked(lock_path):
@@ -162,7 +170,7 @@ def stop_when_idle(port, state, token, new_port, force=False):
                                 os.kill(pid, signal.SIGTERM)
                             else:
                                 signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-                        for _ in range(90):
+                        for _ in range(STOP_WAIT_SECONDS):
                             if not state_locked(state_lock):
                                 return
                             time.sleep(1)
