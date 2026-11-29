@@ -30,7 +30,7 @@ export function RunActivityBar({ sessionId }: { sessionId: string }) {
       if (events[index].type === 'turn_started') runId = events[index].run_id?.trim() || null
     }
     if (!runId) return []
-    const owner = backend === 'claude' || backend === 'codex' ? backend : undefined
+    const owner = backend === 'claude' || backend === 'codex' || backend === 'cursor' ? backend : undefined
     return subagentsFromEvents([...events, ...Object.values(subagentStates)], owner)
       // This turn's children, plus an earlier turn's child still running: a Claude background
       // agent or a Codex collaborator outlives the turn that spawned it, and a Stop.

@@ -1617,6 +1617,43 @@ The subagents endpoint folds Claude local-agent lifecycle records into bounded
 `subagent_state` snapshots without returning provider prompts, raw events,
 tool-result output, commands, or output-file paths.
 
+For a Cursor chat the same endpoint returns one `subagent_state` record
+(`backend: "cursor"`) per `task` tool call of the chat's Cursor runs. The Cursor
+CLI (verified with 2026.11.22) runs every sub-agent inside the turn's own
+process, and its `stream-json` output names a sub-agent only when its `task`
+call starts and when it returns. The record's name, start, state and end
+therefore come from the chat's `tool_started`, `tool_finished` and turn-end
+events: `running`, then `completed`, `failed` (a non-zero exit code),
+or `stopped` (the call was open when the turn was stopped). A call started
+with `run_in_background` returns at once; its sub-agent stays `running` until
+its transcript or its turn ends, because the CLI keeps the turn open for it.
+No sub-agent outlives its turn.
+
+What a sub-agent does between start and end is read from the CLI's local
+store, in the working directory the run's `process_started` event recorded:
+the store whose metadata names the `task` call (or the resumed agent id) gives
+the sub-agent's id (`subagent_provider_ref`), its type (`subagent_kind`) and
+its plaintext transcript under `agent-transcripts/<session>/subagents/`. The
+CLI appends a transcript row for a step once the step's tool calls have
+returned, so the latest entry is the last finished step, not a tool that is
+still running. Each tool call becomes one `subagent_log` entry: the tool's
+name with its description, search pattern or path (relative to the working
+directory); the last message without a tool call becomes `subagent_summary`.
+Prompts, commands, tool output and the sub-agent's other text are not
+returned. Rows carry no time, so an entry has the transcript's modification
+time at the read that found it. A record's `seq` is the seq of the chat event
+that last changed it; steps read from the transcript change `subagent_activity`
+and `subagent_log` at an unchanged `seq`. Without a readable store (another
+home directory, a removed store) the record keeps its name, state and times.
+A record is created at the first `tool_started` of a call; a repeated one (the
+CLI repeats a call's start after a reconnect, and a retried turn records it
+again) leaves the record as it is. The transcript of a sub-agent that has
+ended is read until one read that began after its end reached the end of the
+file, so a store the CLI wrote late, or a read that failed, is picked up by
+the next request. The fold is cached per chat, lists a working directory's
+stores once per request, and re-reads only appended events and transcript
+rows, one row at a time; no event is written.
+
 ### Synchronized side conversations
 
 Native authenticated clients with the `side_questions.sync` capability use

@@ -13,6 +13,10 @@ blobs, and only of that chat's own session: ``prompt_roots`` reads its root
 blobs and the messages the latest root lists, to place a turn whose root was
 not recorded. ``latest_root_blob_id`` reads the store's metadata only, and
 ``has_blob`` looks up one blob id.
+
+A chat's subagent snapshot (verified with 2026.11.22) reads the metadata of the
+stores beside the chat's own and the plaintext JSONL transcript of each of its
+sub-agents: ``subagent_transcripts`` finds them.
 """
 from __future__ import annotations
 
@@ -124,12 +128,60 @@ def store_metadata(database: Path, root: Path) -> dict | None:
         if not isinstance(value, dict):
             return None
         # Do not return encryption keys, root blobs, or unrelated metadata.
+        subagent = value.get("subagentInfo")
         return {
             "id": value.get("agentId"), "title": value.get("name"),
-            "is_subagent": value.get("subagentInfo") is not None,
+            "is_subagent": subagent is not None,
+            # A sub-agent's type, the `task` tool call that started it, and the session whose transcript
+            # directory holds its transcript.
+            **({
+                "type_name": subagent.get("typeName"), "tool_call_id": subagent.get("toolCallId"),
+                "root_parent_id": subagent.get("rootParentAgentId"),
+            } if isinstance(subagent, dict) else {}),
         }
     except (OSError, ValueError, RecursionError, sqlite3.Error):
         return None
+
+
+def subagent_transcripts(cwd: str, seen: dict[str, dict]) -> dict[str, tuple[dict, Path]]:
+    """The sub-agents of the sessions in ``cwd`` (verified with 2026.11.22): each one's store metadata and
+    transcript, under the id of the `task` tool call that started it and under its own id (a `task` call that
+    resumes a sub-agent names it). The CLI creates a sub-agent's store within a second of the call.
+
+    The CLI appends one row to the transcript for each step of the sub-agent once the step's tool calls have
+    returned, so it can be read while the sub-agent runs. ``seen`` keeps what was read of each store between
+    calls: its metadata is written once, and a caller that polls then opens only the stores created since its
+    last call.
+    """
+    root = config_root(cwd)
+    bucket = root / "chats" / hashlib.md5(cwd.encode(), usedforsecurity=False).hexdigest()
+    try:
+        with os.scandir(bucket) as entries:
+            names = [entry.name for entry in entries if IDENTIFIER.fullmatch(entry.name)]
+    except OSError:
+        return {}
+    found: dict[str, tuple[dict, Path]] = {}
+    for name in names:
+        key = f"{bucket}/{name}"
+        if key not in seen:
+            metadata = store_metadata(bucket / name / "store.db", root)
+            if metadata is None:
+                # Not written yet, or not a store: read again at the next call.
+                continue
+            parent = metadata.get("root_parent_id")
+            data = data_root(cwd)
+            transcript = (
+                data / "projects" / project_slug(cwd) / "agent-transcripts" / parent / "subagents" / f"{name}.jsonl"
+                if metadata["id"] == name and isinstance(parent, str) and IDENTIFIER.fullmatch(parent) else None
+            )
+            seen[key] = {**metadata, "transcript": transcript if transcript is not None and safe_path(transcript, data) else None}
+        metadata = seen[key]
+        if metadata["transcript"] is not None:
+            found[name] = (metadata, metadata["transcript"])
+            # A store of a CLI whose metadata names no call is still found by its id.
+            if isinstance(call_id := metadata.get("tool_call_id"), str) and call_id:
+                found[call_id] = found[name]
+    return found
 
 
 @dataclass(frozen=True)
