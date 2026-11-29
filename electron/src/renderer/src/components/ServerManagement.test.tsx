@@ -350,7 +350,7 @@ describe('ServerManagement', () => {
     remoteRedeploy.mockResolvedValue({ redeployed: false, running: 1 })
     useAppStore.setState({ profiles: [hub, osmo, gb300], activeProfileId: osmo.id })
     const user = userEvent.setup()
-    render(<ServerManagement />)
+    const { unmount } = render(<ServerManagement />)
     await user.click(screen.getByRole('button', { name: 'Redeploy GB300' }))
     expect(await screen.findByRole('button', { name: 'Redeploy anyway' })).toBeInTheDocument()
 
@@ -358,7 +358,8 @@ describe('ServerManagement', () => {
     await user.click(screen.getByRole('button', { name: 'Update & redeploy all' }))
     expect(screen.queryByRole('button', { name: 'Redeploy anyway' })).toBeNull()
     // GB300 has no running chat, but background work the redeploy would stop.
-    expect(await screen.findByText("Running chats and background work will stop on: This Mac (2), OSMO (couldn't check), GB300 (background work).")).toBeInTheDocument()
+    // The question names what happens first.
+    expect(await screen.findByText("Running chats and background work will stop on: This Mac (2), OSMO (couldn't check), GB300 (background work). The hub restarts first, then the remote servers are redeployed.")).toBeInTheDocument()
     expect(remoteUpdateAll).toHaveBeenCalledExactlyOnceWith(false)
     await user.click(screen.getByRole('button', { name: 'Update anyway' }))
     await waitFor(() => expect(remoteUpdateAll).toHaveBeenLastCalledWith(true))
@@ -377,11 +378,37 @@ describe('ServerManagement', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('ssh: connect to host nv_gb300: Connection refused')
 
     emit({ profileId: 'hub', step: 'done', failed: false, message: '2.1.300 (Claude Code) · codex-cli 0.161.0' })
-    emit({ profileId: 'osmo', step: 'done', failed: false, message: '2.1.300 (Claude Code) · codex-cli 0.161.0' })
+    // The call's result can arrive before the last rows' notes, which were sent before it: a row still on its
+    // step keeps the actions disabled until its note arrives.
     await act(async () => finish())
+    expect(screen.getByText('Uploading AgentsServer source to osmo_9000…')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeDisabled()
+    emit({ profileId: 'osmo', step: 'done', failed: false, message: '2.1.300 (Claude Code) · codex-cli 0.161.0' })
     expect(screen.getAllByText('2.1.300 (Claude Code) · codex-cli 0.161.0')).toHaveLength(2)
     expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeEnabled()
-    // The listener is gone once the run ends.
+    // The listener goes with the list.
+    expect(progressListeners.size).toBe(1)
+    unmount()
+    expect(progressListeners.size).toBe(0)
+  })
+
+  it('ends the rows\' steps when Update & redeploy all fails as a whole', async () => {
+    let fail: (error: Error) => void = () => {}
+    remoteUpdateAll.mockImplementation(() => new Promise((_resolve, reject) => { fail = reject }))
+    useAppStore.setState({ profiles: [hub, osmo, gb300], activeProfileId: osmo.id })
+    const user = userEvent.setup()
+    render(<ServerManagement />)
+    await user.click(screen.getByRole('button', { name: 'Update & redeploy all' }))
+    act(() => progressListeners.forEach(listener => listener({ profileId: 'osmo', step: 'redeploy', message: 'Uploading AgentsServer source to osmo_9000…' })))
+    expect(screen.getByText('Uploading AgentsServer source to osmo_9000…')).toBeInTheDocument()
+
+    // The hub stopped answering: a row left on its step would keep every action disabled.
+    await act(async () => fail(new Error('The hub did not come back within 2 minutes of its restart.')))
+    expect(screen.getByRole('alert')).toHaveTextContent('The hub did not come back within 2 minutes of its restart.')
+    expect(screen.queryByText('Uploading AgentsServer source to osmo_9000…')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Redeploy OSMO' })).toBeEnabled()
+    // And a line that arrives after the failure does not put a row back on a step.
     expect(progressListeners.size).toBe(0)
   })
 
@@ -402,10 +429,18 @@ describe('ServerManagement', () => {
     expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Redeploy GB300' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Add server' })).toBeDisabled()
+    // An update that redeploys the remotes at once names each line's server: the line shows on that row, beside
+    // the other servers' lines.
+    act(() => runningJobListeners.forEach(listener => listener({ phase: 'install', message: 'Installing AgentsServer on osmo_9000…', profileId: 'osmo' })))
+    act(() => runningJobListeners.forEach(listener => listener({ phase: 'install', message: 'Updating Codex…', profileId: 'gb300' })))
+    expect(screen.getByText('Installing AgentsServer on osmo_9000…')).toBeInTheDocument()
+    expect(screen.getByText('Updating Codex…')).toBeInTheDocument()
 
-    // What the job could not do stays; the actions are usable again.
+    // What the job could not do stays; the rows' steps go, and the actions are usable again.
     await act(async () => finish({ failures: 'GB300: Running work did not finish within 10 minutes; this server was not redeployed.' }))
     expect(screen.getByRole('alert')).toHaveTextContent('GB300: Running work did not finish within 10 minutes; this server was not redeployed.')
+    expect(screen.queryByText('Installing AgentsServer on osmo_9000…')).toBeNull()
+    expect(screen.queryByText('Updating Codex…')).toBeNull()
     expect(screen.getByRole('button', { name: 'Update & redeploy all' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Redeploy GB300' })).toBeEnabled()
     expect(runningJobListeners.size).toBe(0)

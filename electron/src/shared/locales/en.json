@@ -3053,7 +3053,7 @@
   "updateAll.updatingClaude": "Updating Claude Code…",
   "updateAll.updatingCodex": "Updating Codex…",
   "updateAll.updatingCursor": "Updating Cursor…",
-  "updateAll.running": "Running chats and background work will stop on: {servers}.",
+  "updateAll.running": "Running chats and background work will stop on: {servers}. The hub restarts first, then the remote servers are redeployed.",
   "updateAll.background": "{server} (background work)",
   "updateAll.count": "{server} ({count})",
   "updateAll.unchecked": "{server} (couldn't check)",

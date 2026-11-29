@@ -390,13 +390,24 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
 
   // A row action running beside the hub restart or a redeploy would collide with it: `busy` disables them during a run.
   const updateAllBlocked = Boolean(busy) || Object.values(rowWork).some(work => work.working)
+  // A run that ends without a last note for a row (it failed as a whole, or this app only followed it) must not
+  // leave that row showing a step: a working row keeps every action disabled.
+  const endRowSteps = () => setRowWork(current => Object.fromEntries(Object.entries(current).filter(([, work]) => !work.working)))
+  // The progress listener of the last Update & redeploy all. It stays after the call resolves, until the next
+  // run or until this list closes: the rows' last notes are sent right before the call's result, and the
+  // result can reach this window first. Measured with Electron 43.1.1, six events sent before the result: in
+  // 1013 of 3000 calls the result arrived before all six had, mostly after the first. With the listener
+  // removed at the result, those rows kept showing a step and every action stayed disabled.
+  const stopUpdateAllProgress = useRef<(() => void) | undefined>(undefined)
+  useEffect(() => () => stopUpdateAllProgress.current?.(), [])
   const updateAll = async (force: boolean) => {
     setUpdateAllConfirm(null)
     // Each row shows its own step; notes left from earlier row actions (such as Redeploy anyway) go.
     useMovedCliFailures.setState({}, true)
     setRowWork({})
     setBusy('update-all')
-    const stop = window.agentsDock.events?.on?.('remote-servers:update-all-progress', progress => {
+    stopUpdateAllProgress.current?.()
+    stopUpdateAllProgress.current = window.agentsDock.events?.on?.('remote-servers:update-all-progress', progress => {
       if (progress.step === 'restart') noteRow(progress.profileId, { kind: 'redeploy', working: true, text: t('updateAll.restarting') })
       else if (progress.step === 'redeploy') noteRow(progress.profileId, { kind: 'redeploy', working: true, text: progress.message })
       else if (progress.step === 'done') noteRow(progress.profileId, { kind: 'cli', failed: progress.failed, text: progress.message })
@@ -406,9 +417,11 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
       const running = await window.agentsDock.remoteServers.updateAll(force)
       if (running.length) setUpdateAllConfirm(running)
     } catch (error) {
+      // The run failed as a whole: a line that arrives now must not put a row back on a step.
+      stopUpdateAllProgress.current?.()
+      endRowSteps()
       if (hub) noteRow(hub.id, { kind: 'redeploy', failed: true, text: cleanIPCError(errorMessage(error)) })
     } finally {
-      stop?.()
       setBusy(null)
     }
   }
@@ -426,7 +439,9 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
       if (!open) return
       following = true
       setBusy('update-all')
-      setHubJob({ text: t('updateAll.hubJob', { message: value.message }) })
+      // Update & redeploy all redeploys the remotes at once: a line about one server shows on that server's row.
+      if (value.profileId) noteRow(value.profileId, { kind: 'redeploy', working: true, text: value.message })
+      else setHubJob({ text: t('updateAll.hubJob', { message: value.message }) })
     })
     void window.agentsDock.remoteServers.followRunningJob().then(
       result => { if (open && result) setHubJob(result.failures ? { failed: true, text: result.failures } : null) },
@@ -434,7 +449,10 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
     ).finally(() => {
       stop?.()
       // Only a `busy` this effect set: a run the user started meanwhile owns its own.
-      if (open && following) setBusy(null)
+      if (open && following) {
+        setBusy(null)
+        endRowSteps()
+      }
     })
     return () => { open = false; stop?.() }
   }, [hubId])

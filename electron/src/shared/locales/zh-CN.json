@@ -3053,7 +3053,7 @@
   "updateAll.updatingClaude": "正在更新 Claude Code…",
   "updateAll.updatingCodex": "正在更新 Codex…",
   "updateAll.updatingCursor": "正在更新 Cursor…",
-  "updateAll.running": "这些服务器上运行中的对话和后台任务会被中断：{servers}。",
+  "updateAll.running": "这些服务器上运行中的对话和后台任务会被中断：{servers}。会先重启 hub，再重新部署各远程服务端。",
   "updateAll.background": "{server}（后台任务）",
   "updateAll.count": "{server}（{count}）",
   "updateAll.unchecked": "{server}（无法检查）",
