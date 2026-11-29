@@ -37363,6 +37363,7 @@ def collect_semantic_timeline_events(
     page_repairs: list[dict[str, Any]] = []
     native_steer_retired_keys: set[str] = set()
     stopped_turn_keys: set[str] = set()
+    answered_turn_keys: set[str] = set()
     current_turn_by_run: dict[str, str] = {}
     current_job_timeline_group_by_run: dict[str, str] = {}
     current_job_attempt_by_run: dict[str, str] = {}
@@ -37573,6 +37574,13 @@ def collect_semantic_timeline_events(
                     key = f"turn:{run_key}"
                     if is_native_steer_event(event) or key in seen_user_turn_keys:
                         key = f"turn:{run_key}:start-{seq}"
+                    if is_native_steer_event(event):
+                        # The message ends the run's current part without a stop. The apps keep that part's
+                        # commentary laid out unless the part answered (it then folds, like a completed turn),
+                        # so a reload needs it as display content, as after a native steer transition.
+                        ended_key = current_turn_by_run.get(run_id)
+                        if ended_key and ended_key not in answered_turn_keys:
+                            native_steer_retired_keys.add(ended_key)
                     seen_user_turn_keys.add(key)
                     active_turn_key = key
                     if run_id:
@@ -37589,6 +37597,10 @@ def collect_semantic_timeline_events(
                         key = f"turn:{run_id}"
                     if event_type in {"assistant_text", "turn_finished"}:
                         key = key or f"turn:seq-{seq}"
+                        if event.get("phase") != "commentary" and str(
+                            event.get("result_text" if event_type == "turn_finished" else "text") or ""
+                        ).strip():
+                            answered_turn_keys.add(key)
                         if event_type == "turn_finished":
                             if active_turn_key == key:
                                 active_turn_key = None

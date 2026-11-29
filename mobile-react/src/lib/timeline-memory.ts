@@ -1,6 +1,7 @@
 import type { AgentFile, CodexPendingInteraction, Event, JsonValue, Snapshot } from '../types'
 import { stripInjectedProviderAuthority } from './format'
 import { boundImportedCrossChatDeliveryPrompt } from './imported-cross-chat-delivery'
+import { isNativeSteerEvent } from './timeline'
 
 export const LIVE_TIMELINE_EVENT_LIMIT = 720
 export const HISTORY_WINDOW_EVENT_LIMIT = 2_400
@@ -44,7 +45,9 @@ const historicalTraceAnchorTypes = new Set([
 
 /**
  * Older-message paging is conversation-first. Preserve only public commentary
- * that a later native steer explicitly links to its interrupted run.
+ * that the timeline keeps as text after its turn: a run that a later native
+ * steer explicitly links to as interrupted, and a part of a run that a
+ * delivered message (`turn_steered`) ended before it answered.
  */
 export function historicalTimelineEvents(events: Event[], contextEvents: readonly Event[] = []): Event[] {
   const successorSeqByRun = new Map<string, number>()
@@ -64,6 +67,17 @@ export function historicalTimelineEvents(events: Event[], contextEvents: readonl
   }
   collectSuccessors(contextEvents)
   collectSuccessors(events)
+  // Per run: where a delivered message ended a part, and where the run answered.
+  const deliveredSeqsByRun = new Map<string, number[]>()
+  const answerSeqsByRun = new Map<string, number[]>()
+  for (const event of [...contextEvents, ...events]) {
+    const runId = event.run_id?.trim()
+    if (!runId || !Number.isFinite(event.seq)) continue
+    const seqs = isNativeSteerEvent(event) ? deliveredSeqsByRun
+      : (event.type === 'assistant_text' && event.phase !== 'commentary' && event.text?.trim())
+        || (event.type === 'turn_finished' && event.result_text?.trim()) ? answerSeqsByRun : null
+    if (seqs) seqs.set(runId, [...seqs.get(runId) ?? [], event.seq])
+  }
 
   for (const event of events) {
     const runId = event.run_id?.trim()
@@ -89,7 +103,12 @@ export function historicalTimelineEvents(events: Event[], contextEvents: readonl
       || !event.run_id?.trim()
     ) return false
     const successorSeq = successorSeqByRun.get(event.run_id)
-    return successorSeq != null && event.seq < successorSeq
+    if (successorSeq != null && event.seq < successorSeq) return true
+    const delivered = deliveredSeqsByRun.get(event.run_id) ?? []
+    const partEnd = Math.min(...delivered.filter(seq => seq > event.seq))
+    const partStart = Math.max(...delivered.filter(seq => seq < event.seq))
+    return Number.isFinite(partEnd)
+      && !(answerSeqsByRun.get(event.run_id) ?? []).some(seq => seq > partStart && seq < partEnd)
   })
 }
 
