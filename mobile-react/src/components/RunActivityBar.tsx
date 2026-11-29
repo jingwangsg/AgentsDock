@@ -5,7 +5,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { StyleSheet, View } from 'react-native'
 import { ActivityIndicator } from './material/ActivityIndicator'
 import { latestRunActivity, runActivityLabel } from '../lib/run-activity'
-import { isSubagentActive, subagentDisplayName, subagentsFromEvents } from '../lib/subagents'
+import { activeRunSubagents } from '../lib/run-subagents'
+import { isSubagentActive, subagentDisplayName } from '../lib/subagents'
 import { useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
 import type { Event } from '../types'
@@ -22,22 +23,14 @@ export function RunActivityBar({ sessionId }: { sessionId: string }) {
   const backend = useAppStore(state => state.snapshots[sessionId]?.session.backend)
   const subagentStates = useAppStore(state => state.subagentsBySession[sessionId] ?? EMPTY_SUBAGENT_STATES)
   const activity = useMemo(() => latestRunActivity(events), [events])
-  const subagents = useMemo(() => {
+  const subagents = useMemo(
     // The phone drops streamed Claude raw packets, so the snapshot route's state
     // records are merged with the timeline's tool lifecycle; the parser sorts by seq.
-    let runId: string | null = null
-    for (let index = events.length - 1; index >= 0 && !runId; index -= 1) {
-      if (events[index].type === 'turn_started') runId = events[index].run_id?.trim() || null
-    }
-    if (!runId) return []
-    const owner = backend === 'claude' || backend === 'codex' || backend === 'cursor' ? backend : undefined
-    return subagentsFromEvents([...events, ...Object.values(subagentStates)], owner)
-      // This turn's children, plus an earlier turn's child still running: a Claude background
-      // agent or a Codex collaborator outlives the turn that spawned it, and a Stop.
-      .filter(agent => agent.runId === runId || isSubagentActive(agent))
-      // Spawn order, like the CLI's Task rows; the session-wide list is newest-first.
-      .sort((a, b) => Date.parse(a.startedAt || '0') - Date.parse(b.startedAt || '0'))
-  }, [backend, events, subagentStates])
+    // During a live Send-now turn, stopped subagents from the interrupted turn stay
+    // visible until resumed by the new turn.
+    () => activeRunSubagents(events, subagentStates, backend, active),
+    [active, backend, events, subagentStates],
+  )
   const anySubagentActive = subagents.some(isSubagentActive)
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {

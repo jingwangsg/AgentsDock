@@ -10861,6 +10861,7 @@ class SessionStore:
                             "cursor_instruction_version",
                             # Sub-agents of the conversation the chat leaves; see save_provider_session.
                             "cursor_interrupted_subagents",
+                            "cursor_interrupted_subagents_run_id",
                         ):
                             if key in sess:
                                 sess.pop(key, None)
@@ -12037,6 +12038,7 @@ class SessionStore:
                     # The CLI resumes a sub-agent only from the conversation that started it. A run that binds
                     # the chat to a conversation does so before it records the sub-agents its own Stop cut off.
                     sess.pop("cursor_interrupted_subagents", None)
+                    sess.pop("cursor_interrupted_subagents_run_id", None)
             elif backend == BACKEND_GEMINI:
                 sess["gemini_session_id"] = provider_id
                 if cwd:
@@ -72485,8 +72487,10 @@ async def _run_cursor_process_impl(
             if current is not None:
                 if interrupted_subagents:
                     current["cursor_interrupted_subagents"] = interrupted_subagents
+                    current["cursor_interrupted_subagents_run_id"] = run_id
                 else:
                     current.pop("cursor_interrupted_subagents", None)
+                    current.pop("cursor_interrupted_subagents_run_id", None)
                 await STORE.save()
 
     terminal_payload = {
@@ -78753,29 +78757,56 @@ async def _start_turn_locked(
                 "Your successful non-empty final answer will be delivered once to the explicitly referenced chat. "
                 "Do not send it manually.\n[End AgentsDock final-result handoff]\n"
             )
-        # The sub-agents that a Stop of an earlier Cursor turn cut off, named once to the next message the user
-        # sends. A scheduled job, a mailbox wake or a delivery from another chat is not that message and leaves
-        # the record for it. Appended like the handoff above: the timeline's row keeps the user's own text.
+        # The sub-agents that a Stop or Send now of an earlier Cursor turn cut off, named once to the next
+        # message the user sends. A scheduled job, a mailbox wake or a delivery from another chat is not that
+        # message and leaves the record for it. Appended like the handoff above: the timeline's row keeps the
+        # user's own text.
         interrupted_subagents = (
             sess.get("cursor_interrupted_subagents")
             if backend == BACKEND_CURSOR and req.purpose is None and provider_context_mode == "chat" else None
         )
         if interrupted_subagents:
-            provider_authority_context += (
-                "\n\n[AgentsDock interrupted sub-agents]\n"
-                "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
-                "They ended with it and returned nothing:\n"
-                + "".join(
-                    f"- {subagent['description'] or 'Sub-agent'}"
-                    f"{' (' + subagent['kind'] + ')' if subagent['kind'] else ''}: agent ID {subagent['agent_id']}\n"
-                    for subagent in interrupted_subagents
-                )
-                + "Each one still has the context of its work so far. If the message above still calls for that work, "
-                "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
-                "remains; a command it was running when it was interrupted did not finish. If the message asks for "
-                "something else, leave them as they are.\n"
-                "[End AgentsDock interrupted sub-agents]\n"
+            interrupted_subagents_run_id = (
+                str(sess.get("cursor_interrupted_subagents_run_id") or "").strip() or None
             )
+            interrupted_by_send_now = bool(
+                req.steer_interrupted_run_id
+                and (
+                    interrupted_subagents_run_id is None
+                    or req.steer_interrupted_run_id == interrupted_subagents_run_id
+                )
+            )
+            interrupted_lines = "".join(
+                f"- {subagent['description'] or 'Sub-agent'}"
+                f"{' (' + subagent['kind'] + ')' if subagent['kind'] else ''}: agent ID {subagent['agent_id']}\n"
+                for subagent in interrupted_subagents
+            )
+            if interrupted_by_send_now:
+                provider_authority_context += (
+                    "\n\n[AgentsDock interrupted sub-agents]\n"
+                    "The message above was sent with Send now, which interrupted the running turn while these "
+                    "sub-agents were still in progress. They ended with that turn and returned nothing:\n"
+                    + interrupted_lines
+                    + "Unless the message above explicitly asks to stop, cancel, or drop them, continue their work "
+                    "while also incorporating the message above: call the Task tool with `resume` set to each agent "
+                    "ID and a prompt that says what remains (a command it was running when interrupted did not "
+                    "finish). If resuming an agent ID fails because its conversation state is unavailable, start a "
+                    "new sub-agent to finish its task instead. Only leave them stopped if the message above "
+                    "explicitly tells you to cancel or abandon that work.\n"
+                    "[End AgentsDock interrupted sub-agents]\n"
+                )
+            else:
+                provider_authority_context += (
+                    "\n\n[AgentsDock interrupted sub-agents]\n"
+                    "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
+                    "They ended with it and returned nothing:\n"
+                    + interrupted_lines
+                    + "Each one still has the context of its work so far. If the message above still calls for that work, "
+                    "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
+                    "remains; a command it was running when it was interrupted did not finish. If the message asks for "
+                    "something else, leave them as they are.\n"
+                    "[End AgentsDock interrupted sub-agents]\n"
+                )
         provider_runtime_env = await provider_authority_runtime_env(
             run_id,
             authority_path,
@@ -99471,6 +99502,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     # has none left to name. A rewind that leaves the conversation as it is removed no turn that
                     # reached the CLI, and with that neither the interrupted turn nor one that carried the note.
                     sess.pop("cursor_interrupted_subagents", None)
+                    sess.pop("cursor_interrupted_subagents_run_id", None)
                 if backend in (BACKEND_CURSOR, BACKEND_GEMINI) and sess.get("memory_seed") and events[target_index].get("forked") is True:
                     # A fork of a Cursor chat gives its parent's history to a conversation's first turn as memory
                     # text. The target is a row copied from the parent, so every run of this chat is removed

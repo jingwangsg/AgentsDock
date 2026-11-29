@@ -1896,6 +1896,21 @@ print({last!r}, flush=True)
         "something else, leave them as they are.\n"
         "[End AgentsDock interrupted sub-agents]"
     )
+    SEND_NOW_NOTE = (
+        "\n\n[AgentsDock interrupted sub-agents]\n"
+        "The message above was sent with Send now, which interrupted the running turn while these "
+        "sub-agents were still in progress. They ended with that turn and returned nothing:\n"
+        "- Scan the server (generalPurpose): agent ID agent-a\n"
+        "- Scan the clients (generalPurpose): agent ID agent-r\n"
+        "- Sub-agent: agent ID agent-x\n"
+        "Unless the message above explicitly asks to stop, cancel, or drop them, continue their work "
+        "while also incorporating the message above: call the Task tool with `resume` set to each agent "
+        "ID and a prompt that says what remains (a command it was running when interrupted did not "
+        "finish). If resuming an agent ID fails because its conversation state is unavailable, start a "
+        "new sub-agent to finish its task instead. Only leave them stopped if the message above "
+        "explicitly tells you to cancel or abandon that work.\n"
+        "[End AgentsDock interrupted sub-agents]"
+    )
 
     @staticmethod
     def _task(call_id: str, description: str, result: dict | None = None, **arguments: object) -> list[dict]:
@@ -1971,23 +1986,27 @@ print({last!r}, flush=True)
         self.assertEqual(self.session["cursor_interrupted_subagents"], [
             *self.CUT_OFF, {"agent_id": "agent-b", "description": "Left in the background", "kind": "generalPurpose"},
         ])
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_run_id"), "run-stop-agents")
 
     async def test_a_chat_that_moves_to_another_conversation_drops_the_record(self) -> None:
         self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test",
-                            cursor_interrupted_subagents=list(self.CUT_OFF))
+                            cursor_interrupted_subagents=list(self.CUT_OFF),
+                            cursor_interrupted_subagents_run_id="run-prev")
         await agent_server.STORE.save_provider_session(self.session_id, "cursor-sess-test", agent_server.BACKEND_CURSOR)
         self.assertEqual(self.session["cursor_interrupted_subagents"], self.CUT_OFF)
+        self.assertEqual(self.session.get("cursor_interrupted_subagents_run_id"), "run-prev")
         # The CLI reported another conversation than the one the chat resumed.
         await agent_server.STORE.save_provider_session(self.session_id, "another-conversation", agent_server.BACKEND_CURSOR)
         self.assertNotIn("cursor_interrupted_subagents", self.session)
+        self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
 
     async def test_a_message_sent_with_send_now_starts_once_the_cut_off_sub_agents_are_recorded(self) -> None:
         agent_server.QUEUED_TURNS[self.session_id] = deque([
             {"queued_id": "queued-1", "prompt": "next", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
         ])
-        recorded_at_start: list[object] = []
+        recorded_at_start: list[tuple[object, object]] = []
         start_turn = AsyncMock(side_effect=lambda *_args, **_kwargs: recorded_at_start.append(
-            self.session.get("cursor_interrupted_subagents"),
+            (self.session.get("cursor_interrupted_subagents"), self.session.get("cursor_interrupted_subagents_run_id")),
         ) or {})
         with patch.object(agent_server, "append_durable_event", AsyncMock(return_value={})), patch.object(
             agent_server, "_start_turn_locked", start_turn,
@@ -2009,7 +2028,7 @@ print({last!r}, flush=True)
                 task.cancel()
 
         self.assertEqual((result["ok"], result["interrupted"]), (True, True))
-        self.assertEqual(recorded_at_start, [self.CUT_OFF[:1]])
+        self.assertEqual(recorded_at_start, [(self.CUT_OFF[:1], "run-send-now-agents")])
 
     async def _send(self, script: str, prompt: str, **request: object) -> dict:
         """A message through start_turn, to the end of its turn. Returns the turn's row of the timeline."""
@@ -2066,6 +2085,68 @@ print({last!r}, flush=True)
         await self._send(script, "Please go on.")
         self.assertTrue(self._cli_starts()[-1]["prompt"].rstrip("\n").endswith("[Current user prompt]\nPlease go on." + self.NOTE))
         self.assertNotIn("cursor_interrupted_subagents", self.session)
+        self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
+
+    async def test_send_now_direct_interrupt_defaults_to_resuming_sub_agents_with_explicit_drop_carveout(self) -> None:
+        script = self._retried_cli(*[{"events": [_result_event()]}] * 4)
+        self.session.update(
+            cursor_session_id="cursor-sess-test",
+            session_id="cursor-sess-test",
+            cursor_interrupted_subagents=list(self.NOTED),
+            cursor_interrupted_subagents_run_id="run-cut-off",
+        )
+
+        # Direct Send now on the run that owned the interrupted sub-agents gets default-resume wording.
+        turn = await self._send(script, "Also check README.", steer_interrupted_run_id="run-cut-off")
+        self.assertEqual(turn["prompt"], "Also check README.")
+        self.assertTrue(
+            self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
+                "[Current user prompt]\nAlso check README." + self.SEND_NOW_NOTE,
+            )
+        )
+        self.assertNotIn("cursor_interrupted_subagents", self.session)
+        self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
+        self.assertNotIn("interrupted sub-agents", json.dumps(self._read_events()))
+
+        # Send now interrupting a different later run (e.g. a background job after an earlier explicit Stop)
+        # preserves the neutral Stop wording instead of assuming the user wanted to continue the earlier run.
+        self.session.update(
+            cursor_interrupted_subagents=list(self.NOTED),
+            cursor_interrupted_subagents_run_id="run-earlier-stop",
+        )
+        await self._send(script, "Check status.", steer_interrupted_run_id="run-other-job")
+        self.assertTrue(
+            self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
+                "[Current user prompt]\nCheck status." + self.NOTE,
+            )
+        )
+        self.assertNotIn("cursor_interrupted_subagents", self.session)
+        self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
+
+        # Legacy persisted sessions without cursor_interrupted_subagents_run_id still recognize Send now.
+        self.session.update(cursor_interrupted_subagents=list(self.NOTED))
+        self.session.pop("cursor_interrupted_subagents_run_id", None)
+        await self._send(script, "One more detail.", steer_interrupted_run_id="run-legacy")
+        self.assertTrue(
+            self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
+                "[Current user prompt]\nOne more detail." + self.SEND_NOW_NOTE,
+            )
+        )
+        self.assertNotIn("cursor_interrupted_subagents", self.session)
+
+        # Normal Stop + next message (no steer_interrupted_run_id) keeps neutral wording.
+        self.session.update(
+            cursor_interrupted_subagents=list(self.NOTED),
+            cursor_interrupted_subagents_run_id="run-explicit-stop",
+        )
+        await self._send(script, "New topic.")
+        self.assertTrue(
+            self._cli_starts()[-1]["prompt"].rstrip("\n").endswith(
+                "[Current user prompt]\nNew topic." + self.NOTE,
+            )
+        )
+        self.assertNotIn("cursor_interrupted_subagents", self.session)
+        self.assertNotIn("cursor_interrupted_subagents_run_id", self.session)
 
     async def test_session_id_is_pinned_across_every_projected_event(self) -> None:
         for event in (

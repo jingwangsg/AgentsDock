@@ -7,7 +7,7 @@ import { resetComponentStore } from './component-mocks/app-store'
 
 const session = { id: 'chat-a', title: 'Scan', backend: 'cursor' } as Session
 const event = (seq: number, type: string, extra: Partial<Event> = {}): Event => ({
-  id: `event-${seq}`, seq, session_id: session.id, run_id: 'run-1', type, ts: `2026-07-10T14:29:0${seq}Z`, ...extra,
+  id: `event-${seq}`, seq, session_id: session.id, run_id: 'run-1', type, ts: `2026-07-10T14:29:${String(seq).padStart(2, '0')}Z`, ...extra,
 })
 const task = (seq: number, id: string, description: string): Event => event(seq, 'tool_started', {
   tool: { id, name: 'task', input: { description, prompt: 'Scan it.' } },
@@ -23,6 +23,10 @@ const texts = () => tree!.root.findAll(node => node.type === 'Text').map(node =>
 const labels = () => tree!.root.findAll(node => typeof node.type === 'string' && node.props.accessibilityRole === 'button')
   .map(node => String(node.props.accessibilityLabel ?? ''))
 async function mount(events: Event[], states: Event[], active: boolean): Promise<void> {
+  if (tree) {
+    await act(async () => { tree!.unmount() })
+    tree = null
+  }
   resetComponentStore({
     sessions: [session],
     snapshots: { [session.id]: { session, events } } as never,
@@ -61,4 +65,86 @@ test('after the turn the rows fold into a summary and open to each answer and en
   assert.deepEqual(labels().slice(1), ['Scan the server, completed, 28s', 'Scan the clients, stopped, 3s'])
   assert.match(texts(), /Found two routes\./)
   assert.match(texts(), /Parent turn stopped/)
+})
+
+test('Send now keeps interrupted Cursor subagents visible as stopped and transitions them as they resume', async () => {
+  const sendNowEvents: Event[] = [
+    ...calls,
+    event(4, 'tool_finished', {
+      tool_id: 'call-a',
+      tool: { id: 'call-a', name: 'task', input: { description: 'Scan the server' } },
+      output: 'Cursor tool stopped before completion.',
+      exit_code: 1,
+    }),
+    event(5, 'tool_finished', {
+      tool_id: 'call-b',
+      tool: { id: 'call-b', name: 'task', input: { description: 'Scan the clients' } },
+      output: 'Cursor tool stopped before completion.',
+      exit_code: 1,
+    }),
+    event(6, 'turn_finished', { backend: 'cursor', exit_code: 143, stopped: true }),
+    event(7, 'turn_started', {
+      run_id: 'run-2',
+      backend: 'cursor',
+      prompt: 'Also check README.',
+      steer_interrupted_run_id: 'run-1',
+    }),
+  ]
+  const stoppedStates: Event[] = [
+    state(4, 'call-a', 'Scan the server', 'stopped', {
+      ts: '2026-07-10T14:29:05Z',
+      subagent_provider_ref: 'agent-a',
+      subagent_activity: 'Parent turn stopped',
+    }),
+    state(5, 'call-b', 'Scan the clients', 'stopped', {
+      ts: '2026-07-10T14:29:05Z',
+      subagent_provider_ref: 'agent-b',
+      subagent_activity: 'Parent turn stopped',
+    }),
+  ]
+
+  // Right after Send now starts run-2 (before run-2 invokes Task(resume=...)): both stopped subagents stay visible.
+  await mount(sendNowEvents, stoppedStates, true)
+  assert.match(texts(), /Working…/)
+  assert.deepEqual(labels(), ['2 subagents · 2 stopped'])
+
+  // Once run-2 resumes agent-a, it replaces call-a without duplicating it, while agent-b remains visible as stopped.
+  const resumedOne: Event[] = [
+    ...sendNowEvents,
+    event(8, 'tool_started', {
+      run_id: 'run-2',
+      tool: { id: 'call-a2', name: 'task', input: { description: 'Scan the server', resume: 'agent-a' } },
+    }),
+  ]
+  await mount(resumedOne, stoppedStates, true)
+  assert.match(texts(), /Working… · 1 subagent running \(Scan the server\)/)
+  assert.equal(labels()[0], '2 subagents · 1 running · 1 stopped')
+  assert.match(labels()[1], /^Scan the clients, stopped, /)
+  assert.match(labels()[2], /^Scan the server, starting, /)
+
+  // Once run-2 resumes both and completes, only run-2's completed subagents remain in RunActivityBar.
+  const bothCompleted: Event[] = [
+    ...resumedOne,
+    event(9, 'tool_started', {
+      run_id: 'run-2',
+      tool: { id: 'call-b2', name: 'task', input: { description: 'Scan the clients', resume: 'agent-b' } },
+    }),
+    event(10, 'tool_finished', {
+      run_id: 'run-2',
+      tool_id: 'call-a2',
+      tool: { id: 'call-a2', name: 'task', input: { description: 'Scan the server', resume: 'agent-a' } },
+      output: '{}',
+      exit_code: 0,
+    }),
+    event(11, 'tool_finished', {
+      run_id: 'run-2',
+      tool_id: 'call-b2',
+      tool: { id: 'call-b2', name: 'task', input: { description: 'Scan the clients', resume: 'agent-b' } },
+      output: '{}',
+      exit_code: 0,
+    }),
+    event(12, 'turn_finished', { run_id: 'run-2', backend: 'cursor', exit_code: 0, stopped: false }),
+  ]
+  await mount(bothCompleted, stoppedStates, false)
+  assert.deepEqual(labels(), ['2 subagents · 2 completed'])
 })

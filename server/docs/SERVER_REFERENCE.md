@@ -1682,24 +1682,41 @@ conversation ends, the runner lists the sub-agents it cut off: the `task`
 calls that were still open, and the calls whose sub-agent ran in the
 background and had not been reported as ended. Each is kept with the id its
 store names, the call's description and the store's type, in the chat's
-private field `cursor_interrupted_subagents` (not part of the public
-session). A call whose store the CLI had not created yet, and a sub-agent
-that had returned or failed before the interrupt, are not listed. Nor is a
-sub-agent whose store names another conversation than the turn's (a `resume`
-can name a sub-agent of another chat in the same directory); a sub-agent that
-two calls name is listed once. The field is set before the turn releases the
-chat, so a message sent with Send now finds it.
+private fields `cursor_interrupted_subagents` and
+`cursor_interrupted_subagents_run_id` (not part of the public session). A call
+whose store the CLI had not created yet, and a sub-agent that had returned or
+failed before the interrupt, are not listed. Nor is a sub-agent whose store
+names another conversation than the turn's (a `resume` can name a sub-agent of
+another chat in the same directory); a sub-agent that two calls name is listed
+once. The fields are set before the turn releases the chat, so a message sent
+with Send now finds them.
 
 The next turn that the user sends in the chat's own conversation (no
 `purpose`, context mode `chat`) gets one more block in the server-written part
 of its Cursor prompt, after the user's text, like the final-result handoff
-block:
+block. After an explicit Stop (or when Send now interrupted a different later
+run than the one stored in `cursor_interrupted_subagents_run_id`), the block
+keeps neutral wording:
 
 ```text
 [AgentsDock interrupted sub-agents]
 An earlier turn of this conversation was interrupted while these sub-agents were still running. They ended with it and returned nothing:
 - <description> (<type>): agent ID <id>
 Each one still has the context of its work so far. If the message above still calls for that work, continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what remains; a command it was running when it was interrupted did not finish. If the message asks for something else, leave them as they are.
+[End AgentsDock interrupted sub-agents]
+```
+
+When Send now directly interrupts the turn that owned those sub-agents
+(`steer_interrupted_run_id` matches `cursor_interrupted_subagents_run_id`, or
+is set on a legacy session with no stored run id), the default is to continue
+them while incorporating the new message unless the message explicitly asks to
+stop, cancel, or drop them:
+
+```text
+[AgentsDock interrupted sub-agents]
+The message above was sent with Send now, which interrupted the running turn while these sub-agents were still in progress. They ended with that turn and returned nothing:
+- <description> (<type>): agent ID <id>
+Unless the message above explicitly asks to stop, cancel, or drop them, continue their work while also incorporating the message above: call the Task tool with `resume` set to each agent ID and a prompt that says what remains (a command it was running when interrupted did not finish). If resuming an agent ID fails because its conversation state is unavailable, start a new sub-agent to finish its task instead. Only leave them stopped if the message above explicitly tells you to cancel or abandon that work.
 [End AgentsDock interrupted sub-agents]
 ```
 

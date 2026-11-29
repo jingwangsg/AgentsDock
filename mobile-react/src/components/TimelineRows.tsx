@@ -49,6 +49,8 @@ import {
 } from '../lib/trace-detail'
 import { useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
+import { historicalRunSubagents } from '../lib/run-subagents'
+import { isSubagentActive } from '../lib/subagents'
 import { fonts } from '../lib/typography'
 import { Text } from './AppText'
 import { ChatReferenceChips, CrossChatExchangeCard, CrossChatHandoffCard, CrossChatMessageCard } from './CrossChatTimelineCards'
@@ -57,11 +59,14 @@ import { IconButton } from './ui'
 import { CopyTextButton } from './CopyTextButton'
 import { MarkdownContent } from './MarkdownContent'
 import { MediaGrid } from './MediaGrid'
+import { SubagentRows } from './SubagentRows'
 
 // Keep the default recycled Markdown/UITextView tree bounded. Full text stays
 // available on demand, while ordinary scrolling parses at most this preview.
 const MESSAGE_PREVIEW_CHARACTER_LIMIT = 3_200
 const TRACE_EVENT_LIMIT = 40
+const EMPTY_TRACE_EVENTS: Event[] = []
+const EMPTY_SUBAGENT_STATES: Record<string, Event> = {}
 
 export const TimelineRowView = memo(function TimelineRowView({ row, sessionId, onReview, fontScale, layoutWidth }: { row: TimelineRow; sessionId: string; onReview: (runId: string) => void; fontScale: number; layoutWidth: number }) {
   // layoutWidth deliberately participates in memo equality so recycled cells
@@ -286,6 +291,8 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const loadRunTrace = useAppStore(state => state.loadRunTrace)
   const sessionBackend = useAppStore(state => state.snapshots[sessionId]?.session.backend ?? state.sessions.find(candidate => candidate.id === sessionId)?.backend)
+  const sessionEvents = useAppStore(state => state.snapshots?.[sessionId]?.events ?? EMPTY_TRACE_EVENTS)
+  const subagentStates = useAppStore(state => state.subagentsBySession?.[sessionId] ?? EMPTY_SUBAGENT_STATES)
   const backend = row.backend ?? sessionBackend
   const [open, setOpen] = useRecyclingState(false, [row.key])
   const [loadedEvents, setLoadedEvents] = useState<Event[] | null>(null)
@@ -300,6 +307,18 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
     () => row.runId?.trim() || row.events.find(event => event.run_id?.trim())?.run_id?.trim() || null,
     [row.events, row.runId],
   )
+  const historicalSubagents = useMemo(
+    () => historicalRunSubagents(sessionEvents, subagentStates, backend, runId, row.key, row.events),
+    [backend, row.events, row.key, runId, sessionEvents, subagentStates],
+  )
+  const anyHistoricalSubagentActive = historicalSubagents.some(isSubagentActive)
+  const [subagentNow, setSubagentNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!anyHistoricalSubagentActive) return
+    setSubagentNow(Date.now())
+    const timer = setInterval(() => setSubagentNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [anyHistoricalSubagentActive])
   const traceAnchor = useMemo(
     // Anchor with the newest sampled event. A caller with no real occurrence
     // passes an empty sample and lets the API omit anchor_seq entirely.
@@ -459,6 +478,11 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
           style={[styles.review, { backgroundColor: colors.surface }]}
         ><Text style={{ color: colors.blue, fontSize: 11, fontWeight: '700' }}>Review</Text></Pressable> : null}
       </Pressable>
+      {historicalSubagents.length ? (
+        <View style={styles.traceSubagents}>
+          <SubagentRows key={row.key} agents={historicalSubagents} now={subagentNow} runLive={false} />
+        </View>
+      ) : null}
       {traceSummary.canonicalDiff && runId ? <CodeChangesCard event={traceSummary.canonicalDiff} onOpen={openReview} /> : null}
       {open ? <View style={[styles.traceBody, { borderColor: colors.border }]}>
         {hiddenTraceEvents ? <Text style={[styles.traceHidden, { color: colors.muted }]}>{hiddenTraceEvents} older trace updates hidden</Text> : null}
@@ -1039,7 +1063,7 @@ const styles = StyleSheet.create({
   message: { width: '100%', maxWidth: 940, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 14, paddingTop: 9, paddingBottom: 12 },
   metaRow: { minWidth: 0, minHeight: 40, flexDirection: 'row', alignItems: 'center', gap: 4 }, metaSpacer: { flex: 1, minWidth: 0 }, author: { flexShrink: 0, fontSize: 10, fontWeight: '700' }, time: { minWidth: 0, flexShrink: 1, fontSize: 10 }, feedback: { minWidth: 0, flexShrink: 1, fontSize: 10, fontWeight: '800' },
   fold: { alignSelf: 'flex-start', minHeight: 44, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 5, borderWidth: StyleSheet.hairlineWidth, justifyContent: 'center' }, collapse: { alignSelf: 'flex-start', minHeight: 44, paddingVertical: 5, justifyContent: 'center' },
-  traceWrap: { paddingHorizontal: 14 }, traceHeader: { minHeight: 52, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 12, paddingVertical: 7, flexDirection: 'row', alignItems: 'center', gap: 7 },
+  traceWrap: { paddingHorizontal: 14 }, traceSubagents: { marginHorizontal: -14, marginTop: 6 }, traceHeader: { minHeight: 52, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 12, paddingVertical: 7, flexDirection: 'row', alignItems: 'center', gap: 7 },
   traceHeading: { flex: 1, minWidth: 0, gap: 3 }, traceHeadingMeta: { flexDirection: 'row', alignItems: 'baseline', gap: 7 }, traceTitle: { flexShrink: 0, fontSize: 12, fontWeight: '700' }, traceMeta: { flex: 1, minWidth: 0, fontSize: 10.5 }, traceHeadline: { fontSize: 10.5, lineHeight: 15 }, traceAction: { flexShrink: 0, fontSize: 10.5, fontWeight: '800' }, review: { minHeight: 44, borderRadius: 5, paddingHorizontal: 8, paddingVertical: 5, justifyContent: 'center' },
   traceBody: { marginHorizontal: 8, borderLeftWidth: StyleSheet.hairlineWidth, paddingVertical: 8, paddingLeft: 11, gap: 9 }, traceHidden: { fontSize: 10, fontWeight: '700' }, traceEvent: { flexDirection: 'row', gap: 8 }, traceEventBody: { flex: 1, minWidth: 0 }, traceEventType: { fontSize: 10, fontWeight: '700', textTransform: 'capitalize' }, traceText: { fontSize: 12, fontFamily: fonts.mono, lineHeight: 17, marginTop: 3 }, traceCode: { flexDirection: 'row', alignItems: 'flex-start', gap: 4 }, traceCodeText: { flex: 1, minWidth: 0 },
   traceDetailActions: { gap: 7, paddingTop: 3 },
