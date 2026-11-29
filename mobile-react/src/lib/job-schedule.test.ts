@@ -161,4 +161,29 @@ const finishedStandaloneTargets = activeScheduledJobTargets(
 )
 assert(finishedStandaloneTargets.size === 0, 'finished standalone Cursor job must not remain marked running')
 
+const followupTurnInCompletedRunChat = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }, cursorRunChat],
+  [
+    { id: 'e2', session_id: 'chat-cursor', seq: 2, ts: '2026-11-29T00:01:00Z', type: 'job_ran', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1', context_mode: 'standalone' },
+    { id: 'e3', session_id: 'chat-cursor', seq: 3, ts: '2026-11-29T00:02:00Z', type: 'job_finished', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1' },
+  ],
+  new Set(['run-cursor-1']),
+  [],
+)
+assert(followupTurnInCompletedRunChat.size === 0, 'a follow-up user turn in a completed standalone run chat must not mark the scheduled job as running or stoppable')
+
+const followupWithActiveRuns = activeScheduledJobTargets(
+  cursorJobs,
+  'chat-cursor',
+  [{ id: 'chat-cursor' }, cursorRunChat],
+  [
+    { id: 'e2', session_id: 'chat-cursor', seq: 2, ts: '2026-11-29T00:01:00Z', type: 'job_ran', run_id: 'run-s1', job_id: 'job-standalone', run_session_id: 'run-cursor-1', context_mode: 'standalone' },
+  ],
+  new Set(['run-cursor-1']),
+  [{ session_id: 'run-cursor-1', run_id: 'run-user-followup' }],
+)
+assert(followupWithActiveRuns.size === 0, 'a different active run_id in a standalone run chat must not mark the scheduled job as running')
+
 console.log('job schedule regressions passed')

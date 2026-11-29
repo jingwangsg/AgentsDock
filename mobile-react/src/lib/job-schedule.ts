@@ -374,17 +374,17 @@ export function activeScheduledJobTargets(
   if (!ownedJobIds.size) return targets
 
   const activeRunSessions = new Set<string>(activeSessionIds)
-  let ownerActiveRunId: string | null = null
+  const activeRunIdBySession = new Map<string, string>()
   for (const run of Array.isArray(activeRuns) ? activeRuns : []) {
     const sid = typeof run?.session_id === 'string' ? run.session_id.trim() : ''
     if (!sid) continue
     activeRunSessions.add(sid)
-    if (sid === ownerSessionId && typeof run.run_id === 'string' && run.run_id.trim()) {
-      ownerActiveRunId = run.run_id.trim()
-    }
+    const runId = typeof run.run_id === 'string' ? run.run_id.trim() : ''
+    if (runId) activeRunIdBySession.set(sid, runId)
   }
   if (!activeRunSessions.size) return targets
 
+  const ownerActiveRunId = activeRunIdBySession.get(ownerSessionId) ?? null
   if (ownerActiveRunId) {
     let latest: { jobId: string; order: number; running: boolean } | null = null
     for (const event of events) {
@@ -427,13 +427,7 @@ export function activeScheduledJobTargets(
     }
   }
 
-  for (const candidate of sessions) {
-    const marker = candidate.scheduled_job_run
-    if (marker && marker.session_id === ownerSessionId && ownedJobIds.has(marker.job_id) && activeRunSessions.has(candidate.id)) {
-      targets.set(marker.job_id, candidate.id)
-    }
-  }
-  const latestStandalone = new Map<string, { jobId: string; runSessionId: string; order: number; running: boolean }>()
+  const latestStandalone = new Map<string, { jobId: string; runSessionId: string; order: number; running: boolean; runId: string | null }>()
   for (const event of events) {
     const jobId = String(event.job_id || event.job?.id || '').trim()
     const runSessionId = String(event.run_session_id || '').trim()
@@ -446,14 +440,27 @@ export function activeScheduledJobTargets(
       Number(event.job_latest_status_seq || 0),
       Number(event.job_run_status_seq || 0),
     )
+    const runId = String(event.run_id || event.job_status_run_id || event.job_latest_status_run_id || event.job_latest_run_id || '').trim() || null
     const key = `${jobId}:${runSessionId}`
     const current = latestStandalone.get(key)
-    if (!current || order >= current.order) latestStandalone.set(key, { jobId, runSessionId, order, running })
+    if (!current || order >= current.order) latestStandalone.set(key, { jobId, runSessionId, order, running, runId })
+  }
+  for (const candidate of sessions) {
+    const marker = candidate.scheduled_job_run
+    if (!marker || marker.session_id !== ownerSessionId || !ownedJobIds.has(marker.job_id) || !activeRunSessions.has(candidate.id)) {
+      continue
+    }
+    const latest = latestStandalone.get(`${marker.job_id}:${candidate.id}`)
+    if (latest && !latest.running) continue
+    const activeRunId = activeRunIdBySession.get(candidate.id)
+    if (activeRunId && latest?.runId && activeRunId !== latest.runId) continue
+    targets.set(marker.job_id, candidate.id)
   }
   for (const state of latestStandalone.values()) {
-    if (state.running && activeRunSessions.has(state.runSessionId) && !targets.has(state.jobId)) {
-      targets.set(state.jobId, state.runSessionId)
-    }
+    if (!state.running || !activeRunSessions.has(state.runSessionId) || targets.has(state.jobId)) continue
+    const activeRunId = activeRunIdBySession.get(state.runSessionId)
+    if (activeRunId && state.runId && activeRunId !== state.runId) continue
+    targets.set(state.jobId, state.runSessionId)
   }
   return targets
 }

@@ -362,4 +362,140 @@ describe('ScheduledJobsPopover', () => {
     expect(await screen.findByRole('menuitem', { name: 'Run once' })).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByRole('menuitem', { name: 'Resume schedule' })).toHaveAttribute('aria-disabled', 'true')
   })
+
+  it('does not treat a follow-up user turn in a completed standalone run chat as the scheduled job running', async () => {
+    const cursorSession: Session = { id: 'chat-cursor', title: 'Cursor', backend: 'cursor' }
+    const runSession: Session = {
+      id: 'run-chat-cursor-1',
+      title: 'Cursor standalone · Run',
+      backend: 'cursor',
+      scheduled_job_run: { job_id: 'job-standalone-cursor', session_id: cursorSession.id }
+    }
+    useAppStore.setState({
+      sessions: [cursorSession, runSession],
+      selectedSessionId: cursorSession.id,
+      activeSessionIds: new Set([runSession.id]),
+      jobs: [{
+        id: 'job-standalone-cursor',
+        session_id: cursorSession.id,
+        title: 'Cursor standalone',
+        prompt: 'Audit status',
+        interval_seconds: 3600,
+        enabled: true,
+        context_mode: 'standalone',
+        backend: 'cursor'
+      }],
+      health: {
+        ok: true,
+        active: [runSession.id],
+        active_runs: [{ session_id: runSession.id, run_id: 'run-user-followup' }],
+        capabilities: { cursor_backend: { available: true, required: false, version: 2, message: 'Ready', action: null } },
+        runtimes: { cursor: { backend: 'cursor', status: 'ready', available: true, message: 'Ready' } }
+      },
+      snapshots: {
+        [cursorSession.id]: {
+          session: cursorSession,
+          events: [
+            {
+              id: 'evt-ran-1',
+              session_id: cursorSession.id,
+              seq: 1,
+              ts: '2026-11-29T00:00:00Z',
+              type: 'job_ran',
+              job_id: 'job-standalone-cursor',
+              run_id: 'run-standalone-1',
+              run_session_id: runSession.id
+            },
+            {
+              id: 'evt-finished-1',
+              session_id: cursorSession.id,
+              seq: 2,
+              ts: '2026-11-29T00:01:00Z',
+              type: 'job_finished',
+              job_id: 'job-standalone-cursor',
+              run_id: 'run-standalone-1',
+              run_session_id: runSession.id
+            }
+          ],
+          queuedTurns: [],
+          files: [],
+          hasMoreEvents: false,
+          filesTotal: 0,
+          cachedAt: Date.now()
+        }
+      }
+    })
+    const user = userEvent.setup()
+    render(<ScheduledJobsPopover session={cursorSession} />)
+    await user.click(screen.getByRole('button', { name: 'Scheduled jobs' }))
+
+    const row = screen.getByRole('button', { name: 'Cursor standalone, Every 1h, Scheduled' })
+    expect(row.querySelector('.jobs-menu-status')).toHaveClass('scheduled')
+
+    fireEvent.contextMenu(row)
+    expect(await screen.findByRole('menuitem', { name: 'Run once' })).not.toHaveAttribute('aria-disabled', 'true')
+    expect(screen.queryByRole('menuitem', { name: 'Stop current run' })).not.toBeInTheDocument()
+  })
+
+  it('ignores a mismatched active run_id on a standalone run chat and keeps standalone events out of parent chat-mode state', async () => {
+    const cursorSession: Session = { id: 'chat-cursor', title: 'Cursor', backend: 'cursor' }
+    const runSession: Session = {
+      id: 'run-chat-cursor-1',
+      title: 'Cursor standalone · Run',
+      backend: 'cursor',
+      scheduled_job_run: { job_id: 'job-standalone-cursor', session_id: cursorSession.id }
+    }
+    useAppStore.setState({
+      sessions: [cursorSession, runSession],
+      selectedSessionId: cursorSession.id,
+      activeSessionIds: new Set([cursorSession.id, runSession.id]),
+      jobs: [{
+        id: 'job-standalone-cursor',
+        session_id: cursorSession.id,
+        title: 'Cursor standalone',
+        prompt: 'Audit status',
+        interval_seconds: 3600,
+        enabled: true,
+        context_mode: 'standalone',
+        backend: 'cursor'
+      }],
+      health: {
+        ok: true,
+        active: [cursorSession.id, runSession.id],
+        active_runs: [{ session_id: runSession.id, run_id: 'run-user-followup' }],
+        capabilities: { cursor_backend: { available: true, required: false, version: 2, message: 'Ready', action: null } },
+        runtimes: { cursor: { backend: 'cursor', status: 'ready', available: true, message: 'Ready' } }
+      },
+      snapshots: {
+        [cursorSession.id]: {
+          session: cursorSession,
+          events: [{
+            id: 'evt-ran-1',
+            session_id: cursorSession.id,
+            seq: 1,
+            ts: '2026-11-29T00:00:00Z',
+            type: 'job_ran',
+            job_id: 'job-standalone-cursor',
+            run_id: 'run-standalone-1',
+            run_session_id: runSession.id
+          }],
+          queuedTurns: [],
+          files: [],
+          hasMoreEvents: false,
+          filesTotal: 0,
+          cachedAt: Date.now()
+        }
+      }
+    })
+    const user = userEvent.setup()
+    render(<ScheduledJobsPopover session={cursorSession} />)
+    await user.click(screen.getByRole('button', { name: 'Scheduled jobs' }))
+
+    const row = screen.getByRole('button', { name: 'Cursor standalone, Every 1h, Scheduled' })
+    expect(row.querySelector('.jobs-menu-status')).toHaveClass('scheduled')
+
+    fireEvent.contextMenu(row)
+    expect(await screen.findByRole('menuitem', { name: 'Run once' })).not.toHaveAttribute('aria-disabled', 'true')
+    expect(screen.queryByRole('menuitem', { name: 'Stop current run' })).not.toBeInTheDocument()
+  })
 })

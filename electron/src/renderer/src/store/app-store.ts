@@ -2082,7 +2082,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (result.stopped) {
           const activeSessionIds = new Set(state.activeSessionIds)
           activeSessionIds.delete(id)
-          return { activeSessionIds, stoppingSessionIds }
+          return {
+            activeSessionIds,
+            health: healthWithLiveActivity(state.health, id, { active: false }),
+            stoppingSessionIds
+          }
         }
         return {
           stoppingSessionIds,
@@ -5366,6 +5370,8 @@ function liveEventRequiresPromptFlush(event: Event): boolean {
     || event.type === 'turn_started'
     || event.type === 'turn_finished'
     || event.type === 'turn_stopped'
+    || event.type === 'job_ran'
+    || event.type === 'job_finished'
     || event.type === 'error'
     || event.type.startsWith('emergency_alert_')
 }

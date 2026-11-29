@@ -3525,6 +3525,53 @@ describe('selected live timeline', () => {
     }
   })
 
+  it('tracks live standalone job_ran in health.active_runs and clears both activeSessionIds and health on stopTurnForSession', async () => {
+    vi.useFakeTimers()
+    try {
+      const handlers = await initializeLiveEventHandlers()
+      const stop = vi.fn().mockResolvedValue({ ok: true, stopped: true, pending: false })
+      Object.defineProperty(window, 'agentsDock', {
+        configurable: true,
+        value: { ...window.agentsDock, turns: { stop } }
+      })
+      useAppStore.setState({
+        connected: true,
+        activeSessionIds: new Set(),
+        stoppingSessionIds: new Set(),
+        health: { ok: true, active: [], active_sessions: [], active_runs: [] }
+      })
+
+      handlers.get('server:event')?.({
+        profileId: null,
+        profileGeneration: 0,
+        event: eventFor('chat-a', 2, {
+          type: 'job_ran',
+          job_id: 'job-standalone-1',
+          run_id: 'run-standalone-1',
+          run_session_id: 'run-chat-1'
+        })
+      })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(useAppStore.getState().activeSessionIds.has('run-chat-1')).toBe(true)
+      expect(useAppStore.getState().health?.active).toContain('run-chat-1')
+      expect(useAppStore.getState().health?.active_sessions).toContain('run-chat-1')
+      expect(useAppStore.getState().health?.active_runs).toEqual([
+        { session_id: 'run-chat-1', run_id: 'run-standalone-1' }
+      ])
+
+      await useAppStore.getState().stopTurnForSession('run-chat-1')
+
+      expect(stop).toHaveBeenCalledWith('run-chat-1')
+      expect(useAppStore.getState().activeSessionIds.has('run-chat-1')).toBe(false)
+      expect(useAppStore.getState().health?.active).not.toContain('run-chat-1')
+      expect(useAppStore.getState().health?.active_sessions).not.toContain('run-chat-1')
+      expect(useAppStore.getState().health?.active_runs).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('coalesces duplicate ingress and publishes no state for an existing event', async () => {
     vi.useFakeTimers()
     try {
