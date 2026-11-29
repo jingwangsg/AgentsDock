@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-11-29 — Desktop: a mailbox wake no longer shows an empty "You" row in Cursor, Antigravity and OpenCode chats
+
+- A turn that the server starts because peer mail arrived has no user text: its `turn_started` has an empty prompt and the server's wake marker. The desktop timeline left that input out only for Codex and Claude chats (the rule dates from when only those two had mailbox wakes), so every wake of a Cursor, Antigravity or OpenCode chat drew an empty bordered row above the agent's work. The rule now applies to every backend; the phone already made no such distinction.
+- Tests: the desktop test for this rule runs for all five backends (it was two); against the previous `timeline.ts` the three added cases fail. With the change, the two timeline test files pass (189 tests) and the type check is clean.
+- Found from a real Cursor chat on a remote server; checked by test only, not in the running desktop app.
+- Availability: source only.
+
 ## 2026-11-29 — Cursor turns recover from long streaming-cutoff `RESOURCE_EXHAUSTED` loops
 
 - Measured with Cursor CLI 2026.11.22 on `gemini-4-neon-xhigh` (the only model captured): when a single response streams a very large tool call (such as writing an entire long Canvas or TSX file in one `Write` call), `stream-json` stays silent after the last stream line for `290.027–290.090 s` across five measured cutoffs, with total unfinished response durations of `303–338 s` (shortest measured cut `304.4 s`; longest completed response observed `167.4 s`). The CLI emits `thinking/completed`, reconnects and retries three times internally (~21m 45s total, without resetting its retry budget even if a fast read/glob tool ran between cutoffs), then exits with code 1 and `RetriableError: [resource_exhausted] Error` with no file written. Previously, AgentsServer retried that `RESOURCE_EXHAUSTED` failure with bare `"go on"`, so the resumed model attempted the same oversized single write again and looped without making progress.
