@@ -435,19 +435,27 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
     if (!hubId) return
     let open = true
     let following = false
+    let ended = false
     const stop = window.agentsDock.events?.on?.('remote-servers:running-job-progress', value => {
-      if (!open) return
-      following = true
-      setBusy('update-all')
-      // Update & redeploy all redeploys the remotes at once: a line about one server shows on that server's row.
-      if (value.profileId) noteRow(value.profileId, { kind: 'redeploy', working: true, text: value.message })
-      else setHubJob({ text: t('updateAll.hubJob', { message: value.message }) })
+      // The listener stays until the list closes: a row's result sent right before the call's result can arrive
+      // after it (see stopUpdateAllProgress). Such a late result still shows; nothing else does, and the list
+      // stays free.
+      if (!open || (ended && !value.finished)) return
+      if (!ended) {
+        following = true
+        setBusy('update-all')
+      }
+      // Update & redeploy all redeploys remotes at once: a line about one server shows on that server's row, and
+      // the row ends with the server's result as soon as the hub has it.
+      if (!value.profileId) setHubJob({ text: t('updateAll.hubJob', { message: value.message }) })
+      else if (value.finished) noteRow(value.profileId, { kind: 'cli', failed: value.finished.failed, text: value.message })
+      else noteRow(value.profileId, { kind: 'redeploy', working: true, text: value.message })
     })
     void window.agentsDock.remoteServers.followRunningJob().then(
       result => { if (open && result) setHubJob(result.failures ? { failed: true, text: result.failures } : null) },
       error => { if (open) setHubJob({ failed: true, text: cleanIPCError(errorMessage(error)) }) }
     ).finally(() => {
-      stop?.()
+      ended = true
       // Only a `busy` this effect set: a run the user started meanwhile owns its own.
       if (open && following) {
         setBusy(null)

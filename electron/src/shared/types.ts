@@ -2294,6 +2294,8 @@ export interface ServerSetupProgress {
   message: string
   /** A followed Update & redeploy all redeploys the hub's remotes at once: the profile of the server this line is about. */
   profileId?: string
+  /** With `profileId`: that server has ended, and `message` is its result (its CLI versions, or what failed). */
+  finished?: { failed: boolean }
 }
 
 /**
@@ -2354,8 +2356,10 @@ export interface RemoteServerDeployLogEntry {
   phase: string
   message: string
   at: string
-  /** An Update & redeploy all line about one server: the remote's id on the hub, or "hub". Its message starts with the hub's name for it. */
+  /** An Update & redeploy all line about one server: the remote's id on the hub, or "hub". */
   server?: string
+  /** With `server`: the hub's name for it, which the message starts with (`<label>: `). */
+  label?: string
 }
 
 export interface RemoteServerDeployJob {

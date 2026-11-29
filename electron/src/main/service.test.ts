@@ -4407,6 +4407,8 @@ interface FakeClientOptions {
 function fakeClient(options: FakeClientOptions = {}) {
   return {
     dispose: vi.fn(),
+    // A hub that runs no deploy job; the hub row's Restart asks before it restarts.
+    listRemoteServers: vi.fn(async (): Promise<{ servers: RemoteServer[]; running_job_id?: string | null }> => ({ servers: [] })),
     health: vi.fn(options.health ?? (async () => ({ ok: true }))),
     serverRestartStatus: vi.fn(options.serverRestartStatus ?? (async () => ({
       phase: 'idle', message: 'No restart is active.'
@@ -10842,24 +10844,33 @@ describe('server profile lifecycle', () => {
     expect(hub.startRemoteRedeploy).toHaveBeenLastCalledWith('r1', false)
   })
 
-  it("updates and redeploys all through the hub's own job when the hub restarts first in it: one job across the restart, each server's lines on its row", async () => {
+  it("updates and redeploys all through the hub's own job when the hub restarts first in it: one job across the restart, each server's lines and result on its row", async () => {
+    const refused = 'ssh: connect to host r2.example: Connection refused'
     const lines = [
       { phase: 'hub-restart', message: 'Restarting the hub…' },
       { phase: 'hub-restart', message: 'The hub restarted.' },
-      { phase: 'install', message: 'r1: Installing on r1', server: 'r1' },
-      { phase: 'connect', message: 'r2: Probing r2.example…', server: 'r2' },
-      { phase: 'cli', message: 'hub: Updating Claude Code…', server: 'hub' },
-      { phase: 'cli', message: 'hub: Claude Code 9.9', server: 'hub' },
-      { phase: 'cli', message: 'r1: Updating Codex…', server: 'r1' },
-      { phase: 'cli', message: 'r1: Installed Codex 9.9', server: 'r1' },
-      { phase: 'connect', message: 'r2: ssh: connect to host r2.example: Connection refused', server: 'r2' }
+      { phase: 'install', message: 'r1: Installing on r1', server: 'r1', label: 'r1' },
+      { phase: 'connect', message: 'r2: Probing r2.example…', server: 'r2', label: 'r2' },
+      { phase: 'cli', message: 'hub: Updating Claude Code…', server: 'hub', label: 'hub' },
+      { phase: 'cli', message: 'hub: Claude Code 9.9', server: 'hub', label: 'hub' },
+      { phase: 'connect', message: `r2: ${refused}`, server: 'r2', label: 'r2' },
+      { phase: 'failed', message: `r2: Failed: ${refused}`, server: 'r2', label: 'r2' },
+      { phase: 'complete', message: 'hub: Finished.', server: 'hub', label: 'hub' },
+      // r1 is still at work when r2 and the hub have ended.
+      { phase: 'cli', message: 'r1: Updating Codex…', server: 'r1', label: 'r1' },
+      { phase: 'cli', message: 'r1: Installed Codex 9.9', server: 'r1', label: 'r1' },
+      { phase: 'complete', message: 'r1: Finished.', server: 'r1', label: 'r1' }
     ]
-    const refused = 'ssh: connect to host r2.example: Connection refused'
-    // The process that asked for the restart, a poll nothing answers while the hub restarts, then the new process.
+    const answer = (count: number, results: Record<string, string[]>, done = false) => () => ({
+      job_id: 'job-7', phase: lines[count - 1].phase, done, error: done ? `r2: ${refused}` : null, server: null, log: lines.slice(0, count), results
+    })
+    // The restart comes about 5 s after the request: here before this app's first poll is answered. Then the new
+    // process, r2 and the hub ended, a poll that is lost, and the end.
     const polls: Array<() => unknown> = [
-      () => ({ job_id: 'job-7', phase: 'hub-restart', done: false, error: null, server: null, log: lines.slice(0, 1), results: {} }),
       () => { throw new Error('connect ECONNREFUSED 127.0.0.1:7850') },
-      () => ({ job_id: 'job-7', phase: 'connect', done: true, error: `r2: ${refused}`, server: null, log: lines, results: { hub: [], r1: [], r2: [refused] } })
+      answer(9, { hub: [], r2: [refused] }),
+      () => { throw new Error('socket hang up') },
+      answer(12, { hub: [], r2: [refused], r1: [] }, true)
     ]
     const hub = Object.assign(fakeClient({
       health: async () => ({ ok: true, active: ['chat-1'], capabilities: { remote_servers_v1: { ...hubRemotesCapability('r1', 'r2'), update_all_hub_first: true } } })
@@ -10879,7 +10890,8 @@ describe('server profile lifecycle', () => {
       [`${DEFAULT_SERVER_URL}/api/remote/r2`]: Array(6).fill(fakeClient())
     })
     settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
-    const remote1 = settings.addProfile({ name: 'r1', serverUrl: `${DEFAULT_SERVER_URL}/api/remote/r1` })
+    // Renamed on this device since: the hub's label for the server is what its lines start with.
+    const remote1 = settings.addProfile({ name: 'first remote', serverUrl: `${DEFAULT_SERVER_URL}/api/remote/r1` })
     const remote2 = settings.addProfile({ name: 'r2', serverUrl: `${DEFAULT_SERVER_URL}/api/remote/r2` })
     vi.mocked(startLocalServerAgent).mockReset()
     const progress: ServerUpdateAllProgress[] = []
@@ -10892,7 +10904,7 @@ describe('server profile lifecycle', () => {
 
     await expect(service.updateAndRedeployAll(true, value => progress.push(value))).resolves.toEqual([])
     expect(hub.startHubUpdateAll.mock.calls).toEqual([[false], [true]])
-    expect(hub.remoteDeployStatus.mock.calls).toEqual([['job-7'], ['job-7'], ['job-7']])
+    expect(hub.remoteDeployStatus.mock.calls).toEqual([['job-7'], ['job-7'], ['job-7'], ['job-7']])
     // The hub restarts itself and redeploys its remotes: this app asks for neither, and for no CLI update.
     expect(startLocalServerAgent).not.toHaveBeenCalled()
     expect(hub.remoteServerStatus).not.toHaveBeenCalled()
@@ -10903,19 +10915,27 @@ describe('server profile lifecycle', () => {
       { profileId: 'b', step: 'restart' },
       { profileId: 'b', step: 'redeploy', message: 'Updating Claude Code…' },
       { profileId: 'b', step: 'redeploy', message: 'Claude Code 9.9' },
+      { profileId: 'b', step: 'redeploy', message: 'Finished.' },
       { profileId: 'b', step: 'done', failed: false, message: 'Claude Code 9.9' }
     ])
     expect(steps(remote1.id)).toEqual([
       { profileId: remote1.id, step: 'redeploy', message: 'Installing on r1' },
       { profileId: remote1.id, step: 'redeploy', message: 'Updating Codex…' },
       { profileId: remote1.id, step: 'redeploy', message: 'Installed Codex 9.9' },
+      { profileId: remote1.id, step: 'redeploy', message: 'Finished.' },
       { profileId: remote1.id, step: 'done', failed: false, message: 'Installed Codex 9.9' }
     ])
     expect(steps(remote2.id)).toEqual([
       { profileId: remote2.id, step: 'redeploy', message: 'Probing r2.example…' },
       { profileId: remote2.id, step: 'redeploy', message: refused },
+      { profileId: remote2.id, step: 'redeploy', message: `Failed: ${refused}` },
       { profileId: remote2.id, step: 'done', failed: true, message: refused }
     ])
+    // r2 and the hub are marked as ended while r1 still shows its steps: the user sees what holds the job.
+    const ended = (profileId: string) => progress.findIndex(value => value.profileId === profileId && value.step === 'done')
+    const r1Updating = progress.findIndex(value => value.profileId === remote1.id && value.step === 'redeploy' && value.message === 'Updating Codex…')
+    expect(ended(remote2.id)).toBeLessThan(r1Updating)
+    expect(ended('b')).toBeLessThan(r1Updating)
   })
 
   it("ends every row of the hub's update job that did not finish, and reports a failure no row shows", async () => {
@@ -10936,17 +10956,17 @@ describe('server profile lifecycle', () => {
       settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
       const remote = settings.addProfile({ name: 'r1', serverUrl: `${DEFAULT_SERVER_URL}/api/remote/r1` })
       const progress: ServerUpdateAllProgress[] = []
-      return { remote, progress, result: service.updateAndRedeployAll(true, value => progress.push(value)).then(() => 'ended', (error: Error) => error.message) }
+      return { hub, remote, progress, result: service.updateAndRedeployAll(true, value => progress.push(value)).then(() => 'ended', (error: Error) => error.message) }
     }
 
     // The hub was not restarted in time: its job ends without a result for any server.
-    const late = 'The hub did not restart within 120 s, so the remote servers were not redeployed.'
+    const late = 'The hub did not restart within 190 s, so the remote servers were not redeployed.'
     const unrestarted = await run([() => ({ job_id: 'job-7', phase: 'hub-restart', done: true, error: late, server: null, log: [restartLine, { phase: 'hub-restart', message: late }], results: {} })])
     await expect(unrestarted.result).resolves.toBe('ended')
     expect(unrestarted.progress).toEqual([{ profileId: 'b', step: 'restart' }, { profileId: 'b', step: 'done', failed: true, message: late }])
 
     // Cancelled while r1 was being redeployed: the hub's CLIs had finished, r1 had not.
-    const cancelledLog = [restartLine, { phase: 'cli', message: 'hub: Codex 9.9', server: 'hub' }, { phase: 'install', message: 'r1: Installing', server: 'r1' }]
+    const cancelledLog = [restartLine, { phase: 'cli', message: 'hub: Codex 9.9', server: 'hub', label: 'hub' }, { phase: 'install', message: 'r1: Installing', server: 'r1', label: 'r1' }]
     const cancelled = await run([() => ({ job_id: 'job-7', phase: 'install', done: true, error: 'Update cancelled.', server: null, log: cancelledLog, results: { hub: [] } })])
     await expect(cancelled.result).resolves.toBe('ended')
     expect(cancelled.progress.filter(value => value.step === 'done')).toEqual([
@@ -10965,26 +10985,165 @@ describe('server profile lifecycle', () => {
       () => { throw new ServerError(404, 'Unknown deployment job.') }
     ])
     await expect(forgotten.result).resolves.toBe('Unknown deployment job.')
+    expect(forgotten.hub.remoteDeployStatus).toHaveBeenCalledTimes(2)
   })
 
-  it('follows a hub update that restarts the hub first through the restart, with each server\'s lines for its row', async () => {
+  it('repeats a job poll that got no answer, in any phase and after any error but 404, until two minutes without one have passed', async () => {
+    const installing = { phase: 'install', message: 'r1: Installing', server: 'r1', label: 'r1' }
+    const running = () => ({ job_id: 'job-7', phase: 'install', done: false, error: null, server: null, log: [installing], results: {} })
+    const finished = () => ({ job_id: 'job-7', phase: 'complete', done: true, error: null, server: null, log: [installing], results: { hub: [], r1: [] } })
+    const follow = (polls: Array<() => unknown>) => {
+      const hub = Object.assign(fakeClient({
+        health: async () => ({ ok: true, capabilities: { remote_servers_v1: { ...hubRemotesCapability('r1'), update_all_hub_first: true } } })
+      }), {
+        startHubUpdateAll: vi.fn(async () => ({ job_id: 'job-7' })),
+        remoteDeployStatus: vi.fn(async () => (polls.shift() ?? polls.at(-1) ?? finished)())
+      })
+      const { service, settings } = createProfileService({
+        'http://a.test:7850': [fakeClient(), fakeClient()],
+        [DEFAULT_SERVER_URL]: Array(8).fill(hub),
+        [`${DEFAULT_SERVER_URL}/api/remote/r1`]: Array(4).fill(fakeClient())
+      })
+      settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
+      settings.addProfile({ name: 'r1', serverUrl: `${DEFAULT_SERVER_URL}/api/remote/r1` })
+      return { hub, result: service.updateAndRedeployAll(true, () => undefined).then(() => 'ended', (error: Error) => error.message) }
+    }
+
+    // A lost request during the installs, and a proxy's 502 in front of the hub: the job goes on, so does the follow.
+    const dropped = follow([running, () => { throw new Error('socket hang up') }, () => { throw new ServerError(502, 'Bad Gateway') }, finished])
+    await expect(dropped.result).resolves.toBe('ended')
+    expect(dropped.hub.remoteDeployStatus).toHaveBeenCalledTimes(4)
+
+  })
+
+  it('gives up on a hub that has not answered for two minutes only with a poll that was sent after them', async () => {
+    const installing = { phase: 'install', message: 'r1: Installing', server: 'r1', label: 'r1' }
+    const running = () => ({ job_id: 'job-7', phase: 'install', done: false, error: null, server: null, log: [installing], results: {} })
+    const hub = Object.assign(fakeClient({
+      health: async () => ({ ok: true, capabilities: { remote_servers_v1: { ...hubRemotesCapability('r1'), update_all_hub_first: true } } })
+    }), { startHubUpdateAll: vi.fn(async () => ({ job_id: 'job-7' })), remoteDeployStatus: vi.fn() })
+    const { service, settings } = createProfileService({ 'http://a.test:7850': [fakeClient(), fakeClient()], [DEFAULT_SERVER_URL]: Array(8).fill(hub) })
+    settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
+
+    // Nothing answers any more. The clock jumps while the first unanswered poll is out (a Mac that slept): the
+    // next poll is still sent, and the follow gives up when that one gets no answer either. It says that the job
+    // may still be running.
+    const clock = vi.spyOn(Date, 'now')
+    try {
+      let now = 1_000_000
+      clock.mockImplementation(() => now)
+      const refusedAt: number[] = []
+      hub.remoteDeployStatus.mockImplementationOnce(async () => running()).mockImplementation(async () => {
+        refusedAt.push(now)
+        if (refusedAt.length === 1) now += 500_000
+        throw new Error('connect ECONNREFUSED 127.0.0.1:7850')
+      })
+      await expect(service.updateAndRedeployAll(true, () => undefined)).rejects.toThrow(
+        'The hub has not answered for 2 minutes (connect ECONNREFUSED 127.0.0.1:7850). Its job may still be running: open the server list again to follow it.')
+      expect(refusedAt).toHaveLength(2)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("leaves the update to this app's own sequence when the hub's health cannot be read", async () => {
+    const hub = Object.assign(fakeClient({ health: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:7850') } }), {
+      startHubUpdateAll: vi.fn(),
+      remoteServerStatus: vi.fn(async () => ({ health: null, deploy_waits: null }))
+    })
+    const { service, settings } = createProfileService({ 'http://a.test:7850': [fakeClient(), fakeClient()], [DEFAULT_SERVER_URL]: Array(4).fill(hub) })
+    settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
+    vi.mocked(startLocalServerAgent).mockReset()
+
+    // Whether the hub runs the update as one job is not known: nothing is sent to it, and the question says
+    // that its running chats could not be checked.
+    await expect(service.updateAndRedeployAll(false, () => undefined)).resolves.toEqual([{ name: 'Hub', running: null }])
+    expect(hub.startHubUpdateAll).not.toHaveBeenCalled()
+    expect(startLocalServerAgent).not.toHaveBeenCalled()
+  })
+
+  it("follows this app's own update on the hub when the server list is opened again, with every row as it is by then", async () => {
+    const lines = [
+      { phase: 'hub-restart', message: 'Restarting the hub…' },
+      { phase: 'cli', message: 'hub: Codex 9.9', server: 'hub', label: 'hub' },
+      { phase: 'complete', message: 'hub: Finished.', server: 'hub', label: 'hub' },
+      { phase: 'install', message: 'r1: Installing', server: 'r1', label: 'r1' },
+      { phase: 'complete', message: 'r1: Finished.', server: 'r1', label: 'r1' }
+    ]
+    let release: () => void = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    let polls = 0
+    const hub = Object.assign(fakeClient({
+      health: async () => ({ ok: true, server_instance_id: 'boot-2', capabilities: { remote_servers_v1: { ...hubRemotesCapability('r1'), update_all_hub_first: true } } })
+    }), {
+      listRemoteServers: vi.fn(async () => ({ servers: [hubRemote('r1')], running_job_id: 'job-7' })),
+      startHubUpdateAll: vi.fn(async () => ({ job_id: 'job-7' })),
+      remoteDeployStatus: vi.fn(async () => {
+        polls += 1
+        // Both loops read the job as it is: r1 still installs until the test lets it end.
+        if (polls > 2) await held
+        const done = polls > 2
+        return { job_id: 'job-7', phase: done ? 'complete' : 'install', done, error: null, server: null, log: lines.slice(0, done ? 5 : 4), results: done ? { hub: [], r1: [] } : { hub: [] } }
+      })
+    })
+    const { service, settings } = createProfileService({
+      'http://a.test:7850': [fakeClient(), fakeClient()],
+      [DEFAULT_SERVER_URL]: Array(12).fill(hub),
+      [`${DEFAULT_SERVER_URL}/api/remote/r1`]: Array(6).fill(fakeClient())
+    })
+    settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
+    const remote = settings.addProfile({ name: 'r1', serverUrl: `${DEFAULT_SERVER_URL}/api/remote/r1` })
+
+    // The list that started the update is closed: nothing listens to its progress any more.
+    const started = service.updateAndRedeployAll(true, () => undefined)
+    await vi.waitFor(() => expect(polls).toBeGreaterThanOrEqual(1))
+    // Opened again: the hub's job is followed, from its first line, although it is this app's own.
+    const reopened: ServerSetupProgress[] = []
+    const followed = service.followRunningHubJob(value => reopened.push(value))
+    await vi.waitFor(() => expect(reopened).toEqual([
+      { phase: 'hub-restart', message: 'Restarting the hub…' },
+      { phase: 'cli', message: 'Codex 9.9', profileId: 'b' },
+      { phase: 'complete', message: 'Finished.', profileId: 'b' },
+      { phase: 'install', message: 'Installing', profileId: remote.id },
+      // The hub has ended; r1 has not.
+      { phase: 'complete', message: 'Codex 9.9', profileId: 'b', finished: { failed: false } }
+    ]))
+    // A second list (another window) joins the same loop and starts from each row as it is now.
+    const joined: ServerSetupProgress[] = []
+    const second = service.followRunningHubJob(value => joined.push(value))
+    expect(joined).toEqual([
+      { phase: 'hub-restart', message: 'Restarting the hub…' },
+      { phase: 'complete', message: 'Codex 9.9', profileId: 'b', finished: { failed: false } },
+      { phase: 'install', message: 'Installing', profileId: remote.id }
+    ])
+    release()
+    await expect(started).resolves.toEqual([])
+    await expect(followed).resolves.toEqual({ failures: null })
+    await expect(second).resolves.toEqual({ failures: null })
+    expect(reopened.at(-1)).toEqual({ phase: 'complete', message: '', profileId: remote.id, finished: { failed: false } })
+    expect(joined.at(-1)).toEqual(reopened.at(-1))
+  })
+
+  it('follows a hub update that restarts the hub first through the restart, from a list opened while the hub is down', async () => {
     const lines = [
       { phase: 'hub-restart', message: 'Restarting the hub…' },
       { phase: 'hub-restart', message: 'The hub restarted.' },
-      { phase: 'install', message: 'r1: Installing on r1', server: 'r1' },
-      { phase: 'cli', message: 'hub: Codex 9.9', server: 'hub' }
+      { phase: 'install', message: 'r1: Installing on r1', server: 'r1', label: 'r1' },
+      { phase: 'cli', message: 'hub: Codex 9.9', server: 'hub', label: 'hub' }
     ]
     const polls: Array<() => unknown> = [
       () => ({ job_id: 'job-9', phase: 'hub-restart', done: false, error: null, server: null, log: lines.slice(0, 1), results: {} }),
       () => { throw new Error('connect ECONNREFUSED 127.0.0.1:7850') },
       () => ({ job_id: 'job-9', phase: 'cli', done: true, error: null, server: null, log: lines, results: { hub: [], r1: [] } })
     ]
-    // The list opens while the hub is in that restart: its first answer is a refused connection.
+    // The list opens while the hub is in that restart: its first answers are a refused connection and a
+    // proxy's 502, not a list.
     let listings = 0
     const hub = Object.assign(fakeClient({ health: async () => ({ ok: true, server_instance_id: 'boot-1' }) }), {
       listRemoteServers: vi.fn(async () => {
         listings += 1
         if (listings === 1) throw new Error('connect ECONNREFUSED 127.0.0.1:7850')
+        if (listings === 2) throw new ServerError(502, 'Bad Gateway')
         return { servers: [hubRemote('r1')], running_job_id: 'job-9' }
       }),
       remoteDeployStatus: vi.fn(async () => polls.shift()!())
@@ -11001,17 +11160,19 @@ describe('server profile lifecycle', () => {
     // The hub is asked again until it answers. The job does not end with a restart, so nothing waits for
     // another hub instance after it.
     await expect(service.followRunningHubJob(value => progress.push(value))).resolves.toEqual({ failures: null })
-    expect(hub.listRemoteServers).toHaveBeenCalledTimes(2)
+    expect(hub.listRemoteServers).toHaveBeenCalledTimes(3)
     expect(progress).toEqual([
       { phase: 'hub-restart', message: 'Restarting the hub…' },
       { phase: 'hub-restart', message: 'The hub restarted.' },
       { phase: 'install', message: 'Installing on r1', profileId: remote.id },
-      { phase: 'cli', message: 'Codex 9.9', profileId: 'b' }
+      { phase: 'cli', message: 'Codex 9.9', profileId: 'b' },
+      { phase: 'complete', message: '', profileId: remote.id, finished: { failed: false } },
+      { phase: 'complete', message: 'Codex 9.9', profileId: 'b', finished: { failed: false } }
     ])
     expect(hub.remoteDeployStatus).toHaveBeenCalledTimes(3)
 
-    // A hub that answers the question with an error has no job to follow, and is not asked again.
-    hub.listRemoteServers.mockReset().mockRejectedValue(new ServerError(500, 'registry unavailable'))
+    // A hub that answers the question with 404 has no such list, and is not asked again.
+    hub.listRemoteServers.mockReset().mockRejectedValue(new ServerError(404, 'Not found'))
     await expect(service.followRunningHubJob(() => undefined)).resolves.toBeNull()
     expect(hub.listRemoteServers).toHaveBeenCalledOnce()
   })
@@ -11088,18 +11249,20 @@ describe('server profile lifecycle', () => {
     }
     const running = (phase: string, message: string) => () => ({ job_id: 'job-9', phase, done: false, error: null, server: null, log: [{ phase, message }] })
     const refused = () => { throw new Error('connect ECONNREFUSED 127.0.0.1:7850') }
+    // The process launchd started: a job that ended with the restart is not kept.
+    const gone = () => { throw new ServerError(404, 'Unknown deployment job.') }
 
     // The restart line was read; the hub restarts itself before the poll that would have read the finished job.
-    const restarted = followed([running('restart', 'Restarting the hub…'), refused])
+    const restarted = followed([running('restart', 'Restarting the hub…'), refused, gone])
     await expect(restarted.result).resolves.toEqual({ failures: null })
     expect(restarted.progress).toEqual(['Restarting the hub…'])
 
-    // A poll that fails in any other phase is the follow's failure.
-    const lost = followed([running('install', 'r1: Installing AgentsServer on r1…'), refused])
-    await expect(lost.result).rejects.toThrow('ECONNREFUSED')
+    // In any other phase a hub that no longer has the job is the follow's failure.
+    const lost = followed([running('install', 'r1: Installing AgentsServer on r1…'), refused, gone])
+    await expect(lost.result).rejects.toThrow('Unknown deployment job.')
   })
 
-  it("leaves this app's own update-all, add and move to their own progress instead of following their hub job", async () => {
+  it("leaves this app's own add, move and remote-by-remote update to their own progress instead of following their hub job", async () => {
     const hub = Object.assign(fakeClient(), {
       listRemoteServers: vi.fn(async () => ({ servers: [hubRemote('r1')], running_job_id: 'job-9' })),
       remoteDeployStatus: vi.fn(async () => ({ job_id: 'job-9', phase: 'complete', done: true, error: null, server: null, log: [{ phase: 'complete', message: 'Reachable' }] }))
@@ -11111,7 +11274,8 @@ describe('server profile lifecycle', () => {
     settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
     const own = service as unknown as { updatingAll: boolean; remoteDeploy: { client: unknown; jobId: string; cancelled: boolean } | null }
 
-    // Update & redeploy all runs one hub job per remote: following one would end the list's busy state with it.
+    // Update & redeploy all against a hub without the hub's own job runs one hub job per remote: following one
+    // would end the list's busy state with it.
     own.updatingAll = true
     await expect(service.followRunningHubJob(() => undefined)).resolves.toBeNull()
     own.updatingAll = false
@@ -11224,6 +11388,12 @@ describe('server profile lifecycle', () => {
     await expect(service.restartLocalHub(false)).resolves.toEqual({ restarted: false, running: null })
     reachable = true
     await expect(service.restartLocalHub(false)).resolves.toEqual({ restarted: false, running: 1 })
+    expect(startLocalServerAgent).not.toHaveBeenCalled()
+
+    // Another device's deploy or update runs on the hub: this Mac's launchctl would cut it off, confirmed or not.
+    hub.listRemoteServers.mockResolvedValueOnce({ servers: [], running_job_id: 'job-9' }).mockResolvedValueOnce({ servers: [], running_job_id: 'job-9' })
+    await expect(service.restartLocalHub(false)).rejects.toThrow('A remote deployment is running; restart the hub after it finishes.')
+    await expect(service.restartLocalHub(true)).rejects.toThrow('A remote deployment is running; restart the hub after it finishes.')
     expect(startLocalServerAgent).not.toHaveBeenCalled()
 
     const restart = service.restartLocalHub(true)
