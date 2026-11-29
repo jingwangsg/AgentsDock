@@ -154,40 +154,41 @@ class BrowserTunnelTests(unittest.IsolatedAsyncioTestCase):
         proxy_route = next(
             route
             for route in agent_server.app.routes
-            if getattr(route, "path", None) == "/api/remote/{server_id}/{path:path}"
+            if getattr(route, "path", None) == "/api/remote/{remote_id}/{path:path}"
             and "GET" in (getattr(route, "methods", None) or set())
         )
-        remote = agent_server.remote_servers.RemoteServer(
-            id="r1",
-            name="Remote",
-            ssh_target="user@example.invalid",
-            ssh_port=22,
-            remote_port=7850,
-            local_port=19999,
-            token="remote-token",
-            enabled=True,
-        )
-        with patch.dict(agent_server.REMOTE_SERVERS.servers, {"r1": remote}, clear=True):
+        with patch.dict(agent_server.REMOTE_SERVERS.servers, {}, clear=True):
             # Missing hub token must reject even when a caller bypasses middleware.
             with patch.object(agent_server, "AGENT_TOKEN", ""):
                 request = agent_server.Request({
                     "type": "http",
                     "method": "GET",
-                    "path": "/api/remote/r1/api/health",
+                    "path": "/api/remote/abcdef123456/api/health",
                     "query_string": b"",
                     "headers": [],
                 })
-                unconfigured = await proxy_route.endpoint(request, "r1", "api/health")
+                unconfigured = await proxy_route.endpoint(request, "abcdef123456", "api/health")
                 self.assertEqual(unconfigured.status_code, 401)
 
-            # Configured hub token must reject requests without a matching credential.
+            # Configured hub token must reject requests without a matching credential,
+            # and admit requests with a matching credential past the auth gate (404 for unknown remote).
             with patch.object(agent_server, "AGENT_TOKEN", "hub-secret"):
                 unauthorized_request = agent_server.Request({
                     "type": "http",
                     "method": "GET",
-                    "path": "/api/remote/r1/api/health",
+                    "path": "/api/remote/abcdef123456/api/health",
                     "query_string": b"",
                     "headers": [(b"authorization", b"Bearer wrong-secret")],
                 })
-                wrong_token = await proxy_route.endpoint(unauthorized_request, "r1", "api/health")
+                wrong_token = await proxy_route.endpoint(unauthorized_request, "abcdef123456", "api/health")
                 self.assertEqual(wrong_token.status_code, 401)
+
+                authorized_request = agent_server.Request({
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/api/remote/abcdef123456/api/health",
+                    "query_string": b"",
+                    "headers": [(b"authorization", b"Bearer hub-secret")],
+                })
+                admitted = await proxy_route.endpoint(authorized_request, "abcdef123456", "api/health")
+                self.assertEqual(admitted.status_code, 404)

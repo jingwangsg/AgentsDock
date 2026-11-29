@@ -163,7 +163,7 @@ describe('browser routing ownership', () => {
         ok: true,
         server_identity: 'server-a',
         capabilities: {
-          port_forwarding_v1: { available: true, version: 1 },
+          port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
           browser_tunnel_hosts_v1: { available }
         }
       })
@@ -231,12 +231,24 @@ describe('browser routing ownership', () => {
       ok: true,
       server_identity: 'server-a',
       capabilities: {
-        port_forwarding_v1: { available: true, version: 1 },
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
         browser_tunnel_hosts_v1: { available: true }
       }
     })
     const a = Object.assign(fakeClient({
-      health: () => healthResult()
+      health: () => healthResult(),
+      portTunnelSocket: () => {
+        const ws = Object.assign(new EventTarget(), {
+          readyState: 1,
+          protocol: 'agentsdock-port-tunnel-v1',
+          binaryType: 'arraybuffer',
+          bufferedAmount: 0,
+          send: vi.fn(),
+          close: vi.fn()
+        })
+        queueMicrotask(() => ws.dispatchEvent(new Event('open')))
+        return ws as unknown as WebSocket
+      }
     }), { surfaces: vi.fn(async () => [{ id: 'browser_recover', kind: 'browser' }]) })
     const { service } = createProfileService({ 'http://a.test:7850': [a] })
     await service.prepareBrowser('browser_recover')
@@ -265,7 +277,7 @@ describe('browser routing ownership', () => {
       ok: true,
       server_identity: 'server-a',
       capabilities: {
-        port_forwarding_v1: { available: false, version: 1 },
+        port_forwarding_v1: { available: false, version: 1, required: false, message: '', action: null },
         browser_tunnel_hosts_v1: { available: false }
       }
     })
@@ -285,7 +297,7 @@ describe('browser routing ownership', () => {
       ok: true,
       server_identity: 'server-a',
       capabilities: {
-        port_forwarding_v1: { available: true, version: 1 },
+        port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null },
         browser_tunnel_hosts_v1: { available: true }
       }
     })
@@ -306,7 +318,7 @@ describe('browser routing ownership', () => {
       health: async () => ({
         ok: true,
         server_identity: 'server-a',
-        capabilities: { port_forwarding_v1: { available: true, version: 1 } }
+        capabilities: { port_forwarding_v1: { available: true, version: 1, required: false, message: '', action: null } }
       })
     }), {
       surfaces: vi.fn(async () => [{ id: 'browser_open', kind: 'browser' }]),
@@ -323,7 +335,7 @@ describe('browser routing ownership', () => {
 
     // Deleting an unopened browser tab removes its on-disk folder without calling session.fromPartition.
     electronHarness.browserPartitions.length = 0
-    await service.deleteSurface('browser_unopened')
+    await service.removeSurface('browser_unopened')
     expect(existsSync(leftoverDir)).toBe(false)
     expect(electronHarness.browserPartitions).toEqual([])
 
@@ -331,6 +343,7 @@ describe('browser routing ownership', () => {
     // while still clearing the session for the partition that was actually opened.
     const sweptLeftoverDir = join(partitionsDir, openPartition.slice('persist:'.length).replace('browser_open', 'browser_stale'))
     mkdirSync(sweptLeftoverDir, { recursive: true })
+    await service.switchServer('b')
     electronHarness.browserPartitions.length = 0
     await service.removeServer('a')
     expect(existsSync(sweptLeftoverDir)).toBe(false)
