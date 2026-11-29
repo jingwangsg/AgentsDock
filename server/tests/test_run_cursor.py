@@ -168,6 +168,9 @@ if "write" in step:
     pathlib.Path(step["write"]).write_text("changed\\n")
 init = {"type": "system", "subtype": "init", "session_id": SESSION, "cwd": ".", "model": "Auto"}
 for event in [*([init] if step.get("init", True) else []), *step.get("events", [])]:
+    if isinstance(event, dict) and list(event.keys()) == ["sleep"]:
+        time.sleep(event["sleep"])
+        continue
     print(json.dumps(event), flush=True)
 time.sleep(step.get("hang", 0))
 sys.stderr.write(step.get("stderr", ""))
@@ -1318,6 +1321,124 @@ sys.exit(7)
         ])
         self.assertIn(f"after 0 seconds of waiting.{named} Try again later", events[-1]["message"])
         self.assertNotIn("account-7", json.dumps(events))
+
+    async def test_a_long_unfinished_response_before_resource_exhausted_retries_with_split_output_guidance(self) -> None:
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Planning a large write."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        reconnecting = {"type": "connection", "subtype": "reconnecting", "session_id": "cursor-sess-test", "attempt": 1}
+        retry_start = {"type": "retry", "subtype": "starting", "session_id": "cursor-sess-test", "attempt": 1}
+        retry_resume = {"type": "retry", "subtype": "resuming", "session_id": "cursor-sess-test", "attempt": 1}
+        reconnected = {"type": "connection", "subtype": "reconnected", "session_id": "cursor-sess-test"}
+        cutoff_notice = (
+            "Cursor's model provider returned RESOURCE_EXHAUSTED. "
+            "The previous response ran without finishing before the provider cut it off; "
+            "the retry asks Cursor to split large outputs into smaller tool calls. "
+            "The turn is retried in 0 seconds. "
+            "This is retry 1 of at most 1 in a row without progress."
+        )
+        done = {"events": [_result_event("Done.")], "root": "root-2"}
+        for case, step in (
+            # No tools at all: thinking, long silent wait, CLI reconnect, second long wait, then RESOURCE_EXHAUSTED.
+            ("no tools", {
+                "events": [thinking_delta, {"sleep": 0.8}, thinking_done, reconnecting, retry_start, retry_resume, reconnected, thinking_delta, {"sleep": 0.8}, thinking_done],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # An earlier read tool ran before the long unfinished response (as when a turn reads instructions, then stalls writing).
+            ("after earlier tool", {
+                "events": [*TOOL_CALL, thinking_delta, {"sleep": 0.8}, thinking_done],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+            # A reconnect replays a completed tool's start line after a cutoff: the duplicate must not wipe the cutoff signal.
+            ("replayed completed tool on reconnect", {
+                "events": [*TOOL_CALL, thinking_delta, {"sleep": 0.8}, thinking_done, reconnecting, retry_start, retry_resume, reconnected, TOOL_CALL[0]],
+                "root": "root-1",
+                **EXHAUSTED,
+            }),
+        ):
+            with self.subTest(case=case), patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), patch.object(
+                agent_server, "CURSOR_RESPONSE_CUTOFF_SECONDS", 0.6,
+            ):
+                self.session.pop("cursor_session_id", None)
+                events = await self._run_script(self._retried_cli(step, done), run_id=f"run-cutoff-{case}")
+                self.assertEqual(self._notices(events), [cutoff_notice])
+                starts = self._cli_starts()
+                self.assertEqual(starts[1]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+                self.assertNotIn(agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT, json.dumps(events))
+                self.assertFalse(events[-1]["is_error"])
+
+    async def test_cutoff_retry_prompt_selection_excludes_usage_limits_long_tools_fast_errors_and_resets_after_progress(self) -> None:
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Working."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        usage_limit = {"exit": 1, "stderr": "RetriableError: [resource_exhausted] You have hit your usage limit\n"}
+        done = {"events": [_result_event("Done.")], "root": "root-3"}
+        # 1. Usage/rate-limit marker keeps bare "go on" even after a long wait.
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), patch.object(
+            agent_server, "CURSOR_RESPONSE_CUTOFF_SECONDS", 0.6,
+        ):
+            events = await self._run_script(
+                self._retried_cli({"events": [thinking_delta, {"sleep": 0.8}, thinking_done], "root": "root-1", **usage_limit}, done),
+                run_id="run-cutoff-usage-limit",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertIn("usage or rate limit", self._notices(events)[0])
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 2. Time spent inside an open tool call is not counted as an unfinished model response.
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), patch.object(
+            agent_server, "CURSOR_RESPONSE_CUTOFF_SECONDS", 0.6,
+        ):
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [TOOL_CALL[0], {"sleep": 0.8}, TOOL_CALL[1]], "root": "root-1", **EXHAUSTED}, done),
+                run_id="run-cutoff-long-tool",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 3. A slow response that succeeded in calling a tool resets the cutoff signal before a later fast failure.
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), patch.object(
+            agent_server, "CURSOR_RESPONSE_CUTOFF_SECONDS", 0.6,
+        ):
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [thinking_delta, {"sleep": 0.8}, *TOOL_CALL], "root": "root-1", **EXHAUSTED}, done),
+                run_id="run-cutoff-reset-after-tool",
+            )
+            self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 4. When nothing was stored in the conversation, the original prompt is resent and the notice does not claim split guidance.
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), patch.object(
+            agent_server, "CURSOR_RESPONSE_CUTOFF_SECONDS", 0.6,
+        ):
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({"events": [thinking_delta, {"sleep": 0.8}, thinking_done], **EXHAUSTED}, done),
+                run_id="run-cutoff-unmoved-root",
+            )
+            starts = self._cli_starts()
+            self.assertEqual(starts[1]["prompt"], starts[0]["prompt"])
+            self.assertNotIn("split large outputs", self._notices(events)[0])
+
+        # 5. After a cutoff retry succeeds in storing its prompt and running a tool, a later fast RESOURCE_EXHAUSTED goes back to "go on".
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0, 0)), patch.object(
+            agent_server, "CURSOR_RESPONSE_CUTOFF_SECONDS", 0.6,
+        ):
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": [thinking_delta, {"sleep": 0.8}, thinking_done], "root": "root-1", **EXHAUSTED},
+                    {"events": [*TOOL_CALL], "root": "root-2", **EXHAUSTED},
+                    done,
+                ),
+                run_id="run-cutoff-then-fast",
+            )
+            starts = self._cli_starts()
+            self.assertEqual(starts[1]["prompt"], agent_server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT)
+            self.assertEqual(starts[2]["prompt"], "go on")
+            self.assertFalse(events[-1]["is_error"])
 
     async def test_other_failures_are_not_retried(self) -> None:
         bound = {"cursor_session_id": "cursor-sess-test", "session_id": "cursor-sess-test"}

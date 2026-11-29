@@ -821,17 +821,23 @@ class CursorRewindTests(CursorFixture, RewindFixture):
     async def test_the_prompt_a_retry_gave_the_cli_is_not_counted_as_a_turn_of_the_chat(self) -> None:
         # The second turn was retried on its conversation: the store holds one prompt more than the chat has
         # turns. No turn has a recorded root, so each is placed by its prompt.
-        directory, _transcript = self.fixture()
-        roots = store_conversation(directory, [
-            cursor_provider_envelope("Earlier question"), cursor_provider_envelope("Second question", resumed=True),
-            server.CURSOR_PROVIDER_RETRY_PROMPT, cursor_provider_envelope("Third question", resumed=True),
-        ])
-        self.started = {"first": {}, "second": {}, "third": {}}
-        sess = self.cursor_chat()
-        # The turn after the retried one keeps what the retry added; the retried turn loses its prompt.
-        for run_id, messages_before in (("third", 8), ("second", 4)):
-            await server.rewind_session("chat", self.request(run_id))
-            self.assertEqual(cursor_history.latest_root_blob_id(sess["cursor_session_id"], str(self.cwd)), roots[messages_before])
+        for index, retry_prompt in enumerate((
+            server.CURSOR_PROVIDER_RETRY_PROMPT,
+            server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT,
+        )):
+            with self.subTest(retry_prompt=retry_prompt[:24]):
+                provider_id = f"native-cursor-retry-{index}"
+                directory, _transcript = self.fixture(provider_id)
+                roots = store_conversation(directory, [
+                    cursor_provider_envelope("Earlier question"), cursor_provider_envelope("Second question", resumed=True),
+                    retry_prompt, cursor_provider_envelope("Third question", resumed=True),
+                ])
+                self.started = {"first": {}, "second": {}, "third": {}}
+                sess = self.cursor_chat(provider_id=provider_id)
+                # The turn after the retried one keeps what the retry added; the retried turn loses its prompt.
+                for run_id, messages_before in (("third", 8), ("second", 4)):
+                    await server.rewind_session("chat", self.request(run_id))
+                    self.assertEqual(cursor_history.latest_root_blob_id(sess["cursor_session_id"], str(self.cwd)), roots[messages_before])
 
     async def test_an_unrecorded_run_that_cannot_be_matched_to_one_message_is_refused(self) -> None:
         self.started = {"first": {}, "second": {}, "third": {}}
