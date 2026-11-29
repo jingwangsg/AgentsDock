@@ -1659,13 +1659,22 @@ A `task` call with `resume` continues an earlier sub-agent, which keeps its
 id, store and transcript (verified with 2026.11.22). The call is a record of
 its own, in its own turn, with the same `subagent_provider_ref`; the record of
 the call that started the sub-agent stays as that call ended. In the shared
-transcript each call's run begins with a `<user_query>` row that holds the
-call's prompt. Within one run the CLI also writes user rows without a prompt
-and, after a row of context, the run's own prompt again, so only a prompt that
-differs from the one before it begins another run. The resuming call's record
-lists the steps since the latest such prompt, the starting call's record those
-before the first. A resume whose prompt equals the earlier one is not told
-apart: both records then list the steps of both runs.
+transcript each call's run begins with a row that holds the call's prompt
+(`<user_query>`) and its time (`<timestamp>`, to the minute). Within one run
+the CLI also writes user rows without a prompt and, after a row of context,
+the run's own prompt row again, word for word, so a prompt row that differs
+from the one before it, be it only in its time, begins the next run. Each call
+reads its own run: the call that started the sub-agent the first, the n-th
+call that resumed it the run after n such prompts (the calls on one sub-agent
+are counted in the order of the chat's events). A record therefore lists only
+its own call's steps and answer, also when the sub-agent was resumed several
+times and when the fold is built again after a server start. The CLI writes
+the step that a Stop cut off only when the sub-agent is resumed, before the
+resuming call's prompt; the earlier call's record is read again then and gains
+that step. Not told apart: a resume given the same prompt within the same
+minute as the run before it, and a `resume` call that the CLI refused, which
+still counts as a run for the calls after it. A transcript without such prompt
+rows is listed whole by every call on its sub-agent.
 
 **Sub-agents interrupted by Stop or Send now.** Both end the CLI and, inside
 it, every sub-agent that was still running. When such a turn of the chat's own
@@ -1675,9 +1684,11 @@ background and had not been reported as ended. Each is kept with the id its
 store names, the call's description and the store's type, in the chat's
 private field `cursor_interrupted_subagents` (not part of the public
 session). A call whose store the CLI had not created yet, and a sub-agent
-that had returned or failed before the interrupt, are not listed. The field is
-set before the turn releases the chat, so a message sent with Send now finds
-it.
+that had returned or failed before the interrupt, are not listed. Nor is a
+sub-agent whose store names another conversation than the turn's (a `resume`
+can name a sub-agent of another chat in the same directory); a sub-agent that
+two calls name is listed once. The field is set before the turn releases the
+chat, so a message sent with Send now finds it.
 
 The next turn that the user sends in the chat's own conversation (no
 `purpose`, context mode `chat`) gets one more block in the server-written part
@@ -1692,16 +1703,22 @@ Each one still has the context of its work so far. If the message above still ca
 [End AgentsDock interrupted sub-agents]
 ```
 
-The model decides whether to resume. The timeline's `turn_started.prompt`
-holds the user's own text; the block is in no event. The field is cleared when
-that turn ends, provided the CLI took the prompt (it printed its init line); a
-turn that failed before that leaves the field for the next message. A turn
-the server starts (a scheduled job, a mailbox wake, a delivery from another
-chat) and a standalone run neither carry the block nor clear the field. A
-retry after `RESOURCE_EXHAUSTED` and an idle continue are further CLI starts
-of the same turn and change nothing. A turn that carried the block and is
-itself interrupted with sub-agents running replaces the field with its own
-list.
+A sub-agent without a description is listed as "Sub-agent", one without a
+type without the parentheses. The model decides whether to resume. The
+timeline's `turn_started.prompt` holds the user's own text; the block is in no
+event. The field is cleared when that turn ends, provided the conversation
+holds the turn's prompt: the turn ended normally, the model answered with a
+tool call or text, or the conversation's root moved (read after
+`RESOURCE_EXHAUSTED` and after an idle end). A turn whose CLI did not start,
+or printed its init line and failed with nothing stored, leaves the field, and
+the next message carries the block again. A Stop before the model's first tool
+call or text is not told apart from that case, so the block can then be sent a
+second time. A turn the server starts (a scheduled job, a mailbox wake, a
+delivery from another chat) and a standalone run neither carry the block nor
+clear the field. A retry after `RESOURCE_EXHAUSTED` and an idle continue are
+further CLI starts of the same turn and change nothing. A turn that carried
+the block and is itself interrupted with sub-agents running replaces the field
+with its own list.
 
 The CLI resumes a sub-agent only from the conversation that started it: a
 `resume` from a copy is answered with "its conversation state is no longer
@@ -1709,9 +1726,13 @@ available" (its store names the parent conversation's id). A rewind that
 moves the chat to a copy of its conversation or to a new one therefore removes
 the field, and the message after an Edit carries no block. A rewind that
 leaves the conversation as it is (the removed turns never reached the CLI)
-leaves the field. A fork's new chat starts without it. Not covered: a turn
-ended by a server stop or restart records nothing, and a chat whose CLI moved
-it to another conversation keeps a field the CLI will refuse.
+leaves the field. A fork's new chat starts without it. The field is removed
+as well whenever the chat's conversation id changes outside a rewind: the CLI
+reported another conversation than the chat resumed, or a stored id that
+cannot be passed to `--resume` was reset when the sessions were loaded. A turn
+that binds the chat to its first conversation does so before it writes its own
+list. Accepted boundary: a forced Stop that ends the runner, and a server that
+stops while a turn runs, record nothing.
 
 ### Synchronized side conversations
 
