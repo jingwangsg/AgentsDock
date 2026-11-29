@@ -3,7 +3,7 @@ const ts = require('./typescript/typescript.js');
 const path = require('node:path');
 const modules = require('./modules.json');
 
-async function compile(source) {
+async function compile(source, sourcemap = false) {
   const sourcePath = path.join(__dirname, 'artifact.canvas.tsx');
   const sdkPath = path.join(__dirname, 'sdk.d.ts');
   const options = { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, jsx: ts.JsxEmit.ReactJSX, strict: true, noEmit: true, skipLibCheck: true, types: [], lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'] };
@@ -41,7 +41,11 @@ async function compile(source) {
     bundle: true, write: false, format: 'iife', globalName: 'CanvasModule',
     jsx: 'automatic', platform: 'browser', target: 'safari15',
     // No source map: inline, it repeated the source in base64, 40% of a gzipped Canvas download, and only
-    // DevTools reads it; the bundle is not minified, so it stays readable there.
+    // DevTools reads it; the bundle is not minified, so it stays readable there. check.cjs asks for one to
+    // name the source line of an error; that bundle is never served, and its map leaves out the source,
+    // which the check has.
+    sourcemap: sourcemap ? 'inline' : false,
+    sourcesContent: false,
     logLevel: 'silent',
     plugins: [{ name: 'canvas-imports', setup(build) {
       build.onResolve({ filter: /.*/ }, args => {
@@ -63,7 +67,12 @@ if (require.main === module) {
     process.stdin.setEncoding('utf8');
     let source = '';
     for await (const chunk of process.stdin) source += chunk;
-    try { process.stdout.write(await compile(source)); }
+    // --check <served runtime scripts>: the report of check.cjs instead of the bundle.
+    const check = process.argv[2] === '--check';
+    try {
+      const javascript = await compile(source, check);
+      process.stdout.write(check ? JSON.stringify(require('./check.cjs').check(source, javascript, process.argv.slice(3))) : javascript);
+    }
     catch (error) {
       process.stderr.write(error.errors ? (await esbuild.formatMessages(error.errors, { kind: 'error', color: false })).join('\n') : String(error));
       process.exitCode = 1;
