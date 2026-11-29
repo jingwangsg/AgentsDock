@@ -4950,6 +4950,55 @@ describe('timeline pin state', () => {
       view.rerender(<TimelineRowView item={turn1} sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()} subagentEvents={[thought1, thought2, s1, s2]} />)
       expect(screen.getByRole('button', { name: /Resumed · completed/ })).toBeInTheDocument()
     })
+
+    it('renders mixed-backend Cursor and Claude subagent rows sharing one store events array without infinite re-renders', () => {
+      const mixedSession = { id: 'chat-1', title: 'Chat', backend: 'cursor' as const }
+      const cursorThought: Event = {
+        seq: 1, id: 'e-c-1', session_id: 'chat-1', run_id: 'run-cursor', type: 'reasoning_summary',
+        ts: '2026-07-10T14:29:00Z', backend: 'cursor', text: 'Cursor step'
+      }
+      const cursorSubagent: Event = {
+        seq: 2, id: 'e-c-2', session_id: 'chat-1', run_id: 'run-cursor', type: 'subagent_state',
+        ts: '2026-07-10T14:29:01Z', backend: 'cursor', subagent_id: 'cursor-call-1', subagent_tool_id: 'cursor-call-1',
+        subagent_name: 'Cursor helper', subagent_kind: 'generalPurpose', subagent_status: 'completed',
+        subagent_started_at: '2026-07-10T14:29:01Z'
+      }
+      const claudeStart: Event = {
+        seq: 3, id: 'e-cl-1', session_id: 'chat-1', run_id: 'run-claude', type: 'tool_started',
+        ts: '2026-07-10T14:30:00Z', backend: 'claude', tool_id: 'claude-call-1',
+        tool: { id: 'claude-call-1', name: 'Agent', input: { description: 'Claude helper', subagent_type: 'Explore' } }
+      }
+      const claudeFinish: Event = {
+        seq: 4, id: 'e-cl-2', session_id: 'chat-1', run_id: 'run-claude', type: 'tool_finished',
+        ts: '2026-07-10T14:30:02Z', backend: 'claude', tool_id: 'claude-call-1',
+        tool: { id: 'claude-call-1', name: 'Agent' }, output: 'All good', exit_code: 0
+      }
+      useAppStore.setState({
+        sessions: [mixedSession],
+        snapshots: {
+          'chat-1': {
+            session: mixedSession,
+            events: [cursorThought, cursorSubagent, claudeStart, claudeFinish],
+            queuedTurns: [], files: [], hasMoreEvents: false, filesTotal: 0, cachedAt: 1
+          }
+        }
+      })
+      const cursorTurn: ProgressItem = {
+        kind: 'progress', id: 'p-cursor', key: 'turn:run-cursor:activity', seq: 1, backend: 'cursor',
+        startedAt: '2026-07-10T14:29:00Z', stoppedAt: '2026-07-10T14:29:05Z', active: false, events: [cursorThought]
+      }
+      const claudeTurn: ProgressItem = {
+        kind: 'progress', id: 'p-claude', key: 'turn:run-claude:activity', seq: 3, backend: 'claude',
+        startedAt: '2026-07-10T14:30:00Z', stoppedAt: '2026-07-10T14:30:05Z', active: false, events: [claudeStart, claudeFinish]
+      }
+      render(
+        <div>
+          <TimelineRowView item={cursorTurn} sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()} />
+          <TimelineRowView item={claudeTurn} sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()} />
+        </div>
+      )
+      expect(screen.getAllByRole('button', { name: '1 subagent · 1 completed' })).toHaveLength(2)
+    })
   })
 })
 

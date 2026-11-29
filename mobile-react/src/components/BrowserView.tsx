@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Platform, StyleSheet, View } from 'react-native'
 import WebView, { type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview'
 import { ArrowLeft, ArrowRight, RotateCw } from 'lucide-react-native'
-import { releaseBrowserRouting, routeBrowserThroughServer } from 'agentsdock-browser-loopback'
+import { releaseBrowserRouting, routeBrowserThroughServer, suspendBrowserRouting } from 'agentsdock-browser-loopback'
 import { browserAddressURL } from '../lib/surfaces'
 import { client, useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
@@ -52,8 +52,19 @@ export function BrowserView({ surface }: { surface: Surface }) {
   // A new connection (another address of the server) is unvalidated until its health check: route once it is.
   const connected = useAppStore(state => state.connected)
   const validationRevision = useAppStore(state => state.validationRevision)
+  // Release the process-wide Android proxy override only when this tab unmounts or switches profile.
   useEffect(() => {
-    if (!connected || !client.isValidated) return
+    return () => {
+      void releaseBrowserRouting(webViewProfile)
+    }
+  }, [webViewProfile])
+  useEffect(() => {
+    if (!connected || !client.isValidated) {
+      // Keep the fail-closed proxy installed while this WebView stays mounted, so background requests
+      // from a server localhost page cannot fall through directly to the phone's own localhost.
+      void suspendBrowserRouting(webViewProfile)
+      return
+    }
     let current = true
     const tunnel = new URL(client.url(`/api/sessions/${encodeURIComponent(surface.id)}/ports/`))
     // The server's own address stays direct: the app's other web views load from it. Not when it is a
@@ -68,7 +79,6 @@ export function BrowserView({ surface }: { surface: Surface }) {
       .catch(() => { if (current) setRoutingState({ profile: webViewProfile, status: 'unavailable' }) })
     return () => {
       current = false
-      void releaseBrowserRouting(webViewProfile)
     }
   }, [webViewProfile, allHosts, connected, validationRevision])
   const navigated = (state: WebViewNavigation) => {

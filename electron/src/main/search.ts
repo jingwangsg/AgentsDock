@@ -29,6 +29,7 @@ export function searchableEventText(event: Event): string {
 }
 
 export function isSearchableEvent(event: Event): boolean {
+  if (event.imported === true && event.metadata_only === true) return false
   return [
     'turn_started', 'assistant_text', 'turn_finished', 'reasoning_summary', 'error',
     'job_created', 'job_ran', 'job_started', 'job_deferred', 'job_finished', 'job_error',
@@ -89,8 +90,15 @@ export function mergeTimelineSearchResults(
   onePerSession: boolean
 ): TimelineSearchResult[] {
   const unique = new Map<string, TimelineSearchResult>()
-  for (const result of [...preferred, ...fallback]) {
+  for (const result of preferred) {
     const key = onePerSession ? result.session_id : `${result.session_id}:${result.event_id}`
+    const current = unique.get(key)
+    if (!current || result.seq > current.seq) unique.set(key, result)
+  }
+  const preferredKeys = new Set(unique.keys())
+  for (const result of fallback) {
+    const key = onePerSession ? result.session_id : `${result.session_id}:${result.event_id}`
+    if (preferredKeys.has(key)) continue
     const current = unique.get(key)
     if (!current || result.seq > current.seq) unique.set(key, result)
   }

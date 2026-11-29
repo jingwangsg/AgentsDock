@@ -2,6 +2,7 @@ import { requireOptionalNativeModule } from 'expo-modules-core'
 
 interface BrowserRoutingNativeModule {
   routeAsync(profile: string, tunnelPrefix: string, token: string, directHosts: string[], allHosts: boolean): Promise<boolean>
+  suspendAsync?(profile: string): Promise<void>
   releaseAsync(profile: string): Promise<void>
 }
 
@@ -20,6 +21,11 @@ const nativeModule = requireOptionalNativeModule<BrowserRoutingNativeModule>('Ag
  */
 export async function routeBrowserThroughServer(profile: string, tunnelPrefix: string, token: string, directHosts: string[], allHosts: boolean): Promise<boolean> {
   return nativeModule ? nativeModule.routeAsync(profile, tunnelPrefix, token, directHosts, allHosts) : false
+}
+
+/** Pauses routing fail-closed while the tab stays mounted (keeps the proxy override refusing connections). */
+export async function suspendBrowserRouting(profile: string): Promise<void> {
+  await nativeModule?.suspendAsync?.(profile)
 }
 
 /** Ends the routing a tab started; a later tab's routing is left alone. */
