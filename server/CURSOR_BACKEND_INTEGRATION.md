@@ -56,7 +56,25 @@ Each turn launches the exact admitted executable in print mode with
 `--output-format stream-json`. The runner:
 
 - drains stderr concurrently with a bounded retained tail;
-- enforces startup, idle, absolute wall-clock, and post-terminal-exit limits;
+- enforces startup, idle, absolute wall-clock, and post-terminal-exit limits.
+  The idle limit (`AGENTSDOCK_CURSOR_IDLE_TIMEOUT_SECONDS`, 900 s without a
+  stream line) does not run while a tool call the CLI started is open: the CLI
+  prints nothing between a call's start line and its end line, for a sub-agent
+  (`task`), a shell command or an `await`. The absolute limit and Stop bound
+  such a call. The same holds while work that a call left in the background
+  still runs (a command started there or moved there at its timeout, a
+  sub-agent started there): the CLI stays alive and silent until that work
+  ends, also after the model has stopped calling tools. The call's result
+  names the work (`shellId` or `agentId`, with a `backgroundReason`), and the
+  CLI reports its end under the same id in a `task_notification` line or in
+  the result of an `await` call. A turn whose background command never ends
+  therefore stays open until Stop or the absolute limit.
+  A start that the idle limit ends is continued in the same turn:
+  the server starts the CLI again on the same conversation with the prompt
+  `go on` and adds a notice to the turn. After 3 continues in a row without a
+  tool call or text the turn fails, and its error says how often it was
+  continued. A start that ended with RESOURCE_EXHAUSTED is retried the same
+  way, after a wait, up to 8 times in a row;
 - treats unknown schema, approval requests, missing init/result events,
   logical `is_error`, nonzero exits, and timeout/stop conditions explicitly;
 - bounds assistant/reasoning/tool payloads and aggregate in-memory tool/text
@@ -93,8 +111,13 @@ the state directory's path contains the other shell's name, or when the file
 cannot be written or executed.
 
 The provider session identifier is bounded/validated before persistence or
-resume. It is stored when the CLI emits a valid initialization event, even if
-that turn later fails, so a retry can resume the provider-created session.
+resume. A chat is bound to it when a turn succeeds. A first turn that ends in
+another way (an error, a timeout, a CLI crash, Stop) binds the chat as well,
+once the CLI has saved a conversation for the chat's working directory: the
+next message resumes that conversation, with what the CLI had stored of the
+turn by then. The chat stays unbound when the CLI saved no conversation, for
+a scheduled standalone run, and when a retry within the turn begins another
+conversation.
 Instruction hashes and fork-memory consumption still wait for a successful
 terminal result. Later turns use `--resume`.
 
