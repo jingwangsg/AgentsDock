@@ -10589,6 +10589,66 @@ describe('server profile lifecycle', () => {
     expect(hub.remoteDeployStatus).toHaveBeenCalledTimes(2)
   })
 
+  it('follows a hub update into the hub restart: a poll the stopping hub no longer answers waits for the new hub', async () => {
+    const followed = (polls: Array<() => unknown>) => {
+      let instance = 'boot-1'
+      const hub = Object.assign(fakeClient({ health: async () => ({ ok: true, server_instance_id: instance }) }), {
+        listRemoteServers: vi.fn(async () => ({ servers: [hubRemote('r1')], running_job_id: 'job-9' })),
+        remoteDeployStatus: vi.fn(async () => {
+          const poll = polls.shift()!
+          // The hub is the new process by the time a poll is refused.
+          if (!polls.length) instance = 'boot-2'
+          return poll()
+        })
+      })
+      const { service, settings } = createProfileService({
+        'http://a.test:7850': [fakeClient(), fakeClient()],
+        // Upper bound: a followed job ends with background health probes of every profile.
+        [DEFAULT_SERVER_URL]: Array(4).fill(hub)
+      })
+      settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
+      const progress: string[] = []
+      return { progress, result: service.followRunningHubJob(value => progress.push(value.message)) }
+    }
+    const running = (phase: string, message: string) => () => ({ job_id: 'job-9', phase, done: false, error: null, server: null, log: [{ phase, message }] })
+    const refused = () => { throw new Error('connect ECONNREFUSED 127.0.0.1:7850') }
+
+    // The restart line was read; the hub restarts itself before the poll that would have read the finished job.
+    const restarted = followed([running('restart', 'Restarting the hub…'), refused])
+    await expect(restarted.result).resolves.toEqual({ failures: null })
+    expect(restarted.progress).toEqual(['Restarting the hub…'])
+
+    // A poll that fails in any other phase is the follow's failure.
+    const lost = followed([running('install', 'r1: Installing AgentsServer on r1…'), refused])
+    await expect(lost.result).rejects.toThrow('ECONNREFUSED')
+  })
+
+  it("leaves this app's own update-all, add and move to their own progress instead of following their hub job", async () => {
+    const hub = Object.assign(fakeClient(), {
+      listRemoteServers: vi.fn(async () => ({ servers: [hubRemote('r1')], running_job_id: 'job-9' })),
+      remoteDeployStatus: vi.fn(async () => ({ job_id: 'job-9', phase: 'complete', done: true, error: null, server: null, log: [{ phase: 'complete', message: 'Reachable' }] }))
+    })
+    const { service, settings } = createProfileService({
+      'http://a.test:7850': [fakeClient(), fakeClient()],
+      [DEFAULT_SERVER_URL]: Array(6).fill(hub)
+    })
+    settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
+    const own = service as unknown as { updatingAll: boolean; remoteDeploy: { client: unknown; jobId: string; cancelled: boolean } | null }
+
+    // Update & redeploy all runs one hub job per remote: following one would end the list's busy state with it.
+    own.updatingAll = true
+    await expect(service.followRunningHubJob(() => undefined)).resolves.toBeNull()
+    own.updatingAll = false
+    // An add or a move this app started shows that job's lines in its own form.
+    own.remoteDeploy = { client: hub, jobId: 'job-9', cancelled: false }
+    await expect(service.followRunningHubJob(() => undefined)).resolves.toBeNull()
+    expect(hub.remoteDeployStatus).not.toHaveBeenCalled()
+    // The same job id from anywhere else is followed.
+    own.remoteDeploy = null
+    await expect(service.followRunningHubJob(() => undefined)).resolves.toEqual({ failures: null })
+    expect(hub.remoteDeployStatus).toHaveBeenCalledExactlyOnceWith('job-9')
+  })
+
   it("update & redeploy all asks a server again while it still runs a CLI update, and its own results replace the redeploy's", async () => {
     // A redeploy's own CLI step stops waiting for a slow CLI after 3 minutes; the server then refuses every other update until that one ends.
     const stopped = 'CLI update stopped at Codex: no answer within 3 minutes; the update still runs on the server'

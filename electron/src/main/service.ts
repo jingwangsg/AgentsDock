@@ -1953,7 +1953,7 @@ export class AppService {
   /**
    * Settings → Servers opening: follows the deploy or Update & redeploy all the hub already runs (one a phone
    * started, or this app before its window reloaded) to its end, through the hub restart that ends an
-   * update-all. Null when the hub runs none or cannot be asked.
+   * update-all. Null when the hub runs none or cannot be asked, and for a job this app is running itself.
    */
   async followRunningHubJob(onProgress: (value: ServerSetupProgress) => void): Promise<{ failures: string | null } | null> {
     const joined = this.hubJobFollow
@@ -1973,15 +1973,26 @@ export class AppService {
       const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
       try {
         const jobId = await client.listRemoteServers().then(list => list.running_job_id, () => null)
-        if (!jobId) return null
+        // This app's own Update & redeploy all (one hub job per remote), add or move shows its progress itself.
+        // Following one of its jobs here too would end the list's busy state with that job, mid-sequence.
+        if (!jobId || this.updatingAll || this.remoteDeploy?.jobId === jobId) return null
         const previous = await hubInstanceId(client)
-        const job = await this.followHubJob(client, jobId, value => {
-          follow.latest = value
-          for (const listener of follow.listeners) listener(value)
-        })
-        if (job.restarting) await this.awaitNewHubInstance(client, previous)
+        let lastPhase = ''
+        let job: RemoteServerDeployJob | null = null
+        try {
+          job = await this.followHubJob(client, jobId, value => {
+            lastPhase = value.phase
+            follow.latest = value
+            for (const listener of follow.listeners) listener(value)
+          })
+        } catch (error) {
+          // The hub restarts itself a few seconds after its update-all job finishes: the poll that would have read
+          // the finished job can arrive after the stop. The restart line was already seen, so wait for the new hub.
+          if (lastPhase !== 'restart') throw error
+        }
+        if (!job || job.restarting) await this.awaitNewHubInstance(client, previous)
         this.requestInactiveProfileHealthSweep()
-        return { failures: job.error }
+        return { failures: job?.error ?? null }
       } finally {
         client.dispose()
       }
