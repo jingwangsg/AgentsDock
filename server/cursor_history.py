@@ -28,6 +28,7 @@ from contextlib import closing, suppress
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -138,13 +139,16 @@ def store_metadata(database: Path, root: Path) -> dict | None:
         # Do not return encryption keys, root blobs, or unrelated metadata.
         subagent = value.get("subagentInfo")
         raw_created = value.get("createdAt")
-        if isinstance(raw_created, (int, float)) and not isinstance(raw_created, bool):
-            created_at_ms: int | None = int(raw_created)
-        else:
-            try:
-                created_at_ms = int(database.stat().st_mtime * 1000)
-            except OSError:
-                created_at_ms = None
+        created_at_ms: int | None = None
+        if (
+            isinstance(raw_created, (int, float))
+            and not isinstance(raw_created, bool)
+            and math.isfinite(raw_created)
+            and raw_created > 0
+        ):
+            # Verified with Cursor CLI 2026.11.22: createdAt is Unix epoch milliseconds.
+            # Convert positive epoch seconds (< 1e11) to milliseconds; never fall back to mtime.
+            created_at_ms = int(raw_created * 1000) if raw_created < 100_000_000_000 else int(raw_created)
         return {
             "id": value.get("agentId"), "title": value.get("name"),
             "is_subagent": subagent is not None,
@@ -252,7 +256,12 @@ def _decode_protobuf_varint(data: bytes, pos: int) -> tuple[int, int] | None:
     return None
 
 
-def _pending_tool_calls_from_root_blob(data: bytes, cwd: str) -> list[str]:
+def _pending_tool_calls_from_root_blob(
+    data: bytes,
+    cwd: str,
+    *,
+    completed_call_ids: set[str] | None = None,
+) -> list[str]:
     """Read in-flight tool calls stored in protobuf field 4 of a sub-agent's latest root blob."""
     if not isinstance(data, (bytes, bytearray)):
         return []
@@ -294,6 +303,9 @@ def _pending_tool_calls_from_root_blob(data: bytes, cwd: str) -> list[str]:
                             continue
                         if block.get("type") not in {"tool-call", "tool_use"}:
                             continue
+                        call_id = str(block.get("toolCallId") or block.get("id") or "").strip()
+                        if completed_call_ids and call_id and call_id in completed_call_ids:
+                            continue
                         step = _format_subagent_step(
                             block.get("toolName") or block.get("name"),
                             block.get("args") if "args" in block else block.get("input"),
@@ -308,6 +320,110 @@ def _pending_tool_calls_from_root_blob(data: bytes, cwd: str) -> list[str]:
         else:
             break
     return steps[:4]
+
+
+def _bound_completed_steps(steps: list[str]) -> list[str]:
+    deduped: list[str] = []
+    for step in steps:
+        if not deduped or deduped[-1] != step:
+            deduped.append(step)
+    if len(deduped) > 4:
+        return [deduped[0], *deduped[-3:]]
+    return deduped
+
+
+def _steps_from_root_blob(
+    connection: sqlite3.Connection,
+    root_data: bytes,
+    cwd: str,
+    *,
+    target_run_index: int | None = None,
+) -> tuple[bool, list[str], list[str]]:
+    """Read verified completed (tool-call + tool-result) and in-flight steps from a sub-agent root blob.
+
+    Returns ``(has_message_blobs, completed_steps, interrupted_steps)``. When ``has_message_blobs`` is
+    True, ``completed_steps`` contains only tool calls that actually have a matching ``tool-result``
+    blob in ``ROOT_ENTRIES`` (so a step cut off by Stop and later flushed to ``.jsonl`` on resume is
+    never misreported as completed after rewind).
+    """
+    entries_end = ROOT_ENTRIES.match(root_data).end()
+    if entries_end == 0:
+        return False, [], _pending_tool_calls_from_root_blob(root_data, cwd)
+
+    messages: list[dict[str, Any]] = []
+    for offset in range(0, entries_end, 34):
+        blob_id = root_data[offset + 2:offset + 34].hex()
+        row = connection.execute("SELECT data FROM blobs WHERE id = ?", (blob_id,)).fetchone()
+        if not row or not isinstance(row[0], (bytes, bytearray)):
+            continue
+        try:
+            msg = json.loads(row[0])
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            continue
+        if isinstance(msg, dict):
+            messages.append(msg)
+
+    if not messages:
+        return False, [], _pending_tool_calls_from_root_blob(root_data, cwd)
+
+    run_index = -1
+    last_prompt: str | None = None
+    run_calls: list[tuple[str, str]] = []
+    completed_call_ids: set[str] = set()
+
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        if role == "user":
+            text = "".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
+            if "<user_query>" in text:
+                if text != last_prompt:
+                    last_prompt = text
+                    run_index += 1
+                    if target_run_index is None:
+                        run_calls = []
+                        completed_call_ids = set()
+                    elif run_index > target_run_index:
+                        break
+                continue
+        if target_run_index is not None and 0 <= run_index < target_run_index:
+            continue
+        if role == "assistant":
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") not in {"tool-call", "tool_use"}:
+                    continue
+                call_id = str(block.get("toolCallId") or block.get("id") or "").strip()
+                step = _format_subagent_step(
+                    block.get("toolName") or block.get("name"),
+                    block.get("args") if "args" in block else block.get("input"),
+                    cwd,
+                )
+                if step:
+                    run_calls.append((call_id, step))
+        if role in {"tool", "user"}:
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") in {"tool-result", "tool_result"}:
+                    call_id = str(block.get("toolCallId") or block.get("tool_use_id") or "").strip()
+                    if call_id:
+                        completed_call_ids.add(call_id)
+
+    completed_raw: list[str] = []
+    interrupted_steps: list[str] = []
+    for call_id, step in run_calls:
+        if call_id and call_id in completed_call_ids:
+            completed_raw.append(step)
+        elif step not in interrupted_steps:
+            interrupted_steps.append(step)
+    for pending_step in _pending_tool_calls_from_root_blob(root_data, cwd, completed_call_ids=completed_call_ids):
+        if pending_step not in interrupted_steps:
+            interrupted_steps.append(pending_step)
+    return True, _bound_completed_steps(completed_raw), interrupted_steps[:4]
 
 
 def _transcript_user_query_prompt(row: dict[str, Any]) -> str | None:
@@ -327,15 +443,19 @@ def _completed_steps_from_transcript(
     cwd: str,
     *,
     target_run_index: int | None = None,
+    interrupted_steps: list[str] | None = None,
 ) -> list[str]:
     if not safe_path(transcript, data_dir):
         return []
     first_step: str | None = None
-    recent_steps: deque[str] = deque(maxlen=4)
+    recent_steps: deque[str] = deque(maxlen=8)
     last_step: str | None = None
     total_steps = 0
     last_prompt: str | None = None
     run_index = -1
+    saw_tool_results = False
+    run_entries: list[tuple[str, str]] = []
+    completed_ids: set[str] = set()
     try:
         descriptor = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
@@ -366,31 +486,62 @@ def _completed_steps_from_transcript(
                             recent_steps.clear()
                             last_step = None
                             total_steps = 0
+                            saw_tool_results = False
+                            run_entries = []
+                            completed_ids = set()
                         elif run_index > target_run_index:
                             break
                     continue
                 if target_run_index is not None and 0 <= run_index < target_run_index:
                     continue
-                if row.get("role") != "assistant":
-                    continue
+                role = row.get("role")
                 message = row.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
                 if not isinstance(content, list):
                     continue
+                if role in {"user", "tool"}:
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") in {"tool_result", "tool-result"}:
+                            saw_tool_results = True
+                            tid = str(block.get("tool_use_id") or block.get("toolCallId") or "").strip()
+                            if tid:
+                                completed_ids.add(tid)
+                    continue
+                if role != "assistant":
+                    continue
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
                         step = _format_subagent_step(block.get("name"), block.get("input"), cwd)
-                        if step and step != last_step:
-                            if first_step is None:
-                                first_step = step
-                            recent_steps.append(step)
-                            last_step = step
-                            total_steps += 1
+                        tid = str(block.get("id") or block.get("toolCallId") or "").strip()
+                        if step:
+                            if tid:
+                                run_entries.append((tid, step))
+                            if step != last_step:
+                                if first_step is None:
+                                    first_step = step
+                                recent_steps.append(step)
+                                last_step = step
+                                total_steps += 1
     except OSError:
         return []
+    if saw_tool_results and run_entries:
+        verified = [step for tid, step in run_entries if tid in completed_ids]
+        return _bound_completed_steps(verified)
+    recent_list = list(recent_steps)
+    # In fallback mode (no store.db message blobs), a cut-off step flushed to .jsonl on resume
+    # appears at the tail of the run and matches interrupted_steps; never report it as completed.
+    if interrupted_steps:
+        interrupted_set = set(interrupted_steps)
+        while recent_list and recent_list[-1] in interrupted_set:
+            recent_list.pop()
+            total_steps = max(0, total_steps - 1)
+        if total_steps == 0:
+            return []
+        if first_step is not None and total_steps == 1 and first_step in interrupted_set and not recent_list:
+            return []
     if total_steps > 4 and first_step is not None:
-        return [first_step, *list(recent_steps)[-3:]]
-    return list(recent_steps)
+        return [first_step, *recent_list[-3:]]
+    return recent_list[-4:]
 
 
 def subagent_progress_summary(
@@ -402,9 +553,10 @@ def subagent_progress_summary(
 ) -> dict[str, Any]:
     """Summarize completed and in-flight tool steps of a stopped sub-agent (verified with 2026.11.22).
 
-    Completed steps come from the sub-agent's latest run in its plaintext JSONL transcript.
-    In-flight tool calls that were cut off before writing to the transcript are read from
-    protobuf field 4 of the sub-agent store's ``latestRootBlobId``. Never raises.
+    When ``store.db`` contains readable message blobs under ``latestRootBlobId``, completed steps
+    are verified directly against matching ``tool-result`` blobs so an interrupted tool call (even
+    one later flushed to ``.jsonl`` on resume before rewind) is never reported as completed. Falls
+    back to the plaintext JSONL transcript when message blobs are unavailable. Never raises.
     """
     empty: dict[str, Any] = {"completed_steps": [], "interrupted_steps": []}
     try:
@@ -415,6 +567,8 @@ def subagent_progress_summary(
         data_dir = data_root(real_cwd)
         bucket = root / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
         database = bucket / subagent_id / "store.db"
+        has_blob_steps = False
+        completed_steps: list[str] = []
         interrupted_steps: list[str] = []
         resolved_transcript = transcript
         if safe_path(database, root) and database.is_file():
@@ -423,7 +577,6 @@ def subagent_progress_summary(
                 try:
                     connection.execute("PRAGMA query_only = ON")
                     connection.execute("PRAGMA trusted_schema = OFF")
-                    connection.set_progress_handler(lambda: 1, 50_000)
                     meta_row = connection.execute(
                         "SELECT substr(value, 1, 32769) FROM meta WHERE key = '0' AND typeof(value) = 'text'",
                     ).fetchone()
@@ -447,20 +600,27 @@ def subagent_progress_summary(
                                     (root_blob_id,),
                                 ).fetchone()
                                 if blob_row and isinstance(blob_row[0], (bytes, bytearray)):
-                                    interrupted_steps = _pending_tool_calls_from_root_blob(bytes(blob_row[0]), real_cwd)
+                                    has_blob_steps, completed_steps, interrupted_steps = _steps_from_root_blob(
+                                        connection,
+                                        bytes(blob_row[0]),
+                                        real_cwd,
+                                        target_run_index=target_run_index,
+                                    )
                 finally:
                     connection.close()
             except (OSError, ValueError, RecursionError, sqlite3.Error):
                 pass
-        completed_steps = (
-            _completed_steps_from_transcript(
-                resolved_transcript,
-                data_dir,
-                real_cwd,
-                target_run_index=target_run_index,
+        if not has_blob_steps:
+            completed_steps = (
+                _completed_steps_from_transcript(
+                    resolved_transcript,
+                    data_dir,
+                    real_cwd,
+                    target_run_index=target_run_index,
+                    interrupted_steps=interrupted_steps,
+                )
+                if resolved_transcript is not None else []
             )
-            if resolved_transcript is not None else []
-        )
         return {"completed_steps": completed_steps, "interrupted_steps": interrupted_steps}
     except Exception:
         return empty
@@ -547,24 +707,35 @@ def _backup_sqlite_with_timeout(
     *,
     timeout_seconds: float = SQLITE_BACKUP_TIMEOUT_SECONDS,
 ) -> None:
-    """Copy a SQLite store in chunks with a wall-clock deadline so an exclusive lock cannot hang."""
-    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+    """Copy a SQLite store in a single step, timing out only while stalled on a lock.
 
-    def _progress(_status: int, _remaining: int, _total: int) -> None:
-        if time.monotonic() > deadline:
-            raise TimeoutError("Timed out copying Cursor SQLite store")
+    Using ``pages=-1`` matches SQLite's one-step backup so concurrent writers do not cause
+    chunk-by-chunk restarts and large stores on slow disks are never capped while copying;
+    ``progress`` still fires on ``SQLITE_BUSY`` / ``SQLITE_LOCKED`` so an exclusively locked
+    rollback-journal store aborts after ``timeout_seconds``.
+    """
+    stall_limit = max(0.05, float(timeout_seconds))
+    done_code = getattr(sqlite3, "SQLITE_DONE", 101)
+    busy_codes = {getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6)}
+    stalled_since: float | None = time.monotonic()
 
-    original.backup(target, pages=100, progress=_progress, sleep=0.05)
+    def _progress(status: int, _remaining: int, _total: int) -> None:
+        nonlocal stalled_since
+        if status == done_code:
+            return
+        if status in busy_codes:
+            now = time.monotonic()
+            if stalled_since is None:
+                stalled_since = now
+            elif now - stalled_since >= stall_limit:
+                raise TimeoutError("Timed out copying Cursor SQLite store")
+        else:
+            stalled_since = None
+
+    original.backup(target, pages=-1, progress=_progress, sleep=0.05)
 
 
-def copy_session(
-    provider_id: str,
-    copy_id: str,
-    cwd: str,
-    root_blob_id: str | None = None,
-    *,
-    timeout_seconds: float = SQLITE_BACKUP_TIMEOUT_SECONDS,
-) -> list[Path]:
+def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | None = None) -> list[Path]:
     """Copy a session's store under another id, for the CLI to resume as a session of its own.
 
     SQLite's backup reads a consistent store while the session's own CLI writes it. Returns every path
@@ -575,11 +746,10 @@ def copy_session(
     copy = source.with_name(copy_id)
     copy.mkdir(mode=0o700)
     try:
-        connect_timeout = min(0.5, max(0.05, float(timeout_seconds)))
-        original = sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=connect_timeout)
-        target = sqlite3.connect(copy / "store.db", timeout=connect_timeout)
+        original = sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True)
+        target = sqlite3.connect(copy / "store.db")
         try:
-            _backup_sqlite_with_timeout(original, target, timeout_seconds=timeout_seconds)
+            original.backup(target)
             metadata = json.loads(bytes.fromhex(target.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
             metadata["agentId"] = copy_id
             if root_blob_id is not None:
@@ -603,15 +773,19 @@ def subagent_rewind_root_blob_id(
     subagent_id: str,
     cwd: str,
     kept_runs: int,
+    *,
+    removed_resumes: int = 0,
 ) -> tuple[bool, str | None]:
     """Check whether a sub-agent store holds runs beyond ``kept_runs`` and find the root before them.
 
     Verified with Cursor CLI 2026.11.22: a sub-agent's store keeps every earlier root blob, just as a
     parent conversation's store does. Returns ``(needs_rewind, root_blob_id)``:
-    - ``(False, None)`` when the store has at most ``kept_runs`` runs (no removed turn resumed it);
+    - ``(False, None)`` when the store has at most ``kept_runs`` runs and ``removed_resumes == 0``;
     - ``(True, root_blob_id)`` when a later run exists and the root immediately before it is resolved;
-    - ``(True, None)`` when a later run exists but its pre-run root could not be uniquely determined.
+    - ``(True, None)`` when a rewind is required (``removed_resumes > 0`` or extra runs present) but
+      its pre-run root could not be uniquely determined (e.g. a removed run shared a kept run's prompt).
     """
+    must_rewind = removed_resumes > 0
     if not isinstance(subagent_id, str) or not IDENTIFIER.fullmatch(subagent_id) or kept_runs < 1:
         return True, None
     real_cwd = os.path.realpath(cwd)
@@ -633,7 +807,7 @@ def subagent_rewind_root_blob_id(
             metadata = json.loads(bytes.fromhex(row[0]))
             latest_id = metadata.get("latestRootBlobId") if isinstance(metadata, dict) else None
             if not isinstance(latest_id, str) or not latest_id:
-                return False, None
+                return (True, None) if must_rewind else (False, None)
             latest_row = connection.execute("SELECT data FROM blobs WHERE id = ?", (latest_id,)).fetchone()
             if not latest_row or not isinstance(latest_row[0], (bytes, bytearray)):
                 return True, None
@@ -668,7 +842,9 @@ def subagent_rewind_root_blob_id(
     except (OSError, ValueError, RecursionError, sqlite3.Error):
         return True, None
     if len(run_offsets) <= kept_runs:
-        return False, None
+        return (True, None) if must_rewind else (False, None)
+    if removed_resumes > 0 and len(run_offsets) < kept_runs + removed_resumes:
+        return True, None
     cut_offset = run_offsets[kept_runs]
     prev_offset = run_offsets[kept_runs - 1]
     exact = before.get(cut_offset)

@@ -925,11 +925,12 @@ class CursorRewindTests(CursorFixture, RewindFixture):
 
         m_sys = add_msg({"role": "system", "content": "sys"})
         m_u1 = add_msg({"role": "user", "content": [{"type": "text", "text": "<user_query>\nRun 1 work\n</user_query>"}]})
-        m_a1 = add_msg({"role": "assistant", "content": [{"type": "tool-call", "toolName": "Read", "args": {"path": "alpha.txt"}}]})
-        t1_root = add_root([m_sys, m_u1, m_a1])
+        m_a1 = add_msg({"role": "assistant", "content": [{"type": "tool-call", "toolCallId": "tc-alpha", "toolName": "Read", "args": {"path": "alpha.txt"}}]})
+        m_t1 = add_msg({"role": "tool", "content": [{"type": "tool-result", "toolCallId": "tc-alpha", "result": "ok"}]})
+        t1_root = add_root([m_sys, m_u1, m_a1, m_t1])
         m_u2 = add_msg({"role": "user", "content": [{"type": "text", "text": "<user_query>\nRun 2 work\n</user_query>"}]})
         m_a2 = add_msg({"role": "assistant", "content": [{"type": "text", "text": "Finished beta.txt"}]})
-        t2_root = add_root([m_sys, m_u1, m_a1, m_u2, m_a2])
+        t2_root = add_root([m_sys, m_u1, m_a1, m_t1, m_u2, m_a2])
 
         with sqlite3.connect(store_dir / "store.db") as db:
             db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
@@ -1106,6 +1107,216 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         finally:
             locker.rollback()
             locker.close()
+
+    def _create_multi_run_subagent_store(
+        self,
+        agent_id: str,
+        call_id: str,
+        runs: list[tuple[str, str]],
+        parent_id: str = "native-cursor",
+    ) -> Path:
+        import hashlib
+        import sqlite3
+        real_cwd = str(Path(self.cwd).resolve())
+        bucket = self.config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        store_dir = bucket / agent_id
+        store_dir.mkdir(parents=True, exist_ok=True)
+        blobs: dict[str, bytes] = {}
+
+        def add_msg(payload: dict) -> bytes:
+            raw = json.dumps(payload).encode("utf-8")
+            bid = hashlib.sha256(raw).hexdigest()
+            blobs[bid] = raw
+            return b"\x0a\x20" + bytes.fromhex(bid)
+
+        def add_root(entries: list[bytes]) -> str:
+            raw = b"".join(entries)
+            bid = hashlib.sha256(raw).hexdigest()
+            blobs[bid] = raw
+            return bid
+
+        entries = [add_msg({"role": "system", "content": "sys"})]
+        latest_root = add_root(entries)
+        tx_rows: list[dict] = []
+        for prompt_text, reply_text in runs:
+            entries.append(add_msg({"role": "user", "content": [{"type": "text", "text": f"<user_query>\n{prompt_text}\n</user_query>"}]}))
+            entries.append(add_msg({"role": "assistant", "content": [{"type": "text", "text": reply_text}]}))
+            latest_root = add_root(entries)
+            tx_rows.append({"role": "user", "message": {"content": [{"type": "text", "text": f"<user_query>\n{prompt_text}\n</user_query>"}]}})
+            tx_rows.append({"role": "assistant", "message": {"content": [{"type": "text", "text": reply_text}]}})
+
+        with sqlite3.connect(store_dir / "store.db") as db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+            db.execute(
+                "INSERT INTO meta VALUES ('0', ?)",
+                (json.dumps({
+                    "agentId": agent_id,
+                    "latestRootBlobId": latest_root,
+                    "subagentInfo": {
+                        "parentAgentId": parent_id,
+                        "rootParentAgentId": parent_id,
+                        "toolCallId": call_id,
+                        "typeName": "generalPurpose",
+                    },
+                }).encode().hex(),),
+            )
+            for bid, data in blobs.items():
+                db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (bid, data))
+
+        tx = (
+            cursor_history.data_root(real_cwd) / "projects" / cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / parent_id / "subagents" / f"{agent_id}.jsonl"
+        )
+        tx.parent.mkdir(parents=True, exist_ok=True)
+        tx.write_text("".join(json.dumps(r) + "\n" for r in tx_rows), encoding="utf-8")
+        return store_dir
+
+    async def test_copy_session_and_subagent_copy_succeed_under_concurrent_writer_and_large_store(self) -> None:
+        # S3: copy_session (for Edit / side questions) and copy_subagent_session (single-step pages=-1)
+        # must succeed swiftly under a frequent concurrent writer and on a multi-MB store without timing out.
+        import hashlib
+        import sqlite3
+        import threading
+        import time as _time
+
+        roots = self.conversation("Earlier question", "Second question")
+        self.cursor_chat()
+        parent_db = cursor_history.session_directory("native-cursor", str(self.cwd))[0] / "store.db"
+        with sqlite3.connect(parent_db) as db:
+            # Pad to ~16 MB (~4000 SQLite pages) so a chunked 100-page backup would restart repeatedly under a writer.
+            chunk = b"P" * (256 * 1024)
+            for idx in range(64):
+                db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (f"pad-{idx:03d}", chunk))
+            db.commit()
+
+        sub_dir = self._create_multi_run_subagent_store("agent-big", "call-big", [
+            ("Run 1 prompt", "Run 1 reply"),
+        ])
+        with sqlite3.connect(sub_dir / "store.db") as db:
+            chunk = b"S" * (256 * 1024)
+            for idx in range(32):
+                db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (f"subpad-{idx:03d}", chunk))
+            db.commit()
+
+        stop = threading.Event()
+        writer_commits = [0]
+
+        def busy_writer(db_path: Path) -> None:
+            conn = sqlite3.connect(db_path, timeout=5.0)
+            try:
+                counter = 0
+                while not stop.is_set():
+                    try:
+                        conn.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (f"live-{counter}", b"w" * 128))
+                        conn.commit()
+                        counter += 1
+                        writer_commits[0] += 1
+                    except sqlite3.OperationalError:
+                        pass
+                    _time.sleep(0.005)
+            finally:
+                conn.close()
+
+        t_parent = threading.Thread(target=busy_writer, args=(parent_db,), daemon=True)
+        t_parent.start()
+        _time.sleep(0.03)
+        try:
+            t0 = _time.monotonic()
+            copied = cursor_history.copy_session("native-cursor", "copy-concurrent-parent", str(self.cwd), roots[4])
+            dt = _time.monotonic() - t0
+        finally:
+            stop.set()
+            t_parent.join(timeout=2.0)
+        self.assertTrue((copied[0] / "store.db").is_file())
+        self.assertLess(dt, 4.0)
+        self.assertGreater(writer_commits[0], 0)
+
+        stop.clear()
+        writer_commits[0] = 0
+        t_sub = threading.Thread(target=busy_writer, args=(sub_dir / "store.db",), daemon=True)
+        t_sub.start()
+        _time.sleep(0.03)
+        try:
+            t0 = _time.monotonic()
+            sub_copied = cursor_history.copy_subagent_session(
+                "agent-big", "copy-concurrent-sub", "copy-concurrent-parent", str(self.cwd), timeout_seconds=2.0,
+            )
+            dt_sub = _time.monotonic() - t0
+        finally:
+            stop.set()
+            t_sub.join(timeout=2.0)
+        self.assertTrue((sub_copied[0] / "store.db").is_file())
+        self.assertLess(dt_sub, 2.0)
+
+    async def test_rewind_skips_subagent_on_ambiguous_prompt_and_dedups_repeated_tool_started(self) -> None:
+        # S8a: Removed run shares identical prompt text with kept run -> rewind boundary cannot be determined ->
+        # sub-agent is NOT offered on the forked conversation (Edit still succeeds).
+        roots = self.conversation("Earlier question", "Second question")
+        sess = self.cursor_chat()
+        same_prompt = "Continue the exact same task"
+        self._create_multi_run_subagent_store("agent-same-prompt", "call-a", [
+            (same_prompt, "Run 1 reply"),
+            (same_prompt, "Run 2 removed reply"),
+        ])
+        events = [
+            {"seq": 1, "type": "turn_started", "run_id": "first", "backend": "cursor", "prompt": "Earlier question"},
+            {"seq": 2, "type": "process_started", "run_id": "first", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": ""},
+            {"seq": 3, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-a", "name": "task", "input": {"description": "Same-prompt worker"}}},
+            {"seq": 4, "type": "turn_stopped", "run_id": "first", "backend": "cursor"},
+            {"seq": 5, "type": "turn_started", "run_id": "second", "backend": "cursor", "prompt": "Second question"},
+            {"seq": 6, "type": "process_started", "run_id": "second", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": roots[4]},
+            {"seq": 7, "type": "tool_started", "run_id": "second", "backend": "cursor",
+             "tool": {"id": "call-b", "name": "task", "input": {"description": "Same-prompt worker", "resume": "agent-same-prompt"}}},
+            {"seq": 8, "type": "tool_finished", "run_id": "second", "backend": "cursor", "tool_id": "call-b", "exit_code": 0, "output": "done"},
+            {"seq": 9, "type": "turn_finished", "run_id": "second", "backend": "cursor", "exit_code": 0},
+        ]
+        server.events_path("chat").write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        sess["latest_event_seq"] = 9
+
+        result = await server.rewind_session("chat", self.request("second"))
+        self.assertEqual(result["provider_rewind"], "cursor_fork")
+        self.assertNotIn("cursor_interrupted_subagents", sess)
+
+        # S8b: Repeated tool_started for the same (run_id, call_id) in an earlier run must NOT inflate kept_runs.
+        import sqlite3
+        roots2 = self.conversation("Earlier question", "Second question", provider_id="native-cursor-2")
+        sess2 = self.cursor_chat(provider_id="native-cursor-2")
+        sub_dir2 = self._create_multi_run_subagent_store("agent-dup-start", "call-dup", [
+            ("Run 1 prompt", "Run 1 reply"),
+            ("Run 2 removed prompt", "Run 2 removed reply"),
+        ], parent_id="native-cursor-2")
+        sub_root_before_run2 = None
+        with sqlite3.connect(sub_dir2 / "store.db") as db:
+            meta2 = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+            latest2 = meta2["latestRootBlobId"]
+        events2 = [
+            {"seq": 1, "type": "turn_started", "run_id": "first", "backend": "cursor", "prompt": "Earlier question"},
+            {"seq": 2, "type": "process_started", "run_id": "first", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": ""},
+            {"seq": 3, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-dup", "name": "task", "input": {"description": "Dup worker"}}},
+            # Duplicate tool_started of the same call after reconnect/retry in the same run:
+            {"seq": 4, "type": "tool_started", "run_id": "first", "backend": "cursor",
+             "tool": {"id": "call-dup", "name": "task", "input": {"description": "Dup worker"}}},
+            {"seq": 5, "type": "turn_stopped", "run_id": "first", "backend": "cursor"},
+            {"seq": 6, "type": "turn_started", "run_id": "second", "backend": "cursor", "prompt": "Second question"},
+            {"seq": 7, "type": "process_started", "run_id": "second", "backend": "cursor", "cwd": str(self.cwd), "cursor_root_blob_id": roots2[4]},
+            {"seq": 8, "type": "tool_started", "run_id": "second", "backend": "cursor",
+             "tool": {"id": "call-r2", "name": "task", "input": {"description": "Dup worker", "resume": "agent-dup-start"}}},
+            {"seq": 9, "type": "tool_finished", "run_id": "second", "backend": "cursor", "tool_id": "call-r2", "exit_code": 0, "output": "done"},
+            {"seq": 10, "type": "turn_finished", "run_id": "second", "backend": "cursor", "exit_code": 0},
+        ]
+        server.events_path("chat").write_text("".join(json.dumps(e) + "\n" for e in events2), encoding="utf-8")
+        sess2["latest_event_seq"] = 10
+
+        result2 = await server.rewind_session("chat", self.request("second"))
+        self.assertEqual(result2["provider_rewind"], "cursor_fork")
+        copied_id = sess2["cursor_interrupted_subagents"][0]["agent_id"]
+        with sqlite3.connect(sub_dir2.parent / copied_id / "store.db") as db:
+            copied_meta = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+            sub_root_before_run2 = copied_meta["latestRootBlobId"]
+        self.assertNotEqual(sub_root_before_run2, latest2)
 
     async def test_a_standalone_run_does_not_decide_the_cursor_conversation(self) -> None:
         # A standalone run starts the CLI in a session of its own: the chat's store holds nothing of it.

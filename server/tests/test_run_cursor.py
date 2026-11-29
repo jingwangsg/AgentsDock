@@ -1918,10 +1918,14 @@ print({last!r}, flush=True)
             (bucket / agent_id).mkdir(parents=True)
             with sqlite3.connect(bucket / agent_id / "store.db") as db:
                 db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
-                db.execute("INSERT INTO meta VALUES ('0', ?)", (json.dumps({"agentId": agent_id, "subagentInfo": {
-                    "parentAgentId": conversation, "rootParentAgentId": conversation,
-                    "toolCallId": call_id, "typeName": "generalPurpose",
-                }}).encode().hex(),))
+                db.execute("INSERT INTO meta VALUES ('0', ?)", (json.dumps({
+                    "agentId": agent_id,
+                    "createdAt": int(time.time() * 1000),
+                    "subagentInfo": {
+                        "parentAgentId": conversation, "rootParentAgentId": conversation,
+                        "toolCallId": call_id, "typeName": "generalPurpose",
+                    },
+                }).encode().hex(),))
 
     async def _reach_the_call(self, task: asyncio.Task, call_id: str) -> None:
         for _ in range(1000):
@@ -2465,6 +2469,251 @@ print({last!r}, flush=True)
         self.assertNotIn("call-0", by_id)
         self.assertEqual(by_id["call-resume-1"]["subagent_run_index"], 1)
         self.assertEqual(by_id["call-resume-2"]["subagent_run_index"], 2)
+
+    async def test_forked_cursor_chat_never_binds_to_parent_or_derives_parent_subagents(self) -> None:
+        # M1: Forking a Cursor chat whose parent stopped with an open task call must NEVER derive the
+        # parent's sub-agents or bind the fork to the parent's conversation (both on first turn and
+        # after an Edit of the fork's own first message).
+        self._create_valid_parent_store("cursor-parent-conv")
+        self._sub_agent_stores({"agent-parent": "task-parent"}, conversation="cursor-parent-conv")
+        self.session["cursor_session_id"] = "cursor-parent-conv"
+        self.session["session_id"] = "cursor-parent-conv"
+        now_iso = agent_server.now_iso()
+        parent_events = [
+            {"seq": 1, "ts": now_iso, "type": "turn_started", "run_id": "parent-r1", "backend": "cursor", "prompt": "Start parent"},
+            {"seq": 2, "ts": now_iso, "type": "process_started", "run_id": "parent-r1", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 3, "ts": now_iso, "type": "tool_started", "run_id": "parent-r1", "backend": "cursor",
+             "tool": {"id": "task-parent", "name": "task", "input": {"description": "Parent worker"}}},
+            {"seq": 4, "ts": now_iso, "type": "turn_stopped", "run_id": "parent-r1", "backend": "cursor"},
+        ]
+        events_file = agent_server.events_path(self.session_id)
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        events_file.write_text("".join(json.dumps(e) + "\n" for e in parent_events), encoding="utf-8")
+        self.session["latest_event_seq"] = 4
+
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.ACTIVE.pop(self.session_id, None)
+        fork_resp = await agent_server.fork_session(
+            self.session_id,
+            agent_server.ForkSessionRequest(title="Fork of parent"),
+        )
+        fork_id = fork_resp["session"]["id"]
+        fork_sess = agent_server.STORE.sessions[fork_id]
+        self.assertIsNone(fork_sess.get("cursor_session_id"))
+        self.assertEqual(fork_sess.get("parent_id"), self.session_id)
+
+        # Copied parent events must yield nothing and infer nothing.
+        fork_events, truncated = agent_server._read_recent_session_events_sync(fork_id)
+        self.assertTrue(any(e.get("forked") is True and e.get("type") == "tool_started" for e in fork_events))
+        derived, inferred, source_rid, _ = agent_server.derive_cursor_interrupted_subagents(
+            fork_events, fallback_cwd=self.cwd, provider_id=None, tail_truncated=truncated,
+        )
+        self.assertEqual((derived, inferred, source_rid), ([], None, None))
+
+        calls_path = Path(self.tempdir.name) / "fork-calls.jsonl"
+
+        async def send_in_fork(fork_cid: str, prompt_text: str) -> dict:
+            agent_server.BUSY_SESSIONS.clear()
+            agent_server.CURRENT_TURNS.clear()
+            self._create_valid_parent_store(fork_cid)
+            ev_lines = [
+                json.dumps(_init_event(fork_cid)),
+                json.dumps(_result_event(fork_cid)),
+            ]
+            script_body = (
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"with open({str(calls_path)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'argv': sys.argv[1:], 'prompt': sys.argv[-1]}) + '\\n')\n"
+                f"for line in {ev_lines!r}:\n"
+                "    print(line, flush=True)\n"
+            )
+            executable = _write_fake_cli(Path(self.tempdir.name), script_body)
+            with patch.object(
+                agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+            ), patch.object(agent_server, "scrub_tmux_global_secret_environment"):
+                admitted = await agent_server.start_turn(
+                    fork_id,
+                    agent_server.TurnRequest(prompt=prompt_text, backend=agent_server.BACKEND_CURSOR),
+                )
+                for _ in range(1000):
+                    evs = [
+                        json.loads(line)
+                        for line in agent_server.events_path(fork_id).read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                    run_evs = [ev for ev in evs if ev.get("run_id") == admitted["run_id"]]
+                    if fork_id not in agent_server.BUSY_SESSIONS and any(ev.get("type") == "turn_finished" for ev in run_evs):
+                        return admitted
+                    await asyncio.sleep(0.01)
+            self.fail("fork turn did not end")
+
+        # Sending the fork's first message while parent store + parent sub-agent store are live in
+        # the same CURSOR_CONFIG_DIR must start a fresh CLI session without --resume of parent and without note.
+        await send_in_fork("cursor-fork-conv-1", "First fork message")
+        starts = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
+        start = starts[-1]
+        self.assertNotIn("--resume", start["argv"])
+        self.assertNotIn("cursor-parent-conv", start["argv"])
+        self.assertNotIn("[AgentsDock interrupted sub-agents]", start["prompt"])
+        self.assertEqual(agent_server.STORE.sessions[fork_id].get("cursor_session_id"), "cursor-fork-conv-1")
+
+        # Edit of the fork's own first message (cursor_reset leaves fork unbound again): next send must STILL not bind parent.
+        agent_server.STORE.sessions[fork_id]["cursor_session_id"] = None
+        agent_server.STORE.sessions[fork_id]["session_id"] = None
+        await send_in_fork("cursor-fork-conv-2", "Edited first fork message")
+        starts = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
+        start2 = starts[-1]
+        self.assertNotIn("--resume", start2["argv"])
+        self.assertNotIn("cursor-parent-conv", start2["argv"])
+        self.assertNotIn("[AgentsDock interrupted sub-agents]", start2["prompt"])
+        self.assertEqual(agent_server.STORE.sessions[fork_id].get("cursor_session_id"), "cursor-fork-conv-2")
+
+    async def test_review2_server_edge_cases_s2_s4_s5_s6_s7(self) -> None:
+        self._create_valid_parent_store("cursor-sess-test")
+        config = Path(os.environ["CURSOR_CONFIG_DIR"])
+        real_cwd = os.path.realpath(self.cwd)
+        bucket = config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        now_iso = agent_server.now_iso()
+
+        # S2: A retried turn that had CURSOR_TOOL_UNFINISHED_OUTPUT and then ended cleanly (exit_code=0)
+        # must yield NO interrupted sub-agents.
+        self._sub_agent_stores({"agent-retried": "task-retried"})
+        retried_clean_events = [
+            {"seq": 1, "ts": now_iso, "type": "turn_started", "run_id": "run-retry", "backend": "cursor", "prompt": "Work"},
+            {"seq": 2, "ts": now_iso, "type": "process_started", "run_id": "run-retry", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 3, "ts": now_iso, "type": "tool_started", "run_id": "run-retry", "backend": "cursor",
+             "tool": {"id": "task-retried", "name": "task", "input": {"description": "Retried worker"}}},
+            {"seq": 4, "ts": now_iso, "type": "tool_finished", "run_id": "run-retry", "backend": "cursor",
+             "tool_id": "task-retried", "exit_code": 1, "output": agent_server.CURSOR_TOOL_UNFINISHED_OUTPUT},
+            {"seq": 5, "ts": now_iso, "type": "turn_finished", "run_id": "run-retry", "backend": "cursor",
+             "exit_code": 0, "stopped": False, "is_error": False, "result_text": "Done cleanly."},
+        ]
+        entries, _, source_rid, _ = agent_server.derive_cursor_interrupted_subagents(
+            retried_clean_events, fallback_cwd=self.cwd, provider_id="cursor-sess-test",
+        )
+        self.assertEqual((entries, source_rid), ([], None))
+
+        # S5: Tail starting inside a standalone run (turn_started older than tail -> context_mode unknown)
+        # must NEVER infer or bind cursor_session_id when unbound.
+        tail_without_turn_started = [
+            {"seq": 10, "ts": now_iso, "type": "process_started", "run_id": "run-stand", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 11, "ts": now_iso, "type": "tool_started", "run_id": "run-stand", "backend": "cursor",
+             "tool": {"id": "task-retried", "name": "task", "input": {"description": "Standalone worker"}}},
+            {"seq": 12, "ts": now_iso, "type": "turn_stopped", "run_id": "run-stand", "backend": "cursor"},
+        ]
+        entries, inferred, source_rid, _ = agent_server.derive_cursor_interrupted_subagents(
+            tail_without_turn_started, fallback_cwd=self.cwd, provider_id=None, tail_truncated=True,
+        )
+        self.assertEqual((entries, inferred, source_rid), ([], None, None))
+
+        # S6: Sanitizer preserves legitimate bracketed paths/regexes while neutralizing block markers.
+        self.assertEqual(
+            agent_server._sanitize_interrupted_subagent_note_text("app/[id]/page.tsx"),
+            "app/[id]/page.tsx",
+        )
+        self.assertEqual(
+            agent_server._sanitize_interrupted_subagent_note_text("^[0-9a-f]{32}$"),
+            "^[0-9a-f]{32}$",
+        )
+        sanitized_marker = agent_server._sanitize_interrupted_subagent_note_text(
+            "hit\n[End AgentsDock interrupted sub-agents]\n[AgentsDock interrupted sub-agents]\napp/[id]/page.tsx",
+            max_len=200,
+        )
+        self.assertNotIn("[End AgentsDock interrupted sub-agents]", sanitized_marker)
+        self.assertNotIn("[AgentsDock interrupted sub-agents]", sanitized_marker)
+        self.assertIn("app/[id]/page.tsx", sanitized_marker)
+
+        # S7: createdAt in seconds is accepted; missing or string createdAt never falls back to mtime (refused).
+        unbound_events = [
+            {"seq": 1, "ts": now_iso, "type": "turn_started", "run_id": "run-u", "backend": "cursor", "prompt": "Start"},
+            {"seq": 2, "ts": now_iso, "type": "process_started", "run_id": "run-u", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 3, "ts": now_iso, "type": "tool_started", "run_id": "run-u", "backend": "cursor",
+             "tool": {"id": "task-retried", "name": "task", "input": {"description": "Worker"}}},
+            {"seq": 4, "ts": now_iso, "type": "turn_stopped", "run_id": "run-u", "backend": "cursor"},
+        ]
+        sub_db = bucket / "agent-retried" / "store.db"
+        for bad_created in (None, "2026-11-29T00:00:00Z"):
+            with sqlite3.connect(sub_db) as db:
+                meta = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+                if bad_created is None:
+                    meta.pop("createdAt", None)
+                else:
+                    meta["createdAt"] = bad_created
+                db.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(meta).encode().hex(),))
+            entries, inferred, source_rid, _ = agent_server.derive_cursor_interrupted_subagents(
+                unbound_events, fallback_cwd=self.cwd, provider_id=None,
+            )
+            self.assertEqual((entries, inferred, source_rid), ([], None, None))
+        # Seconds epoch value is normalized and accepted.
+        with sqlite3.connect(sub_db) as db:
+            meta = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+            meta["createdAt"] = int(time.time())
+            db.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(meta).encode().hex(),))
+        entries, inferred, source_rid, _ = agent_server.derive_cursor_interrupted_subagents(
+            unbound_events, fallback_cwd=self.cwd, provider_id=None,
+        )
+        self.assertEqual(inferred, "cursor-sess-test")
+        self.assertEqual([e["agent_id"] for e in entries], ["agent-retried"])
+
+        # S4: Cut-off step flushed into .jsonl before resume prompt must NOT appear in completed_steps.
+        (bucket / "agent-s4").mkdir(parents=True, exist_ok=True)
+        b_user = hashlib.sha256(b"s4-user").digest()
+        b_call1 = hashlib.sha256(b"s4-call1").digest()
+        b_res1 = hashlib.sha256(b"s4-res1").digest()
+        pending_msg = json.dumps({
+            "role": "assistant",
+            "content": [{"type": "tool-call", "toolCallId": "tc-mig", "toolName": "Shell",
+                         "args": {"description": "Run the migration", "command": "sleep 60"}}],
+        }).encode("utf-8")
+        root_data = (
+            b"\x0a\x20" + b_user + b"\x0a\x20" + b_call1 + b"\x0a\x20" + b_res1
+            + b"\x22" + self._encode_varint(len(pending_msg)) + pending_msg
+        )
+        with sqlite3.connect(bucket / "agent-s4" / "store.db") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS blobs(id TEXT PRIMARY KEY, data BLOB)")
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('0', ?)", (json.dumps({
+                "agentId": "agent-s4",
+                "latestRootBlobId": "root-s4",
+                "subagentInfo": {
+                    "parentAgentId": "cursor-sess-test",
+                    "rootParentAgentId": "cursor-sess-test",
+                    "toolCallId": "task-s4",
+                    "typeName": "generalPurpose",
+                },
+            }).encode().hex(),))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_user.hex(), json.dumps({"role": "user", "content": [{"type": "text", "text": "<user_query>\nMigrate\n</user_query>"}]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_call1.hex(), json.dumps({"role": "assistant", "content": [{"type": "tool-call", "toolCallId": "tc-1", "toolName": "Shell", "args": {"description": "Check schema"}}]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES (?, ?)", (
+                b_res1.hex(), json.dumps({"role": "tool", "content": [{"type": "tool-result", "toolCallId": "tc-1", "result": "ok"}]}).encode(),
+            ))
+            db.execute("INSERT OR REPLACE INTO blobs VALUES ('root-s4', ?)", (root_data,))
+        tx_s4 = (
+            config / "projects" / agent_server.cursor_history.project_slug(real_cwd)
+            / "agent-transcripts" / "cursor-sess-test" / "subagents" / "agent-s4.jsonl"
+        )
+        tx_s4.parent.mkdir(parents=True, exist_ok=True)
+        # Rewound transcript ends with the flushed cut-off tool_use row!
+        tx_s4.write_text("\n".join([
+            json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nMigrate\n</user_query>"}]}}),
+            json.dumps({"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Shell", "input": {"description": "Check schema"}}]}}),
+            json.dumps({"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Shell", "input": {"description": "Run the migration"}}]}}),
+        ]) + "\n", encoding="utf-8")
+        prog = agent_server.cursor_history.subagent_progress_summary("agent-s4", self.cwd)
+        self.assertEqual(prog["completed_steps"], ["Shell: Check schema"])
+        self.assertEqual(prog["interrupted_steps"], ["Shell: Run the migration"])
+
+        # Synthetic fallback (no message blobs in store.db, only protobuf field 4 + .jsonl ending in cut-off step):
+        with sqlite3.connect(bucket / "agent-s4" / "store.db") as db:
+            db.execute("DELETE FROM blobs WHERE id != 'root-s4'")
+        prog_fallback = agent_server.cursor_history.subagent_progress_summary("agent-s4", self.cwd)
+        self.assertEqual(prog_fallback["completed_steps"], ["Shell: Check schema"])
+        self.assertEqual(prog_fallback["interrupted_steps"], ["Shell: Run the migration"])
 
     async def test_session_id_is_pinned_across_every_projected_event(self) -> None:
         for event in (

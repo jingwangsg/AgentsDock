@@ -34377,11 +34377,18 @@ def _subagent_run_ended_in_transcript(transcript: Path, run_index: int | None) -
     return latest_ended if run_index is None else False
 
 
+_CURSOR_INTERRUPTED_NOTE_MARKER_RE = re.compile(
+    r"\[\s*((?:end\s+)?agentsdock\s+interrupted\s+sub-agents)\s*\]",
+    re.IGNORECASE,
+)
+
+
 def _sanitize_interrupted_subagent_note_text(value: object, *, max_len: int = 120) -> str:
     """Bound and sanitize text placed inside the `[AgentsDock interrupted sub-agents]` block.
 
-    Collapses newlines/control characters and neutralizes `[` / `]` so sub-agent metadata or step
-    text can never close or imitate the server-written block delimiters.
+    Collapses newlines/control characters and strips brackets from the block's own delimiter
+    marker strings so legitimate bracketed text (e.g. `app/[id]/page.tsx`, regexes) stays intact
+    while step text can never close or imitate the server-written block delimiters.
     """
     if not isinstance(value, str):
         return ""
@@ -34390,7 +34397,7 @@ def _sanitize_interrupted_subagent_note_text(value: object, *, max_len: int = 12
         for ch in value
     )
     cleaned = " ".join(cleaned.split())
-    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    cleaned = _CURSOR_INTERRUPTED_NOTE_MARKER_RE.sub(r"\1", cleaned)
     return cleaned[:max_len].strip()
 
 
@@ -34449,18 +34456,23 @@ def derive_cursor_interrupted_subagents(
     noted_run_id: str | None = None,
     aliases: dict[str, Any] | None = None,
     tail_truncated: bool = False,
+    allow_provider_inference: bool = True,
 ) -> tuple[list[dict[str, Any]], str | None, str | None, dict[str, int]]:
     """Derive interrupted Cursor sub-agents from durable session events and native stores.
 
     Path-independent: recognizes unfinished `task` calls regardless of how the turn ended
     (normal Stop, forced Stop, graceful shutdown with SIGTERM to server alone or server+CLI,
-    or SIGKILL crash). Returns ``(entries, effective_provider_id, source_run_id, kept_runs_by_agent)``.
+    or SIGKILL crash). Ignores events copied from a parent chat during fork, runs that ended
+    cleanly, and runs whose context mode is standalone or unknown (when unbound).
+    Returns ``(entries, effective_provider_id, source_run_id, kept_runs_by_agent)``.
     Returned entries contain only identity fields (no step text).
     """
     runs: dict[str, dict[str, Any]] = {}
     run_order: list[str] = []
     run_task_states: dict[str, dict[str, str]] = {}
     for event in events:
+        if event.get("forked") is True or event.get("original_session_id"):
+            continue
         rid = str(event.get("run_id") or "")
         if not rid:
             continue
@@ -34468,7 +34480,7 @@ def derive_cursor_interrupted_subagents(
         if info is None:
             info = {
                 "backend": "",
-                "context_mode": "chat",
+                "context_mode": None,
                 "purpose": None,
                 "started_ts_ms": None,
                 "stopped": False,
@@ -34485,7 +34497,7 @@ def derive_cursor_interrupted_subagents(
             info["context_mode"] = str(
                 event.get("provider_context_mode")
                 or event.get("job_context_mode")
-                or info["context_mode"]
+                or "chat"
             ).strip().lower()
             info["purpose"] = event.get("purpose")
             ts_ms = _parse_event_timestamp_ms(event.get("ts"))
@@ -34537,11 +34549,13 @@ def derive_cursor_interrupted_subagents(
             info = runs[rid]
             if info["backend"] != BACKEND_CURSOR or info["context_mode"] == "standalone":
                 continue
+            if info["context_mode"] is None and not provider_id:
+                continue
             if noted_run_id and rid == noted_run_id:
                 return [], provider_id, None, {}
             tasks = run_task_states.get(rid) or {}
-            has_cut_off_task = any(
-                state == "open" or (state == "background" and not info["clean_success"])
+            has_cut_off_task = (not info["clean_success"]) and any(
+                state in {"open", "background"}
                 for state in tasks.values()
             )
             if has_cut_off_task:
@@ -34555,17 +34569,20 @@ def derive_cursor_interrupted_subagents(
             return [], provider_id, None, {}
 
     target_info = runs.get(target_run_id)
-    if target_info is not None and target_info["context_mode"] == "standalone":
+    if target_info is not None and (target_info["context_mode"] == "standalone" or target_info["clean_success"]):
         return [], provider_id, None, {}
 
     run_cwd = str(fallback_cwd or DEFAULT_CWD)
     run_provider_id = str(provider_id or "").strip() or None
     prior_resumes: dict[str, int] = {}
+    seen_task_calls: set[tuple[str, str]] = set()
     all_task_calls: list[tuple[str, str]] = []
     target_calls: OrderedDict[str, dict[str, Any]] = OrderedDict()
     target_seen = False
 
     for event in events:
+        if event.get("forked") is True or event.get("original_session_id"):
+            continue
         etype = str(event.get("type") or "")
         rid = str(event.get("run_id") or "")
         if rid == target_run_id:
@@ -34580,7 +34597,7 @@ def derive_cursor_interrupted_subagents(
                     return [], run_provider_id, None, {}
             elif etype == "process_started" and event.get("cwd"):
                 run_cwd = str(event.get("cwd") or run_cwd)
-            elif etype == "provider_session" and not run_provider_id:
+            elif etype == "provider_session" and not run_provider_id and allow_provider_inference:
                 candidate_pid = str(event.get("provider_session_id") or event.get("session_id") or "").strip()
                 if candidate_pid and event.get("backend") in (None, "", BACKEND_CURSOR):
                     run_provider_id = candidate_pid
@@ -34588,6 +34605,7 @@ def derive_cursor_interrupted_subagents(
                 tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
                 call_id = str(tool.get("id") or "")
                 if tool.get("name") == "task" and call_id and call_id not in target_calls:
+                    seen_task_calls.add((rid, call_id))
                     tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
                     raw_resume = str(tool_input.get("resume") or "").strip()
                     canonical_resume = _resolve_cursor_subagent_alias(raw_resume, aliases) if raw_resume else ""
@@ -34620,19 +34638,21 @@ def derive_cursor_interrupted_subagents(
             if not target_seen and etype == "tool_started":
                 tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
                 call_id = str(tool.get("id") or "")
-                if tool.get("name") == "task":
+                if tool.get("name") == "task" and call_id and (rid, call_id) not in seen_task_calls:
+                    seen_task_calls.add((rid, call_id))
                     tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
                     raw_resume = str(tool_input.get("resume") or "").strip()
                     canonical = _resolve_cursor_subagent_alias(raw_resume, aliases) if raw_resume else ""
                     if canonical:
                         prior_resumes[canonical] = prior_resumes.get(canonical, 0) + 1
-                    if call_id:
-                        all_task_calls.append((call_id, canonical))
+                    all_task_calls.append((call_id, canonical))
 
     target_clean = bool(target_info and target_info["clean_success"])
+    if target_clean:
+        return [], run_provider_id, None, {}
     cut_off = [
         entry for entry in target_calls.values()
-        if entry["state"] == "open" or (entry["state"] == "background" and not target_clean)
+        if entry["state"] in {"open", "background"}
     ]
     if not cut_off:
         return [], run_provider_id, None, {}
@@ -34659,21 +34679,22 @@ def derive_cursor_interrupted_subagents(
         return [], run_provider_id, None, {}
 
     if not run_provider_id:
-        # Unbound first-turn inference: require both matching call_id and a store created at or
-        # after the run's start (with 60s clock-skew margin), plus find_session validation, so an
-        # older conversation's store in the same directory can never be misbound.
-        run_started_ms = target_info.get("started_ts_ms") if target_info else None
+        # Unbound first-turn inference: forbidden on forks (allow_provider_inference=False) and on
+        # runs whose turn_started was outside the tail (unknown context_mode). Requires matching
+        # call_id, readable store createdAt at or after run start (60s skew margin), and
+        # find_session validation so an older or standalone conversation can never be misbound.
+        if not allow_provider_inference or not target_info or target_info.get("context_mode") != "chat":
+            return [], None, None, {}
+        run_started_ms = target_info.get("started_ts_ms")
+        if run_started_ms is None:
+            return [], None, None, {}
         roots: set[str] = set()
         for _, store, _ in resolved:
             root_parent = str(store.get("root_parent_id") or "").strip()
             if not root_parent:
                 continue
             store_created_ms = store.get("created_at_ms")
-            if (
-                run_started_ms is not None
-                and isinstance(store_created_ms, int)
-                and store_created_ms < run_started_ms - 60_000
-            ):
+            if not isinstance(store_created_ms, int) or store_created_ms < run_started_ms - 60_000:
                 continue
             roots.add(root_parent)
         if len(roots) == 1:
@@ -79236,6 +79257,7 @@ async def _start_turn_locked(
                 try:
                     fallback_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
                     current_cursor_id = str(sess.get("cursor_session_id") or "").strip() or None
+                    is_forked_chat = bool(sess.get("parent_id") or sess.get("memory_forked"))
                     noted_run_id = str(sess.get("cursor_interrupted_subagents_noted_run_id") or "").strip() or None
                     aliases = (
                         dict(sess["cursor_subagent_aliases"])
@@ -79252,8 +79274,9 @@ async def _start_turn_locked(
                         noted_run_id=noted_run_id,
                         aliases=aliases,
                         tail_truncated=tail_truncated,
+                        allow_provider_inference=not is_forked_chat,
                     )
-                    if inferred_provider_id and not current_cursor_id:
+                    if inferred_provider_id and not current_cursor_id and not is_forked_chat:
                         await STORE.save_provider_session(session_id, inferred_provider_id, BACKEND_CURSOR)
                         # load-bearing: `sess` was shallow-copied above for executable pinning; keep it in sync
                         # so `run_cursor` passes `--resume <inferred_provider_id>` and reads the right root blob.
@@ -99918,6 +99941,26 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                             provider_id=old_cursor_session_id,
                             aliases=existing_aliases,
                         )
+                        removed_resumes_by_agent: dict[str, int] = {}
+                        seen_removed_calls: set[tuple[str, str]] = set()
+                        for ev in removed:
+                            if ev.get("forked") is True or ev.get("original_session_id"):
+                                continue
+                            if ev.get("type") != "tool_started":
+                                continue
+                            tool = ev.get("tool") if isinstance(ev.get("tool"), dict) else {}
+                            call_id = str(tool.get("id") or "")
+                            rid = str(ev.get("run_id") or "")
+                            if tool.get("name") != "task" or not call_id or (rid, call_id) in seen_removed_calls:
+                                continue
+                            seen_removed_calls.add((rid, call_id))
+                            tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
+                            raw_resume = str(tool_input.get("resume") or "").strip()
+                            if raw_resume:
+                                canonical = _resolve_cursor_subagent_alias(raw_resume, existing_aliases)
+                                removed_resumes_by_agent[canonical] = removed_resumes_by_agent.get(canonical, 0) + 1
+                                if raw_resume != canonical:
+                                    removed_resumes_by_agent[raw_resume] = removed_resumes_by_agent.get(raw_resume, 0) + 1
                         copies: list[list[Path]] = []
                         updated_entries: list[dict[str, Any]] = []
                         new_aliases: dict[str, str] = {}
@@ -99930,6 +99973,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                                 old_sub_id,
                                 rewind_cwd,
                                 kept_runs,
+                                removed_resumes=removed_resumes_by_agent.get(old_sub_id, 0),
                             )
                             if needs_rewind and sub_root_blob_id is None:
                                 logger.warning(
