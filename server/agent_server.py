@@ -70681,6 +70681,7 @@ async def _run_cursor_process_impl(
         CursorEventParseError,
         build_cursor_cmd,
         cursor_approval_request_text,
+        cursor_shell_environment,
         normalize_cursor_stream_event,
     )
 
@@ -70849,6 +70850,7 @@ async def _run_cursor_process_impl(
         try:
             if HUB_PROVIDER_INSTALL:
                 env = await asyncio.to_thread(cursor_hub_env, env)
+            env.update(await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR))
             proc = await asyncio.create_subprocess_exec(
                 *guard_cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -88275,7 +88277,8 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                     if HUB_PROVIDER_INSTALL:
                         env = await asyncio.to_thread(cursor_hub_env, env)
                     secret = env.get("CURSOR_AUTH_TOKEN") if HUB_PROVIDER_INSTALL else None
-                    from cursor_agent_client import cursor_permission_flags
+                    from cursor_agent_client import cursor_permission_flags, cursor_shell_environment
+                    env.update(await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR))
                     cmd = [await asyncio.to_thread(resolve_cursor_executable), "-p", "--output-format", "json", "--resume", copy_id,
                            # An edit request gets the flags of the chat's turns; a question is read-only.
                            *(cursor_permission_flags(effective_cursor_permission_mode(session)) if edit else ["--trust", "--mode", "ask"]),

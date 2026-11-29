@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -24,6 +25,7 @@ from unittest.mock import AsyncMock, patch
 
 import agent_server
 from cursor_provider_mcp import MCP_NAME
+from tests.test_cursor_agent_client import FAKE_CLI_COMMAND_ENVIRONMENT, IMAGE_START_UP_FILES
 
 FAKE_AGENT_CLI = """#!/usr/bin/env python3
 import json, os, sys
@@ -1151,6 +1153,62 @@ sys.exit(7)
         self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
         self.assertIn("cursor_instruction_hash", self.session)
         self.assertNotIn(self.session_id, agent_server.BUSY_SESSIONS)
+
+    async def test_each_start_of_the_cli_keeps_the_servers_home_and_path_through_a_login_shell_that_replaces_them(self) -> None:
+        if "zsh" in self.tempdir.name or "bash" in self.tempdir.name:
+            self.skipTest("the temporary directory's random name spells a shell, where no stand-in is used")
+        home = Path(self.tempdir.name) / "home"
+        home.mkdir()
+        for name, start_up in IMAGE_START_UP_FILES.items():
+            (home / name).write_text(start_up)
+        seen = Path(self.tempdir.name) / "seen.jsonl"
+        # Every start of these CLIs records its arguments and what one of its commands sees.
+        record = FAKE_CLI_COMMAND_ENVIRONMENT + (
+            f"import json, sys\nwith open({str(seen)!r}, 'a') as out:\n"
+            "    out.write(json.dumps({'argv': sys.argv[1:], **command_environment()}) + '\\n')\n"
+        )
+        recording = lambda script: script.replace("\n", "\n" + record, 1)  # after the interpreter line
+        once = recording(_event_script([_init_event(), _result_event()]))
+        capability = {
+            "source_session_id": self.session_id, "source_run_id": "run-helper run",
+            "authority_path": str(agent_server.CROSS_CHAT_AUTHORITY_ROOT / ("run-helper-" + "0" * 32 + ".json")),
+            "provider_runtime_env": {},
+        }
+        cases = {
+            "turn": (once, {}, lambda: ()),
+            "standalone run": (once, {"standalone": True}, lambda: ()),
+            # With a helper grant the CLI gets a run-bound configuration and plugin as well.
+            "helper run": (once, {"session_patch": {"cursor_permission_mode": "default"}}, lambda: (
+                patch.object(agent_server, "CROSS_CHAT_CAPABILITIES", {"fake": capability}),
+                patch.object(agent_server, "execute_provider_tool", AsyncMock()))),
+            # Last: its fixture gives the rest of the test a Cursor configuration directory.
+            "retried turn": (
+                recording(self._retried_cli({"events": TOOL_CALL, "root": "root-1", **EXHAUSTED},
+                                            {"events": [_result_event("Done.")], "root": "root-2"})),
+                {"session_patch": {"model": "composer-2.5"}},
+                lambda: (self._retry_clock(), patch.object(agent_server, "record_runtime_failure"))),
+        }
+        new_chat = dict(self.session)
+        with patch.dict(os.environ, {"HOME": str(home), "SHELL": shutil.which("bash")}):
+            for case, (script, arguments, patches) in cases.items():
+                with self.subTest(case=case), ExitStack() as stack:
+                    for patched in patches():
+                        stack.enter_context(patched)
+                    # Each case is the first turn of a chat: the case before bound a conversation to it.
+                    self.session.clear()
+                    self.session.update(new_chat)
+                    seen.unlink(missing_ok=True)
+                    events = await self._run_script(script, run_id=f"run-{case}", **arguments)
+                    self.assertEqual([event["is_error"] for event in events if event["type"] == "turn_finished"], [False])
+                    starts = [json.loads(line) for line in seen.read_text().splitlines()]
+                    self.assertEqual(len(starts), 2 if case == "retried turn" else 1)
+                    self.assertEqual(["--plugin-dir" in start["argv"] for start in starts], [case == "helper run"] * len(starts))
+                    for start in starts:
+                        # The home the server runs with, not the one the login shell's start-up file sets, and
+                        # the entries of the server's PATH that the file left out.
+                        self.assertEqual(start["HOME"], str(home))
+                        self.assertIn(f"{home}/.local/bin", start["PATH"].split(":"))
+                        self.assertEqual(start["SHELL"], shutil.which("bash"))
 
     async def test_a_retry_gives_the_cli_the_prompt_again_unless_the_conversation_holds_it(self) -> None:
         bound = {"cursor_session_id": "cursor-sess-test", "session_id": "cursor-sess-test"}

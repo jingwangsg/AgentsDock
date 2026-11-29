@@ -79,6 +79,19 @@ stdin, and ensures descendant processes are reaped. The server also emits a
 bounded idle warning before enforcing the idle timeout, so a genuinely stalled
 CLI cannot leave a chat permanently busy.
 
+The CLI takes the state of its shells from an interactive login shell and runs
+every tool command and hook with it, so a start-up file that sets `HOME` or
+`PATH` would replace what the server passed. Every launch (turns, side
+questions, Canvas edit requests) therefore names a stand-in as `SHELL`
+(`cursor_agent_client.cursor_shell_environment`): it runs the shell the CLI
+would have run, start-up files included, then restores `HOME` and appends the
+server's `PATH` entries that the files left out. The stand-in is one file per
+kind of shell under `<state>/cursor-shell/`; no run owns or removes it. The
+CLI is launched unchanged when neither zsh nor bash is found, when `SHELL`
+names a shell that is no executable file here or is the stand-in itself, when
+the state directory's path contains the other shell's name, or when the file
+cannot be written or executed.
+
 The provider session identifier is bounded/validated before persistence or
 resume. It is stored when the CLI emits a valid initialization event, even if
 that turn later fails, so a retry can resume the provider-created session.
