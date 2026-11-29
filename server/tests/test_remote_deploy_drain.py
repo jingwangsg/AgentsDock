@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -55,6 +56,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 def stop(*args):
     (state / ("interrupted" if (state / "busy").exists() else "stopped")).touch()
+    if (state / "ignore-stop").exists():
+        return
     if (state / "slow-stop").exists():
         time.sleep(float((state / "slow-stop").read_text()))
     sys.exit(0)
@@ -139,21 +142,66 @@ class RemoteDeployDrainTests(unittest.TestCase):
             "DEFAULT_UVICORN_GRACEFUL_SHUTDOWN_SECONDS", "SERVER_SHUTDOWN_PHASE_COUNT", "SERVER_SHUTDOWN_PHASE_TIMEOUT_SECONDS"))
         self.assertGreaterEqual(remote_deploy_drain.STOP_WAIT_SECONDS, uvicorn + phases * phase + 5)
 
-    def test_a_server_that_outlasts_the_stop_wait_fails_the_deploy_and_still_stops(self):
-        # The server needs 3 s to exit after the signal.
-        (self.state / "slow-stop").write_text("3")
-        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 1), self.assertRaises(RuntimeError) as failed:
-            remote_deploy_drain.stop_when_idle(int(self.port), self.state, "test-token", int(self.port))
-        self.assertIn("has not stopped", str(failed.exception))
-        # The signal is not taken back: the process exits by itself, and the fence is gone.
-        self.assertEqual(self.server.wait(timeout=10), 0)
+    def stop_in_process(self, force=False):
+        """Run the deploy's stop in this process, with the patched waits; returns what it printed."""
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            remote_deploy_drain.stop_when_idle(int(self.port), self.state, "test-token", int(self.port), force=force)
+        return output.getvalue()
+
+    def test_a_server_that_outlasts_the_stop_wait_is_ended_and_the_deploy_goes_on(self):
+        # The server takes the signal and does not exit, as one wedged in its shutdown.
+        (self.state / "ignore-stop").touch()
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 2):
+            output = self.stop_in_process()
+        # It had the signal and the whole wait first; then that process, and only it, was killed.
+        self.assertTrue((self.state / "stopped").is_file())
+        self.assertEqual(self.server.wait(timeout=10), -signal.SIGKILL)
+        self.assertIn("[AgentsDock setup] The server did not stop within 2 s and was ended", output)
         self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
 
-    def test_a_server_that_stops_within_the_wait_lets_the_deploy_go_on(self):
+    def test_a_busy_server_that_outlasts_the_stop_wait_is_ended_by_a_confirmed_deploy(self):
+        (self.state / "busy").touch()
+        (self.state / "ignore-stop").touch()
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 2):
+            output = self.stop_in_process(force=True)
+        self.assertTrue((self.state / "interrupted").is_file())
+        self.assertEqual(self.server.wait(timeout=10), -signal.SIGKILL)
+        self.assertIn("did not stop within 2 s and was ended", output)
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_only_the_verified_process_is_ended(self):
+        (self.state / "ignore-stop").touch()
+        owner = remote_deploy_drain.state_owner
+        # Once the server has the signal, another process owns the installation's state lock.
+        changed = lambda lock: self.server.pid + 1 if (self.state / "stopped").exists() else owner(lock)
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 2), \
+                mock.patch.object(remote_deploy_drain, "state_owner", changed), self.assertRaises(RuntimeError) as failed:
+            self.stop_in_process()
+        self.assertIn("changed during deployment", str(failed.exception))
+        self.assertIsNone(self.server.poll())
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_a_process_that_cannot_be_ended_fails_the_deploy(self):
+        (self.state / "ignore-stop").touch()
+        kill, pidfd_signal = os.kill, getattr(signal, "pidfd_send_signal", None)
+        # SIGKILL has no effect here, as on a process stuck in the kernel.
+        with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 1), mock.patch.object(remote_deploy_drain, "KILL_WAIT_SECONDS", 1), \
+                mock.patch.object(os, "kill", lambda pid, signum: signum == signal.SIGKILL or kill(pid, signum)), \
+                mock.patch.object(signal, "pidfd_send_signal", lambda fd, signum: signum == signal.SIGKILL or pidfd_signal(fd, signum), create=True), \
+                self.assertRaises(RuntimeError) as failed:
+            self.stop_in_process()
+        self.assertIn("could not be stopped", str(failed.exception))
+        self.assertIsNone(self.server.poll())
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_a_server_that_stops_within_the_wait_is_not_ended(self):
         (self.state / "slow-stop").write_text("2")
         with mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 8):
-            remote_deploy_drain.stop_when_idle(int(self.port), self.state, "test-token", int(self.port))
+            output = self.stop_in_process()
+        # Its own exit status, not a signal's.
         self.assertEqual(self.server.wait(timeout=10), 0)
+        self.assertNotIn("was ended", output)
         self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
 
     def test_work_that_does_not_finish_ends_an_unconfirmed_deploy(self):

@@ -22,11 +22,19 @@ IDLE_WAIT_SECONDS = 600
 # How long the signaled server may take to exit. A confirmed deploy signals a server with running turns and open
 # streams, which may use its whole graceful shutdown budget in agent_server.py: uvicorn's window, every bounded
 # lifespan phase and the margin of its restart watchdog, DEFAULT_UVICORN_GRACEFUL_SHUTDOWN_SECONDS (20) +
-# SERVER_SHUTDOWN_PHASE_COUNT (20) * SERVER_SHUTDOWN_PHASE_TIMEOUT_SECONDS (5) + 5 = 125 s. A signal from outside
-# does not arm that watchdog, so a server may also take longer. Past this wait the deploy fails before the
-# source is replaced or start.sh runs, while the signaled process goes on exiting; the hub's tunnel then starts
-# the previous source at the next request that finds no listener (remote_servers.Tunnel._schedule_revive).
+# SERVER_SHUTDOWN_PHASE_COUNT (20) * SERVER_SHUTDOWN_PHASE_TIMEOUT_SECONDS (5) + 5 = 125 s.
+# Past this wait the deploy ends the process with SIGKILL and goes on, as the server's own restart does after
+# that budget (force_kill_managed_server_after_deadline); a signal from outside does not arm that watchdog. A
+# deploy that failed here instead would leave the install with a server that is exiting and none started after it.
+# The process is the one verified before SIGTERM: the owner of the state lock, on Linux signaled through its pidfd.
+# What a killed server leaves, the start that follows handles: turns without a terminal event are closed as
+# interrupted (recover_abandoned_turns_after_start), and a Codex app-server left running in its own session is
+# reaped (sweep_orphaned_provider_children). Session list writes its shutdown had not flushed yet are lost.
 STOP_WAIT_SECONDS = 130
+# How long the state lock may stay held after that SIGKILL before the deploy fails. The kernel releases it as
+# the process goes: 10 ms measured for a 400 MB server with its state on a local disk (2026-11-29). The rest is
+# room for a loaded host and for a state directory on network storage, which was not measured.
+KILL_WAIT_SECONDS = 10
 
 
 def state_locked(lock_path):
@@ -126,6 +134,13 @@ def stop_when_idle(port, state, token, new_port, force=False):
             if state_owner(state_lock) != pid:
                 raise RuntimeError("The server owning this installation changed during deployment.")
 
+        def signal_server(signum):
+            check_owner()
+            if pidfd is None:
+                os.kill(pid, signum)
+            else:
+                signal.pidfd_send_signal(pidfd, signum)
+
         def health():
             snapshot = request_json(f"http://127.0.0.1:{port}/api/health", token, expected_pid=pid,
                                     platform=platform.system(), verify_owner=check_owner, timeout=20)
@@ -165,16 +180,23 @@ def stop_when_idle(port, state, token, new_port, force=False):
                             current = json.loads(status.read_bytes())
                             if current.get("phase") != "starting" or current.get("update_id") != owner:
                                 raise RuntimeError("The deployment lost its admission fence.")
-                            check_owner()
-                            if pidfd is None:
-                                os.kill(pid, signal.SIGTERM)
-                            else:
-                                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                            signal_server(signal.SIGTERM)
                         for _ in range(STOP_WAIT_SECONDS):
                             if not state_locked(state_lock):
                                 return
                             time.sleep(1)
-                        raise RuntimeError("The server has not stopped; leaving its installation in place.")
+                        try:
+                            signal_server(signal.SIGKILL)
+                        except (RuntimeError, ProcessLookupError):
+                            if state_locked(state_lock):
+                                raise
+                            return  # it exited by itself between the last look and the signal
+                        for _ in range(KILL_WAIT_SECONDS * 10):
+                            if not state_locked(state_lock):
+                                print(f"[AgentsDock setup] The server did not stop within {STOP_WAIT_SECONDS} s and was ended", flush=True)
+                                return
+                            time.sleep(0.1)
+                        raise RuntimeError("The server process could not be stopped; leaving its installation in place.")
                 finally:
                     restore_status(status, journal)
             if time.monotonic() >= deadline:

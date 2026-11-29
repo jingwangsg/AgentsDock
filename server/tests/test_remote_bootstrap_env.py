@@ -142,9 +142,10 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         self.bootstrap(self.home)
         install = self.home / ".agentsdock-server-test"
         (install / "server" / "agent_server.py").write_text("# the running source\n")
-        # In place of remote_deploy_drain.py: fails as it does for a server that has not stopped in time.
+        # In place of remote_deploy_drain.py: fails as it does before it signals a server (work that did not finish,
+        # a changed owner) and for a process that even SIGKILL did not end.
         drain = self.root / "remote_deploy_drain.py"
-        drain.write_text("raise SystemExit('The server has not stopped; leaving its installation in place.')\n")
+        drain.write_text("raise SystemExit('The server process could not be stopped; leaving its installation in place.')\n")
         new_source = self.root / "agent_server.py"
         new_source.write_text("# the uploaded source\n")
         with tarfile.open(install / "upload.tgz", "w:gz") as tar:
@@ -154,7 +155,7 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         run = subprocess.run(["bash", str(SCRIPT), str(install), "59871", str(self.home)], capture_output=True, text=True,
                              env={"HOME": str(self.home), "PATH": self.path, "AGENTSDOCK_HUB_PROOF": "d" * 64})
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("The server has not stopped", run.stderr)
+        self.assertIn("The server process could not be stopped", run.stderr)
         self.assertNotIn("Starting AgentsServer", run.stdout)
         # The install is as it was: the running source in place, the upload unpacked beside it, no server started.
         self.assertEqual((install / "server" / "agent_server.py").read_text(), "# the running source\n")
