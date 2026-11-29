@@ -227,6 +227,15 @@ def default_install_dir(ssh_host: str, *, by_pool: bool = True) -> str:
     return home_install_dir(homes[0], ssh_host) if homes else DEFAULT_INSTALL_DIR
 
 
+def cluster_home(ssh_host: str, install_dir: str) -> str | None:
+    """The install's parent directory when it is one of the target's cluster homes, else None.
+
+    A deploy then uses that directory as HOME (_deploy), whatever the install's own directory is called, and
+    update-all takes two such installs for neighbours in one home (_update_all)."""
+    parent = install_dir.rpartition("/")[0]
+    return parent if parent in {*cluster_homes(ssh_host), *cluster_homes(ssh_host, by_pool=False)} else None
+
+
 def validate_port(value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 65535:
         raise ValueError("Ports must be between 1024 and 65535.")
@@ -1563,12 +1572,17 @@ HUB_RESTART_DELAY_SECONDS = 5.0
 #          configuration), 20 shutdown phases of 5 s each, 5 s (agent_server's shutdown budget; launchd's
 #          default ends it after 20 s already)
 #    20 s  launchd starting the new process, and that process reaching this module's import
-# What the new process needs after that to load its chats does not count: start() compares the request with
-# PROCESS_STARTED_AT, not with the time it runs. The process that asked waits the same limit before it fails
-# the job: its own stop cancels the job well inside it, so one that still waits was not stopped by launchd.
-# The apps' two minutes without an answer are a different limit: an app that gives up while the hub still
-# loads finds the job again through running_job_id when its server list is opened.
+# What the new process needs after that to load its chats does not count against this limit: start() compares
+# the request with PROCESS_STARTED_AT. The process that asked waits the same limit before it fails the job:
+# its own stop cancels the job well inside it, so one that still waits was not stopped by launchd.
 UPDATE_ALL_RESTART_SECONDS = 190.0
+# A second limit, from the request to the moment that process is ready to go on (start() runs): a process that
+# began in time but whose start hangs must not redeploy long afterwards, when with `force` it would stop chats
+# that began on the remotes after the user's confirmation. 300 s: the limit above and 110 s to load. The one
+# start of a hub with many chats that was measured (2026-11-29, right after a reboot) took 40 s from the
+# process's start to this point. The apps wait as long for an answer of the hub (their window for polls
+# without one), so a job that goes on is one its app still follows.
+UPDATE_ALL_READY_SECONDS = 300.0
 
 
 class HubRestartUnknown(RuntimeError):
@@ -1896,17 +1910,19 @@ class RemoteServerManager:
                 logger.warning("ignoring the update-all record %s: %r", self.update_all_path, exc)
             else:
                 self.jobs[job.job_id] = job
-                # From the request to this process's start, not to this line: what the process needed to load
-                # since then does not count (see UPDATE_ALL_RESTART_SECONDS). A process that began before the
-                # request is not the one launchd started for it.
-                age = PROCESS_STARTED_AT - requested_at
-                if state == "restart" and 0 <= age <= UPDATE_ALL_RESTART_SECONDS:
+                # Two limits (see UPDATE_ALL_RESTART_SECONDS): from the request to this process's start, so that
+                # what it needed to load since then does not count against it, and a wider one to this line. A
+                # process that began before the request is not the one launchd started for it.
+                age, ready = PROCESS_STARTED_AT - requested_at, time.time() - requested_at
+                began_in_time = 0 <= age <= UPDATE_ALL_RESTART_SECONDS
+                if state == "restart" and began_in_time and ready <= UPDATE_ALL_READY_SECONDS:
                     job.done = False
                     job.task = asyncio.create_task(self._update_all(job, self.hub_update_cli, None, force, True, requested_at),
                                                    name=f"remote-update-all:{job.job_id}")
                 elif state != "done":
-                    job.error = (f"The hub came back too late (its new process started {age:.0f} s after the restart was asked for; "
-                                 f"the limit is {UPDATE_ALL_RESTART_SECONDS:g} s), so the remote servers were not redeployed. Start the update again."
+                    late = (f"it was ready {ready:.0f} s after the restart was asked for; the limit is {UPDATE_ALL_READY_SECONDS:g} s" if began_in_time else
+                            f"its new process started {age:.0f} s after the restart was asked for; the limit is {UPDATE_ALL_RESTART_SECONDS:g} s")
+                    job.error = (f"The hub came back too late ({late}), so the remote servers were not redeployed. Start the update again."
                                  if state == "restart" else
                                  "The hub stopped while it was redeploying the remote servers. Start the update again to finish it.")
                     job.progress(job.phase, job.error)
@@ -2248,23 +2264,43 @@ class RemoteServerManager:
 
     def hub_restart_pending(self) -> bool:
         """A restart of this hub waits out its delay, or launchd has been asked for it: it would cut off a deploy
-        or an update started now, and a second restart would stop the process the first one starts."""
+        or an update started now, and a second restart would stop the process the first one starts. A restart
+        launchd could not be asked for is not pending."""
         return ((self._hub_restart is not None and not self._hub_restart.done())
                 or (self._hub_restart_asked is not None and time.monotonic() - self._hub_restart_asked < UPDATE_ALL_RESTART_SECONDS))
 
     async def _restart_hub(self, hub_restart: Callable[..., Awaitable[str | None]]) -> str | None:
-        """Ask launchd for the hub's restart once HUB_RESTART_DELAY_SECONDS have passed; returns why it could not.
+        """Ask launchd for the hub's restart once HUB_RESTART_DELAY_SECONDS have passed; returns why it was not asked.
 
-        A cancel of the awaiting task before that calls the restart off. After it the restart is on its way."""
+        A cancel of the awaiting task before that calls the restart off. After it the restart is on its way.
+        A request that fails (launchctl cannot be started, or `hub_restart` raises) is a reason too: the
+        caller reports it, since the hub then goes on running."""
         await asyncio.sleep(HUB_RESTART_DELAY_SECONDS)
-        error = await hub_restart()
+        try:
+            error = await hub_restart()
+        except Exception as exc:  # noqa: BLE001 - whatever kept launchd from being asked is the reason
+            error = str(exc) or exc.__class__.__name__
         if not error:
             self._hub_restart_asked = time.monotonic()
         return error
 
-    def restart_hub_later(self, hub_restart: Callable[..., Awaitable[str | None]]) -> None:
-        """The restart of a hub that can restart itself (`hub_restart(kick=False)` said so), after the caller has answered."""
-        self._hub_restart = asyncio.create_task(self._restart_hub(hub_restart), name="hub-restart")
+    def restart_hub_later(self, hub_restart: Callable[..., Awaitable[str | None]], job: DeployJob | None = None) -> None:
+        """The restart of a hub that can restart itself (`hub_restart(kick=False)` said so), after the caller has answered.
+
+        The answer said "restarting". If launchd then cannot be asked, the hub's log says so, and `job` (an
+        update that ended with its restart line) is corrected: a client that reads it again finds that the
+        hub was not restarted."""
+        async def restart() -> None:
+            error = await self._restart_hub(hub_restart)
+            if error:
+                logger.warning("the hub's restart was not asked for: %s", error)
+                if job is not None:
+                    job.restarting = False
+                    job.results["hub"] = [*job.results.get("hub", []), error]
+                    job.error = "; ".join([*([job.error] if job.error else []), f"hub: {error}"])
+                    job.progress("restart", error)
+
+        self._hub_restart = asyncio.create_task(restart(), name="hub-restart")
 
     # -- update all -----------------------------------------------------------
 
@@ -2431,10 +2467,7 @@ class RemoteServerManager:
                     job.progress("hub-restart", "Restarting the hub…")
                     # Before launchd is asked: the process it starts has to find the record.
                     self._save_update_all(job, "restart", force, restart_requested_at)
-                    try:
-                        restart_error = await self._restart_hub(hub_restart)
-                    except HubRestartUnknown as exc:
-                        restart_error = str(exc)
+                    restart_error = await self._restart_hub(hub_restart)
                     if restart_error:
                         raise RuntimeError(f"{restart_error} No remote server was redeployed; start the update again.")
                     restart_asked = True
@@ -2455,20 +2488,31 @@ class RemoteServerManager:
                 tarball = await asyncio.to_thread(build_source_tarball, self.source_dir)
             # Remotes that can write the same home run one after another, redeploy and CLI updates both: the
             # CLIs and their installers work in $HOME/.local, where only a lock inside one server process
-            # keeps two updates apart, and a first install unpacks Node there. Two remotes can share a home
-            # when both installs are a target's own directory in one cluster home (home_install_dir: the
-            # deploy uses that directory's parent as HOME), or when they are on one ssh host. All other
-            # remotes run beside each other: one that fails, cannot be reached or hangs until its own limits
-            # delays only the remotes after it in its own group.
-            groups: dict[str, list[RemoteServer]] = {}
+            # keeps two updates apart, and a first install unpacks Node there. Two remotes are taken to
+            # share a home when they are on one ssh host, or when their installs have the same parent
+            # directory and that parent is a home: a cluster home of the target, which the deploy uses as
+            # HOME (cluster_home), or the parent of a directory named like a target's own
+            # (.agentsdock-server-<target>, also one kept by a remote that was moved to another target, or
+            # one the probe's search found). A host with installs in two homes joins both, so the groups
+            # are what these links connect. All other remotes run beside each other: one that fails, cannot
+            # be reached or hangs until its own limits delays only the remotes after it in its own group.
+            # Not visible from here: one storage that two hosts mount under different paths.
+            groups: list[tuple[set[tuple[str, str]], list[RemoteServer]]] = []
             for server in servers:
-                home, _, directory = server.install_dir.rpartition("/")
-                target = server.ssh_host.partition("@")[2]
-                groups.setdefault(home if target and directory == f".agentsdock-server-{target}" else server.ssh_host, []).append(server)
+                parent, _, directory = server.install_dir.rpartition("/")
+                home = cluster_home(server.ssh_host, server.install_dir) or (parent if directory.startswith(".agentsdock-server-") else None)
+                links = {("host", server.ssh_host), *([("home", home)] if home else [])}
+                members = [server]
+                for linked in [group for group in groups if group[0] & links]:
+                    groups.remove(linked)
+                    links |= linked[0]
+                    members = linked[1] + members
+                # In the registry's order, also where this server joined two groups.
+                groups.append((links, sorted(members, key=servers.index)))
             # A hub that restarted first updates its CLIs beside the remotes: the restart came at the user's
             # confirmation, not after CLI updates of up to CLI_UPDATE_REQUEST_TIMEOUT each, the new code runs
             # them, and they add no time. New turns start on an updated CLI without another restart.
-            parts = [redeploy_one_after_another(group) for group in groups.values()]
+            parts = [redeploy_one_after_another(members) for _links, members in groups]
             for outcome in await asyncio.gather(*parts, *([update_hub_clis()] if hub_first else []), return_exceptions=True):
                 if isinstance(outcome, BaseException):
                     raise outcome
@@ -2484,7 +2528,7 @@ class RemoteServerManager:
                 job.progress("restart", restart_error or "Restarting the hub…")
                 if not restart_error:
                     job.restarting = True
-                    self.restart_hub_later(hub_restart)
+                    self.restart_hub_later(hub_restart, job)
             names = {**{server.id: server.name for server in servers}, "hub": "hub"}
             failures = [f"{name}: {failure}" for key, name in names.items() for failure in job.results.get(key, [])]
             if failures:
@@ -2597,10 +2641,10 @@ class RemoteServerManager:
             # login. A fresh cluster home has none yet; the container's own ~ (often /root) would
             # then receive the CLIs and logins, and the next container drops them. An earlier install in a
             # home named before its pool got one (by_pool=False) keeps that home. A candidate after the first
-            # is a direct child of a cluster home too: a configured one (in the set below) or the one the
+            # is a direct child of a cluster home too: a configured one (cluster_home) or the one the
             # search found, which only candidate > 0 covers.
-            if (parent := install_dir.rpartition("/")[0]) in {*homes, *cluster_homes(ssh_host, by_pool=False)} or probe["candidate"] > 0:
-                probe["home"] = parent
+            if cluster_home(ssh_host, install_dir) or probe["candidate"] > 0:
+                probe["home"] = install_dir.rpartition("/")[0]
             remote_port = requested_port or probe.get("existing_port") or probe["free_port"]
             job.progress("connect", f"Host: {probe.get('os')} {probe.get('arch')}, uid {probe.get('uid')}, home {probe['home']}; remote port {remote_port}.")
 

@@ -79924,32 +79924,41 @@ def macos_launchd_owns_current_process(label: str | None = None) -> bool | None:
     return launchd_pids == [str(os.getpid())]
 
 
+# The launchd label proven to own this process (restart_hub_process). The pid does not change, so the proof stands.
+HUB_LAUNCHD_LABEL: str | None = None
+
+
 async def restart_hub_process(*, kick: bool = True) -> str | None:
     """Ask launchd to restart this process now (Update & redeploy all's restart, and the hub's own Restart); returns why it cannot.
 
     `kick=False` only answers whether it can. The launchd job that owns this process may have any label, the
     official service's or a user's own LaunchAgent: launchd puts it in the job's environment as
     XPC_SERVICE_NAME, and a pid match proves it is this process. Raises remote_servers.HubRestartUnknown when
-    launchctl does not say whether it is.
+    launchctl does not say whether it is. Once proven, launchctl is not asked again: the caller asks first,
+    answers its client, and restarts 5 s later, when a second question could fail where the first did not.
+    Only a proven label is ever restarted (a child process inherits XPC_SERVICE_NAME from a launchd job).
     """
-    label = os.environ.get("XPC_SERVICE_NAME", "").strip()
-    owned: bool | None = False
-    if label:
-        # A launchctl that timed out under host load says nothing about this hub, and "not run by launchd"
-        # would be false for it (an update would then redeploy every remote from this process): asked once more.
-        for _ in range(2):
-            owned = await asyncio.to_thread(macos_launchd_owns_current_process, label)
-            if owned is not None:
-                break
-    if owned is None:
-        raise remote_servers.HubRestartUnknown("launchctl did not say whether launchd runs this server (asked twice), so the hub was not restarted.")
-    if not owned:
-        return "This server is not run by launchd, so it cannot restart itself; restart it by hand."
+    global HUB_LAUNCHD_LABEL
+    if HUB_LAUNCHD_LABEL is None:
+        label = os.environ.get("XPC_SERVICE_NAME", "").strip()
+        owned: bool | None = False
+        if label:
+            # A launchctl that timed out under host load says nothing about this hub, and "not run by launchd"
+            # would be false for it (an update would then redeploy every remote from this process): asked once more.
+            for _ in range(2):
+                owned = await asyncio.to_thread(macos_launchd_owns_current_process, label)
+                if owned is not None:
+                    break
+        if owned is None:
+            raise remote_servers.HubRestartUnknown("launchctl did not say whether launchd runs this server (asked twice), so the hub was not restarted.")
+        if not owned:
+            return "This server is not run by launchd, so it cannot restart itself; restart it by hand."
+        HUB_LAUNCHD_LABEL = label
     if kick:
         # kickstart -k sends this process SIGTERM; launchctl, in a session of its own, outlives it. The caller
         # has waited out remote_servers.HUB_RESTART_DELAY_SECONDS, so a client's poll has read the restart line.
         subprocess.Popen(
-            ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"],
+            ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{HUB_LAUNCHD_LABEL}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
     return None
