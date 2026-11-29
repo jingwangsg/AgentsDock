@@ -1,5 +1,12 @@
 # Public development log
 
+## 2026-11-30 — A Claude run waits for a background agent it did not see start
+
+- When a Claude chat's run had ended and a background task then finished, Claude Code woke the model by itself, with no run open in AgentsDock. An agent the model resumed in that turn (SendMessage) sent its start frame while no run recorded it, and AgentsDock counts a background task as running only from that frame: a resumed session replays old start frames before its run is acknowledged. The next run saw the agent only in the CLI's list of running tasks. It ended as soon as the tasks it knew of had ended, its closing record left the agent out, so the agent's row stayed running, and the idle process could then be retired while the agent still ran. A task the CLI lists during an acknowledged run now counts as running, as a started task does; a list received before the acknowledgment still adds nothing.
+- Checked with Claude CLI 2.1.332 against an isolated server. A run was ended with Stop while a background command ran; when the command finished, the model resumed an earlier agent with no run open; the next run started another agent. With the previous code that run ended 4 s after it was sent, while the CLI still listed the resumed agent as running, and its closing record had only the new agent. With this change it ended 72 s after it was sent, after the resumed agent completed, and its closing record had both agents and the resumed agent's command. Tests: a listed task holds the run open and appears in its closing record (fails on the previous code); a list received before the acknowledgment adds no task.
+- Not changed: what Claude writes in a turn no run owns is still not shown live; history sync imports it when the chat is next opened.
+- Availability: source only.
+
 ## 2026-11-30 — History sync no longer imports AgentsDock's own turns as messages added outside the chat
 
 - Opening a chat catches its timeline up with messages added to the provider transcript outside AgentsDock (in the provider's own CLI or on another machine). Two kinds of AgentsDock's own content came back as such messages.

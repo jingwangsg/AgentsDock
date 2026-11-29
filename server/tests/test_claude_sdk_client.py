@@ -2306,6 +2306,47 @@ class ClaudeSDKSupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"], "emulator is back")
         self.assertEqual(self.manager.inflight_tasks("chat-bg-dropped"), [])
 
+    async def test_a_task_the_cli_lists_holds_the_run_open_without_its_start_frame(self) -> None:
+        # An agent resumed while no run owned the connection sent its task_started then; a later run sees it
+        # only in the CLI's snapshot. It must hold the run open, and end in the run's receipts.
+        handle = await self.manager.start_run(
+            "chat-bg-resumed", "Review the branch", run_id="resumed-run", options={}, configuration_key="same",
+        )
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "resumed-agent", "task_type": "local_agent", "description": "Review", "status": "running"},
+        ]})
+        await client.emit({"type": "result", "is_error": False, "result": "asked the reviewer"})
+        for _ in range(50):
+            if handle.awaiting_background_tasks:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(handle.awaiting_background_tasks)
+        self.assertFalse(handle.done)
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-resumed"), [("resumed-agent", "local_agent", "Review")])
+        await client.emit({"type": "system", "subtype": "task_notification", "task_id": "resumed-agent", "status": "completed"})
+        await client.emit({"type": "result", "is_error": False, "result": "review done"})
+        self.assertEqual((await asyncio.wait_for(handle.wait_result(), 5))["result"], "review done")
+        self.assertEqual([(item["task_id"], item["status"]) for item in handle.background_task_receipts],
+                         [("resumed-agent", "completed")])
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-resumed"), [])
+
+    async def test_a_snapshot_before_the_run_is_acknowledged_adds_no_task(self) -> None:
+        # A resumed session replays old frames before its acknowledgment; the tasks they list are not running.
+        first = await self.manager.start_run("chat-bg-replay", "First", run_id="run-1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        await client.emit({"type": "result", "is_error": False, "result": "first done"})
+        await asyncio.wait_for(first.wait_result(), 5)
+        client.auto_ack = False
+        second = await self.manager.start_run("chat-bg-replay", "Next", run_id="run-2", options={}, configuration_key="same")
+        await client.emit({"type": "system", "subtype": "background_tasks_changed", "tasks": [
+            {"task_id": "old-agent", "task_type": "local_agent", "description": "Old", "status": "running"},
+        ]})
+        await client.emit(replay_ack(second.correlation_id))
+        await client.emit({"type": "result", "is_error": False, "result": "next done"})
+        self.assertEqual((await asyncio.wait_for(second.wait_result(), 5))["result"], "next done")
+        self.assertEqual(self.manager.inflight_tasks("chat-bg-replay"), [])
+
     async def test_a_task_completion_that_arrives_before_the_next_run_is_acknowledged_leaves_the_ledger(self) -> None:
         first = await self.manager.start_run("chat-ledger-gap", "Start the job", run_id="run-1", options={}, configuration_key="same")
         client = self.factory.clients[-1]

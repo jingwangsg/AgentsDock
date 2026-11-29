@@ -3448,12 +3448,12 @@ class ClaudeSDKSupervisor:
                 data.get("tasks") if isinstance(data, dict) else None
             )
             listed = {
-                str(task.get("task_id") or "")
+                str(task.get("task_id") or ""): task
                 for task in (tasks if isinstance(tasks, list) else [])
                 if isinstance(task, dict)
                 and str(task.get("status") or "") not in _TERMINAL_TASK_STATUSES
             }
-            for ended in self._inflight_tasks.keys() - listed:
+            for ended in self._inflight_tasks.keys() - listed.keys():
                 del self._inflight_tasks[ended]
         elif task_ended:
             self._inflight_tasks.pop(task_id, None)
@@ -3610,6 +3610,15 @@ class ClaudeSDKSupervisor:
         active._observe_background_task(command.message)
         if subtype == "task_started" and task_id and task_type in _DEFERRING_TASK_TYPES:
             self._inflight_tasks[task_id] = (task_type, description)
+        elif subtype == "background_tasks_changed":
+            # An acknowledged run's snapshot is no replay: every task it lists runs now. One started while no run
+            # owned the connection (Claude woke itself after a run ended and resumed an agent) sent its task_started
+            # then, which the ledger does not take. Untracked, it let this run end, and the idle process be evicted,
+            # while it still ran.
+            for listed_id, task in listed.items():
+                listed_type = str(task.get("task_type") or "")
+                if listed_id and listed_id not in self._inflight_tasks and listed_type in _DEFERRING_TASK_TYPES:
+                    self._inflight_tasks[listed_id] = (listed_type, str(task.get("description") or ""))
         if (
             active._awaiting_background_tasks
             and not self._inflight_tasks
