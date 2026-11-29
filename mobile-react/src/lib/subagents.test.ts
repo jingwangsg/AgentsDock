@@ -527,6 +527,99 @@ for (const [terminalType, patch] of [
   const answered = state(5, 'call-a', 'completed', { subagent_name: 'Scan the server', subagent_activity: 'Subagent completed', subagent_summary: 'Found two routes.' })
   matches(subagentsFromEvents([...live, answered, returned(5, 'call-a', 0)], 'cursor')[0],
     { status: 'completed', summary: 'Found two routes.', updatedAt: '2026-07-12T10:00:05Z' }, 'an answered Cursor sub-agent')
+
+  // links resumed Cursor sub-agents across turns, same-turn, missing earlier records, and rejects invalid/non-Cursor links
+  {
+    const chained = [
+      event(1, 'turn_started', { run_id: 'run-1', backend: 'cursor' }),
+      event(2, 'tool_started', { run_id: 'run-1', backend: 'cursor', tool: { id: 'call-1', name: 'task', input: { description: 'Scan server' } } }),
+      event(3, 'subagent_state', {
+        run_id: 'run-1', backend: 'cursor', subagent_id: 'call-1', subagent_tool_id: 'call-1',
+        subagent_name: 'Scan server', subagent_kind: 'generalPurpose', subagent_status: 'stopped',
+        subagent_activity: 'Parent turn stopped', subagent_provider_ref: 'agent-a', subagent_run_index: 0,
+        subagent_started_at: '2026-07-12T10:00:02Z',
+        subagent_log: [{ ts: '2026-07-12T10:00:02Z', text: 'Read: a.py' }],
+      }),
+      event(4, 'turn_finished', { run_id: 'run-1', backend: 'cursor', stopped: true }),
+      event(5, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+      event(6, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'call-2', name: 'task', input: { description: 'Continue server scan', resume: 'agent-a' } } }),
+    ]
+    const mid = subagentsFromEvents(chained, 'cursor')
+    const r1 = mid.find(a => a.runId === 'run-1')!
+    const r2 = mid.find(a => a.runId === 'run-2')!
+    matches(r1, { status: 'stopped', resumedByKey: r2.key, resumedByStatus: 'starting', continuationIndex: 1, continuationTotal: 2 }, 'run 1 linked before snapshot')
+    matches(r2, { status: 'starting', providerRef: 'agent-a', resumedFromKey: r1.key, continuationIndex: 2, continuationTotal: 2 }, 'run 2 linked from confirmed input.resume')
+    assert.ok(subagentLogText(r1).includes('Run 1 of 2 · Resumed in a later turn'))
+    assert.ok(subagentLogText(r2).includes('Run 2 of 2 · Resumed from an earlier turn'))
+
+    // Same-turn resume wording (C5)
+    const sameTurn = subagentsFromEvents([
+      event(1, 'subagent_state', { run_id: 'run-s', backend: 'cursor', subagent_id: 's1', subagent_status: 'completed', subagent_provider_ref: 'agent-same', subagent_run_index: 0 }),
+      event(2, 'subagent_state', { run_id: 'run-s', backend: 'cursor', subagent_id: 's2', subagent_status: 'completed', subagent_provider_ref: 'agent-same', subagent_run_index: 1 }),
+    ], 'cursor')
+    assert.ok(subagentLogText(sameTurn.find(a => a.id === 's1')!).includes('Run 1 of 2 · Resumed later in this turn'))
+    assert.ok(subagentLogText(sameTurn.find(a => a.id === 's2')!).includes('Run 2 of 2 · Resumed earlier in this turn'))
+
+    // Out-of-order input + missing earlier record with serverRunIndex (C8) + 3-run chain
+    const aged = subagentsFromEvents([
+      event(10, 'subagent_state', { run_id: 'run-3', backend: 'cursor', subagent_id: 'c3', subagent_status: 'completed', subagent_provider_ref: 'agent-aged', subagent_run_index: 2 }),
+      event(5, 'subagent_state', { run_id: 'run-2', backend: 'cursor', subagent_id: 'c2', subagent_status: 'stopped', subagent_provider_ref: 'agent-aged', subagent_run_index: 1 }),
+    ], 'cursor')
+    const aged2 = aged.find(a => a.id === 'c2')!
+    const aged3 = aged.find(a => a.id === 'c3')!
+    matches(aged2, { continuationIndex: 2, continuationTotal: 3, resumedFromKey: undefined, resumedByKey: aged3.key }, 'run 2 of 3 when run 1 aged out')
+    matches(aged3, { continuationIndex: 3, continuationTotal: 3, resumedFromKey: aged2.key }, 'run 3 of 3 when run 1 aged out')
+
+    // Empty/missing Provider ids, equal Claude/Codex refs, and failed bogus resume ids are never linked
+    const unlinked = subagentsFromEvents([
+      event(1, 'subagent_state', { run_id: 'r1', backend: 'cursor', subagent_id: 'e1', subagent_status: 'completed', subagent_provider_ref: '' }),
+      event(2, 'subagent_state', { run_id: 'r2', backend: 'cursor', subagent_id: 'e2', subagent_status: 'completed', subagent_provider_ref: '  ' }),
+      event(3, 'subagent_state', { run_id: 'r3', backend: 'claude', subagent_id: 'cl1', subagent_status: 'completed', subagent_provider_ref: 'same' }),
+      event(4, 'subagent_state', { run_id: 'r4', backend: 'claude', subagent_id: 'cl2', subagent_status: 'completed', subagent_provider_ref: 'same' }),
+      event(5, 'subagent_state', { run_id: 'r5', backend: 'codex', subagent_id: 'cx1', subagent_status: 'completed', subagent_provider_ref: 'same' }),
+      event(6, 'subagent_state', { run_id: 'r6', backend: 'codex', subagent_id: 'cx2', subagent_status: 'completed', subagent_provider_ref: 'same' }),
+    ], 'cursor')
+    assert.equal(unlinked.every(a => a.continuationTotal == null), true, 'empty refs and Claude/Codex equal refs are never linked')
+
+    const bogusFailed = subagentsFromEvents([
+      event(1, 'turn_started', { run_id: 'r1', backend: 'cursor' }),
+      event(2, 'tool_started', { run_id: 'r1', backend: 'cursor', tool: { id: 'bf1', name: 'task', input: { description: 'Bogus 1', resume: 'missing-id' } } }),
+      event(3, 'tool_finished', { run_id: 'r1', backend: 'cursor', tool_id: 'bf1', tool: { id: 'bf1', name: 'task' }, exit_code: 1, output: 'not found' }),
+      event(4, 'turn_started', { run_id: 'r2', backend: 'cursor' }),
+      event(5, 'tool_started', { run_id: 'r2', backend: 'cursor', tool: { id: 'bf2', name: 'task', input: { description: 'Bogus 2', resume: 'missing-id' } } }),
+      event(6, 'tool_finished', { run_id: 'r2', backend: 'cursor', tool_id: 'bf2', tool: { id: 'bf2', name: 'task' }, exit_code: 1, output: 'not found' }),
+    ], 'cursor')
+    assert.equal(bogusFailed.every(a => a.providerRef == null && a.continuationTotal == null), true, 'two failed calls with unconfirmed resume id are not linked')
+
+    // C2: Old hub without subagent_run_index (>64 task calls, Run 1 absent): Runs 2 and 3 show resumed without wrong N/M.
+    const oldHubPartial = subagentsFromEvents([
+      event(1, 'turn_started', { run_id: 'run-2', backend: 'cursor' }),
+      event(2, 'tool_started', { run_id: 'run-2', backend: 'cursor', tool: { id: 'old-2', name: 'task', input: { description: 'Middle pass', resume: 'agent-old' } } }),
+      event(3, 'subagent_state', { run_id: 'run-2', backend: 'cursor', subagent_id: 'old-2', subagent_tool_id: 'old-2', subagent_status: 'stopped', subagent_provider_ref: 'agent-old' }),
+      event(4, 'turn_started', { run_id: 'run-3', backend: 'cursor' }),
+      event(5, 'tool_started', { run_id: 'run-3', backend: 'cursor', tool: { id: 'old-3', name: 'task', input: { description: 'Final pass', resume: 'agent-old' } } }),
+      event(6, 'subagent_state', { run_id: 'run-3', backend: 'cursor', subagent_id: 'old-3', subagent_tool_id: 'old-3', subagent_status: 'completed', subagent_provider_ref: 'agent-old' }),
+    ], 'cursor')
+    const old2 = oldHubPartial.find(a => a.id === 'old-2')!
+    const old3 = oldHubPartial.find(a => a.id === 'old-3')!
+    matches(old2, { resumed: true, continuationIndex: undefined, continuationTotal: undefined, resumedByKey: old3.key }, 'old hub run 2 omits wrong N/M and stays marked resumed')
+    matches(old3, { resumed: true, continuationIndex: undefined, continuationTotal: undefined, resumedFromKey: old2.key }, 'old hub run 3 omits wrong 2/2 and stays marked resumed')
+    assert.ok(subagentLogText(old2).includes('Resumed from an earlier turn'))
+    assert.ok(!/Run \d+ of \d+/.test(subagentLogText(old2)))
+    assert.ok(!/Run \d+ of \d+/.test(subagentLogText(old3)))
+
+    // C2: Mixed hub (Run 2 without subagent_run_index, Run 3 with subagent_run_index=2).
+    const mixed = subagentsFromEvents([
+      event(3, 'subagent_state', { run_id: 'run-2', backend: 'cursor', subagent_id: 'mix-2', subagent_tool_id: 'mix-2', subagent_status: 'stopped', subagent_provider_ref: 'agent-mixed' }),
+      event(6, 'subagent_state', { run_id: 'run-3', backend: 'cursor', subagent_id: 'mix-3', subagent_tool_id: 'mix-3', subagent_status: 'completed', subagent_provider_ref: 'agent-mixed', subagent_run_index: 2 }),
+    ], 'cursor')
+    const mix2 = mixed.find(a => a.id === 'mix-2')!
+    const mix3 = mixed.find(a => a.id === 'mix-3')!
+    matches(mix2, { continuationIndex: undefined, continuationTotal: undefined, resumedByKey: mix3.key }, 'mixed hub run 2 omits wrong Run 1 of 3')
+    assert.ok(subagentLogText(mix2).includes('Resumed in a later turn'))
+    assert.ok(!subagentLogText(mix2).includes('Run 1 of 3'))
+    matches(mix3, { continuationIndex: 3, continuationTotal: 3, resumed: true, resumedFromKey: mix2.key }, 'mixed hub run 3 keeps exact 3/3')
+  }
 }
 
 console.log('subagent parser regressions passed')

@@ -33,4 +33,27 @@ describe('inspector media card styles', () => {
     expect(actions).not.toMatch(/position:\s*absolute;/)
     expect(actionButton).toMatch(/flex:\s*0 0 20px;/)
   })
+
+  it('gives subagent row grid a flexible trailing track without truncating subagent kind labels', () => {
+    const toggle = declarations('.subagent-row-toggle')
+    const kind = declarations('.subagent-row-kind')
+    const detail = declarations('.subagent-row-detail')
+
+    expect(toggle).toMatch(/flex:\s*1 1 260px;/)
+    expect(toggle).toMatch(/grid-template-columns:\s*12px minmax\(0,\s*max-content\) max-content max-content minmax\(0,\s*1fr\);/)
+    expect(kind).not.toMatch(/max-width:/)
+    expect(kind).not.toMatch(/text-overflow:\s*ellipsis/)
+    expect(detail).toMatch(/grid-column:\s*2 \/ -1;/)
+  })
+
+  it('preserves green and red subagent status colors in the light theme (C1)', () => {
+    const baseLightPos = styles.indexOf(':root[data-theme="light"] .subagent-row-status {')
+    const completedLightPos = styles.indexOf(':root[data-theme="light"] .subagent-row.completed .subagent-row-status {')
+    const failedLightPos = styles.indexOf(':root[data-theme="light"] .subagent-row.failed .subagent-row-status {')
+
+    expect(completedLightPos).toBeGreaterThan(baseLightPos)
+    expect(failedLightPos).toBeGreaterThan(baseLightPos)
+    expect(declarations(':root[data-theme="light"] .subagent-row.completed .subagent-row-status')).toMatch(/color:\s*var\(--green\);/)
+    expect(declarations(':root[data-theme="light"] .subagent-row.failed .subagent-row-status')).toMatch(/color:\s*var\(--red\);/)
+  })
 })

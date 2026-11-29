@@ -4,6 +4,7 @@ import type { AgentsDockAPI } from '@shared/ipc'
 import type { Event, Session, SessionSnapshot, TimelinePage, TimelineSearchResult } from '@shared/types'
 import { closeTopTransient, resetTransientCloseStackForTests } from '../lib/transient-close'
 import { clearTimelineProjectionCache } from '../lib/timeline-projection-cache'
+import { subagentsForRun } from '../lib/subagents'
 import { useAppStore } from '../store/app-store'
 import { clearTimelineViewStates, Timeline } from './Timeline'
 
@@ -14,7 +15,8 @@ const virtuosoHarness = vi.hoisted(() => ({
   isScrolling: null as ((value: boolean) => void) | null,
   startReached: null as (() => void) | null,
   initialLocation: undefined as unknown,
-  renderCount: 0
+  renderCount: 0,
+  rowSubagentEvents: new Map<string, Event[] | undefined>()
 }))
 
 vi.mock('react-virtuoso', async () => {
@@ -53,7 +55,10 @@ vi.mock('react-virtuoso', async () => {
 })
 
 vi.mock('./TimelineRows', () => ({
-  TimelineRowView: ({ item }: { item: { key: string } }) => <div>{item.key}</div>
+  TimelineRowView: ({ item, subagentEvents }: { item: { key: string }; subagentEvents?: Event[] }) => {
+    virtuosoHarness.rowSubagentEvents.set(item.key, subagentEvents)
+    return <div>{item.key}</div>
+  }
 }))
 
 const SESSION_ID = 'timeline-search-chat'
@@ -148,6 +153,7 @@ describe('Timeline search navigation', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     cleanup()
     resetTransientCloseStackForTests()
     clearTimelineProjectionCache()
@@ -523,5 +529,132 @@ describe('Timeline search navigation', () => {
     }))
 
     expect(screen.getByTestId('timeline-virtuoso')).not.toBe(scroller)
+  })
+
+  it('scrolls Virtuoso to the target turn when agentsdock:focus-subagent is dispatched (C2)', () => {
+    const cursorSession: Session = { id: SESSION_ID, title: 'Cursor chat', backend: 'cursor' }
+    const events: Event[] = [
+      { id: 'u1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 1, type: 'user_message', ts: '2026-08-26T10:00:01Z', prompt: 'Turn 1' },
+      { id: 'r1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 2, type: 'reasoning_summary', ts: '2026-08-26T10:00:02Z', text: 'Working 1' },
+      { id: 'f1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 3, type: 'turn_finished', ts: '2026-08-26T10:00:03Z', stopped: true },
+      { id: 'u2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 4, type: 'user_message', ts: '2026-08-26T10:01:01Z', prompt: 'Turn 2' },
+      { id: 'a2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 5, type: 'assistant_text', ts: '2026-08-26T10:01:02Z', text: 'Long intervening answer' },
+      { id: 'u3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 6, type: 'user_message', ts: '2026-08-26T10:02:01Z', prompt: 'Turn 3' },
+      { id: 'r3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 7, type: 'reasoning_summary', ts: '2026-08-26T10:02:02Z', text: 'Working 3' },
+      { id: 'f3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 8, type: 'turn_finished', ts: '2026-08-26T10:02:03Z', exit_code: 0 }
+    ]
+    useAppStore.setState({
+      sessions: [cursorSession],
+      snapshots: { [SESSION_ID]: { ...snapshot(events), session: cursorSession } }
+    })
+    render(<Timeline />)
+    virtuosoHarness.scrollToIndex.mockClear()
+
+    const detail = { sessionId: SESSION_ID, key: 'cursor:run-1:subagent:call-1', runId: 'run-1', seq: 2, scrolledByTimeline: false }
+    act(() => {
+      window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail }))
+    })
+    expect(detail.scrolledByTimeline).toBe(true)
+    expect(virtuosoHarness.scrollToIndex).toHaveBeenCalledWith(expect.objectContaining({
+      index: 1,
+      align: 'center',
+      behavior: 'smooth'
+    }))
+
+    virtuosoHarness.scrollToIndex.mockClear()
+    const detail3 = { sessionId: SESSION_ID, key: 'cursor:run-3:subagent:call-3', runId: 'run-3', seq: 7, scrolledByTimeline: false }
+    act(() => {
+      window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail: detail3 }))
+    })
+    expect(detail3.scrolledByTimeline).toBe(true)
+    expect(virtuosoHarness.scrollToIndex).toHaveBeenCalledWith(expect.objectContaining({
+      index: 5,
+      align: 'center',
+      behavior: 'smooth'
+    }))
+  })
+
+  it('aligns sub-agent continuation jumpability with the displayed historical window event set (C3)', async () => {
+    const cursorSession: Session = { id: SESSION_ID, title: 'Cursor chat', backend: 'cursor' }
+    const histRun1: Event[] = [
+      { id: 'u1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 1, type: 'user_message', ts: '2026-08-26T10:00:01Z', prompt: 'Old search match' },
+      { id: 'r1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 2, type: 'reasoning_summary', ts: '2026-08-26T10:00:02Z', text: 'Working 1' },
+      { id: 'c1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 3, type: 'tool_started', ts: '2026-08-26T10:00:02Z', tool: { id: 'call-1', name: 'task', input: { description: 'Scan server' } } },
+      { id: 'f1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 4, type: 'turn_finished', ts: '2026-08-26T10:00:05Z', stopped: true }
+    ]
+    const histRun2: Event[] = [
+      { id: 'u2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 5, type: 'user_message', ts: '2026-08-26T10:01:01Z', prompt: 'Resume it' },
+      { id: 'r2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 6, type: 'reasoning_summary', ts: '2026-08-26T10:01:02Z', text: 'Working 2' },
+      { id: 'c2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 7, type: 'tool_started', ts: '2026-08-26T10:01:02Z', tool: { id: 'call-2', name: 'task', input: { description: 'Continue server scan', resume: 'agent-h' } } },
+      { id: 'f2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 8, type: 'turn_finished', ts: '2026-08-26T10:01:05Z', exit_code: 0 }
+    ]
+    const subagentStates: Event[] = [
+      { id: 's1', session_id: SESSION_ID, run_id: 'run-1', backend: 'cursor', seq: 3, type: 'subagent_state', ts: '2026-08-26T10:00:05Z', subagent_id: 'call-1', subagent_tool_id: 'call-1', subagent_name: 'Scan server', subagent_kind: 'generalPurpose', subagent_status: 'stopped', subagent_provider_ref: 'agent-h', subagent_run_index: 0, subagent_started_at: '2026-08-26T10:00:02Z' },
+      { id: 's2', session_id: SESSION_ID, run_id: 'run-2', backend: 'cursor', seq: 7, type: 'subagent_state', ts: '2026-08-26T10:01:05Z', subagent_id: 'call-2', subagent_tool_id: 'call-2', subagent_name: 'Continue server scan', subagent_kind: 'generalPurpose', subagent_status: 'completed', subagent_provider_ref: 'agent-h', subagent_run_index: 1, subagent_started_at: '2026-08-26T10:01:02Z' }
+    ]
+    // Case 1: Live window holds run-2 (and subagent_states), while historical window holds ONLY run-1.
+    // Turn 1's row MUST receive historical subagentEvents where run-2 is NOT loaded (static badge, no dead jump).
+    const liveEventsWithRun2: Event[] = [...histRun2, ...subagentStates]
+    around.mockResolvedValueOnce({
+      session: cursorSession,
+      events: histRun1,
+      has_more: false,
+      next_before: null,
+      events_omitted_before: 0,
+      events_omitted_after: 4,
+      latest_seq: 8
+    })
+    useAppStore.setState({
+      sessions: [cursorSession],
+      snapshots: { [SESSION_ID]: { ...snapshot(liveEventsWithRun2), hasMoreEvents: true, session: cursorSession } }
+    })
+    virtuosoHarness.rowSubagentEvents.clear()
+    const btn1 = await showResult(result('u1', 1, 'Old search match'))
+    fireEvent.click(btn1)
+    await waitFor(() => expect(virtuosoHarness.rowSubagentEvents.get('turn:run-1:activity')).toBeDefined())
+    const passed1 = virtuosoHarness.rowSubagentEvents.get('turn:run-1:activity')!
+    const [agentCase1] = subagentsForRun(passed1, 'cursor', 'run-1')
+    expect(agentCase1.resumedByKey).toBeDefined()
+    expect(agentCase1.resumedByLoaded).toBe(false)
+    cleanup()
+
+    // Case 2 (reverse): Live window holds ONLY run-3 (plus subagent_states), while historical window holds BOTH run-1 and run-2.
+    // Turn 1's row MUST receive historical subagentEvents where run-2 IS loaded, and dispatching focus-subagent scrolls to index 3.
+    const liveEventsRun3Only: Event[] = [
+      { id: 'u3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 50, type: 'user_message', ts: '2026-08-26T10:50:01Z', prompt: 'Latest turn' },
+      { id: 'a3', session_id: SESSION_ID, run_id: 'run-3', backend: 'cursor', seq: 51, type: 'assistant_text', ts: '2026-08-26T10:50:02Z', text: 'Latest answer' },
+      ...subagentStates
+    ]
+    around.mockResolvedValueOnce({
+      session: cursorSession,
+      events: [...histRun1, ...histRun2],
+      has_more: false,
+      next_before: null,
+      events_omitted_before: 0,
+      events_omitted_after: 2,
+      latest_seq: 51
+    })
+    useAppStore.setState({
+      sessions: [cursorSession],
+      snapshots: { [SESSION_ID]: { ...snapshot(liveEventsRun3Only), hasMoreEvents: true, session: cursorSession } }
+    })
+    virtuosoHarness.rowSubagentEvents.clear()
+    const btn2 = await showResult(result('u1', 1, 'Old search match'))
+    fireEvent.click(btn2)
+    await waitFor(() => expect(virtuosoHarness.rowSubagentEvents.get('turn:run-1:activity')).toBeDefined())
+    const passed2 = virtuosoHarness.rowSubagentEvents.get('turn:run-1:activity')!
+    const [agentCase2] = subagentsForRun(passed2, 'cursor', 'run-1')
+    expect(agentCase2.resumedByLoaded).toBe(true)
+    virtuosoHarness.scrollToIndex.mockClear()
+    const detail = { sessionId: SESSION_ID, key: agentCase2.resumedByKey!, runId: agentCase2.resumedByRunId, seq: agentCase2.resumedBySeq, scrolledByTimeline: false }
+    act(() => {
+      window.dispatchEvent(new CustomEvent('agentsdock:focus-subagent', { detail }))
+    })
+    expect(detail.scrolledByTimeline).toBe(true)
+    expect(virtuosoHarness.scrollToIndex).toHaveBeenCalledWith(expect.objectContaining({
+      index: 3,
+      align: 'center',
+      behavior: 'smooth'
+    }))
   })
 })
