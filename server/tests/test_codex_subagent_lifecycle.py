@@ -328,11 +328,10 @@ class CodexSubagentLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.interrupts, [])
         manager.unsubscribe_thread.assert_not_awaited()
 
-    async def test_failed_child_cleanup_is_retryable_after_the_root_was_unbound(self) -> None:
-        await self._seed_running_child()
+    async def test_child_notification_during_failed_delete_preserves_ownership_and_retry(self) -> None:
         self.session.update(codex_thread_id=None, session_id=None)
         manager = FakeSubagentManager()
-        manager.ready = True
+        manager.ready, manager.generation = True, 3
         loaded = {"child-a", "unrelated"}
         running = True
 
@@ -350,19 +349,35 @@ class CodexSubagentLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((thread_id, turn_id), ("child-a", "t"))
             running = False
 
+        async def refuse_interrupt(thread_id: str, _turn_id: str) -> None:
+            self.assertIn("chat", agent_server.DELETING_SESSIONS)
+            await agent_server.project_codex_notification({
+                "method": "thread/status/changed", "params": {"threadId": thread_id, "status": {"type": "active"}},
+            })
+            raise RuntimeError("busy")
+
         manager.request = loaded_page
         manager.list_turns = turns
         manager.unsubscribe_thread = AsyncMock(side_effect=loaded.discard)
         with tempfile.TemporaryDirectory() as temp, patch.multiple(
             agent_server, STATE_DIR=Path(temp), SESSIONS_FILE=Path(temp) / "sessions.json", CODEX_APP_SERVER_MANAGER=manager,
+            CODEX_SUBAGENT_LIVE_GENERATIONS={}, CODEX_SUBAGENT_LIVE_MANAGERS={},
             DELETED_SESSION_TOMBSTONES=set(), ensure_dirs=lambda: None, kill_terminal_session=lambda *_: None,
         ), patch.object(agent_server.JOBS, "delete_for_session", AsyncMock(return_value=0)):
-            with patch.object(manager, "interrupt_turn", new=AsyncMock(side_effect=RuntimeError("busy"))):
+            await self._seed_running_child()
+            state = agent_server.CODEX_SUBAGENT_STATE["child-a"]
+            with patch.object(manager, "interrupt_turn", new=refuse_interrupt):
                 with self.assertRaises(agent_server.HTTPException) as rejected:
                     await agent_server.delete_session("chat")
             self.assertEqual(rejected.exception.status_code, 409)
             self.assertIn("chat", agent_server.STORE.sessions)
-            self.assertIn("child-a", agent_server.CODEX_SUBAGENT_STATE)
+            self.assertEqual(agent_server.CODEX_SUBAGENT_SESSION_INDEX.get("child-a"), "chat")
+            self.assertIs(agent_server.CODEX_SUBAGENT_STATE["child-a"], state)
+            self.assertEqual(agent_server.CODEX_SUBAGENT_LIVE_GENERATIONS["child-a"], 3)
+            self.assertIs(agent_server.CODEX_SUBAGENT_LIVE_MANAGERS["child-a"], manager)
+            self.assertTrue(agent_server.codex_session_has_live_subagents("chat"))
+            self.assertIn("Codex subagent child-a", agent_server.active_codex_work_labels())
+            self.assertEqual(agent_server.codex_session_id_for_thread("child-a"), "chat")
             manager.unsubscribe_thread.assert_not_awaited()
 
             manager.interrupt_turn = interrupt
@@ -370,6 +385,41 @@ class CodexSubagentLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(running)
         self.assertEqual(loaded, {"unrelated"})
         self.assertNotIn("child-a", agent_server.CODEX_SUBAGENT_STATE)
+
+    async def test_bad_loaded_thread_pages_leave_delete_retryable(self) -> None:
+        manager = FakeSubagentManager()
+        manager.ready = True
+        self.session.update(codex_thread_id=None, session_id=None)
+        await self._seed_running_child()
+        with tempfile.TemporaryDirectory() as temp, patch.multiple(
+            agent_server, STATE_DIR=Path(temp), SESSIONS_FILE=Path(temp) / "sessions.json", CODEX_APP_SERVER_MANAGER=manager,
+            DELETED_SESSION_TOMBSTONES=set(), ensure_dirs=lambda: None, kill_terminal_session=lambda *_: None,
+        ):
+            repeated = {"data": [], "nextCursor": "same"}
+            for pages in ([None], [{}], [{"data": "not a list"}], [{"data": [{}]}],
+                          [{"data": [""]}], [{"data": [], "nextCursor": 7}], [repeated, repeated]):
+                with self.subTest(pages=pages):
+                    manager.request = AsyncMock(side_effect=pages)
+                    with self.assertRaises(agent_server.HTTPException) as rejected:
+                        await agent_server.delete_session("chat")
+                    self.assertEqual(rejected.exception.status_code, 409)
+                    self.assertIn("chat", agent_server.STORE.sessions)
+                    self.assertEqual(manager.request.await_count, len(pages))
+                    self.assertEqual(manager.request.await_args_list[0].args, ("thread/loaded/list", {"limit": 100}))
+
+    async def test_discarded_child_state_does_not_change_live_ownership(self) -> None:
+        manager = FakeSubagentManager()
+        manager.ready, manager.generation = True, 6
+        with patch.multiple(agent_server, CODEX_APP_SERVER_MANAGER=manager, CODEX_SUBAGENT_LIVE_GENERATIONS={},
+                            CODEX_SUBAGENT_LIVE_MANAGERS={}):
+            await self._seed_running_child()
+            with patch.object(agent_server, "append_event", AsyncMock(return_value={"discarded": True})):
+                for child, status in (("new-child", "running"), ("child-a", "completed")):
+                    self.assertIsNone(await agent_server.emit_codex_subagent_state("chat", child, status))
+            self.assertEqual(agent_server.CODEX_SUBAGENT_LIVE_GENERATIONS, {"child-a": 6})
+            self.assertEqual(agent_server.CODEX_SUBAGENT_LIVE_MANAGERS, {"child-a": manager})
+            self.assertEqual(set(agent_server.CODEX_SUBAGENT_SESSION_INDEX), {"child-a"})
+            self.assertEqual(agent_server.CODEX_SUBAGENT_STATE["child-a"]["subagent_status"], "running")
 
     async def test_idle_after_interrupted_turn_preserves_the_child_outcome(self) -> None:
         await self._seed_running_child()

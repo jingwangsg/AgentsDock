@@ -33507,51 +33507,43 @@ async def _emit_codex_subagent_state_once(
         "subagent_log",
     )
     manager = existing_codex_app_server_manager(STORE.sessions.get(session_id))
-    if not identity_only and not terminal_identity_only:
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            if (
-                normalized in {"starting", "running"}
-                and manager is not None
-                and getattr(manager, "ready", False) is True
-                and isinstance(getattr(manager, "generation", None), int)
-            ):
-                CODEX_SUBAGENT_LIVE_GENERATIONS[child_thread_id] = manager.generation
-                CODEX_SUBAGENT_LIVE_MANAGERS[child_thread_id] = manager
-            else:
-                CODEX_SUBAGENT_LIVE_GENERATIONS.pop(child_thread_id, None)
-                CODEX_SUBAGENT_LIVE_MANAGERS.pop(child_thread_id, None)
-    if previous and all(previous.get(key) == payload.get(key) for key in comparable_keys):
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
-            if reconcile_expected_state is not ...:
-                CODEX_SUBAGENT_STATE[child_thread_id] = previous
-        return previous
-
-    if not persist_event:
+    generation = getattr(manager, "generation", None) if getattr(manager, "ready", False) is True else None
+    unchanged = bool(previous) and all(previous.get(key) == payload.get(key) for key in comparable_keys)
+    if unchanged:
+        stored = previous
+    else:
+        event = None
+        if persist_event:
+            event = await append_event(session_id, "subagent_state", payload)
+            if session_id not in STORE.sessions or (isinstance(event, dict) and event.get("discarded")):
+                return None
         stored = {
             "session_id": session_id,
             "type": "subagent_state",
             "ts": now_iso(),
             **payload,
+            **(event if isinstance(event, dict) else {}),
         }
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
-            CODEX_SUBAGENT_STATE[child_thread_id] = stored
-        return stored
 
-    event = await append_event(session_id, "subagent_state", payload)
-    if session_id not in STORE.sessions or (isinstance(event, dict) and event.get("discarded")):
-        return None
-    stored = {
-        "session_id": session_id,
-        "type": "subagent_state",
-        "ts": now_iso(),
-        **payload,
-        **(event if isinstance(event, dict) else {}),
-    }
+    # Publish liveness together with the accepted state. A discarded append
+    # must neither install a new child's owner nor retire an existing one.
     with CODEX_SUBAGENT_INDEX_LOCK:
+        if not identity_only and not terminal_identity_only:
+            if (
+                normalized in {"starting", "running"}
+                and isinstance(generation, int)
+                and manager is not None and manager.ready is True and manager.generation == generation
+            ):
+                CODEX_SUBAGENT_LIVE_GENERATIONS[child_thread_id] = generation
+                CODEX_SUBAGENT_LIVE_MANAGERS[child_thread_id] = manager
+            else:
+                CODEX_SUBAGENT_LIVE_GENERATIONS.pop(child_thread_id, None)
+                CODEX_SUBAGENT_LIVE_MANAGERS.pop(child_thread_id, None)
         CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
-        CODEX_SUBAGENT_STATE[child_thread_id] = stored
+        if not unchanged or reconcile_expected_state is not ...:
+            CODEX_SUBAGENT_STATE[child_thread_id] = stored
+    if unchanged or not persist_event:
+        return stored
     async with STORE._lock:
         session = STORE.sessions.get(session_id)
         if session is not None:
@@ -33990,12 +33982,22 @@ async def stop_codex_descendant_subagents(
             # A reset or an older rewind may already have unbound the root.
             # The local subscription cache omits some provider-spawned threads.
             cursor = None
+            seen_cursors: set[str] = set()
             while True:
-                page = await manager.request("thread/loaded/list", {"limit": 100, "cursor": cursor})
-                loaded_missing.update(missing.intersection(page["data"]))
+                params: dict[str, Any] = {"limit": 100}
+                if cursor is not None:
+                    params["cursor"] = cursor
+                page = await manager.request("thread/loaded/list", params)
+                ids = page.get("data") if isinstance(page, dict) else None
+                if not isinstance(ids, list) or any(not isinstance(tid, str) or not tid.strip() for tid in ids):
+                    raise CodexAppServerProtocolError("thread/loaded/list returned invalid thread IDs", request_sent=True)
+                loaded_missing.update(missing.intersection(ids))
                 cursor = page.get("nextCursor")
+                if cursor is not None and (not isinstance(cursor, str) or cursor in seen_cursors):
+                    raise CodexAppServerProtocolError("thread/loaded/list returned an invalid or repeated cursor", request_sent=True)
                 if not cursor or loaded_missing == missing:
                     break
+                seen_cursors.add(cursor)
             listed.update((key, {"id": key}) for key in loaded_missing)
         descendants = []
         for key, row in listed.items():
@@ -56805,11 +56807,11 @@ def codex_session_id_for_thread(thread_id: str) -> str | None:
         child_session_id = CODEX_SUBAGENT_SESSION_INDEX.get(thread_id)
     if child_session_id:
         child_session = STORE.sessions.get(child_session_id)
-        if (
-            child_session is not None
-            and child_session_id not in DELETING_SESSIONS
-            and child_session_id not in DELETED_SESSION_TOMBSTONES
-        ):
+        if child_session is not None and child_session_id not in DELETED_SESSION_TOMBSTONES:
+            if child_session_id in DELETING_SESSIONS:
+                # Delete can still return 409. Suppress delivery until it settles;
+                # committed deletion calls forget_codex_subagent_ownership.
+                return None
             if session_codex_thread_id(child_session) == thread_id:
                 # Root ownership wins over a stale child receiver record.
                 with CODEX_SUBAGENT_INDEX_LOCK:
