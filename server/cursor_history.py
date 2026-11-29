@@ -153,6 +153,9 @@ def subagent_transcripts(cwd: str, seen: dict[str, dict]) -> dict[str, tuple[dic
     calls: its metadata is written once, and a caller that polls then opens only the stores created since its
     last call.
     """
+    # The CLI files a working directory under its path with symbolic links resolved (measured with 2026.11.22:
+    # a chat in /tmp/... on macOS has its stores and transcripts under /private/tmp/...).
+    cwd = os.path.realpath(cwd)
     root = config_root(cwd)
     bucket = root / "chats" / hashlib.md5(cwd.encode(), usedforsecurity=False).hexdigest()
     try:

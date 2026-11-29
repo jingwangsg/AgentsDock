@@ -772,6 +772,22 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         self.assertEqual(result["provider_rewind"], "cursor_fork")
         self.assertEqual(cursor_history.latest_root_blob_id(sess["cursor_session_id"], str(self.cwd)), roots[4])
 
+    async def test_a_rewind_keeps_the_interrupted_sub_agents_only_with_the_conversation_that_started_them(self) -> None:
+        cut_off = [{"agent_id": "agent-a", "description": "Scan the server", "kind": "generalPurpose"}]
+        roots = self.conversation("Earlier question", "Second question")
+        self.started = {"first": {"cursor_root_blob_id": ""}, "second": {"cursor_root_blob_id": roots[4]}}
+        # Only a turn whose CLI never started is removed: the chat stays in its conversation.
+        sess = self.cursor_chat(cursor_interrupted_subagents=cut_off)
+        await server.rewind_session("chat", self.request("third"))
+        self.assertEqual(sess["cursor_interrupted_subagents"], cut_off)
+        # A copy of the conversation, then no conversation: the CLI resumes a sub-agent only from the
+        # conversation that started it, so the next message has none to name.
+        for target, provider_rewind in (("second", "cursor_fork"), ("first", "cursor_reset")):
+            sess = self.cursor_chat(cursor_interrupted_subagents=cut_off)
+            result = await server.rewind_session("chat", self.request(target))
+            self.assertEqual(result["provider_rewind"], provider_rewind)
+            self.assertNotIn("cursor_interrupted_subagents", sess)
+
     async def test_a_standalone_run_does_not_decide_the_cursor_conversation(self) -> None:
         # A standalone run starts the CLI in a session of its own: the chat's store holds nothing of it.
         roots = self.conversation("Earlier question", "Third question")

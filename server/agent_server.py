@@ -10859,6 +10859,8 @@ class SessionStore:
                         for key in (
                             "cursor_instruction_hash",
                             "cursor_instruction_version",
+                            # Sub-agents of the conversation the chat leaves; see save_provider_session.
+                            "cursor_interrupted_subagents",
                         ):
                             if key in sess:
                                 sess.pop(key, None)
@@ -12032,6 +12034,9 @@ class SessionStore:
                 if previous_cursor_session_id != provider_id:
                     sess.pop("cursor_instruction_hash", None)
                     sess.pop("cursor_instruction_version", None)
+                    # The CLI resumes a sub-agent only from the conversation that started it. A run that binds
+                    # the chat to a conversation does so before it records the sub-agents its own Stop cut off.
+                    sess.pop("cursor_interrupted_subagents", None)
             elif backend == BACKEND_GEMINI:
                 sess["gemini_session_id"] = provider_id
                 if cwd:
@@ -34311,10 +34316,15 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
         # Resume the fold where the last one stopped, re-reading only what was appended.
         cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
         if cached is None or source is None or not transcript_offset_is_current(source, cached):
-            cached = {"states": OrderedDict(), "run_cwds": {}, "stores": {}, "latest_seq": 0, "offset": 0}
+            cached = {
+                "states": OrderedDict(), "run_cwds": {}, "resumes": {}, "stores": {}, "latest_seq": 0, "offset": 0,
+            }
         states: OrderedDict[str, dict[str, Any]] = cached["states"]
         # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
         run_cwds: dict[str, str] = cached["run_cwds"]
+        # How many calls have resumed each sub-agent, by its id. Kept apart from the states, which are dropped
+        # beyond their limit: a call's place among them is its run in the sub-agent's transcript.
+        resumes: dict[str, int] = cached["resumes"]
         latest_seq: int = cached["latest_seq"]
         offset: int = cached["offset"]
 
@@ -34348,19 +34358,33 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         # load-bearing: a run's log can hold a call's start more than once (the CLI repeats it
                         # after a reconnect, and each CLI start of a retried turn records it again). The call's
                         # state, which may have ended already, stays as it is.
-                        if tool.get("name") != "task" or f"{run_id}\x00{tool.get('id')}" in states:
+                        key = f"{run_id}\x00{tool.get('id')}"
+                        if tool.get("name") != "task" or key in states:
                             continue
                         tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
                         name = compact_subagent_text(tool_input.get("description")) or "Cursor subagent"
-                        states[f"{run_id}\x00{tool.get('id')}"] = {
+                        resume = str(tool_input.get("resume") or "")
+                        if resume:
+                            resumes[resume] = resumes.get(resume, 0) + 1
+                            # The CLI writes the step that a Stop cut off when the sub-agent is resumed, before
+                            # the resuming call's prompt (measured with 2026.11.22). The sub-agent's earlier
+                            # calls that were not read to their run's end are read again, see `ended` below.
+                            for earlier in states.values():
+                                if (resume in (earlier["agent_id"], earlier["resume"])
+                                        and earlier["run"] <= earlier["run_index"]):
+                                    earlier["transcript_read"], earlier["resumed_by"] = False, key
+                        states[key] = {
                             "call_id": str(tool.get("id") or ""), "run_id": run_id, "name": name, "kind": "agent",
                             "status": "running", "background": False, "end_note": "", "summary": "",
                             "started_at": str(event.get("ts") or ""), "updated_at": str(event.get("ts") or ""),
                             "seq": int(event.get("seq") or 0),
                             "log": [{"ts": str(event.get("ts") or ""), "text": f"Starting {name}"}],
                             "cwd": run_cwds[run_id],
-                            "resume": str(tool_input.get("resume") or ""),
+                            "resume": resume,
                             "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False,
+                            # The call that started a sub-agent ran its first run, each call that resumed it the
+                            # next one. `run` is the run of the transcript rows read so far, -1 before any prompt.
+                            "run_index": resumes.get(resume, 0), "run": -1, "prompt": "", "resumed_by": "",
                         }
                         while len(states) > SUBAGENT_SNAPSHOT_STATE_LIMIT:
                             states.pop(next(
@@ -34409,7 +34433,7 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             run_cwds.pop(run_id, None)
                 CURSOR_SUBAGENT_FOLD_CACHE[session_id] = {
                     **transcript_fingerprint(source, offset), "offset": offset, "states": states,
-                    "run_cwds": run_cwds, "stores": cached["stores"], "latest_seq": latest_seq,
+                    "run_cwds": run_cwds, "resumes": resumes, "stores": cached["stores"], "latest_seq": latest_seq,
                 }
             CURSOR_SUBAGENT_FOLD_CACHE.move_to_end(session_id)
             while len(CURSOR_SUBAGENT_FOLD_CACHE) > CURSOR_SUBAGENT_FOLD_CACHE_MAX:
@@ -34424,8 +34448,10 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
             if state["transcript_read"]:
                 continue
             # A sub-agent that had ended before this read is read once more, for the rows written since the last
-            # one. A store that is not there yet, or a read that fails, is tried again at the next snapshot.
-            ended = state["status"] != "running"
+            # one. A store that is not there yet, or a read that fails, is tried again at the next snapshot. A call
+            # whose sub-agent a later call is resuming stays open while that call runs: until then the CLI may
+            # still write the step this call was cut off in.
+            ended = state["status"] != "running" and states.get(state["resumed_by"], state)["status"] != "running"
             if state["transcript"] is None:
                 if state["cwd"] not in stores:
                     stores[state["cwd"]] = cursor_history.subagent_transcripts(state["cwd"], cached["stores"])
@@ -34451,6 +34477,29 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         except ValueError:
                             continue
                         if not isinstance(row, dict):
+                            continue
+                        if row.get("role") == "user":
+                            # A resumed sub-agent keeps its id and its transcript, in which each `task` call's
+                            # run begins with a row that holds the call's prompt and its time. Within one run
+                            # the CLI also writes rows without a prompt and, after a row of context, the run's
+                            # own prompt row again, word for word (both seen with 2026.11.22). So a prompt row
+                            # that differs from the one before it, be it only in its time, begins the next
+                            # call's run. A call shows the rows of its own run and is read no further than that
+                            # run's end.
+                            content = row["message"].get("content") if isinstance(row.get("message"), dict) else None
+                            prompt = "".join(
+                                str(block.get("text") or "") for block in (content if isinstance(content, list) else [])
+                                if isinstance(block, dict)
+                            )
+                            if "<user_query>" in prompt and prompt != state["prompt"]:
+                                state["prompt"], state["run"] = prompt, state["run"] + 1
+                                if state["run"] > state["run_index"]:
+                                    ended = True
+                                    break
+                            continue
+                        if 0 <= state["run"] < state["run_index"]:
+                            # A row of an earlier call's run. Rows before any prompt (a transcript in another
+                            # form) are every call's, as they were before runs were told apart.
                             continue
                         if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
                             # A background sub-agent's `task` call returned when it started, so its end is read
@@ -71146,6 +71195,7 @@ async def run_cursor(
     manifest_path: Path,
     *,
     standalone_provider_context: bool = False,
+    interrupted_subagents_noted: bool = False,
 ) -> None:
     from cursor_provider_mcp import CursorToolBroker, CursorRuntimeProfile
 
@@ -71159,7 +71209,8 @@ async def run_cursor(
     # An admitted helper run must never silently fall back to Shell or force.
     if not has_authority:
         return await run_cursor_process(session_id, run_id, prompt, sess, manifest_path,
-                                        standalone_provider_context=standalone_provider_context)
+                                        standalone_provider_context=standalone_provider_context,
+                                        interrupted_subagents_noted=interrupted_subagents_noted)
     owner = secrets.token_urlsafe(48)
 
     async def execute(value: Any, key: str) -> tuple[str, bool]:
@@ -71185,7 +71236,8 @@ async def run_cursor(
         selected = {**sess, "_cursor_mcp_owner_token": owner,
                     "_cursor_tool_env": {**tool_env, **profile_env}, "_cursor_tool_flags": flags}
         await run_cursor_process(session_id, run_id, prompt, selected, manifest_path,
-                                 standalone_provider_context=standalone_provider_context)
+                                 standalone_provider_context=standalone_provider_context,
+                                 interrupted_subagents_noted=interrupted_subagents_noted)
     finally:
         await broker.close()
         profile.close()
@@ -71199,6 +71251,7 @@ async def run_cursor_process(
     manifest_path: Path,
     *,
     standalone_provider_context: bool = False,
+    interrupted_subagents_noted: bool = False,
 ) -> None:
     """Run one bounded, resumable Cursor CLI turn in a fresh subprocess.
 
@@ -71215,6 +71268,7 @@ async def run_cursor_process(
             sess,
             manifest_path,
             standalone_provider_context=standalone_provider_context,
+            interrupted_subagents_noted=interrupted_subagents_noted,
             goal_cleanup_state=goal_cleanup_state,
         )
     finally:
@@ -71245,6 +71299,8 @@ async def _run_cursor_process_impl(
     manifest_path: Path,
     *,
     standalone_provider_context: bool = False,
+    # Whether this turn's prompt carries the note of the chat's interrupted sub-agents (_start_turn_locked).
+    interrupted_subagents_noted: bool = False,
     goal_cleanup_state: dict[str, bool] | None = None,
 ) -> None:
     from cursor_agent_client import (
@@ -71394,6 +71450,10 @@ async def _run_cursor_process_impl(
     # timeout, their waits included.
     retried_text_parts, retried_seconds = 0, 0.0
     cli_ran = provider_session_emitted = False
+    # The sub-agents that a Stop of this turn cut off, and whether the conversation holds this turn's prompt: the
+    # first set the chat's record for the next message, the second clears a record whose note the prompt carried.
+    interrupted_subagents: list[dict[str, str]] = []
+    prompt_stored = False
     # One pass is one start of the CLI; each pass after the first is a retry after the model provider returned
     # RESOURCE_EXHAUSTED. The turn owns what is set above this loop and what is published below it: the working
     # directory, the diff baseline, the prompt, the model, the text, the changed paths, the artifacts and the
@@ -71559,6 +71619,8 @@ async def _run_cursor_process_impl(
         finished_tool_ids: set[str] = set()
         # The work that calls of this start left running in the background, by the id the CLI reports its end under.
         background_tasks: set[str] = set()
+        # The `task` calls among them: such a call's id is its sub-agent's.
+        background_subagents: dict[str, dict[str, Any]] = {}
         stderr_bytes = b""
         hub_token = env.get("CURSOR_AUTH_TOKEN") if HUB_PROVIDER_INSTALL else None
         # Cursor streams reasoning as many token-sized `thinking` deltas, while
@@ -71977,6 +72039,8 @@ async def _run_cursor_process_impl(
                         background_tasks.discard(normalized.get("background_task_ended"))
                         if normalized.get("background_task_started"):
                             background_tasks.add(normalized["background_task_started"])
+                            if tool["name"] == "task":
+                                background_subagents[normalized["background_task_started"]] = tool
                         if (
                             not standalone_provider_context
                             and kind == "tool_finished"
@@ -72066,6 +72130,27 @@ async def _run_cursor_process_impl(
         stderr_diagnostic = cursor_stderr_diagnostic(stderr_bytes)
         stopped = run_id in STOPPED_RUNS
         outstanding_tools = list(tool_calls.items())
+        if stopped and not standalone_provider_context:
+            # A Stop ends the CLI and, inside it, the sub-agents that were still running: those a `task` call
+            # waited for and those a call had left in the background. Each keeps its store, and a later turn can
+            # resume it by the id the store names (measured with 2026.11.22: the same id, store and transcript).
+            # One whose store the CLI had not created yet has nothing to resume and is left out. So is one that
+            # a `resume` named from another conversation in this directory: its store names the conversation that
+            # started it, and the CLI resumes it only from there. Kept by id, so that two calls on one sub-agent
+            # list it once.
+            cut_off = [
+                (str(tool["input"].get("resume") or call_id), tool)
+                for call_id, tool in outstanding_tools if tool["name"] == "task"
+            ] + [(task_id, tool) for task_id, tool in background_subagents.items() if task_id in background_tasks]
+            stores = await asyncio.to_thread(cursor_history.subagent_transcripts, cwd, {}) if cut_off else {}
+            interrupted_subagents = list({
+                str(stores[key][0]["id"]): {
+                    "agent_id": str(stores[key][0]["id"]),
+                    "description": compact_subagent_text(tool["input"].get("description")),
+                    "kind": compact_subagent_text(stores[key][0].get("type_name")),
+                }
+                for key, tool in cut_off if key in stores and stores[key][0].get("root_parent_id") == provider_id
+            }.values())
         if outstanding_tools:
             unfinished_reason = (
                 CURSOR_TOOL_STOPPED_OUTPUT
@@ -72131,6 +72216,8 @@ async def _run_cursor_process_impl(
         if started_tool_ids or finished_tool_ids or len(text_parts) > retried_text_parts:
             retries, retry_waited = 0, 0
             continues = 0
+            # The model answered the turn's prompt, so the conversation holds it.
+            prompt_stored = True
         # The conversation's root before and after this start tells what the start stored. A conversation that had
         # nothing stored may still have nothing (new_session_root_blob_id); any other store that cannot be read
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
@@ -72144,6 +72231,9 @@ async def _run_cursor_process_impl(
                 )
             except Exception:
                 conversation_root = None
+        if None not in (root_before, conversation_root) and conversation_root != root_before:
+            # The CLI stores a turn's prompt before anything else of the turn.
+            prompt_stored = True
         # The wait before a retry; None when this start is the turn's last. Not retried: an error the CLI names
         # NonRetriableError, its name for one that Cursor's service marked as not retryable, and a start whose
         # conversation could not be read, so that what it stored is not known.
@@ -72383,6 +72473,21 @@ async def _run_cursor_process_impl(
         await finish_cursor_goal_run(session_id, run_id=run_id)
         if goal_cleanup_state is not None:
             goal_cleanup_state["finished"] = True
+
+    # The record the next message's note is written from. Set before the turn releases the chat, so that a message
+    # sent with Send now finds it. A turn whose prompt carried the note clears the record once the conversation
+    # holds that prompt. A turn that ended before that (the CLI did not start, or it printed its init line and
+    # failed with nothing stored) leaves the record, and the next message carries the note again. A Stop before
+    # the model's first tool call or text is not told apart from that: the note is then sent a second time.
+    if interrupted_subagents or (interrupted_subagents_noted and (successful_terminal or prompt_stored)):
+        async with STORE._lock:
+            current = STORE.sessions.get(session_id)
+            if current is not None:
+                if interrupted_subagents:
+                    current["cursor_interrupted_subagents"] = interrupted_subagents
+                else:
+                    current.pop("cursor_interrupted_subagents", None)
+                await STORE.save()
 
     terminal_payload = {
         "run_id": run_id,
@@ -78648,6 +78753,29 @@ async def _start_turn_locked(
                 "Your successful non-empty final answer will be delivered once to the explicitly referenced chat. "
                 "Do not send it manually.\n[End AgentsDock final-result handoff]\n"
             )
+        # The sub-agents that a Stop of an earlier Cursor turn cut off, named once to the next message the user
+        # sends. A scheduled job, a mailbox wake or a delivery from another chat is not that message and leaves
+        # the record for it. Appended like the handoff above: the timeline's row keeps the user's own text.
+        interrupted_subagents = (
+            sess.get("cursor_interrupted_subagents")
+            if backend == BACKEND_CURSOR and req.purpose is None and provider_context_mode == "chat" else None
+        )
+        if interrupted_subagents:
+            provider_authority_context += (
+                "\n\n[AgentsDock interrupted sub-agents]\n"
+                "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
+                "They ended with it and returned nothing:\n"
+                + "".join(
+                    f"- {subagent['description'] or 'Sub-agent'}"
+                    f"{' (' + subagent['kind'] + ')' if subagent['kind'] else ''}: agent ID {subagent['agent_id']}\n"
+                    for subagent in interrupted_subagents
+                )
+                + "Each one still has the context of its work so far. If the message above still calls for that work, "
+                "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
+                "remains; a command it was running when it was interrupted did not finish. If the message asks for "
+                "something else, leave them as they are.\n"
+                "[End AgentsDock interrupted sub-agents]\n"
+            )
         provider_runtime_env = await provider_authority_runtime_env(
             run_id,
             authority_path,
@@ -78980,6 +79108,7 @@ async def _start_turn_locked(
                 provider_prompt,
                 dict(sess),
                 manifest_path,
+                interrupted_subagents_noted=bool(interrupted_subagents),
                 **(
                     {"standalone_provider_context": True}
                     if provider_context_mode == "standalone"
@@ -99320,6 +99449,11 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     # The copy can predate the instructions this hash stands for: the next turn sends them again.
                     sess.pop("cursor_instruction_hash", None)
                     sess.pop("cursor_instruction_version", None)
+                    # The CLI resumes a sub-agent only from the conversation that started it (2026.11.22 answers
+                    # a `resume` from a copy with "its conversation state is no longer available"), so the chat
+                    # has none left to name. A rewind that leaves the conversation as it is removed no turn that
+                    # reached the CLI, and with that neither the interrupted turn nor one that carried the note.
+                    sess.pop("cursor_interrupted_subagents", None)
                 if backend in (BACKEND_CURSOR, BACKEND_GEMINI) and sess.get("memory_seed") and events[target_index].get("forked") is True:
                     # A fork of a Cursor chat gives its parent's history to a conversation's first turn as memory
                     # text. The target is a row copied from the parent, so every run of this chat is removed

@@ -7,6 +7,7 @@ than mocking the runner's internals.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -1874,6 +1875,197 @@ print({last!r}, flush=True)
         self.assertEqual([event["type"] for event in events][-2:], ["provider_session", "turn_finished"])
         self.assertEqual((events[-1]["stopped"], events[-1]["is_error"]), (True, False))
         self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+
+    # The sub-agents that a Stop cut off, and the note the user's next message carries of them.
+    CUT_OFF = [
+        {"agent_id": "agent-a", "description": "Scan the server", "kind": "generalPurpose"},
+        {"agent_id": "agent-r", "description": "Scan the clients", "kind": "generalPurpose"},
+    ]
+    # With one whose call had no description and whose store names no type.
+    NOTED = [*CUT_OFF, {"agent_id": "agent-x", "description": "", "kind": ""}]
+    NOTE = (
+        "\n\n[AgentsDock interrupted sub-agents]\n"
+        "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
+        "They ended with it and returned nothing:\n"
+        "- Scan the server (generalPurpose): agent ID agent-a\n"
+        "- Scan the clients (generalPurpose): agent ID agent-r\n"
+        "- Sub-agent: agent ID agent-x\n"
+        "Each one still has the context of its work so far. If the message above still calls for that work, "
+        "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
+        "remains; a command it was running when it was interrupted did not finish. If the message asks for "
+        "something else, leave them as they are.\n"
+        "[End AgentsDock interrupted sub-agents]"
+    )
+
+    @staticmethod
+    def _task(call_id: str, description: str, result: dict | None = None, **arguments: object) -> list[dict]:
+        """The start line of a `task` call and, for a call that has returned, its end line."""
+        return [
+            {"type": "tool_call", "subtype": subtype, "call_id": call_id, "session_id": "cursor-sess-test",
+             "tool_call": {"taskToolCall": {"args": {"description": description, **arguments}, **body}}}
+            for subtype, body in (("started", {}), *([("completed", {"result": result})] if result else []))
+        ]
+
+    def _sub_agent_stores(self, call_ids: dict[str, str], conversation: str = "cursor-sess-test") -> None:
+        """Each sub-agent's store as the CLI lays it out, by the sub-agent's id and with the `task` call and the
+        conversation that started it, in the configuration _retried_cli set."""
+        config = Path(os.environ["CURSOR_CONFIG_DIR"])
+        # Where a sub-agent's transcript is looked up; none is read here.
+        self.enterContext(patch.dict(os.environ, {"CURSOR_DATA_DIR": str(config)}))
+        bucket = config / "chats" / hashlib.md5(os.path.realpath(self.cwd).encode(), usedforsecurity=False).hexdigest()
+        for agent_id, call_id in call_ids.items():
+            (bucket / agent_id).mkdir(parents=True)
+            with sqlite3.connect(bucket / agent_id / "store.db") as db:
+                db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                db.execute("INSERT INTO meta VALUES ('0', ?)", (json.dumps({"agentId": agent_id, "subagentInfo": {
+                    "parentAgentId": conversation, "rootParentAgentId": conversation,
+                    "toolCallId": call_id, "typeName": "generalPurpose",
+                }}).encode().hex(),))
+
+    async def _reach_the_call(self, task: asyncio.Task, call_id: str) -> None:
+        for _ in range(1000):
+            if any((event.get("tool") or {}).get("id") == call_id for event in self._read_events()):
+                return
+            await asyncio.sleep(0.01)
+        task.cancel()
+        self.fail(f"the turn never reached {call_id}")
+
+    async def test_a_stop_records_the_sub_agents_it_cut_off_and_no_others(self) -> None:
+        background = {"isBackground": True, "backgroundReason": "SUBAGENT_BACKGROUND_REASON_AGENT_REQUEST"}
+        script = self._retried_cli({"hang": 60, "events": [
+            *self._task("task-done", "Finished before the Stop", {"success": {"agentId": "agent-done"}}),
+            *self._task("task-failed", "Failed before the Stop", {"error": {"error": "refused"}}),
+            *self._task("task-b", "Left in the background", {"success": {"agentId": "agent-b", **background}}),
+            *self._task("task-e", "Ended in the background", {"success": {"agentId": "agent-e", **background}}),
+            {**self.BACKGROUND_ENDED, "task_id": "agent-e"},
+            *self._task("task-a", "Scan the server"),
+            *self._task("task-new", "Has no store yet"),
+            # A call that resumes a sub-agent of an earlier turn names it; a second call names the same one.
+            *self._task("task-r", "Scan the clients", resume="agent-r"),
+            *self._task("task-r2", "Scan the clients", resume="agent-r"),
+            # A sub-agent that another conversation in this directory started.
+            *self._task("task-o", "Of another chat", resume="agent-o"),
+        ]})
+        self._sub_agent_stores({
+            "agent-done": "task-done", "agent-b": "task-b", "agent-e": "task-e", "agent-a": "task-a",
+            "agent-r": "task-of-an-earlier-turn",
+        })
+        self._sub_agent_stores({"agent-o": "task-of-another-chat"}, conversation="another-conversation")
+        # The turn is the chat's first, and the CLI stored its conversation: Stop binds the chat to it.
+        saved = agent_server.cursor_history.LocalSession("cursor-sess-test", self.cwd, None, 0.0, Path(self.cwd) / "transcript.jsonl")
+        with patch.object(agent_server.cursor_history, "find_session", return_value=saved):
+            task = self._start_script(script, "run-stop-agents")
+            try:
+                await self._reach_the_call(task, "task-o")
+                result = await asyncio.wait_for(agent_server.stop_turn(
+                    self.session_id, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False,
+                ), timeout=8)
+                await asyncio.wait_for(task, timeout=8)
+            finally:
+                task.cancel()
+
+        self.assertTrue(result["stopped"])
+        # The calls that were waiting for their sub-agent, then the one whose sub-agent ran in the background.
+        # Binding the chat to a conversation drops an earlier record; this turn's own is written after it.
+        self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+        self.assertEqual(self.session["cursor_interrupted_subagents"], [
+            *self.CUT_OFF, {"agent_id": "agent-b", "description": "Left in the background", "kind": "generalPurpose"},
+        ])
+
+    async def test_a_chat_that_moves_to_another_conversation_drops_the_record(self) -> None:
+        self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test",
+                            cursor_interrupted_subagents=list(self.CUT_OFF))
+        await agent_server.STORE.save_provider_session(self.session_id, "cursor-sess-test", agent_server.BACKEND_CURSOR)
+        self.assertEqual(self.session["cursor_interrupted_subagents"], self.CUT_OFF)
+        # The CLI reported another conversation than the one the chat resumed.
+        await agent_server.STORE.save_provider_session(self.session_id, "another-conversation", agent_server.BACKEND_CURSOR)
+        self.assertNotIn("cursor_interrupted_subagents", self.session)
+
+    async def test_a_message_sent_with_send_now_starts_once_the_cut_off_sub_agents_are_recorded(self) -> None:
+        agent_server.QUEUED_TURNS[self.session_id] = deque([
+            {"queued_id": "queued-1", "prompt": "next", "file_ids": [], "backend": agent_server.BACKEND_CURSOR},
+        ])
+        recorded_at_start: list[object] = []
+        start_turn = AsyncMock(side_effect=lambda *_args, **_kwargs: recorded_at_start.append(
+            self.session.get("cursor_interrupted_subagents"),
+        ) or {})
+        with patch.object(agent_server, "append_durable_event", AsyncMock(return_value={})), patch.object(
+            agent_server, "_start_turn_locked", start_turn,
+        ), patch.object(agent_server, "STEERING_SESSIONS", set()), patch.object(
+            agent_server, "STEERING_WAIT_TASKS", {},
+        ), patch.object(agent_server, "RUN_NOW_REQUESTS", {}), patch.object(agent_server, "RUN_NOW_COMPLETED_RESULTS", OrderedDict()):
+            script = self._retried_cli({"hang": 60, "events": self._task("task-a", "Scan the server")})
+            self._sub_agent_stores({"agent-a": "task-a"})
+            task = self._start_script(script, "run-send-now-agents")
+            try:
+                await self._reach_the_call(task, "task-a")
+                result = await asyncio.wait_for(agent_server.run_queued_turn_now(self.session_id, "queued-1"), timeout=8)
+                await asyncio.wait_for(task, timeout=8)
+                for _ in range(300):
+                    if start_turn.await_count:
+                        break
+                    await asyncio.sleep(0.01)
+            finally:
+                task.cancel()
+
+        self.assertEqual((result["ok"], result["interrupted"]), (True, True))
+        self.assertEqual(recorded_at_start, [self.CUT_OFF[:1]])
+
+    async def _send(self, script: str, prompt: str, **request: object) -> dict:
+        """A message through start_turn, to the end of its turn. Returns the turn's row of the timeline."""
+        agent_server.BUSY_SESSIONS.clear()
+        agent_server.CURRENT_TURNS.clear()
+        executable = _write_fake_cli(Path(self.tempdir.name), script)
+        with patch.object(
+            agent_server, "ensure_runtime_available", return_value={"status": "ready", "_executable": str(executable)},
+        ), patch.object(agent_server, "scrub_tmux_global_secret_environment"):
+            admitted = await agent_server.start_turn(self.session_id, agent_server.TurnRequest(
+                prompt=prompt, backend=agent_server.BACKEND_CURSOR, **request,
+            ))
+            # finalize_owned_turn_finished releases the chat before it appends turn_finished: wait for both.
+            for _ in range(1000):
+                events = [event for event in self._read_events() if event.get("run_id") == admitted["run_id"]]
+                if self.session_id not in agent_server.BUSY_SESSIONS and any(event["type"] == "turn_finished" for event in events):
+                    return next(event for event in events if event["type"] == "turn_started")
+                await asyncio.sleep(0.01)
+        self.fail("the turn did not end")
+
+    async def test_the_users_next_message_carries_the_note_once_and_the_timeline_keeps_the_users_text(self) -> None:
+        script = self._retried_cli({"init": False, "exit": 7}, {"exit": 7}, {"events": [_result_event()]}, {"events": [_result_event()]})
+        self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test",
+                            cursor_interrupted_subagents=list(self.NOTED))
+
+        for attempt in (
+            "the CLI ended before its init line", "the CLI ended after its init line with nothing stored", "the CLI answered",
+        ):
+            with self.subTest(attempt=attempt):
+                turn = await self._send(script, "Please go on.")
+                # The note is the server's, sent to the CLI after the message; the timeline's row is the message.
+                self.assertEqual(turn["prompt"], "Please go on.")
+                self.assertTrue(self._cli_starts()[-1]["prompt"].rstrip("\n").endswith("[Current user prompt]\nPlease go on." + self.NOTE))
+                # A prompt that the conversation does not hold leaves the record for the message after it.
+                self.assertEqual(self.session.get("cursor_interrupted_subagents"), None if attempt == "the CLI answered" else self.NOTED)
+        self.assertEqual(len(self._cli_starts()), 3)
+
+        turn = await self._send(script, "And the rest?")
+        self.assertEqual(turn["prompt"], "And the rest?")
+        self.assertTrue(self._cli_starts()[-1]["prompt"].rstrip("\n").endswith("[Current user prompt]\nAnd the rest?"))
+        self.assertNotIn("interrupted sub-agents", self._cli_starts()[-1]["prompt"])
+        self.assertNotIn("interrupted sub-agents", json.dumps(self._read_events()))
+
+    async def test_a_turn_the_user_did_not_send_leaves_the_note_for_the_users_next_message(self) -> None:
+        script = self._retried_cli(*[{"events": [_result_event()]}] * 2)
+        self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test",
+                            cursor_interrupted_subagents=list(self.NOTED))
+
+        # A scheduled job's turn in the chat's own conversation: a turn the server starts carries a purpose.
+        await self._send(script, "Run the check.", purpose="scheduled_job", job_id="job-1")
+        self.assertNotIn("interrupted sub-agents", self._cli_starts()[-1]["prompt"])
+        self.assertEqual(self.session["cursor_interrupted_subagents"], self.NOTED)
+
+        await self._send(script, "Please go on.")
+        self.assertTrue(self._cli_starts()[-1]["prompt"].rstrip("\n").endswith("[Current user prompt]\nPlease go on." + self.NOTE))
+        self.assertNotIn("cursor_interrupted_subagents", self.session)
 
     async def test_session_id_is_pinned_across_every_projected_event(self) -> None:
         for event in (
