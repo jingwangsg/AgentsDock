@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 
+import { MATH_MARKDOWN_FORMULA_LIMIT } from './math-markdown'
 import { TEX_SVG_LIMITS, texToSvg } from './tex-svg'
 
 const inline = texToSvg(String.raw`x^2 + y^2 = z^2`, false)
@@ -40,6 +41,13 @@ assert(tallMatrix.length < TEX_SVG_LIMITS.maxSourceLength)
 assert.equal(texToSvg(tallMatrix, true), null, 'pathologically tall formulas should stay literal')
 
 assert.equal(texToSvg(String.raw`x^2 + y^2 = z^2`, false), inline, 'identical formulas should reuse the LRU entry')
+
+const documentFormulas = Array.from({ length: MATH_MARKDOWN_FORMULA_LIMIT }, (_, index) => `r_{${index}}`)
+const firstRender = documentFormulas.map(tex => texToSvg(tex, false))
+assert(firstRender.every(Boolean))
+documentFormulas.forEach((tex, index) => {
+  assert.equal(texToSvg(tex, false), firstRender[index], 'a document at the formula limit must not evict its own formulas')
+})
 
 const firstEvictionCandidate = texToSvg('q_0', false)
 assert(firstEvictionCandidate)

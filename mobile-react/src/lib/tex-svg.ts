@@ -3,7 +3,9 @@ const SVG_CHARACTER_LIMIT = 256_000
 const SVG_ELEMENT_LIMIT = 1_024
 const SVG_WIDTH_EM_LIMIT = 256
 const SVG_HEIGHT_EM_LIMIT = 64
-const CACHE_ENTRY_LIMIT = 128
+// load-bearing: at least MATH_MARKDOWN_FORMULA_LIMIT, or a document at that limit converts its
+// own evicted formulas again on every render. CACHE_CHARACTER_LIMIT still bounds the memory.
+const CACHE_ENTRY_LIMIT = 1_024
 const CACHE_CHARACTER_LIMIT = 4_000_000
 
 const MATHJAX_EM = 16
