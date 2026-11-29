@@ -104,10 +104,45 @@ test('math plugin preserves unmatched legacy delimiters verbatim', () => {
   assert.match(tokens.filter(token => token.type === 'text').map(token => token.content).join(''), /\\\( formula and stray \\\]/)
 })
 
-test('math plugin bounds formula work while retaining overflow source', () => {
-  const source = Array.from({ length: MATH_MARKDOWN_FORMULA_LIMIT + 2 }, (_, index) => `$x_${index}$`).join(' ')
+test('a message with 150 formulas renders every one of them', () => {
+  const items = Array.from({ length: 49 }, (_, index) => `- **第 ${index} 项** $x$、$o_{1:${index}}$ 与 $p(a_{${index}} \\mid o)$`)
+  const source = [
+    ...items.slice(0, 20), '', '$$\\sum_{t=1}^{T} a_t$$', '',
+    ...items.slice(20, 40), '', '\\[\nx^2\n\\]', '',
+    ...items.slice(40), '', '$$y$$',
+  ].join('\n')
   const tokens = parseInline(source)
-  assert.equal(tokens.filter(token => token.type === 'math_inline').length, MATH_MARKDOWN_FORMULA_LIMIT)
-  const text = tokens.filter(token => token.type === 'text').map(token => token.content).join('')
-  assert.match(text, new RegExp(`\\$x_${MATH_MARKDOWN_FORMULA_LIMIT}\\$`))
+  assert.equal(tokens.filter(token => token.type === 'math_inline').length, 147)
+  assert.equal(tokens.filter(token => token.type === 'math_display').length, 3)
+  assert.ok(tokens.filter(token => token.type.startsWith('math_')).every(token => token.content.trim()), 'every formula keeps its TeX for the renderer')
+  assert.ok(tokens.filter(token => token.type === 'text').every(token => !token.content.includes('$')), 'no formula may stay source text')
+  assert.equal(tokens.some(token => token.type === 'math_limit'), false)
+})
+
+test('formulas past the limit stay TeX source under a notice, inline and display alike', () => {
+  assert.equal(MATH_MARKDOWN_FORMULA_LIMIT, 400)
+  const notice = { type: 'math_limit', block: true, content: 'Formulas after the first 400 are shown as TeX source.' }
+  const atLimit = parseInline(Array.from({ length: MATH_MARKDOWN_FORMULA_LIMIT }, (_, index) => `$x_${index}$`).join(' '))
+  assert.equal(atLimit.filter(token => token.type === 'math_inline').length, MATH_MARKDOWN_FORMULA_LIMIT)
+  assert.equal(atLimit.some(token => token.type === 'math_limit'), false)
+
+  const inline = parseInline(Array.from({ length: MATH_MARKDOWN_FORMULA_LIMIT + 2 }, (_, index) => `$x_${index}$`).join(' '))
+  assert.equal(inline.filter(token => token.type === 'math_inline').length, MATH_MARKDOWN_FORMULA_LIMIT)
+  const text = inline.filter(token => token.type === 'text').map(token => token.content).join('')
+  assert.ok(text.endsWith(`$x_${MATH_MARKDOWN_FORMULA_LIMIT}$ $x_${MATH_MARKDOWN_FORMULA_LIMIT + 1}$`))
+  assert.deepEqual((({ type, block, content }) => ({ type, block, content }))(inline.at(-1)), notice)
+  assert.equal(inline.filter(token => token.type === 'math_limit').length, 1)
+
+  // Blocks are parsed before inline content, so display formulas count first. Past the limit
+  // the token carries no TeX and the renderer shows meta.raw.
+  const blocks = Array.from({ length: MATH_MARKDOWN_FORMULA_LIMIT + 1 }, (_, index) => `$$y_${index}$$`).join('\n\n')
+  const tokens = parseInline(`${blocks}\n\nthen $z$`)
+  const display = tokens.filter(token => token.type === 'math_display')
+  assert.equal(display.length, MATH_MARKDOWN_FORMULA_LIMIT + 1)
+  assert.equal(display.at(-2).content, `y_${MATH_MARKDOWN_FORMULA_LIMIT - 1}`)
+  assert.equal(display.at(-1).content, '')
+  assert.deepEqual(display.at(-1).meta, { raw: `$$y_${MATH_MARKDOWN_FORMULA_LIMIT}$$`, display: true })
+  assert.equal(tokens.some(token => token.type === 'math_inline'), false)
+  assert.match(tokens.filter(token => token.type === 'text').map(token => token.content).join(''), /then \$z\$$/)
+  assert.deepEqual((({ type, block, content }) => ({ type, block, content }))(tokens.at(-1)), notice)
 })

@@ -332,6 +332,9 @@ export function MarkdownContent({
         block
       />
     ),
+    math_limit: node => (
+      <NativeText key={node.key} style={{ color: colors.muted, fontSize: defaultMathFontSize * 0.8 }}>{node.content}</NativeText>
+    ),
   }), [colors.blue, colors.muted, colorScheme, textColor, defaultMathFontSize, expandableTables, onChatReferencePress, openLink, prepared.markers, tableColumnWidths, titles])
 
   return (
