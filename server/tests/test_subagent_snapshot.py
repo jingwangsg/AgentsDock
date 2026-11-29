@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -655,11 +656,13 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
                  output=output if isinstance(output, str) else json.dumps(output, separators=(",", ":")), exit_code=exit_code)
 
     def sub_agent(self, agent_id: str, call_id: str, rows: list[dict[str, object]]) -> Path:
-        self.fixture(agent_id, metadata={"subagentInfo": {
+        # The CLI files a working directory under its path with symbolic links resolved.
+        cwd = os.path.realpath(self.cwd)
+        self.fixture(agent_id, cwd=cwd, metadata={"subagentInfo": {
             "parentAgentId": self.parent_id, "rootParentAgentId": self.parent_id,
             "toolCallId": call_id, "typeName": "generalPurpose",
         }})
-        transcript = (self.config / "projects" / cursor_history.project_slug(str(self.cwd)) / "agent-transcripts"
+        transcript = (self.config / "projects" / cursor_history.project_slug(cwd) / "agent-transcripts"
                       / self.parent_id / "subagents" / f"{agent_id}.jsonl")
         transcript.parent.mkdir(parents=True, exist_ok=True)
         transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -799,6 +802,17 @@ class CursorSubagentSnapshotTests(CursorFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(state["subagent_status"], "running")
         self.assertEqual(state["subagent_provider_ref"], "agent-a")
         self.assertEqual(state["subagent_activity"], "Write: done.txt")
+
+    def test_a_chat_in_a_directory_reached_through_a_symbolic_link_shows_its_sub_agents_steps(self) -> None:
+        link = self.root / "link"
+        link.symlink_to(self.cwd)
+        self.add("process_started", run_id="run-2", backend="cursor", cwd=str(link))
+        self.add("tool_started", run_id="run-2", tool={"id": "call-a", "name": "task", "input": {"description": "Scan the server"}})
+        self.sub_agent("agent-a", "call-a", [self.step(("Shell", {"description": "List the routes"}))])
+
+        state = self.states()["Scan the server"]
+
+        self.assertEqual((state["subagent_provider_ref"], state["subagent_activity"]), ("agent-a", "Shell: List the routes"))
 
     def test_a_repeated_start_of_a_call_leaves_its_sub_agent_as_it_ended(self) -> None:
         # The CLI repeats a call's start after a reconnect, and each CLI start of a retried turn records it again.
