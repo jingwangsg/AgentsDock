@@ -14,9 +14,6 @@
  * cannot parse is shown as source. A literal dollar sign is written `\$`. No
  * lookbehind assertions: a regex syntax error here would stop the whole bundle
  * on WebKit before 16.4.
- *
- * tex`…` typesets the same formulas in text outside Markdown: a table cell, a
- * heading, the label of a diagram node the author draws.
  */
 (function () {
   'use strict';
@@ -34,13 +31,12 @@
   var MATH_LINE = /^\s*\$\$(.+?)\$\$\s*$/;
   // KaTeX escapes the annotation's text, so it contains no `<`.
   var TEX_ANNOTATION = /<annotation encoding="application\/x-tex">[^<]*<\/annotation>/;
-  // One definition for Markdown and tex`…`, so a formula is written the same way in both.
-  var FORMULAS = /\$\$([^$]+?)\$\$|\$([^$\s](?:[^$\n]*[^$\s])?)\$(?![0-9])/;
   // Alternatives in priority order; group numbers are read in parseInlines.
   var INLINE_SOURCE = [
     /(\\[\\`*_{}\[\]()#+\-.!$>|])/, // 1 escape
     /(`+)([\s\S]*?)\2/, // 2, 3 code span
-    FORMULAS, // 4 $$…$$ inside a line, 5 $…$
+    /\$\$([^$]+?)\$\$/, // 4 $$…$$ inside a line
+    /\$([^$\s](?:[^$\n]*[^$\s])?)\$(?![0-9])/, // 5 $…$
     /\*\*\*([^*\n]+?)\*\*\*/, // 6 bold italic
     /\*\*([\s\S]+?)\*\*/, // 7 strong
     /\*([^*\n]+?)\*/, // 8 em
@@ -212,20 +208,6 @@
     return parseBlocks(String(source).replace(/\r\n?/g, '\n').split('\n'));
   }
 
-  // MathML markup for a formula, or null to show its source: KaTeX is absent (a
-  // test that loads only this file) or cannot parse the TeX. KaTeX also writes the
-  // TeX into a hidden annotation; the hosts' outline and find read every text node,
-  // so it would repeat each formula as source there.
-  function mathMarkup(tex, displayMode) {
-    if (!globalThis.katex) return null;
-    try {
-      return globalThis.katex.renderToString(tex, { output: 'mathml', displayMode: displayMode, throwOnError: true })
-        .replace(TEX_ANNOTATION, '');
-    } catch (error) {
-      return null;
-    }
-  }
-
   // Styles follow the SDK's Text, H1-H3, Code, Table and Divider; tables take
   // their borders and padding from the shell page's CSS like the SDK Table.
   function renderMarkdown(React, theme, blocks) {
@@ -235,6 +217,20 @@
     var headingSizes = { 1: { fontSize: 24, lineHeight: '30px' }, 2: { fontSize: 18, lineHeight: '24px' }, 3: { fontSize: 16, lineHeight: '22px' } };
     var codeSpan = { fontFamily: mono, fontSize: 12, padding: '1px 4px', border: '1px solid ' + theme.stroke.secondary, borderRadius: 3 };
     var codeBlock = { margin: 0, padding: 12, fontFamily: mono, fontSize: 12, lineHeight: 1.5, border: '1px solid ' + theme.stroke.secondary, borderRadius: 6, overflowX: 'auto', color: theme.text.primary };
+
+    // MathML markup for a formula, or null to show its source: KaTeX is absent (a
+    // test that loads only this file) or cannot parse the TeX. KaTeX also writes the
+    // TeX into a hidden annotation; the hosts' outline and find read every text node,
+    // so it would repeat each formula as source there.
+    function mathMarkup(tex, displayMode) {
+      if (!globalThis.katex) return null;
+      try {
+        return globalThis.katex.renderToString(tex, { output: 'mathml', displayMode: displayMode, throwOnError: true })
+          .replace(TEX_ANNOTATION, '');
+      } catch (error) {
+        return null;
+      }
+    }
 
     function renderInlines(nodes, keyPrefix, insideLink) {
       return nodes.map(function (node, index) {
@@ -309,34 +305,6 @@
       var theme = sdk.useHostTheme();
       var blocks = React.useMemo(function () { return parseMarkdown(props.source); }, [props.source]);
       return renderMarkdown(React, theme, blocks);
-    };
-
-    // One inline element, so that a flex or grid box takes a label as one item, not one per formula.
-    // $$…$$ is a display formula, on a line of its own. The source is shown for TeX KaTeX cannot parse,
-    // and for the whole text inside an SVG <text>: HTML does not render there, so the label would be empty.
-    var FormulaText = function (props) {
-      var inSvgText = React.useState(false);
-      if (inSvgText[0]) return props.source;
-      var pattern = new RegExp('\\\\\\$|' + FORMULAS.source, 'g');
-      var parts = [];
-      var last = 0;
-      var match;
-      while ((match = pattern.exec(props.source))) {
-        var formula = match[1] != null ? match[1] : match[2];
-        var markup = formula != null && mathMarkup(formula.trim(), match[1] != null);
-        parts.push(props.source.slice(last, match.index));
-        parts.push(markup ? React.createElement('span', { key: match.index, dangerouslySetInnerHTML: { __html: markup } }) : formula != null ? match[0] : '$');
-        last = pattern.lastIndex;
-      }
-      parts.push(props.source.slice(last));
-      return React.createElement('span', {
-        ref: function (node) { if (node && node.namespaceURI === 'http://www.w3.org/2000/svg') inSvgText[1](true); },
-      }, parts);
-    };
-    // A template tag, not a component: the raw template keeps TeX backslashes, which a quoted string
-    // loses ('\theta' there is a tab and "heta").
-    sdk.tex = function tex() {
-      return React.createElement(FormulaText, { source: String.raw.apply(String, arguments) });
     };
   }
   if (typeof module !== 'undefined' && module.exports) module.exports = { parseMarkdown: parseMarkdown, renderMarkdown: renderMarkdown };

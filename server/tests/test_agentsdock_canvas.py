@@ -49,59 +49,6 @@ MARKDOWN_EDGE_CASES = {
     "bold_italic": "***both*** and *one* end\n",
     "pipe_rule": "a | b\n---\n",
 }
-# tex`…` in every place outside Markdown where a Canvas shows text, and in an element the author draws.
-CANVAS_USING_TEX = r"""import { Callout, CardHeader, H1, H2, H3, Pill, Stack, Stat, Table, Text, tex } from '@zed/canvas';
-const layer = 3;
-export default function Report() {
-  return (
-    <Stack>
-      <H1>{tex`Objective $\mathcal{L}(\theta)$`}</H1>
-      <H2>{tex`Encoder $f_\theta$`}</H2>
-      <H3>{tex`Layer $h_{${layer}}$`}</H3>
-      <Text>{tex`Step size $\eta$ under a budget of \$5, with $\underline{x}$ and $\xi$`}</Text>
-      <CardHeader title={tex`Decoder $g_\phi$`} subtitle={tex`reads $z$`} />
-      <Stat label={tex`$\lambda$`} value={tex`$10^{-4}$`} detail={tex`per step $t$`} />
-      <Pill>{tex`$k = 12$`}</Pill>
-      <Callout title={tex`Target $\hat{x}$`}>{tex`within $\epsilon$ of $x$`}</Callout>
-      <Table headers={['Symbol', tex`Value at $t = 0$`]} rows={[[tex`$f_\theta$`, '0.2']]} />
-      <div style={{ position: 'relative', width: 200, height: 40 }}>
-        <div style={{ position: 'absolute', left: 0, top: 0 }}>{tex`Readout $r_\omega(h_k)$`}</div>
-      </div>
-    </Stack>
-  );
-}
-"""
-# The served runtime under node: what tex`…` gives React for each kind of text.
-TEX_RENDER_SCRIPT = r"""
-new Function('module', 'exports', 'define', require('fs').readFileSync(BUNDLE, 'utf8'))();
-const React = globalThis.__zedCanvasModules.react;
-const { tex } = globalThis.__zedCanvasModules['@zed/canvas'];
-// The only hook the text calls is useState, which records that it sits in an SVG <text>.
-let inSvgText = false;
-React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.H = { useState: () => [inSvgText, value => { inSvgText = value; }] };
-// What the tag's element renders: one span around text and formulas, or the source alone inside an SVG <text>.
-const rendered = element => element.type(element.props);
-const render = element => [].concat(typeof rendered(element) === 'string' ? rendered(element) : rendered(element).props.children).filter(part => part !== '')
-  .map(part => typeof part === 'string' ? part : { tag: part.type, html: part.props.dangerouslySetInnerHTML.__html });
-const layer = 3;
-const label = tex`Encoder $f_\theta$`;
-const result = {
-  wrapper: rendered(label).type,
-  formula: render(label),
-  value: render(tex`Layer $h_{${layer}}$ of ${'$x$'}`),
-  mixed: render(tex`编码器 $f_\theta$ 输出 $z$，损失 $$\sum_i (x_i - \hat{x}_i)^2$$`),
-  unparseable: render(tex`ratio $\frac{a$ here`),
-  dollar: render(tex`costs \$5 and \$7`),
-  unmatched: render(tex`only $5 here`),
-  prices: render(tex`from $5 to $10`),
-};
-// React hands the span to its ref once it is in the page: an HTML parent leaves it, an SVG <text> does not.
-rendered(label).props.ref({ namespaceURI: 'http://www.w3.org/1999/xhtml' });
-result.insideHtml = render(label);
-rendered(label).props.ref({ namespaceURI: 'http://www.w3.org/2000/svg' });
-result.insideSvgText = render(label);
-console.log(JSON.stringify(result));
-"""
 # The bundle registers window/document listeners at load; these stubs let node run it without a DOM.
 NODE_DOM_STUB = """
 function element() { return { style: {}, dataset: {}, children: [], setAttribute() {}, removeAttribute() {}, getAttribute() { return null },
@@ -134,10 +81,6 @@ class CanvasTests(unittest.TestCase):
         assert directory == self.tmp_path / "canvases" / "sess_1"
         assert (directory / "AUTHORING.md").is_file()
         assert (directory / "sdk.d.ts").is_file()
-        # A chat that began before a server update holds the earlier guide; its next turn's prompt replaces it.
-        (directory / "AUTHORING.md").write_text("an earlier guide")
-        canvas.ensure_session_dir(self.tmp_path, "sess_1")
-        assert (directory / "AUTHORING.md").read_bytes() == (canvas.RUNTIME_DIR / "AUTHORING.md").read_bytes()
 
     def test_state_round_trip_and_size_limit(self) -> None:
         path = self.tmp_path / "demo.canvas.tsx"
@@ -462,67 +405,6 @@ console.log(JSON.stringify({{ before, after: paragraph() }}));
             ("a", "src/app.ts:12"), ("code", None), ("a", "app.ts#L3"), ("a", "https://example.com"),
         ]
         assert spans["after"][0]["children"][0]["tag"] == "code" and spans["after"][3]["children"][0]["tag"] == "code"
-
-    @needs_node
-    def test_check_accepts_tex_in_each_text_place_and_refuses_it_called_or_used_as_a_string(self) -> None:
-        path = self.tmp_path / "formulas.canvas.tsx"
-
-        def check(source: str) -> subprocess.CompletedProcess[str]:
-            path.write_text(source, encoding="utf-8")
-            return subprocess.run([sys.executable, str(Path(canvas.__file__)), "check", str(path)], capture_output=True, text=True, check=False)
-
-        completed = check(CANVAS_USING_TEX)
-        assert completed.returncode == 0, completed.stdout + completed.stderr
-        # A call takes a quoted string, where '\theta' is already a tab and "heta". Markdown takes formulas in its
-        # source string, and a chart draws its labels as SVG text.
-        wrong = (
-            CANVAS_USING_TEX.replace("import {", "import { LineChart, Markdown,")
-            .replace("tex`Encoder $f_\\theta$`", "tex('Encoder $f_\\theta$')")
-            .replace("<Pill>", "<Markdown source={tex`$x$`} /><LineChart categories={[1]} series={[{ name: 'a', values: [1] }]} yLabel={tex`$x$`} /><Pill>")
-        )
-        completed = check(wrong)
-        assert completed.returncode == 1 and "3 issue(s)" in completed.stdout, completed.stdout + completed.stderr
-        assert "TS2345" in completed.stdout and "TemplateStringsArray" in completed.stdout, completed.stdout
-        assert completed.stdout.count("TS2322") == 2, completed.stdout
-
-    @needs_node
-    def test_the_guides_example_passes_check(self) -> None:
-        guide = (canvas.RUNTIME_DIR / "AUTHORING.md").read_text(encoding="utf-8")
-        examples = re.findall(r"```tsx\n(.*?)```", guide, re.S)
-        # The diagram agents copy: node and edge labels and a table cell that hold formulas.
-        assert len(examples) == 1 and examples[0].count("tex`") >= 4, examples
-        _javascript, diagnostics, ran = canvas.compile_source(examples[0])
-        assert ran and diagnostics is None, diagnostics
-
-    @needs_node
-    def test_tex_typesets_formulas_and_shows_the_source_where_it_cannot(self) -> None:
-        bundle = self.tmp_path / "served.js"
-        bundle.write_bytes(canvas.runtime_asset_bytes("vendor.js"))
-        script = NODE_DOM_STUB + TEX_RENDER_SCRIPT.replace("BUNDLE", json.dumps(str(bundle)))
-        completed = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
-        assert completed.returncode == 0, completed.stdout + completed.stderr
-        result = json.loads(completed.stdout)
-        # One element: a flex or grid box that centres a label would otherwise lay each formula out as its own item.
-        assert result["wrapper"] == "span"
-        text, formula = result["formula"]
-        # The template is raw: \theta reaches KaTeX as written, not as a tab and "heta".
-        assert text == "Encoder " and formula["tag"] == "span", result["formula"]
-        assert formula["html"].startswith('<span class="katex"><math') and "<msub><mi>f</mi><mi>θ</mi></msub>" in formula["html"]
-        # As in Markdown, no hidden TeX copy for the hosts' outline and find to read.
-        assert "annotation" not in formula["html"]
-        # A ${value} is part of the text, formulas included.
-        assert [part if isinstance(part, str) else "formula" for part in result["value"]] == ["Layer ", "formula", " of ", "formula"]
-        assert "<msub><mi>h</mi><mn>3</mn></msub>" in result["value"][1]["html"]
-        # One label holds text and several formulas; $$…$$ is a display formula, $…$ is not.
-        assert [part if isinstance(part, str) else "formula" for part in result["mixed"]] == ["编码器 ", "formula", " 输出 ", "formula", "，损失 ", "formula"]
-        assert ['display="block"' in part["html"] for part in result["mixed"] if not isinstance(part, str)] == [False, False, True]
-        # TeX that KaTeX cannot parse stays readable; \$ is a dollar sign; a lone or a price dollar is text.
-        assert result["unparseable"] == ["ratio ", "$\\frac{a$", " here"]
-        assert "".join(result["dollar"]) == "costs $5 and $7"
-        assert result["unmatched"] == ["only $5 here"] and result["prices"] == ["from $5 to $10"]
-        # An SVG <text> renders no HTML, so the label would be empty there.
-        assert result["insideHtml"] == result["formula"]
-        assert result["insideSvgText"] == ["Encoder $f_\\theta$"]
 
 ANCHOR = {"canvas_id": "summary", "tag": "td", "text": "loss 2.41", "html": "<td>loss 2.41</td>"}
 

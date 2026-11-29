@@ -109,7 +109,7 @@ opening a source file or reading another page.
 
 ## Components and design
 
-The SDK includes Markdown, tex, Stack, Row, Grid, H1/H2/H3, Text,
+The SDK includes Markdown, Stack, Row, Grid, H1/H2/H3, Text,
 Card/CardHeader/CardBody, Table, LineChart, BarChart, PieChart, Callout, Stat,
 Pill, DiffView/DiffStats, TodoList, UsageBar, form controls and
 computeDAGLayout. Exact signatures are in the declarations.
@@ -124,56 +124,6 @@ report in one summary table with value, unit and source. Use Callout only for
 a caveat the reader must not miss, Pill only for a status word in a row, and
 Stat only when the user asked for a dashboard of live metrics. Add a chart
 where a trend or distribution is the finding.
-
-Outside Markdown, write text that holds formulas with the `tex` tag, wherever
-a component or your own HTML element takes content: `Text`, headings, `Table`
-cells, `CardHeader`, `Stat`, `Pill`, `Callout`, the node and edge labels of a
-diagram. `` tex`编码器 $f_\theta$ 输出 $z$` `` is one label with text and two
-formulas, typeset as in Markdown; `$$…$$` is a display formula on a line of its
-own. Never spell a symbol as plain text (`f_θ`, `x_t^2`). The tag reads its
-template raw, so each backslash is written once. A quoted or template string
-is not raw: there `\theta` becomes a tab and `heta`, so in a Markdown source
-write each TeX backslash twice (`$\\theta$`) or pass the source as
-`` String.raw`…` ``. An SVG `<text>` and chart labels hold plain text only:
-draw the boxes and labels of a diagram as HTML elements over an SVG that holds
-the edges.
-
-```tsx
-import { Table, tex, useHostTheme } from '@zed/canvas';
-
-const NODES = [
-  { id: 'encoder', x: 0, y: 44, label: tex`编码器 $f_\theta$ 输出 $z$` },
-  { id: 'decoder', x: 210, y: 0, label: tex`Decoder $g_\phi$` },
-  { id: 'loss', x: 420, y: 44, label: tex`$$\mathcal{L} = \lVert x - \hat{x} \rVert^2$$` },
-];
-
-export default function Method() {
-  const theme = useHostTheme();
-  const edge = { stroke: theme.text.tertiary, markerEnd: 'url(#arrow)' };
-  return (
-    <>
-      <div style={{ overflowX: 'auto' }}>
-        <div style={{ position: 'relative', width: 570, height: 92 }}>
-          <svg width={570} height={92} style={{ position: 'absolute', left: 0, top: 0 }}>
-            <marker id="arrow" viewBox="0 0 10 10" refX={9} refY={5} markerWidth={7} markerHeight={7} orient="auto">
-              <path d="M0 1L10 5L0 9z" fill={theme.text.tertiary} />
-            </marker>
-            <line x1={150} y1={56} x2={210} y2={36} {...edge} />
-            <line x1={360} y1={36} x2={420} y2={56} {...edge} />
-          </svg>
-          {NODES.map(node => (
-            <div key={node.id} data-canvas-id={node.id} style={{ position: 'absolute', left: node.x, top: node.y, width: 150, height: 48, display: 'grid', placeItems: 'center', border: `1px solid ${theme.stroke.primary}`, borderRadius: 6 }}>
-              {node.label}
-            </div>
-          ))}
-          <div style={{ position: 'absolute', left: 162, top: 22, fontSize: 12, color: theme.text.secondary }}>{tex`$z = f_\theta(x)$`}</div>
-        </div>
-      </div>
-      <Table headers={['Symbol', 'Meaning']} rows={[[tex`$f_\theta$`, 'encoder'], [tex`$z$`, tex`code of size $d$`]]} />
-    </>
-  );
-}
-```
 
 Use `useHostTheme()` for colors: `theme.text.primary`, `theme.text.secondary`,
 `theme.bg.editor`, `theme.stroke.primary`, `theme.accent.primary`,

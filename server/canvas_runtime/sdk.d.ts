@@ -34,8 +34,6 @@ export function Text(props: Content & { size?: 'body' | 'small'; muted?: boolean
 export function Code(props: Content): ReactElement;
 /** Report prose from a Markdown string: headings, paragraphs, lists, fenced code, tables, quotes and links in the host's typography. Formulas written as `$…$` or `$$…$$` are typeset with KaTeX; TeX that KaTeX cannot parse is shown as source. Write a literal dollar sign as `\$`. */
 export function Markdown(props: { source: string }): ReactElement;
-/** Text with formulas for every place outside Markdown that takes a ReactNode: `Text`, a heading, a `Table` cell, `CardHeader`, `Stat`, `Pill`, `Callout`, and the HTML elements you draw, such as a diagram's node and edge labels. A template tag: ``tex`Encoder $f_\theta$` `` typesets `$…$` as Markdown does, any number of them between the text, sets `$$…$$` as a display formula on a line of its own, and shows TeX that KaTeX cannot parse as source. The template is raw, so a backslash is written once; `${value}` inserts a string or number; a literal dollar sign is `\$`. An SVG `<text>` cannot hold a formula and shows the source: put the label in an HTML element. */
-export function tex(strings: TemplateStringsArray, ...values: Array<string | number>): ReactElement;
 export function Link(props: { href: string; children: ReactNode }): ReactElement;
 export function Card(props: Content): ReactElement;
 export function CardHeader(props: { title: ReactNode; subtitle?: ReactNode; trailing?: ReactNode; style?: CSSProperties }): ReactElement;
