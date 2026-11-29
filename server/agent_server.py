@@ -2123,12 +2123,13 @@ CURSOR_PROVIDER_RETRY_WAITS_SECONDS = (30, 60, 120, 240, 300, 300, 300, 300)
 # user message in a new turn after the failed one. That is not used here: the request was for a wait and for
 # the turn not to end.
 CURSOR_PROVIDER_RETRY_PROMPT = "go on"
-# Measured on Cursor CLI 2026.11.22 with gemini-4-neon-xhigh: a single response whose streaming output
+# Measured on Cursor CLI 2026.11.22 (e.g. gemini-4-neon-xhigh): a single response whose streaming output
 # (such as a large Write tool call) runs past 290 s without finishing is cut off by the provider, retried
-# 3 times internally (~21 min total), and reported as RetriableError: [resource_exhausted]. A start that
-# waited at least this long on an unfinished model response without a usage/rate-limit marker is retried
-# with guidance to split large tool calls instead of bare "go on".
-CURSOR_RESPONSE_CUTOFF_SECONDS = 90.0
+# 3 times internally (~21 min total), and reported as RetriableError: [resource_exhausted]. Because the
+# detector tracks a single uninterrupted attempt (reset at each internal CLI reconnect), 180 s stays
+# cleanly above fast 429s and 60-120 s transient provider-busy/proxy timeouts while leaving >110 s of
+# headroom below the 290 s streaming cutoff (and still catching 3-4 min cutoffs across any Cursor model).
+CURSOR_RESPONSE_CUTOFF_SECONDS = 180.0
 CURSOR_PROVIDER_CUTOFF_RETRY_PROMPT = (
     "Your previous response was cut off by the model provider before it completed, "
     "which typically happens when a single response or tool call (such as a large Write) "
