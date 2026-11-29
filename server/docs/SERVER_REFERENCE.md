@@ -1682,43 +1682,60 @@ was still running. Measured with Cursor CLI 2026.11.22 (both `-p` and the hidden
 `acp` subcommand): sub-agents always execute in-process and abort on `SIGTERM` /
 `session/cancel`, so keeping a sub-agent alive across Stop is a CLI architectural
 boundary. Interrupted sub-agents are derived lazily from a bounded tail of the
-chat's event log (`derive_cursor_interrupted_subagents`, reading the latest run
-of the chat's own conversation) when the next user message starts — and also
-eagerly on normal Stop/Send now. One unified derivation therefore covers normal
-Stop, Send now, forced Stop (`hard_terminalize_active_stop`), graceful server
-shutdown (`SIGTERM` to the server PID alone or to server + CLI together), and
+chat's event log (`_read_recent_session_events_sync`, 2 MiB tail window, via
+`derive_cursor_interrupted_subagents` on the latest run of the chat's own
+conversation) when the next user message starts — and also eagerly on normal
+Stop/Send now. One unified derivation therefore covers normal Stop, Send now,
+forced Stop (`hard_terminalize_active_stop`), graceful server shutdown
+(`SIGTERM` to the server PID alone or to server + CLI together), and
 crash/SIGKILL recovery (`recover_abandoned_turns_after_start`), without relying
 on shutdown teardown races.
 
 The derivation finds the `task` calls of the latest interrupted chat run that
 were still open, plus background `task` calls whose sub-agent had not ended in
-its transcript. A call whose store the CLI had not created yet, a sub-agent that
-returned or failed before the interrupt, and a sub-agent belonging to another
-conversation are omitted; a sub-agent named by multiple calls is listed once.
-When a chat's first turn was interrupted before `cursor_session_id` was bound,
-unbound inference requires both a matching `toolCallId`, a store `createdAt`
-timestamp at or after the run start (60 s skew margin), and
-`cursor_history.find_session` validation before binding `cursor_session_id` and
-syncing it into the next turn's launch snapshot. Only `{agent_id, description,
-kind}` are persisted in the chat's private `cursor_interrupted_subagents` field
-(not part of the public session); no tool step text is persisted in
-`sessions.json`. Each `/subagents` Cursor record also includes a 0-based
-`subagent_run_index` so clients can display accurate run numbering (`Resumed
-N/M`) even when earlier calls have aged out of the loaded timeline window.
+its transcript. A run that ended cleanly (`turn_finished` with `exit_code == 0`,
+no error, and not stopped — including after a retry whose earlier attempt
+recorded an unfinished tool result) yields nothing. A run whose `turn_started`
+is older than the 2 MiB tail window has an unknown context mode and yields
+nothing (no inference, no binding). Rows copied into a fork from its parent
+(or any chat that is a fork, including after an Edit/`cursor_reset` of the
+fork's first own message) never participate in lazy derivation or conversation
+inference, so a fork is never bound to its parent's conversation. A call whose
+store the CLI had not created yet, a sub-agent that returned or failed before
+the interrupt, and a sub-agent belonging to another conversation are omitted; a
+sub-agent named by multiple calls is listed once. When a chat's first turn was
+interrupted before `cursor_session_id` was bound, unbound inference requires a
+matching `toolCallId`, a numeric `createdAt` in the store metadata (epoch
+milliseconds as written by Cursor CLI, or epoch seconds; missing/non-numeric
+values never fall back to file `mtime` and refuse binding) at or after the run
+start (60 s skew margin), and `cursor_history.find_session` validation before
+binding `cursor_session_id` and syncing it into the next turn's launch snapshot.
+Only `{agent_id, description, kind}` are persisted in the chat's private
+`cursor_interrupted_subagents` field (not part of the public session); no tool
+step text is persisted in `sessions.json`. Each `/subagents` Cursor record also
+includes a 0-based `subagent_run_index` so clients can display accurate run
+numbering (`Resumed N/M`) even when earlier calls have aged out of the loaded
+timeline window.
 
 When the next user message in the chat's own conversation (no `purpose`, context
 mode `chat`) is composed, the server freshly reads bounded, allowlisted progress
 for each interrupted sub-agent from disk (`cursor_history.subagent_progress_summary`,
 isolated so read failures never block a turn): `completed_steps` from the latest
 run of the sub-agent's JSONL transcript (scanning the whole file with the same
-run-boundary rule as `/subagents`, keeping only tool name + allowlisted
-`description`, `pattern`, `glob_pattern`, or workspace-relative `path` — never
-shell commands, search queries, prompts, or tool output), and
-`interrupted_steps` from pending in-flight `tool-call` entries in protobuf field
-4 of the sub-agent `store.db`'s `latestRootBlobId` blob. All text inserted into
-the server-written prompt block is sanitized (control/newline flattening, length
-bounds, and bracket neutralization so step text cannot close or imitate the
-block):
+run-boundary rule as `/subagents`, counting a tool call as completed only when
+its matching `tool-result` is present and is not a synthetic interrupted result
+such as Cursor CLI's `isError` / `"interrupted before it completed"` /
+`exitCode == -1` stub written on SIGTERM resume, and keeping only tool name +
+allowlisted `description`, `pattern`, `glob_pattern`, or workspace-relative
+`path` — never shell commands, search queries, prompts, or tool output), and
+`interrupted_steps` from tool calls in the latest run lacking a non-interrupted
+result plus pending in-flight `tool-call` entries in protobuf field 4 of the
+sub-agent `store.db`'s `latestRootBlobId` blob. Text inserted into the
+server-written prompt block is sanitized (`_sanitize_interrupted_subagent_note_text`:
+control-character stripping, newline flattening, length bounds, and neutralizing
+only the `[AgentsDock interrupted sub-agents]` / `[End AgentsDock interrupted
+sub-agents]` block markers, leaving legitimate paths and regex brackets such as
+`app/[id]/page.tsx` intact):
 
 ```text
 [AgentsDock interrupted sub-agents]
@@ -1756,30 +1773,38 @@ sub-agent only from the conversation whose id matches the sub-agent store's
 sub-agent from a forked conversation is refused with "its conversation state is
 no longer available". When `rewind_session` forks the Cursor conversation
 (`cursor_fork`), the server derives any interrupted sub-agents remaining in the
-kept event prefix, copies each sub-agent's `store.db` (via bounded-timeout
-SQLite backup), optional `meta.json`, and JSONL transcript to a fresh UUID under
+kept event prefix, copies each sub-agent's `store.db` (via single-shot SQLite
+`backup()` with a 5 s lock/busy timeout so active writers and large stores make
+progress without wall-clock truncation, while a wedged/locked source still fails
+boundedly), optional `meta.json`, and JSONL transcript to a fresh UUID under
 the copied parent (`cursor_history.copy_subagent_session`, updating `agentId`,
 `subagentInfo.parentAgentId`, and `subagentInfo.rootParentAgentId`). If the
 removed turns had already resumed that sub-agent, the copied store's
 `latestRootBlobId` is rewound to the end of the kept runs (`subagent_rewind_root_blob_id`)
 and the copied transcript is truncated to those kept runs, leaving the original
-sub-agent's store and transcript unmodified. Copy/rewind failures are isolated
-per sub-agent and roll back both the copied `chats/` store directory and the
-copied `agent-transcripts/<copy_parent>/subagents/` transcript and empty parent
-directories so an Edit continues cleanly without that sub-agent. Copied IDs are
-recorded in `cursor_interrupted_subagents`, and the old-to-new ID mapping is
-stored in the chat's private `cursor_subagent_aliases` field so `/subagents`
-resolves earlier calls to the active copied store (`preferred_root_parent_id`).
-A rewind to before the interrupted turn (`cursor_reset`) or a conversation id
-change outside a rewind (CLI reported a different conversation, or an unusable
-stored id was reset at startup) drops `cursor_interrupted_subagents`,
-`cursor_interrupted_subagents_run_id`, `cursor_interrupted_subagents_noted_run_id`,
-and `cursor_subagent_aliases`. A rewind that leaves the conversation as it is
-(the removed turns never reached the CLI) keeps them. A fork's new chat starts
-without them. A turn that binds the chat to its first conversation does so
-before it writes its own list.
+sub-agent's store and transcript unmodified. If the kept-vs-removed run boundary
+cannot be determined unambiguously (for example when removed and kept runs share
+the exact same prompt text, or when a repeated `tool_started` would inflate the
+kept run count), `subagent_rewind_root_blob_id` fails closed and the sub-agent
+is omitted rather than offering an unrewound copy. Copy/rewind failures are
+isolated per sub-agent and roll back both the copied `chats/` store directory
+and the copied `agent-transcripts/<copy_parent>/subagents/` transcript and
+empty parent directories so an Edit continues cleanly without that sub-agent.
+Copied IDs are recorded in `cursor_interrupted_subagents`, and the old-to-new
+ID mapping is stored in the chat's private `cursor_subagent_aliases` field so
+`/subagents` resolves earlier calls to the active copied store
+(`preferred_root_parent_id`). A rewind to before the interrupted turn
+(`cursor_reset`) or a conversation id change outside a rewind (CLI reported a
+different conversation, or an unusable stored id was reset at startup) drops
+`cursor_interrupted_subagents`, `cursor_interrupted_subagents_run_id`,
+`cursor_interrupted_subagents_noted_run_id`, and `cursor_subagent_aliases`. A
+rewind that leaves the conversation as it is (the removed turns never reached
+the CLI) keeps them. A fork's new chat starts without them, and copied fork
+rows never participate in lazy derivation or conversation inference. A turn
+that binds the chat to its first conversation does so before it writes its own
+list.
 
-Known boundaries for copied sub-agent stores:
+Known boundaries for interrupted Cursor sub-agents and copied stores:
 - Copied sub-agent stores and transcripts are never deleted automatically (one
   store and one transcript per interrupted sub-agent per `cursor_fork` Edit),
   matching parent conversation copies.
@@ -1787,8 +1812,13 @@ Known boundaries for copied sub-agent stores:
   Edits.
 - There is no CLI version gate on sub-agent store copying: a future Cursor CLI
   store format that keeps parent ids elsewhere yields a copy the CLI refuses.
-- A hard-stopped turn that carried the interrupted-sub-agents note never clears
-  the record.
+- A background `task` call started more than 2 MiB of events before the end of
+  the session log (`_read_recent_session_events_sync`) is not seen on the lazy
+  derivation paths (no note is derived lazily; the eager Stop path still has
+  it).
+- A noted turn that had activity and was then hard-cancelled / hard-stopped
+  leaves the eager `cursor_interrupted_subagents` record in place, so the note
+  repeats once on the next user message.
 
 ### Synchronized side conversations
 
