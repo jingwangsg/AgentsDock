@@ -5951,7 +5951,7 @@ VISIBLE_COUNT_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 VISIBLE_COUNT_LOCKS: dict[str, threading.Lock] = {}
 HISTORY_SEARCH_DB = STATE_DIR / "history_search.sqlite3"
 HISTORY_SEARCH_LOCK = threading.Lock()
-HISTORY_SEARCH_INDEX_VERSION = "8"
+HISTORY_SEARCH_INDEX_VERSION = "9"
 HISTORY_SEARCH_DIRTY: set[str] = set()
 HISTORY_SEARCH_REPAIR_DIRTY: set[str] = set()
 HISTORY_SEARCH_SYNC_INTERVAL_SECONDS = max(
@@ -49587,6 +49587,7 @@ def normalized_history_item(
     provider_origin: Any = None,
     source_text_sha256: Any = None,
     allow_user_boilerplate: bool = False,
+    provider_user_authored: bool = False,
 ) -> dict[str, Any] | None:
     origin = normalized_history_provider_origin(provider_origin)
     if kind == "interruption" and (origin is None or origin.get("kind") != "interruption"):
@@ -49601,6 +49602,8 @@ def normalized_history_item(
         item["source_text_sha256"] = source_key
     if origin is not None:
         item["provider_origin"] = origin
+    if kind == "user" and provider_user_authored:
+        item["provider_user_authored"] = True
     return item
 
 
@@ -49611,10 +49614,12 @@ def add_history_item(
     *,
     provider_origin: Any = None,
     source_text_sha256: Any = None,
+    provider_user_authored: bool = False,
 ) -> None:
     item = normalized_history_item(
         kind, text, provider_origin=provider_origin,
         source_text_sha256=source_text_sha256,
+        provider_user_authored=provider_user_authored,
     )
     if item is None:
         return
@@ -49640,9 +49645,13 @@ def add_history_item(
                 for field in ("event_id", "session_id")
             ):
                 return
-        elif items[-1]["text"].strip() == item["text"].strip() and history_dedup_key(
-            kind, items[-1]["text"], source_text_sha256=items[-1].get("source_text_sha256"),
-        ) == history_dedup_key(kind, item["text"], source_text_sha256=item.get("source_text_sha256")):
+        elif (
+            bool(items[-1].get("provider_user_authored")) == bool(item.get("provider_user_authored"))
+            and items[-1]["text"].strip() == item["text"].strip()
+            and history_dedup_key(
+                kind, items[-1]["text"], source_text_sha256=items[-1].get("source_text_sha256"),
+            ) == history_dedup_key(kind, item["text"], source_text_sha256=item.get("source_text_sha256"))
+        ):
             return
     items.append(item)
 
@@ -50628,6 +50637,10 @@ def claude_history_event_item(
             # not something the human typed; leave it in Claude's transcript
             # and omit it only from the AgentsDock timeline projection.
             return None
+        user_authored = event.get("provider_user_authored") is True or any(
+            isinstance(event.get(field), str) and bool(event[field].strip())
+            for field in ("clientUserMessageId", "clientId", "client_user_message_id", "client_id")
+        )
         return normalized_history_item(
             "user",
             strip_agentsdock_generated_user_text(
@@ -50636,6 +50649,7 @@ def claude_history_event_item(
                 provider_history=True,
             ),
             provider_origin=provider_origin,
+            provider_user_authored=user_authored,
         )
     if event_type == "assistant":
         return normalized_history_item(
@@ -50661,6 +50675,7 @@ def append_claude_history_event(
             items, item["kind"], item["text"],
             provider_origin=item.get("provider_origin"),
             source_text_sha256=item.get("source_text_sha256"),
+            provider_user_authored=item.get("provider_user_authored") is True,
         )
 
 
@@ -52906,6 +52921,12 @@ def parse_provider_history_delta(
                         # This consumed raw copy proves only the cursor's
                         # current phase, not the presentation of its old row.
                         codex_phase_context["phase"] = incoming_phase
+            elif (
+                backend == BACKEND_CLAUDE
+                and items
+                and bool(items[-1].get("provider_user_authored")) != bool(item.get("provider_user_authored"))
+            ):
+                duplicate = False
             if duplicate:
                 # A retained copy can be enriched before persistence. Across
                 # an already committed cursor, preserve legacy dedup when the
@@ -53118,14 +53139,32 @@ def history_message_match_details(
     """Keep exact text and Claude ownership separate from display cleaning."""
     key = history_dedup_key(kind, text, source_text_sha256=metadata.get("source_text_sha256"))
     details: dict[str, Any] = {"key": key, "backend": str(metadata.get("backend") or ""), "provider_item": provider_item}
-    if kind != "assistant":
-        return details
     raw_origin = metadata.get("provider_origin")
     if not details["backend"] and isinstance(raw_origin, dict):
         details["backend"] = str(raw_origin.get("provider") or "")
+    if kind != "assistant":
+        if metadata.get("provider_user_authored") is True:
+            details["provider_user_authored"] = True
+        if metadata.get("provider_generated") is True:
+            details["provider_generated"] = True
+        if details["backend"] in ("", BACKEND_CLAUDE):
+            origin = normalized_history_provider_origin(raw_origin) or {}
+            if origin or details["backend"] == BACKEND_CLAUDE:
+                details["backend"] = BACKEND_CLAUDE
+                identity = normalized_history_provider_origin({
+                    "provider": "claude",
+                    "session_id": origin.get("session_id") or metadata.get("provider_session_id"),
+                }) or {}
+                if identity.get("session_id"):
+                    details["provider_session_id"] = str(identity["session_id"]).lower()
+            raw_ts = origin.get("timestamp") if provider_item else metadata.get("ts")
+            ts = timestamp_from_iso(raw_ts)
+            if ts is not None:
+                details["ts" if provider_item else "start_ts"] = ts
+        return details
     if details["backend"] not in ("", BACKEND_CLAUDE):
         return details
-    origin = normalized_history_provider_origin(metadata.get("provider_origin")) or {}
+    origin = normalized_history_provider_origin(raw_origin) or {}
     if origin or details["backend"] == BACKEND_CLAUDE:
         details["backend"] = BACKEND_CLAUDE
         identity = normalized_history_provider_origin({
@@ -53145,9 +53184,30 @@ def history_message_match_details(
 def history_messages_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if left["key"][0] != right["key"][0]:
         return False
-    if left.get("sent_key") == right["key"] or right.get("sent_key") == left["key"]:
-        return True
+    if left.get("undelivered") or right.get("undelivered"):
+        return False
     claude = BACKEND_CLAUDE in (left.get("backend"), right.get("backend"))
+    if left.get("sent_key") == right["key"] or right.get("sent_key") == left["key"]:
+        sent_side, other_side = (left, right) if left.get("sent_key") == right["key"] else (right, left)
+        if claude:
+            if any(side.get("backend") not in (None, "", BACKEND_CLAUDE) for side in (left, right)):
+                return False
+            if other_side.get("provider_user_authored") is True:
+                return False
+            sessions = [side.get("provider_session_id") for side in (left, right)]
+            if all(sessions) and sessions[0] != sessions[1]:
+                return False
+            other_ts = other_side.get("ts")
+            if other_ts is not None:
+                start_ts = sent_side.get("start_ts")
+                end_ts = sent_side.get("end_ts")
+                if start_ts is not None and other_ts < start_ts:
+                    return False
+                if end_ts is not None:
+                    end_whole_second = bool(sent_side.get("end_whole_second"))
+                    if other_ts >= end_ts + 1.0 if end_whole_second else other_ts > end_ts:
+                        return False
+        return True
     if claude and left["key"][0] == "assistant":
         if any(side.get("backend") not in (None, "", BACKEND_CLAUDE) for side in (left, right)):
             return False
@@ -53212,6 +53272,7 @@ def history_timeline_message_keys(
     selected: list[dict[str, Any]] | deque[dict[str, Any]]
     selected = deque(maxlen=maximum) if tail else []
     provider_runs: dict[str, str] = {}
+    started_credits: dict[str, dict[str, Any]] = {}
     prior_message: dict[str, Any] | None = None
     timeline_has_messages = False
     front_window_truncated = False
@@ -53276,6 +53337,32 @@ def history_timeline_message_keys(
                 provider_runs[run_id] = str(event.get("provider_session_id") or "")
                 if len(provider_runs) > maximum:
                     provider_runs.pop(next(iter(provider_runs)))
+            if run_id and not event.get("imported") and run_id in started_credits:
+                credit = started_credits[run_id]
+                if event_type in {"provider_session", "assistant_text", "reasoning_summary", "tool_started"}:
+                    credit["_saw_provider_activity"] = True
+                    if event_type == "provider_session" and event.get("backend") == BACKEND_CLAUDE:
+                        credit["backend"] = credit.get("backend") or BACKEND_CLAUDE
+                        pid = (normalized_history_provider_origin({
+                            "provider": "claude",
+                            "session_id": event.get("provider_session_id"),
+                        }) or {}).get("session_id")
+                        if pid:
+                            credit["provider_session_id"] = pid.lower()
+                elif event_type in {"turn_finished", "turn_stopped"}:
+                    end_ts = timestamp_from_iso(event.get("ts"))
+                    if end_ts is not None:
+                        credit["end_ts"] = end_ts
+                        credit["end_whole_second"] = isinstance(event.get("ts"), str) and "." not in event["ts"]
+                    if (
+                        event_type == "turn_finished"
+                        and event.get("status") == "failed"
+                        and event.get("exit_code") is None
+                        and event.get("delivery_unknown") is not True
+                        and not credit.get("_saw_provider_activity")
+                    ):
+                        credit["undelivered"] = True
+                        credit.pop("sent_key", None)
             before_window = raw_seq <= after_seq
             if event_type == "turn_started" or is_native_steer_event(event):
                 key = history_dedup_key("user", event.get("prompt"), source_text_sha256=event.get("source_text_sha256"))
@@ -53380,6 +53467,10 @@ def history_timeline_message_keys(
                 front_window_truncated = True
                 continue
             selected.append(details)
+            if event_type == "turn_started" and run_id and not event.get("imported"):
+                started_credits[run_id] = details
+                if len(started_credits) > maximum:
+                    started_credits.pop(next(iter(started_credits)))
     if last_seq < through_seq:
         raise ValueError("timeline changed during bounded history reconciliation")
     if message_details is not None:
@@ -53449,6 +53540,10 @@ def reconcile_cursor_history_items(
         profile_matches: dict[tuple[Any, ...], list[int]] = {}
         matching_credits: list[list[int]] = []
         item_profiles: list[tuple[Any, ...]] = []
+        has_windowed_sent_credit = any(
+            credit.get("sent_key") and (credit.get("start_ts") is not None or credit.get("end_ts") is not None)
+            for credit in credits
+        )
         for details in item_details:
             msg_id = details.get("message_id")
             has_credit_id = bool(msg_id and (details["key"][0], "claude_id", msg_id) in tokens)
@@ -53458,6 +53553,8 @@ def reconcile_cursor_history_items(
                 msg_id if has_credit_id else bool(msg_id),
                 details.get("provider_session_id") if details.get("backend") == BACKEND_CLAUDE else "",
                 details.get("sent_key"),
+                details.get("provider_user_authored") is True,
+                details.get("ts") if has_windowed_sent_credit and details["key"][0] == "user" else None,
             )
             item_profiles.append(profile)
             matched = profile_matches.get(profile)
@@ -53518,7 +53615,7 @@ def reconcile_cursor_history_items(
     consumed_out_of_order: set[int] = set()
     for index, details in enumerate(item_details):
         while timeline_index < len(credits):
-            if timeline_index in consumed_out_of_order:
+            if timeline_index in consumed_out_of_order or credits[timeline_index].get("undelivered"):
                 consumed_seq = timeline_messages[timeline_index][0]
                 timeline_index += 1
                 continue
@@ -53565,7 +53662,9 @@ def reconcile_cursor_history_items(
         else:
             fresh.append(items[index])
 
-    while timeline_index < len(credits) and timeline_index in consumed_out_of_order:
+    while timeline_index < len(credits) and (
+        timeline_index in consumed_out_of_order or credits[timeline_index].get("undelivered")
+    ):
         consumed_seq = timeline_messages[timeline_index][0]
         timeline_index += 1
 
@@ -54208,7 +54307,7 @@ async def append_imported_history(
         source_sha256 = item.get("source_text_sha256")
         if isinstance(source_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", source_sha256):
             provenance["source_text_sha256"] = source_sha256
-        if backend == BACKEND_CODEX and item.get("provider_user_authored") is True:
+        if backend in (BACKEND_CODEX, BACKEND_CLAUDE) and item.get("provider_user_authored") is True:
             provenance["provider_user_authored"] = True
         if origin is not None and "timestamp" in origin:
             provenance["ts"] = origin["timestamp"]
@@ -54329,7 +54428,7 @@ async def append_staged_imported_history(
         source_sha256 = item.get("source_text_sha256")
         if isinstance(source_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", source_sha256):
             provenance["source_text_sha256"] = source_sha256
-        if backend == BACKEND_CODEX and item.get("provider_user_authored") is True:
+        if backend in (BACKEND_CODEX, BACKEND_CLAUDE) and item.get("provider_user_authored") is True:
             provenance["provider_user_authored"] = True
         if origin is not None and "timestamp" in origin:
             provenance["ts"] = origin["timestamp"]

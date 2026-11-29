@@ -2858,6 +2858,76 @@ class OwnTurnHistorySyncTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(fresh, [user("Typed outside"), assistant("Outside answer")])
 
+    async def test_undelivered_mailbox_wake_does_not_swallow_later_manual_identical_text(self) -> None:
+        wake_text = agent_server.CHAT_MAILBOX_WAKE_PROMPT
+
+        with self.subTest("pre_delivery_start_failure"):
+            await self.asyncSetUp()
+            await self.opened_after_a_first_turn()
+            self.add([], [
+                {**mailbox_wake("run-wake-fail"), "backend": "claude", "ts": "2026-11-29T12:01:00Z"},
+                {"type": "turn_finished", "run_id": "run-wake-fail", "backend": "claude",
+                 "status": "failed", "exit_code": None, "delivery_unknown": False, "ts": "2026-11-29T12:01:00Z"},
+            ])
+            self.add([
+                claude_record("user", wake_text, "u-manual-1", timestamp="2026-11-29T12:01:00.200Z"),
+                claude_record("assistant", "No unread mail", "a-manual-1", timestamp="2026-11-29T12:01:02.000Z"),
+            ], [])
+            await self.sync()
+            self.assertEqual(self.imported(), [
+                ("turn_started", wake_text),
+                ("assistant_text", "No unread mail"),
+            ])
+
+        with self.subTest("crashed_wake_outside_time_window_while_delivered_wake_still_deduplicates"):
+            await self.asyncSetUp()
+            await self.opened_after_a_first_turn()
+            self.add([], [
+                {**mailbox_wake("run-wake-crashed"), "backend": "claude", "ts": "2026-11-29T12:01:00Z"},
+                {"type": "turn_finished", "run_id": "run-wake-crashed", "backend": "claude",
+                 "exit_code": 1, "ts": "2026-11-29T12:01:01Z"},
+            ])
+            self.add([
+                claude_record("user", wake_text, "u-manual-2", timestamp="2026-11-29T12:05:00.000Z"),
+                claude_record("assistant", "Checked manually", "a-manual-2", timestamp="2026-11-29T12:05:03.000Z"),
+            ], [])
+            self.add([
+                claude_record("user", wake_text, "u-delivered-2", timestamp="2026-11-29T12:10:00.400Z"),
+                claude_record("assistant", "Read delivered mail", "a-delivered-2", timestamp="2026-11-29T12:10:02.800Z"),
+            ], [
+                {**mailbox_wake("run-wake-ok"), "backend": "claude", "ts": "2026-11-29T12:10:00Z"},
+                {"type": "provider_session", "run_id": "run-wake-ok", "backend": "claude",
+                 "provider_session_id": CLAUDE_SESSION, "ts": "2026-11-29T12:10:00Z"},
+                {"type": "assistant_text", "run_id": "run-wake-ok", "backend": "claude",
+                 "provider_message_id": record_id("a-delivered-2"), "text": "Read delivered mail",
+                 "ts": "2026-11-29T12:10:02Z"},
+                {"type": "turn_finished", "run_id": "run-wake-ok", "backend": "claude",
+                 "exit_code": 0, "ts": "2026-11-29T12:10:03Z"},
+            ])
+            await self.sync()
+            self.assertEqual(self.imported(), [
+                ("turn_started", wake_text),
+                ("assistant_text", "Checked manually"),
+            ])
+
+        with self.subTest("human_client_authored_record_never_consumes_wake_credit"):
+            await self.asyncSetUp()
+            await self.opened_after_a_first_turn()
+            self.add([], [mailbox_wake("run-wake-lost")])
+            self.add([
+                claude_record("user", wake_text, "u-human-3", clientUserMessageId="human-msg-1"),
+                claude_record("assistant", "Manual answer", "a-human-3"),
+            ], [])
+            await self.sync()
+            self.assertEqual(self.imported(), [
+                ("turn_started", wake_text),
+                ("assistant_text", "Manual answer"),
+            ])
+            imported_user = next(
+                payload for batch in self.batches for etype, payload in batch if etype == "turn_started"
+            )
+            self.assertTrue(imported_user.get("provider_user_authored"))
+
 
 class TurnStartSentTextHashTests(unittest.IsolatedAsyncioTestCase):
     """The sent-text hash a turn records is the hash of what the transcript reader returns for its record."""

@@ -971,6 +971,86 @@ class CanvasCheckTests(unittest.TestCase):
         assert report["states"] >= 4 and report["unfollowed"] == 1, report
 
     @needs_node
+    def test_keyed_single_child_remount_resets_state_without_false_render_error(self) -> None:
+        datasets = r"""import { Button, CollapsibleSection, Stack, Text, useState } from '@zed/canvas';
+const DATASETS: Record<'train' | 'eval', { defaultMetric: string; metrics: Record<string, { label: string }> }> = {
+  train: { defaultMetric: 'loss', metrics: { loss: { label: 'Loss' } } },
+  eval: { defaultMetric: 'acc', metrics: { acc: { label: 'Accuracy' } } },
+};
+function Panel({ dataset }: { dataset: { defaultMetric: string; metrics: Record<string, { label: string }> } }) {
+  const [metric] = useState(dataset.defaultMetric);
+  return <Text>{dataset.metrics[metric].label}</Text>;
+}
+"""
+        cases = {
+            "single child inside host element": datasets + r"""
+export default function Report() {
+  const [tab, setTab] = useState<'train' | 'eval'>('train');
+  return <Stack>
+    <Button onClick={() => setTab(tab === 'train' ? 'eval' : 'train')}>Switch</Button>
+    <div><Panel key={tab} dataset={DATASETS[tab]} /></div>
+  </Stack>;
+}
+""",
+            "single child returned directly by component": datasets + r"""
+function View({ tab }: { tab: 'train' | 'eval' }) {
+  return <Panel key={tab} dataset={DATASETS[tab]} />;
+}
+export default function Report() {
+  const [tab, setTab] = useState<'train' | 'eval'>('train');
+  return <Stack>
+    <Button onClick={() => setTab(tab === 'train' ? 'eval' : 'train')}>Switch</Button>
+    <View tab={tab} />
+  </Stack>;
+}
+""",
+            "keyed host, section, and fragment wrappers": datasets + r"""
+export default function Report() {
+  const [tab, setTab] = useState<'train' | 'eval'>('train');
+  return <Stack>
+    <Button onClick={() => setTab(tab === 'train' ? 'eval' : 'train')}>Switch</Button>
+    <div key={tab}><Panel dataset={DATASETS[tab]} /></div>
+    <CollapsibleSection key={tab} title={tab}><Panel dataset={DATASETS[tab]} /></CollapsibleSection>
+    {tab === 'train' ? <><Panel dataset={DATASETS[tab]} /></> : <Panel dataset={DATASETS[tab]} />}
+  </Stack>;
+}
+""",
+            "remounting an earlier key does not resurrect stale state": r"""import { Button, Stack, Text, useState } from '@zed/canvas';
+function StageView({ stage }: { stage: number }) {
+  const [mountedAt] = useState(stage);
+  if (mountedAt !== stage) throw new Error('resurrected');
+  return <Text>{mountedAt}</Text>;
+}
+export default function Report() {
+  const [stage, setStage] = useState(0);
+  const key = stage === 1 ? 'b' : 'a';
+  return <Stack>
+    <Button onClick={() => setStage(Math.min(2, stage + 1))} disabled={stage === 2}>Next</Button>
+    <div><StageView key={key} stage={stage} /></div>
+  </Stack>;
+}
+""",
+        }
+        for name, source in cases.items():
+            with self.subTest(name):
+                report = self.report(source)
+                assert report["findings"] == [] and report["notes"] == [], report
+                assert report["states"] >= 2, report
+        # Without a key, React reuses the single child instance and the stale state really throws.
+        unkeyed = datasets + r"""
+export default function Report() {
+  const [tab, setTab] = useState<'train' | 'eval'>('train');
+  return <Stack>
+    <Button onClick={() => setTab('eval')}>Switch</Button>
+    <div><Panel dataset={DATASETS[tab]} /></div>
+  </Stack>;
+}
+"""
+        report = self.report(unkeyed)
+        assert [(finding["level"], finding["rule"]) for finding in report["findings"]] == [("error", "render")], report
+        assert "Cannot read properties of undefined (reading 'label')" in report["findings"][0]["message"], report
+
+    @needs_node
     def test_what_the_check_cannot_render_is_a_note(self) -> None:
         for name, (source, note) in CANVASES_NOT_RENDERED.items():
             with self.subTest(name):
