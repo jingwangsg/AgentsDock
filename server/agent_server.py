@@ -33281,6 +33281,18 @@ def codex_subagent_ownership_snapshot() -> dict[str, str]:
         return dict(CODEX_SUBAGENT_SESSION_INDEX)
 
 
+def forget_codex_subagent_ownership(session_id: str) -> None:
+    with CODEX_SUBAGENT_INDEX_LOCK:
+        owned = {key for key, owner in CODEX_SUBAGENT_SESSION_INDEX.items() if owner == session_id}
+        owned.update(key for key, state in CODEX_SUBAGENT_STATE.items()
+                     if state.get("session_id") == session_id and key not in CODEX_SUBAGENT_SESSION_INDEX)
+        for key in owned:
+            CODEX_SUBAGENT_SESSION_INDEX.pop(key, None)
+            CODEX_SUBAGENT_STATE.pop(key, None)
+            CODEX_SUBAGENT_LIVE_GENERATIONS.pop(key, None)
+            CODEX_SUBAGENT_LIVE_MANAGERS.pop(key, None)
+
+
 def rebuild_codex_subagent_indexes() -> None:
     """Restore child ownership/status indexes from durable timeline records."""
 
@@ -33511,49 +33523,43 @@ async def _emit_codex_subagent_state_once(
         "subagent_log",
     )
     manager = existing_codex_app_server_manager(STORE.sessions.get(session_id))
-    if not identity_only and not terminal_identity_only:
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            if (
-                normalized in {"starting", "running"}
-                and manager is not None
-                and getattr(manager, "ready", False) is True
-                and isinstance(getattr(manager, "generation", None), int)
-            ):
-                CODEX_SUBAGENT_LIVE_GENERATIONS[child_thread_id] = manager.generation
-                CODEX_SUBAGENT_LIVE_MANAGERS[child_thread_id] = manager
-            else:
-                CODEX_SUBAGENT_LIVE_GENERATIONS.pop(child_thread_id, None)
-                CODEX_SUBAGENT_LIVE_MANAGERS.pop(child_thread_id, None)
-    if previous and all(previous.get(key) == payload.get(key) for key in comparable_keys):
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
-            if reconcile_expected_state is not ...:
-                CODEX_SUBAGENT_STATE[child_thread_id] = previous
-        return previous
-
-    if not persist_event:
+    generation = getattr(manager, "generation", None) if getattr(manager, "ready", False) is True else None
+    unchanged = bool(previous) and all(previous.get(key) == payload.get(key) for key in comparable_keys)
+    if unchanged:
+        stored = previous
+    else:
+        event = None
+        if persist_event:
+            event = await append_event(session_id, "subagent_state", payload)
+            if session_id not in STORE.sessions or (isinstance(event, dict) and event.get("discarded")):
+                return None
         stored = {
             "session_id": session_id,
             "type": "subagent_state",
             "ts": now_iso(),
             **payload,
+            **(event if isinstance(event, dict) else {}),
         }
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
-            CODEX_SUBAGENT_STATE[child_thread_id] = stored
-        return stored
 
-    event = await append_event(session_id, "subagent_state", payload)
-    stored = {
-        "session_id": session_id,
-        "type": "subagent_state",
-        "ts": now_iso(),
-        **payload,
-        **(event if isinstance(event, dict) else {}),
-    }
+    # Publish liveness together with the accepted state. A discarded append
+    # must neither install a new child's owner nor retire an existing one.
     with CODEX_SUBAGENT_INDEX_LOCK:
+        if not identity_only and not terminal_identity_only:
+            if (
+                normalized in {"starting", "running"}
+                and isinstance(generation, int)
+                and manager is not None and manager.ready is True and manager.generation == generation
+            ):
+                CODEX_SUBAGENT_LIVE_GENERATIONS[child_thread_id] = generation
+                CODEX_SUBAGENT_LIVE_MANAGERS[child_thread_id] = manager
+            else:
+                CODEX_SUBAGENT_LIVE_GENERATIONS.pop(child_thread_id, None)
+                CODEX_SUBAGENT_LIVE_MANAGERS.pop(child_thread_id, None)
         CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
-        CODEX_SUBAGENT_STATE[child_thread_id] = stored
+        if not unchanged or reconcile_expected_state is not ...:
+            CODEX_SUBAGENT_STATE[child_thread_id] = stored
+    if unchanged or not persist_event:
+        return stored
     async with STORE._lock:
         session = STORE.sessions.get(session_id)
         if session is not None:
@@ -33722,6 +33728,24 @@ async def reconcile_codex_subagents(
             if isinstance(thread.get("status"), dict)
             else ""
         )
+        if not latest_turn and thread_status_type in {"idle", "notLoaded"} and previous:
+            # thread/list normally omits turns. Idle also occurs between spawn and
+            # turn/start, and after a failed or interrupted turn.
+            previous_status = normalize_subagent_status(previous.get("subagent_status"))
+            if previous_status in {"starting", "running", "tracking_lost"}:
+                list_turns = getattr(manager, "list_turns", None)
+                if callable(list_turns):
+                    try:
+                        recent = await list_turns(child_thread_id, limit=1, items_view="summary", sort_direction="desc")
+                    except Exception:
+                        # An unavailable read cannot prove this child is safe to unload.
+                        continue
+                    status = codex_child_status_from_turn(recent[0]) if recent else None
+                    if thread_status_type == "notLoaded" and status in {None, "running"}:
+                        status = "tracking_lost"
+                    status = status or previous_status
+            else:
+                status = previous_status
         if status is None and thread_status_type == "notLoaded":
             previous_status = normalize_subagent_status(previous.get("subagent_status"))
             status = previous_status if previous_status not in {"starting", "running"} else "completed"
@@ -33910,6 +33934,7 @@ async def stop_codex_descendant_subagents(
     *,
     manager: CodexAppServerManager | None = None,
     target_thread_ids: set[str] | None = None,
+    unload: bool = False,
 ) -> dict[str, Any]:
     """Interrupt active descendant turns without touching the parent turn."""
 
@@ -33921,7 +33946,7 @@ async def stop_codex_descendant_subagents(
     interrupt_turn = getattr(manager, "interrupt_turn", None)
     if (
         manager is None
-        or not root_thread_id
+        or (not root_thread_id and not unload)
         or not callable(list_descendants)
         or not callable(list_turns)
         or not callable(interrupt_turn)
@@ -33934,7 +33959,7 @@ async def stop_codex_descendant_subagents(
             "errors": [],
         }
     try:
-        descendants = await list_descendants(root_thread_id)
+        descendants = await list_descendants(root_thread_id) if root_thread_id else []
     except Exception as exc:
         return {
             "descendants": 0,
@@ -33943,6 +33968,63 @@ async def stop_codex_descendant_subagents(
             "pending": [],
             "errors": [concise_error_message(exc)],
         }
+
+    if unload:
+        # An adopted native fork can be another chat's root. Its whole subtree
+        # belongs to that chat even when the provider still lists it by ancestry.
+        owners = codex_subagent_ownership_snapshot()
+        listed = {row["id"]: row for row in descendants if isinstance(row, dict) and row.get("id")}
+        parents = {key: codex_subagent_thread_identity(row)[2] for key, row in listed.items()}
+
+        def still_owned(key: str) -> bool:
+            ancestry: set[str] = set()
+            while key:
+                if key in ancestry:
+                    return False
+                ancestry.add(key)
+                key = parents.get(key, "")
+            with CODEX_SUBAGENT_INDEX_LOCK:
+                if any(CODEX_SUBAGENT_SESSION_INDEX.get(tid) not in (None, session_id) for tid in ancestry):
+                    return False
+            return not any(session_codex_thread_id(other) in ancestry for sid, other in STORE.sessions.items() if sid != session_id)
+
+        # Listing can lag a just-spawned child. Include loaded children whose
+        # ownership the chat already recorded, even if the root is now unbound.
+        known = {key for key, owner in owners.items() if owner == session_id}
+        known.update(row["subagent_id"] for row in session_codex_subagent_states(session_id) if row.get("subagent_id"))
+        missing = known - listed.keys() - {root_thread_id}
+        loaded_missing: set[str] = set()
+        if missing:
+            # A reset or an older rewind may already have unbound the root.
+            # The local subscription cache omits some provider-spawned threads.
+            cursor = None
+            seen_cursors: set[str] = set()
+            while True:
+                params: dict[str, Any] = {"limit": 100}
+                if cursor is not None:
+                    params["cursor"] = cursor
+                page = await manager.request("thread/loaded/list", params)
+                ids = page.get("data") if isinstance(page, dict) else None
+                if not isinstance(ids, list) or any(not isinstance(tid, str) or not tid.strip() for tid in ids):
+                    raise CodexAppServerProtocolError("thread/loaded/list returned invalid thread IDs", request_sent=True)
+                loaded_missing.update(missing.intersection(ids))
+                cursor = page.get("nextCursor")
+                if cursor is not None and (not isinstance(cursor, str) or cursor in seen_cursors):
+                    raise CodexAppServerProtocolError("thread/loaded/list returned an invalid or repeated cursor", request_sent=True)
+                if not cursor or loaded_missing == missing:
+                    break
+                seen_cursors.add(cursor)
+            listed.update((key, {"id": key}) for key in loaded_missing)
+        descendants = []
+        for key, row in listed.items():
+            if key == root_thread_id or not still_owned(key):
+                continue
+            # Provider-spawned children need not have a local thread/start
+            # subscription. thread/list still reports their native load state.
+            native_status = row.get("status") or {}
+            if (key in loaded_missing or manager.is_thread_loaded(key)
+                    or isinstance(native_status, dict) and native_status.get("type") in {"active", "idle", "systemError"}):
+                descendants.append(row)
 
     requested: list[str] = []
     interrupted: list[str] = []
@@ -33955,8 +34037,11 @@ async def stop_codex_descendant_subagents(
         child_thread_id = str(thread.get("id") or "").strip()
         if not child_thread_id or (targets is not None and child_thread_id not in targets):
             continue
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
+        if not unload:
+            with CODEX_SUBAGENT_INDEX_LOCK:
+                CODEX_SUBAGENT_SESSION_INDEX[child_thread_id] = session_id
+        elif not still_owned(child_thread_id):
+            continue
         try:
             turns = await list_turns(
                 child_thread_id,
@@ -33970,11 +34055,15 @@ async def stop_codex_descendant_subagents(
                 and str(turn.get("status") or "") == "inProgress"
                 and str(turn.get("id") or "").strip()
             ]
+            if unload and not still_owned(child_thread_id):
+                continue
             for turn in active_turns:
                 await interrupt_turn(child_thread_id, str(turn["id"]))
             if active_turns:
                 requested.append(child_thread_id)
                 pending[child_thread_id] = thread
+                if unload:
+                    continue
                 with CODEX_SUBAGENT_INDEX_LOCK:
                     previous_status_value = (
                         CODEX_SUBAGENT_STATE.get(child_thread_id) or {}
@@ -33994,6 +34083,9 @@ async def stop_codex_descendant_subagents(
     deadline = asyncio.get_running_loop().time() + STOP_CONFIRM_TIMEOUT_SECONDS
     while pending and asyncio.get_running_loop().time() < deadline:
         for child_thread_id, thread in list(pending.items()):
+            if unload and not still_owned(child_thread_id):
+                pending.pop(child_thread_id)
+                continue
             try:
                 turns = await list_turns(
                     child_thread_id,
@@ -34009,19 +34101,24 @@ async def stop_codex_descendant_subagents(
             status = codex_child_status_from_turn(latest_turn)
             if status in {None, "running"}:
                 continue
-            await emit_codex_subagent_state(
-                session_id,
-                child_thread_id,
-                status,
-                parent_thread_id=str(thread.get("parentThreadId") or root_thread_id),
-                name=thread.get("preview"),
-                activity=f"Subagent {status}",
-            )
+            if not unload:
+                await emit_codex_subagent_state(
+                    session_id,
+                    child_thread_id,
+                    status,
+                    parent_thread_id=str(thread.get("parentThreadId") or root_thread_id),
+                    name=thread.get("preview"),
+                    activity=f"Subagent {status}",
+                )
             if status == "stopped":
                 interrupted.append(child_thread_id)
             pending.pop(child_thread_id, None)
         if pending:
             await asyncio.sleep(0.05)
+    if unload and not errors and not pending:
+        for thread in descendants:
+            if still_owned(thread["id"]):
+                await manager.unsubscribe_thread(thread["id"])
     return {
         "descendants": len(descendants) if isinstance(descendants, list) else 0,
         "requested": requested,
@@ -34092,7 +34189,8 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
     # Resume the fold where the last one stopped, re-reading only what was appended.
     cached = CLAUDE_SUBAGENT_FOLD_CACHE.get(session_id)
     if cached is None or source is None or not transcript_offset_is_current(source, cached):
-        cached = {"states": OrderedDict(), "task_keys": {}, "tool_keys": {}, "task_any": {}, "latest_seq": 0, "offset": 0}
+        cached = {"states": OrderedDict(), "task_keys": {}, "tool_keys": {}, "task_any": {}, "claude_run": None, "latest_seq": 0, "offset": 0}
+    claude_run: str | None = cached.get("claude_run")
     states: OrderedDict[str, dict[str, Any]] = cached["states"]
     task_keys: dict[str, str] = cached["task_keys"]
     tool_keys: dict[str, str] = cached["tool_keys"]
@@ -34277,9 +34375,16 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                         ))
                     continue
 
+                if event_type in {"turn_started", "process_started"} and event.get("backend"):
+                    claude_run = run_id if event["backend"] == BACKEND_CLAUDE else None
                 if event_type == "tool_started":
                     tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
-                    if str(tool.get("name") or "").strip().lower() != "agent":
+                    name = str(tool.get("name") or "").strip().lower()
+                    # Older Claude CLIs used Task. Cursor uses the same name in mixed histories.
+                    claude_task = tool.get("name") == "Task" and (
+                        event.get("backend") == BACKEND_CLAUDE or run_id and run_id == claude_run
+                    )
+                    if name != "agent" and not claude_task:
                         continue
                     tool_id = str(tool.get("id") or "")
                     tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
@@ -34301,6 +34406,10 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                     if state is None:
                         continue
                     if event.get("is_error") is True:
+                        # Ctrl+B followed by Stop can reject the parent's wait after
+                        # the CLI confirmed that the child moved into the background.
+                        if state["background"] and state["saw_task_started"]:
+                            continue
                         state["status"] = "failed"
                         note(state, event, "Subagent failed")
                     elif state["background"] or state["saw_task_started"]:
@@ -34444,7 +34553,7 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                     continue
 
                 if event_type in {"turn_finished", "turn_stopped", "error"}:
-                    if event_type == "turn_stopped":
+                    if event_type == "turn_stopped" or event.get("stopped") is True:
                         terminal_status, activity = "stopped", "Parent turn stopped"
                     elif event_type == "error":
                         terminal_status, activity = "failed", "Parent turn ended with an error"
@@ -34456,7 +34565,12 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                         if state["run_id"] != run_id or state["status"] not in {"starting", "running"}:
                             continue
                         if event_type == "turn_finished" and state["background"]:
-                            continue
+                            if event.get("transport") != CLAUDE_TRANSPORT_PRINT:
+                                continue
+                            if not event.get("stopped"):
+                                state["status"] = "tracking_lost"
+                                note(state, event, "Claude process exited without a final subagent status")
+                                continue
                         state["status"] = terminal_status
                         note(state, event, activity)
                     continue
@@ -34499,7 +34613,7 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
                         note(state, event, "Stopped with parent chat")
             CLAUDE_SUBAGENT_FOLD_CACHE[session_id] = {
                 **transcript_fingerprint(source, offset), "offset": offset, "states": states,
-                "task_keys": task_keys, "tool_keys": tool_keys, "task_any": task_any, "latest_seq": latest_seq,
+                "task_keys": task_keys, "tool_keys": tool_keys, "task_any": task_any, "claude_run": claude_run, "latest_seq": latest_seq,
             }
         CLAUDE_SUBAGENT_FOLD_CACHE.move_to_end(session_id)
         while len(CLAUDE_SUBAGENT_FOLD_CACHE) > CLAUDE_SUBAGENT_FOLD_CACHE_MAX:
@@ -56926,11 +57040,11 @@ def codex_session_id_for_thread(thread_id: str) -> str | None:
         child_session_id = CODEX_SUBAGENT_SESSION_INDEX.get(thread_id)
     if child_session_id:
         child_session = STORE.sessions.get(child_session_id)
-        if (
-            child_session is not None
-            and child_session_id not in DELETING_SESSIONS
-            and child_session_id not in DELETED_SESSION_TOMBSTONES
-        ):
+        if child_session is not None and child_session_id not in DELETED_SESSION_TOMBSTONES:
+            if child_session_id in DELETING_SESSIONS:
+                # Delete can still return 409. Suppress delivery until it settles;
+                # committed deletion calls forget_codex_subagent_ownership.
+                return None
             if session_codex_thread_id(child_session) == thread_id:
                 # Root ownership wins over a stale child receiver record.
                 with CODEX_SUBAGENT_INDEX_LOCK:
@@ -59133,7 +59247,9 @@ async def project_codex_subagent_item(
     if item_type == "subAgentActivity":
         child_thread_id = str(item.get("agentThreadId") or "").strip()
         kind = str(item.get("kind") or "").strip().lower()
-        status = "stopped" if kind == "interrupted" else "running"
+        # A late interaction can arrive after the child answered. It updates
+        # activity only; the previous outcome stays until a new start.
+        status = {"started": "running", "interrupted": "stopped"}.get(kind)
         activity = {
             "started": "Subagent started",
             "interacted": "Subagent activity",
@@ -59465,6 +59581,10 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
         child_activity = ""
         if method == "thread/status/changed":
             child_status = codex_child_status_from_thread(params.get("status"))
+            # A freshly spawned child is idle before its first turn and an interrupted
+            # child also goes idle. Only its turn or collaboration receipt gives the outcome.
+            if child_status == "completed":
+                return
             if not child_status:
                 return
             child_activity = f"Subagent {child_status}"
@@ -59493,8 +59613,8 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
         # The parent chat is idle. A child that reports itself active now is
         # provider-local churn (a loaded rollout, a late replay), not chat
         # work: never manufacture a running card for a finished run. Terminal
-        # transitions are still recorded once, detached from the finished
-        # run's id.
+        # transitions still update the child under the turn that spawned it,
+        # so clients can place the final row even after discarding earlier events.
         normalized_status = normalize_subagent_status(child_status)
         if normalized_status in {"starting", "running"}:
             return
@@ -59511,9 +59631,7 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
             session_id,
             thread_id,
             child_status,
-            run_id=None,
             activity=child_activity,
-            inherit_run_id=False,
         )
         return
 
@@ -60485,7 +60603,7 @@ async def claude_sdk_manager() -> ClaudeSDKSupervisorManager:
                 control_timeout_seconds=CLAUDE_MCP_CONTROL_TIMEOUT_SECONDS,
                 usage_observer=observe_claude_provider_usage,
                 awaiting_observer=release_waiting_claude_run,
-                unowned_task_observer=record_unowned_claude_task_end,
+                unowned_task_observer=record_unowned_claude_task_event,
             )
             CLAUDE_SDK_MANAGER = manager
         return manager
@@ -60619,15 +60737,8 @@ async def release_waiting_claude_run(session_id: str, run_id: str | None = None)
     return released
 
 
-async def record_unowned_claude_task_end(session_id: str, message: Any) -> None:
-    """Record that a Claude background agent ended while no run was open.
-
-    A run's consumer records task frames as raw events, which the subagent
-    snapshot folds. An agent that outlives a stopped or released run can end
-    with no consumer; its row would then show it running for good. The event
-    names the run the agent started in, under which clients list it.
-    """
-
+async def record_unowned_claude_task_event(session_id: str, message: Any, wake_run_id: str | None = None) -> None:
+    """Attach a native task end to its agent, or a wake's new agent to the run whose task woke Claude."""
     raw = claude_sdk_subagent_lifecycle_raw(message)
     if raw is None:
         return
@@ -60651,7 +60762,9 @@ async def record_unowned_claude_task_end(session_id: str, message: Any) -> None:
             str(state.get("run_id") or "") for state in snapshot["subagents"]
             if state.get("subagent_id") == raw["task_id"]
         ), None)
-        # None: a shell or workflow, which has no row.
+        if owner_run_id is None and raw["subtype"] == "task_started" and raw["task_type"] == "local_agent":
+            owner_run_id = wake_run_id
+        # Shells and workflows belong to background activity, outside the subagent list.
         if owner_run_id is not None:
             await append_event(session_id, "raw_event", {
                 "run_id": owner_run_id,
@@ -61077,6 +61190,7 @@ async def interrupt_claude_sdk_run_bounded(
     *,
     timeout: float | None = None,
     keep_follow_up: bool = False,
+    preserve_subagents: bool = False,
 ) -> bool:
     """Interrupt one SDK run without trusting third-party cancellation.
 
@@ -61094,7 +61208,7 @@ async def interrupt_claude_sdk_run_bounded(
             else timeout
         ),
     )
-    task = asyncio.create_task(run.interrupt(keep_follow_up=keep_follow_up))
+    task = asyncio.create_task(run.interrupt(keep_follow_up=keep_follow_up, preserve_subagents=preserve_subagents))
 
     def consume_result(completed: asyncio.Task[Any]) -> None:
         if not completed.cancelled():
@@ -67717,18 +67831,7 @@ async def cleanup_aborted_session_fork(
         ):
             if owner_session_id == child_session_id:
                 CODEX_THREAD_SESSION_INDEX.pop(thread_id, None)
-        with CODEX_SUBAGENT_INDEX_LOCK:
-            owned_child_threads = [
-                thread_id
-                for thread_id, owner_session_id
-                in CODEX_SUBAGENT_SESSION_INDEX.items()
-                if owner_session_id == child_session_id
-            ]
-            for thread_id in owned_child_threads:
-                CODEX_SUBAGENT_SESSION_INDEX.pop(thread_id, None)
-                CODEX_SUBAGENT_STATE.pop(thread_id, None)
-                CODEX_SUBAGENT_LIVE_GENERATIONS.pop(thread_id, None)
-                CODEX_SUBAGENT_LIVE_MANAGERS.pop(thread_id, None)
+        forget_codex_subagent_ownership(child_session_id)
         for thread_id, owner_session_id in tuple(
             CODEX_QUARANTINED_GOAL_THREADS.items()
         ):
@@ -100390,11 +100493,7 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                         ),
                     )
             session = STORE.sessions.get(session_id) or {}
-            provider_thread_ids = {
-                thread_id
-                for thread_id in (str(session_provider_id(session) or ""),)
-                if thread_id
-            }
+            provider_thread_ids = {session_codex_thread_id(session)} - {""}
             await SIDE_QUESTIONS.close_session(session_id)
             await cancel_codex_interactions(
                 session_id,
@@ -100605,14 +100704,28 @@ async def delete_session(session_id: str) -> dict[str, Any]:
             # initial session record but before its task acknowledges stop.
             # The task registry is now drained, so this reread is stable.
             late_session = STORE.sessions.get(session_id) or {}
-            late_provider_thread_id = str(
-                session_provider_id(late_session) or ""
-            )
+            late_provider_thread_id = session_codex_thread_id(late_session)
             if late_provider_thread_id:
                 provider_thread_ids.add(late_provider_thread_id)
 
             manager = existing_codex_app_server_manager(late_session or session)
             if manager is not None:
+                if getattr(manager, "ready", False) is True and (
+                    provider_thread_ids or session_codex_subagent_states(session_id)
+                    or session_id in codex_subagent_ownership_snapshot().values()
+                ):
+                    try:
+                        async with asyncio.timeout(max(1.0, CODEX_SUBAGENT_FINALIZE_TIMEOUT_SECONDS)):
+                            for root_id in provider_thread_ids or {""}:
+                                while True:
+                                    stopped = await stop_codex_descendant_subagents(session_id, root_id, manager=manager, unload=True)
+                                    if stopped["pending"] or stopped["errors"]:
+                                        raise HTTPException(status_code=409, detail="Codex child cleanup is incomplete. Retry deletion.")
+                                    # A child can spawn a grandchild between tree discovery and its interrupt.
+                                    if not stopped["requested"]:
+                                        break
+                    except (TimeoutError, CodexAppServerError) as exc:
+                        raise HTTPException(status_code=409, detail="Codex child cleanup did not finish. Retry deletion.") from exc
                 for provider_thread_id in provider_thread_ids:
                     if manager.is_thread_loaded(provider_thread_id):
                         with suppress(CodexAppServerError):
@@ -100726,6 +100839,7 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                 ))
                 async with event_delivery_lock(session_id):
                     committed_deleted = await STORE.delete(session_id)
+                    forget_codex_subagent_ownership(session_id)
                     clear_cursor_goal_state(session_id)
                     DELETED_SESSION_TOMBSTONES.add(session_id)
                     DELETING_SESSIONS.discard(session_id)
@@ -101613,6 +101727,11 @@ async def ensure_session_idle_for_rewind(session_id: str) -> None:
             raise HTTPException(status_code=409, detail={
                 "code": "session_busy",
                 "message": "Wait for the active turn to finish before rewinding or restoring this chat.",
+            })
+        if codex_session_has_live_subagents(session_id):
+            raise HTTPException(status_code=409, detail={
+                "code": "session_busy",
+                "message": "A Codex subagent is still running. Wait for it to finish or stop it before rewinding or restoring this chat.",
             })
         if QUEUED_TURNS.get(session_id):
             raise HTTPException(status_code=409, detail={
@@ -106445,6 +106564,8 @@ async def run_explicit_stop_operation(
             session_id,
             schedule_queue=False,
             keep_follow_up=True,
+            preserve_claude_subagents=True,
+            cascade_codex_subagents=False,
             _admission_ready=admission_ready,
         )
     )
@@ -106848,6 +106969,7 @@ async def stop_turn(
     pause_queued_turns_on_stop: bool = True,
     preserve_active_goal: bool = False,
     keep_follow_up: bool = False,
+    preserve_claude_subagents: bool = False,
     _admission_ready: asyncio.Event | None = None,
 ) -> dict[str, Any]:
     deferred = False
@@ -107049,7 +107171,7 @@ async def stop_turn(
         follow_up_kept = False
         try:
             follow_up_kept = await interrupt_claude_sdk_run_bounded(
-                claude_sdk_run, keep_follow_up=True,
+                claude_sdk_run, keep_follow_up=True, preserve_subagents=preserve_claude_subagents,
             )
         except Exception as exc:
             logger.warning(
@@ -107089,6 +107211,7 @@ async def stop_turn(
             # load-bearing: after a failed interrupt the follow-up may still
             # look keepable, and True would re-enter this branch.
             keep_follow_up=False,
+            preserve_claude_subagents=preserve_claude_subagents,
         )
     subagent_stop = empty_subagent_stop_result()
     session = STORE.sessions.get(session_id) or {}
@@ -107323,6 +107446,8 @@ async def stop_turn(
                         cascade_claude_subagents=cascade_claude_subagents,
                         hard_terminalize_on_timeout=hard_terminalize_on_timeout,
                         pause_queued_turns_on_stop=False,
+                        keep_follow_up=keep_follow_up,
+                        preserve_claude_subagents=preserve_claude_subagents,
                     )
                 if not still_busy:
                     await settle_stopped_claude_subagents()
@@ -107698,7 +107823,7 @@ async def stop_turn(
                     )
             if not claude_run_released:
                 await interrupt_claude_sdk_run_bounded(
-                    claude_sdk_run,
+                    claude_sdk_run, preserve_subagents=preserve_claude_subagents,
                 )
             # Reported as native_interrupt: the provider ended the run on
             # request, by release or by interrupt.

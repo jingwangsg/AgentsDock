@@ -56,7 +56,7 @@ class FakeClaudeRun:
     async def wait_result(self) -> object:
         return {"type": "result", "result": "done", "session_id": "provider"}
 
-    async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+    async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
         self.interrupt_calls += 1
         return True
 
@@ -73,9 +73,11 @@ class FollowUpClaudeRun(FakeClaudeRun):
         self.kept = kept
         self.interrupt_would_keep_follow_up = True
         self.interrupt_modes: list[bool] = []
+        self.preserve_subagents: list[bool] = []
 
-    async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+    async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
         self.interrupt_modes.append(keep_follow_up)
+        self.preserve_subagents.append(preserve_subagents)
         await super().interrupt()
         return self.kept if keep_follow_up else True
 
@@ -3486,9 +3488,33 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result["stopped"])
         self.assertEqual(handle.interrupt_modes, [True, False])
+        self.assertEqual(handle.preserve_subagents, [True, True])
         self.assertEqual(manager.evict_calls, [("chat-claude", True)])
         revoke.assert_awaited_once_with("run-claude")
         self.assertTrue(runner.cancelled() or runner.done())
+
+    async def test_stop_carries_child_and_follow_up_choices_across_late_binding(self) -> None:
+        chat = "chat-claude"
+        handle = FollowUpClaudeRun(kept=True)
+        agent_server.ACTIVE = {}
+        agent_server.CURRENT_TURNS = {chat: {"run_id": "late", "backend": "claude"}}
+        agent_server.BUSY_SESSIONS = {chat}
+        admitted = asyncio.Event()
+        async def bind_after_stop_admission() -> None:
+            await admitted.wait()
+            agent_server.ACTIVE[chat] = {
+                "run_id": "late", "backend": "claude", "transport": agent_server.CLAUDE_TRANSPORT_AGENT_SDK,
+                "claude_sdk_run": handle, "provider_turn_ready": True,
+            }
+
+        binding = asyncio.create_task(bind_after_stop_admission())
+        agent_server.SESSION_TURN_TASKS = {chat: {binding}}
+        with patch.object(agent_server, "cancel_claude_interactions", AsyncMock()), \
+                patch.object(agent_server, "schedule_next_queued_turn"):
+            result = await agent_server.run_explicit_stop_operation(chat, admitted)
+        await binding
+        self.assertFalse(result["stopped"])
+        self.assertEqual((handle.interrupt_modes, handle.preserve_subagents), ([True], [True]))
 
     async def test_stop_of_a_run_already_stopping_does_not_keep_its_follow_up(self) -> None:
         handle = FollowUpClaudeRun(kept=True)
@@ -7542,7 +7568,7 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         registered_promotions: list[asyncio.Task[Any]] = []
 
         class InterruptEndsTheTurn(FakeClaudeRun):
-            async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+            async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
                 self.interrupt_calls += 1
                 turn_ends.set()
                 # As live: the turn has ended and its promotion is registered before the delete waits for turns.
@@ -7604,7 +7630,7 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         reached_lock: list[bool] = []
 
         class MessageArrivesDuringInterrupt(FakeClaudeRun):
-            async def interrupt(self, *, keep_follow_up: bool = False) -> bool:
+            async def interrupt(self, *, keep_follow_up: bool = False, preserve_subagents: bool = False) -> bool:
                 self.interrupt_calls += 1
                 # The interrupted turn ends.
                 agent_server.ACTIVE.pop("chat-claude", None)

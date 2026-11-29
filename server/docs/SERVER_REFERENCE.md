@@ -815,6 +815,17 @@ fallbacks, and incomplete checks are not added to the diagnostic cache.
 
 ### Codex subagent concurrency
 
+A chat's Stop interrupts the active parent turn. Its native child threads can
+continue after Stop, a second Stop, Send now, or a follow-up. A terminal child
+updates its row under the originating turn even if the parent is idle. To
+continue an interrupted child, address its existing thread with the native
+follow-up tool. An explicit child interrupt or close still applies to that child.
+Deleting the chat interrupts its surviving child turns and unsubscribes its loaded
+threads, including children the provider spawned internally. If the provider
+cannot confirm cleanup, the server returns 409 and the chat can be deleted again.
+Rewind and workspace checkpoint restore return 409 while the chat owns a live
+Codex child. Finish or stop the child before retrying.
+
 Server chat admission and a Codex thread's spawned-agent slots are separate.
 AgentsServer does not inject a default subagent count. Codex's supported setting
 is `agents.max_concurrent_threads_per_session`; `agents.max_threads` is its
@@ -902,11 +913,15 @@ Stop ends the turn and leaves those tasks running, as Esc does in Claude
 Code. The interrupt sent to the CLI carries `spare_background_tasks` (read by
 CLI 2.1.332; a CLI that does not read it ends the turn's agents and keeps its
 shells), the run ends as stopped, and the tasks stay on the chat's CLI
-connection, also across a second Stop on the then idle chat. The next run
-adopts them and their completion wakes the model inside it. With no run open
-the CLI wakes the model by itself: the server records the task's end for the
-chat's subagent rows, and the model's reply is imported when the chat is next
-opened. `GET /api/sessions/{id}/background-activity` lists what the chat's
+connection, also across a second Stop on the then idle chat. For an open foreground
+Agent or Task call, Stop first asks the CLI to move that specific tool use to the
+background (the native Ctrl+B control). Other foreground commands still receive Stop.
+If the CLI refuses the move, the task's own terminal receipt determines its status.
+A user can ask Claude to resume a stopped agent by its existing ID with SendMessage.
+The next turn adopts live tasks. A task can also wake Claude after its turn has
+ended. An agent started by such a wake is listed under the run whose task woke
+Claude, with its own completion or failure. The model's reply is imported when
+the chat is next opened. `GET /api/sessions/{id}/background-activity` lists what the chat's
 process still runs (an agent carries `kind: "agent"`), and
 `POST /api/sessions/{id}/background-activity/stop` with one `id` ends that
 task through the CLI's `stop_task`, with or without a run open; the

@@ -355,16 +355,16 @@ class StopTurnProviderReadinessTests(unittest.IsolatedAsyncioTestCase):
         }
         queued = {"chat-1": deque([queued_item])}
         queue_start_tasks: dict[str, asyncio.Task[object]] = {}
-        descendant_cleanup_started = asyncio.Event()
-        finish_descendant_cleanup = asyncio.Event()
+        goal_pause_started = asyncio.Event()
+        finish_goal_pause = asyncio.Event()
 
-        async def gated_descendant_cleanup(
+        async def gated_goal_pause(
             *_args: object,
             **_kwargs: object,
         ) -> dict[str, object]:
-            descendant_cleanup_started.set()
-            await finish_descendant_cleanup.wait()
-            return agent_server.empty_subagent_stop_result()
+            goal_pause_started.set()
+            await finish_goal_pause.wait()
+            return {}
 
         manager = SimpleNamespace(
             is_thread_loaded=lambda thread_id: thread_id == "thread-root",
@@ -398,10 +398,7 @@ class StopTurnProviderReadinessTests(unittest.IsolatedAsyncioTestCase):
                 append_durable_event=append_durable_event,
                 cancel_codex_interactions=AsyncMock(),
                 cancel_claude_interactions=AsyncMock(),
-                stop_codex_descendant_subagents=AsyncMock(
-                    side_effect=gated_descendant_cleanup
-                ),
-                settle_idle_codex_goal_for_stop=AsyncMock(return_value={}),
+                settle_idle_codex_goal_for_stop=AsyncMock(side_effect=gated_goal_pause),
                 managed_server_update_blocker=lambda: None,
             ),
             patch.object(agent_server, "_start_turn_locked", start_locked),
@@ -410,7 +407,7 @@ class StopTurnProviderReadinessTests(unittest.IsolatedAsyncioTestCase):
                 agent_server.stop_turn_endpoint("chat-1")
             )
             await asyncio.wait_for(
-                descendant_cleanup_started.wait(),
+                goal_pause_started.wait(),
                 timeout=5,
             )
             promotion_task = asyncio.create_task(
@@ -424,10 +421,10 @@ class StopTurnProviderReadinessTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.fail("queue promotion did not register its owner")
                 self.assertIs(queued["chat-1"][0], queued_item)
-                finish_descendant_cleanup.set()
+                finish_goal_pause.set()
                 result, _ = await asyncio.gather(stop_task, promotion_task)
             finally:
-                finish_descendant_cleanup.set()
+                finish_goal_pause.set()
                 if not stop_task.done():
                     stop_task.cancel()
                 if not promotion_task.done():

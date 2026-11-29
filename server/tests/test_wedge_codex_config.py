@@ -602,7 +602,7 @@ class CodexSubagentFinalizationTests(unittest.IsolatedAsyncioTestCase):
             "completed",
         )
 
-    async def test_idle_parent_records_terminal_child_once_without_finished_run(self) -> None:
+    async def test_idle_parent_records_terminal_child_once_under_its_spawning_run(self) -> None:
         agent_server.CODEX_SUBAGENT_SESSION_INDEX["child-a"] = "chat"
         agent_server.CODEX_SUBAGENT_STATE["child-a"] = {
             "session_id": "chat",
@@ -629,7 +629,7 @@ class CodexSubagentFinalizationTests(unittest.IsolatedAsyncioTestCase):
         session_id, event_type, payload = self.events[0]
         self.assertEqual((session_id, event_type), ("chat", "subagent_state"))
         self.assertEqual(payload["subagent_status"], "completed")
-        self.assertIsNone(payload["run_id"])
+        self.assertEqual(payload["run_id"], "run-finished")
 
     async def test_active_parent_keeps_attributing_child_transitions(self) -> None:
         agent_server.BUSY_SESSIONS = {"chat"}

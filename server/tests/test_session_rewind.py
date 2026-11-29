@@ -205,6 +205,26 @@ class SessionRewindTests(RewindFixture):
         self.assertEqual(len(self.stored_events()), 10)
         self.assertNotIn("fork_from", self.sessions["chat"])
 
+    async def test_codex_rewind_keeps_source_while_its_child_is_running(self) -> None:
+        sess = self.chat(backend="codex")
+        child = {"session_id": "chat", "subagent_status": "running"}
+        manager = Mock(ready=True, generation=1)
+        original = server.events_path("chat").read_bytes()
+        with (
+            patch.object(server, "CODEX_SUBAGENT_STATE", {"child": child}),
+            patch.object(server, "CODEX_SUBAGENT_LIVE_GENERATIONS", {"child": 1}),
+            patch.object(server, "CODEX_SUBAGENT_LIVE_MANAGERS", {"child": manager}),
+            patch.object(server, "CODEX_APP_SERVER_MANAGER", manager),
+            patch.object(server, "fork_codex_thread", new_callable=AsyncMock) as fork,
+        ):
+            with self.assertRaises(server.HTTPException) as caught:
+                await server.rewind_session("chat", rewind_request())
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(caught.exception.detail["code"], "session_busy")
+        fork.assert_not_awaited()
+        self.assertEqual(sess["codex_thread_id"], "thread-1")
+        self.assertEqual(server.events_path("chat").read_bytes(), original)
+
     async def test_codex_rewind_forks_at_previous_completed_turn_and_rebinds_same_chat(self) -> None:
         sess = self.chat(backend="codex", codex_token_usage={"total_tokens": 5})
         server.CODEX_THREAD_SESSION_INDEX["thread-1"] = "chat"
