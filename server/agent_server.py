@@ -34311,10 +34311,15 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
         # Resume the fold where the last one stopped, re-reading only what was appended.
         cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
         if cached is None or source is None or not transcript_offset_is_current(source, cached):
-            cached = {"states": OrderedDict(), "run_cwds": {}, "stores": {}, "latest_seq": 0, "offset": 0}
+            cached = {
+                "states": OrderedDict(), "run_cwds": {}, "resumes": {}, "stores": {}, "latest_seq": 0, "offset": 0,
+            }
         states: OrderedDict[str, dict[str, Any]] = cached["states"]
         # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
         run_cwds: dict[str, str] = cached["run_cwds"]
+        # How many calls have resumed each sub-agent, by its id. Kept apart from the states, which are dropped
+        # beyond their limit: a call's place among them is its run in the sub-agent's transcript.
+        resumes: dict[str, int] = cached["resumes"]
         latest_seq: int = cached["latest_seq"]
         offset: int = cached["offset"]
 
@@ -34348,19 +34353,33 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         # load-bearing: a run's log can hold a call's start more than once (the CLI repeats it
                         # after a reconnect, and each CLI start of a retried turn records it again). The call's
                         # state, which may have ended already, stays as it is.
-                        if tool.get("name") != "task" or f"{run_id}\x00{tool.get('id')}" in states:
+                        key = f"{run_id}\x00{tool.get('id')}"
+                        if tool.get("name") != "task" or key in states:
                             continue
                         tool_input = tool.get("input") if isinstance(tool.get("input"), dict) else {}
                         name = compact_subagent_text(tool_input.get("description")) or "Cursor subagent"
-                        states[f"{run_id}\x00{tool.get('id')}"] = {
+                        resume = str(tool_input.get("resume") or "")
+                        if resume:
+                            resumes[resume] = resumes.get(resume, 0) + 1
+                            # The CLI writes the step that a Stop cut off when the sub-agent is resumed, before
+                            # the resuming call's prompt (measured with 2026.11.22). The sub-agent's earlier
+                            # calls that were not read to their run's end are read again, see `ended` below.
+                            for earlier in states.values():
+                                if (resume in (earlier["agent_id"], earlier["resume"])
+                                        and earlier["run"] <= earlier["run_index"]):
+                                    earlier["transcript_read"], earlier["resumed_by"] = False, key
+                        states[key] = {
                             "call_id": str(tool.get("id") or ""), "run_id": run_id, "name": name, "kind": "agent",
                             "status": "running", "background": False, "end_note": "", "summary": "",
                             "started_at": str(event.get("ts") or ""), "updated_at": str(event.get("ts") or ""),
                             "seq": int(event.get("seq") or 0),
                             "log": [{"ts": str(event.get("ts") or ""), "text": f"Starting {name}"}],
                             "cwd": run_cwds[run_id],
-                            "resume": str(tool_input.get("resume") or ""),
-                            "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False, "prompt": "",
+                            "resume": resume,
+                            "agent_id": "", "transcript": None, "transcript_offset": 0, "transcript_read": False,
+                            # The call that started a sub-agent ran its first run, each call that resumed it the
+                            # next one. `run` is the run of the transcript rows read so far, -1 before any prompt.
+                            "run_index": resumes.get(resume, 0), "run": -1, "prompt": "", "resumed_by": "",
                         }
                         while len(states) > SUBAGENT_SNAPSHOT_STATE_LIMIT:
                             states.pop(next(
@@ -34409,7 +34428,7 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             run_cwds.pop(run_id, None)
                 CURSOR_SUBAGENT_FOLD_CACHE[session_id] = {
                     **transcript_fingerprint(source, offset), "offset": offset, "states": states,
-                    "run_cwds": run_cwds, "stores": cached["stores"], "latest_seq": latest_seq,
+                    "run_cwds": run_cwds, "resumes": resumes, "stores": cached["stores"], "latest_seq": latest_seq,
                 }
             CURSOR_SUBAGENT_FOLD_CACHE.move_to_end(session_id)
             while len(CURSOR_SUBAGENT_FOLD_CACHE) > CURSOR_SUBAGENT_FOLD_CACHE_MAX:
@@ -34424,8 +34443,10 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
             if state["transcript_read"]:
                 continue
             # A sub-agent that had ended before this read is read once more, for the rows written since the last
-            # one. A store that is not there yet, or a read that fails, is tried again at the next snapshot.
-            ended = state["status"] != "running"
+            # one. A store that is not there yet, or a read that fails, is tried again at the next snapshot. A call
+            # whose sub-agent a later call is resuming stays open while that call runs: until then the CLI may
+            # still write the step this call was cut off in.
+            ended = state["status"] != "running" and states.get(state["resumed_by"], state)["status"] != "running"
             if state["transcript"] is None:
                 if state["cwd"] not in stores:
                     stores[state["cwd"]] = cursor_history.subagent_transcripts(state["cwd"], cached["stores"])
@@ -34454,23 +34475,26 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             continue
                         if row.get("role") == "user":
                             # A resumed sub-agent keeps its id and its transcript, in which each `task` call's
-                            # run begins with the call's prompt. Within one run the CLI also writes rows without
-                            # a prompt and, after a row of context, the run's own prompt again (both seen with
-                            # 2026.11.22), so only a prompt that differs from the one before it begins another
-                            # call's run. The call that resumed the sub-agent shows the steps since the latest
-                            # such prompt; the call that started it shows those before the first.
+                            # run begins with a row that holds the call's prompt and its time. Within one run
+                            # the CLI also writes rows without a prompt and, after a row of context, the run's
+                            # own prompt row again, word for word (both seen with 2026.11.22). So a prompt row
+                            # that differs from the one before it, be it only in its time, begins the next
+                            # call's run. A call shows the rows of its own run and is read no further than that
+                            # run's end.
                             content = row["message"].get("content") if isinstance(row.get("message"), dict) else None
                             prompt = "".join(
                                 str(block.get("text") or "") for block in (content if isinstance(content, list) else [])
                                 if isinstance(block, dict)
-                            ).partition("<user_query>")[2].partition("</user_query>")[0].strip()
-                            if prompt and state["prompt"] and prompt != state["prompt"]:
-                                if not state["resume"]:
+                            )
+                            if "<user_query>" in prompt and prompt != state["prompt"]:
+                                state["prompt"], state["run"] = prompt, state["run"] + 1
+                                if state["run"] > state["run_index"]:
                                     ended = True
                                     break
-                                state["log"] = [{"ts": state["started_at"], "text": f"Starting {state['name']}"}]
-                                state["summary"] = ""
-                            state["prompt"] = prompt or state["prompt"]
+                            continue
+                        if 0 <= state["run"] < state["run_index"]:
+                            # A row of an earlier call's run. Rows before any prompt (a transcript in another
+                            # form) are every call's, as they were before runs were told apart.
                             continue
                         if row.get("type") == "turn_ended" and state["background"] and not state["resume"] and state["status"] == "running":
                             # A background sub-agent's `task` call returned when it started, so its end is read
