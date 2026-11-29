@@ -2091,6 +2091,32 @@ try {
       snippet: 'replay finished',
     }, generation), false, 'a turn_finished matched by its message must not open an unrelated answer')
     useAppStore.setState({ error: null })
+    // 2026-11-29: an older server stored each Cursor thought as commentary. Read as commentary, a running turn
+    // lays out only its last 20 updates, so the window must be read as the timeline reads it: by the chat's backend.
+    const olderServerThought = (index: number): Event => ({
+      id: `older-thought-${index}`, session_id: 'shared-session', seq: 700 + index, type: 'reasoning_summary', ts: timestamp,
+      run_id: 'older-cursor-run', phase: 'commentary', text: `**Thought ${index}**\n\nInvented thought.`,
+    })
+    activeClient.sessionPage = async (_sessionId, options) => ({
+      session: { ...liveSession, backend: 'cursor' },
+      events: Array.from({ length: 25 }, (_, index) => olderServerThought(index))
+        .filter(value => options?.after != null ? value.seq >= 702 : value.seq < 702),
+      queued_turns: [],
+      has_more: false,
+      before: 702,
+      next_before: null,
+      semantic_paging: true,
+      total: 920,
+      latest_seq: 920,
+    })
+    assert.equal(await useAppStore.getState().seekTimelineResult({
+      session_id: 'shared-session',
+      event_id: 'older-thought-2',
+      seq: 702,
+      role: 'assistant',
+      snippet: 'Thought 2',
+    }, generation), true, 'a hit on an early thought of a running older-server Cursor turn opens its trace')
+    useAppStore.getState().exitHistory()
     useAppStore.setState({ health: healthBeforeTimelineSeek })
 
     const canceledHistoryGate = deferred()

@@ -266,6 +266,7 @@ function projectionMatches(
 function sameScope(left: TimelineProjectionScope, right: TimelineProjectionScope): boolean {
   return (left.rootThreadId?.trim() || '') === (right.rootThreadId?.trim() || '')
     && (left.activeRunId?.trim() || '') === (right.activeRunId?.trim() || '')
+    && (left.backend ?? null) === (right.backend ?? null)
 }
 
 function eventsMatch(cached: TimelineProjection, events: Event[]): boolean {

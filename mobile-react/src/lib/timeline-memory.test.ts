@@ -20,6 +20,7 @@ import {
   sanitizeTimelineFile,
   snapshotMapWith,
 } from './timeline-memory'
+import { projectTimeline } from './timeline'
 
 const event = (seq: number, type = 'assistant_text', text = `event ${seq}`): Event => ({
   id: `event-${seq}`,
@@ -89,6 +90,42 @@ assert.equal(
   JSON.stringify(historicalTimelineEvents([samePageCommentary, samePageSuccessor]).map(value => value.id)),
   JSON.stringify([samePageCommentary.id, samePageSuccessor.id]),
   'history should resolve linked commentary when the successor is in the same page',
+)
+
+// A message delivered into a working turn ends the run's current part with no stop and no successor run. The
+// timeline keeps that part's commentary as text unless the part answered, so an older page must keep it too.
+const deliveredPart = (answered: boolean): Event[] => {
+  const run = (value: Event, patch: Partial<Event> = {}): Event => ({ ...value, run_id: 'run-delivered', ...patch })
+  return [
+    run(event(60, 'turn_started', 'Start')),
+    run(event(61, 'reasoning_summary', 'Private thinking')),
+    run(event(62, 'reasoning_summary', 'Interim text one'), { phase: 'commentary', backend: 'claude' }),
+    run(event(63, 'tool_finished', 'tool'), { tool: { name: 'shell' } }),
+    run(event(64, 'reasoning_summary', 'Interim text two'), { phase: 'commentary', backend: 'claude' }),
+    ...(answered ? [run(event(65, 'assistant_text', 'A first answer'))] : []),
+    run(event(66, 'turn_steered', ''), { native_steer: true, provider_user_authored: true, prompt: 'Delivered message' }),
+    run(event(67, 'reasoning_summary', 'Interim text after the message'), { phase: 'commentary', backend: 'claude' }),
+    run(event(68, 'turn_finished', ''), { result_text: 'The answer' }),
+  ]
+}
+const keptCommentary = (events: Event[]) => historicalTimelineEvents(events).filter(value => value.phase === 'commentary').map(value => value.seq)
+// 67 is the completed run's latest trace event, which every history page keeps as the trace's anchor.
+assert.equal(JSON.stringify(keptCommentary(deliveredPart(false))), JSON.stringify([62, 64, 67]),
+  'history keeps the commentary of a part that a delivered message ended before it answered')
+assert.equal(JSON.stringify(keptCommentary(deliveredPart(true))), JSON.stringify([67]),
+  'a part that answered before the delivered message folds its commentary like a completed turn')
+const deliveredPage = deliveredPart(false)
+assert.equal(
+  JSON.stringify(historicalTimelineEvents(deliveredPage.slice(0, 5), deliveredPage.slice(5)).filter(value => value.phase === 'commentary').map(value => value.seq)),
+  JSON.stringify([62, 64]),
+  'the delivered message can be in the newer events the page is joined to',
+)
+assert.equal(
+  JSON.stringify(projectTimeline(historicalTimelineEvents(deliveredPart(false)), [], 'claude')
+    .map(row => row.kind === 'message' ? `${row.role}:${row.events.map(value => value.seq).join()}` : row.kind)),
+  // The run's one trace anchor (67) is in the part after the message, so the earlier part has no trace card here.
+  JSON.stringify(['user:60', 'assistant:62,64', 'user:66', 'trace', 'assistant:68']),
+  'an older page lays the kept commentary out above the delivered message',
 )
 
 const completedTraceStart = event(50, 'turn_started', 'Completed prompt')

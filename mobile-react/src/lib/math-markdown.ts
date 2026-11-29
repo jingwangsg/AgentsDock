@@ -1,7 +1,11 @@
 import { matchMathAt, type MathDelimiter } from './math'
 
 const FORMULA_COUNT_KEY = '__agentsdockMathFormulaCount'
-export const MATH_MARKDOWN_FORMULA_LIMIT = 32
+// load-bearing: each rendered formula is an SVG subtree. Measured on the Android emulator
+// (2026-11-29): about 2 ms, 18 native views and 0.5 MB per formula, and a file preview mounts
+// its whole document at once. Answers with 50 to 150 formulas are common; 400 render in about
+// 1 s. Formulas past the limit stay TeX source.
+export const MATH_MARKDOWN_FORMULA_LIMIT = 400
 const MATH_DISPLAY_BLOCK_SOURCE_LIMIT = 4_100
 
 interface MarkdownTokenLike {
@@ -42,7 +46,18 @@ type MarkdownBlockRule = (
   silent: boolean,
 ) => boolean
 
+interface MarkdownCoreStateLike {
+  env: Record<string, unknown>
+  tokens: MarkdownTokenLike[]
+  Token: new (type: string, tag: string, nesting: number) => MarkdownTokenLike
+}
+
 interface MarkdownItLike {
+  core: {
+    ruler: {
+      push: (ruleName: string, rule: (state: MarkdownCoreStateLike) => void) => void
+    }
+  }
   block: {
     ruler: {
       before: (
@@ -68,6 +83,14 @@ export function installMathMarkdown<T extends MarkdownItLike>(markdown: T): T {
     alt: ['paragraph', 'reference', 'blockquote', 'list'],
   })
   markdown.inline.ruler.before('escape', 'agentsdock_math', mathMarkdownInlineRule)
+  // Without this notice the TeX source past the limit reads as a rendering failure.
+  markdown.core.ruler.push('agentsdock_math_limit', state => {
+    if (formulaCount(state.env) <= MATH_MARKDOWN_FORMULA_LIMIT) return
+    const token = new state.Token('math_limit', '', 0)
+    token.block = true
+    token.content = `Formulas after the first ${MATH_MARKDOWN_FORMULA_LIMIT} are shown as TeX source.`
+    state.tokens.push(token)
+  })
   return markdown
 }
 
@@ -94,7 +117,7 @@ export const mathMarkdownBlockRule: MarkdownBlockRule = (state, startLine, endLi
     token.markup = opening
     token.meta = { raw: match.raw, display: true }
     token.map = [startLine, line + 1]
-    if (count < MATH_MARKDOWN_FORMULA_LIMIT) setFormulaCount(state.env, count + 1)
+    setFormulaCount(state.env, count + 1)
     state.line = line + 1
     return true
   }
@@ -120,6 +143,7 @@ export const mathMarkdownInlineRule: MarkdownInlineRule = (state, silent) => {
   }
 
   const currentCount = formulaCount(state.env)
+  setFormulaCount(state.env, currentCount + 1)
   if (currentCount >= MATH_MARKDOWN_FORMULA_LIMIT) {
     state.pending += match.raw
     state.pos = match.end
@@ -134,7 +158,6 @@ export const mathMarkdownInlineRule: MarkdownInlineRule = (state, silent) => {
   token.content = match.content
   token.markup = openingDelimiter(match.delimiter)
   token.meta = { raw: match.raw, display: match.display }
-  setFormulaCount(state.env, currentCount + 1)
   state.pos = match.end
   return true
 }

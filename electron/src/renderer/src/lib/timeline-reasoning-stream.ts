@@ -81,7 +81,7 @@ export function overlayReasoningStream(
       const split = cutBefore ? `:after:message:${cutBefore.key}` : ''
       const row: ProgressItem = {
         kind: 'progress', id: `${owner.id}:activity${suffix}${split}`, key: `${prefix}${split}`, seq,
-        events: [event], sourceEvents: [event], active: !cutAfter, hasFinalResponse: false,
+        events: [event], sourceEvents: [event], active: !cutAfter, hasFinalResponse: false, backend: owner.backend,
         ...(cutAfter ? { continues: true } : {}), toolStartSequences: first?.toolStartSequences,
         startedAt: previousAnswer ? item.ts : owner.startedAt ?? item.ts,
         afterSeq: cutBefore?.seq ?? previousAnswer?.seq ?? owner.afterSeq, throughSeq: cutAfter?.seq ?? owner.throughSeq

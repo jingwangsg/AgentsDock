@@ -2371,7 +2371,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           semanticPaging,
           cachedAt: Date.now(),
         }
-        if (!currentWindow && !projectPresentableHistory(collected, filesFromEvents(collected))) {
+        if (!currentWindow && !projectPresentableHistory(collected, filesFromEvents(collected), reconciledSession.backend)) {
           return 0
         }
         set({
@@ -2464,7 +2464,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           .map(sanitizeTimelineEvent),
       )
       const files = mergeFiles([], filesFromEvents(events))
-      const projected = projectPresentableHistory(events, files)
+      // The same backend as the timeline that will show this window, or a hit that it shows is refused here.
+      const projected = projectPresentableHistory(events, files, (newer.session ?? older.session).backend)
       // Search returns the newest copy of a run's final answer, so a hit can be
       // its turn_finished. The timeline drops a turn_finished whose result_text
       // repeats an assistant_text (appendAssistant), so open that assistant_text.
