@@ -232,6 +232,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       agentStartSeqs.set(key, Math.min(agentStartSeqs.get(key) ?? event.seq, event.seq))
       taskKeys.set(taskAlias(backend, childId, runId), key)
       if (projectedToolId) toolKeys.set(toolAlias(backend, runId, projectedToolId), key)
+      else if (backend === 'cursor') toolKeys.set(toolAlias(backend, runId, childId), key)
       note(agent, event.ts, event.subagent_activity)
     }
 

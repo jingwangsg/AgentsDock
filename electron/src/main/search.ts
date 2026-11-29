@@ -30,7 +30,6 @@ export function searchableEventText(event: Event): string {
 
 export function isSearchableEvent(event: Event): boolean {
   if (event.imported === true && event.metadata_only === true) return false
-  if ((event as { imported_prompt_hidden?: boolean }).imported_prompt_hidden === true) return false
   return [
     'turn_started', 'assistant_text', 'turn_finished', 'reasoning_summary', 'error',
     'job_created', 'job_ran', 'job_started', 'job_deferred', 'job_finished', 'job_error',

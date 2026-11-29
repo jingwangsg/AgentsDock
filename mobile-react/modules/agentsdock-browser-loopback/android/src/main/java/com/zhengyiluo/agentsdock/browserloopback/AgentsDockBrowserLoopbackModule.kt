@@ -27,6 +27,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
   private val proxy = LoopbackSocksProxy(OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build())
   private val main = Handler(Looper.getMainLooper())
   private var activeTabId: String? = null
+  private var proxyOverrideInstalled = false
 
   override fun definition() = ModuleDefinition {
     Name(MODULE_NAME)
@@ -35,6 +36,12 @@ class AgentsDockBrowserLoopbackModule : Module() {
       if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) ||
         (!allHosts && !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE_REVERSE_BYPASS))
       ) {
+        synchronized(proxy) {
+          if (activeTabId == tabId) {
+            proxy.route = null
+            proxy.dropConnections()
+          }
+        }
         promise.resolve(false)
         return@AsyncFunction
       }
@@ -58,7 +65,17 @@ class AgentsDockBrowserLoopbackModule : Module() {
             rules.apply { LOOPBACK_RULES.forEach { addBypassRule(it) } }.setReverseBypassEnabled(true).build()
           }
         } catch (t: Throwable) {
-          if (activeTabId == null && proxy.route == null) proxy.stop()
+          if (activeTabId == tabId) {
+            proxy.route = null
+            if (proxyOverrideInstalled) {
+              proxy.dropConnections()
+            } else {
+              activeTabId = null
+              proxy.stop()
+            }
+          } else if (activeTabId == null && !proxyOverrideInstalled && proxy.route == null) {
+            proxy.stop()
+          }
           promise.reject("PROXY_OVERRIDE_FAILED", t.message ?: "Failed to configure WebView proxy override", t)
           return@AsyncFunction
         }
@@ -69,13 +86,26 @@ class AgentsDockBrowserLoopbackModule : Module() {
         }
         main.post {
           try {
-            ProxyController.getInstance().setProxyOverride(config, Runnable::run) { promise.resolve(true) }
+            ProxyController.getInstance().setProxyOverride(config, Runnable::run) {
+              synchronized(proxy) {
+                if (activeTabId == tabId) {
+                  proxyOverrideInstalled = true
+                }
+              }
+              promise.resolve(true)
+            }
           } catch (t: Throwable) {
             synchronized(proxy) {
               if (proxy.route === nextRoute && activeTabId == tabId) {
-                activeTabId = null
                 proxy.route = null
-                proxy.stop()
+                if (proxyOverrideInstalled) {
+                  // Keep activeTabId and the local listener alive fail-closed so releaseAsync/OnDestroy
+                  // still clears the previously installed process-wide ProxyController override.
+                  proxy.dropConnections()
+                } else {
+                  activeTabId = null
+                  proxy.stop()
+                }
               }
             }
             promise.reject("PROXY_OVERRIDE_FAILED", t.message ?: "Failed to set WebView proxy override", t)
@@ -104,6 +134,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
           return@AsyncFunction
         }
         activeTabId = null
+        proxyOverrideInstalled = false
         proxy.route = null
         proxy.stop()
         main.post {
@@ -118,8 +149,9 @@ class AgentsDockBrowserLoopbackModule : Module() {
 
     OnDestroy {
       val hadRoute = synchronized(proxy) {
-        val active = activeTabId != null || proxy.route != null
+        val active = activeTabId != null || proxy.route != null || proxyOverrideInstalled
         activeTabId = null
+        proxyOverrideInstalled = false
         proxy.route = null
         proxy.stop()
         active
