@@ -34642,6 +34642,7 @@ async def format_cursor_interrupted_subagents_note(
     session_id: str,
     in_turn_continue: bool = False,
     interrupted_by_send_now: bool = False,
+    expected_root_parent_id: str | None = None,
 ) -> str:
     """Format the `[AgentsDock interrupted sub-agents]` block with fresh store progress."""
     if not interrupted_subagents:
@@ -34653,7 +34654,11 @@ async def format_cursor_interrupted_subagents_note(
             for item in interrupted_subagents:
                 aid = str(item.get("agent_id") or "").strip()
                 if aid:
-                    loaded[aid] = cursor_history.subagent_progress_summary(aid, note_cwd)
+                    loaded[aid] = cursor_history.subagent_progress_summary(
+                        aid,
+                        note_cwd,
+                        expected_root_parent_id=expected_root_parent_id,
+                    )
             return loaded
 
         progress_by_agent = await asyncio.to_thread(_load_interrupted_progress)
@@ -35002,6 +35007,7 @@ def derive_cursor_interrupted_subagents(
         run_cwd,
         {},
         preferred_root_parent_id=run_provider_id,
+        allowed_root_parent_ids={run_provider_id} if run_provider_id else None,
     )
     if not stores:
         return [], run_provider_id, None, {}
@@ -35009,10 +35015,15 @@ def derive_cursor_interrupted_subagents(
     resolved_all: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
     for entry in target_calls.values():
         found = None
-        for lookup_key in (entry["resume"], entry["raw_resume"], entry["call_id"]):
-            if lookup_key and lookup_key in stores:
-                found = stores[lookup_key]
-                break
+        if entry["resume"] or entry["raw_resume"]:
+            for lookup_key in (entry["resume"], entry["raw_resume"]):
+                if lookup_key and lookup_key in stores:
+                    found = stores[lookup_key]
+                    break
+        elif entry["call_id"] and entry["call_id"] in stores:
+            candidate = stores[entry["call_id"]]
+            if str(candidate[0].get("tool_call_id") or "").strip() == entry["call_id"]:
+                found = candidate
         if found is not None:
             resolved_all.append((entry, found[0], found[1]))
 
@@ -35025,16 +35036,22 @@ def derive_cursor_interrupted_subagents(
 
     if not run_provider_id:
         # Unbound first-turn inference: forbidden on forks (allow_provider_inference=False) and on
-        # runs whose turn_started was outside the tail (unknown context_mode). Requires matching
-        # call_id, readable store createdAt at or after run start (60s skew margin), and
-        # find_session validation so an older or standalone conversation can never be misbound.
+        # runs whose turn_started was outside the tail (unknown context_mode). Requires a fresh
+        # (non-resume) task call whose store.tool_call_id matches entry["call_id"], readable store
+        # createdAt at or after run start (60s skew margin), and find_session validation so another
+        # chat's sub-agent referenced via Task.resume or an older/standalone conversation can never
+        # be misbound.
         if not allow_provider_inference or not target_info or target_info.get("context_mode") != "chat":
             return [], None, None, {}
         run_started_ms = target_info.get("started_ts_ms")
         if run_started_ms is None:
             return [], None, None, {}
         roots: set[str] = set()
-        for _, store, _ in resolved_cut_off:
+        for entry, store, _ in resolved_cut_off:
+            if entry["resume"] or entry["raw_resume"]:
+                continue
+            if not entry["call_id"] or str(store.get("tool_call_id") or "").strip() != entry["call_id"]:
+                continue
             root_parent = str(store.get("root_parent_id") or "").strip()
             if not root_parent:
                 continue
@@ -35102,9 +35119,21 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
             source = None
         # Resume the fold where the last one stopped, re-reading only what was appended.
         cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
-        if cached is None or source is None or not transcript_offset_is_current(source, cached):
+        if (
+            cached is None
+            or source is None
+            or not transcript_offset_is_current(source, cached)
+            or cached.get("preferred_root_parent_id") != preferred_root_parent_id
+        ):
             cached = {
-                "states": OrderedDict(), "run_cwds": {}, "resumes": {}, "stores": {}, "latest_seq": 0, "offset": 0,
+                "states": OrderedDict(),
+                "run_cwds": {},
+                "resumes": {},
+                "stores": {},
+                "owned_root_parent_ids": set(),
+                "preferred_root_parent_id": preferred_root_parent_id,
+                "latest_seq": 0,
+                "offset": 0,
             }
         states: OrderedDict[str, dict[str, Any]] = cached["states"]
         # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
@@ -35112,6 +35141,7 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
         # How many calls have resumed each sub-agent, by its id. Kept apart from the states, which are dropped
         # beyond their limit: a call's place among them is its run in the sub-agent's transcript.
         resumes: dict[str, int] = cached["resumes"]
+        owned_root_parent_ids: set[str] = cached["owned_root_parent_ids"]
         latest_seq: int = cached["latest_seq"]
         offset: int = cached["offset"]
 
@@ -35138,7 +35168,18 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                     event_type = str(event.get("type") or "")
                     run_id = str(event.get("run_id") or "")
 
-                    if event_type == "process_started" and event.get("backend") == BACKEND_CURSOR:
+                    if (
+                        event_type == "provider_session"
+                        and event.get("forked") is not True
+                        and not event.get("original_session_id")
+                        and event.get("backend") in (None, "", BACKEND_CURSOR)
+                    ):
+                        ev_provider_id = str(
+                            event.get("provider_session_id") or ""
+                        ).strip()
+                        if ev_provider_id:
+                            owned_root_parent_ids.add(ev_provider_id)
+                    elif event_type == "process_started" and event.get("backend") == BACKEND_CURSOR:
                         run_cwds[run_id] = str(event.get("cwd") or "")
                     elif event_type == "tool_started" and run_id in run_cwds:
                         tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
@@ -35222,13 +35263,19 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                             run_cwds.pop(run_id, None)
                 CURSOR_SUBAGENT_FOLD_CACHE[session_id] = {
                     **transcript_fingerprint(source, offset), "offset": offset, "states": states,
-                    "run_cwds": run_cwds, "resumes": resumes, "stores": cached["stores"], "latest_seq": latest_seq,
+                    "run_cwds": run_cwds, "resumes": resumes, "stores": cached["stores"],
+                    "owned_root_parent_ids": owned_root_parent_ids,
+                    "preferred_root_parent_id": preferred_root_parent_id,
+                    "latest_seq": latest_seq,
                 }
             CURSOR_SUBAGENT_FOLD_CACHE.move_to_end(session_id)
             while len(CURSOR_SUBAGENT_FOLD_CACHE) > CURSOR_SUBAGENT_FOLD_CACHE_MAX:
                 stale_session_id, _ = CURSOR_SUBAGENT_FOLD_CACHE.popitem(last=False)
                 CURSOR_SUBAGENT_FOLD_LOCKS.pop(stale_session_id, None)
 
+        allowed_root_parent_ids: set[str] | None = (
+            owned_root_parent_ids | ({preferred_root_parent_id} if preferred_root_parent_id else set())
+        ) or None
         retained = sorted(states.values(), key=lambda state: (state["status"] != "running", -int(state["seq"])))
         selected = retained[:limit]
         # The sub-agent stores of each working directory, listed at most once per snapshot.
@@ -35247,16 +35294,26 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
                         state["cwd"],
                         cached["stores"],
                         preferred_root_parent_id=preferred_root_parent_id,
+                        allowed_root_parent_ids=allowed_root_parent_ids,
                     )
                 # A call that resumes a sub-agent names it; any other call's sub-agent is found by the call.
-                found = (
-                    (
-                        stores[state["cwd"]].get(state["resume"])
-                        or (stores[state["cwd"]].get(state.get("raw_resume") or "") if state.get("raw_resume") else None)
-                    )
-                    if state["resume"]
-                    else stores[state["cwd"]].get(state["call_id"])
-                )
+                found = None
+                if state["resume"]:
+                    # An unbound registered chat has no prior Cursor conversation of its own and
+                    # must not read another chat's sub-agent transcript via Task.resume.
+                    if not (sess and allowed_root_parent_ids is None):
+                        found = (
+                            stores[state["cwd"]].get(state["resume"])
+                            or (
+                                stores[state["cwd"]].get(state.get("raw_resume") or "")
+                                if state.get("raw_resume")
+                                else None
+                            )
+                        )
+                else:
+                    candidate = stores[state["cwd"]].get(state["call_id"])
+                    if candidate is not None and str(candidate[0].get("tool_call_id") or "").strip() == state["call_id"]:
+                        found = candidate
                 if found is None:
                     continue
                 store, state["transcript"] = found
@@ -60381,9 +60438,10 @@ def claude_live_background_task_count(session_id: str) -> int:
 
     manager = CLAUDE_SDK_MANAGER
     counter = getattr(manager, "inflight_task_count", None)
-    if manager is None or not callable(counter):
+    if manager is None or not callable(counter) or inspect.iscoroutinefunction(counter):
         return 0
-    return counter(session_id)
+    value = counter(session_id)
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 async def close_claude_sdk_manager() -> None:
@@ -72596,8 +72654,10 @@ def _parse_oversized_cursor_line_metadata(head: bytes, tail: bytes) -> dict[str,
             "tool_name": None,
             "path": None,
             "session_id": None,
+            "result_outcome": None,
             "has_background_reason": False,
         }
+    decoder = json.JSONDecoder()
     tool_call_match = re.search(r'"tool_call"\s*:\s*\{', head_text)
     header_slice = head_text[: tool_call_match.start()] if tool_call_match is not None else head_text[:1024]
     event_type = _extract_json_string_field(header_slice, "type")
@@ -72605,28 +72665,167 @@ def _parse_oversized_cursor_line_metadata(head: bytes, tail: bytes) -> dict[str,
     call_id = _extract_json_string_field(header_slice, "call_id")
     tool_name: str | None = None
     path_value: str | None = None
+    result_obj: dict[str, Any] | None = None
+    result_outcome: str | None = None
+    result_head_slice = ""
+    tail_envelope: dict[str, Any] | None = None
     if tool_call_match is not None:
         tool_region = head_text[tool_call_match.end() : tool_call_match.end() + 4096]
         tool_key_match = re.search(r'"([A-Za-z][A-Za-z0-9_]*)ToolCall"\s*:\s*\{', tool_region)
         if tool_key_match is not None:
             tool_name = tool_key_match.group(1)
-            args_region = tool_region[tool_key_match.end() :]
-            args_match = re.search(r'"args"\s*:\s*\{', args_region)
-            if args_match is not None:
-                # Search only before large content fields so file content cannot spoof a path.
-                after_args = args_region[args_match.end() :]
-                payload_cut = re.search(
-                    r'"(?:streamContent|content|new_string|old_string|beforeFullFileContent|afterFullFileContent|diffString|result)"\s*:',
-                    after_args,
-                )
-                path_slice = after_args[: payload_cut.start()] if payload_cut is not None else after_args[:2048]
-                for path_key in ("path", "file_path", "target_file"):
-                    candidate = _extract_json_string_field(path_slice, path_key)
-                    if candidate:
-                        path_value = candidate
+            # Walk top-level fields of the *ToolCall body in head_text so small args are
+            # decoded cleanly without payload spoofing and we reach "result" directly.
+            pos = tool_call_match.end() + tool_key_match.end()
+            text_len = len(head_text)
+            while pos < text_len:
+                while pos < text_len and head_text[pos] in " \t\r\n,":
+                    pos += 1
+                if pos >= text_len or head_text[pos] == "}":
+                    break
+                try:
+                    field_key, pos = decoder.raw_decode(head_text, pos)
+                except json.JSONDecodeError:
+                    break
+                if not isinstance(field_key, str):
+                    break
+                while pos < text_len and head_text[pos] in " \t\r\n":
+                    pos += 1
+                if pos >= text_len or head_text[pos] != ":":
+                    break
+                pos += 1
+                while pos < text_len and head_text[pos] in " \t\r\n":
+                    pos += 1
+                if pos >= text_len:
+                    break
+                if field_key == "args":
+                    try:
+                        args_val, next_pos = decoder.raw_decode(head_text, pos)
+                    except json.JSONDecodeError:
+                        # Args exceeded head_bytes: search only before large content fields so
+                        # file content cannot spoof a path.
+                        after_args = head_text[pos + 1 :] if head_text[pos] == "{" else head_text[pos:]
+                        payload_cut = re.search(
+                            r'"(?:streamContent|content|new_string|old_string|beforeFullFileContent|afterFullFileContent|diffString|result)"\s*:',
+                            after_args,
+                        )
+                        path_slice = after_args[: payload_cut.start()] if payload_cut is not None else after_args[:2048]
+                        for path_key in ("path", "file_path", "target_file"):
+                            candidate = _extract_json_string_field(path_slice, path_key)
+                            if candidate:
+                                path_value = candidate
+                                break
                         break
-    session_id = _extract_json_string_field(tail_text, "session_id") or _extract_json_string_field(header_slice, "session_id")
-    has_background_reason = bool(re.search(r'"(?:backgroundReason|isBackground)"\s*:', tail_text))
+                    if isinstance(args_val, dict):
+                        for path_key in ("path", "file_path", "target_file"):
+                            candidate = args_val.get(path_key)
+                            if isinstance(candidate, str) and candidate:
+                                path_value = candidate
+                                break
+                    pos = next_pos
+                elif field_key == "result":
+                    result_head_slice = head_text[pos:]
+                    try:
+                        result_val, next_pos = decoder.raw_decode(head_text, pos)
+                    except json.JSONDecodeError:
+                        # Result itself exceeded head_bytes: decode its outer oneof outcome key.
+                        if head_text[pos] == "{":
+                            inner_pos = pos + 1
+                            while inner_pos < text_len and head_text[inner_pos] in " \t\r\n":
+                                inner_pos += 1
+                            try:
+                                first_key, _ = decoder.raw_decode(head_text, inner_pos)
+                                if isinstance(first_key, str) and first_key:
+                                    result_outcome = first_key
+                            except json.JSONDecodeError:
+                                pass
+                        break
+                    if isinstance(result_val, dict):
+                        result_obj = result_val
+                    pos = next_pos
+                else:
+                    try:
+                        _, pos = decoder.raw_decode(head_text, pos)
+                    except json.JSONDecodeError:
+                        break
+        # Fallback when args exceeded head_bytes and the small "result" sits at the end of tail_text.
+        if result_obj is None and result_outcome is None and subtype == "completed":
+            for match in reversed(list(re.finditer(r'"result"\s*:\s*\{', tail_text))):
+                try:
+                    parsed = json.loads('{"_tc":{"_call":{' + tail_text[match.start() :])
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                candidate_result = ((parsed.get("_tc") or {}).get("_call") or {}).get("result")
+                if isinstance(candidate_result, dict):
+                    result_obj = candidate_result
+                    tail_envelope = parsed
+                    break
+
+    outcome_payload: Any = None
+    if isinstance(result_obj, dict):
+        for rk, rv in result_obj.items():
+            if isinstance(rv, dict):
+                result_outcome = rk
+                outcome_payload = rv
+                break
+        if result_outcome is None and result_obj:
+            first_rk = next(iter(result_obj))
+            result_outcome = first_rk
+            outcome_payload = result_obj[first_rk]
+
+    has_background_reason = False
+    if isinstance(result_obj, dict):
+        if isinstance(outcome_payload, dict):
+            bg_reason = outcome_payload.get("backgroundReason")
+            has_background_reason = bool(
+                outcome_payload.get("isBackground") is True
+                or (isinstance(bg_reason, str) and bool(bg_reason) and not bg_reason.endswith("_UNSPECIFIED"))
+            )
+    else:
+        for slice_text in (result_head_slice, tail_text):
+            if not slice_text:
+                continue
+            for match in re.finditer(r'"(isBackground|backgroundReason)"\s*:', slice_text):
+                bs_count = 0
+                idx = match.start() - 1
+                while idx >= 0 and slice_text[idx] == "\\":
+                    bs_count += 1
+                    idx -= 1
+                if bs_count % 2 == 1:
+                    continue
+                val_pos = match.end()
+                while val_pos < len(slice_text) and slice_text[val_pos] in " \t\r\n":
+                    val_pos += 1
+                if match.group(1) == "isBackground":
+                    if slice_text.startswith("true", val_pos) and (
+                        val_pos + 4 >= len(slice_text)
+                        or not (slice_text[val_pos + 4].isalnum() or slice_text[val_pos + 4] == "_")
+                    ):
+                        has_background_reason = True
+                        break
+                else:
+                    try:
+                        bg_val, _ = decoder.raw_decode(slice_text, val_pos)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(bg_val, str) and bg_val and not bg_val.endswith("_UNSPECIFIED"):
+                        has_background_reason = True
+                        break
+            if has_background_reason:
+                break
+
+    tail_session_id = (
+        tail_envelope.get("session_id")
+        if isinstance(tail_envelope, dict) and isinstance(tail_envelope.get("session_id"), str)
+        else None
+    )
+    session_id = (
+        tail_session_id
+        or _extract_json_string_field(tail_text, "session_id")
+        or _extract_json_string_field(header_slice, "session_id")
+    )
     return {
         "is_json": True,
         "event_type": event_type,
@@ -72635,6 +72834,7 @@ def _parse_oversized_cursor_line_metadata(head: bytes, tail: bytes) -> dict[str,
         "tool_name": tool_name,
         "path": path_value,
         "session_id": session_id,
+        "result_outcome": result_outcome,
         "has_background_reason": has_background_reason,
     }
 
@@ -72661,6 +72861,7 @@ async def build_cursor_stream_ceiling_continue_prompt(
     interrupted_background_commands: int,
     cwd: str,
     session_id: str,
+    expected_root_parent_id: str | None = None,
 ) -> str:
     """Compose the truthful in-turn continue prompt sent to the next Cursor CLI start after a stream ceiling."""
     safe_detail = _sanitize_interrupted_subagent_note_text(stream_ceiling_detail, max_len=360) or "stream ceiling"
@@ -72708,6 +72909,7 @@ async def build_cursor_stream_ceiling_continue_prompt(
             cwd,
             session_id=session_id,
             in_turn_continue=True,
+            expected_root_parent_id=expected_root_parent_id,
         )
         if subagent_note:
             sections.append(subagent_note)
@@ -72730,6 +72932,8 @@ async def _run_cursor_process_impl(
 ) -> None:
     from cursor_agent_client import (
         CURSOR_ANSI_ESCAPE_RE,
+        CURSOR_TOOL_CONFIRMATION_OUTCOMES,
+        CURSOR_TOOL_SUCCESS_OUTCOMES,
         CursorEventParseError,
         build_cursor_cmd,
         canonical_cursor_session_id,
@@ -73301,9 +73505,51 @@ async def _run_cursor_process_impl(
                         if existing_tool is not None
                         else oversized_tool_name
                     )
-                    # Skip oversized non-task/non-background tool_call/completed lines in place so the
-                    # live CLI process continues cleanly (e.g. editToolCall/completed on a >7.4 MiB file
-                    # that embeds both beforeFullFileContent and afterFullFileContent).
+                    oversized_result_outcome = oversized_meta.get("result_outcome")
+                    # Oversized confirmation request must fail closed just like normal-sized
+                    # needsConfirmation (never omitted as finished and never auto-continued,
+                    # even when truncated by remaining_stream_bytes or EOF without a newline).
+                    if (
+                        provider_started
+                        and oversized_meta.get("is_json")
+                        and oversized_meta.get("event_type") == "tool_call"
+                        and oversized_meta.get("subtype") == "completed"
+                        and oversized_call_id
+                        and oversized_result_outcome in CURSOR_TOOL_CONFIRMATION_OUTCOMES
+                    ):
+                        if oversized_call_id not in finished_tool_ids:
+                            finished_tool_ids.add(oversized_call_id)
+                            tool = existing_tool
+                            raw_path = oversized_meta.get("path") or _cursor_tool_target_path(tool)
+                            if tool is None:
+                                tool_input = {"path": raw_path[:512]} if isinstance(raw_path, str) and raw_path else {}
+                                tool = {
+                                    "id": oversized_call_id,
+                                    "name": (resolved_tool_name or "Tool")[:240],
+                                    "input": tool_input,
+                                }
+                                changed_paths.update(tool_changed_paths(tool))
+                            await append_event(session_id, "tool_finished", {
+                                "run_id": run_id,
+                                "tool_id": oversized_call_id,
+                                "tool": tool,
+                                "output": "Cursor requires confirmation before this action can continue.",
+                                "exit_code": 1,
+                            })
+                            tool_calls.pop(oversized_call_id, None)
+                        stream_ceiling_kind = None
+                        stream_ceiling_detail = None
+                        stream_error = (
+                            "Cursor requested confirmation for a tool action, "
+                            "which is not supported by the headless backend."
+                        )
+                        await terminate_process_tree(proc)
+                        break
+                    # Skip oversized non-task/non-background successful tool_call/completed lines
+                    # in place so the live CLI process continues cleanly (e.g. editToolCall/completed
+                    # on a >7.4 MiB file or a >16 MiB shellToolCall/completed stdout). Non-success
+                    # outcomes (stillRunning, permissionDenied, rejected, failure, unknown) fall
+                    # through as unskippable so they are never misclassified as finished/omitted.
                     if (
                         line_has_newline
                         and provider_started
@@ -73311,6 +73557,7 @@ async def _run_cursor_process_impl(
                         and oversized_meta.get("event_type") == "tool_call"
                         and oversized_meta.get("subtype") == "completed"
                         and oversized_call_id
+                        and oversized_result_outcome in CURSOR_TOOL_SUCCESS_OUTCOMES
                         and resolved_tool_name not in {"", "task", "await", "createGoal", "updateGoal"}
                         and not oversized_meta.get("has_background_reason")
                     ):
@@ -73843,12 +74090,13 @@ async def _run_cursor_process_impl(
             ] + [(task_id, tool, str(tool.get("id") or "")) for task_id, tool in active_background_subagents]
 
             def _collect_interrupted_subagents() -> tuple[list[dict[str, Any]], set[str]]:
-                if not cut_off:
+                if not cut_off or not provider_id:
                     return [], set()
                 found_stores = cursor_history.subagent_transcripts(
                     cwd,
                     {},
                     preferred_root_parent_id=provider_id,
+                    allowed_root_parent_ids={provider_id},
                 )
                 collected: OrderedDict[str, dict[str, Any]] = OrderedDict()
                 matched_call_ids: set[str] = set()
@@ -74074,6 +74322,7 @@ async def _run_cursor_process_impl(
                         interrupted_background_commands=interrupted_bg_commands,
                         cwd=cwd,
                         session_id=session_id,
+                        expected_root_parent_id=provider_id or None,
                     )
                 elif response_cutoff:
                     next_retry_prompt = (
@@ -80764,6 +81013,7 @@ async def _start_turn_locked(
                 session_id=session_id,
                 in_turn_continue=False,
                 interrupted_by_send_now=interrupted_by_send_now,
+                expected_root_parent_id=str(sess.get("cursor_session_id") or "").strip() or None,
             )
         provider_runtime_env = await provider_authority_runtime_env(
             run_id,
@@ -106666,6 +106916,10 @@ async def stop_turn(
                         BACKEND_CURSOR,
                         BACKEND_OPENCODE,
                     }
+                    and not (
+                        str(session.get("backend") or "") == BACKEND_CLAUDE
+                        and claude_live_background_task_count(session_id) > 0
+                    )
                 ):
                     backend = str(session.get("backend") or "")
                     run_id = str(current_turn.get("run_id") or "") or None
@@ -107052,6 +107306,10 @@ async def stop_turn(
                 hard_terminalize_on_timeout
                 and active.get("transport")
                 in HARD_TERMINALIZABLE_TURN_TRANSPORTS
+                and not (
+                    active.get("transport") == CLAUDE_TRANSPORT_AGENT_SDK
+                    and claude_live_background_task_count(session_id) > 0
+                )
             ):
                 return await hard_terminalize_active_stop(
                     native_interrupt=native_interrupt,
@@ -107194,6 +107452,10 @@ async def stop_turn(
     if (
         hard_terminalize_on_timeout
         and active.get("transport") in HARD_TERMINALIZABLE_TURN_TRANSPORTS
+        and not (
+            active.get("transport") == CLAUDE_TRANSPORT_AGENT_SDK
+            and claude_live_background_task_count(session_id) > 0
+        )
     ):
         return await hard_terminalize_active_stop(
             native_interrupt=native_interrupt,

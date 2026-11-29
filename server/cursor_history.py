@@ -169,6 +169,7 @@ def subagent_transcripts(
     seen: dict[str, dict],
     *,
     preferred_root_parent_id: str | None = None,
+    allowed_root_parent_ids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, tuple[dict, Path]]:
     """The sub-agents of the sessions in ``cwd`` (verified with 2026.11.22): each one's store metadata and
     transcript, under the id of the `task` tool call that started it and under its own id (a `task` call that
@@ -179,6 +180,8 @@ def subagent_transcripts(
     calls: its metadata is written once, and a caller that polls then opens only the stores created since its
     last call. When ``preferred_root_parent_id`` is given and multiple stores share a ``tool_call_id`` (after
     a rewind copied a sub-agent store for a forked conversation), the store belonging to that parent wins.
+    When ``allowed_root_parent_ids`` is given, only stores whose ``root_parent_id`` belongs to that set are
+    returned (``seen`` still caches every store's metadata so polling does not re-open foreign stores).
     """
     # The CLI files a working directory under its path with symbolic links resolved (measured with 2026.11.22:
     # a chat in /tmp/... on macOS has its stores and transcripts under /private/tmp/...).
@@ -206,6 +209,11 @@ def subagent_transcripts(
             )
             seen[key] = {**metadata, "transcript": transcript if transcript is not None and safe_path(transcript, data) else None}
         metadata = seen[key]
+        if (
+            allowed_root_parent_ids is not None
+            and metadata.get("root_parent_id") not in allowed_root_parent_ids
+        ):
+            continue
         if metadata["transcript"] is not None:
             found[name] = (metadata, metadata["transcript"])
             # A store of a CLI whose metadata names no call is still found by its id.
@@ -359,8 +367,11 @@ def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> b
     ``"the request was cancelled"``, or ``"rebase was interrupted"``) or plain-text ``"Exit code: -1"``
     in stdout so real tool failures and ordinary tool output are never misclassified as interrupted.
     """
-    provider_opts = msg.get("providerOptions")
+    provider_opts = msg.get("providerOptions") if isinstance(msg, dict) else None
     cursor_opts = provider_opts.get("cursor") if isinstance(provider_opts, dict) else None
+    if not isinstance(cursor_opts, dict):
+        block_opts = block.get("providerOptions")
+        cursor_opts = block_opts.get("cursor") if isinstance(block_opts, dict) else None
     high_level = cursor_opts.get("highLevelToolCallResult") if isinstance(cursor_opts, dict) else None
     is_error = bool(
         block.get("isError") is True
@@ -390,6 +401,29 @@ def _is_interrupted_tool_result(msg: dict[str, Any], block: dict[str, Any]) -> b
                 if isinstance(entry, dict) and isinstance(entry.get("text"), str):
                     texts.append(entry["text"])
     return any(text.strip().lower() == _CURSOR_SYNTHETIC_INTERRUPTED_SHELL_ERROR for text in texts)
+
+
+def _extract_user_query_text(content: Any) -> str | None:
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
+    else:
+        return None
+    return text if "<user_query>" in text else None
+
+
+_USER_QUERY_WRAPPER_RE = re.compile(
+    r"^\s*(?:<timestamp>[^<>\r\n]{1,128}</timestamp>\s*)?<user_query>(.*?)</user_query>\s*$",
+    re.DOTALL,
+)
+
+
+def _normalize_user_query(prompt: str) -> str:
+    match = _USER_QUERY_WRAPPER_RE.match(prompt)
+    if match:
+        return match.group(1).strip()
+    return prompt.strip()
 
 
 def _steps_from_root_blob(
@@ -435,11 +469,9 @@ def _steps_from_root_blob(
     for msg in messages:
         role = msg.get("role")
         content = msg.get("content")
-        if not isinstance(content, list):
-            continue
         if role == "user":
-            text = "".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
-            if "<user_query>" in text:
+            text = _extract_user_query_text(content)
+            if text is not None:
                 if text != last_prompt:
                     last_prompt = text
                     run_index += 1
@@ -449,6 +481,8 @@ def _steps_from_root_blob(
                     elif run_index > target_run_index:
                         break
                 continue
+        if not isinstance(content, list):
+            continue
         if target_run_index is not None and 0 <= run_index < target_run_index:
             continue
         if role == "assistant":
@@ -494,11 +528,8 @@ def _transcript_user_query_prompt(row: dict[str, Any]) -> str | None:
     if row.get("role") != "user":
         return None
     message = row.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, list):
-        return None
-    prompt = "".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
-    return prompt if "<user_query>" in prompt else None
+    content = message.get("content") if isinstance(message, dict) else row.get("content")
+    return _extract_user_query_text(content)
 
 
 def _completed_steps_from_transcript(
@@ -508,6 +539,7 @@ def _completed_steps_from_transcript(
     *,
     target_run_index: int | None = None,
     interrupted_steps: list[str] | None = None,
+    interrupted_out: list[str] | None = None,
 ) -> list[str]:
     if not safe_path(transcript, data_dir):
         return []
@@ -519,7 +551,7 @@ def _completed_steps_from_transcript(
     run_index = -1
     saw_tool_results = False
     run_entries: list[tuple[str, str]] = []
-    completed_ids: set[str] = set()
+    call_outcomes: dict[str, str] = {}
     try:
         descriptor = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
@@ -552,7 +584,7 @@ def _completed_steps_from_transcript(
                             total_steps = 0
                             saw_tool_results = False
                             run_entries = []
-                            completed_ids = set()
+                            call_outcomes = {}
                         elif run_index > target_run_index:
                             break
                     continue
@@ -560,26 +592,34 @@ def _completed_steps_from_transcript(
                     continue
                 role = row.get("role")
                 message = row.get("message")
-                content = message.get("content") if isinstance(message, dict) else None
+                content = message.get("content") if isinstance(message, dict) else row.get("content")
                 if not isinstance(content, list):
                     continue
                 if role in {"user", "tool"}:
+                    msg_dict = message if isinstance(message, dict) else {}
                     for block in content:
                         if isinstance(block, dict) and block.get("type") in {"tool_result", "tool-result"}:
                             saw_tool_results = True
                             tid = str(block.get("tool_use_id") or block.get("toolCallId") or "").strip()
                             if tid:
-                                completed_ids.add(tid)
+                                is_interrupted = (
+                                    _is_interrupted_tool_result(msg_dict, block)
+                                    or _is_interrupted_tool_result(row, block)
+                                )
+                                call_outcomes[tid] = "interrupted" if is_interrupted else "completed"
                     continue
                 if role != "assistant":
                     continue
                 for block in content:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        step = _format_subagent_step(block.get("name"), block.get("input"), cwd)
+                    if isinstance(block, dict) and block.get("type") in {"tool_use", "tool-call"}:
+                        step = _format_subagent_step(
+                            block.get("name") or block.get("toolName"),
+                            block.get("input") if "input" in block else block.get("args"),
+                            cwd,
+                        )
                         tid = str(block.get("id") or block.get("toolCallId") or "").strip()
                         if step:
-                            if tid:
-                                run_entries.append((tid, step))
+                            run_entries.append((tid, step))
                             if step != last_step:
                                 if first_step is None:
                                     first_step = step
@@ -589,7 +629,13 @@ def _completed_steps_from_transcript(
     except OSError:
         return []
     if saw_tool_results and run_entries:
-        verified = [step for tid, step in run_entries if tid in completed_ids]
+        completed_ids = {cid for cid, outcome in call_outcomes.items() if outcome == "completed"}
+        verified: list[str] = []
+        for tid, step in run_entries:
+            if tid and tid in completed_ids:
+                verified.append(step)
+            elif interrupted_out is not None and step not in interrupted_out:
+                interrupted_out.append(step)
         return _bound_completed_steps(verified)
     recent_list = list(recent_steps)
     # In fallback mode (no store.db message blobs), a cut-off step flushed to .jsonl on resume
@@ -614,17 +660,23 @@ def subagent_progress_summary(
     *,
     transcript: Path | None = None,
     target_run_index: int | None = None,
+    expected_root_parent_id: str | None = None,
 ) -> dict[str, Any]:
     """Summarize completed and in-flight tool steps of a stopped sub-agent (verified with 2026.11.22).
 
     When ``store.db`` contains readable message blobs under ``latestRootBlobId``, completed steps
     are verified directly against matching ``tool-result`` blobs so an interrupted tool call (even
     one later flushed to ``.jsonl`` on resume before rewind) is never reported as completed. Falls
-    back to the plaintext JSONL transcript when message blobs are unavailable. Never raises.
+    back to the plaintext JSONL transcript when message blobs are unavailable. When
+    ``expected_root_parent_id`` is given, refuses to read any store or transcript that does not
+    belong to that parent conversation. Never raises.
     """
     empty: dict[str, Any] = {"completed_steps": [], "interrupted_steps": []}
     try:
         if not isinstance(subagent_id, str) or not IDENTIFIER.fullmatch(subagent_id):
+            return empty
+        expected_parent = str(expected_root_parent_id or "").strip() or None
+        if expected_parent is not None and not IDENTIFIER.fullmatch(expected_parent):
             return empty
         real_cwd = os.path.realpath(cwd)
         root = config_root(real_cwd)
@@ -635,6 +687,7 @@ def subagent_progress_summary(
         completed_steps: list[str] = []
         interrupted_steps: list[str] = []
         resolved_transcript = transcript
+        verified_parent = expected_parent is None
         if safe_path(database, root) and database.is_file():
             try:
                 connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
@@ -647,9 +700,13 @@ def subagent_progress_summary(
                     if meta_row and len(meta_row[0]) <= 32768:
                         metadata = json.loads(bytes.fromhex(meta_row[0]))
                         if isinstance(metadata, dict):
+                            sub_info = metadata.get("subagentInfo")
+                            parent = sub_info.get("rootParentAgentId") if isinstance(sub_info, dict) else None
+                            if expected_parent is not None:
+                                if parent != expected_parent:
+                                    return empty
+                                verified_parent = True
                             if resolved_transcript is None:
-                                sub_info = metadata.get("subagentInfo")
-                                parent = sub_info.get("rootParentAgentId") if isinstance(sub_info, dict) else None
                                 if isinstance(parent, str) and IDENTIFIER.fullmatch(parent):
                                     candidate = (
                                         data_dir / "projects" / project_slug(real_cwd)
@@ -674,7 +731,23 @@ def subagent_progress_summary(
                     connection.close()
             except (OSError, ValueError, RecursionError, sqlite3.Error):
                 pass
+        if expected_parent is not None:
+            expected_tx = (
+                data_dir / "projects" / project_slug(real_cwd)
+                / "agent-transcripts" / expected_parent / "subagents" / f"{subagent_id}.jsonl"
+            )
+            if resolved_transcript is not None:
+                if not safe_path(resolved_transcript, data_dir) or resolved_transcript.resolve() != expected_tx.resolve():
+                    return empty
+            elif not verified_parent:
+                if safe_path(expected_tx, data_dir) and expected_tx.is_file():
+                    resolved_transcript = expected_tx
+                else:
+                    return empty
+        elif not verified_parent:
+            return empty
         if not has_blob_steps:
+            jsonl_interrupted: list[str] = []
             completed_steps = (
                 _completed_steps_from_transcript(
                     resolved_transcript,
@@ -682,9 +755,14 @@ def subagent_progress_summary(
                     real_cwd,
                     target_run_index=target_run_index,
                     interrupted_steps=interrupted_steps,
+                    interrupted_out=jsonl_interrupted,
                 )
                 if resolved_transcript is not None else []
             )
+            for step in jsonl_interrupted:
+                if step not in interrupted_steps:
+                    interrupted_steps.append(step)
+            interrupted_steps = interrupted_steps[:4]
         return {"completed_steps": completed_steps, "interrupted_steps": interrupted_steps}
     except Exception:
         return empty
@@ -833,6 +911,34 @@ def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | N
     return session_paths(copy, sidecar, cwd)
 
 
+def _root_blob_user_query_runs(
+    connection: sqlite3.Connection,
+    root_data: bytes,
+) -> list[tuple[int, str]] | None:
+    """Return ``[(offset, raw_prompt_text), ...]`` for distinct ``<user_query>`` runs in a root blob.
+
+    Returns ``None`` if a referenced message blob is missing or unreadable.
+    """
+    entries_end = ROOT_ENTRIES.match(root_data).end()
+    runs: list[tuple[int, str]] = []
+    last_prompt: str | None = None
+    for offset in range(0, entries_end, 34):
+        msg_row = connection.execute(
+            "SELECT data FROM blobs WHERE id = ?",
+            (root_data[offset + 2:offset + 34].hex(),),
+        ).fetchone()
+        if not msg_row or not isinstance(msg_row[0], (bytes, bytearray, str)):
+            return None
+        message = json.loads(msg_row[0])
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        text = _extract_user_query_text(message.get("content"))
+        if text is not None and text != last_prompt:
+            last_prompt = text
+            runs.append((offset, text))
+    return runs
+
+
 def subagent_rewind_root_blob_id(
     subagent_id: str,
     cwd: str,
@@ -882,25 +988,10 @@ def subagent_rewind_root_blob_id(
                 size = ROOT_ENTRIES.match(data).end()
                 if size <= latest_entries_end and data[:size] == latest[:size]:
                     before.setdefault(size, []).append(blob_id)
-            run_offsets: list[int] = []
-            last_prompt: str | None = None
-            for offset in range(0, latest_entries_end, 34):
-                msg_row = connection.execute(
-                    "SELECT data FROM blobs WHERE id = ?",
-                    (latest[offset + 2:offset + 34].hex(),),
-                ).fetchone()
-                if not msg_row:
-                    return True, None
-                message = json.loads(msg_row[0])
-                if not isinstance(message, dict) or message.get("role") != "user":
-                    continue
-                content = message.get("content")
-                if not isinstance(content, list):
-                    continue
-                text = "".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
-                if "<user_query>" in text and text != last_prompt:
-                    last_prompt = text
-                    run_offsets.append(offset)
+            runs = _root_blob_user_query_runs(connection, latest)
+            if runs is None:
+                return True, None
+            run_offsets = [offset for offset, _ in runs]
         finally:
             connection.close()
     except (OSError, ValueError, RecursionError, sqlite3.Error):
@@ -924,12 +1015,22 @@ def subagent_rewind_root_blob_id(
     return True, None
 
 
-def _copy_transcript_prefix(source: Path, destination: Path, *, max_runs: int | None) -> None:
+def _copy_transcript_prefix(
+    source: Path,
+    destination: Path,
+    *,
+    max_runs: int | None,
+    expected_kept_prompts: list[str] | None = None,
+    expected_cut_prompt: str | None = None,
+) -> None:
     if max_runs is None:
         shutil.copyfile(source, destination)
         return
+    if max_runs < 1:
+        raise ValueError("Cursor sub-agent transcript rewind boundary unavailable")
     run_index = -1
     last_prompt: str | None = None
+    truncated = False
     with source.open("rb") as src, destination.open("wb") as dst:
         for raw_line in src:
             if raw_line.strip():
@@ -942,9 +1043,20 @@ def _copy_transcript_prefix(source: Path, destination: Path, *, max_runs: int | 
                     if prompt is not None and prompt != last_prompt:
                         last_prompt = prompt
                         run_index += 1
+                        normalized_prompt = _normalize_user_query(prompt)
                         if run_index >= max_runs:
+                            if expected_cut_prompt is not None and normalized_prompt != expected_cut_prompt:
+                                raise ValueError("Cursor sub-agent transcript rewind boundary mismatch")
+                            truncated = True
                             break
+                        if expected_kept_prompts is not None and (
+                            run_index >= len(expected_kept_prompts)
+                            or normalized_prompt != expected_kept_prompts[run_index]
+                        ):
+                            raise ValueError("Cursor sub-agent transcript rewind boundary mismatch")
             dst.write(raw_line)
+    if not truncated:
+        raise ValueError("Cursor sub-agent transcript rewind boundary unavailable")
 
 
 def copy_subagent_session(
@@ -1004,6 +1116,23 @@ def copy_subagent_session(
             if not isinstance(metadata, dict) or not isinstance(metadata.get("subagentInfo"), dict):
                 raise ValueError("Cursor sub-agent metadata")
             old_root_parent_id = metadata["subagentInfo"].get("rootParentAgentId")
+            expected_kept_prompts: list[str] | None = None
+            expected_cut_prompt: str | None = None
+            if max_transcript_runs is not None:
+                if max_transcript_runs < 1:
+                    raise ValueError("Cursor sub-agent rewind run boundary unavailable")
+                old_latest_id = metadata.get("latestRootBlobId")
+                if not isinstance(old_latest_id, str) or not old_latest_id:
+                    raise ValueError("Cursor sub-agent rewind run boundary unavailable")
+                old_latest_row = target.execute("SELECT data FROM blobs WHERE id = ?", (old_latest_id,)).fetchone()
+                if not old_latest_row or not isinstance(old_latest_row[0], (bytes, bytearray)):
+                    raise ValueError("Cursor sub-agent rewind run boundary unavailable")
+                old_runs = _root_blob_user_query_runs(target, bytes(old_latest_row[0]))
+                if old_runs is None or len(old_runs) <= max_transcript_runs:
+                    raise ValueError("Cursor sub-agent rewind run boundary unavailable")
+                normalized_runs = [_normalize_user_query(text) for _, text in old_runs]
+                expected_kept_prompts = normalized_runs[:max_transcript_runs]
+                expected_cut_prompt = normalized_runs[max_transcript_runs]
             metadata["agentId"] = copy_subagent_id
             metadata["subagentInfo"]["parentAgentId"] = parent_copy_id
             metadata["subagentInfo"]["rootParentAgentId"] = parent_copy_id
@@ -1025,7 +1154,13 @@ def copy_subagent_session(
             )
             if safe_path(old_transcript, data) and old_transcript.is_file():
                 subagents_dir.mkdir(parents=True, exist_ok=True)
-                _copy_transcript_prefix(old_transcript, copy_transcript, max_runs=max_transcript_runs)
+                _copy_transcript_prefix(
+                    old_transcript,
+                    copy_transcript,
+                    max_runs=max_transcript_runs,
+                    expected_kept_prompts=expected_kept_prompts,
+                    expected_cut_prompt=expected_cut_prompt,
+                )
     except BaseException:
         shutil.rmtree(copy, ignore_errors=True)
         with suppress(OSError):

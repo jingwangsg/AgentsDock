@@ -3455,6 +3455,43 @@ print({last!r}, flush=True)
         self.assertEqual([e["agent_id"] for e in entries], ["agent-stale"])
         self.assertEqual(source_rid, "run-new")
 
+    async def test_unbound_first_turn_task_resume_foreign_subagent_does_not_bind_foreign_parent(self) -> None:
+        script = self._retried_cli({"events": [_result_event("Fresh chat A.")], "root": "root-a"})
+        # Chat B already owns cursor-sess-b and created recent subagent agent-b in the same cwd.
+        bucket = self._create_valid_parent_store("cursor-sess-b")
+        self._sub_agent_stores({"agent-b": "call-b"}, conversation="cursor-sess-b")
+        with sqlite3.connect(bucket / "agent-b" / "store.db") as db:
+            meta = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+            meta["createdAt"] = int(time.time() * 1000)
+            db.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(meta).encode().hex(),))
+
+        # Unbound Chat A invokes Task(resume="agent-b") on its first turn and is stopped.
+        now_iso = agent_server.now_iso()
+        events = [
+            {"seq": 1, "ts": now_iso, "type": "turn_started", "run_id": "run-a-1", "backend": "cursor", "prompt": "Start A"},
+            {"seq": 2, "ts": now_iso, "type": "process_started", "run_id": "run-a-1", "backend": "cursor", "cwd": self.cwd},
+            {"seq": 3, "ts": now_iso, "type": "tool_started", "run_id": "run-a-1", "backend": "cursor",
+             "tool": {"id": "call-a-1", "name": "task", "input": {"description": "Cross resume", "resume": "agent-b"}}},
+            {"seq": 4, "ts": now_iso, "type": "turn_stopped", "run_id": "run-a-1", "backend": "cursor"},
+        ]
+        entries, inferred, source_rid, _ = agent_server.derive_cursor_interrupted_subagents(
+            events, fallback_cwd=self.cwd, provider_id=None,
+        )
+        self.assertEqual((entries, inferred, source_rid), ([], None, None))
+
+        # End-to-end _start_turn_locked on Chat A must leave Chat A unbound and never pass --resume cursor-sess-b.
+        self.session.pop("cursor_session_id", None)
+        self.session.pop("cursor_interrupted_subagents", None)
+        events_file = agent_server.events_path(self.session_id)
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        events_file.write_text("".join(json.dumps(ev) + "\n" for ev in events), encoding="utf-8")
+        await self._send(script, "Next turn on A")
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 1)
+        self.assertNotIn("--resume", starts[0]["argv"])
+        self.assertNotIn("agent-b", starts[0]["prompt"])
+        self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+
     async def test_cursor_subagent_snapshot_exposes_true_subagent_run_index_after_eviction(self) -> None:
         self._create_valid_parent_store("cursor-sess-test")
         self._sub_agent_stores({"agent-chain": "call-0"})
@@ -3924,6 +3961,90 @@ print({last!r}, flush=True)
         prog_fallback = agent_server.cursor_history.subagent_progress_summary("agent-s4", self.cwd)
         self.assertEqual(prog_fallback["completed_steps"], ["Shell: Check schema"])
         self.assertEqual(prog_fallback["interrupted_steps"], ["Shell: Run the migration"])
+
+    async def test_subagent_progress_summary_enforces_parent_and_jsonl_only_interrupted_shell(self) -> None:
+        real_cwd = os.path.realpath(self.cwd)
+        slug = agent_server.cursor_history.project_slug(real_cwd)
+
+        # 1. Cross-session ownership guard: parent-a must not read parent-b's subagent progress or note.
+        self._create_valid_parent_store("cursor-parent-b")
+        self._sub_agent_stores({"agent-foreign": "call-foreign"}, conversation="cursor-parent-b")
+        config = agent_server.cursor_history.config_root(real_cwd)
+        data = agent_server.cursor_history.data_root(real_cwd)
+        tx_foreign = data / "projects" / slug / "agent-transcripts" / "cursor-parent-b" / "subagents" / "agent-foreign.jsonl"
+        tx_foreign.parent.mkdir(parents=True, exist_ok=True)
+        tx_foreign.write_text(
+            "".join(json.dumps(row) + "\n" for row in [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nSecret work\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "id": "tc-b1", "name": "Read", "input": {"path": "secret_b.txt"}}]}},
+                {"role": "tool", "message": {"content": [{"type": "tool_result", "tool_use_id": "tc-b1", "content": "ok"}]}},
+            ]),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            agent_server.cursor_history.subagent_progress_summary(
+                "agent-foreign", self.cwd, expected_root_parent_id="cursor-parent-a",
+            ),
+            {"completed_steps": [], "interrupted_steps": []},
+        )
+        self.assertEqual(
+            agent_server.cursor_history.subagent_progress_summary(
+                "agent-foreign", self.cwd, expected_root_parent_id="cursor-parent-b",
+            )["completed_steps"],
+            ["Read: secret_b.txt"],
+        )
+        note_for_a = await agent_server.format_cursor_interrupted_subagents_note(
+            [{"agent_id": "agent-foreign", "description": "Foreign", "kind": "generalPurpose"}],
+            self.cwd,
+            session_id=self.session_id,
+            expected_root_parent_id="cursor-parent-a",
+        )
+        self.assertNotIn("secret_b.txt", note_for_a)
+
+        # 2. JSONL-only receipt (no store.db): interrupted Shell tool_result must NOT count as completed_steps.
+        tx_jsonl_only = data / "projects" / slug / "agent-transcripts" / "cursor-parent-a" / "subagents" / "agent-jsonl-only.jsonl"
+        tx_jsonl_only.parent.mkdir(parents=True, exist_ok=True)
+        tx_jsonl_only.write_text(
+            "".join(json.dumps(row) + "\n" for row in [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nRun checks\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "id": "tc-read", "name": "Read", "input": {"path": "alpha.txt"}}]}},
+                {"role": "tool", "message": {"content": [{"type": "tool_result", "tool_use_id": "tc-read", "content": "ok"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "id": "tc-err1", "name": "Shell", "input": {"description": "Run pytest"}}]}},
+                {"role": "tool", "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "tc-err1", "is_error": True, "content": "Exit code: 1\n1 failed"}],
+                    "providerOptions": {"cursor": {"highLevelToolCallResult": {"output": {"failure": {"exitCode": 1}}, "isError": False}}},
+                }},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "id": "tc-cut-synth", "name": "Shell", "input": {"description": "Sleep long"}}]}},
+                {"role": "tool", "message": {"content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tc-cut-synth",
+                    "is_error": True,
+                    "content": "Error: Shell command was interrupted before it completed. It may still be running.",
+                }]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "id": "tc-cut-sig", "name": "Shell", "input": {"description": "Run deploy"}}]}},
+                {"role": "tool", "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "tc-cut-sig", "content": "Exit code: -1"}],
+                    "providerOptions": {"cursor": {"highLevelToolCallResult": {"output": {"failure": {"exitCode": -1}}, "isError": False}}},
+                }},
+            ]),
+            encoding="utf-8",
+        )
+        # Ensure store.db does not exist for agent-jsonl-only.
+        bucket = config / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        self.assertFalse((bucket / "agent-jsonl-only" / "store.db").exists())
+
+        prog_jsonl = agent_server.cursor_history.subagent_progress_summary(
+            "agent-jsonl-only", self.cwd, expected_root_parent_id="cursor-parent-a",
+        )
+        self.assertEqual(prog_jsonl["completed_steps"], ["Read: alpha.txt", "Shell: Run pytest"])
+        self.assertEqual(prog_jsonl["interrupted_steps"], ["Shell: Sleep long", "Shell: Run deploy"])
+        # Foreign parent cannot read the JSONL-only receipt either.
+        self.assertEqual(
+            agent_server.cursor_history.subagent_progress_summary(
+                "agent-jsonl-only", self.cwd, transcript=tx_jsonl_only, expected_root_parent_id="cursor-parent-b",
+            ),
+            {"completed_steps": [], "interrupted_steps": []},
+        )
 
     async def test_session_id_is_pinned_across_every_projected_event(self) -> None:
         for event in (
@@ -5478,6 +5599,206 @@ time.sleep(60)
         stream_logs = [line for line in logs.output if "Cursor stream ended" in line]
         self.assertEqual(len(stream_logs), 1)
         self.assertIn("ceiling=line_bytes", stream_logs[0])
+
+    async def test_oversized_cursor_line_outcome_and_background_classification(self) -> None:
+        # 1. Direct metadata parser checks across small-args/huge-result and huge-args/small-result layouts.
+        def parse_line(payload: dict) -> dict:
+            raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            return agent_server._parse_oversized_cursor_line_metadata(raw[:65536], raw[-4096:])
+
+        normal_shell = {
+            "type": "tool_call", "subtype": "completed", "call_id": "c-shell-ok", "session_id": "s-1",
+            "tool_call": {"shellToolCall": {
+                "args": {"command": "cat huge.log"},
+                "result": {"success": {
+                    "stdout": "x" * 70000 + ' echo \\"isBackground\\": true ',
+                    "isBackground": False,
+                    "backgroundReason": "SHELL_BACKGROUND_REASON_UNSPECIFIED",
+                    "exitCode": 0,
+                }},
+            }},
+        }
+        meta_ok = parse_line(normal_shell)
+        self.assertEqual(meta_ok["result_outcome"], "success")
+        self.assertFalse(meta_ok["has_background_reason"])
+
+        bg_shell_bool = {
+            "type": "tool_call", "subtype": "completed", "call_id": "c-shell-bg", "session_id": "s-1",
+            "tool_call": {"shellToolCall": {
+                "args": {"command": "sleep 60"},
+                "result": {"success": {"stdout": "x" * 70000, "isBackground": True, "exitCode": 0}},
+            }},
+        }
+        self.assertTrue(parse_line(bg_shell_bool)["has_background_reason"])
+
+        bg_shell_reason = {
+            "type": "tool_call", "subtype": "completed", "call_id": "c-shell-bgr", "session_id": "s-1",
+            "tool_call": {"shellToolCall": {
+                "args": {"command": "sleep 60"},
+                "result": {"success": {"stdout": "x" * 70000, "isBackground": False, "backgroundReason": "SHELL_BACKGROUND_REASON_TIMEOUT"}},
+            }},
+        }
+        self.assertTrue(parse_line(bg_shell_reason)["has_background_reason"])
+
+        huge_args_perm_denied = {
+            "type": "tool_call", "subtype": "completed", "call_id": "c-big-args-pd", "session_id": "s-1",
+            "tool_call": {"writeToolCall": {
+                "args": {"path": "protected.txt", "content": "y" * 70000 + ',"result":{"success":{}}}'},
+                "result": {"permissionDenied": {"reason": "blocked"}},
+            }},
+        }
+        meta_pd = parse_line(huge_args_perm_denied)
+        self.assertEqual(meta_pd["path"], "protected.txt")
+        self.assertEqual(meta_pd["result_outcome"], "permissionDenied")
+        self.assertFalse(meta_pd["has_background_reason"])
+
+        # 2. End-to-end oversized stream handling with PROCESS_STREAM_LIMIT = 2048.
+        agent_server.PROCESS_STREAM_LIMIT = 2048
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
+
+        # 2a. Oversized normal shellToolCall with "isBackground": false skips cleanly in place without aborting CLI.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({
+                    "events": [
+                        {"type": "tool_call", "subtype": "started", "call_id": "call-sh-ok", "session_id": "cursor-sess-test",
+                         "tool_call": {"shellToolCall": {"args": {"command": "cat big.txt"}}}},
+                        {"type": "tool_call", "subtype": "completed", "call_id": "call-sh-ok", "session_id": "cursor-sess-test",
+                         "tool_call": {"shellToolCall": {
+                             "args": {"command": "cat big.txt"},
+                             "result": {"success": {"stdout": "S" * 5000, "isBackground": False, "exitCode": 0}},
+                         }}},
+                        _result_event("Shell completed cleanly."),
+                    ],
+                    "root": "root-sh-ok",
+                }),
+                run_id="run-oversized-shell-not-bg",
+            )
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "Shell completed cleanly.")
+        self.assertEqual(len(self._cli_starts()), 1)
+        sh_fin = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-sh-ok"]
+        self.assertEqual(len(sh_fin), 1)
+        self.assertIn("Result omitted:", sh_fin[0]["output"])
+
+        # 2b. Oversized genuinely backgrounded shellToolCall ("isBackground": true) is NOT omitted; aborts as line_bytes.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli(
+                    {
+                        "events": [
+                            {"type": "tool_call", "subtype": "started", "call_id": "call-sh-bg", "session_id": "cursor-sess-test",
+                             "tool_call": {"shellToolCall": {"args": {"command": "sleep 60"}}}},
+                            {"type": "tool_call", "subtype": "completed", "call_id": "call-sh-bg", "session_id": "cursor-sess-test",
+                             "tool_call": {"shellToolCall": {
+                                 "args": {"command": "sleep 60"},
+                                 "result": {"success": {"stdout": "B" * 5000, "isBackground": True, "exitCode": 0}},
+                             }}},
+                        ],
+                        "root": "root-sh-bg-1",
+                    },
+                    {"events": [_result_event("Recovered after bg shell.")], "root": "root-sh-bg-2"},
+                ),
+                run_id="run-oversized-shell-bg",
+            )
+        self.assertEqual(len(self._cli_starts()), 2)
+        bg_fin = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-sh-bg"]
+        self.assertEqual(len(bg_fin), 1)
+        self.assertEqual(bg_fin[0]["exit_code"], 1)
+        self.assertEqual(bg_fin[0]["output"], agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+
+        # 2c. Oversized needsConfirmation fails closed (exit_code=1, confirmation error, no omitted placeholder, no auto-continue).
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            events = await self._run_script(
+                self._retried_cli({
+                    "events": [
+                        {"type": "tool_call", "subtype": "started", "call_id": "call-confirm", "session_id": "cursor-sess-test",
+                         "tool_call": {"shellToolCall": {"args": {"command": "gh pr merge"}}}},
+                        {"type": "tool_call", "subtype": "completed", "call_id": "call-confirm", "session_id": "cursor-sess-test",
+                         "tool_call": {"shellToolCall": {
+                             "args": {"command": "gh pr merge"},
+                             "result": {"needsConfirmation": {"message": "Approve merge", "details": "C" * 5000}},
+                         }}},
+                        _result_event("Should not continue."),
+                    ],
+                    "root": "root-confirm",
+                }),
+                run_id="run-oversized-needs-confirmation",
+            )
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 1)
+        conf_fin = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-confirm"]
+        self.assertEqual(len(conf_fin), 1)
+        self.assertEqual(conf_fin[0]["exit_code"], 1)
+        self.assertIn("requires confirmation", conf_fin[0]["output"])
+        self.assertNotIn("Result omitted:", conf_fin[0]["output"])
+
+        # 2d. Oversized stillRunning and permissionDenied are NEVER misclassified as finished/omitted.
+        for outcome_name, result_body in (
+            ("stillRunning", {"stillRunning": {"stdout": "R" * 5000}}),
+            ("permissionDenied", {"permissionDenied": {"reason": "denied " + ("D" * 5000)}}),
+        ):
+            with self.subTest(outcome=outcome_name), self._stepped_clock():
+                self.session.pop("cursor_session_id", None)
+                call_id = f"call-{outcome_name}"
+                events = await self._run_script(
+                    self._retried_cli(
+                        {
+                            "events": [
+                                {"type": "tool_call", "subtype": "started", "call_id": call_id, "session_id": "cursor-sess-test",
+                                 "tool_call": {"shellToolCall": {"args": {"command": "run_tool"}}}},
+                                {"type": "tool_call", "subtype": "completed", "call_id": call_id, "session_id": "cursor-sess-test",
+                                 "tool_call": {"shellToolCall": {
+                                     "args": {"command": "run_tool"},
+                                     "result": result_body,
+                                 }}},
+                            ],
+                            "root": f"root-{outcome_name}-1",
+                        },
+                        {"events": [_result_event("Recovered.")], "root": f"root-{outcome_name}-2"},
+                    ),
+                    run_id=f"run-oversized-{outcome_name}",
+                )
+                self.assertEqual(len(self._cli_starts()), 2)
+                fin = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == call_id]
+                self.assertEqual(len(fin), 1)
+                self.assertEqual(fin[0]["exit_code"], 1)
+                self.assertEqual(fin[0]["output"], agent_server.CURSOR_TOOL_STOPPED_OUTPUT)
+                self.assertNotIn("Result omitted:", fin[0]["output"])
+
+        # 2e. Oversized needsConfirmation exceeding CURSOR_MAX_STREAM_BYTES (line_has_newline=False) STILL fails closed.
+        agent_server.CURSOR_MAX_STREAM_BYTES = 4096
+        try:
+            with self._stepped_clock():
+                self.session.pop("cursor_session_id", None)
+                events = await self._run_script(
+                    self._retried_cli({
+                        "events": [
+                            {"type": "tool_call", "subtype": "started", "call_id": "call-confirm-trunc", "session_id": "cursor-sess-test",
+                             "tool_call": {"shellToolCall": {"args": {"command": "gh pr merge"}}}},
+                            {"type": "tool_call", "subtype": "completed", "call_id": "call-confirm-trunc", "session_id": "cursor-sess-test",
+                             "tool_call": {"shellToolCall": {
+                                 "args": {"command": "gh pr merge"},
+                                 "result": {"needsConfirmation": {"message": "Approve merge", "details": "T" * 10000}},
+                             }}},
+                        ],
+                        "root": "root-confirm-trunc",
+                    }),
+                    run_id="run-oversized-needs-confirmation-truncated",
+                )
+            self.assertTrue(events[-1]["is_error"])
+            self.assertEqual(len(self._cli_starts()), 1)
+            trunc_fin = [e for e in events if e["type"] == "tool_finished" and e["tool_id"] == "call-confirm-trunc"]
+            self.assertEqual(len(trunc_fin), 1)
+            self.assertEqual(trunc_fin[0]["exit_code"], 1)
+            self.assertIn("requires confirmation", trunc_fin[0]["output"])
+            self.assertNotIn("Result omitted:", trunc_fin[0]["output"])
+        finally:
+            agent_server.CURSOR_MAX_STREAM_BYTES = self.previous_max_stream_bytes
 
     async def test_derive_cursor_interrupted_subagents_drops_subagent_completed_during_in_turn_continue(self) -> None:
         big_msg = {

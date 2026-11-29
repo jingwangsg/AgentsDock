@@ -1331,6 +1331,154 @@ class CursorRewindTests(CursorFixture, RewindFixture):
             sub_root_before_run2 = copied_meta["latestRootBlobId"]
         self.assertNotEqual(sub_root_before_run2, latest2)
 
+    async def test_cursor_subagent_edit_rewind_sqlite_jsonl_consistency(self) -> None:
+        import hashlib
+        import sqlite3
+
+        real_cwd = str(Path(self.cwd).resolve())
+        bucket = (
+            cursor_history.config_root(real_cwd)
+            / "chats"
+            / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
+        )
+        slug = cursor_history.project_slug(real_cwd)
+        tx_dir = cursor_history.data_root(real_cwd) / "projects" / slug / "agent-transcripts"
+
+        def build_store(
+            agent_id: str,
+            parent_id: str,
+            call_id: str,
+            sql_prompts: list[tuple[str, bool]],
+            jsonl_rows: list[dict],
+        ) -> tuple[str, Path]:
+            store_dir = bucket / agent_id
+            store_dir.mkdir(parents=True, exist_ok=True)
+            blobs: dict[str, bytes] = {}
+
+            def add_msg(payload: dict) -> bytes:
+                raw = json.dumps(payload).encode()
+                digest = hashlib.sha256(raw).digest()
+                blobs[digest.hex()] = raw
+                return digest
+
+            def add_root(refs: list[bytes]) -> str:
+                raw = b"".join(b"\x0a\x20" + ref for ref in refs)
+                digest = hashlib.sha256(raw).hexdigest()
+                blobs[digest] = raw
+                return digest
+
+            refs = [add_msg({"role": "system", "content": "subagent"})]
+            first_root = ""
+            latest_root = ""
+            for idx, (prompt_text, as_string) in enumerate(sql_prompts):
+                content = prompt_text if as_string else [{"type": "text", "text": prompt_text}]
+                refs.append(add_msg({"role": "user", "content": content}))
+                refs.append(add_msg({"role": "assistant", "content": [{"type": "text", "text": f"reply-{idx}"}]}))
+                latest_root = add_root(refs)
+                if idx == 0:
+                    first_root = latest_root
+            with sqlite3.connect(store_dir / "store.db") as db:
+                db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+                db.execute(
+                    "INSERT INTO meta VALUES ('0', ?)",
+                    (json.dumps({
+                        "agentId": agent_id,
+                        "latestRootBlobId": latest_root,
+                        "subagentInfo": {
+                            "parentAgentId": parent_id,
+                            "rootParentAgentId": parent_id,
+                            "toolCallId": call_id,
+                            "typeName": "generalPurpose",
+                        },
+                    }).encode().hex(),),
+                )
+                for bid, data in blobs.items():
+                    db.execute("INSERT INTO blobs VALUES (?, ?)", (bid, data))
+            orig_tx = tx_dir / parent_id / "subagents" / f"{agent_id}.jsonl"
+            orig_tx.parent.mkdir(parents=True, exist_ok=True)
+            orig_tx.write_text("".join(json.dumps(r) + "\n" for r in jsonl_rows), encoding="utf-8")
+            return first_root, orig_tx
+
+        # 1. SQLite has two timestamp-distinguished runs ("Continue"), while JSONL stripped timestamps
+        #    so both prompts are identical -> copy_subagent_session must fail closed and roll back,
+        #    never producing rewound SQLite + unrewound JSONL leaking Run 2.
+        t1_root_ts, _ = build_store(
+            "agent-ts-mismatch",
+            "native-ts-mismatch",
+            "call-ts",
+            [
+                ("<timestamp>2:21</timestamp>\n<user_query>\nContinue\n</user_query>", False),
+                ("<timestamp>2:22</timestamp>\n<user_query>\nContinue\n</user_query>", False),
+            ],
+            [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nContinue\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "kept.txt"}}]}},
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nContinue\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "leaked_t2.txt"}}]}},
+            ],
+        )
+        needs_rw, root_id = cursor_history.subagent_rewind_root_blob_id("agent-ts-mismatch", str(self.cwd), 1, removed_resumes=1)
+        self.assertEqual((needs_rw, root_id), (True, t1_root_ts))
+        with self.assertRaises(ValueError):
+            cursor_history.copy_subagent_session(
+                "agent-ts-mismatch", "copy-ts-fail", "parent-ts-copy", str(self.cwd),
+                root_blob_id=root_id, max_transcript_runs=1,
+            )
+        self.assertFalse((bucket / "copy-ts-fail").exists())
+        self.assertFalse((tx_dir / "parent-ts-copy").exists())
+
+        # 2. SQLite has 2 distinct runs, while JSONL lacks Run 2's <user_query> boundary -> fail closed & roll back.
+        t1_root_no_cut, _ = build_store(
+            "agent-no-cut",
+            "native-no-cut",
+            "call-nc",
+            [
+                ("<user_query>\nRun 1\n</user_query>", False),
+                ("<user_query>\nRun 2\n</user_query>", False),
+            ],
+            [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nRun 1\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "kept.txt"}}]}},
+                {"role": "user", "message": {"content": [{"type": "text", "text": "Plain prompt without tag"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "leaked_t2.txt"}}]}},
+            ],
+        )
+        with self.assertRaises(ValueError):
+            cursor_history.copy_subagent_session(
+                "agent-no-cut", "copy-nc-fail", "parent-nc-copy", str(self.cwd),
+                root_blob_id=t1_root_no_cut, max_transcript_runs=1,
+            )
+        self.assertFalse((bucket / "copy-nc-fail").exists())
+        self.assertFalse((tx_dir / "parent-nc-copy").exists())
+
+        # 3. SQLite stores string content (not list) while JSONL stores list content with timestamps ->
+        #    both agree on run boundary and rewind cleanly to Run 1 only.
+        t1_root_str, _ = build_store(
+            "agent-str-content",
+            "native-str-content",
+            "call-str",
+            [
+                ("<user_query>\nRun 1 str\n</user_query>", True),
+                ("<user_query>\nRun 2 str\n</user_query>", True),
+            ],
+            [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<timestamp>2:21</timestamp>\n<user_query>\nRun 1 str\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "kept_str.txt"}}]}},
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<timestamp>2:22</timestamp>\n<user_query>\nRun 2 str\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "removed_str.txt"}}]}},
+            ],
+        )
+        needs_rw_str, root_str = cursor_history.subagent_rewind_root_blob_id("agent-str-content", str(self.cwd), 1, removed_resumes=1)
+        self.assertEqual((needs_rw_str, root_str), (True, t1_root_str))
+        copied_paths = cursor_history.copy_subagent_session(
+            "agent-str-content", "copy-str-ok", "parent-str-copy", str(self.cwd),
+            root_blob_id=root_str, max_transcript_runs=1,
+        )
+        copied_tx_text = copied_paths[1].read_text(encoding="utf-8")
+        self.assertIn("kept_str.txt", copied_tx_text)
+        self.assertNotIn("removed_str.txt", copied_tx_text)
+
     async def test_a_standalone_run_does_not_decide_the_cursor_conversation(self) -> None:
         # A standalone run starts the CLI in a session of its own: the chat's store holds nothing of it.
         roots = self.conversation("Earlier question", "Third question")

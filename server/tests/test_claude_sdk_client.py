@@ -4417,6 +4417,109 @@ class LiveBackgroundTasksKeepTheProcessTests(unittest.IsolatedAsyncioTestCase):
         await client.interrupt()
         self.assertEqual(client._query.requests, [{"subtype": "interrupt", "spare_background_tasks": True}])
 
+    async def test_double_stop_before_replay_ack_keeps_shared_cli_and_surviving_background_tasks(self) -> None:
+        # Turn 1 Stop spares 1 live background agent on the shared Claude CLI.
+        _first, client = await self.interrupted_run_with_live_agent()
+        self.assertEqual(self.manager.inflight_task_count("stopped"), 1)
+        self.assertFalse(client.disconnected)
+
+        # Turn 2 starts on that shared CLI without auto-ACK, and Stop arrives BEFORE replay ACK.
+        client.auto_ack = False
+        second = await self.manager.start_run("stopped", "Turn 2", run_id="r2", options={}, configuration_key="same")
+        self.assertIs(self.factory.clients[-1], client)
+        self.assertFalse(second.acknowledged)
+        self.assertTrue(await self.manager.interrupt("stopped", run_id="r2"))
+        # Shared CLI stays connected and background agent survives (1 -> 1, NOT 1 -> 0).
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("stopped"), 1)
+        # Case A: CLI emits aborted Result directly before replay ACK.
+        await client.emit({"type": "result", "is_error": True, "terminal_reason": "aborted_streaming"})
+        await asyncio.wait_for(collect(second), 5)
+        self.assertTrue(second.background_tasks_kept)
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("stopped"), 1)
+
+        # Case B: Turn 3 also stopped before replay ACK, then CLI emits replay ACK followed by aborted Result.
+        third = await self.manager.start_run("stopped", "Turn 3", run_id="r3", options={}, configuration_key="same")
+        self.assertIs(self.factory.clients[-1], client)
+        self.assertFalse(third.acknowledged)
+        self.assertTrue(await self.manager.interrupt("stopped", run_id="r3"))
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("stopped"), 1)
+        await client.emit(replay_ack(third.correlation_id))
+        await client.emit({"type": "result", "is_error": True, "terminal_reason": "aborted_tools"})
+        await asyncio.wait_for(collect(third), 5)
+        self.assertTrue(third.background_tasks_kept)
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("stopped"), 1)
+
+        # Turn 4 reuses the same CLI and observes the surviving background agent finish.
+        client.auto_ack = True
+        fourth = await self.manager.start_run("stopped", "Turn 4", run_id="r4", options={}, configuration_key="same")
+        self.assertIs(self.factory.clients[-1], client)
+        await client.emit({"type": "system", "subtype": "task_notification", "task_id": "agent-1", "status": "completed"})
+        await client.emit({"type": "result", "result": "done"})
+        await asyncio.wait_for(collect(fourth), 5)
+        self.assertEqual(self.manager.inflight_task_count("stopped"), 0)
+
+        # Contrast: once no background tasks remain (0), pre-ACK Stop still fails & disconnects wedged turns.
+        client.auto_ack = False
+        fifth = await self.manager.start_run("stopped", "Turn 5", run_id="r5", options={}, configuration_key="same")
+        self.assertFalse(fifth.acknowledged)
+        self.assertTrue(await self.manager.interrupt("stopped", run_id="r5"))
+        with self.assertRaises(ClaudeSDKQueryError):
+            await asyncio.wait_for(collect(fifth), 5)
+        self.assertTrue(client.disconnected)
+
+    async def test_pre_ack_unowned_wake_turn_result_does_not_prematurely_settle_stopped_turn(self) -> None:
+        # Turn 1 Stop spares 2 live background agents on the shared Claude CLI.
+        first = await self.manager.start_run("wake-stop", "Start two", run_id="r1", options={}, configuration_key="same")
+        client = self.factory.clients[-1]
+        await client.emit({"type": "system", "subtype": "task_started", "task_id": "agent-1", "task_type": "local_agent"})
+        self.assertEqual((await asyncio.wait_for(first.__anext__(), 5))["subtype"], "task_started")
+        await client.emit({"type": "system", "subtype": "task_started", "task_id": "agent-2", "task_type": "local_agent"})
+        self.assertEqual((await asyncio.wait_for(first.__anext__(), 5))["subtype"], "task_started")
+        self.assertEqual(self.manager.inflight_task_count("wake-stop"), 2)
+        self.assertTrue(await self.manager.interrupt("wake-stop", run_id="r1"))
+        await client.emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming"})
+        await asyncio.wait_for(collect(first), 5)
+        self.assertEqual(self.manager.inflight_task_count("wake-stop"), 2)
+        self.assertFalse(client.disconnected)
+
+        # Turn 2 starts before replay ACK; agent-1 finishes and opens an unowned wake turn while agent-2 stays live.
+        client.auto_ack = False
+        second = await self.manager.start_run("wake-stop", "Turn 2", run_id="r2", options={}, configuration_key="same")
+        self.assertFalse(second.acknowledged)
+        await client.emit({"type": "system", "subtype": "task_notification", "task_id": "agent-1", "status": "completed"})
+        for _ in range(50):
+            if self.manager.inflight_task_count("wake-stop") == 1:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(self.manager.inflight_task_count("wake-stop"), 1)
+
+        # User clicks Stop before Turn 2's replay ACK; the interrupt aborts the unowned wake turn first.
+        interrupt_count = lambda: sum(1 for c in client.calls if c == ("interrupt",))
+        interrupts_before = interrupt_count()
+        self.assertTrue(await self.manager.interrupt("wake-stop", run_id="r2"))
+        self.assertEqual(interrupt_count(), interrupts_before + 1)
+        await client.emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming"})
+        # Turn 2 must NOT settle from the unowned wake turn's aborted Result.
+        await asyncio.sleep(0.05)
+        self.assertFalse(second.done)
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("wake-stop"), 1)
+
+        # Once Turn 2's own replay ACK arrives, the supervisor re-interrupts Turn 2 and settles on Turn 2's Result.
+        await client.emit(replay_ack(second.correlation_id))
+        await asyncio.sleep(0.05)
+        self.assertTrue(second.acknowledged)
+        self.assertEqual(interrupt_count(), interrupts_before + 2)
+        await client.emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming"})
+        await asyncio.wait_for(collect(second), 5)
+        self.assertTrue(second.background_tasks_kept)
+        self.assertFalse(client.disconnected)
+        self.assertEqual(self.manager.inflight_task_count("wake-stop"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
