@@ -180,6 +180,13 @@ let pendingJobsRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let quickCreateSessionInFlight: { scope: ConnectionScope; promise: Promise<boolean> } | null = null
 /** The hub job `deployHubRemoteServer` or `moveHubRemote` is currently polling, if any; lets cancelHubDeploy reach both the poll loop and the server-side job. */
 let hubDeployInFlight: { client: AgentServerClient; jobId: string; cancelled: boolean } | null = null
+/**
+ * How long a hub that does not answer is asked again: for a job's poll, and for the question which job it runs.
+ * A hub that restarts for its Update & redeploy all goes on with the job when it is ready within 300 s of the
+ * request (UPDATE_ALL_READY_SECONDS in server/remote_servers.py). This window begins with the first request that
+ * got no answer, at the earliest 5 s after that request, so it covers every job the hub goes on with.
+ */
+const HUB_NO_ANSWER_MS = 300_000
 /** The one poll loop of `followRunningHubJob`, however often the Servers sheet opens while the hub's job runs. */
 let hubJobFollow: {
   listeners: Set<(entry: RemoteServerDeployLogEntry) => void>
@@ -1380,10 +1387,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       const client = new AgentServerClient(normalizeServerURL(hub.serverURL), await loadProfileToken(hub.id, hub.credentialVersion))
       try {
         // A hub that does not answer may be in the restart that begins its Update & redeploy all, and the job
-        // is there again when the hub is: the question is repeated for two minutes, by the rule of the job's
-        // polls (followHubJob). A hub that answers 404, or does not come back, has no job to follow.
+        // is there again when the hub is: the question is repeated for HUB_NO_ANSWER_MS, by the rule of the
+        // job's polls (followHubJob). A hub that answers 404, or does not come back, has no job to follow.
         let jobId: string | null | undefined
-        const askUntil = Date.now() + 120_000
+        const askUntil = Date.now() + HUB_NO_ANSWER_MS
         for (;;) {
           try {
             jobId = (await client.remoteServers()).running_job_id
@@ -4716,14 +4723,14 @@ async function followHubJob(
     } catch (error) {
       // A poll without an answer is not the job's end. A hub with `update_all_hub_first` restarts in the middle of
       // its Update & redeploy all, about 5 s after the request, and its new process goes on with the job under
-      // this id; and on a phone a single request is lost now and then. The poll is repeated for two minutes, in
-      // every phase. Only the hub's 404 ends the follow at once: that hub does not have the job. The two minutes
-      // end when a poll sent after them gets no answer either, so an app that was suspended through them asks
-      // once more.
+      // this id; and on a phone a single request is lost now and then. The poll is repeated for
+      // HUB_NO_ANSWER_MS, in every phase. Only the hub's 404 ends the follow at once: that hub does not have the
+      // job. The window ends when a poll sent after it gets no answer either, so an app that was suspended
+      // through it asks once more.
       if (error instanceof ServerError && error.status === 404) throw error
-      unansweredUntil ||= sent + 120_000
+      unansweredUntil ||= sent + HUB_NO_ANSWER_MS
       if (sent > unansweredUntil) {
-        throw new Error(`The hub has not answered for 2 minutes (${errorMessage(error)}). Its job may still be running: open Servers again to follow it.`)
+        throw new Error(`The hub has not answered for ${HUB_NO_ANSWER_MS / 60_000} minutes (${errorMessage(error)}). Its job may still be running: open Servers again to follow it.`)
       }
       await new Promise(resolve => setTimeout(resolve, 1_500))
       continue

@@ -423,16 +423,17 @@ try {
   assert.deepEqual(await useAppStore.getState().followRunningHubJob(entry => lossy.push(entry.message)), { failures: null, restarted: false })
   assert.deepEqual(lossy, ['r1: Installing', 'r1: Finished.'])
   assert.equal(lossyJobPolls, 4)
-  // Nothing answers any more. The two minutes end with a poll sent after them: the suspended app asks once more
-  // before it gives up, and says that the job may still be running.
+  // Nothing answers any more. The five minutes (as long as the hub may take to go on with its job) end with a
+  // poll sent after them: the suspended app asks once more before it gives up, and says that the job may still
+  // be running.
   runningJobId = 'job-silent'
   try {
     await assert.rejects(useAppStore.getState().followRunningHubJob(() => undefined),
-      /^Error: The hub has not answered for 2 minutes \(.+\)\. Its job may still be running: open Servers again to follow it\.$/)
+      /^Error: The hub has not answered for 5 minutes \(.+\)\. Its job may still be running: open Servers again to follow it\.$/)
   } finally {
     Date.now = realNow
   }
-  assert.equal(silentJobPolls, 3, 'one answered poll, one unanswered before the two minutes and one after them')
+  assert.equal(silentJobPolls, 3, 'one answered poll, one unanswered before the five minutes and one after them')
   runningJobId = null
   // A hub whose health cannot be read is not asked to start anything: the question would have to guess the order.
   healthDown.add('hub')

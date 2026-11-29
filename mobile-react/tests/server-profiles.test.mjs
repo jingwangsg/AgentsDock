@@ -127,9 +127,11 @@ test('Update & redeploy all runs on the hub from any server, asks first when cha
   // hub_first: a hub that knows the field restarts before it redeploys its remotes; an earlier one ignores it.
   assert.match(client, /startHubUpdateAll\(force: boolean\)[\s\S]*?this\.request\('\/api\/admin\/remote-servers\/update-all', \{ method: 'POST', body: JSON\.stringify\(\{ force, hub_first: true \}\) \}/)
   // Such a hub restarts in the middle of its job, and a phone loses a request now and then: a poll nothing answers
-  // is repeated under the same job id in every phase, only the hub's 404 ends the follow at once, and the two
-  // minutes without an answer end with a poll that was sent after them.
-  assert.match(store, /if \(error instanceof ServerError && error\.status === 404\) throw error\n\s+unansweredUntil \|\|= sent \+ 120_000\n\s+if \(sent > unansweredUntil\) \{/)
+  // is repeated under the same job id in every phase, only the hub's 404 ends the follow at once, and the
+  // window without an answer ends with a poll that was sent after it. The window is as long as the hub may take
+  // to go on with its job (300 s from the request).
+  assert.match(store, /const HUB_NO_ANSWER_MS = 300_000\n/)
+  assert.match(store, /if \(error instanceof ServerError && error\.status === 404\) throw error\n\s+unansweredUntil \|\|= sent \+ HUB_NO_ANSWER_MS\n\s+if \(sent > unansweredUntil\) \{/)
   // Only a new instance id proves the hub restarted; the stopping process may still answer.
   assert.match(store, /if \(!job \|\| job\.restarting\) \{[\s\S]*?if \(current !== null && current !== before\) break/)
   // A sheet that opens during that restart asks the hub again until it answers.
