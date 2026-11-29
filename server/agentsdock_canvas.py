@@ -50,7 +50,8 @@ COMPILE_TIMEOUT_SECONDS = 180
 # The LEGAL file carries the bundled runtime's license notices into exported standalone pages.
 RUNTIME_ASSETS = {"vendor.js": "application/javascript", "vendor.js.LEGAL.txt": "text/plain", "shell.html": "text/html"}
 # Everything the served bundle, the compiler and the agent's guide depend on; runtime_version() digests them.
-RUNTIME_FILES = ("AUTHORING.md", "check.cjs", "compile.cjs", "katex.js", "markdown.js", "modules.json", "sdk.d.ts", "shell.html", "usage-bar.js", "vendor.js")
+# check.cjs is in the directory and not in this list: it changes what `check` says, never what a client loads or build() stores.
+RUNTIME_FILES = ("AUTHORING.md", "compile.cjs", "katex.js", "markdown.js", "modules.json", "sdk.d.ts", "shell.html", "usage-bar.js", "vendor.js")
 # The scripts of the served vendor.js, in the order the page runs them; `check` renders a Canvas with the same ones.
 VENDOR_SCRIPTS = ("vendor.js", "usage-bar.js", "katex.js", "markdown.js")
 AGENT_FILES = ("AUTHORING.md", "sdk.d.ts")
@@ -214,7 +215,7 @@ def prompt_section(state_dir: Path, session_id: str, *, directory_label: str | N
         f"Before writing or editing a Canvas, read {directory / 'AUTHORING.md'} and the SDK declarations at {directory / 'sdk.d.ts'}. "
         "Import only from `@zed/canvas`, default-export the component, and embed the data directly. "
         f"After saving and after every later change, run `{check} {directory}/<name>.canvas.tsx`: it compiles the Canvas and "
-        "renders it once. Fix every reported error and hand over the link only when it reports none. "
+        "runs its code once to render it. Fix every reported error and hand over the link only when it reports none. "
         "Name the file after what it shows (`training_loss_comparison`, not `canvas2`) and keep editing it for the same report. "
         "Finish with a short conclusion and a Markdown link to the absolute .canvas.tsx path whose text is the report's title "
         "(the app lists each Canvas by that text); do not paste the report into the chat."
@@ -921,7 +922,7 @@ def main(argv: list[str]) -> int:
     if size > MAX_SOURCE_BYTES:
         print(SOURCE_TOO_LARGE)
         return 1
-    # Compiling does not show what the reader gets on opening the Canvas: it is also rendered once (check.cjs).
+    # Compiling does not show what the reader gets on opening the Canvas: its code is also run once (check.cjs).
     output, diagnostics, _ran = compile_source(source, arguments=("--check", *VENDOR_SCRIPTS))
     if diagnostics:
         print(diagnostics)

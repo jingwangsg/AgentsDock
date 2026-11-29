@@ -32,11 +32,18 @@ summary.
    import packages, local modules or network resources; the preview has no
    network access.
 5. Run the check command given in the system prompt on the saved file, and
-   again after every later change. It compiles the Canvas and renders it once,
-   with the pages its selects and buttons lead to. An `error` line is what the
-   reader would get instead of the report: an exception, a formula KaTeX
-   rejects, a formula whose backslash a JavaScript string took. Fix every
-   error, and each `warning` unless it is what you meant; hand over the link
+   again after every later change. It compiles the Canvas and then runs its
+   code: it renders the first page and the pages its selects, buttons and
+   checkboxes lead to. An `error` line is a defect the reader would see: an
+   exception or an endless loop (the app shows the error text, or stops
+   answering, instead of the Canvas), or a formula shown as source (KaTeX
+   rejects it, a JavaScript string took its backslash, or it sits in plain
+   text outside Markdown and `tex`). Fix every error, and each `warning`
+   unless it is what you meant. A `note:` line says what the check could not
+   render, at worst the whole Canvas although the first line says `OK`: look
+   at that part yourself. The check does not run effects, timers or the
+   drawing of charts, does not type into inputs, hover or use the keyboard,
+   and does not load the state an earlier version saved. Hand over the link
    only when the check reports no error. For later changes, read and edit the
    same file; preserve existing state keys and user choices.
 6. End with a short conclusion and a Markdown link to the absolute

@@ -42,8 +42,10 @@ async function compile(source, sourcemap = false) {
     jsx: 'automatic', platform: 'browser', target: 'safari15',
     // No source map: inline, it repeated the source in base64, 40% of a gzipped Canvas download, and only
     // DevTools reads it; the bundle is not minified, so it stays readable there. check.cjs asks for one to
-    // name the source line of an error; that bundle is never served.
+    // name the source line of an error; that bundle is never served, and its map leaves out the source,
+    // which the check has.
     sourcemap: sourcemap ? 'inline' : false,
+    sourcesContent: false,
     logLevel: 'silent',
     plugins: [{ name: 'canvas-imports', setup(build) {
       build.onResolve({ filter: /.*/ }, args => {

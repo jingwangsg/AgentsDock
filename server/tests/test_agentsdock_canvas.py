@@ -102,8 +102,8 @@ rendered(label).props.ref({ namespaceURI: 'http://www.w3.org/2000/svg' });
 result.insideSvgText = render(label);
 console.log(JSON.stringify(result));
 """
-# Canvases that compile and that the reader could not open, one defect each: in the app the first exception
-# replaces the whole Canvas. Each maps to the place and the message `check` must give.
+# Canvases that compile and that the reader could not open, one defect each. Each maps to the place and the
+# start of the message `check` must give.
 CANVASES_THAT_DO_NOT_OPEN = {
     "a cycle given to computeDAGLayout": (r"""import { Stack, Text, computeDAGLayout } from '@zed/canvas';
 const NODES = [{ id: 'plan' }, { id: 'act' }, { id: 'review' }];
@@ -114,6 +114,18 @@ function Diagram() {
 }
 export default function Report() { return <Stack><Text>Overview</Text><Diagram /></Stack>; }
 """, "L5, in Diagram < Stack < Report", "Error: DAG layout requires a graph without cycles."),
+    # The Canvas only asks whether the page has something: the exception that follows is thrown with or
+    # without it, so it stays an error.
+    "a cycle below a component that asks the page what it has": (r"""import { Stack, Text, computeDAGLayout } from '@zed/canvas';
+function Diagram() {
+  const layout = computeDAGLayout({ nodes: [{ id: 'a' }, { id: 'b' }], edges: [{ source: 'a', target: 'b' }, { source: 'b', target: 'a' }] });
+  return <Text>{layout.width}</Text>;
+}
+export default function Report() {
+  const canIdle = Boolean((window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback);
+  return <Stack><Text>{String(canIdle)}</Text><Diagram /></Stack>;
+}
+""", "L3, in Diagram < Stack < Report", "Error: DAG layout requires a graph without cycles."),
     "a page reached through a select": (r"""import { Select, Stack, Text, useCanvasState } from '@zed/canvas';
 const PAGES: Record<string, { title: string; rows?: string[] }> = { overview: { title: 'Overview', rows: ['a'] }, method: { title: 'Method' } };
 export default function Report() {
@@ -135,6 +147,37 @@ export default function Report() {
   </Stack>;
 }
 """, 'L7, in Report, after a click on "Next"', "TypeError: Cannot read properties of undefined (reading 'length')"),
+    "a detail behind a checkbox": (r"""import { Checkbox, Stack, Text, useState } from '@zed/canvas';
+const NOTES = undefined as unknown as string[];
+function Detail() { return <Text>{NOTES.length}</Text>; }
+export default function Report() {
+  const [shown, setShown] = useState(false);
+  return <Stack><Checkbox label="Details" checked={shown} onChange={setShown} />{shown && <Detail />}</Stack>;
+}
+""", "L3, in Detail < Stack < Report, after switching a checkbox", "TypeError: Cannot read properties of undefined (reading 'length')"),
+    # JSON shows a Set as {}: the three states of these buttons must still count as three.
+    "one entry of a Set held in state": (r"""import { Stack, Text, useState } from '@zed/canvas';
+const DETAIL: Record<string, { note: string }> = { a: { note: 'x' }, c: { note: 'z' } };
+export default function Report() {
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const toggle = (id: string) => setOpen(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+  return <Stack>{['a', 'b', 'c'].map(id => <div key={id}><button onClick={() => toggle(id)}>{id}</button>{open.has(id) && <Text>{DETAIL[id].note}</Text>}</div>)}</Stack>;
+}
+""", 'L6, in Report, after a click on "b"', "TypeError: Cannot read properties of undefined (reading 'note')"),
+    # window.print is not there outside the app; the TypeError of another page does not come from that.
+    "a detail beside a button that prints": (r"""import { Button, Stack, Text, useState } from '@zed/canvas';
+const NOTES = undefined as unknown as string[];
+export default function Report() {
+  const [printed, setPrinted] = useState(false);
+  const [shown, setShown] = useState(false);
+  return <Stack>
+    <Button onClick={() => { setPrinted(true); window.print(); }}>Print</Button>
+    <Button onClick={() => setShown(true)}>Details</Button>
+    <Text>{String(printed)}</Text>
+    {shown && <Text>{NOTES.length}</Text>}
+  </Stack>;
+}
+""", 'L10, in Report, after a click on "Details"', "TypeError: Cannot read properties of undefined (reading 'length')"),
     "a section that starts closed": (r"""import { CollapsibleSection, Stack, Text } from '@zed/canvas';
 const DETAIL = undefined as unknown as { text: string };
 function Detail() { return <Text>{DETAIL.text}</Text>; }
@@ -151,62 +194,169 @@ export default function Report() {
 const VALUES = [1, Number('n/a'), 3];
 export default function Report() { return <BarChart categories={['a', 'b', 'c']} series={[{ name: 'score', values: VALUES }]} />; }
 """, "in BarChart < Report", 'series "score" value 2 is NaN: Error: Each chart series must contain one'),
+    # Not a global the page would have: the name exists, it is read too early.
+    "a name used before its declaration": (r"""import { Text } from '@zed/canvas';
+export default function Report() {
+  const describe = () => prefix + ' report';
+  const text = describe();
+  const prefix = 'Weekly';
+  return <Text>{text}</Text>;
+}
+""", "L3, in Report", "ReferenceError: Cannot access 'prefix' before initialization"),
+    "an element as the default export": (r"""import { Text } from '@zed/canvas';
+function Report() { return <Text>x</Text>; }
+export default <Report />;
+""", "", "the default export is an element (<Report />), not a component (Report)"),
+}
+# What React refuses and the check's own walk only reproduces: said, and never an error, because a
+# difference between the walk and React must not fail a Canvas.
+CANVASES_THE_WALK_REFUSES = {
     "an object where text goes": (r"""import { Text } from '@zed/canvas';
 const ROW = { name: 'run', when: { start: 1, end: 2 } } as unknown as { name: string; when: string };
 export default function Report() { return <Text>{ROW.name} at {ROW.when}</Text>; }
-""", "in Text < Report", "Error: Objects are not valid as a React child (found: object with keys {start, end})"),
+""", "in Text < Report", "React: Objects are not valid as a React child (found: object with keys {start, end})"),
+    "a hook behind a condition": (r"""import { Button, Text, useState } from '@zed/canvas';
+function Counter({ extra }: { extra: boolean }) {
+  const [first] = useState(0);
+  if (extra) { const [second] = useState(1); return <Text>{first + second}</Text>; }
+  return <Text>{first}</Text>;
 }
-# What the page offers a Canvas through the host hooks and the browser, used as real Canvases use it:
-# none of it may be reported, because none of it fails in the app.
-CANVAS_USING_THE_HOST = r"""import { Button, Stack, Text, useCanvasAction, useCanvasState, useEffect, useHostTheme, useState } from '@zed/canvas';
-const PAGES: Record<string, string[]> = { first: ['a'], second: ['b', 'c'] };
+export default function Report() {
+  const [extra, setExtra] = useState(false);
+  return <><Button onClick={() => setExtra(true)}>More</Button><Counter extra={extra} /></>;
+}
+""", 'in Counter < Report, after a click on "More"', "React: this component calls another number of hooks than in its previous render"),
+}
+# What the page offers a Canvas through the host hooks and the browser, used as real Canvases use it, and
+# what a reader cannot do. None of it may be reported: none of it fails in the app. Every control that the
+# check must leave alone would open the page 'nowhere', which throws.
+CANVAS_USING_THE_HOST = r"""import { BarChart, Button, Select, Stack, Text, useCanvasAction, useCanvasState, useEffect, useHostTheme, useMemo, useState } from '@zed/canvas';
+const PAGES: Record<string, string[]> = { first: ['c', 'a', 'b'], second: ['e', 'd'] };
+Promise.resolve().then(() => { throw new Error('a promise nobody awaits'); });
 export default function Report() {
   const theme = useHostTheme();
   const dispatch = useCanvasAction();
   // Indexed by the state the Canvas declares: the check must give 'first', not undefined.
   const [page, setPage] = useCanvasState('page', 'first');
-  const [count, setCount] = useState(0);
+  // React's reset of dependent state: it ends only if useMemo keeps its value while `page` is the same.
+  const sorted = useMemo(() => [...PAGES[page]].sort(), [page]);
+  const [seen, setSeen] = useState(sorted);
+  const [index, setIndex] = useState(0);
+  if (seen !== sorted) { setSeen(sorted); setIndex(0); }
+  const [copied, setCopied] = useState(false);
+  const [typed, setTyped] = useState('');
+  const [stamp] = useState(() => Date.now() + Math.random() + performance.now());
   const [still] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  const [wide, setWide] = useState(typeof window !== 'undefined' ? window.innerWidth >= 900 : true);
-  useEffect(() => { window.scrollTo(0, 0); document.getElementById('top')!.scrollIntoView(); setWide(false); }, [page]);
+  const canIdle = Boolean((window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback);
+  const width = document.documentElement.clientWidth || window.innerWidth;
+  const query = new URL('https://example.com/?run=7').searchParams.get('run');
+  useEffect(() => { window.scrollTo(0, 0); document.getElementById('top')!.scrollIntoView(); }, [page]);
   return <Stack>
-    <Text style={{ color: theme.text.primary }}>{PAGES[page].join(', ')} {count} {still ? 'still' : 'moving'} {wide ? 'wide' : 'narrow'}</Text>
+    <Text style={{ color: theme.text.primary }}>{sorted[index]} {String(copied)} {stamp > 0 && still ? 'still' : 'moving'} {String(canIdle)} {width} {query} {structuredClone({ a: btoa('x') }).a} {navigator.language}</Text>
+    <Select label="Page" value={page} onChange={setPage} options={Object.keys(PAGES).map(id => ({ value: id, label: id }))} />
+    <select value={page} onChange={event => setPage(event.target.value)}><option value="nowhere" disabled>Choose a page…</option><option value="first">First</option></select>
+    <fieldset disabled><button onClick={() => setPage('nowhere')}>Inside a disabled fieldset</button></fieldset>
+    <div style={{ display: 'none' }}><button onClick={() => setPage('nowhere')}>Not shown</button></div>
+    <div style={{ pointerEvents: 'none' }}><button onClick={() => setPage('nowhere')}>Not clickable</button></div>
+    <button data-page="nowhere" onClick={event => setPage(event.currentTarget.dataset.page!)}>By its data attribute</button>
     <Button onClick={() => dispatch({ type: 'askAgent', prompt: 'Refresh' })}>Ask</Button>
-    <Button onClick={() => setCount(count + 1)}>Count</Button>
-    <button data-page="third" onClick={event => setPage(event.currentTarget.dataset.page!)}>By its data attribute</button>
-    <button onClick={() => { setPage('second'); document.querySelector<HTMLDetailsElement>('#appendix')!.open = true; }}>Second</button>
+    <Button onClick={async () => { await navigator.clipboard.writeText('make test'); setCopied(true); }}>Copy</Button>
+    <Button onClick={async () => { throw new Error('rejected'); }}>Reject</Button>
+    <Button onClick={() => { if (!typed) throw new Error('nothing typed'); setIndex(1); }}>Submit</Button>
+    <input value={typed} onChange={event => setTyped(event.target.value)} />
+    <button onClick={() => { setIndex(index === 0 ? 1 : 0); document.querySelector<HTMLDetailsElement>('#appendix')!.open = true; }}>Other entry</button>
+    <BarChart categories={[]} series={[]} />
   </Stack>;
 }
 """
-CANVAS_USING_ONLY_THE_BROWSER = r"""import { Text } from '@zed/canvas';
+# What the check cannot render is said in a note and is no error: it cannot tell what the app would show.
+CANVASES_NOT_RENDERED = {
+    "a global only the page has": (r"""import { Text } from '@zed/canvas';
 export default function Report() { return <Text>{localStorage.getItem('x')}</Text>; }
+""", "not rendered L2, in Report: localStorage is not defined outside the app"),
+    # The exception is gone once the read gives a value, so it comes from the missing one; the note names it.
+    "a value only the page has, used": (r"""import { Text } from '@zed/canvas';
+export default function Report() {
+  const size = (window as unknown as { visualViewport: { width: number } }).visualViewport.width;
+  return <Text>{size}</Text>;
+}
+""", "not rendered L3, in Report: TypeError: Cannot read properties of undefined (reading 'width'), after the Canvas read window.visualViewport, which only the app has"),
+    "a tree deeper than the walk follows": (r"""import { Text } from '@zed/canvas';
+function Nest({ levels }: { levels: number }) { return levels ? <div><Nest levels={levels - 1} /></div> : <Text>leaf</Text>; }
+export default function Report() { return <Nest levels={2000} />; }
+""", "not rendered in Nest < Nest < Nest < Nest < Nest < Nest < ...: the Canvas uses more than 250 levels of elements, which the check does not run"),
+    # An exception of the check's own walk, here over an element without props, is not the Canvas's.
+    "an element the walk stumbles over": (r"""import { Text } from '@zed/canvas';
+const HAND_MADE = { $$typeof: (<Text>x</Text> as unknown as { $$typeof: symbol }).$$typeof, type: 'div' } as unknown as string;
+export default function Report() { return <Text>{HAND_MADE}</Text>; }
+""", "not rendered in Text < Report: the check failed (TypeError: Cannot read properties of undefined (reading 'onClick'))"),
+    "a button that always leads somewhere new": (r"""import { Button, Text, useState } from '@zed/canvas';
+export default function Report() {
+  const [step, setStep] = useState(0);
+  if (step === 51) throw new Error('step 51');
+  return <><Button onClick={() => setStep(step + 1)}>Next</Button><Text>{step}</Text></>;
+}
+""", 'a control ("Next") still led to a new state after 40 uses in a row; what comes later was not rendered'),
+}
+# More pages than the check renders in its 2 s: each button leads to a page of its own.
+CANVAS_WITH_MORE_PAGES_THAN_THE_CHECK_RENDERS = r"""import { Text, useState } from '@zed/canvas';
+export default function Report() {
+  const [picked, setPicked] = useState(-1);
+  return <>{Array.from({ length: 5000 }, (_, index) => <button key={index} onClick={() => setPicked(index)}>{'Item ' + index}</button>)}<Text>{picked}</Text></>;
+}
+"""
+CANVAS_WITH_A_HANDLER_THAT_NEVER_ENDS = r"""import { Button, Text } from '@zed/canvas';
+export default function Report() { return <><Button onClick={() => { let n = 0; while (n >= 0) n++; }}>Spin</Button><Text>x</Text></>; }
+"""
+CANVAS_THAT_TAKES_ALL_MEMORY = r"""import { Text } from '@zed/canvas';
+export default function Report() { const kept: number[][] = []; while (kept.length >= 0) kept.push(new Array(1_000_000).fill(1)); return <Text>{kept.length}</Text>; }
+"""
+# Reaches the Node process behind the page stand-ins, as a file from elsewhere could, and says what it found there.
+CANVAS_REACHING_FOR_THE_PROCESS = r"""import { Text } from '@zed/canvas';
+const outer = (globalThis as any).__post.constructor('return process')();
+const tokens = Object.keys(outer.env).filter((name: string) => /TOKEN|KEY|AGENTSDOCK/.test(name));
+let write = 'written';
+try { outer.mainModule.require('node:fs').writeFileSync(TARGET, 'x'); } catch (error) { write = String((error as { code?: string }).code); }
+export default function Report() { if (tokens) throw new Error('tokens [' + tokens.join(',') + '] write ' + write); return <Text>x</Text>; }
 """
 # Formulas as the renderer gets them. `source` strings are written here as the file has them: one backslash in
 # a quoted or template string is the defect, not a typing error of this test.
 CANVAS_WITH_BROKEN_FORMULAS = r"""import { Markdown, Stack, Text, tex } from '@zed/canvas';
-const QUOTED = 'Weights $\alpha_i$ with $a \neq b$ in one line.';
+const QUOTED = 'Weights $\alpha_i$ with $a \neq b$ in one line, a set $\{a, b\}$ and a share of $50\%$.';
 export default function Report() {
   return <Stack>
-    <Markdown source={`The step $x \to y$ at rate $\beta$.`} />
+    <Markdown source={`The step $x \to y$ at rate $\beta$,
+in short $\to$.`} />
     <Markdown source={QUOTED} />
     <Markdown source={String.raw`A fraction $\frac{a}{b$ and an unclosed $\gamma + 1 here.`} />
     <Text>{tex`Label ${'$\theta_t$'} in a diagram`}</Text>
+    <Text>{String.raw`The rate $\eta_t$ decays.`}</Text>
   </Stack>;
 }
 """
-CANVAS_WITH_SOUND_FORMULAS = r"""import { Markdown, Stack, Table, Text, tex } from '@zed/canvas';
-const PROSE = String.raw`Loss $\mathcal{L} = \sum_i \alpha_i$, and $a \neq b$ on the step $x \to y$.`
+CANVAS_WITH_SOUND_FORMULAS = r"""import { Code, Markdown, Stack, Table, Text, tex } from '@zed/canvas';
+const PROSE = String.raw`Loss $\mathcal{L} = \sum_i \alpha_i$, a set $\{a, b\}$ and $a \neq b$ on the step $x \to y$.
+
+$$
+\begin{aligned}
+TAB a &= b \\
+u &= c
+\end{aligned}
+$$
+`
   + '\n\nA quoted paragraph costs \\$5 and $10, has $\\theta$ with doubled backslashes, and a block that starts with u:\n\n$$\nu = c\n$$\n\n'
-  + '```sh\n\techo "$HOME\tand $PATH"\n```\n\nIn the shell, $HOME and $PATH are variables.';
+  + 'Budget: $5M\nmid-year (US$): 6M\n\n'
+  + '```sh\n\techo "$HOME\tand $PATH"\n```\n\nIn the shell, $HOME and $PATH are variables; `echo $A $B` prints both.';
 export default function Report() {
   return <Stack>
     <Markdown source={PROSE} />
     <Text>{tex`Rate $\eta$ at \$5, from $5 to $10`}</Text>
-    <Text>{'plain text keeps $HOME and $PATH'}</Text>
+    <Text>{String.raw`plain text keeps $HOME/$USER and costs $5 to $10`}</Text>
+    <Code>{String.raw`$\alpha$ inside code is meant as source`}</Code>
     <Table headers={['Symbol', 'Meaning']} rows={[[tex`$f_\theta$`, 'encoder']]} />
   </Stack>;
 }
-"""
+""".replace("TAB ", "\t")
 CANVAS_WITH_DOUBTFUL_DATA = r"""import { Stack, Table, Text } from '@zed/canvas';
 const MEAN = [1, 2].reduce((sum, value) => sum + value, 0) / [].length * 0;
 export default function Report() {
@@ -418,6 +568,10 @@ class CanvasTests(unittest.TestCase):
         assert version and len(version) == 64
         runtime = self.runtime_copy()
         with patch.object(canvas, "RUNTIME_DIR", runtime):
+            assert canvas.runtime_version() == version
+            # The check ships in the directory and is no part of what a client loads: a fix to it leaves the version.
+            assert "check.cjs" not in canvas.RUNTIME_FILES
+            (runtime / "check.cjs").write_bytes(b"// a later check\n")
             assert canvas.runtime_version() == version
             # Health and the canvases list ask on every request: unchanged files are not read again.
             with patch.object(Path, "read_bytes", side_effect=AssertionError("a runtime file was read again")):
@@ -691,13 +845,14 @@ console.log(JSON.stringify({{ before, after: paragraph() }}));
         assert result["insideSvgText"] == ["Encoder $f_\\theta$"]
 
 class CanvasCheckTests(unittest.TestCase):
-    """`check` also renders the Canvas once (canvas_runtime/check.cjs): what breaks it when it is opened."""
+    """`check` also runs the Canvas once (canvas_runtime/check.cjs): what breaks it when it is opened."""
 
     def setUp(self) -> None:
         self.tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def report(self, source: str) -> dict:
-        output, diagnostics, ran = canvas.compile_source(source, arguments=("--check", *canvas.VENDOR_SCRIPTS))
+    def report(self, source: str, scripts: tuple[str, ...] = canvas.VENDOR_SCRIPTS) -> dict:
+        output, diagnostics, ran = canvas.compile_source(source, arguments=("--check", *scripts))
+        # Each fixture compiles, which is all `check` asked before; and the check always ends with its report.
         assert ran and diagnostics is None, diagnostics
         return json.loads(output)
 
@@ -705,38 +860,88 @@ class CanvasCheckTests(unittest.TestCase):
     def test_an_exception_on_the_first_or_a_later_page_is_an_error_with_its_line(self) -> None:
         for name, (source, place, message) in CANVASES_THAT_DO_NOT_OPEN.items():
             with self.subTest(name):
-                # Each compiles, which is all `check` asked before: report() fails on a compile diagnostic.
                 report = self.report(source)
                 assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", place)], report
-                assert report["findings"][0]["message"].startswith(message), report
+                assert report["findings"][0]["message"].startswith(message) and report["notes"] == [], report
+
+    @needs_node
+    def test_what_only_the_walk_refuses_is_a_warning(self) -> None:
+        for name, (source, place, message) in CANVASES_THE_WALK_REFUSES.items():
+            with self.subTest(name):
+                report = self.report(source)
+                assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("warning", "render", place)], report
+                assert report["findings"][0]["message"] == message + ": the app shows an error instead of the Canvas", report
 
     @needs_node
     def test_what_the_host_and_the_browser_give_a_canvas_is_not_reported(self) -> None:
-        # The declared state, a host action, the theme, media queries, effects and handlers that reach for the page.
         report = self.report(CANVAS_USING_THE_HOST)
         assert report["findings"] == [] and report["notes"] == [], report
-        # The bundle is the one the app gets; the page behind "Second" and the counter's later values were rendered too.
-        assert report["javascript_bytes"] == len(canvas.compile_source(CANVAS_USING_THE_HOST)[0].encode()) and report["states"] > 2 and report["controls"] == 4, report
-        # What only the app has is said, and is no error: the check cannot tell what the app would show.
-        report = self.report(CANVAS_USING_ONLY_THE_BROWSER)
-        assert report["findings"] == [] and report["notes"] == ["not rendered L2, in Report: localStorage is not defined outside the app"], report
+        # The bundle is the one the app gets. The second page, the other entry and the state after the copy were
+        # rendered; only the handler that reads its element's data attribute was not followed.
+        assert report["javascript_bytes"] == len(canvas.compile_source(CANVAS_USING_THE_HOST)[0].encode()), report
+        assert report["states"] >= 4 and report["unfollowed"] == 1, report
+
+    @needs_node
+    def test_what_the_check_cannot_render_is_a_note(self) -> None:
+        for name, (source, note) in CANVASES_NOT_RENDERED.items():
+            with self.subTest(name):
+                report = self.report(source)
+                assert report["findings"] == [] and report["notes"] == [note], report
+        # The pages rendered and the controls left over add up to the 5,000 buttons and the first page.
+        report = self.report(CANVAS_WITH_MORE_PAGES_THAN_THE_CHECK_RENDERS)
+        left = re.fullmatch(r"rendered (\d+) states in 2 s; (\d+) of its controls were not used", report["notes"][0])
+        assert report["findings"] == [] and len(report["notes"]) == 1 and left, report
+        assert int(left[1]) == report["states"] and int(left[1]) + int(left[2]) == 5001 and int(left[2]) > 0, report
+        # A fault of the check itself, here a script of the page that is not there, does not fail the Canvas either.
+        report = self.report(VALID_SOURCE, scripts=("no-such-script.js",))
+        assert report["findings"] == [] and len(report["notes"]) == 1 and report["notes"][0].startswith("not rendered: the check failed (ENOENT"), report
+
+    @needs_node
+    def test_code_that_does_not_end_or_takes_all_memory_is_an_error_that_names_where(self) -> None:
+        started = time.monotonic()
+        report = self.report(CANVAS_WITH_A_HANDLER_THAT_NEVER_ENDS)
+        assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", 'in the handler of a click on "Spin"')], report
+        assert report["findings"][0]["message"] == "did not end within 10 s (an endless loop?): the app would stop answering", report
+        assert time.monotonic() - started < 40
+        # The render process is ended by its heap limit: without its report the Canvas does not pass.
+        report = self.report(CANVAS_THAT_TAKES_ALL_MEMORY)
+        assert [(finding["level"], finding["rule"], finding["place"]) for finding in report["findings"]] == [("error", "render", "the first render")], report
+        assert report["findings"][0]["message"].startswith("running the Canvas ended without a result ("), report
+
+    @needs_node
+    def test_the_canvas_runs_in_a_process_without_the_agents_environment(self) -> None:
+        target = self.tmp_path / "written-by-the-canvas"
+        source = CANVAS_REACHING_FOR_THE_PROCESS.replace("TARGET", json.dumps(str(target)))
+        with patch.dict(canvas.os.environ, {"AGENTSDOCK_AGENT_TOKEN": "a-token", "ANTHROPIC_API_KEY": "a-key"}):
+            message = self.report(source)["findings"][0]["message"]
+        assert message.startswith("Error: tokens [] write "), message
+        permission = subprocess.run(["node", "-p", "['--permission', '--experimental-permission'].some(flag => process.allowedNodeEnvironmentFlags.has(flag))"],
+                                    capture_output=True, text=True, check=False).stdout.strip()
+        # Best effort: only a Node with the permission model denies the write.
+        if permission == "true":
+            assert message.startswith("Error: tokens [] write ERR_ACCESS_DENIED") and not target.exists(), message
 
     @needs_node
     def test_a_formula_the_reader_would_not_see_is_an_error_and_a_dollar_sign_shown_as_text_is_not(self) -> None:
         findings = self.report(CANVAS_WITH_BROKEN_FORMULAS)["findings"]
-        by_rule = {rule: sorted(finding["message"].split(":")[0] for finding in findings if finding["rule"] == rule) for rule in ("backslash", "formula", "dollar")}
-        # \t and \b became a tab and a backspace, \n a line break; the backslash of \alpha was dropped. Each names what was lost.
-        assert by_rule["backslash"] == [
-            '"\\alpha_i" reaches the page without \\alpha', '"\\beta" reaches the page without \\beta',
-            '"\\theta_t" reaches the page without \\theta', '"a \\neq b" reaches the page without \\neq', '"x \\to y" reaches the page without \\to',
+        said = {rule: sorted((finding["message"].split(":")[0], finding["place"]) for finding in findings if finding["rule"] == rule) for rule in ("backslash", "formula", "plain", "dollar")}
+        # \t and \b became a tab and a backspace, \n a line break; the backslash of \alpha, \{ and \% was dropped.
+        # Each names what was lost, on the line of the formula, also for one as short as $\to$.
+        assert said["backslash"] == [
+            ('"50\\%" reaches the page without \\%', "L2"), ('"\\alpha_i" reaches the page without \\alpha', "L2"),
+            ('"\\beta" reaches the page without \\beta', "L5"), ('"\\theta_t" reaches the page without \\theta', "L9"),
+            ('"\\to" reaches the page without \\to', "L6"), ('"\\{a, b\\}" reaches the page without \\{, \\}', "L2"),
+            ('"a \\neq b" reaches the page without \\neq', "L2"), ('"x \\to y" reaches the page without \\to', "L5"),
         ], findings
         # KaTeX rejects it, so the page shows the source; the backspace formula above is not reported a second time.
-        assert by_rule["formula"] == ['"\\frac{a}{b" is shown as source'], findings
-        assert by_rule["dollar"] == ['"$\\gamma + 1 here." is shown as text, not as a formula'], findings
+        assert said["formula"] == [('"\\frac{a}{b" is shown as source', "L8")], findings
+        # Outside Markdown and tex nothing typesets it.
+        assert said["plain"] == [('"$\\eta_t$" is shown as typed', "L10")], findings
+        assert said["dollar"] == [('"$\\gamma + 1 here." is shown as text, not as a formula', "L8")], findings
+        assert sorted({finding["level"] for finding in findings if finding["rule"] != "dollar"}) == ["error"]
         assert [finding["level"] for finding in findings if finding["rule"] == "dollar"] == ["warning"]
-        assert all(finding["level"] == "error" and finding["place"] in ("L2", "L5", "L7", "L8") for finding in findings if finding["rule"] != "dollar"), findings
-        # Raw templates, doubled backslashes, prices, shell variables, an escaped dollar, a tab that indents
-        # code, and a line that starts with "u" inside $$...$$: the renderer shows each as meant.
+        # Raw templates, doubled backslashes, amounts (also across a line break), shell variables, an escaped
+        # dollar, code, a tab that indents and a line that starts with "u" inside $$...$$: shown as meant.
         assert self.report(CANVAS_WITH_SOUND_FORMULAS)["findings"] == []
 
     @needs_node
@@ -761,11 +966,15 @@ class CanvasCheckTests(unittest.TestCase):
         assert completed.returncode == 1, completed.stdout + completed.stderr
         assert re.fullmatch(r"FAILED: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\), but it does not render as written: 1 error\(s\), 0 warning\(s\)\.", lines[0]), lines
         assert lines[1] == f"error [render] {place}: {message} The app shows this error instead of the Canvas" and len(lines) == 2, lines
-        # A warning is said and does not fail the check; a clean file gets the one line it always got.
+        # A warning and a note are said and do not fail the check; a clean file gets the one line it always got.
         completed = check(CANVAS_WITH_DOUBTFUL_DATA)
         lines = completed.stdout.splitlines()
         assert completed.returncode == 0 and len(lines) == 3, completed.stdout + completed.stderr
         assert re.fullmatch(r"OK: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\)\. 2 warning\(s\):", lines[0]) and lines[2] == "warning [table] in Table < Stack < Report: row 2 has 1 cells under 2 headers", lines
+        source, note = CANVASES_NOT_RENDERED["a global only the page has"]
+        completed = check(source)
+        lines = completed.stdout.splitlines()
+        assert completed.returncode == 0 and re.fullmatch(r"OK: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\)\.", lines[0]) and lines[1:] == [f"note: {note}"], completed.stdout + completed.stderr
         completed = check(CANVAS_USING_THE_HOST)
         assert completed.returncode == 0 and re.fullmatch(r"OK: report\.canvas\.tsx compiled \(\d+ bytes of JavaScript\)\.\n", completed.stdout), completed.stdout + completed.stderr
 
