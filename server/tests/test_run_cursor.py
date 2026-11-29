@@ -4837,6 +4837,240 @@ time.sleep(60)
         self.assertEqual(len(stream_logs), 1)
         self.assertIn("ceiling=line_bytes", stream_logs[0])
 
+    async def test_derive_cursor_interrupted_subagents_drops_subagent_completed_during_in_turn_continue(self) -> None:
+        big_msg = {
+            "type": "assistant",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "X" * 1600}]},
+        }
+        error_result = {
+            "type": "result",
+            "subtype": "error",
+            "is_error": True,
+            "result": "Start 2 failed",
+            "session_id": "cursor-sess-test",
+        }
+        agent_server.CURSOR_MAX_STREAM_EVENTS = self.previous_max_stream_events
+        agent_server.CURSOR_MAX_STREAM_BYTES = 1800
+
+        # 1. Start 1 hits stream ceiling with two open sub-agents (agent-done, agent-open).
+        #    Start 2 resumes and cleanly completes agent-done, leaves agent-open untouched,
+        #    and then fails uncleanly with no open task in Start 2.
+        #    derive_cursor_interrupted_subagents must offer only agent-open.
+        with self._stepped_clock():
+            self.session.pop("cursor_session_id", None)
+            self.session.pop("cursor_interrupted_subagents", None)
+            script = self._retried_cli(
+                {
+                    "events": [
+                        *self._task("task-done-1", "Worker that finishes in continue"),
+                        *self._task("task-open-1", "Worker still interrupted"),
+                        big_msg,
+                    ],
+                    "root": "root-1",
+                },
+                {
+                    "events": [
+                        *self._task(
+                            "task-done-2",
+                            "Resume worker that finishes",
+                            resume="agent-done",
+                            result={"success": {"agentId": "agent-done", "summary": "Completed"}},
+                        ),
+                        error_result,
+                    ],
+                    "root": "root-2",
+                },
+            )
+            self._sub_agent_stores({"agent-done": "task-done-1", "agent-open": "task-open-1"})
+            events = await self._run_script(script, run_id="run-ceiling-partial-complete")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertIsNone(self.session.get("cursor_interrupted_subagents"))
+        derived, provider_id, source_run_id, kept_runs = agent_server.derive_cursor_interrupted_subagents(
+            events,
+            fallback_cwd=str(self.cwd),
+            provider_id="cursor-sess-test",
+        )
+        self.assertEqual(provider_id, "cursor-sess-test")
+        self.assertEqual(source_run_id, "run-ceiling-partial-complete")
+        self.assertEqual(
+            derived,
+            [{"agent_id": "agent-open", "description": "Worker still interrupted", "kind": "generalPurpose"}],
+        )
+        self.assertEqual(kept_runs, {"agent-open": 1})
+
+        # 2. If the only interrupted sub-agent is resumed and cleanly completed in Start 2
+        #    before Start 2 fails uncleanly, nothing should be re-offered.
+        with self._stepped_clock():
+            self.session.pop("cursor_interrupted_subagents", None)
+            script = self._retried_cli(
+                {"events": [*self._task("task-only-1", "Solo worker"), big_msg], "root": "root-3"},
+                {
+                    "events": [
+                        *self._task(
+                            "task-only-2",
+                            "Resume solo worker",
+                            resume="agent-only",
+                            result={"success": {"agentId": "agent-only", "summary": "Done"}},
+                        ),
+                        error_result,
+                    ],
+                    "root": "root-4",
+                },
+            )
+            self._sub_agent_stores({"agent-only": "task-only-1"})
+            events = await self._run_script(script, run_id="run-ceiling-solo-complete")
+        self.assertTrue(events[-1]["is_error"])
+        derived, provider_id, source_run_id, kept_runs = agent_server.derive_cursor_interrupted_subagents(
+            events,
+            fallback_cwd=str(self.cwd),
+            provider_id="cursor-sess-test",
+        )
+        self.assertEqual(derived, [])
+        self.assertEqual(provider_id, "cursor-sess-test")
+        self.assertIsNone(source_run_id)
+        self.assertEqual(kept_runs, {})
+
+        # 3. If a sub-agent is interrupted, resumed & completed, and then resumed & interrupted
+        #    a third time in the same run_id, it must be offered again with all 3 runs counted.
+        with self._stepped_clock():
+            self.session.pop("cursor_interrupted_subagents", None)
+            script = self._retried_cli(
+                {"events": [*self._task("task-re-1", "First pass"), big_msg], "root": "root-5"},
+                {
+                    "events": [
+                        *self._task(
+                            "task-re-2",
+                            "Second pass completed",
+                            resume="agent-re",
+                            result={"success": {"agentId": "agent-re", "summary": "Pass 2 done"}},
+                        ),
+                        *self._task("task-re-3", "Third pass cut off", resume="agent-re"),
+                        error_result,
+                    ],
+                    "root": "root-6",
+                },
+            )
+            self._sub_agent_stores({"agent-re": "task-re-1"})
+            events = await self._run_script(script, run_id="run-ceiling-reinterrupted")
+        self.assertTrue(events[-1]["is_error"])
+        derived, provider_id, source_run_id, kept_runs = agent_server.derive_cursor_interrupted_subagents(
+            events,
+            fallback_cwd=str(self.cwd),
+            provider_id="cursor-sess-test",
+        )
+        self.assertEqual(source_run_id, "run-ceiling-reinterrupted")
+        self.assertEqual(
+            derived,
+            [{"agent_id": "agent-re", "description": "Third pass cut off", "kind": "generalPurpose"}],
+        )
+        self.assertEqual(kept_runs, {"agent-re": 3})
+
+    async def test_bounded_stream_line_reader_multi_chunk_drain_cap_eof_and_timeout(self) -> None:
+        # 1. Multi-chunk oversized line with rolling tail across chunk boundaries, mid-chunk newline,
+        #    and preservation of the next normal line in _buf.
+        stream = asyncio.StreamReader()
+        reader = agent_server.BoundedStreamLineReader(
+            stream,
+            limit=1200,
+            head_bytes=512,
+            tail_bytes=256,
+            chunk_bytes=1024,
+        )
+        oversized_line = b"HEAD_MARKER_" + (b"x" * 4800) + b"_TAIL_MARKER\n"
+        next_normal_line = b'{"type":"result","ok":true}\n'
+        stream.feed_data(oversized_line + next_normal_line)
+        stream.feed_eof()
+
+        raw, total, head, tail, has_newline = await reader.readline()
+        self.assertIsNone(raw)
+        self.assertEqual(total, len(oversized_line))
+        self.assertTrue(has_newline)
+        self.assertEqual(len(head), 512)
+        self.assertTrue(head.startswith(b"HEAD_MARKER_"))
+        self.assertEqual(len(tail), 256)
+        self.assertTrue(tail.endswith(b"_TAIL_MARKER\n"))
+
+        raw2, total2, head2, tail2, has_newline2 = await reader.readline()
+        self.assertEqual(raw2, next_normal_line)
+        self.assertEqual(total2, len(next_normal_line))
+        self.assertEqual(head2, b"")
+        self.assertEqual(tail2, b"")
+        self.assertTrue(has_newline2)
+
+        raw_eof, total_eof, _, _, has_nl_eof = await reader.readline()
+        self.assertEqual(raw_eof, b"")
+        self.assertEqual(total_eof, 0)
+        self.assertFalse(has_nl_eof)
+
+        # 2. max_drain_bytes stops draining an oversized line without a newline.
+        stream_cap = asyncio.StreamReader()
+        reader_cap = agent_server.BoundedStreamLineReader(
+            stream_cap,
+            limit=1200,
+            head_bytes=512,
+            tail_bytes=256,
+            chunk_bytes=1024,
+        )
+        stream_cap.feed_data(b"CAP_HEAD_" + (b"z" * 10000))
+        raw_cap, total_cap, head_cap, tail_cap, has_nl_cap = await reader_cap.readline(max_drain_bytes=2500)
+        self.assertIsNone(raw_cap)
+        self.assertEqual(total_cap, 2501)
+        self.assertFalse(has_nl_cap)
+        self.assertEqual(len(head_cap), 512)
+        self.assertTrue(head_cap.startswith(b"CAP_HEAD_"))
+        self.assertEqual(len(tail_cap), 256)
+
+        # 3. Oversized line ending at EOF without a newline returns has_newline=False and clean EOF next.
+        stream_eof = asyncio.StreamReader()
+        reader_eof = agent_server.BoundedStreamLineReader(
+            stream_eof,
+            limit=1200,
+            head_bytes=512,
+            tail_bytes=256,
+            chunk_bytes=1024,
+        )
+        eof_payload = b"EOF_HEAD_" + (b"e" * 3480) + b"_EOF_TAIL"
+        stream_eof.feed_data(eof_payload)
+        stream_eof.feed_eof()
+        raw_e, total_e, head_e, tail_e, has_nl_e = await reader_eof.readline()
+        self.assertIsNone(raw_e)
+        self.assertEqual(total_e, len(eof_payload))
+        self.assertFalse(has_nl_e)
+        self.assertTrue(head_e.startswith(b"EOF_HEAD_"))
+        self.assertTrue(tail_e.endswith(b"_EOF_TAIL"))
+        self.assertEqual(await reader_eof.readline(), (b"", 0, b"", b"", False))
+
+        # 4. State survives asyncio.wait_for timeouts mid-oversized-line without dropping head or next line.
+        stream_to = asyncio.StreamReader()
+        reader_to = agent_server.BoundedStreamLineReader(
+            stream_to,
+            limit=1200,
+            head_bytes=512,
+            tail_bytes=256,
+            chunk_bytes=1024,
+        )
+        part1 = b"TIMEOUT_HEAD_" + (b"a" * 2400)
+        part2 = (b"b" * 1600) + b"_TIMEOUT_TAIL\n"
+        trailing_normal = b'{"type":"assistant"}\n'
+        stream_to.feed_data(part1)
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(reader_to.readline(), timeout=0.02)
+        stream_to.feed_data(part2 + trailing_normal)
+        stream_to.feed_eof()
+        raw_t, total_t, head_t, tail_t, has_nl_t = await reader_to.readline()
+        self.assertIsNone(raw_t)
+        self.assertEqual(total_t, len(part1) + len(part2))
+        self.assertTrue(has_nl_t)
+        self.assertEqual(len(head_t), 512)
+        self.assertTrue(head_t.startswith(b"TIMEOUT_HEAD_"))
+        self.assertEqual(len(tail_t), 256)
+        self.assertTrue(tail_t.endswith(b"_TIMEOUT_TAIL\n"))
+        raw_t2, total_t2, _, _, has_nl_t2 = await reader_to.readline()
+        self.assertEqual(raw_t2, trailing_normal)
+        self.assertEqual(total_t2, len(trailing_normal))
+        self.assertTrue(has_nl_t2)
+
     async def test_thinking_deltas_publish_one_block_per_completed_thought(
         self,
     ) -> None:

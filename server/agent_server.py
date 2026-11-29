@@ -34843,11 +34843,11 @@ def derive_cursor_interrupted_subagents(
     target_clean = bool(target_info and target_info["clean_success"])
     if target_clean:
         return [], run_provider_id, None, {}
-    cut_off = [
-        entry for entry in target_calls.values()
-        if entry["state"] in {"open", "background"}
-    ]
-    if not cut_off:
+    has_cut_off = any(
+        entry["state"] in {"open", "background"}
+        for entry in target_calls.values()
+    )
+    if not has_cut_off:
         return [], run_provider_id, None, {}
 
     stores = cursor_history.subagent_transcripts(
@@ -34858,17 +34858,21 @@ def derive_cursor_interrupted_subagents(
     if not stores:
         return [], run_provider_id, None, {}
 
-    resolved: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
-    for entry in cut_off:
+    resolved_all: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+    for entry in target_calls.values():
         found = None
         for lookup_key in (entry["resume"], entry["raw_resume"], entry["call_id"]):
             if lookup_key and lookup_key in stores:
                 found = stores[lookup_key]
                 break
         if found is not None:
-            resolved.append((entry, found[0], found[1]))
+            resolved_all.append((entry, found[0], found[1]))
 
-    if not resolved:
+    resolved_cut_off = [
+        item for item in resolved_all
+        if item[0]["state"] in {"open", "background"}
+    ]
+    if not resolved_cut_off:
         return [], run_provider_id, None, {}
 
     if not run_provider_id:
@@ -34882,7 +34886,7 @@ def derive_cursor_interrupted_subagents(
         if run_started_ms is None:
             return [], None, None, {}
         roots: set[str] = set()
-        for _, store, _ in resolved:
+        for _, store, _ in resolved_cut_off:
             root_parent = str(store.get("root_parent_id") or "").strip()
             if not root_parent:
                 continue
@@ -34899,14 +34903,23 @@ def derive_cursor_interrupted_subagents(
 
     by_agent_id: OrderedDict[str, dict[str, Any]] = OrderedDict()
     kept_runs_by_agent: dict[str, int] = {}
-    for entry, store, transcript in resolved:
+    for entry, store, transcript in resolved_all:
         if store.get("root_parent_id") != run_provider_id:
+            continue
+        agent_id = str(store["id"])
+        # A later in-turn continue (e.g. after a stream ceiling) can resume and cleanly
+        # finish an earlier cut-off sub-agent in the same run_id; drop it instead of
+        # re-offering it on the next turn.
+        if entry["state"] == "closed":
+            by_agent_id.pop(agent_id, None)
+            kept_runs_by_agent.pop(agent_id, None)
             continue
         if entry["state"] == "background":
             check_run_index = None if tail_truncated else entry["run_index"]
             if _subagent_run_ended_in_transcript(transcript, check_run_index):
+                by_agent_id.pop(agent_id, None)
+                kept_runs_by_agent.pop(agent_id, None)
                 continue
-        agent_id = str(store["id"])
         tool_input = entry["tool"].get("input") if isinstance(entry["tool"].get("input"), dict) else {}
         by_agent_id[agent_id] = {
             "agent_id": agent_id,
@@ -72992,7 +73005,6 @@ async def _run_cursor_process_impl(
                                 ),
                                 "exit_code": None,
                             })
-                            had_progress = True
                             tool_calls.pop(oversized_call_id, None)
                             model_response_started_monotonic = (
                                 event_monotonic if not tool_calls else None
