@@ -26,6 +26,7 @@ const BLOCKED_GUEST_NAVIGATION_PROTOCOLS = new Set([
   'devtools:',
   'chrome:',
   'chrome-extension:',
+  'chrome-untrusted:',
   'agentsdock-media:',
   'agentsdock-canvas:'
 ])
@@ -58,17 +59,34 @@ export function configureBrowserTabPermissions(
   })
 }
 
+export interface BrowserWebviewGuardOptions {
+  /** When supplied, only partitions currently prepared by AppService may attach a <webview>. */
+  isPreparedPartition?: (partition: string) => boolean
+}
+
 export function installBrowserWebviewGuards(
   window: Pick<BrowserWindow, 'webContents'>,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  options?: BrowserWebviewGuardOptions
 ): void {
   // Browser tabs are plain web pages inside <webview>: no preload, no Node, sandboxed like the app.
   window.webContents.on('will-attach-webview', (event, webPreferences, params) => {
     delete webPreferences.preload
     webPreferences.nodeIntegration = false
+    webPreferences.nodeIntegrationInSubFrames = false
+    webPreferences.nodeIntegrationInWorker = false
     webPreferences.contextIsolation = true
     webPreferences.sandbox = true
+    webPreferences.webSecurity = true
+    webPreferences.allowRunningInsecureContent = false
+    webPreferences.plugins = false
+    webPreferences.experimentalFeatures = false
+    webPreferences.webviewTag = false
     if (!isAllowedBrowserPartition(params.partition)) {
+      event.preventDefault()
+      return
+    }
+    if (options?.isPreparedPartition && !options.isPreparedPartition(params.partition)) {
       event.preventDefault()
       return
     }
@@ -79,12 +97,16 @@ export function installBrowserWebviewGuards(
     guest.on('will-navigate', (event, url) => {
       if (isBlockedBrowserGuestNavigationURL(url)) event.preventDefault()
     })
+    guest.on('will-frame-navigate', (details, maybeUrl?: unknown) => {
+      const url = typeof maybeUrl === 'string' ? maybeUrl : details?.url
+      if (typeof url === 'string' && isBlockedBrowserGuestNavigationURL(url)) details.preventDefault()
+    })
     guest.on('will-redirect', (event, url) => {
       if (isBlockedBrowserGuestNavigationURL(url)) event.preventDefault()
     })
     // Pop-ups open in the tab itself; window.open() with no address would only blank the page.
     guest.setWindowOpenHandler(({ url }) => {
-      if (isWebPageURL(url)) void guest.loadURL(url).catch(() => undefined)
+      if (isWebPageURL(url) && !guest.isDestroyed?.()) void guest.loadURL(url).catch(() => undefined)
       return { action: 'deny' }
     })
     // Keys typed into the page stay in its guest process. Menu accelerators still fire, but the
@@ -94,7 +116,9 @@ export function installBrowserWebviewGuards(
       const chord = { key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift }
       if (!isToggleSidebarChord(chord, platform === 'darwin' ? 'mac' : 'other')) return
       event.preventDefault()
-      window.webContents.send('native:menu', { command: 'toggle-sidebar' })
+      if (!window.webContents.isDestroyed?.()) {
+        window.webContents.send('native:menu', { command: 'toggle-sidebar' })
+      }
     })
   })
 }

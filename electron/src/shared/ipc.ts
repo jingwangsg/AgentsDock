@@ -461,11 +461,11 @@ export interface AgentsDockAPI {
   }
   /** Terminal and browser tabs, kept by the server for every client. */
   surfaces: {
-    prepareBrowser(surfaceId: string): Promise<string>
-    list(): Promise<Surface[]>
-    create(input: CreateSurfaceInput): Promise<Surface>
-    update(surfaceId: string, patch: UpdateSurfaceInput): Promise<Surface>
-    remove(surfaceId: string): Promise<void>
+    prepareBrowser(surfaceId: string, scope?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>): Promise<string>
+    list(scope?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>): Promise<Surface[]>
+    create(input: CreateSurfaceInput, scope?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>): Promise<Surface>
+    update(surfaceId: string, patch: UpdateSurfaceInput, scope?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>): Promise<Surface>
+    remove(surfaceId: string, scope?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>): Promise<void>
   }
   /** The shared folder order, on a server that keeps one (folder_order_v1). */
   folders: {

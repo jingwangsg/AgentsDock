@@ -31,7 +31,7 @@ interface ManagedTunnel {
   readonly sessionId: string
   readonly remotePort: number
   readonly preferredLocalPort: number | undefined
-  readonly server: Server
+  readonly server: Server | null
   readonly createRemoteSocket: () => WebSocket
   readonly maxBridgesPerSession: number
   readonly bridges: Set<TunnelBridge>
@@ -58,9 +58,44 @@ export class PortTunnelManager {
 
   list(): ForwardedPort[] {
     return [...this.tunnels.values()]
-      .filter(tunnel => !tunnel.closed)
+      .filter(tunnel => !tunnel.closed && tunnel.server !== null)
       .sort((left, right) => left.remotePort - right.remotePort)
       .map(snapshot)
+  }
+
+  /**
+   * Registers a listenerless tunnel slot used solely by `bridge()` (for example a browser tab's
+   * SOCKS5 proxy, which already owns its own listener and does not need an extra raw loopback
+   * listener opened on a synthetic port).
+   */
+  registerBridgeSlot(
+    sessionId: string,
+    remotePort: number,
+    maxBridgesPerSession = PORT_TUNNEL_MAX_BRIDGES_PER_TUNNEL
+  ): void {
+    requireSessionId(sessionId)
+    requireRemotePort(remotePort, this.minimumRemotePort)
+    const key = tunnelKey(sessionId, remotePort)
+    const existing = this.tunnels.get(key)
+    if (existing && !existing.closed) return
+    const boundedSessionBridgeLimit = boundedBridgeLimit(maxBridgesPerSession)
+    this.tunnels.set(key, {
+      key,
+      sessionId,
+      remotePort,
+      preferredLocalPort: undefined,
+      server: null,
+      createRemoteSocket: () => {
+        throw new Error('Listenerless bridge slot requires an explicit remote socket factory.')
+      },
+      maxBridgesPerSession: boundedSessionBridgeLimit,
+      bridges: new Set(),
+      localPort: 0,
+      state: 'open',
+      error: null,
+      closed: false,
+      ready: Promise.resolve()
+    })
   }
 
   async start(
@@ -80,10 +115,12 @@ export class PortTunnelManager {
     const existing = this.tunnels.get(key)
     if (existing && !existing.closed) {
       await existing.ready
-      if (preferredLocalPort !== undefined && preferredLocalPort !== existing.localPort) {
-        throw new Error(`Remote port ${remotePort} is already forwarded on local port ${existing.localPort}.`)
+      if (!existing.closed && this.tunnels.get(key) === existing) {
+        if (preferredLocalPort !== undefined && preferredLocalPort !== existing.localPort) {
+          throw new Error(`Remote port ${remotePort} is already forwarded on local port ${existing.localPort}.`)
+        }
+        return snapshot(existing)
       }
-      return snapshot(existing)
     }
 
     if (this.tunnels.size >= PORT_TUNNEL_MAX_LISTENERS_GLOBAL) {
@@ -125,7 +162,7 @@ export class PortTunnelManager {
         this.notifyChanged()
       }
       tunnel.closed = true
-      closeServer(tunnel.server)
+      if (tunnel.server) void closeServer(tunnel.server)
       throw error
     }
   }
@@ -193,6 +230,8 @@ export class PortTunnelManager {
   }
 
   private listen(tunnel: ManagedTunnel): Promise<void> {
+    const server = tunnel.server
+    if (!server) return Promise.resolve()
     return new Promise((resolve, reject) => {
       let starting = true
       const fail = (error: Error): void => {
@@ -204,8 +243,8 @@ export class PortTunnelManager {
         this.markError(tunnel, `Local port listener failed: ${error.message}`)
         for (const bridge of [...tunnel.bridges]) bridge.close()
       }
-      tunnel.server.on('error', fail)
-      tunnel.server.listen({
+      server.on('error', fail)
+      server.listen({
         host: PORT_TUNNEL_LOOPBACK_HOST,
         port: tunnel.preferredLocalPort ?? 0,
         exclusive: true
@@ -213,19 +252,19 @@ export class PortTunnelManager {
         if (!starting) return
         starting = false
         if (tunnel.closed || this.tunnels.get(tunnel.key) !== tunnel) {
-          closeServer(tunnel.server)
+          void closeServer(server)
           reject(new Error('The server profile changed before the port forward was ready.'))
           return
         }
-        const address = tunnel.server.address()
+        const address = server.address()
         if (!address || typeof address === 'string' || address.address !== PORT_TUNNEL_LOOPBACK_HOST) {
-          closeServer(tunnel.server)
+          void closeServer(server)
           reject(new Error('The port forward could not verify its loopback-only listener.'))
           return
         }
         tunnel.localPort = (address as AddressInfo).port
         this.markOpen(tunnel)
-        tunnel.server.unref()
+        server.unref()
         resolve()
       })
     })
@@ -510,7 +549,7 @@ async function stopTunnel(tunnel: ManagedTunnel): Promise<void> {
   tunnel.closed = true
   for (const bridge of [...tunnel.bridges]) bridge.close()
   tunnel.bridges.clear()
-  await closeServer(tunnel.server)
+  if (tunnel.server) await closeServer(tunnel.server)
 }
 
 function closeServer(server: Server): Promise<void> {

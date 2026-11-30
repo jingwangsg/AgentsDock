@@ -107,7 +107,7 @@ describe('terminal and browser tabs', () => {
 
   it('creates a terminal tab in the folder, seeded with the folder\'s newest chat directory, and selects it', async () => {
     await useAppStore.getState().createSurface('terminal', 'Research')
-    expect(api.create).toHaveBeenCalledWith({ kind: 'terminal', folder: 'Research', cwd: '/work/newer' })
+    expect(api.create).toHaveBeenCalledWith({ kind: 'terminal', folder: 'Research', cwd: '/work/newer' }, { profileId: 'profile-a', profileGeneration: 2 })
     const state = useAppStore.getState()
     expect(state.surfaces.map(item => item.id)).toEqual(['term_new'])
     expect(state.selectedSurfaceId).toBe('term_new')
@@ -116,14 +116,14 @@ describe('terminal and browser tabs', () => {
   it('creates a terminal tab on a hub-proxied remote without a directory, so the shell opens at that account\'s home', async () => {
     useAppStore.setState({ profiles: [{ ...profile, serverUrl: 'https://alpha.example:7850/api/remote/7a727afff743' }] })
     await useAppStore.getState().createSurface('terminal', 'Research')
-    expect(api.create).toHaveBeenCalledWith({ kind: 'terminal', folder: 'Research', cwd: null })
+    expect(api.create).toHaveBeenCalledWith({ kind: 'terminal', folder: 'Research', cwd: null }, { profileId: 'profile-a', profileGeneration: 2 })
   })
 
   it('creates a browser tab without a directory and falls back to the server default directory for terminals', async () => {
     await useAppStore.getState().createSurface('browser', 'Ideas')
     await useAppStore.getState().createSurface('terminal', 'Ideas')
-    expect(api.create).toHaveBeenNthCalledWith(1, { kind: 'browser', folder: 'Ideas', cwd: null })
-    expect(api.create).toHaveBeenNthCalledWith(2, { kind: 'terminal', folder: 'Ideas', cwd: '/home/default' })
+    expect(api.create).toHaveBeenNthCalledWith(1, { kind: 'browser', folder: 'Ideas', cwd: null }, { profileId: 'profile-a', profileGeneration: 2 })
+    expect(api.create).toHaveBeenNthCalledWith(2, { kind: 'terminal', folder: 'Ideas', cwd: '/home/default' }, { profileId: 'profile-a', profileGeneration: 2 })
   })
 
   it('opens a web link in the browser tab already showing it, else in a new tab in the chat\'s folder', async () => {
@@ -140,10 +140,10 @@ describe('terminal and browser tabs', () => {
     expect(api.create).not.toHaveBeenCalled()
     expect(useAppStore.getState().selectedSurfaceId).toBe('browser_guide')
     await useAppStore.getState().openLinkInBrowser('https://example.com/page', 'chat-new')
-    expect(api.create).toHaveBeenLastCalledWith({ kind: 'browser', folder: 'Research', cwd: null, url: 'https://example.com/page' })
+    expect(api.create).toHaveBeenLastCalledWith({ kind: 'browser', folder: 'Research', cwd: null, url: 'https://example.com/page' }, { profileId: 'profile-a', profileGeneration: 2 })
     expect(useAppStore.getState().selectedSurfaceId).toBe('browser_new')
     await useAppStore.getState().openLinkInBrowser('https://example.com/other', null)
-    expect(api.create).toHaveBeenLastCalledWith({ kind: 'browser', folder: 'General', cwd: null, url: 'https://example.com/other' })
+    expect(api.create).toHaveBeenLastCalledWith({ kind: 'browser', folder: 'General', cwd: null, url: 'https://example.com/other' }, { profileId: 'profile-a', profileGeneration: 2 })
     // Two reuses and two creations each brought the tab area forward.
     expect(closeTeamspace).toHaveBeenCalledTimes(4)
     window.removeEventListener('agentsdock:close-teamspace', closeTeamspace)
@@ -167,8 +167,8 @@ describe('terminal and browser tabs', () => {
     await useAppStore.getState().refreshSurfaces()
     await useAppStore.getState().updateSurface('browser_1', { name: 'GitHub' })
     await useAppStore.getState().updateSurface('browser_1', { url: 'https://github.com', page_title: 'GitHub · Home' })
-    expect(api.update).toHaveBeenNthCalledWith(1, 'browser_1', { name: 'GitHub' })
-    expect(api.update).toHaveBeenNthCalledWith(2, 'browser_1', { url: 'https://github.com', page_title: 'GitHub · Home' })
+    expect(api.update).toHaveBeenNthCalledWith(1, 'browser_1', { name: 'GitHub' }, { profileId: 'profile-a', profileGeneration: 2 })
+    expect(api.update).toHaveBeenNthCalledWith(2, 'browser_1', { url: 'https://github.com', page_title: 'GitHub · Home' }, { profileId: 'profile-a', profileGeneration: 2 })
     expect(useAppStore.getState().surfaces[1]).toMatchObject({ url: 'https://github.com', page_title: 'GitHub · Home', updated_at: '2026-10-02T00:00:00Z' })
   })
 
@@ -176,7 +176,7 @@ describe('terminal and browser tabs', () => {
     await useAppStore.getState().refreshSurfaces()
     useAppStore.getState().selectSurface('browser_1')
     await useAppStore.getState().removeSurface('browser_1')
-    expect(api.remove).toHaveBeenCalledWith('browser_1')
+    expect(api.remove).toHaveBeenCalledWith('browser_1', { profileId: 'profile-a', profileGeneration: 2 })
     expect(useAppStore.getState().surfaces.map(item => item.id)).toEqual(['term_1'])
     expect(useAppStore.getState().selectedSurfaceId).toBeNull()
 
@@ -326,12 +326,76 @@ describe('terminal and browser tabs', () => {
     })
 
     await useAppStore.getState().deleteFolder('Work')
-    expect(api.update).toHaveBeenCalledWith('browser_work', { folder: 'General' })
+    expect(api.update).toHaveBeenCalledWith('browser_work', { folder: 'General' }, { profileId: 'p1', profileGeneration: 1 })
     expect(useAppStore.getState().surfaces[0].folder).toBe('General')
 
     handlers.get('server:profiles')?.({ profiles: [], activeProfileId: 'p1', profileGeneration: 2 })
     expect(useAppStore.getState().surfaces).toEqual([{ ...workSurface, folder: 'General' }])
     expect(useAppStore.getState().selectedSurfaceId).toBe('browser_work')
     expect(useAppStore.getState().surfacesRevision).toBe(5)
+  })
+
+  it('blocks surface mutations while switching profiles and suppresses stale error after concurrent delete', async () => {
+    useAppStore.setState({ surfaces: stored, switchingProfileId: 'profile-b' })
+    await expect(useAppStore.getState().createSurface('terminal', 'Research')).resolves.toBe(false)
+    await useAppStore.getState().updateSurface('browser_1', { name: 'Ignored' })
+    await useAppStore.getState().removeSurface('browser_1')
+    await useAppStore.getState().refreshSurfaces()
+    expect(api.create).not.toHaveBeenCalled()
+    expect(api.update).not.toHaveBeenCalled()
+    expect(api.remove).not.toHaveBeenCalled()
+    expect(api.list).not.toHaveBeenCalled()
+
+    // Concurrent delete while updateSurface is in flight must not flash an error banner when update rejects.
+    let rejectUpdate!: (error: Error) => void
+    api.update.mockImplementationOnce(() => new Promise<Surface>((_resolve, reject) => { rejectUpdate = reject }))
+    useAppStore.setState({ surfaces: stored, switchingProfileId: null, error: null })
+    const inflight = useAppStore.getState().updateSurface('browser_1', { page_title: 'Late Title' })
+    await useAppStore.getState().removeSurface('browser_1')
+    rejectUpdate(new Error('Surface not found'))
+    await inflight
+    expect(useAppStore.getState().error).toBeNull()
+  })
+
+  it('prevents renaming a folder onto a surface-only folder and preserves concurrent URL edits during folder delete', async () => {
+    const workBrowser = surface({ id: 'browser_work', kind: 'browser', folder: 'Work', url: 'https://initial.example' })
+    const tabOnly = surface({ id: 'term_only', kind: 'terminal', folder: 'Scratch' })
+    let resolveFolderMove!: (value: Surface) => void
+    api.update.mockImplementation((_id: string, patch: Partial<Surface>) => {
+      if ('folder' in patch) return new Promise<Surface>(resolve => { resolveFolderMove = resolve })
+      return Promise.resolve({ ...workBrowser, ...patch, updated_at: '2026-10-03T00:00:00Z' })
+    })
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        surfaces: api,
+        sessions: { list: vi.fn().mockResolvedValue([]), update: vi.fn().mockResolvedValue(undefined) },
+        preferences: { get: vi.fn().mockResolvedValue([]), set: vi.fn().mockResolvedValue(undefined) },
+        folders: { setOrder: vi.fn().mockResolvedValue(undefined) }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      sessions: [],
+      surfaces: [workBrowser, tabOnly],
+      folderOrder: ['General', 'Work'],
+      sharedFolderOrder: false,
+      collapsedFolders: new Set(),
+      error: null
+    })
+
+    // Renaming Work -> Scratch must fail because Scratch already exists as a tab-only folder.
+    await expect(useAppStore.getState().renameFolder('Work', 'Scratch')).resolves.toBe(false)
+    expect(useAppStore.getState().error).toContain('Scratch')
+
+    // Deleting Work while browser_work navigates concurrently must keep the new URL.
+    useAppStore.setState({ error: null })
+    const deleting = useAppStore.getState().deleteFolder('Work')
+    await useAppStore.getState().updateSurface('browser_work', { url: 'https://navigated.example' })
+    resolveFolderMove({ ...workBrowser, folder: 'General', url: 'https://initial.example', updated_at: '2026-10-02T00:00:00Z' })
+    await deleting
+    expect(useAppStore.getState().surfaces.find(item => item.id === 'browser_work')).toMatchObject({
+      folder: 'General',
+      url: 'https://navigated.example'
+    })
   })
 })

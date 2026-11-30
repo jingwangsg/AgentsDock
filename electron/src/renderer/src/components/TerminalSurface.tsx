@@ -21,6 +21,7 @@ import { shellQuotePath, terminalKeyAction, type TerminalCommand } from '../lib/
 import { trailingSequencesStart } from '../lib/terminal-replay'
 import { DEFAULT_TERMINAL_FONT_FAMILY, clampTerminalFontSize, readTerminalSettings, useTerminalSettings, type TerminalSettings } from '../lib/terminal-settings'
 import { clearTerminalStatus, updateTerminalStatus } from '../lib/terminal-status'
+import { useTransientClose } from '../lib/transient-close'
 import { currentShortcutPlatform } from './ShortcutTooltip'
 import { handleMenuCommand, useAppStore } from '../store/app-store'
 
@@ -89,6 +90,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
   useEffect(() => {
     const host = hostRef.current
     if (!opened || !host) return
+    let disposed = false
     const mac = currentShortcutPlatform() === 'mac'
     const terminal = new Terminal({
       ...xtermOptions(readTerminalSettings(), 0),
@@ -199,7 +201,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
           if (terminal.hasSelection()) void window.agentsDock.native.writeClipboard(terminal.getSelection())
           break
         case 'paste':
-          void window.agentsDock.native.readClipboard().then(text => { if (text) terminal.paste(text) })
+          void window.agentsDock.native.readClipboard().then(text => { if (!disposed && text) terminal.paste(text) }).catch(() => undefined)
           break
         case 'select-all': terminal.selectAll(); break
         case 'clear': terminal.clear(); break
@@ -260,6 +262,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
     searchRef.current = search
     setReady(true)
     return () => {
+      disposed = true
       host.removeEventListener('mousedown', startMouseSelection, true)
       window.removeEventListener('mouseup', endMouseSelection)
       themeObserver.disconnect()
@@ -396,6 +399,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
     setFindRequest(0)
     terminalRef.current?.focus()
   }
+  useTransientClose(active && findRequest > 0, closeFind)
   const runCommand = (command: TerminalCommand) => {
     commandRef.current(command)
     terminalRef.current?.focus()
@@ -479,7 +483,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
     {findRequest > 0 && searchRef.current && <TerminalFindBar search={searchRef.current} focusRequest={findRequest} inputRef={findInputRef} onClose={closeFind} />}
     {connection !== 'connected' && <div className="terminal-surface-notice" role="status">
       <span>{starting ? t('surface.terminal.connecting') : connectionError ?? t('surface.terminal.exited')}</span>
-      {!starting && <button type="button" className="quiet-button" onClick={() => setShellRun(run => run + 1)}>
+      {!starting && <button type="button" className="quiet-button" onClick={() => { clearTerminalStatus(surface.id); setShellRun(run => run + 1) }}>
         {connection === 'error' ? t('surface.terminal.retry') : t('surface.terminal.newShell')}
       </button>}
     </div>}
@@ -492,6 +496,7 @@ function TerminalFindBar({ search, focusRequest, inputRef, onClose }: { search: 
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [regex, setRegex] = useState(false)
   const [wholeWord, setWholeWord] = useState(false)
+  const [themeRevision, setThemeRevision] = useState(0)
   const [results, setResults] = useState<{ index: number; count: number } | null>(null)
 
   const find = (direction: 1 | -1, incremental = false) => {
@@ -519,12 +524,17 @@ function TerminalFindBar({ search, focusRequest, inputRef, onClose }: { search: 
     inputRef.current?.select()
   }, [focusRequest])
   useEffect(() => {
+    const observer = new MutationObserver(() => setThemeRevision(value => value + 1))
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-color-theme'] })
+    return () => observer.disconnect()
+  }, [])
+  useEffect(() => {
     // The addon records the new options before comparing them with the last search, so with an
     // unchanged query it would keep the old highlights and count; clearing forces a new search.
     search.clearDecorations()
     if (query) find(1, true)
     else setResults(null)
-  }, [query, caseSensitive, regex, wholeWord])
+  }, [query, caseSensitive, regex, wholeWord, themeRevision])
 
   const toggle = (label: string, pressed: boolean, set: (value: boolean) => void, Icon: typeof Regex) =>
     <button type="button" className={pressed ? 'active' : ''} aria-pressed={pressed} title={label} aria-label={label} onClick={() => { set(!pressed); inputRef.current?.focus() }}><Icon size={14} /></button>

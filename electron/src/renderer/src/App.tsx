@@ -492,6 +492,7 @@ export function App() {
           : null
       if (!pane) return
       const state = useAppStore.getState()
+      if (state.selectedSurfaceId) return
       const { primary, secondary } = state.chatPanes
       if (
         !primary

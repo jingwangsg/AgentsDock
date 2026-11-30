@@ -236,11 +236,11 @@ const api: AgentsDockAPI = {
     export: (sessionId, format) => ipcRenderer.invoke('sessions:export', sessionId, format)
   },
   surfaces: {
-    prepareBrowser: surfaceId => ipcRenderer.invoke('surfaces:browser:prepare', surfaceId),
-    list: () => ipcRenderer.invoke('surfaces:list'),
-    create: input => ipcRenderer.invoke('surfaces:create', input),
-    update: (surfaceId, patch) => ipcRenderer.invoke('surfaces:update', surfaceId, patch),
-    remove: surfaceId => ipcRenderer.invoke('surfaces:remove', surfaceId)
+    prepareBrowser: (surfaceId, scope) => ipcRenderer.invoke('surfaces:browser:prepare', surfaceId, scope),
+    list: scope => ipcRenderer.invoke('surfaces:list', scope),
+    create: (input, scope) => ipcRenderer.invoke('surfaces:create', input, scope),
+    update: (surfaceId, patch, scope) => ipcRenderer.invoke('surfaces:update', surfaceId, patch, scope),
+    remove: (surfaceId, scope) => ipcRenderer.invoke('surfaces:remove', surfaceId, scope)
   },
   folders: {
     setOrder: (scope, order) => ipcRenderer.invoke('folders:set-order', scope, order)

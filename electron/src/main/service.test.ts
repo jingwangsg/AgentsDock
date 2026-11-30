@@ -156,7 +156,7 @@ describe('browser routing ownership', () => {
   })
 
   it.each([
-    ['through the server when the server takes a host for a tab\'s tunnel', true, [['browser_test', 1, '0.0.0.0']]],
+    ['through the server when the server takes a host for a tab\'s tunnel', true, [['browser_test', 1, 'example.invalid']]],
     ['from this Mac when it takes none', false, []]
   ])('dials a tab\'s connection to another host %s', async (_label, available, tunnels) => {
     const a = Object.assign(fakeClient({
@@ -178,10 +178,11 @@ describe('browser routing ownership', () => {
     const greeted = once(socket, 'data')
     socket.write(Buffer.from([5, 1, 0]))
     await greeted
-    // SOCKS5 CONNECT to 0.0.0.0:1, where nothing listens. The proxy answers when the connection has joined the
-    // tab's tunnel, or closes when the dial from this Mac is refused.
+    // SOCKS5 CONNECT to example.invalid:1 (RFC 6761 unresolvable domain; 0.0.0.0 is blocked as unspecified).
+    // The proxy answers when the connection has joined the tab's tunnel, or closes when the local DNS lookup fails.
+    const host = Buffer.from('example.invalid')
     const settled = Promise.race([once(socket, 'data'), once(socket, 'close')])
-    socket.write(Buffer.from([5, 1, 0, 1, 0, 0, 0, 0, 0, 1]))
+    socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, host.length]), host, Buffer.from([0, 1])]))
     await settled
     expect(a.portTunnelSocket.mock.calls).toEqual(tunnels)
   })
@@ -404,6 +405,79 @@ describe('browser routing ownership', () => {
     expect(existsSync(sweptLeftoverDir)).toBe(false)
     expect(existsSync(openDir)).toBe(false)
     expect(electronHarness.browserPartitions).toEqual([openPartition])
+  })
+
+  it('fail-closes browser partitions on switch, gates prepared partitions, enforces surfaceId/scope, and isolates hyphenated profile IDs', async () => {
+    const tempUserData = mkdtempSync(join(tmpdir(), 'agentsdock-partitions-hyphen-'))
+    const previousUserData = electronHarness.userDataDir
+    electronHarness.userDataDir = tempUserData
+    cleanup.push(() => {
+      electronHarness.userDataDir = previousUserData
+      rmSync(tempUserData, { recursive: true, force: true })
+    })
+    const a = Object.assign(fakeClient({
+      health: async () => ({ ok: true, server_identity: 'server-a' })
+    }), {
+      surfaces: vi.fn(async () => [{ id: 'browser_1', kind: 'browser' }])
+    })
+    const ab = Object.assign(fakeClient({
+      health: async () => ({ ok: true, server_identity: 'server-ab' })
+    }), {
+      surfaces: vi.fn(async () => [{ id: 'browser_1', kind: 'browser' }])
+    })
+    const directory = mkdtempSync(join(tmpdir(), 'agentsdock-service-hyphen-'))
+    const ids = ['a', 'a-b']
+    const settings = new SettingsStore({
+      path: join(directory, 'settings.json'),
+      createProfileId: () => ids.shift() ?? `extra-${Date.now()}`,
+      now: () => '2026-07-17T12:00:00Z',
+      isMacAppStoreBuild: () => true,
+      keychain: { read: () => '', write: () => false, delete: () => undefined },
+      safeStorage: {
+        isEncryptionAvailable: () => false,
+        encryptString: value => Buffer.from(value),
+        decryptString: value => value.toString('utf8')
+      }
+    })
+    settings.updateProfile('a', { name: 'A', serverUrl: 'http://a.test:7850' })
+    settings.addProfile({ name: 'A-B', serverUrl: 'http://ab.test:7850' })
+    cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
+    const { service } = createProfileService(
+      { 'http://a.test:7850': [a], 'http://ab.test:7850': [ab] },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'http://a.test:7850',
+      settings
+    )
+
+    const initial = await service.bootstrap()
+    await expect(service.prepareBrowser('../evil')).rejects.toThrow('Invalid tab identifier')
+    await expect(service.listSurfaces({ profileId: 'a', profileGeneration: initial.profileGeneration + 99 })).rejects.toThrow()
+
+    const partA = await service.prepareBrowser('browser_1', { profileId: 'a', profileGeneration: initial.profileGeneration })
+    expect(service.isPreparedBrowserPartition(partA)).toBe(true)
+
+    const switched = await service.switchServer('a-b')
+    expect(service.isPreparedBrowserPartition(partA)).toBe(false)
+    expect(electronHarness.browserSession.setProxy).toHaveBeenCalledWith({
+      mode: 'fixed_servers',
+      proxyRules: 'socks5://127.0.0.1:0',
+      proxyBypassRules: '<-loopback>'
+    })
+
+    const partAB = await service.prepareBrowser('browser_1', { profileId: 'a-b', profileGeneration: switched.profileGeneration })
+    const partitionsDir = join(tempUserData, 'Partitions')
+    mkdirSync(partitionsDir, { recursive: true })
+    const dirA = join(partitionsDir, partA.slice('persist:'.length))
+    const dirAB = join(partitionsDir, partAB.slice('persist:'.length))
+    mkdirSync(dirA, { recursive: true })
+    mkdirSync(dirAB, { recursive: true })
+
+    await service.removeServer('a')
+    expect(existsSync(dirA)).toBe(false)
+    expect(existsSync(dirAB)).toBe(true)
   })
 })
 

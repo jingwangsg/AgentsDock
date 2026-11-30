@@ -1606,7 +1606,7 @@ describe('folder rename', () => {
     await expect(useAppStore.getState().renameFolder('Work/Papers', 'Lab/Papers')).resolves.toBe(true)
 
     expect(update.mock.calls).toEqual([['papers', { folder: 'Lab/Papers' }], ['old', { folder: 'Lab/Papers/2026' }]])
-    expect(updateSurface.mock.calls).toEqual([['tab', { folder: 'Lab/Papers/2026' }]])
+    expect(updateSurface.mock.calls.map(([id, patch]) => [id, patch])).toEqual([['tab', { folder: 'Lab/Papers/2026' }]])
     expect(useAppStore.getState().sessions.map(session => session.folder)).toEqual(['Lab/Papers', 'Lab/Papers/2026', 'Work', 'Work/Papershop'])
     expect(useAppStore.getState().surfaces.map(surface => surface.folder)).toEqual(['Lab/Papers/2026', 'Work'])
     // Last in its new folder.

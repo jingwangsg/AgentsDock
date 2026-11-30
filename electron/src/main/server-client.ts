@@ -2265,9 +2265,16 @@ export class AgentServerClient {
     let pendingInputBytes = 0
     let pendingInputOverflowed = false
     let pendingResize = false
+    const clearTimers = (): void => {
+      clearTimeout(acknowledgeLater)
+      acknowledgeLater = undefined
+      if (resizeSync) clearTimeout(resizeSync)
+      resizeSync = null
+    }
     const acknowledge = (socket: WebSocket): void => {
       clearTimeout(acknowledgeLater)
       acknowledgeLater = undefined
+      if (link.stopped || socket.readyState !== 1) return
       socket.send(JSON.stringify({ type: 'ack', bytes: unacknowledged }))
       unacknowledged = 0
     }
@@ -2359,6 +2366,7 @@ export class AgentServerClient {
         if (bytes) receive(bytes, socket)
       },
       onClose: (event, link) => {
+        clearTimers()
         const tail = decoder.decode()
         if (tail) onData(tail, false)
         if (event.code === TERMINAL_SHELL_EXITED_CLOSE_CODE) {
@@ -2382,10 +2390,14 @@ export class AgentServerClient {
         link.disconnect(event.reason)
       },
       onCloseAfterStop: () => {
+        clearTimers()
         // load-bearing: a fatal close already reported state 'error'; 'disconnected' must not replace it.
         if (!fatalError) onState({ sessionId, state: 'disconnected' })
       },
-      onDisconnect: error => onState({ sessionId, state: 'reconnecting', error: error || null })
+      onDisconnect: error => {
+        clearTimers()
+        onState({ sessionId, state: 'reconnecting', error: error || null })
+      }
     })
     const syncTerminalSize = (): void => {
       if (link.stopped || standalone) return
@@ -2423,7 +2435,10 @@ export class AgentServerClient {
         if (!pendingResize) link.socket!.send(JSON.stringify({ type: 'resize', columns, rows }))
         syncTerminalSize()
       },
-      close: link.stop
+      close: () => {
+        clearTimers()
+        link.stop()
+      }
     }
   }
 

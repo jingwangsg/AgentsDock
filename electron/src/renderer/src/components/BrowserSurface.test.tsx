@@ -142,4 +142,24 @@ describe('BrowserSurface', () => {
     expect(container.querySelector('webview')).not.toBe(crashedEl)
     expect(screen.queryByRole('alert')).toBeNull()
   })
+
+  it('defers partition setup until first activation, restores address on Escape, and claims Cmd/Ctrl+F when active', async () => {
+    useAppStore.setState({ activeProfileId: null, profileGeneration: 0 })
+    const { container, rerender } = render(<BrowserSurface surface={{ ...surface, url: 'https://example.com/lazy' }} active={false} />)
+    expect(window.agentsDock.surfaces.prepareBrowser).not.toHaveBeenCalled()
+    expect(container.querySelector('webview')).toBeNull()
+
+    rerender(<BrowserSurface surface={{ ...surface, url: 'https://example.com/lazy' }} active />)
+    await waitFor(() => expect(container.querySelector('webview')).not.toBeNull())
+    expect(window.agentsDock.surfaces.prepareBrowser).toHaveBeenCalledTimes(1)
+
+    const address = screen.getByRole('textbox', { name: 'Address' })
+    fireEvent.change(address, { target: { value: 'edited.example' } })
+    fireEvent.keyDown(address, { key: 'Escape' })
+    expect(address).toHaveValue('https://example.com/lazy')
+
+    const findEvent = new CustomEvent('agentsdock:find-active-surface', { cancelable: true })
+    window.dispatchEvent(findEvent)
+    expect(findEvent.defaultPrevented).toBe(true)
+  })
 })

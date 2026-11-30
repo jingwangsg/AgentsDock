@@ -560,6 +560,10 @@ function maybeRefreshSurfacesForRevision(revision: number | undefined, get: () =
   void get().refreshSurfaces(revision)
 }
 
+function surfaceIpcScope(scope: RendererProfileScope): { profileId: string; profileGeneration: number } | undefined {
+  return scope.profileId ? { profileId: scope.profileId, profileGeneration: scope.profileGeneration } : undefined
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
   profiles: [],
@@ -1208,6 +1212,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         forwardedPorts: [],
         forwardedPortsRevision: 0
       })
+      if (payload.health?.ok) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
       updateBadge(payload.sessions)
       workspaceTransition.follow(refreshProfileAfterBootstrap(payload.activeProfileId, payload.profileGeneration, get, set))
       await hydrateVisibleChatPanes(get)
@@ -1280,6 +1285,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         forwardedPorts: [],
         forwardedPortsRevision: 0
       })
+      if (payload.health?.ok) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
       updateBadge(payload.sessions)
       workspaceTransition.follow(refreshProfileAfterBootstrap(payload.activeProfileId, payload.profileGeneration, get, set))
       await hydrateVisibleChatPanes(get)
@@ -2178,7 +2184,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return sessions === state.sessions ? state : { sessions }
       })
       // Only a server that has reported a tab revision has tabs to re-read; older servers have no tab endpoint.
-      if (get().surfacesRevision !== undefined) void get().refreshSurfaces()
+      if (get().surfacesRevision !== undefined || get().health?.surfaces_revision !== undefined) void get().refreshSurfaces()
       // The sidebar refresh is the single full refresh: after the list is
       // reconciled, re-pull the history of every open chat pane too (this is
       // what the removed per-chat header refresh used to do).
@@ -2332,14 +2338,29 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ error: t('ui.sidebar.folderNeedsDestination', { folder: source }) })
       return
     }
-    if (surfacesToMove.length) surfacesMutationEpoch += 1
+    const surfaceScope = surfaceIpcScope(scope)
+    const folderSeqs = new Map<string, number>()
+    if (surfacesToMove.length) {
+      surfacesMutationEpoch += 1
+      for (const surface of surfacesToMove) {
+        const seq = ++surfaceFieldSeqCounter
+        const seqs = surfaceFieldSeqs.get(surface.id) ?? {}
+        seqs.folder = seq
+        surfaceFieldSeqs.set(surface.id, seqs)
+        folderSeqs.set(surface.id, seq)
+      }
+    }
     try {
       const movedSessions = destination === null ? [] : await Promise.all(sessionsToMove.map(async session => ({
         ...(await window.agentsDock.sessions.update(session.id, { folder: destination })),
         folder: destination
       })))
       if (!profileScopeMatches(scope, get())) return
-      const movedSurfaces = destination === null ? [] : await Promise.all(surfacesToMove.map(surface => window.agentsDock.surfaces.update(surface.id, { folder: destination })))
+      const movedSurfaces = destination === null ? [] : await Promise.all(surfacesToMove.map(surface => (
+        surfaceScope
+          ? window.agentsDock.surfaces.update(surface.id, { folder: destination }, surfaceScope)
+          : window.agentsDock.surfaces.update(surface.id, { folder: destination })
+      )))
       if (!profileScopeMatches(scope, get())) return
       const movedById = new Map(movedSessions.map(session => [session.id, session]))
       const movedSurfacesById = new Map(movedSurfaces.map(surface => [surface.id, surface]))
@@ -2363,7 +2384,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         return {
           sessions: state.sessions.map(session => movedById.get(session.id) ?? session),
-          surfaces: state.surfaces.map(surface => movedSurfacesById.get(surface.id) ?? surface),
+          surfaces: state.surfaces.map(surface => {
+            const updated = movedSurfacesById.get(surface.id)
+            if (!updated) return surface
+            const expectedSeq = folderSeqs.get(surface.id)
+            if (expectedSeq !== undefined && surfaceFieldSeqs.get(surface.id)?.folder !== expectedSeq) return surface
+            return { ...surface, folder: updated.folder, updated_at: updated.updated_at }
+          }),
           snapshots,
           folderOrder,
           collapsedFolders
@@ -2392,7 +2419,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     // folderTree adds the parents that exist only in a subfolder's path ("Lab" from "Lab/Runs"): taking such a
     // path would merge the two folders.
-    const folders = folderTree([...get().folderOrder, ...get().sessions.map(session => session.folder?.trim() || 'General')])
+    const folders = folderTree([
+      ...get().folderOrder,
+      ...get().sessions.map(session => session.folder?.trim() || 'General'),
+      ...get().surfaces.map(surface => surface.folder?.trim() || 'General')
+    ])
     if (folders.some(folder => !folderIsWithin(folder, from) && folder.toLocaleLowerCase() === to.toLocaleLowerCase())) {
       set({ error: t('ui.sidebar.folderExists', { folder: to }) })
       return false
@@ -2401,7 +2432,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     const sessionsToMove = get().sessions.filter(session => folderIsWithin(session.folder?.trim() || 'General', from))
     const surfacesToMove = get().surfaces.filter(surface => folderIsWithin(surface.folder, from))
     const shared = get().sharedFolderOrder
-    if (surfacesToMove.length) surfacesMutationEpoch += 1
+    const surfaceScope = surfaceIpcScope(scope)
+    const folderSeqs = new Map<string, number>()
+    if (surfacesToMove.length) {
+      surfacesMutationEpoch += 1
+      for (const surface of surfacesToMove) {
+        const seq = ++surfaceFieldSeqCounter
+        const seqs = surfaceFieldSeqs.get(surface.id) ?? {}
+        seqs.folder = seq
+        surfaceFieldSeqs.set(surface.id, seqs)
+        folderSeqs.set(surface.id, seq)
+      }
+    }
     try {
       // The shared folder order takes the new name first, in the old one's place or last in its new parent: a
       // chat filed under a name it does not list would add that name at the end, and other clients would see
@@ -2416,7 +2458,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       }))
       if (!profileScopeMatches(scope, get())) return false
       // The folder's tabs are renamed with it: one left behind would keep the old folder listed.
-      const movedSurfaces = await Promise.all(surfacesToMove.map(surface => window.agentsDock.surfaces.update(surface.id, { folder: renamedFolder(surface.folder, from, to) })))
+      const movedSurfaces = await Promise.all(surfacesToMove.map(surface => {
+        const patch = { folder: renamedFolder(surface.folder, from, to) }
+        return surfaceScope
+          ? window.agentsDock.surfaces.update(surface.id, patch, surfaceScope)
+          : window.agentsDock.surfaces.update(surface.id, patch)
+      }))
       if (!profileScopeMatches(scope, get())) return false
       const movedById = new Map(movedSessions.map(session => [session.id, session]))
       const movedSurfacesById = new Map(movedSurfaces.map(surface => [surface.id, surface]))
@@ -2430,6 +2477,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         setWorkspacePreference(preferenceScope, 'collapsedFolders', [...collapsedFolders])
       ])
       if (!profileScopeMatches(scope, get())) return false
+      if (movedSurfacesById.size) surfacesMutationEpoch += 1
       set(state => {
         const snapshots = { ...state.snapshots }
         for (const [sessionId, session] of movedById) {
@@ -2437,7 +2485,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         return {
           sessions: state.sessions.map(session => movedById.get(session.id) ?? session),
-          surfaces: state.surfaces.map(surface => movedSurfacesById.get(surface.id) ?? surface),
+          surfaces: state.surfaces.map(surface => {
+            const updated = movedSurfacesById.get(surface.id)
+            if (!updated) return surface
+            const expectedSeq = folderSeqs.get(surface.id)
+            if (expectedSeq !== undefined && surfaceFieldSeqs.get(surface.id)?.folder !== expectedSeq) return surface
+            return { ...surface, folder: updated.folder, updated_at: updated.updated_at }
+          }),
           snapshots,
           folderOrder,
           collapsedFolders
@@ -2860,12 +2914,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
   async refreshSurfaces(targetRevision) {
+    if (get().switchingProfileId) return
     const scope = captureProfileScope(get())
+    const surfaceScope = surfaceIpcScope(scope)
     const token = ++surfacesRefreshToken
     const startEpoch = surfacesMutationEpoch
     surfacesRefreshInFlightRevision = targetRevision ?? null
     try {
-      const surfaces = await window.agentsDock.surfaces.list()
+      const surfaces = surfaceScope
+        ? await window.agentsDock.surfaces.list(surfaceScope)
+        : await window.agentsDock.surfaces.list()
       if (!profileScopeMatches(scope, get())) return
       if (token !== surfacesRefreshToken || startEpoch !== surfacesMutationEpoch) return
       set(state => ({
@@ -2880,7 +2938,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   async createSurface(kind, folder, url = null) {
+    if (get().switchingProfileId) return false
     const scope = captureProfileScope(get())
+    const surfaceScope = surfaceIpcScope(scope)
     const state = get()
     const folderSeed = newestAvailableSession(state.sessions.filter(session => (session.folder?.trim() || 'General') === folder))
     // On a hub-proxied remote the folder's chat directory is a workspace path, often absent on
@@ -2888,12 +2948,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     const remote = /\/api\/remote\/[^/]+\/?$/.test(state.profiles.find(profile => profile.id === state.activeProfileId)?.serverUrl ?? '')
     surfacesMutationEpoch += 1
     try {
-      const surface = await window.agentsDock.surfaces.create({
+      const input = {
         kind,
         folder,
         cwd: kind === 'terminal' && !remote ? folderSeed?.cwd?.trim() || state.health?.default_cwd?.trim() || null : null,
         ...(kind === 'browser' && url ? { url } : {})
-      })
+      }
+      const surface = surfaceScope
+        ? await window.agentsDock.surfaces.create(input, surfaceScope)
+        : await window.agentsDock.surfaces.create(input)
       if (!profileScopeMatches(scope, get())) return false
       surfacesMutationEpoch += 1
       // Creating moved the server's revision, so a health-triggered refresh may already have listed it.
@@ -2909,6 +2972,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   async openLinkInBrowser(url, sourceSessionId) {
     const state = get()
+    if (state.switchingProfileId) return
+    const scope = captureProfileScope(state)
     // The teamspace covers the tab area; the sidebar's tab row closes it the same way before selecting.
     const showTabs = () => window.dispatchEvent(new Event('agentsdock:close-teamspace'))
     const existing = state.surfaces.find(surface => surface.kind === 'browser' && sameWebAddress(surface.url, url))
@@ -2919,14 +2984,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const source = sourceSessionId ? state.sessions.find(session => session.id === sourceSessionId) : null
     if (await state.createSurface('browser', source?.folder?.trim() || 'General', url)) {
-      showTabs()
+      if (profileScopeMatches(scope, get())) showTabs()
       return
     }
+    if (!profileScopeMatches(scope, get())) return
     // A refused tab only shows the error banner; the link still has to open somewhere.
-    void window.agentsDock.native.openExternal(url)
+    void Promise.resolve(window.agentsDock.native.openExternal(url)).catch(() => undefined)
   },
   async updateSurface(surfaceId, patch) {
+    if (get().switchingProfileId) return
     const scope = captureProfileScope(get())
+    const surfaceScope = surfaceIpcScope(scope)
     if (!get().surfaces.some(surface => surface.id === surfaceId)) return
     const patchedKeys = (Object.keys(patch) as Array<keyof UpdateSurfaceInput>).filter(key => patch[key] !== undefined)
     const seq = ++surfaceFieldSeqCounter
@@ -2936,7 +3004,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     surfacesMutationEpoch += 1
     set(state => ({ surfaces: state.surfaces.map(surface => surface.id === surfaceId ? { ...surface, ...patch } : surface) }))
     try {
-      const updated = await window.agentsDock.surfaces.update(surfaceId, patch)
+      const updated = surfaceScope
+        ? await window.agentsDock.surfaces.update(surfaceId, patch, surfaceScope)
+        : await window.agentsDock.surfaces.update(surfaceId, patch)
       if (!profileScopeMatches(scope, get())) return
       surfacesMutationEpoch += 1
       set(state => ({
@@ -2957,12 +3027,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       }))
     } catch (error) {
       if (!profileScopeMatches(scope, get())) return
+      // Suppress transient errors when the tab was already deleted locally while this update was in flight.
+      if (!get().surfaces.some(surface => surface.id === surfaceId)) return
       set({ error: errorMessage(error) })
       void get().refreshSurfaces()
     }
   },
   async removeSurface(surfaceId) {
+    if (get().switchingProfileId) return
     const scope = captureProfileScope(get())
+    const surfaceScope = surfaceIpcScope(scope)
     if (!get().surfaces.some(surface => surface.id === surfaceId)) return
     surfacesMutationEpoch += 1
     surfaceFieldSeqs.delete(surfaceId)
@@ -2971,7 +3045,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedSurfaceId: state.selectedSurfaceId === surfaceId ? null : state.selectedSurfaceId
     }))
     try {
-      await window.agentsDock.surfaces.remove(surfaceId)
+      if (surfaceScope) await window.agentsDock.surfaces.remove(surfaceId, surfaceScope)
+      else await window.agentsDock.surfaces.remove(surfaceId)
+      if (profileScopeMatches(scope, get())) surfacesMutationEpoch += 1
     } catch (error) {
       if (!profileScopeMatches(scope, get())) return
       set({ error: errorMessage(error) })
@@ -3251,9 +3327,15 @@ async function openProfileNotificationRoute(route: ProfileNotificationRoute, get
     return false
   }
   if (route.surface) {
-    if (!current.surfaces.some(surface => surface.id === route.sessionId)) return false
+    let targetState = current
+    if (!targetState.surfaces.some(surface => surface.id === route.sessionId)) {
+      await targetState.refreshSurfaces()
+      targetState = get()
+      if (intent !== notificationRouteIntent || profileSwitchIntent !== expectedSwitchIntent || targetState.activeProfileId !== route.profileId || targetState.switchingProfileId) return false
+      if (!targetState.surfaces.some(surface => surface.id === route.sessionId)) return false
+    }
     window.dispatchEvent(new Event('agentsdock:close-teamspace'))
-    current.selectSurface(route.sessionId)
+    targetState.selectSurface(route.sessionId)
     return true
   }
   if (!current.sessions.some(session => session.id === route.sessionId)) {
@@ -3609,6 +3691,7 @@ async function runProfileRefresh(
         chatReferencesBySession,
         teamReferencesBySession
       })
+      if (payload.health?.ok) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
       updateBadge(payload.sessions)
       void hydrateVisibleChatPanes(get)
       return
@@ -3661,6 +3744,7 @@ async function runProfileRefresh(
         clearProfileVolatileState()
         pendingNamespaceAdoption = null
         set(workspaceStateFromBootstrap(recovered, selectedSessionId, true, layout))
+        if (recovered.health?.ok) maybeRefreshSurfacesForRevision(recovered.health.surfaces_revision, get)
         updateBadge(recovered.sessions)
         void hydrateVisibleChatPanes(get)
       } catch (recoveryError) {
@@ -3831,6 +3915,9 @@ function releaseFailedNamespaceAdoption(
     profiles: pending.canonicalProfiles,
     switchingProfileId: null,
     selectedSessionId,
+    surfaces: [],
+    surfacesRevision: undefined,
+    selectedSurfaceId: null,
     chatPanes: { primary: selectedSessionId, secondary: null },
     focusedChatPane: 'primary',
     snapshots: {},

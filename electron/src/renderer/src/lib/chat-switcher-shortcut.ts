@@ -26,6 +26,11 @@ export function installChatSwitcherShortcut(
 ): () => void {
   const handleKeyDown = (event: Event): void => {
     if (!(event instanceof KeyboardEvent) || !isChatSwitcherShortcut(event, platform)) return
+    // On non-macOS, Ctrl+P is standard terminal readline previous-command navigation.
+    if (platform !== 'mac') {
+      const targetEl = event.target instanceof Element ? event.target : null
+      if (targetEl?.closest('.terminal-surface')) return
+    }
     event.preventDefault()
     event.stopImmediatePropagation()
     openChatSwitcher()
