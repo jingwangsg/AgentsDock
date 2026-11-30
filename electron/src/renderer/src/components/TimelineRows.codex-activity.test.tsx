@@ -72,21 +72,23 @@ describe('native Codex activity presentation', () => {
     expect(screen.getByText('The full current explanation.')).toBeInTheDocument()
   })
 
-  it('retains partial text after stop and on an explicit historical expansion without a pulse', () => {
+  it('retains partial text after stop without collapsing the live trace and keeps historical stops collapsed until opened', () => {
     const partial = { ...latest, partial: true }
     const view = render(row(item([early, commentary, partial])))
     view.rerender(row(item([early, commentary, partial], { active: false, stoppedAt: partial.ts, hasFinalResponse: false })))
     expect(screen.queryByText('Partial thinking summary')).not.toBeInTheDocument()
     expect(screen.getByText(commentary.text!)).toBeInTheDocument()
-    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'false')
+    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'true')
     expect(view.container.querySelectorAll('.is-active')).toHaveLength(0)
-    fireEvent.click(screen.getByRole('button', { name: /You stopped after/ }))
     expect(screen.queryByRole('button', { name: 'Planning the next check' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Earlier activity' }))
     expect(screen.getByText('Partial thinking summary')).toBeInTheDocument()
     expect(screen.getByText('The full current explanation.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /You stopped after/ }))
+    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'false')
     view.unmount()
     const historical = render(row(item([early, commentary, partial], { active: false, stoppedAt: partial.ts, hasFinalResponse: false })))
+    expect(historical.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(screen.getByRole('button', { name: /You stopped after/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Earlier activity' }))
     expect(screen.getByText('Partial thinking summary')).toBeInTheDocument()
@@ -106,7 +108,7 @@ describe('native Codex activity presentation', () => {
     expect(screen.getByRole('button', { name: 'Load available activity' })).toBeInTheDocument()
   })
 
-  it.each(['completed', 'stopped'] as const)('applies the live thinking setting to Claude and collapses it when %s', terminal => {
+  it.each(['completed', 'stopped'] as const)('applies the live thinking setting to Claude and only auto-collapses when %s with a final response', terminal => {
     useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Claude', backend: 'claude' }] })
     const thinking: Event = { ...latest, backend: 'claude', text: `Thinking detail. ${'Received text. '.repeat(500)}END_OF_CLAUDE_THINKING` }
     const renderRow = (value: ProgressItem) => <><ReasoningDisplaySettings />{row(value)}</>
@@ -121,18 +123,20 @@ describe('native Codex activity presentation', () => {
     view.rerender(renderRow(item([thinking], { active: false,
       ...(terminal === 'completed' ? { finishedAt: thinking.ts, hasFinalResponse: true } : { stoppedAt: thinking.ts, hasFinalResponse: false })
     })))
-    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'false')
+    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', terminal === 'completed' ? 'false' : 'true')
     expect(view.container.querySelector('.trace-reasoning-body')).not.toBeInTheDocument()
-    fireEvent.click(view.container.querySelector('.run-activity-summary')!)
+    if (terminal === 'completed') {
+      fireEvent.click(view.container.querySelector('.run-activity-summary')!)
+    }
     expect(view.container.querySelector('.trace-reasoning-toggle')).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(view.container.querySelector('.trace-reasoning-toggle')!)
     expect(view.container.querySelector('.trace-reasoning-body')).toHaveTextContent('END_OF_CLAUDE_THINKING')
     fireEvent.click(screen.getByRole('switch', { name: 'Show reasoning traces' }))
     expect(view.container.querySelector('.trace-reasoning-body')).toHaveTextContent('END_OF_CLAUDE_THINKING')
-    expect(window.agentsDock.timeline.trace).toHaveBeenCalledTimes(1)
+    expect(window.agentsDock.timeline.trace).toHaveBeenCalledTimes(terminal === 'completed' ? 1 : 0)
   })
 
-  it.each(['completed', 'stopped'] as const)('keeps a running Cursor thought to its preview line, opens it through the setting, and closes the trace when %s', terminal => {
+  it.each(['completed', 'stopped'] as const)('keeps a running Cursor thought to its preview line, opens it through the setting, and handles %s transitions', terminal => {
     useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Cursor', backend: 'cursor' }] })
     // As the server stores a Cursor thought: no phase, backend or item id.
     const thought = event(1, 'reasoning_summary', { backend: undefined, text: `**Analyzing the files**\n\n${'Thought text. '.repeat(500)}END_OF_CURSOR_THOUGHT` })
@@ -147,12 +151,36 @@ describe('native Codex activity presentation', () => {
     view.rerender(renderRow(item([thought, start, finish], { active: false,
       ...(terminal === 'completed' ? { finishedAt: finish.ts, hasFinalResponse: true } : { stoppedAt: finish.ts, hasFinalResponse: false })
     })))
-    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'false')
+    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', terminal === 'completed' ? 'false' : 'true')
     expect(view.container.querySelector('.trace-reasoning-body')).not.toBeInTheDocument()
-    fireEvent.click(view.container.querySelector('.run-activity-summary')!)
+    if (terminal === 'completed') {
+      fireEvent.click(view.container.querySelector('.run-activity-summary')!)
+    }
     expect(view.container.querySelector('.trace-reasoning-toggle')).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(view.container.querySelector('.trace-reasoning-toggle')!)
     expect(view.container.querySelector('.trace-reasoning-body')).toHaveTextContent('END_OF_CURSOR_THOUGHT')
+  })
+
+  it('keeps a live Cursor trace open when steered without a final response and lets the user collapse it manually', () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Cursor', backend: 'cursor' }] })
+    const thought = event(1, 'reasoning_summary', { backend: undefined, text: '**Developing Rust M1 Modules**\n\nEditing arrange_rs.' })
+    const view = render(row(item([thought, start, finish], { hasFinalResponse: false })))
+    expect(view.container.querySelector('.trace-reasoning-preview')).toHaveTextContent('Developing Rust M1 Modules')
+
+    // Steering retires the predecessor turn without stoppedAt and without any assistant reply.
+    const steered = item([thought, start, finish], { active: false, finishedAt: finish.ts, hasFinalResponse: false })
+    view.rerender(row(steered))
+    const toggle = view.container.querySelector('.run-activity-summary')!
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(view.container.querySelector('.trace-reasoning-preview')).toHaveTextContent('Developing Rust M1 Modules')
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(view.container.querySelector('.trace-reasoning-preview')).not.toBeInTheDocument()
+
+    view.unmount()
+    const reopened = render(row(steered))
+    expect(reopened.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('persists optional full reasoning, keeps both native channels, and restores the compact default on request', () => {
@@ -187,7 +215,7 @@ describe('native Codex activity presentation', () => {
   it.each([
     ['compact', 'completed'], ['expanded', 'completed'],
     ['compact', 'stopped'], ['expanded', 'stopped']
-  ] as const)('collapses %s live traces when the turn is %s and preserves manual history access', (display, terminal) => {
+  ] as const)('collapses %s live traces when %s with a final response, keeps replyless stops open, and preserves manual history access', (display, terminal) => {
     setReasoningDisplay(display)
     const raw = event(6, 'reasoning_text', { phase: 'reasoning', partial: terminal === 'stopped', item_id: latest.item_id,
       text: 'Provider plaintext retained for manual history.' })
@@ -206,12 +234,14 @@ describe('native Codex activity presentation', () => {
       ...(terminal === 'completed' ? { finishedAt: raw.ts, hasFinalResponse: true } : { stoppedAt: raw.ts, hasFinalResponse: false })
     })
     view.rerender(row(completed))
-    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', 'false')
+    expect(view.container.querySelector('.run-activity-summary')).toHaveAttribute('aria-expanded', terminal === 'completed' ? 'false' : 'true')
     expect(view.container.querySelectorAll('.is-active')).toHaveLength(0)
     expect(screen.queryByText(raw.text!)).not.toBeInTheDocument()
     expect(screen.queryByText('The full current explanation.')).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: terminal === 'completed' ? /Worked for/ : /You stopped after/ }))
+    if (terminal === 'completed') {
+      fireEvent.click(screen.getByRole('button', { name: /Worked for/ }))
+    }
     expect(screen.queryByText(raw.text!)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Planning the next check' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Earlier activity' })).toHaveAttribute('aria-expanded', 'false')

@@ -593,10 +593,13 @@ function TraceDisclosure({
       setOpen(true)
     }
     else if ((nativeCodex || thinkingDisclosure) && previous.live && !activityLive) {
-      setOpen(false)
+      // Keep an interrupted or replyless turn's trace open so live work does
+      // not disappear into a single collapsed line; normal completion with a
+      // final response still folds into the compact summary.
+      if (runActivity?.hasFinalResponse !== false) setOpen(false)
       setReasoningHistoryOpen(false)
     }
-  }, [activityLive, diffScope, nativeCodex, thinkingDisclosure, runActivityMode, runActivity?.key])
+  }, [activityLive, diffScope, nativeCodex, thinkingDisclosure, runActivityMode, runActivity?.hasFinalResponse, runActivity?.key])
   const displayEvents = useMemo(() => {
     const promotedIds = new Set(promotedCommentaryIds)
     // A loaded page holds the events as the server stored them; the row's own went through the projection.
