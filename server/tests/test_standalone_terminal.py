@@ -64,7 +64,19 @@ class TerminalShellWorkdirTests(unittest.TestCase):
             # The login phase runs the profiles; the exec'd interactive shell then owns the directory and
             # keeps the server account's HOME, so a profile that re-exports PWD or HOME cannot leave the
             # prompt lying or point ~/.bashrc at another home.
-            self.assertEqual(argv, ["/bin/bash", "-l", "-c", f"cd -- {workdir} && exec env HOME={os.path.expanduser('~')} /bin/bash"])
+            self.assertEqual(
+                argv,
+                [
+                    "/bin/bash",
+                    "-l",
+                    "-c",
+                    'cd -- "$1" && exec env HOME="$2" "$3"',
+                    "_",
+                    workdir,
+                    os.path.expanduser("~"),
+                    "/bin/bash",
+                ],
+            )
 
     def test_relative_and_dash_prefixed_workdirs_are_resolved_and_option_terminated(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agentsdock-terminal-cwd-") as parent:
@@ -78,7 +90,43 @@ class TerminalShellWorkdirTests(unittest.TestCase):
                 os.chdir(previous)
             self.assertTrue(os.path.isabs(cwd))
             self.assertEqual(os.path.realpath(cwd), os.path.realpath(dash_dir))
-            self.assertIn(f"cd -- {cwd} &&", argv[-1])
+            self.assertEqual(argv[3], 'cd -- "$1" && exec env HOME="$2" "$3"')
+            self.assertEqual(argv[5], cwd)
+
+    def test_fish_shell_passes_workdir_as_argv_without_interpolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agentsdock-terminal-fish-") as parent:
+            marker = os.path.join(parent, "pwned")
+            tricky = os.path.join(parent, "a\\'; touch pwned; '")
+            os.mkdir(tricky)
+            cwd, argv = self._spawned(tricky, "/usr/local/bin/fish")
+            self.assertEqual(cwd, tricky)
+            self.assertEqual(
+                argv,
+                [
+                    "/usr/local/bin/fish",
+                    "-l",
+                    "-c",
+                    "cd -- $argv[1] && exec env HOME=$argv[2] $argv[3]",
+                    "--",
+                    tricky,
+                    os.path.expanduser("~"),
+                    "/usr/local/bin/fish",
+                ],
+            )
+            fish_bin = shutil.which("fish")
+            if fish_bin:
+                # Run the exact fish script with `pwd` in place of exec'ing an interactive shell
+                # to prove the tricky backslash-quote path cannot execute injected commands.
+                result = subprocess.run(
+                    [fish_bin, "-c", "cd -- $argv[1] && pwd", "--", tricky],
+                    cwd=parent,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+                self.assertEqual(os.path.realpath(result.stdout.strip()), os.path.realpath(tricky))
+                self.assertFalse(os.path.exists(marker))
 
     def test_no_directory_or_a_missing_one_lands_at_home_not_agent_cwd(self) -> None:
         home = os.path.expanduser("~")
@@ -1089,6 +1137,175 @@ class StandaloneTerminalLifecycleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
         stop_client.assert_called_once_with(fake_proc, 777)
+
+
+class SurfaceAndTerminalHardeningTests(unittest.IsolatedAsyncioTestCase):
+    """Regression coverage for surface validation, persistence, CORS/CSWSH, shutdown fences, and shell guards."""
+
+    def test_unauthenticated_cross_origin_requests_to_surfaces_and_terminal_are_blocked(self) -> None:
+        client = TestClient(agent_server.app)
+        with mock.patch.object(agent_server, "AGENT_TOKEN", ""), \
+             mock.patch.dict(agent_server.SURFACES, {"term_cswsh": {"id": "term_cswsh", "kind": "terminal"}}):
+            # Browser cross-origin HTTP requests are rejected with 403 and receive no wildcard CORS header.
+            blocked_http = client.get("/api/surfaces", headers={"Origin": "https://evil.example"})
+            self.assertEqual(blocked_http.status_code, 403)
+            self.assertIsNone(blocked_http.headers.get("access-control-allow-origin"))
+
+            blocked_preflight = client.options(
+                "/api/surfaces",
+                headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"},
+            )
+            self.assertIn(blocked_preflight.status_code, (403, 405))
+            self.assertIsNone(blocked_preflight.headers.get("access-control-allow-origin"))
+
+            blocked_fetch_site = client.get("/api/surfaces", headers={"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(blocked_fetch_site.status_code, 403)
+
+            # Native clients without Origin / Sec-Fetch-Site remain allowed in unauthenticated dev mode.
+            native_ok = client.get("/api/surfaces")
+            self.assertEqual(native_ok.status_code, 200)
+
+            # Cross-origin WebSocket attach to a terminal is rejected with 4401 (or handshake rejection).
+            try:
+                with client.websocket_connect(
+                    "/api/sessions/term_cswsh/terminal",
+                    headers={"Origin": "https://evil.example"},
+                    subprotocols=PROTOCOLS,
+                ) as ws:
+                    closed = ws.receive()
+                self.assertEqual((closed["type"], closed["code"]), ("websocket.close", 4401))
+            except WebSocketDisconnect as exc:
+                self.assertIn(exc.code, (1000, 1006, 4401))
+
+            # Mobile WebView null/invalid origin remains allowed past the cross-origin guard.
+            self.assertFalse(
+                agent_server.unauthenticated_surface_or_terminal_browser_forbidden(
+                    [(b"origin", b"http://agentsdock.invalid")],
+                    allow_terminal_webview=True,
+                )
+            )
+            self.assertFalse(
+                agent_server.unauthenticated_surface_or_terminal_browser_forbidden(
+                    [(b"origin", b"https://agentsdock.invalid")],
+                    allow_terminal_webview=True,
+                )
+            )
+
+    def test_surface_validation_url_policy_limit_and_write_failure_rollback(self) -> None:
+        client = TestClient(agent_server.app)
+        headers = {"Authorization": f"Bearer {agent_server.AGENT_TOKEN}"}
+        # Invalid URLs rejected on create; about:blank and https:// accepted.
+        for bad_url in ("javascript:alert(1)", "file:///etc/passwd", "chrome://settings", "ftp://example.com"):
+            with self.subTest(bad_url=bad_url):
+                resp = client.post("/api/surfaces", headers=headers, json={"kind": "browser", "url": bad_url})
+                self.assertEqual(resp.status_code, 422)
+
+        blank_resp = client.post("/api/surfaces", headers=headers, json={"kind": "browser", "url": "about:blank"})
+        self.assertEqual(blank_resp.status_code, 200)
+        blank_id = blank_resp.json()["surface"]["id"]
+
+        term_resp = client.post("/api/surfaces", headers=headers, json={"kind": "terminal"})
+        self.assertEqual(term_resp.status_code, 200)
+        term_id = term_resp.json()["surface"]["id"]
+        try:
+            # Terminal surfaces cannot be patched with url or page_title.
+            self.assertEqual(
+                client.patch(f"/api/surfaces/{term_id}", headers=headers, json={"url": "https://example.com"}).status_code,
+                422,
+            )
+            self.assertEqual(
+                client.patch(f"/api/surfaces/{term_id}", headers=headers, json={"page_title": "title"}).status_code,
+                422,
+            )
+            # Surface count cap is enforced.
+            with mock.patch.object(agent_server, "SURFACE_LIMIT", len(agent_server.SURFACES)):
+                capped = client.post("/api/surfaces", headers=headers, json={"kind": "terminal"})
+                self.assertEqual(capped.status_code, 400)
+
+            # Persistence failure rolls back in-memory SURFACES and leaves SURFACES_REVISION unchanged.
+            before_ids = list(agent_server.SURFACES.keys())
+            before_rev = agent_server.SURFACES_REVISION
+            non_raising = TestClient(agent_server.app, raise_server_exceptions=False)
+            with mock.patch.object(agent_server, "save_surfaces", side_effect=OSError("disk full")):
+                failed_create = non_raising.post("/api/surfaces", headers=headers, json={"kind": "terminal"})
+                self.assertEqual(failed_create.status_code, 500)
+            self.assertEqual(list(agent_server.SURFACES.keys()), before_ids)
+            self.assertEqual(agent_server.SURFACES_REVISION, before_rev)
+
+            # Saved surfaces file persists revision so restarts always start strictly above it.
+            agent_server.save_surfaces()
+            saved_rev = agent_server.SURFACES_REVISION
+            loaded_surfaces, loaded_rev = agent_server.load_surfaces_state()
+            self.assertIn(blank_id, loaded_surfaces)
+            self.assertGreater(loaded_rev, saved_rev)
+        finally:
+            client.delete(f"/api/surfaces/{blank_id}", headers=headers)
+            client.delete(f"/api/surfaces/{term_id}", headers=headers)
+
+    async def test_shutdown_and_quiesce_admission_fence_rejects_new_terminal_attachments(self) -> None:
+        class RecordingWS:
+            def __init__(self) -> None:
+                self.closed: list[int] = []
+
+            async def accept(self, subprotocol: str | None = None) -> None:
+                del subprotocol
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                del reason
+                self.closed.append(code)
+
+        ws = RecordingWS()
+        with mock.patch.dict(agent_server.SURFACES, {"term_fence": {"id": "term_fence", "kind": "terminal"}}):
+            try:
+                await agent_server.kill_terminal_shells(close_admission=True)
+                await agent_server.standalone_terminal_websocket(
+                    ws,  # type: ignore[arg-type]
+                    "term_fence",
+                    80,
+                    24,
+                    None,
+                    agent_server.TERMINAL_WEBSOCKET_PROTOCOL,
+                )
+            finally:
+                await agent_server.reopen_terminal_shells_admission()
+        self.assertEqual(ws.closed, [1012])
+
+    async def test_session_lifecycle_locks_use_weak_references_and_held_reports_are_bounded(self) -> None:
+        import gc
+
+        lock_key = "ephemeral_session_lock_test"
+        lock = agent_server.session_lifecycle_lock(lock_key)
+        self.assertIn(lock_key, agent_server.SESSION_LIFECYCLE_LOCKS)
+        del lock
+        gc.collect()
+        self.assertNotIn(lock_key, agent_server.SESSION_LIFECYCLE_LOCKS)
+
+        # Verify TerminalShell.held_reports caps queued entries and activate/remove_viewer tolerate OSError.
+        with mock.patch.object(agent_server.TerminalShell, "_pump_output", new=mock.AsyncMock(return_value=None)):
+            shell = agent_server.TerminalShell(mock.Mock(pid=999999), -1, "bash")
+        try:
+            active_ws = object()
+            passive_ws = object()
+            now = agent_server.time.monotonic()
+            active_viewer = agent_server.TerminalViewer(columns=80, rows=24, acked_at=now, flow_control=True)
+            active_viewer.sent = 100
+            active_viewer.acked = 0
+            passive_viewer = agent_server.TerminalViewer(columns=80, rows=24, acked_at=now, flow_control=True)
+            shell.viewers[active_ws] = active_viewer  # type: ignore[index]
+            shell.viewers[passive_ws] = passive_viewer  # type: ignore[index]
+            with mock.patch.object(agent_server, "set_pty_dimensions", side_effect=OSError("bad fd")):
+                shell.activate(active_ws)  # type: ignore[arg-type]
+                for idx in range(80):
+                    shell.input_from(passive_ws, f"\x1b[{idx};1R".encode())  # type: ignore[arg-type]
+                self.assertEqual(len(shell.held_reports[passive_ws]), 64)  # type: ignore[index]
+                shell.remove_viewer(active_ws)  # type: ignore[arg-type]
+                shell.remove_viewer(passive_ws)  # type: ignore[arg-type]
+        finally:
+            shell.pump.cancel()
+            try:
+                await shell.pump
+            except asyncio.CancelledError:
+                pass
 
 
 def tearDownModule() -> None:

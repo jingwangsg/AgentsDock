@@ -43,6 +43,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import struct
@@ -6942,21 +6943,66 @@ def canonical_port_tunnel_port(value: Any, minimum_port: int = PORT_TUNNEL_MIN_P
     return port
 
 
+PORT_TUNNEL_AWS_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
+PORT_TUNNEL_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+})
+PORT_TUNNEL_NUMERIC_LABEL_RE = re.compile(r"^(?:0[xX][0-9A-Fa-f]+|[0-9]+)$")
+
+
+def validate_port_tunnel_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    """Reject cloud metadata, link-local, unspecified, and multicast targets.
+
+    Loopback (127.0.0.0/8, ::1) and private intranet ranges remain allowed for
+    browser tabs reaching services on the server or its corporate network.
+    """
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if (
+        addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr == PORT_TUNNEL_AWS_IPV6_IMDS
+    ):
+        raise ValueError("destination address is not allowed for port tunnels")
+
+
 def canonical_port_tunnel_host(value: Any) -> str:
     """Validate the host a browser tab's tunnel names: a DNS name or IP literal the server resolves and dials."""
 
     raw = str(value or "").strip().rstrip(".")
-    if not raw or len(raw) > 253:
+    if not raw or len(raw) > 253 or "%" in raw:
         raise ValueError("host must be a DNS name or IP literal")
     literal = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
     try:
-        return str(ipaddress.ip_address(literal))
+        addr = ipaddress.ip_address(literal)
     except ValueError:
-        pass
+        addr = None
+    if addr is not None:
+        validate_port_tunnel_ip(addr)
+        return str(addr)
     # Shape only, as Chromium accepts a name (underscores included); a browser tab may dial any host.
     if re.fullmatch(r"(?!-)[A-Za-z0-9_-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9_-]{1,63}(?<!-))*", raw) is None:
         raise ValueError("host must be a DNS name or IP literal")
+    labels = raw.split(".")
+    if all(PORT_TUNNEL_NUMERIC_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError("non-canonical numeric IP literals are not allowed")
+    lowered = raw.lower()
+    if lowered in PORT_TUNNEL_BLOCKED_METADATA_HOSTS or any(
+        lowered.endswith(f".{blocked}") for blocked in PORT_TUNNEL_BLOCKED_METADATA_HOSTS
+    ):
+        raise ValueError("destination host is not allowed for port tunnels")
     return raw
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
 
 
 class CreateSessionRequest(BaseModel):
@@ -7711,19 +7757,52 @@ class HandoffDigestSendRequest(HandoffDigestRequest):
     target_session_id: str
 
 
+SURFACE_LIMIT = 512
+MAX_SURFACE_NAME_CHARS = 512
+MAX_SURFACE_FOLDER_CHARS = 512
+MAX_SURFACE_CWD_CHARS = 4096
+MAX_SURFACE_URL_CHARS = 8192
+MAX_SURFACE_PAGE_TITLE_CHARS = 1024
+
+
+def validate_surface_text(value: str | None, *, field: str, max_chars: int) -> str | None:
+    if value is None:
+        return None
+    if "\x00" in value:
+        raise HTTPException(status_code=422, detail=f"{field} cannot contain null bytes")
+    trimmed = value.strip()
+    if len(trimmed) > max_chars:
+        raise HTTPException(status_code=422, detail=f"{field} exceeds {max_chars} characters")
+    return trimmed or None
+
+
+def validate_surface_url(value: str | None) -> str | None:
+    cleaned = validate_surface_text(value, field="url", max_chars=MAX_SURFACE_URL_CHARS)
+    if cleaned is None:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise HTTPException(status_code=422, detail="url contains invalid control characters")
+    if cleaned.lower() == "about:blank":
+        return "about:blank"
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(status_code=422, detail="url must use http://, https://, or about:blank")
+    return cleaned
+
+
 class SurfaceCreateRequest(BaseModel):
     kind: Literal["terminal", "browser"]
-    folder: str | None = None
-    cwd: str | None = None
-    url: str | None = None
+    folder: str | None = Field(default=None, max_length=MAX_SURFACE_FOLDER_CHARS)
+    cwd: str | None = Field(default=None, max_length=MAX_SURFACE_CWD_CHARS)
+    url: str | None = Field(default=None, max_length=MAX_SURFACE_URL_CHARS)
 
 
 class SurfacePatchRequest(BaseModel):
     """Only fields the client sent are applied; `name: null` clears a rename."""
-    name: str | None = None
-    folder: str | None = None
-    url: str | None = None
-    page_title: str | None = None
+    name: str | None = Field(default=None, max_length=MAX_SURFACE_NAME_CHARS)
+    folder: str | None = Field(default=None, max_length=MAX_SURFACE_FOLDER_CHARS)
+    url: str | None = Field(default=None, max_length=MAX_SURFACE_URL_CHARS)
+    page_title: str | None = Field(default=None, max_length=MAX_SURFACE_PAGE_TITLE_CHARS)
 
 
 class FolderOrderRequest(BaseModel):
@@ -14767,6 +14846,26 @@ class PortTunnelRegistry:
             dict[WebSocket, asyncio.Task[Any] | None],
         ] = {}
         self._lock = asyncio.Lock()
+        self._closed = False
+
+    def _prune_done_locked(self) -> None:
+        empty_sessions: list[str] = []
+        for session_id, items in self._sockets.items():
+            dead = [
+                ws
+                for ws, owner_task in items.items()
+                if owner_task is not None and owner_task.done()
+            ]
+            for ws in dead:
+                items.pop(ws, None)
+            if not items:
+                empty_sessions.append(session_id)
+        for session_id in empty_sessions:
+            self._sockets.pop(session_id, None)
+
+    async def reopen_admission(self) -> None:
+        async with self._lock:
+            self._closed = False
 
     async def reserve(
         self,
@@ -14778,6 +14877,9 @@ class PortTunnelRegistry:
         """Reserve one slot, returning a stable limit name when full."""
 
         async with self._lock:
+            self._prune_done_locked()
+            if self._closed:
+                return "shutdown"
             active_global = sum(len(items) for items in self._sockets.values())
             if active_global >= PORT_TUNNEL_MAX_ACTIVE_GLOBAL:
                 return "global"
@@ -14875,8 +14977,10 @@ class PortTunnelRegistry:
             reason=reason,
         )
 
-    async def close_all(self) -> int:
+    async def close_all(self, *, close_admission: bool = False) -> int:
         async with self._lock:
+            if close_admission:
+                self._closed = True
             entries = [
                 (session_id, ws, owner_task)
                 for session_id, session_sockets in self._sockets.items()
@@ -15196,7 +15300,7 @@ CODEX_CONTROL_TERMINAL_FENCES: dict[str, str] = {}
 SESSION_TURN_TASKS: dict[str, set[asyncio.Task[Any]]] = {}
 CODEX_INTERACTION_HANDLER_TASKS: dict[str, set[asyncio.Task[Any]]] = {}
 CLAUDE_INTERACTION_HANDLER_TASKS: dict[str, set[asyncio.Task[Any]]] = {}
-SESSION_LIFECYCLE_LOCKS: dict[str, asyncio.Lock] = {}
+SESSION_LIFECYCLE_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 CROSS_CHAT_STATUS_WAKE_TASKS: set[asyncio.Task[Any]] = set()
 CROSS_CHAT_EXCHANGE_RETRY_TASKS_BY_LEG: dict[str, asyncio.Task[Any]] = {}
 CROSS_CHAT_DIRECT_DELIVERY_TASKS: set[asyncio.Task[Any]] = set()
@@ -29438,28 +29542,55 @@ TERMINAL_SHELL_EXITED_CLOSE_CODE = 4410
 
 
 
-def load_surfaces() -> dict[str, dict[str, Any]]:
+def load_surfaces_state() -> tuple[dict[str, dict[str, Any]], int]:
     try:
         loaded = json.loads(SURFACES_FILE.read_text())
     except (OSError, ValueError):
-        return {}
-    if not isinstance(loaded, list):
-        return {}
-    return {item["id"]: item for item in loaded if isinstance(item, dict) and isinstance(item.get("id"), str)}
+        loaded = None
+    items: Any = None
+    saved: Any = None
+    if isinstance(loaded, list):
+        items = loaded
+    elif isinstance(loaded, dict):
+        items = loaded.get("surfaces")
+        saved = loaded.get("revision")
+    surfaces = (
+        {item["id"]: item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)}
+        if isinstance(items, list)
+        else {}
+    )
+    # Above the saved revision and the clock: clients adopt only a newer revision, so a restarted
+    # server must never regress to one they already saw.
+    revision = max(int(time.time()), saved + 1 if type(saved) is int else 0)
+    return surfaces, revision
 
 
-SURFACES: dict[str, dict[str, Any]] = load_surfaces()
-# Seeded from the clock so a restarted server never repeats a revision a client already saw.
-SURFACES_REVISION = int(time.time())
+def load_surfaces() -> dict[str, dict[str, Any]]:
+    return load_surfaces_state()[0]
+
+
+SURFACES, SURFACES_REVISION = load_surfaces_state()
+SURFACES_LOCK = asyncio.Lock()
 
 
 def save_surfaces() -> None:
     global SURFACES_REVISION
-    SURFACES_REVISION += 1
-    scratch = SURFACES_FILE.with_suffix(".json.tmp")
+    next_revision = SURFACES_REVISION + 1
+    scratch = SURFACES_FILE.with_name(f".{SURFACES_FILE.name}.{uuid.uuid4().hex}.tmp")
     scratch.parent.mkdir(parents=True, exist_ok=True)
-    scratch.write_text(json.dumps(list(SURFACES.values()), ensure_ascii=False, indent=2))
-    os.replace(scratch, SURFACES_FILE)
+    payload = json.dumps(
+        {"surfaces": list(SURFACES.values()), "revision": next_revision},
+        ensure_ascii=False,
+        indent=2,
+    )
+    try:
+        scratch.write_text(payload)
+        os.replace(scratch, SURFACES_FILE)
+    except Exception:
+        with suppress(OSError):
+            scratch.unlink()
+        raise
+    SURFACES_REVISION = next_revision
 
 
 # The chat list's folder order, one per server so every client shows the same: None until a client
@@ -29708,7 +29839,8 @@ class TerminalShell:
         viewer.active_at = time.monotonic()
         self.active = ws
         self.flow_changed.set()
-        set_pty_dimensions(self.master_fd, viewer.columns, viewer.rows)
+        with suppress(OSError):
+            set_pty_dimensions(self.master_fd, viewer.columns, viewer.rows)
 
     def remove_viewer(self, ws: WebSocket) -> None:
         self.held_reports.pop(ws, None)
@@ -29726,7 +29858,8 @@ class TerminalShell:
         if earlier and not self.exited:
             successor, viewer = max(earlier, key=lambda item: item[1].active_at)
             self.active = successor
-            set_pty_dimensions(self.master_fd, viewer.columns, viewer.rows)
+            with suppress(OSError):
+                set_pty_dimensions(self.master_fd, viewer.columns, viewer.rows)
 
     async def send_replay(self, ws: WebSocket, viewer: TerminalViewer, control: dict[str, Any]) -> None:
         """Send `control` with the replay's length, then the replay as one frame.
@@ -29765,7 +29898,9 @@ class TerminalShell:
         if self.active is not ws and self.active is not None and TERMINAL_REPORTS_RE.fullmatch(data):
             active = self.viewers[self.active]
             if active.flow_control:
-                self.held_reports.setdefault(ws, []).append((data, self.active, active, active.sent))
+                held = self.held_reports.setdefault(ws, [])
+                if len(held) < 64 and sum(len(item[0]) for item in held) + len(data) <= 16384:
+                    held.append((data, self.active, active, active.sent))
                 self.settle_reports(ws)
             return
         # Its held answers go first, as its terminal sent them: decided now rather than dropped, so a phone that
@@ -29902,6 +30037,7 @@ class TerminalShell:
 TERMINAL_SHELLS: dict[str, TerminalShell] = {}
 TERMINAL_SHELLS_LOCK = asyncio.Lock()
 TERMINAL_SHELLS_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+TERMINAL_SHELLS_ADMISSION_CLOSED = False
 
 
 async def _reap_cancelled_terminal_shell_spawn(
@@ -29914,8 +30050,17 @@ async def _reap_cancelled_terminal_shell_spawn(
     await asyncio.to_thread(stop_terminal_client, process, master_fd)
 
 
-async def kill_terminal_shells() -> None:
+async def reopen_terminal_shells_admission() -> None:
+    global TERMINAL_SHELLS_ADMISSION_CLOSED
     async with TERMINAL_SHELLS_LOCK:
+        TERMINAL_SHELLS_ADMISSION_CLOSED = False
+
+
+async def kill_terminal_shells(*, close_admission: bool = False) -> None:
+    global TERMINAL_SHELLS_ADMISSION_CLOSED
+    async with TERMINAL_SHELLS_LOCK:
+        if close_admission:
+            TERMINAL_SHELLS_ADMISSION_CLOSED = True
         shells = list(TERMINAL_SHELLS.values())
         TERMINAL_SHELLS.clear()
         pending_cleanups = tuple(
@@ -29942,9 +30087,18 @@ async def standalone_terminal_websocket(
     already_closed = False
     try:
         cols, lines = terminal_dimensions(columns, rows)
-        # The tab lookup and the shell start share one lock with DELETE, so a tab deleted during an
-        # attach cannot keep a running shell.
+        # The tab lookup and the shell start share one lock with DELETE and shutdown/quiesce,
+        # so a tab deleted or a server shutting down during an attach cannot keep a running shell.
         async with TERMINAL_SHELLS_LOCK:
+            if (
+                TERMINAL_SHELLS_ADMISSION_CLOSED
+                or SERVER_SHUTTING_DOWN
+                or managed_server_update_blocks_work()
+                or managed_server_restart_blocks_work()
+            ):
+                already_closed = True
+                await ws.close(code=1012)
+                return
             surface = SURFACES.get(terminal_id)
             if surface is None:
                 already_closed = True
@@ -30261,9 +30415,15 @@ def spawn_terminal_shell(cwd: str | None, columns: int, rows: int) -> tuple[subp
     # do) would otherwise leave the prompt lying and point ~ and ~/.bashrc at the image's /root
     # instead of the home this server was installed with.
     launch = [shell, "-l"]
-    if Path(shell).name in TERMINAL_CD_EXEC_SHELL_NAMES:
+    shell_name = Path(shell).name
+    if shell_name in TERMINAL_CD_EXEC_SHELL_NAMES:
         home = str(Path.home())
-        launch = [shell, "-l", "-c", f"cd -- {shlex.quote(workdir)} && exec env HOME={shlex.quote(home)} {shlex.quote(shell)}"]
+        # Pass workdir, home, and shell as positional arguments rather than interpolating into -c:
+        # shlex.quote uses POSIX single quotes where backslash is literal, but fish treats \' as an escape.
+        if shell_name == "fish":
+            launch = [shell, "-l", "-c", "cd -- $argv[1] && exec env HOME=$argv[2] $argv[3]", "--", workdir, home, shell]
+        else:
+            launch = [shell, "-l", "-c", 'cd -- "$1" && exec env HOME="$2" "$3"', "_", workdir, home, shell]
     master_fd, slave_fd = pty.openpty()
     env = os.environ.copy()
     for secret_name in PROVIDER_SECRET_ENV_NAMES:
@@ -85267,6 +85427,7 @@ async def quiesce_managed_update_service_cgroup(
     retired_terminals = await TERMINAL_ATTACHMENTS.close_admission_and_all()
     if retired_terminals:
         logger.info("server update retired terminal attachments=%d", retired_terminals)
+    await kill_terminal_shells(close_admission=True)
     await close_managed_update_provider_managers()
     await wait_for_managed_update_service_cgroup_clear(
         service_cgroup=service_cgroup,
@@ -86029,6 +86190,8 @@ async def lifespan(app: FastAPI):
     if SERVER_STATE_PROCESS_LOCK is None:
         SERVER_STATE_PROCESS_LOCK = server_instances.acquire_state_lock(STATE_DIR)
     SERVER_SHUTTING_DOWN = False
+    await reopen_terminal_shells_admission()
+    await PORT_TUNNELS.reopen_admission()
     await STORE.load()
     # Prime the managed-service ownership proof once, off the loop, so the
     # restart controls never depend on a fresh launchctl/cgroup probe later.
@@ -86283,7 +86446,7 @@ async def lifespan(app: FastAPI):
     finally:
         SERVER_SHUTTING_DOWN = True
         await CROSS_SERVER_RELAY.stop()
-        await bounded_shutdown_phase("terminal-shells", kill_terminal_shells())
+        await bounded_shutdown_phase("terminal-shells", kill_terminal_shells(close_admission=True))
         await bounded_shutdown_phase("remote-servers", REMOTE_SERVERS.stop())
         await bounded_shutdown_phase("side-questions", asyncio.gather(
             SIDE_QUESTIONS.close(), close_generated_session_titles(),
@@ -86375,7 +86538,7 @@ async def lifespan(app: FastAPI):
             "terminal-attachments",
             TERMINAL_ATTACHMENTS.close_admission_and_all(permanent=True),
         )
-        await bounded_shutdown_phase("port-tunnels", PORT_TUNNELS.close_all())
+        await bounded_shutdown_phase("port-tunnels", PORT_TUNNELS.close_all(close_admission=True))
         secure_peer_task.cancel()
         secure_peer_connector_task.cancel()
         secure_peer_response_outbox_task.cancel()
@@ -86438,6 +86601,44 @@ async def lifespan(app: FastAPI):
         )
 
 
+UNAUTHENTICATED_SURFACE_OR_TERMINAL_PATH_RE = re.compile(
+    r"^(?:/api/surfaces(?:/.*)?|/api/sessions/[^/]+/terminal(?:/.*)?)$"
+)
+TERMINAL_WEBVIEW_ORIGINS = frozenset({
+    "http://agentsdock.invalid",
+    "https://agentsdock.invalid",
+})
+
+
+def unauthenticated_surface_or_terminal_browser_forbidden(
+    raw_headers: Iterable[tuple[bytes, bytes]],
+    *,
+    allow_terminal_webview: bool = False,
+) -> bool:
+    """Block cross-origin browser access to surface/terminal endpoints when AGENT_TOKEN is unset.
+
+    Native desktop/mobile/CLI clients send no Origin or Sec-Fetch-Site header; mobile's
+    terminal WebView uses the reserved `.invalid` origin.
+    """
+    if AGENT_TOKEN:
+        return False
+    origin: str | None = None
+    sec_fetch_site: str | None = None
+    for name, value in raw_headers:
+        key = bytes(name).lower()
+        if key == b"origin":
+            origin = bytes(value).decode("latin-1").strip().lower()
+        elif key == b"sec-fetch-site":
+            sec_fetch_site = bytes(value).decode("latin-1").strip().lower()
+    if allow_terminal_webview and origin in TERMINAL_WEBVIEW_ORIGINS:
+        return False
+    if origin is not None:
+        return True
+    if sec_fetch_site is not None and sec_fetch_site != "none":
+        return True
+    return False
+
+
 class AgentsServerCORSMiddleware(CORSMiddleware):
     """Leave the mounted Hub's exact-origin policy entirely to the Hub."""
 
@@ -86451,6 +86652,7 @@ class AgentsServerCORSMiddleware(CORSMiddleware):
             or path == "/api/admin/secure-peers/v1"
             or path.startswith("/api/admin/secure-peers/v1/")
             or path.startswith("/api/team-hub-secure/")
+            or (not AGENT_TOKEN and UNAUTHENTICATED_SURFACE_OR_TERMINAL_PATH_RE.fullmatch(path) is not None)
         ):
             await self.app(scope, receive, send)
             return
@@ -87426,6 +87628,15 @@ async def require_agent_token(request: Request, call_next):
     ):
         logger.warning("unauthorized request method=%s path=%s host=%s", request.method, request.url.path, request.client.host if request.client else "-")
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
+    if (
+        not AGENT_TOKEN
+        and UNAUTHENTICATED_SURFACE_OR_TERMINAL_PATH_RE.fullmatch(request.url.path) is not None
+        and unauthenticated_surface_or_terminal_browser_forbidden(request.scope.get("headers", []))
+    ):
+        return JSONResponse(
+            {"detail": "Browser cross-origin requests to terminal and surface routes require AGENTSDOCK_AGENT_TOKEN"},
+            status_code=403,
+        )
 
     if team_hub_server_session_route:
         if team_hub_server_session_browser_request_forbidden(request):
@@ -94718,6 +94929,7 @@ async def _start_server_update(
                     maintenance.apply("release", execution_handoff["operation_id"],
                         execution_handoff["lease_id"], 120, {})
                 await TERMINAL_ATTACHMENTS.reopen_admission()
+                await reopen_terminal_shells_admission()
                 # A failed detached launch reopened normal work admission.
                 # Resume durable queues now instead of leaving them parked
                 # until an unrelated retry timer or server restart.
@@ -95275,34 +95487,67 @@ async def list_surfaces() -> dict[str, Any]:
 
 @app.post("/api/surfaces")
 async def create_surface(req: SurfaceCreateRequest) -> dict[str, Any]:
+    folder = validate_surface_text(req.folder, field="folder", max_chars=MAX_SURFACE_FOLDER_CHARS) or "General"
+    cwd = (
+        validate_surface_text(req.cwd, field="cwd", max_chars=MAX_SURFACE_CWD_CHARS)
+        if req.kind == "terminal"
+        else None
+    )
+    url = validate_surface_url(req.url) if req.kind == "browser" else None
     now = now_iso()
     surface = {
         "id": f"{SURFACE_ID_PREFIXES[req.kind]}{uuid.uuid4().hex[:16]}",
         "kind": req.kind,
         "name": None,
-        "folder": (req.folder or "").strip() or "General",
-        "cwd": ((req.cwd or "").strip() or None) if req.kind == "terminal" else None,
-        "url": ((req.url or "").strip() or None) if req.kind == "browser" else None,
+        "folder": folder,
+        "cwd": cwd,
+        "url": url,
         "page_title": None,
         "created_at": now,
         "updated_at": now,
     }
-    SURFACES[surface["id"]] = surface
-    save_surfaces()
+    async with SURFACES_LOCK:
+        if len(SURFACES) >= SURFACE_LIMIT:
+            raise HTTPException(status_code=400, detail=f"At most {SURFACE_LIMIT} tabs can be open at once.")
+        SURFACES[surface["id"]] = surface
+        try:
+            await asyncio.to_thread(save_surfaces)
+        except Exception:
+            SURFACES.pop(surface["id"], None)
+            raise
     return {"surface": surface}
 
 
 @app.patch("/api/surfaces/{surface_id}")
 async def update_surface(surface_id: str, req: SurfacePatchRequest) -> dict[str, Any]:
-    surface = SURFACES.get(surface_id)
-    if surface is None:
-        raise HTTPException(status_code=404, detail="surface not found")
-    # A blank value clears the field; a tab always has a folder.
-    for field, value in req.model_dump(exclude_unset=True).items():
-        surface[field] = (value or "").strip() or ("General" if field == "folder" else None)
-    surface["updated_at"] = now_iso()
-    save_surfaces()
-    return {"surface": surface}
+    updates = req.model_dump(exclude_unset=True)
+    async with SURFACES_LOCK:
+        surface = SURFACES.get(surface_id)
+        if surface is None:
+            raise HTTPException(status_code=404, detail="surface not found")
+        if surface.get("kind") == "terminal":
+            if updates.get("url") is not None or updates.get("page_title") is not None:
+                raise HTTPException(status_code=422, detail="Terminal tabs do not accept url or page_title")
+        previous = copy.deepcopy(surface)
+        # A blank value clears the field; a tab always has a folder.
+        for field, value in updates.items():
+            if field == "url":
+                surface[field] = validate_surface_url(value)
+            elif field == "folder":
+                surface[field] = validate_surface_text(value, field="folder", max_chars=MAX_SURFACE_FOLDER_CHARS) or "General"
+            elif field == "name":
+                surface[field] = validate_surface_text(value, field="name", max_chars=MAX_SURFACE_NAME_CHARS)
+            elif field == "page_title":
+                surface[field] = validate_surface_text(value, field="page_title", max_chars=MAX_SURFACE_PAGE_TITLE_CHARS)
+            else:
+                surface[field] = (value or "").strip() or None
+        surface["updated_at"] = now_iso()
+        try:
+            await asyncio.to_thread(save_surfaces)
+        except Exception:
+            SURFACES[surface_id] = previous
+            raise
+        return {"surface": surface}
 
 
 HANDOVER_CHAT_PLACEHOLDER = "{{chat}}"
@@ -95432,34 +95677,42 @@ async def put_folder_order(req: FolderOrderRequest) -> dict[str, Any]:
 async def reorder_surfaces(req: SurfaceOrderRequest) -> dict[str, Any]:
     if len(set(req.ids)) != len(req.ids):
         raise HTTPException(status_code=400, detail="duplicate surface id")
-    unknown = [surface_id for surface_id in req.ids if surface_id not in SURFACES]
-    if unknown:
-        raise HTTPException(status_code=404, detail="surface not found")
-    # The listed tabs take, in the requested order, the slots they occupy today; a client
-    # that lists only one folder's tabs therefore cannot disturb another folder's order.
-    listed = iter(req.ids)
-    chosen = set(req.ids)
-    reordered = {}
-    for surface_id, surface in SURFACES.items():
-        if surface_id in chosen:
-            surface_id = next(listed)
-            surface = SURFACES[surface_id]
-        reordered[surface_id] = surface
-    if list(reordered) != list(SURFACES):
-        SURFACES.clear()
-        SURFACES.update(reordered)
-        save_surfaces()
-    return {"surfaces": list(SURFACES.values()), "revision": SURFACES_REVISION}
+    async with SURFACES_LOCK:
+        unknown = [surface_id for surface_id in req.ids if surface_id not in SURFACES]
+        if unknown:
+            raise HTTPException(status_code=404, detail="surface not found")
+        # The listed tabs take, in the requested order, the slots they occupy today; a client
+        # that lists only one folder's tabs therefore cannot disturb another folder's order.
+        listed = iter(req.ids)
+        chosen = set(req.ids)
+        previous_items = list(SURFACES.items())
+        reordered = {}
+        for surface_id, surface in previous_items:
+            if surface_id in chosen:
+                surface_id = next(listed)
+                surface = SURFACES[surface_id]
+            reordered[surface_id] = surface
+        if list(reordered) != list(SURFACES):
+            SURFACES.clear()
+            SURFACES.update(reordered)
+            try:
+                await asyncio.to_thread(save_surfaces)
+            except Exception:
+                SURFACES.clear()
+                SURFACES.update(previous_items)
+                raise
+        return {"surfaces": list(SURFACES.values()), "revision": SURFACES_REVISION}
 
 
 @app.delete("/api/surfaces/{surface_id}")
 async def delete_surface(surface_id: str) -> dict[str, Any]:
     shell: TerminalShell | None = None
     async with session_lifecycle_lock(surface_id):
-        async with TERMINAL_SHELLS_LOCK:
-            if SURFACES.pop(surface_id, None) is None:
-                raise HTTPException(status_code=404, detail="surface not found")
-            shell = TERMINAL_SHELLS.pop(surface_id, None)
+        async with SURFACES_LOCK:
+            async with TERMINAL_SHELLS_LOCK:
+                if SURFACES.pop(surface_id, None) is None:
+                    raise HTTPException(status_code=404, detail="surface not found")
+                shell = TERMINAL_SHELLS.pop(surface_id, None)
         retire_task = asyncio.create_task(
             retire_session_port_tunnels(
                 surface_id,
@@ -95485,7 +95738,8 @@ async def delete_surface(surface_id: str) -> dict[str, Any]:
                             await join_task_despite_caller_cancellation(kill_task)
                         raise
             finally:
-                save_surfaces()
+                async with SURFACES_LOCK:
+                    await asyncio.to_thread(save_surfaces)
     return {"deleted": True}
 
 
@@ -96908,7 +97162,9 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
                 concise_error_message(exc),
             )
         try:
-            await asyncio.to_thread(kill_terminal_session, session_id)
+            async with session_lifecycle_lock(session_id):
+                if bool((STORE.sessions.get(session_id) or {}).get("archived")):
+                    await asyncio.to_thread(kill_terminal_session, session_id)
         except Exception as exc:
             # Archiving is already durable at this point. Terminal cleanup is
             # best-effort and must not turn a successful archive into a 500.
@@ -108453,6 +108709,14 @@ async def bridge_port_tunnel(
                 ws.send_bytes(data),
                 timeout=PORT_TUNNEL_IO_TIMEOUT_SECONDS,
             )
+            if not flow_control:
+                wait_drain = (
+                    ws.scope.get("agentsdock.ws_wait_for_drain")
+                    if hasattr(ws, "scope") and isinstance(ws.scope, dict)
+                    else None
+                )
+                if callable(wait_drain):
+                    await asyncio.wait_for(wait_drain(), timeout=PORT_TUNNEL_IO_TIMEOUT_SECONDS)
 
     async def websocket_to_remote() -> tuple[int, str] | None:
         while True:
@@ -108606,10 +108870,13 @@ async def session_port_tunnel(
             owner_task=asyncio.current_task(),
         )
         if limit is not None:
-            await close_once(
-                PORT_TUNNEL_CLOSE_LIMIT,
-                f"Port tunnel {limit} connection limit reached",
-            )
+            if limit == "shutdown":
+                await close_once(1012, "AgentsServer is shutting down")
+            else:
+                await close_once(
+                    PORT_TUNNEL_CLOSE_LIMIT,
+                    f"Port tunnel {limit} connection limit reached",
+                )
             return
         reserved = True
         async with session_lifecycle_lock(session_id):
@@ -108628,27 +108895,87 @@ async def session_port_tunnel(
             await close_once(*rejection)
             return
 
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(
-                    host=target_host,
-                    port=target_port,
-                ),
-                timeout=PORT_TUNNEL_CONNECT_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            await close_once(
-                PORT_TUNNEL_CLOSE_UNREACHABLE,
-                "Destination connection timed out",
-            )
-            return
-        except OSError as exc:
+        dial_hosts: list[str]
+        if browser and host is not None and not _is_ip_literal(target_host):
+            try:
+                infos = await asyncio.wait_for(
+                    asyncio.get_running_loop().getaddrinfo(
+                        target_host,
+                        target_port,
+                        type=socket.SOCK_STREAM,
+                    ),
+                    timeout=PORT_TUNNEL_CONNECT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                await close_once(
+                    PORT_TUNNEL_CLOSE_UNREACHABLE,
+                    "Destination host resolution timed out",
+                )
+                return
+            except OSError as exc:
+                logger.info(
+                    "port tunnel resolve failed session=%r host=%r port=%d error=%s",
+                    session_id,
+                    target_host,
+                    target_port,
+                    concise_error_message(exc),
+                )
+                await close_once(
+                    PORT_TUNNEL_CLOSE_UNREACHABLE,
+                    "No service is reachable at the destination",
+                )
+                return
+            resolved_ips: list[str] = []
+            seen_ips: set[str] = set()
+            try:
+                for _family, _socktype, _proto, _canonname, sockaddr in infos:
+                    raw_ip = str(sockaddr[0]).split("%", 1)[0]
+                    addr = ipaddress.ip_address(raw_ip)
+                    validate_port_tunnel_ip(addr)
+                    canonical_ip = str(addr)
+                    if canonical_ip not in seen_ips:
+                        seen_ips.add(canonical_ip)
+                        resolved_ips.append(canonical_ip)
+            except ValueError as exc:
+                await close_once(PORT_TUNNEL_CLOSE_INVALID_REQUEST, str(exc))
+                return
+            if not resolved_ips:
+                await close_once(
+                    PORT_TUNNEL_CLOSE_UNREACHABLE,
+                    "No service is reachable at the destination",
+                )
+                return
+            dial_hosts = resolved_ips
+        else:
+            dial_hosts = [target_host]
+
+        last_os_error: OSError | None = None
+        for dial_host in dial_hosts:
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(
+                        host=dial_host,
+                        port=target_port,
+                    ),
+                    timeout=PORT_TUNNEL_CONNECT_TIMEOUT_SECONDS,
+                )
+                last_os_error = None
+                break
+            except asyncio.TimeoutError:
+                await close_once(
+                    PORT_TUNNEL_CLOSE_UNREACHABLE,
+                    "Destination connection timed out",
+                )
+                return
+            except OSError as exc:
+                last_os_error = exc
+        if last_os_error is not None or writer is None:
             logger.info(
                 "port tunnel connect failed session=%r host=%r port=%d error=%s",
                 session_id,
                 target_host,
                 target_port,
-                concise_error_message(exc),
+                concise_error_message(last_os_error or OSError("connect failed")),
             )
             await close_once(
                 PORT_TUNNEL_CLOSE_UNREACHABLE,
@@ -108707,28 +109034,28 @@ async def session_port_tunnel(
         )
         await close_once(1011, "Port tunnel transport failed")
     finally:
-        if writer is not None:
-            writer.close()
-            with suppress(Exception):
-                await asyncio.wait_for(
-                    writer.wait_closed(),
-                    timeout=PORT_TUNNEL_CLOSE_TIMEOUT_SECONDS,
+        try:
+            if writer is not None:
+                writer.close()
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        writer.wait_closed(),
+                        timeout=PORT_TUNNEL_CLOSE_TIMEOUT_SECONDS,
+                    )
+            await close_once(1000, "Port tunnel closed")
+            if proxy_opened:
+                logger.info(
+                    "authenticated session-lifecycle-scoped proxy closed "
+                    "session=%r host=%r port=%d close_code=%d",
+                    session_id,
+                    target_host,
+                    target_port,
+                    websocket_close_code or 1000,
                 )
-        await close_once(1000, "Port tunnel closed")
-        if proxy_opened:
-            logger.info(
-                "authenticated session-lifecycle-scoped proxy closed "
-                "session=%r host=%r port=%d close_code=%d",
-                session_id,
-                target_host,
-                target_port,
-                websocket_close_code or 1000,
-            )
-        if reserved:
-            # Keep the capacity reservation until every route-owned close has
-            # completed. Registry retirement can still remove a done owner if
-            # repeated cancellation prevents this final bookkeeping await.
-            await PORT_TUNNELS.release(session_id, ws)
+        finally:
+            if reserved:
+                # Always release capacity even if a secondary cancellation interrupts writer/ws teardown.
+                await asyncio.shield(PORT_TUNNELS.release(session_id, ws))
 
 
 @app.websocket("/api/sessions/{session_id}/terminal/ws")
@@ -108747,7 +109074,13 @@ async def session_terminal(
         ws,
         TERMINAL_WEBSOCKET_PROTOCOL,
     )
-    if not websocket_authorized(ws):
+    if (
+        not websocket_authorized(ws)
+        or unauthenticated_surface_or_terminal_browser_forbidden(
+            getattr(ws, "scope", {}).get("headers", []),
+            allow_terminal_webview=True,
+        )
+    ):
         await ws.accept(subprotocol=selected_subprotocol)
         await ws.close(code=4401)
         return
@@ -111161,8 +111494,31 @@ class WebSocketSendAsInUvicorn051Protocol(WebSocketsSansIOProtocol):
     tests/test_websocket_protocol.py.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        # Keep self.writable permanently set (preserving 0.51 non-blocking send() for event/terminal
+        # streams) while exposing real transport writability to opt-in port-tunnel callers.
+        self._downstream_writable = asyncio.Event()
+        self._downstream_writable.set()
+
     def pause_writing(self) -> None:
-        pass
+        self._downstream_writable.clear()
+
+    def resume_writing(self) -> None:
+        self._downstream_writable.set()
+        super().resume_writing()
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._downstream_writable.set()
+        super().connection_lost(exc)
+
+    async def wait_for_drain(self) -> None:
+        if not self.disconnected:
+            await self._downstream_writable.wait()
+
+    async def run_asgi(self) -> None:
+        self.scope["agentsdock.ws_wait_for_drain"] = self.wait_for_drain
+        await super().run_asgi()
 
     async def send(self, message: Any) -> None:
         if self.disconnected:
