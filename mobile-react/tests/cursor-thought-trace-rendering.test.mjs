@@ -79,6 +79,22 @@ test('a running Cursor turn on an older server shows its thoughts in the trace c
     await act(async () => header.props.onPress())
     assert.deepEqual(markdown(renderer), running.filter(value => value.type === 'reasoning_summary').map(value => value.text))
 
+    // Tool calls inside the expanded trace are paired and collapsed by default,
+    // showing only the tool type and status until explicitly tapped.
+    const collapsedTexts = texts(renderer)
+    assert.ok(collapsedTexts.includes('shell'), 'collapsed tool row shows tool type')
+    assert.ok(collapsedTexts.includes('Success'), 'collapsed tool row shows compact status')
+    assert.ok(!collapsedTexts.includes('$ ls'), 'collapsed tool row must hide tool input parameters')
+    assert.ok(!collapsedTexts.includes('ok'), 'collapsed tool row must hide tool result content')
+    const [toolToggle] = hosts(renderer, node => node.props.testID === 'trace-tool-tool:tool-1')
+    assert.equal(toolToggle.props.accessibilityState?.expanded, false)
+    await act(async () => toolToggle.props.onPress())
+    const expandedToolTexts = texts(renderer)
+    assert.ok(expandedToolTexts.includes('Input') && expandedToolTexts.includes('$ ls'), 'expanding tool row reveals input parameters')
+    assert.ok(expandedToolTexts.includes('Result') && expandedToolTexts.includes('ok'), 'expanding tool row reveals tool result')
+    await act(async () => toolToggle.props.onPress())
+    assert.ok(!texts(renderer).includes('$ ls'), 'collapsing tool row hides parameters again')
+
     // The server's trace page holds the same events as it stored them, and one the timeline window did not have.
     fixture.page = [thought(0, '**Reading the request**\n\nInvented earlier thought.'), ...running.slice(1)]
     const [more] = hosts(renderer, node => node.props.testID === `trace-show-more-${trace.key}`)

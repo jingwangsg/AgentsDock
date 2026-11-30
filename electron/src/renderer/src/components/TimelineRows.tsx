@@ -532,6 +532,8 @@ function TraceDisclosure({
   const [loadError, setLoadError] = useState<string | null>(null)
   const loadGeneration = useRef(0)
   const loadInFlight = useRef(false)
+  const detailsRef = useRef<HTMLDivElement | null>(null)
+  const pendingScrollToBottom = useRef(false)
   const detailsId = useId()
   const runId = useMemo(
     () => events.find(event => event.run_id?.trim())?.run_id?.trim() || null,
@@ -547,11 +549,13 @@ function TraceDisclosure({
   useEffect(() => setReasoningHistoryOpen(false), [diffScope])
   const [expandedDiffScope, setExpandedDiffScope] = useState<string | null>(() => open ? diffScope : null)
   const toggleDetails = () => {
+    const nextOpen = !open
+    pendingScrollToBottom.current = nextOpen
     setExpandedDiffScope(diffScope)
-    setOpen(value => !value)
+    setOpen(nextOpen)
     // One bounded page on explicit expansion, never a live-stream poll or an
     // automatic whole-history fetch. Further pages retain their own control.
-    if (!open && !loadedEvents) void showMore()
+    if (nextOpen && !loadedEvents) void showMore()
   }
   const traceAnchor = useMemo(
     // Anchor with the newest sampled event so a timeline index cached earlier
@@ -565,6 +569,7 @@ function TraceDisclosure({
   useEffect(() => {
     loadGeneration.current++
     loadInFlight.current = false
+    pendingScrollToBottom.current = false
     setLoadedEvents(null)
     setNextAfter(detailStart)
     setHasMore(true)
@@ -733,6 +738,71 @@ function TraceDisclosure({
   const loadLabel = loadedEvents && runActivity?.throughSeq != null && !hasMore ? null : loadedEvents
     ? hasMore ? t('timeline.ui.loadMoreActivity') : t('timeline.ui.checkForNewerActivity')
     : t('timeline.ui.loadAvailableActivity')
+  useEffect(() => {
+    if (!open || !pendingScrollToBottom.current) return
+    const details = detailsRef.current
+    if (!details) return
+    const scroller = details.closest<HTMLElement>('[data-virtuoso-scroller]')
+    let frameId: number | null = null
+    let settleFrameId: number | null = null
+    const cancel = () => {
+      pendingScrollToBottom.current = false
+      if (frameId != null) {
+        cancelAnimationFrame(frameId)
+        frameId = null
+      }
+      if (settleFrameId != null) {
+        cancelAnimationFrame(settleFrameId)
+        settleFrameId = null
+      }
+    }
+    const alignToBottom = () => {
+      if (!pendingScrollToBottom.current) return
+      const internallyScrollable = details.scrollHeight > details.clientHeight + 1
+      if (internallyScrollable) {
+        details.scrollTop = Math.max(0, details.scrollHeight - details.clientHeight)
+      }
+      const lastItem = details.querySelector<HTMLElement>('.trace-activity > :last-child') ?? details
+      const viewportTarget = internallyScrollable ? details : lastItem
+      if (scroller) {
+        const targetRect = viewportTarget.getBoundingClientRect()
+        const scrollerRect = scroller.getBoundingClientRect()
+        if (targetRect.height > 0 && scrollerRect.height > 0 && targetRect.bottom > scrollerRect.bottom - 16) {
+          scroller.scrollTop += targetRect.bottom - scrollerRect.bottom + 16
+        }
+      } else if (!internallyScrollable) {
+        lastItem.scrollIntoView?.({ block: 'end', behavior: 'auto' })
+      }
+    }
+    const targets: HTMLElement[] = scroller ? [details, scroller] : [details]
+    const cancelEvents: Array<'wheel' | 'pointerdown' | 'touchstart'> = ['wheel', 'pointerdown', 'touchstart']
+    for (const target of targets) {
+      for (const eventName of cancelEvents) target.addEventListener(eventName, cancel, { passive: true })
+    }
+    alignToBottom()
+    // Keep armed while the initial on-demand trace page loads so expansion lands
+    // on the newest fetched item unless the user scrolls manually first.
+    if (!loadingMore) {
+      frameId = requestAnimationFrame(() => {
+        frameId = null
+        alignToBottom()
+        // Virtuoso updates its total scrollHeight via ResizeObserver on the next
+        // frame; one follow-up pass aligns newly grown bottom rows cleanly.
+        settleFrameId = requestAnimationFrame(() => {
+          settleFrameId = null
+          alignToBottom()
+          pendingScrollToBottom.current = false
+        })
+      })
+    }
+    return () => {
+      if (frameId != null) cancelAnimationFrame(frameId)
+      if (settleFrameId != null) cancelAnimationFrame(settleFrameId)
+      for (const target of targets) {
+        for (const eventName of cancelEvents) target.removeEventListener(eventName, cancel)
+      }
+    }
+  }, [open, loadingMore, loadedEvents, activity.length, runActivitySegments.length])
   const activityHeader = runActivity
     ? <RunActivityHeader sessionId={sessionId} item={runActivity} events={events} open={open} detailsId={detailsId} onToggle={toggleDetails} subagents={runSubagents} />
     : null
@@ -752,7 +822,7 @@ function TraceDisclosure({
         <span className="trace-summary-action">{toggleLabel}</span>
         {!open && summary.preview && <span className="trace-summary-preview" aria-hidden="true">{summary.preview}</span>}
       </button>}
-      {(open || hasVisibleTerminalCommentary) && <div id={detailsId} className="trace-details" role="region" aria-label={t('timeline.ui.reasoningAndToolDetails')} aria-busy={loadingMore} tabIndex={0}>
+      {(open || hasVisibleTerminalCommentary) && <div id={detailsId} ref={detailsRef} className="trace-details" role="region" aria-label={t('timeline.ui.reasoningAndToolDetails')} aria-busy={loadingMore} tabIndex={0}>
         <ol className="trace-activity" aria-label={t('timeline.ui.chronologicalTraceActivity')}>
           {runActivity
             ? runActivitySegments.map(segment => segment.kind === 'commentary'

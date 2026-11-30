@@ -16,6 +16,28 @@ export interface BoundedTraceEvents {
   limited: boolean
 }
 
+export interface MobileTraceToolEntry {
+  kind: 'tool'
+  key: string
+  seq: number
+  started?: Event
+  finished?: Event
+}
+
+export interface MobileTraceEventEntry {
+  kind: 'event'
+  key: string
+  seq: number
+  event: Event
+}
+
+export type MobileTraceItem = MobileTraceToolEntry | MobileTraceEventEntry
+
+export interface MobileTraceToolStatus {
+  label: string
+  tone: 'running' | 'stopped' | 'error' | 'success'
+}
+
 /**
  * Keep lazy trace state bounded even when a server returns very large
  * reasoning/tool fields. Pages are chronological, so retain the earliest
@@ -138,6 +160,141 @@ export function toolTraceHeadline(event?: Pick<Event, 'tool'>): string {
     ? String(input.command || '').trim()
     : ''
   return boundedHeadline(command || event.tool?.name || '')
+}
+
+/**
+ * Pair tool_started and tool_finished into one collapsible row while keeping
+ * non-tool trace events in their exact chronological order.
+ */
+export function buildMobileTraceItems(events: readonly Event[]): MobileTraceItem[] {
+  const items: MobileTraceItem[] = []
+  const byToolId = new Map<string, MobileTraceToolEntry>()
+  const pendingLegacy: MobileTraceToolEntry[] = []
+
+  for (const event of events) {
+    if (event.type === 'tool_started') {
+      const id = toolCallId(event)
+      const existing = id ? byToolId.get(id) : undefined
+      if (existing) {
+        existing.started ??= event
+        existing.seq = Math.min(existing.seq, event.seq)
+        continue
+      }
+      const entry: MobileTraceToolEntry = {
+        kind: 'tool',
+        key: id ? `tool:${id}` : `tool:${event.id}`,
+        seq: event.seq,
+        started: event,
+      }
+      items.push(entry)
+      if (id) byToolId.set(id, entry)
+      else pendingLegacy.push(entry)
+      continue
+    }
+    if (event.type === 'tool_finished') {
+      const id = toolCallId(event)
+      if (id) {
+        const existing = byToolId.get(id)
+        if (existing) {
+          existing.finished = event
+          continue
+        }
+        const entry: MobileTraceToolEntry = {
+          kind: 'tool',
+          key: `tool:${id}`,
+          seq: event.seq,
+          finished: event,
+        }
+        items.push(entry)
+        byToolId.set(id, entry)
+        continue
+      }
+      const name = event.tool?.name?.trim() || ''
+      const legacyIndex = pendingLegacy.findIndex(candidate => (
+        !candidate.finished
+        && (candidate.started?.tool?.name?.trim() || '') === name
+        && (candidate.started?.run_id || '') === (event.run_id || '')
+      ))
+      if (legacyIndex >= 0) {
+        pendingLegacy[legacyIndex].finished = event
+        pendingLegacy.splice(legacyIndex, 1)
+        continue
+      }
+      items.push({
+        kind: 'tool',
+        key: `tool:${event.id}`,
+        seq: event.seq,
+        finished: event,
+      })
+      continue
+    }
+    items.push({
+      kind: 'event',
+      key: event.id,
+      seq: event.seq,
+      event,
+    })
+  }
+  return items
+}
+
+export function traceToolName(entry: MobileTraceToolEntry): string {
+  return entry.started?.tool?.name?.trim() || entry.finished?.tool?.name?.trim() || 'Tool'
+}
+
+export function traceToolHasInput(entry: MobileTraceToolEntry): boolean {
+  const input = entry.started?.tool?.input ?? entry.finished?.tool?.input
+  if (input == null) return false
+  if (typeof input === 'string') return input.trim().length > 0
+  return typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length > 0
+}
+
+export function traceToolHasOutput(entry: MobileTraceToolEntry): boolean {
+  const event = entry.finished
+  if (!event) return false
+  if (firstNonEmptyText(event.output, event.message, event.result_text, event.text) != null) return true
+  return event.error != null && String(event.error).trim().length > 0
+}
+
+export function traceToolHasDetails(entry: MobileTraceToolEntry): boolean {
+  return traceToolHasInput(entry) || traceToolHasOutput(entry)
+}
+
+export function traceToolInputText(entry: MobileTraceToolEntry): string {
+  const source = entry.started?.tool?.input != null
+    ? entry.started
+    : entry.finished?.tool?.input != null
+      ? entry.finished
+      : null
+  if (!source || !traceToolHasInput(entry)) return ''
+  return boundToolText(readableToolInput(source.tool?.name, source.tool?.input))
+}
+
+export function traceToolOutputText(entry: MobileTraceToolEntry): string {
+  if (!entry.finished) return ''
+  return boundedTraceText(entry.finished).trim()
+}
+
+export function traceToolStatus(entry: MobileTraceToolEntry): MobileTraceToolStatus {
+  if (!entry.finished) return { label: 'Running', tone: 'running' }
+  if (entry.finished.stopped) return { label: 'Stopped', tone: 'stopped' }
+  if (entry.finished.is_error || (entry.finished.exit_code != null && entry.finished.exit_code !== 0)) {
+    return {
+      label: entry.finished.exit_code != null ? `Exit ${entry.finished.exit_code}` : 'Failed',
+      tone: 'error',
+    }
+  }
+  return { label: 'Success', tone: 'success' }
+}
+
+function toolCallId(event: Event): string {
+  return event.tool_id?.trim() || event.tool?.id?.trim() || ''
+}
+
+function boundToolText(text: string): string {
+  if (text.length <= TRACE_TEXT_LIMIT) return text
+  const visible = text.slice(0, TRACE_TEXT_LIMIT).trimEnd()
+  return `${visible}\n… ${Math.max(0, text.length - visible.length)} characters hidden`
 }
 
 function traceTextSource(event: Event): unknown {

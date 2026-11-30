@@ -42,10 +42,17 @@ import {
 import {
   boundLoadedTraceEvents,
   boundedTraceText,
+  buildMobileTraceItems,
   reasoningTraceHeadline,
   reasoningTracePreview,
   selectTraceDetailRenderEvents,
   toolTraceHeadline,
+  traceToolHasDetails,
+  traceToolInputText,
+  traceToolName,
+  traceToolOutputText,
+  traceToolStatus,
+  type MobileTraceToolEntry,
 } from '../lib/trace-detail'
 import { useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
@@ -68,15 +75,15 @@ const TRACE_EVENT_LIMIT = 40
 const EMPTY_TRACE_EVENTS: Event[] = []
 const EMPTY_SUBAGENT_STATES: Record<string, Event> = {}
 
-export const TimelineRowView = memo(function TimelineRowView({ row, sessionId, onReview, fontScale, layoutWidth }: { row: TimelineRow; sessionId: string; onReview: (runId: string) => void; fontScale: number; layoutWidth: number }) {
+export const TimelineRowView = memo(function TimelineRowView({ row, sessionId, onReview, fontScale, layoutWidth, onTraceExpanded }: { row: TimelineRow; sessionId: string; onReview: (runId: string) => void; fontScale: number; layoutWidth: number; onTraceExpanded?: (rowKey: string, expanded: boolean) => void }) {
   // layoutWidth deliberately participates in memo equality so recycled cells
   // are remeasured when the device rotates or an iPad split view changes size.
   void layoutWidth
   if (row.kind === 'message') return <MessageRowView row={row} sessionId={sessionId} fontScale={fontScale} />
-  if (row.kind === 'trace') return <TraceRowView row={row} sessionId={sessionId} onReview={onReview} fontScale={fontScale} />
+  if (row.kind === 'trace') return <TraceRowView row={row} sessionId={sessionId} onReview={onReview} fontScale={fontScale} onTraceExpanded={onTraceExpanded} />
   if (row.kind === 'progress') return <ProgressRowView row={row} fontScale={fontScale} />
   if (row.kind === 'media') return <MediaRowView row={row} sessionId={sessionId} />
-  if (row.kind === 'job') return <JobRowView row={row} sessionId={sessionId} onReview={onReview} fontScale={fontScale} />
+  if (row.kind === 'job') return <JobRowView row={row} sessionId={sessionId} onReview={onReview} fontScale={fontScale} onTraceExpanded={onTraceExpanded} />
   if (row.importedDelivery) return <ImportedCrossChatDeliveryCard row={row} fontScale={fontScale} />
   if (row.crossChatMessage) return <CrossChatMessageCard event={row.event} events={row.events} rowKey={row.key} anchorTs={row.anchorTs} sessionId={sessionId} fontScale={fontScale} layoutWidth={layoutWidth} />
   if (codexLifecycleSemanticKey(row.event)) return <CodexLifecycleRowView row={row} sessionId={sessionId} fontScale={fontScale} />
@@ -286,7 +293,7 @@ function mergeTraceEvents(first: Event[], second: Event[]): Event[] {
     .sort((left, right) => left.seq - right.seq)
 }
 
-function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeCommentary = false }: { row: Extract<TimelineRow, { kind: 'trace' }>; sessionId: string; onReview: (runId: string) => void; fontScale: number; anchorSeq?: number; includeCommentary?: boolean }) {
+function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeCommentary = false, onTraceExpanded, scrollRowKey }: { row: Extract<TimelineRow, { kind: 'trace' }>; sessionId: string; onReview: (runId: string) => void; fontScale: number; anchorSeq?: number; includeCommentary?: boolean; onTraceExpanded?: (rowKey: string, expanded: boolean) => void; scrollRowKey?: string }) {
   const colors = usePalette()
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const loadRunTrace = useAppStore(state => state.loadRunTrace)
@@ -392,6 +399,10 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
   }, [displayEvents, loadedEvents, open])
   const visibleTraceEvents = detailWindow?.events ?? []
   const hiddenTraceEvents = detailWindow?.hiddenCount ?? 0
+  const traceItems = useMemo(
+    () => open ? buildMobileTraceItems(visibleTraceEvents) : [],
+    [open, visibleTraceEvents],
+  )
   const structuredDiff = useMemo(
     () => traceSummary.canonicalDiff ? null : summarizeStructuredToolDiff(displayEvents),
     [displayEvents, traceSummary.canonicalDiff],
@@ -456,13 +467,18 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
     setLoadError(null)
     setDetailLimited(false)
   }
+  const toggleOpen = () => {
+    const nextOpen = !open
+    setOpen(nextOpen)
+    onTraceExpanded?.(scrollRowKey ?? row.key, nextOpen)
+  }
   return (
     <View style={styles.traceWrap}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Reasoning trace. ${metadata || 'Activity details'}. ${toggleLabel}.`}
         accessibilityState={{ expanded: open }}
-        onPress={() => setOpen(value => !value)}
+        onPress={toggleOpen}
         style={[styles.traceHeader, { backgroundColor: colors.raised, borderColor: colors.border }]}
       >
         {open ? <ChevronDown size={15} color={colors.muted} /> : <ChevronRight size={15} color={colors.muted} />}
@@ -493,20 +509,20 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
       {traceSummary.canonicalDiff && runId ? <CodeChangesCard event={traceSummary.canonicalDiff} onOpen={openReview} /> : null}
       {open ? <View style={[styles.traceBody, { borderColor: colors.border }]}>
         {hiddenTraceEvents ? <Text style={[styles.traceHidden, { color: colors.muted }]}>{hiddenTraceEvents} older trace updates hidden</Text> : null}
-        {visibleTraceEvents.map(event => {
+        {traceItems.map(item => {
+          if (item.kind === 'tool') return <TraceToolRow key={item.key} entry={item} />
+          const { event } = item
           const text = boundedTraceText(event)
-          return <View key={event.id} style={styles.traceEvent}>
-            {event.type.includes('tool')
-              ? <Wrench size={13} color={colors.orange} />
-              : event.type === 'reasoning_summary' || event.type === 'reasoning_text'
-                ? <Sparkles size={13} color={colors.blue} />
-                : <Code2 size={13} color={colors.blue} />}
+          return <View key={item.key} style={styles.traceEvent}>
+            {event.type === 'reasoning_summary' || event.type === 'reasoning_text'
+              ? <Sparkles size={13} color={colors.blue} />
+              : <Code2 size={13} color={colors.blue} />}
             <View style={styles.traceEventBody}>
               <Text style={[styles.traceEventType, { color: colors.muted }]}>{event.type === 'reasoning_summary'
                 ? event.phase === 'commentary' ? 'Agent update' : 'Thinking summary'
                 : event.type === 'reasoning_text'
                   ? 'Thinking'
-                  : event.tool?.name || event.type.replaceAll('_', ' ')}</Text>
+                  : event.type.replaceAll('_', ' ')}</Text>
               {text.trim()
                 ? event.type === 'reasoning_summary' || event.type === 'reasoning_text'
                   ? <MarkdownContent value={text} fontScale={fontScale} />
@@ -563,6 +579,61 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
   )
 }
 
+function TraceToolRow({ entry }: { entry: MobileTraceToolEntry }) {
+  const colors = usePalette()
+  const [open, setOpen] = useRecyclingState(false, [entry.key])
+  const name = traceToolName(entry)
+  const status = traceToolStatus(entry)
+  const hasDetails = traceToolHasDetails(entry)
+  const statusColor = status.tone === 'error'
+    ? colors.red
+    : status.tone === 'success'
+      ? colors.green
+      : status.tone === 'running'
+        ? colors.blue
+        : colors.muted
+  const input = open && hasDetails ? traceToolInputText(entry) : ''
+  const output = open && hasDetails ? traceToolOutputText(entry) : ''
+  const headerContent = <>
+    <Wrench size={13} color={colors.orange} />
+    <Text style={[styles.traceToolName, { color: colors.text }]} numberOfLines={1}>{name}</Text>
+    <Text style={[styles.traceToolStatus, { color: statusColor }]}>{status.label}</Text>
+    {hasDetails ? (open ? <ChevronDown size={13} color={colors.muted} /> : <ChevronRight size={13} color={colors.muted} />) : null}
+  </>
+  return <View style={styles.traceToolRow}>
+    {hasDetails ? <Pressable
+      testID={`trace-tool-${entry.key}`}
+      accessibilityRole="button"
+      accessibilityLabel={`${name}. ${status.label}. ${open ? 'Hide tool details' : 'Show tool details'}.`}
+      accessibilityState={{ expanded: open }}
+      onPress={() => setOpen(value => !value)}
+      style={({ pressed }) => [
+        styles.traceToolHeader,
+        { backgroundColor: colors.raised, borderColor: colors.border, opacity: pressed ? 0.72 : 1 },
+      ]}
+    >{headerContent}</Pressable> : <View
+      testID={`trace-tool-${entry.key}`}
+      style={[styles.traceToolHeader, { backgroundColor: colors.raised, borderColor: colors.border }]}
+    >{headerContent}</View>}
+    {open && hasDetails ? <View style={[styles.traceToolBody, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+      {input ? <View style={styles.traceToolSection}>
+        <Text style={[styles.traceToolSectionLabel, { color: colors.muted }]}>Input</Text>
+        <View style={styles.traceCode}>
+          <Text selectable style={[styles.traceText, styles.traceCodeText, { color: colors.text }]}>{input}</Text>
+          <CopyTextButton text={input} label="Copy" testID="trace-text-copy" />
+        </View>
+      </View> : null}
+      {output ? <View style={[styles.traceToolSection, input ? { borderTopColor: colors.border, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 7 } : null]}>
+        <Text style={[styles.traceToolSectionLabel, { color: colors.muted }]}>Result</Text>
+        <View style={styles.traceCode}>
+          <Text selectable style={[styles.traceText, styles.traceCodeText, { color: colors.text }]}>{output}</Text>
+          <CopyTextButton text={output} label="Copy" testID="trace-text-copy" />
+        </View>
+      </View> : null}
+    </View> : null}
+  </View>
+}
+
 function ProgressRowView({ row, fontScale }: { row: Extract<TimelineRow, { kind: 'progress' }>; fontScale: number }) {
   const colors = usePalette()
   const commentary = row.events.filter(event => event.phase === 'commentary')
@@ -606,7 +677,7 @@ function MediaRowView({ row, sessionId }: { row: Extract<TimelineRow, { kind: 'm
   return <View style={[styles.mediaRow, { borderColor: colors.border, backgroundColor: colors.surface }]}><Text style={[styles.mediaTitle, { color: colors.text }]}>Files & media <Text style={{ color: colors.muted }}>{row.files.length}</Text></Text><MediaGrid files={row.files} sessionId={sessionId} ownerKey={row.key} /></View>
 }
 
-function JobRowView({ row, sessionId, onReview, fontScale }: { row: Extract<TimelineRow, { kind: 'job' }>; sessionId: string; onReview: (runId: string) => void; fontScale: number }) {
+function JobRowView({ row, sessionId, onReview, fontScale, onTraceExpanded }: { row: Extract<TimelineRow, { kind: 'job' }>; sessionId: string; onReview: (runId: string) => void; fontScale: number; onTraceExpanded?: (rowKey: string, expanded: boolean) => void }) {
   const colors = usePalette()
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const loadJobRuns = useAppStore(state => state.loadJobRuns)
@@ -777,7 +848,7 @@ function JobRowView({ row, sessionId, onReview, fontScale }: { row: Extract<Time
         : <MarkdownContent value={presentation.detail} fontScale={fontScale} />
       : null}
     {runSessionId ? <Pressable testID={`job-open-run-chat-${jobId ?? latestSource.id}`} accessibilityRole="button" accessibilityLabel={latestStatus.tone === 'running' ? 'Running in its own chat. Open run chat' : 'Open run chat'} onPress={() => void useAppStore.getState().selectSession(runSessionId, profileGeneration)} style={styles.jobHistoryToggle}><ChevronRight size={14} color={colors.blue} /><Text style={[styles.jobHistoryAction, { color: colors.blue }]}>{latestStatus.tone === 'running' ? 'Running in its own chat · Open' : 'Open run chat'}</Text></Pressable> : null}
-    {latestRunTraceRow ? <TraceRowView row={latestRunTraceRow} sessionId={sessionId} onReview={onReview} fontScale={fontScale} anchorSeq={latestRunTraceAnchor} includeCommentary /> : null}
+    {latestRunTraceRow ? <TraceRowView row={latestRunTraceRow} sessionId={sessionId} onReview={onReview} fontScale={fontScale} anchorSeq={latestRunTraceAnchor} includeCommentary onTraceExpanded={onTraceExpanded} scrollRowKey={row.key} /> : null}
     {canLoadHistory ? <View style={[styles.jobHistory, { borderTopColor: colors.border }]}>
       <Pressable
         testID={`job-previous-runs-${loadableJobId}`}
@@ -792,7 +863,7 @@ function JobRowView({ row, sessionId, onReview, fontScale }: { row: Extract<Time
         {previousRunCount > 0 ? <Text style={[styles.jobHistoryCount, { color: colors.muted }]}>{previousRunCount.toLocaleString()}</Text> : null}
       </Pressable>
       {showHistory ? <View style={styles.jobHistoryBody}>
-        {history.map(event => <JobHistoryRun key={jobRunIdentity(event) ?? event.id} event={event} sessionId={sessionId} onReview={onReview} fontScale={fontScale} />)}
+        {history.map(event => <JobHistoryRun key={jobRunIdentity(event) ?? event.id} event={event} sessionId={sessionId} onReview={onReview} fontScale={fontScale} onTraceExpanded={onTraceExpanded} scrollRowKey={row.key} />)}
         {historyLoading ? <View style={styles.jobHistoryStatus}><ActivityIndicator size="small" color={colors.orange} /><Text style={[styles.jobHistoryStatusText, { color: colors.muted }]}>Loading run history…</Text></View> : null}
         {!historyLoading && historyError ? <View style={styles.jobHistoryStatus}><AlertTriangle size={13} color={colors.red} /><Text style={[styles.jobHistoryStatusText, { color: colors.red }]}>{historyError}</Text><Pressable accessibilityRole="button" accessibilityLabel="Retry loading previous runs" onPress={() => void loadHistory(historyNextBefore, loadedHistory.length === 0)} style={styles.jobHistoryRetry}><Text style={[styles.jobHistoryAction, { color: colors.blue }]}>Retry</Text></Pressable></View> : null}
         {!historyLoading && historySupported === false && previousRunCount > history.length ? <Text style={[styles.jobHistoryStatusText, { color: colors.muted }]}>Showing {history.length} recent {history.length === 1 ? 'run' : 'runs'} saved with this chat. Update the server to load all {previousRunCount.toLocaleString()} previous runs.</Text> : null}
@@ -803,7 +874,7 @@ function JobRowView({ row, sessionId, onReview, fontScale }: { row: Extract<Time
   </View>
 }
 
-function JobHistoryRun({ event, sessionId, onReview, fontScale }: { event: Extract<TimelineRow, { kind: 'job' }>['events'][number]; sessionId: string; onReview: (runId: string) => void; fontScale: number }) {
+function JobHistoryRun({ event, sessionId, onReview, fontScale, onTraceExpanded, scrollRowKey }: { event: Extract<TimelineRow, { kind: 'job' }>['events'][number]; sessionId: string; onReview: (runId: string) => void; fontScale: number; onTraceExpanded?: (rowKey: string, expanded: boolean) => void; scrollRowKey: string }) {
   const colors = usePalette()
   const profileGeneration = useAppStore(state => state.profileGeneration)
   const [open, setOpen] = useRecyclingState(false, [jobRunIdentity(event) ?? event.id])
@@ -843,7 +914,7 @@ function JobHistoryRun({ event, sessionId, onReview, fontScale }: { event: Extra
       {presentation.structured
         ? <Text selectable style={[styles.jobStructuredText, { color: colors.text }]}>{presentation.detail}</Text>
         : <MarkdownContent value={presentation.detail} fontScale={fontScale} />}
-      {traceRow ? <TraceRowView row={traceRow} sessionId={sessionId} onReview={onReview} fontScale={fontScale} anchorSeq={event.seq} includeCommentary /> : null}
+      {traceRow ? <TraceRowView row={traceRow} sessionId={sessionId} onReview={onReview} fontScale={fontScale} anchorSeq={event.seq} includeCommentary onTraceExpanded={onTraceExpanded} scrollRowKey={scrollRowKey} /> : null}
     </View> : null}
   </View>
 }
@@ -1076,6 +1147,13 @@ const styles = StyleSheet.create({
   traceWrap: { paddingHorizontal: 14 }, traceSubagents: { marginHorizontal: -14, marginTop: 6 }, traceHeader: { minHeight: 52, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 12, paddingVertical: 7, flexDirection: 'row', alignItems: 'center', gap: 7 },
   traceHeading: { flex: 1, minWidth: 0, gap: 3 }, traceHeadingMeta: { flexDirection: 'row', alignItems: 'baseline', gap: 7 }, traceTitle: { flexShrink: 0, fontSize: 12, fontWeight: '700' }, traceMeta: { flex: 1, minWidth: 0, fontSize: 10.5 }, traceHeadline: { fontSize: 10.5, lineHeight: 15 }, traceAction: { flexShrink: 0, fontSize: 10.5, fontWeight: '800' }, review: { minHeight: 44, borderRadius: 5, paddingHorizontal: 8, paddingVertical: 5, justifyContent: 'center' },
   traceBody: { marginHorizontal: 8, borderLeftWidth: StyleSheet.hairlineWidth, paddingVertical: 8, paddingLeft: 11, gap: 9 }, traceHidden: { fontSize: 10, fontWeight: '700' }, traceEvent: { flexDirection: 'row', gap: 8 }, traceEventBody: { flex: 1, minWidth: 0 }, traceEventType: { fontSize: 10, fontWeight: '700', textTransform: 'capitalize' }, traceText: { fontSize: 12, fontFamily: fonts.mono, lineHeight: 17, marginTop: 3 }, traceCode: { flexDirection: 'row', alignItems: 'flex-start', gap: 4 }, traceCodeText: { flex: 1, minWidth: 0 },
+  traceToolRow: { gap: 5 },
+  traceToolHeader: { minHeight: 38, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 9, paddingVertical: 6, flexDirection: 'row', alignItems: 'center', gap: 7 },
+  traceToolName: { flex: 1, minWidth: 0, fontSize: 12, fontWeight: '700' },
+  traceToolStatus: { flexShrink: 0, fontSize: 10.5, fontWeight: '700' },
+  traceToolBody: { borderRadius: 6, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 9, paddingVertical: 8, gap: 7 },
+  traceToolSection: { gap: 2 },
+  traceToolSectionLabel: { fontSize: 10, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 0.3 },
   traceDetailActions: { gap: 7, paddingTop: 3 },
   traceDetailAction: { minHeight: 44, borderRadius: 6, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
   traceDetailActionText: { fontSize: 11, fontWeight: '800' },

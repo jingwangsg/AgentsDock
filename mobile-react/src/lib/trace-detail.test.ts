@@ -7,10 +7,16 @@ import {
   TRACE_TEXT_LIMIT,
   boundLoadedTraceEvents,
   boundedTraceText,
+  buildMobileTraceItems,
   reasoningTraceHeadline,
   reasoningTracePreview,
   selectTraceDetailRenderEvents,
   toolTraceHeadline,
+  traceToolHasDetails,
+  traceToolInputText,
+  traceToolName,
+  traceToolOutputText,
+  traceToolStatus,
 } from './trace-detail'
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -119,5 +125,77 @@ assert(
   longToolHeadline.length <= TRACE_HEADLINE_LIMIT && longToolHeadline.endsWith('…'),
   'tool headlines and accessibility labels must bound long commands',
 )
+
+const pairedTraceItems = buildMobileTraceItems([
+  event(500, 'Thinking first'),
+  {
+    ...event(501, '', 'tool_started'),
+    tool: { id: 'call-1', name: 'read_file', input: { path: 'README.md' } },
+  },
+  {
+    ...event(502, '', 'tool_finished'),
+    tool_id: 'call-1',
+    tool: { id: 'call-1', name: 'read_file', input: { path: 'README.md' } },
+    output: 'readme body',
+    exit_code: 0,
+  },
+  {
+    ...event(503, '', 'tool_started'),
+    tool: { name: 'legacy_shell', input: { command: 'ls' } },
+  },
+  {
+    ...event(504, '', 'tool_finished'),
+    tool: { name: 'legacy_shell' },
+    output: 'file.txt',
+    exit_code: 1,
+  },
+  {
+    ...event(505, '', 'tool_started'),
+    tool: { id: 'call-running', name: 'search' },
+  },
+  {
+    ...event(506, '', 'tool_finished'),
+    tool_id: 'call-finish-only',
+    tool: { id: 'call-finish-only', name: 'exec', input: { command: 'pwd' } },
+    output: '/workspace',
+    exit_code: 0,
+  },
+  event(507, 'Thinking last'),
+])
+assert(pairedTraceItems.length === 6, `expected 6 paired trace items, got ${pairedTraceItems.length}`)
+assert(pairedTraceItems[0].kind === 'event' && pairedTraceItems[0].seq === 500, 'leading thought stays in place')
+assert(pairedTraceItems[1].kind === 'tool' && pairedTraceItems[1].key === 'tool:call-1', 'tool_started/tool_finished pair by tool_id')
+assert(
+  pairedTraceItems[1].kind === 'tool'
+  && traceToolName(pairedTraceItems[1]) === 'read_file'
+  && traceToolStatus(pairedTraceItems[1]).label === 'Success'
+  && traceToolHasDetails(pairedTraceItems[1])
+  && traceToolInputText(pairedTraceItems[1]) === 'path: README.md'
+  && traceToolOutputText(pairedTraceItems[1]) === 'readme body',
+  'paired tool exposes type, status, input, and result cleanly',
+)
+assert(
+  pairedTraceItems[2].kind === 'tool'
+  && traceToolName(pairedTraceItems[2]) === 'legacy_shell'
+  && traceToolStatus(pairedTraceItems[2]).label === 'Exit 1'
+  && traceToolInputText(pairedTraceItems[2]) === 'command: ls'
+  && traceToolOutputText(pairedTraceItems[2]) === 'file.txt',
+  'legacy ID-less tools pair by tool name and run_id',
+)
+assert(
+  pairedTraceItems[3].kind === 'tool'
+  && traceToolName(pairedTraceItems[3]) === 'search'
+  && traceToolStatus(pairedTraceItems[3]).label === 'Running'
+  && !traceToolHasDetails(pairedTraceItems[3]),
+  'running tool with no input/output reports Running and no expandable details',
+)
+assert(
+  pairedTraceItems[4].kind === 'tool'
+  && traceToolName(pairedTraceItems[4]) === 'exec'
+  && traceToolInputText(pairedTraceItems[4]) === '$ pwd'
+  && traceToolOutputText(pairedTraceItems[4]) === '/workspace',
+  'finish-only tool retains input and output when expanded',
+)
+assert(pairedTraceItems[5].kind === 'event' && pairedTraceItems[5].seq === 507, 'trailing thought stays in place')
 
 console.log('trace detail bounds passed')

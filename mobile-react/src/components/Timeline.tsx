@@ -99,11 +99,23 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
   const consumedSeekRevision = useRef<number | null>(null)
   const seekAlignmentToken = useRef(0)
   const seekAlignmentTimers = useRef<Array<ReturnType<typeof setTimeout>>>([])
+  const bottomInsetRef = useRef(bottomInset)
+  bottomInsetRef.current = bottomInset
+  const traceExpandToken = useRef(0)
+  const traceExpandFrames = useRef<number[]>([])
+  const traceExpandTimers = useRef<Array<ReturnType<typeof setTimeout>>>([])
 
   const cancelSeekAlignment = useCallback(() => {
     seekAlignmentToken.current += 1
     for (const timer of seekAlignmentTimers.current) clearTimeout(timer)
     seekAlignmentTimers.current = []
+  }, [])
+  const cancelTraceExpandScroll = useCallback(() => {
+    traceExpandToken.current += 1
+    for (const frame of traceExpandFrames.current) cancelAnimationFrame(frame)
+    traceExpandFrames.current = []
+    for (const timer of traceExpandTimers.current) clearTimeout(timer)
+    traceExpandTimers.current = []
   }, [])
 
   useLayoutEffect(() => {
@@ -135,10 +147,12 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       lastSubagentHydrated.current = hasSubagentSnapshot
       consumedSeekRevision.current = null
       cancelSeekAlignment()
+      cancelTraceExpandScroll()
       setSearchTargetAlignmentLocked(false)
     }
-  }, [cancelSeekAlignment, hasSubagentSnapshot, latestLiveSeq, sessionId])
+  }, [cancelSeekAlignment, cancelTraceExpandScroll, hasSubagentSnapshot, latestLiveSeq, sessionId])
   useEffect(() => cancelSeekAlignment, [cancelSeekAlignment])
+  useEffect(() => cancelTraceExpandScroll, [cancelTraceExpandScroll])
   const hasRows = rows.length > 0
   useEffect(() => {
     // Cached or delayed /subagents hydration can add ~42 px strips to visible
@@ -302,6 +316,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     scrollInteractionToken.current += 1
     momentumInteractionToken.current = null
     userScrolling.current = false
+    cancelTraceExpandScroll()
     if (scrollSettleFrame.current != null) {
       cancelAnimationFrame(scrollSettleFrame.current)
       scrollSettleFrame.current = null
@@ -318,7 +333,49 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
       return
     }
     list.current?.scrollToEnd({ animated: true })
-  }, [activeHistoryWindow, exitHistory])
+  }, [activeHistoryWindow, cancelTraceExpandScroll, exitHistory])
+  const handleTraceExpanded = useCallback((rowKey: string, expanded: boolean) => {
+    cancelTraceExpandScroll()
+    if (!expanded) return
+    const token = traceExpandToken.current
+    const interactionToken = scrollInteractionToken.current
+    const alignExpandedBottom = () => {
+      if (
+        token !== traceExpandToken.current
+        || userScrolling.current
+        || interactionToken !== scrollInteractionToken.current
+      ) return
+      const ref = list.current
+      if (!ref) return
+      const currentRows = stableRows.current
+      const index = currentRows.findIndex(row => row.key === rowKey)
+      if (index < 0) return
+      const isLastRow = index === currentRows.length - 1
+      if (isLastRow) {
+        nearBottomRef.current = true
+        setNearBottom(true)
+        ref.scrollToEnd({ animated: false })
+      } else {
+        void ref.scrollToIndex({ index, viewPosition: 1, viewOffset: bottomInsetRef.current + 20, animated: false })
+      }
+    }
+    const schedulePass = () => {
+      const firstFrame = requestAnimationFrame(() => {
+        if (token !== traceExpandToken.current) return
+        const secondFrame = requestAnimationFrame(() => {
+          alignExpandedBottom()
+        })
+        traceExpandFrames.current.push(secondFrame)
+      })
+      traceExpandFrames.current.push(firstFrame)
+    }
+    schedulePass()
+    // Re-check once after native Markdown and FlashList cell measurements settle.
+    const settleTimer = setTimeout(() => {
+      if (token === traceExpandToken.current) schedulePass()
+    }, 150)
+    traceExpandTimers.current.push(settleTimer)
+  }, [cancelTraceExpandScroll])
   const finishScrollInteraction = useCallback((interactionToken: number) => {
     if (interactionToken !== scrollInteractionToken.current) return
     momentumInteractionToken.current = null
@@ -351,6 +408,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     keyboardAnchorToken.current += 1
     keyboardBottomAnchor.current = false
     cancelSeekAlignment()
+    cancelTraceExpandScroll()
     setSearchTargetAlignmentLocked(false)
     if (scrollSettleFrame.current != null) {
       cancelAnimationFrame(scrollSettleFrame.current)
@@ -366,7 +424,7 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     if (offset <= TOP_LOAD_TRIGGER && topLoadArmed.current && canLoadOlder && !loadingOlder) {
       pendingAutomaticOlder.current = true
     }
-  }, [canLoadOlder, cancelSeekAlignment, loadingOlder])
+  }, [canLoadOlder, cancelSeekAlignment, cancelTraceExpandScroll, loadingOlder])
   const handleScrollEndDrag = useCallback(() => {
     noteUserScroll()
     const interactionToken = scrollInteractionToken.current
@@ -415,8 +473,8 @@ export function Timeline({ sessionId, scrollRequest, keyboardVisible, keyboardSe
     })
   }, [viewportWidth])
   const renderRow = useCallback(
-    ({ item }: { item: TimelineRow }) => <TimelineRowView row={item} sessionId={sessionId} onReview={onReview} fontScale={fontScale} layoutWidth={viewportWidth} />,
-    [fontScale, onReview, sessionId, viewportWidth],
+    ({ item }: { item: TimelineRow }) => <TimelineRowView row={item} sessionId={sessionId} onReview={onReview} fontScale={fontScale} layoutWidth={viewportWidth} onTraceExpanded={handleTraceExpanded} />,
+    [fontScale, handleTraceExpanded, onReview, sessionId, viewportWidth],
   )
   const contentContainerStyle = useMemo(
     () => ({ paddingTop: 12, paddingBottom: bottomInset + 68 }),

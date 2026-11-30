@@ -3101,6 +3101,119 @@ describe('timeline pin state', () => {
     expect(rendered.container.querySelectorAll('.tool-event')).toHaveLength(1)
   })
 
+  it('scrolls expanded trace details to the last item immediately and after initial trace page loads', async () => {
+    let resolvePage!: (value: { events: Event[]; has_more: boolean; next_after: number }) => void
+    loadTrace.mockImplementationOnce(() => new Promise(resolve => { resolvePage = resolve }))
+    const initialEvents: Event[] = [
+      { id: 'thought-1', session_id: 'chat-1', seq: 1, type: 'reasoning_summary', ts: '2026-07-10T14:29:00Z', run_id: 'run-1', text: 'First step' },
+      { id: 'thought-2', session_id: 'chat-1', seq: 2, type: 'reasoning_summary', ts: '2026-07-10T14:29:01Z', run_id: 'run-1', text: 'Second step' }
+    ]
+    const item: TraceItem = {
+      kind: 'trace', id: 'trace-scroll', key: 'trace-scroll', seq: 2,
+      events: initialEvents, promotedCommentaryIds: [], active: false
+    }
+    const { container } = render(
+      <TimelineRowView item={item} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />
+    )
+
+    fireEvent.click(within(container).getByRole('button', { name: /Reasoning trace/ }))
+    const details = container.querySelector<HTMLElement>('.trace-details')!
+    expect(details).toBeInTheDocument()
+
+    let currentScrollHeight = 1400
+    Object.defineProperty(details, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(details, 'scrollHeight', { configurable: true, get: () => currentScrollHeight })
+
+    // Resolve the initial on-demand trace page with additional items and taller content.
+    currentScrollHeight = 2200
+    resolvePage({
+      events: [
+        ...initialEvents,
+        { id: 'thought-3', session_id: 'chat-1', seq: 3, type: 'reasoning_summary', ts: '2026-07-10T14:29:02Z', run_id: 'run-1', text: 'Final step' }
+      ],
+      has_more: false,
+      next_after: 3
+    })
+
+    await waitFor(() => {
+      expect(details.scrollTop).toBe(1800)
+    })
+  })
+
+  it('aligns expanded run activity last item into the outer Virtuoso scroller without scrolling upward', async () => {
+    loadTrace.mockResolvedValueOnce({ events: [], has_more: false, next_after: 3 })
+    const events: Event[] = [
+      { id: 'thought-1', session_id: 'chat-1', seq: 1, type: 'reasoning_summary', ts: '2026-07-10T14:29:00Z', run_id: 'run-1', text: 'Step 1' },
+      { id: 'tool-1', session_id: 'chat-1', seq: 2, type: 'tool_started', ts: '2026-07-10T14:29:01Z', run_id: 'run-1', tool: { id: 't1', name: 'read_file', input: { path: 'a.ts' } } },
+      { id: 'tool-1-done', session_id: 'chat-1', seq: 3, type: 'tool_finished', ts: '2026-07-10T14:29:02Z', run_id: 'run-1', tool_id: 't1', output: 'ok', exit_code: 0 }
+    ]
+    const item: ProgressItem = {
+      kind: 'progress', id: 'progress-scroll', key: 'progress-scroll', seq: 3,
+      events, active: false, startedAt: '2026-07-10T14:29:00Z', stoppedAt: '2026-07-10T14:29:02Z',
+      afterSeq: 0, throughSeq: 3, hasFinalResponse: true
+    }
+    const { container } = render(
+      <div data-virtuoso-scroller="">
+        <TimelineRowView item={item} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />
+      </div>
+    )
+    const scroller = container.querySelector<HTMLElement>('[data-virtuoso-scroller]')!
+    scroller.scrollTop = 100
+    scroller.getBoundingClientRect = () => ({ top: 0, bottom: 500, left: 0, right: 800, width: 800, height: 500, x: 0, y: 0, toJSON: () => ({}) })
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.matches('.trace-activity > :last-child')) {
+        return { top: 820, bottom: 900, left: 0, right: 800, width: 800, height: 80, x: 0, y: 820, toJSON: () => ({}) }
+      }
+      return origRect.call(this)
+    }
+    try {
+      fireEvent.click(within(container).getByRole('button'))
+      await waitFor(() => {
+        expect(scroller.scrollTop).toBe(516)
+      })
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect
+    }
+  })
+
+  it('cancels pending trace expand auto-scroll when the user interacts with scroll before page load finishes', async () => {
+    let resolvePage!: (value: { events: Event[]; has_more: boolean; next_after: number }) => void
+    loadTrace.mockImplementationOnce(() => new Promise(resolve => { resolvePage = resolve }))
+    const initialEvents: Event[] = [
+      { id: 'thought-1', session_id: 'chat-1', seq: 1, type: 'reasoning_summary', ts: '2026-07-10T14:29:00Z', run_id: 'run-1', text: 'First step' }
+    ]
+    const item: TraceItem = {
+      kind: 'trace', id: 'trace-cancel', key: 'trace-cancel', seq: 1,
+      events: initialEvents, promotedCommentaryIds: [], active: false
+    }
+    const { container } = render(
+      <TimelineRowView item={item} sessionId="chat-1" onFindFile={() => {}} pinnedItemIds={new Set()} />
+    )
+
+    fireEvent.click(within(container).getByRole('button', { name: /Reasoning trace/ }))
+    const details = container.querySelector<HTMLElement>('.trace-details')!
+    Object.defineProperty(details, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(details, 'scrollHeight', { configurable: true, value: 2200 })
+    details.scrollTop = 120
+    fireEvent.wheel(details)
+
+    resolvePage({
+      events: [
+        ...initialEvents,
+        { id: 'thought-2', session_id: 'chat-1', seq: 2, type: 'reasoning_summary', ts: '2026-07-10T14:29:01Z', run_id: 'run-1', text: 'Second step' }
+      ],
+      has_more: false,
+      next_after: 2
+    })
+
+    await waitFor(() => {
+      expect(within(details).getByText('Second step')).toBeInTheDocument()
+    })
+    expect(details.scrollTop).toBe(120)
+  })
+
   it('keeps a legacy ID-less tool as one row when its start loads after the finish anchor', async () => {
     const finished: Event = {
       id: 'legacy-finish', session_id: 'chat-1', seq: 2, type: 'tool_finished',
