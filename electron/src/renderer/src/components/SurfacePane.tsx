@@ -40,16 +40,22 @@ function SurfacePane({ surface, active, sidebarVisible, onSidebarToggle }: {
   const title = draft ?? displayTitle
   const titleInput = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
+    let frame: number | null = null
     const rename = (event: Event) => {
       if ((event as CustomEvent<{ surfaceId?: string }>).detail?.surfaceId !== surface.id) return
       // The sidebar selects this tab first; focus once React has shown it.
-      window.requestAnimationFrame(() => {
+      if (frame !== null) window.cancelAnimationFrame(frame)
+      frame = window.requestAnimationFrame(() => {
+        frame = null
         titleInput.current?.focus()
         titleInput.current?.select()
       })
     }
     window.addEventListener('agentsdock:rename-surface', rename)
-    return () => window.removeEventListener('agentsdock:rename-surface', rename)
+    return () => {
+      if (frame !== null) window.cancelAnimationFrame(frame)
+      window.removeEventListener('agentsdock:rename-surface', rename)
+    }
   }, [surface.id])
   // An emptied field drops the rename, so the default title (page or shell title, or "Terminal") returns.
   const save = () => {
