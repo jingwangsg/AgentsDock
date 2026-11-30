@@ -1,5 +1,5 @@
 // Localized display strings use semantic catalog keys.
-import { t, getLocale } from '@shared/i18n'
+import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
 import { useEffect, useRef, useState } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
@@ -8,7 +8,7 @@ import type { PublicServerProfile, ServerConnectionState } from '@shared/types'
 import { trackEvent } from '../lib/analytics'
 import { listedServerProfiles } from '../lib/server-navigation'
 import { useAppStore } from '../store/app-store'
-import { currentShortcutPlatform, ShortcutTooltip } from './ShortcutTooltip'
+import { ShortcutTooltip } from './ShortcutTooltip'
 
 export const ADD_SERVER_EVENT = 'agentsdock:add-server'
 export const MANAGE_SERVERS_EVENT = 'agentsdock:manage-servers'

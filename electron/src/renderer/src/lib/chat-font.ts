@@ -2,11 +2,6 @@ import { useEffect } from 'react'
 import { saveLocalStorage } from './local-storage'
 
 export const CHAT_FONT_SIZES = [13, 14, 15, 16, 18, 20, 22, 24]
-export const CHAT_FONT_FAMILIES: Array<[value: string, label: string]> = [
-  ['system', 'System'],
-  ['rounded', 'Rounded'],
-  ['mono', 'Monospaced']
-]
 export const DEFAULT_CHAT_FONT_SIZE = 14
 export const DEFAULT_CHAT_FONT_FAMILY = 'system'
 const CHAT_FONT_SIZE_KEY = 'agentsdock:chat-font-size'

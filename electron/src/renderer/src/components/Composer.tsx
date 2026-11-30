@@ -78,7 +78,6 @@ import {
   isSecurePeerDeliveryQueuedTurn,
   isSteeringCancellation,
   isSteeringPending,
-  isUserQueuedTurn,
   isVisibleQueuedTurn,
   queuedMoveCrossesCrossChatDelivery,
   queuedTurnCrossChatFence,
@@ -92,6 +91,7 @@ import {
   type SteeringScope
 } from '../lib/queue-actions'
 import { atomicReferenceKeyAction } from '../lib/composer-reference-keys'
+import { errorMessage } from '../lib/provider-runtime'
 import { liveChatTitle } from '../lib/live-chat-title'
 import {
   atomicComposerReferenceCaret,
@@ -5030,24 +5030,13 @@ function isStandaloneMcpCommand(value: string): boolean {
   return /^\s*\/mcp\s*$/iu.test(value)
 }
 
-function mentionSessionStatus(session: Session, activeSessionIds: Set<string>, queuedCount: number): string {
-  if (session.codex_needs_user_action || session.claude_needs_user_action) return t("ui.Composer.mentionSessionStatus.needs_approval_db0e960")
-  if (activeSessionIds.has(session.id)) return t("ui.Composer.mentionSessionStatus.running_f4ccae2")
-  if (queuedCount > 0) return t("ui.Composer.mentionSessionStatus.queued_9824882", { "count": String(queuedCount) })
-  if (session.codex_goal && session.codex_goal.status !== 'complete') return t("ui.Composer.mentionSessionStatus.goal_a98c7bc", { "status": String(session.codex_goal.status) })
-  return t("ui.Composer.mentionSessionStatus.idle_ab0171c")
-}
-
 function reportActionError(error: unknown): void {
   useAppStore.getState().setError(error instanceof Error ? error.message : String(error))
 }
 
 function cleanActionError(error: unknown): string {
   if (error instanceof TeamMentionUIError) return t(error.localeKey)
-  return (error instanceof Error ? error.message : String(error))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
-    .trim()
+  return errorMessage(error)
 }
 
 function profileIsActive(profileId: string | null, profileGeneration: number): boolean {

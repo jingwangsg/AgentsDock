@@ -170,7 +170,7 @@ export class GitHubClient {
     this.run(['release', 'download', tag, '--repo', repo, '--dir', directory, ...(pattern ? ['--pattern', pattern] : [])])
   }
   create(repo, tag, directory, names, body, sourceSha) {
-    const args = ['release', 'create', tag, ...names.map(name => join(directory, name)), '--repo', repo, '--draft', '--title', `AgentsDock ${tag.slice(1)}`, '--notes', body]
+    const args = ['release', 'create', tag, ...names.map(name => join(directory, name)), '--repo', repo, '--draft', '--title', `AgentsDock ${tag.replace(/^v/, '')}`, '--notes', body]
     if (repo === PRIMARY) args.push('--target', sourceSha)
     this.run(args)
   }

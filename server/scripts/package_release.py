@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import tarfile
@@ -114,6 +115,19 @@ FILES = (
     "LICENSE",
     "NOTICE",
 )
+
+EXECUTABLE_FILES = frozenset({
+    "install.sh",
+    "uninstall.sh",
+    "instances.sh",
+    "agentsdock_jobs.py",
+    "agentsdock_chats.py",
+    "agentsdock_emergency.py",
+    "agentsdock_publish.py",
+    "agentsdock_mail.py",
+    "agentsdock_team.py",
+    "update_runner.py",
+})
 
 DIRECTORY_FILES = {
     "agentsdock_team_hub": (
@@ -254,19 +268,14 @@ def main() -> int:
             shutil.copy2(root / name, target)
         for name in DIRECTORIES:
             shutil.copytree(root / name, package_root / name, symlinks=False)
-        (package_root / "install.sh").chmod(0o755)
-        (package_root / "uninstall.sh").chmod(0o755)
-        (package_root / "instances.sh").chmod(0o755)
-        (package_root / "agentsdock_jobs.py").chmod(0o755)
-        (package_root / "agentsdock_chats.py").chmod(0o755)
-        (package_root / "agentsdock_emergency.py").chmod(0o755)
-        (package_root / "agentsdock_publish.py").chmod(0o755)
-        (package_root / "agentsdock_mail.py").chmod(0o755)
-        (package_root / "agentsdock_team.py").chmod(0o755)
-        (package_root / "update_runner.py").chmod(0o755)
+        for name in sorted(EXECUTABLE_FILES):
+            (package_root / name).chmod(0o755)
         with tarfile.open(archive_path, "w:gz", format=tarfile.PAX_FORMAT) as archive:
             archive.add(package_root, arcname=package_root.name)
 
+    contract_match = re.search(r"(?m)^API_CONTRACT_VERSION = ([0-9]+)$", (root / "agent_server.py").read_text())
+    if contract_match is None:
+        raise SystemExit("server API contract version is missing from agent_server.py")
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False
     ).stdout.strip()
@@ -275,7 +284,7 @@ def main() -> int:
         "version": version,
         "track": "beta" if "-" in version.split("+", 1)[0] else "stable",
         "prerelease": "-" in version.split("+", 1)[0],
-        "api_contract_version": 28,
+        "api_contract_version": int(contract_match.group(1)),
         "commit": commit,
         "archive": {
             "name": archive_name,

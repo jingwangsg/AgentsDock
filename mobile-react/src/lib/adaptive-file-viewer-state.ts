@@ -1,7 +1,5 @@
 import type { MobileFileViewerKind, MobileFileViewerLayout } from './file-viewer'
 
-export type SupportedMobileFileViewerKind = Exclude<MobileFileViewerKind, 'unsupported'>
-
 export interface AdaptiveViewerFile {
   id: string
   kind: MobileFileViewerKind

@@ -1102,17 +1102,6 @@ function TimelineSession({ profileId, profileGeneration, serverIdentity, session
     if (index >= 0) ref.current?.scrollToIndex({ index, align: 'center', behavior: 'smooth' })
   }, [sessionId])
 
-  useEffect(() => {
-    const listener = (event: Event) => {
-      if (!timelineEventTargetsSession(event, sessionId, focused)) return
-      const detail = (event as CustomEvent<string | { fileId: string }>).detail
-      const fileId = typeof detail === 'string' ? detail : detail?.fileId
-      if (fileId) void findFile(fileId)
-    }
-    window.addEventListener('agentsdock:find-file', listener)
-    return () => window.removeEventListener('agentsdock:find-file', listener)
-  }, [findFile, focused, sessionId])
-
   const loadedLandmarks = useMemo(() => cachedTimelineLandmarks(items), [getLocale(), items])
   const navigatorLandmarks = useMemo(() => {
     if (timelineIndex && navigatorIndexSource.current !== timelineIndex.landmarks) {
@@ -1380,10 +1369,6 @@ export function savedTimelineViewState(profileId: string | null, sessionId: stri
 
 export function clearTimelineViewStates(): void {
   timelineViewStates.clear()
-}
-
-export function sameTimelineKeys(keys: string[], items: RenderTimelineItem[]): boolean {
-  return keys.length === items.length && keys.every((key, index) => key === items[index]?.key)
 }
 
 export function resolveTimelineLiveState(

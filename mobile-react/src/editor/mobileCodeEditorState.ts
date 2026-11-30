@@ -179,15 +179,6 @@ export function acceptMobileCodeEditorMessage(
   return accepted({ ...mirror, sequence: message.sequence })
 }
 
-export function snapshotFromMobileCodeEditorMirror(mirror: MobileCodeEditorMirror): CodeEditorSnapshot {
-  return {
-    content: mirror.content,
-    utf8Bytes: mirror.utf8Bytes,
-    lines: mirror.lines,
-    viewState: mirror.viewState,
-  }
-}
-
 export function countDocumentLines(content: string): number {
   return countNewlines(content) + 1
 }

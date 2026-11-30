@@ -6,7 +6,6 @@ import io
 import json
 import sys
 import tarfile
-from pathlib import Path
 
 MAX_EXPANDED = 512 * 1024 * 1024
 MAX_MEMBERS = 10000

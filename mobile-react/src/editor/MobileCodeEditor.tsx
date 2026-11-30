@@ -84,8 +84,6 @@ export interface MobileCodeEditorSnapshot extends MobileCodeEditorMetadata {
   content: string
 }
 
-export type EditorSnapshot = MobileCodeEditorSnapshot
-
 export interface MobileCodeEditorStatus extends MobileCodeEditorMetadata {
   phase: MobileCodeEditorPhase
   ready: boolean
@@ -113,8 +111,6 @@ export interface MobileCodeEditorController {
   markClean(value?: string): void
   retry(): void
 }
-
-export type SyntaxEditorController = MobileCodeEditorController
 
 export interface MobileCodeEditorProps {
   value: string
@@ -746,8 +742,6 @@ export const MobileCodeEditor = forwardRef<MobileCodeEditorController, MobileCod
     <EditorStatusBar status={status} />
   </View>
 })
-
-export const SyntaxEditor = MobileCodeEditor
 
 function EditorStatusBar({ status }: { status: MobileCodeEditorStatus }) {
   const colors = usePalette()

@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { LoaderCircle } from 'lucide-react'
 import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
+import { errorMessage } from '../lib/provider-runtime'
 import { useAppStore } from '../store/app-store'
 import { useClaudeRuntime } from './ClaudeRuntimeContext'
 import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar, goalElapsed } from './GoalDialog'
@@ -99,8 +100,7 @@ export function ClaudeGoalControls({ open, onOpenChange, disabled = false }: {
     } catch (cause) {
       if (scopeRef.current !== requestScope) return
       errorAction.current = next === null ? 'clear' : 'set'
-      setError((cause instanceof Error ? cause.message : String(cause))
-        .replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*/i, '').trim())
+      setError(errorMessage(cause))
     }
   }
   const trimmedCondition = condition.trim()

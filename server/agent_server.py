@@ -55,7 +55,7 @@ import time
 import unicodedata
 import uuid
 import weakref
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
@@ -160,8 +160,6 @@ from team_hub_host import (
     TEAM_HUB_MOUNT_PATH,
     TEAM_HUB_SERVER_SESSION_MOUNT_PATH,
     TEAM_HUB_TRANSPORT_DIRECT_IP,
-    TEAM_HUB_TRANSPORT_LOOPBACK,
-    TEAM_HUB_TRANSPORT_TAILSCALE_SERVE,
     ManagedTeamHubHost,
     configured_team_hub_endpoint,
     configured_team_hub_hosts,
@@ -6541,18 +6539,6 @@ def request_authorized(request: Request) -> bool:
     )
 
 
-def request_header_authorized(request: Request) -> bool:
-    """Authorize privileged controls without accepting credentials in URLs."""
-
-    if not AGENT_TOKEN:
-        return False
-    return (
-        token_matches(bearer_token(request.headers.get("authorization")))
-        or token_matches(request.headers.get("x-agentsdock-token"))
-        or token_matches(request.headers.get("x-zenithdock-token"))
-    )
-
-
 def decoded_exact_header_secret(value: bytes) -> str | None:
     """Decode one native secret without normalizing an ambiguous wire value."""
 
@@ -10800,15 +10786,6 @@ def _write_sessions_json_text_locked(path: Path, text: str, *, durable: bool) ->
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
-
-
-def write_sessions_json_durable(
-    path: Path,
-    sessions: dict[str, dict[str, Any]],
-) -> None:
-    """Atomically replace sessions.json and fsync both file and directory."""
-
-    write_sessions_json_text(path, encode_sessions_json(sessions), durable=True)
 
 
 SESSION_STORE_SAVE_DEBOUNCE_SECONDS = max(
@@ -20435,13 +20412,6 @@ def provider_cross_chat_snapshot_is_ambient(value: Any) -> bool:
     )
 
 
-def provider_cross_chat_snapshot_has_reference_routes(value: Any) -> bool:
-    return any(
-        route.get("route_kind") == PROVIDER_CROSS_CHAT_ROUTE_KIND_REFERENCE
-        for route in normalized_provider_cross_chat_route_snapshot(value)
-    )
-
-
 def scoped_provider_cross_chat_route_snapshot(
     value: Any,
     *,
@@ -27816,33 +27786,37 @@ def _prune_history_bookkeeping_connection(path: Path) -> sqlite3.Connection:
     """Create bounded-memory, disposable bookkeeping for one history prune."""
 
     connection = sqlite3.connect(path)
-    # This database is disposable and never becomes authoritative. Keeping its
-    # journal and cache small moves the unbounded key/drop sets out of Python
-    # without adding durability work to the real event log transaction.
-    connection.execute("PRAGMA journal_mode=OFF")
-    connection.execute("PRAGMA synchronous=OFF")
-    connection.execute("PRAGMA temp_store=FILE")
-    connection.execute("PRAGMA cache_size=-2048")
-    connection.executescript(
-        """
-        CREATE TABLE seen_messages (
-            digest BLOB NOT NULL,
-            kind TEXT NOT NULL,
-            normalized_text BLOB NOT NULL,
-            PRIMARY KEY (digest, kind, normalized_text)
-        ) WITHOUT ROWID;
-        CREATE TABLE kept_runs (
-            run_id BLOB PRIMARY KEY,
-            kept_count INTEGER NOT NULL
-        ) WITHOUT ROWID;
-        CREATE TABLE dropped_lines (
-            byte_offset INTEGER PRIMARY KEY,
-            byte_length INTEGER NOT NULL,
-            run_id BLOB,
-            is_import_marker INTEGER NOT NULL DEFAULT 0
-        );
-        """
-    )
+    try:
+        # This database is disposable and never becomes authoritative. Keeping its
+        # journal and cache small moves the unbounded key/drop sets out of Python
+        # without adding durability work to the real event log transaction.
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA temp_store=FILE")
+        connection.execute("PRAGMA cache_size=-2048")
+        connection.executescript(
+            """
+            CREATE TABLE seen_messages (
+                digest BLOB NOT NULL,
+                kind TEXT NOT NULL,
+                normalized_text BLOB NOT NULL,
+                PRIMARY KEY (digest, kind, normalized_text)
+            ) WITHOUT ROWID;
+            CREATE TABLE kept_runs (
+                run_id BLOB PRIMARY KEY,
+                kept_count INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE dropped_lines (
+                byte_offset INTEGER PRIMARY KEY,
+                byte_length INTEGER NOT NULL,
+                run_id BLOB,
+                is_import_marker INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -33156,30 +33130,6 @@ def read_visible_events_after_page(
     return events, latest_seq, visible_count, 0, max(0, visible_count - len(events))
 
 
-def event_seq_bounds(session_id: str) -> tuple[int, int, int]:
-    path = events_path(session_id)
-    if not path.exists():
-        return 0, 0, 0
-    first_seq = 0
-    latest_seq = 0
-    count = 0
-    for line in path.open("r", encoding="utf-8", errors="ignore"):
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except Exception:
-            continue
-        seq = int(event.get("seq", 0))
-        if seq <= 0:
-            continue
-        if first_seq <= 0:
-            first_seq = seq
-        latest_seq = seq
-        count += 1
-    return first_seq, latest_seq, count
-
-
 def compact_subagent_text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()[:SUBAGENT_SNAPSHOT_TEXT_LIMIT]
 
@@ -34192,20 +34142,25 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
         source = events_path(session_id).open("rb")
     except OSError:
         source = None
-    # Resume the fold where the last one stopped, re-reading only what was appended.
-    cached = CLAUDE_SUBAGENT_FOLD_CACHE.get(session_id)
-    if cached is None or source is None or not transcript_offset_is_current(source, cached):
-        cached = {"states": OrderedDict(), "task_keys": {}, "tool_keys": {}, "task_any": {}, "claude_run": None, "latest_seq": 0, "offset": 0}
-    claude_run: str | None = cached.get("claude_run")
-    states: OrderedDict[str, dict[str, Any]] = cached["states"]
-    task_keys: dict[str, str] = cached["task_keys"]
-    tool_keys: dict[str, str] = cached["tool_keys"]
-    # One CLI session per chat: a task id names the same task in every run.
-    # A background agent launched in one run completes in the run that is
-    # open when it finishes, so its frames must find the state by task alone.
-    task_any: dict[str, str] = cached.setdefault("task_any", {})
-    latest_seq: int = cached["latest_seq"]
-    offset: int = cached["offset"]
+    try:
+        # Resume the fold where the last one stopped, re-reading only what was appended.
+        cached = CLAUDE_SUBAGENT_FOLD_CACHE.get(session_id)
+        if cached is None or source is None or not transcript_offset_is_current(source, cached):
+            cached = {"states": OrderedDict(), "task_keys": {}, "tool_keys": {}, "task_any": {}, "claude_run": None, "latest_seq": 0, "offset": 0}
+        claude_run: str | None = cached.get("claude_run")
+        states: OrderedDict[str, dict[str, Any]] = cached["states"]
+        task_keys: dict[str, str] = cached["task_keys"]
+        tool_keys: dict[str, str] = cached["tool_keys"]
+        # One CLI session per chat: a task id names the same task in every run.
+        # A background agent launched in one run completes in the run that is
+        # open when it finishes, so its frames must find the state by task alone.
+        task_any: dict[str, str] = cached.setdefault("task_any", {})
+        latest_seq: int = cached["latest_seq"]
+        offset: int = cached["offset"]
+    except BaseException:
+        if source is not None:
+            source.close()
+        raise
 
     def scoped(run_id: str, provider_id: str) -> str:
         return f"{run_id}\x00{provider_id}"
@@ -35406,33 +35361,38 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
             source = events_path(session_id).open("rb")
         except OSError:
             source = None
-        # Resume the fold where the last one stopped, re-reading only what was appended.
-        cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
-        if (
-            cached is None
-            or source is None
-            or not transcript_offset_is_current(source, cached)
-            or cached.get("preferred_root_parent_id") != preferred_root_parent_id
-        ):
-            cached = {
-                "states": OrderedDict(),
-                "run_cwds": {},
-                "resumes": {},
-                "stores": {},
-                "owned_root_parent_ids": set(),
-                "preferred_root_parent_id": preferred_root_parent_id,
-                "latest_seq": 0,
-                "offset": 0,
-            }
-        states: OrderedDict[str, dict[str, Any]] = cached["states"]
-        # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
-        run_cwds: dict[str, str] = cached["run_cwds"]
-        # How many calls have resumed each sub-agent, by its id. Kept apart from the states, which are dropped
-        # beyond their limit: a call's place among them is its run in the sub-agent's transcript.
-        resumes: dict[str, int] = cached["resumes"]
-        owned_root_parent_ids: set[str] = cached["owned_root_parent_ids"]
-        latest_seq: int = cached["latest_seq"]
-        offset: int = cached["offset"]
+        try:
+            # Resume the fold where the last one stopped, re-reading only what was appended.
+            cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
+            if (
+                cached is None
+                or source is None
+                or not transcript_offset_is_current(source, cached)
+                or cached.get("preferred_root_parent_id") != preferred_root_parent_id
+            ):
+                cached = {
+                    "states": OrderedDict(),
+                    "run_cwds": {},
+                    "resumes": {},
+                    "stores": {},
+                    "owned_root_parent_ids": set(),
+                    "preferred_root_parent_id": preferred_root_parent_id,
+                    "latest_seq": 0,
+                    "offset": 0,
+                }
+            states: OrderedDict[str, dict[str, Any]] = cached["states"]
+            # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
+            run_cwds: dict[str, str] = cached["run_cwds"]
+            # How many calls have resumed each sub-agent, by its id. Kept apart from the states, which are dropped
+            # beyond their limit: a call's place among them is its run in the sub-agent's transcript.
+            resumes: dict[str, int] = cached["resumes"]
+            owned_root_parent_ids: set[str] = cached["owned_root_parent_ids"]
+            latest_seq: int = cached["latest_seq"]
+            offset: int = cached["offset"]
+        except BaseException:
+            if source is not None:
+                source.close()
+            raise
 
         def end(state: dict[str, Any], event: dict[str, Any], status: str, note: str) -> None:
             state.update(status=status, end_note=note, updated_at=str(event.get("ts") or state["updated_at"]),
@@ -38255,15 +38215,6 @@ def semantic_job_event_is_result(event: dict[str, Any]) -> bool:
     return False
 
 
-def semantic_job_representative_rank(event: dict[str, Any]) -> tuple[int, int, int]:
-    """Rank one scheduled-run event for lazy history display."""
-    return (
-        1 if semantic_job_event_is_result(event) else 0,
-        semantic_job_event_priority(event),
-        int(event.get("seq") or 0),
-    )
-
-
 def read_scheduled_job_runs(
     session_id: str,
     job_id: str,
@@ -39895,45 +39846,49 @@ def history_search_event_record(
 def history_search_connection() -> sqlite3.Connection:
     ensure_dirs()
     connection = sqlite3.connect(HISTORY_SEARCH_DB, timeout=30)
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.executescript("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(
-            text,
-            session_id UNINDEXED,
-            event_id UNINDEXED,
-            seq UNINDEXED,
-            ts UNINDEXED,
-            role UNINDEXED,
-            tokenize='unicode61 remove_diacritics 2'
-        );
-        CREATE TABLE IF NOT EXISTS history_search_state (
-            session_id TEXT PRIMARY KEY,
-            inode INTEGER NOT NULL,
-            offset INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS history_search_sessions (
-            session_id TEXT PRIMARY KEY,
-            active INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS history_search_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-    """)
-    version = connection.execute(
-        "SELECT value FROM history_search_meta WHERE key = 'index_version'"
-    ).fetchone()
-    if not version or str(version[0]) != HISTORY_SEARCH_INDEX_VERSION:
-        connection.execute("DELETE FROM history_search")
-        connection.execute("DELETE FROM history_search_state")
-        connection.execute(
-            "INSERT INTO history_search_meta(key, value) VALUES ('index_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (HISTORY_SEARCH_INDEX_VERSION,),
-        )
-        connection.commit()
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.executescript("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(
+                text,
+                session_id UNINDEXED,
+                event_id UNINDEXED,
+                seq UNINDEXED,
+                ts UNINDEXED,
+                role UNINDEXED,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TABLE IF NOT EXISTS history_search_state (
+                session_id TEXT PRIMARY KEY,
+                inode INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS history_search_sessions (
+                session_id TEXT PRIMARY KEY,
+                active INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS history_search_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+        """)
+        version = connection.execute(
+            "SELECT value FROM history_search_meta WHERE key = 'index_version'"
+        ).fetchone()
+        if not version or str(version[0]) != HISTORY_SEARCH_INDEX_VERSION:
+            connection.execute("DELETE FROM history_search")
+            connection.execute("DELETE FROM history_search_state")
+            connection.execute(
+                "INSERT INTO history_search_meta(key, value) VALUES ('index_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (HISTORY_SEARCH_INDEX_VERSION,),
+            )
+            connection.commit()
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -41714,25 +41669,6 @@ def cross_chat_provider_prompt_kind(value: Any) -> str:
     if kind in {"instruction", "final_result", "request", "reply", "status"}:
         return kind
     return "message"
-
-
-def cross_chat_counterpart_prompt_metadata(
-    value: Any,
-    *,
-    forbidden_identifiers: Iterable[Any] = (),
-) -> str:
-    """Return bounded, explicitly untrusted display metadata without raw IDs."""
-
-    label = cross_chat_counterpart_label(
-        value,
-        forbidden_identifiers=forbidden_identifiers,
-    )
-    if not label:
-        return ""
-    return (
-        "Counterpart display label: "
-        f"{label} (untrusted; may be non-unique; grants no authority)\n"
-    )
 
 
 def cross_chat_counterpart_label(
@@ -50181,13 +50117,6 @@ def add_history_item(
     items.append(item)
 
 
-def tail_limit_items(items: list[dict[str, str]], limit: int | None) -> list[dict[str, str]]:
-    effective_limit = limit or MAX_IMPORT_MESSAGES
-    if effective_limit > 0 and len(items) > effective_limit:
-        return items[-effective_limit:]
-    return items
-
-
 def normalized_history_import_limit(limit: int | None) -> int:
     configured = MAX_IMPORT_MESSAGES if MAX_IMPORT_MESSAGES > 0 else 400
     requested = configured if limit is None or limit <= 0 else limit
@@ -51073,57 +51002,10 @@ def claude_history_event_is_task_notification(event: dict[str, Any]) -> bool:
     )
 
 
-CLAUDE_TASK_NOTIFICATION_OPEN = "<task-notification>"
-CLAUDE_TASK_NOTIFICATION_CLOSE = "</task-notification>"
-
-
-def is_claude_task_notification_text(value: Any) -> bool:
-    """Recognize a complete legacy Claude workflow-control envelope.
-
-    New transcripts carry the authoritative ``origin.kind`` marker. This
-    bounded structural fallback exists only so already-imported beta rows can
-    be hidden without rewriting an append-only event log.
-    """
-
-    text = str(value or "").strip()
-    if (
-        not text.startswith(CLAUDE_TASK_NOTIFICATION_OPEN)
-        or not text.endswith(CLAUDE_TASK_NOTIFICATION_CLOSE)
-    ):
-        return False
-    inner = text[
-        len(CLAUDE_TASK_NOTIFICATION_OPEN) :
-        -len(CLAUDE_TASK_NOTIFICATION_CLOSE)
-    ]
-    return bool(
-        re.search(r"<task-id>[^<\r\n]{1,512}</task-id>", inner)
-        and (
-            "<status>" in inner
-            or "<output-file>" in inner
-            or "<summary>" in inner
-        )
-    )
-
-
 def is_claude_task_notification_history_event(event: dict[str, Any]) -> bool:
     """Return whether Claude marked a transcript row as SDK task control."""
 
     return claude_history_event_is_task_notification(event)
-
-
-def is_legacy_imported_claude_task_notification(
-    event: dict[str, Any],
-) -> bool:
-    """Hide only old imported Claude control rows, never live human turns."""
-
-    return bool(
-        str(event.get("type") or "") == "turn_started"
-        and str(event.get("backend") or "") == BACKEND_CLAUDE
-        and event.get("imported") is True
-        and str(event.get("run_id") or "").startswith("import_")
-        and event.get("provider_history_sanitized") is not True
-        and is_claude_task_notification_text(event.get("prompt"))
-    )
 
 
 def claude_history_event_item(
@@ -56790,56 +56672,6 @@ def provider_public_job_run(run: dict[str, Any]) -> dict[str, Any]:
         return value
 
     return redact(out)
-
-
-def compact_job_interval(value: Any) -> str:
-    try:
-        seconds = max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return "unspecified"
-    if seconds <= 0:
-        return "unspecified"
-    parts: list[str] = []
-    for suffix, unit in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
-        amount, seconds = divmod(seconds, unit)
-        if amount:
-            parts.append(f"{amount}{suffix}")
-        if len(parts) == 2:
-            break
-    return " ".join(parts)
-
-
-def scheduled_jobs_prompt_context(session_id: str) -> str:
-    jobs = sorted(
-        (public_job(job) for job in JOBS.jobs.values() if job.get("session_id") == session_id),
-        key=lambda job: (str(job.get("title") or "").casefold(), str(job.get("id") or "")),
-    )
-    lines = [SCHEDULED_JOBS_PROMPT.rstrip(), "", "Current jobs for this chat (turn-start snapshot; prompts omitted):"]
-    if not jobs:
-        lines.append("- none")
-    for job in jobs[:25]:
-        title = " ".join(str(job.get("title") or "Untitled").split())[:120]
-        kind = job_schedule_kind(job)
-        if kind == "cron":
-            cadence = f"cron={json.dumps(str(job.get('cron_expression') or ''), ensure_ascii=False)}"
-        elif kind == "rrule":
-            cadence = f"rrule={json.dumps(str(job.get('rrule') or ''), ensure_ascii=False)}"
-        else:
-            interval = compact_job_interval(job.get("interval_seconds"))
-            if job.get("loop"):
-                cadence = f"every {interval}"
-            else:
-                runs = max(1, int(job.get("max_runs") or 1))
-                cadence = "once" if runs == 1 else f"{runs} runs / {interval}"
-        enabled = "enabled" if job.get("enabled") else "disabled"
-        next_run = str(job.get("next_run_at_iso") or "none")
-        lines.append(
-            f"- id={job.get('id')} | title={json.dumps(title, ensure_ascii=False)} | "
-            f"{enabled} | kind={kind} | {cadence} | timezone={job.get('timezone')} | next={next_run}"
-        )
-    if len(jobs) > 25:
-        lines.append(f"- ... {len(jobs) - 25} more; use the jobs CLI list command for complete state")
-    return "\n".join(lines) + "\n\n"
 
 
 def host_pressure_snapshot() -> dict[str, Any]:
@@ -68551,14 +68383,6 @@ def effective_content_type(filename: str, recorded: str | None = None) -> str:
 def file_response_media_type(meta: dict[str, Any]) -> str:
     filename = str(meta.get("filename") or Path(str(meta.get("path") or "")).name)
     return effective_content_type(filename, str(meta.get("content_type") or ""))
-
-
-def manifest_entry_path(entry: str | dict[str, Any]) -> str:
-    if isinstance(entry, str):
-        return entry
-    if isinstance(entry, dict):
-        return str(entry.get("path") or "")
-    return ""
 
 
 def read_artifact_manifest(
@@ -84135,15 +83959,6 @@ def update_blocking_queued_turn_count_locked() -> int:
         or item.get("_update_transitioning") is True
         for item in RUN_NOW_TURNS.values()
     )
-
-
-def server_release_is_newer(latest: str, current: str) -> bool:
-    try:
-        return version_key(latest) > version_key(current)
-    except ValueError:
-        # Development builds predate the versioned updater contract. Preserve
-        # their historical ability to install a signed stable release.
-        return latest != current
 
 
 def server_release_track(version: str) -> Literal["stable", "beta"]:

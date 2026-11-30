@@ -539,14 +539,6 @@ def normalize_cursor_stream_event(raw_line: str) -> dict[str, Any] | None:
     raise CursorEventParseError("unrecognized Cursor stream event type")
 
 
-def normalize_cursor_stream(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
-    """Normalize a full stream-json output, skipping events with no projection."""
-    for raw_line in lines:
-        normalized = normalize_cursor_stream_event(raw_line)
-        if normalized is not None:
-            yield normalized
-
-
 def parse_cursor_models_list(output: str) -> list[dict[str, Any]]:
     """Parse Cursor's ``--list-models`` plain-text output.
 

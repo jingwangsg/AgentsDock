@@ -2187,13 +2187,6 @@ export interface WorkspaceProfileScope {
   serverIdentity?: string | null
 }
 
-export interface TestServerConnectionInput {
-  /** Uses this profile's saved credential when accessToken is omitted. */
-  profileId?: string
-  serverUrl: string
-  accessToken?: string | null
-}
-
 export interface ServerProfilesSnapshot {
   activeProfileId: string
   profiles: PublicServerProfile[]
@@ -2595,11 +2588,6 @@ export interface TimelineSearchResult {
   profileId?: string
   profileName?: string
   serverIdentity?: string | null
-}
-
-export interface ProfileTimelineSearchResult extends TimelineSearchResult {
-  profileId: string
-  profileName: string
 }
 
 export interface ProfileSessionSearchResult {

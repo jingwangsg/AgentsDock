@@ -68,7 +68,7 @@ export const TimelineMinimap = memo(forwardRef<TimelineMinimapHandle, TimelineMi
   const drawBackground = useCallback(() => {
     const canvas = backgroundCanvasRef.current
     if (!canvas) return
-    const { width, height } = sizeRef.current
+    const { height } = sizeRef.current
     const context = prepareCanvas(canvas, sizeRef.current)
     if (!context) return
 
@@ -98,7 +98,7 @@ export const TimelineMinimap = memo(forwardRef<TimelineMinimapHandle, TimelineMi
   const drawOverlay = useCallback(() => {
     const canvas = overlayCanvasRef.current
     if (!canvas) return
-    const { width, height } = sizeRef.current
+    const { height } = sizeRef.current
     const context = prepareCanvas(canvas, sizeRef.current)
     if (!context) return
 

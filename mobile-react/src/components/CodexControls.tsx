@@ -10,7 +10,6 @@ import { ActivityIndicator } from './material/ActivityIndicator'
 import { Switch } from './material/Switch'
 import Svg, { Circle } from 'react-native-svg'
 import {
-  ArchiveRestore,
   Bot,
   Check,
   ChevronDown,
@@ -18,7 +17,6 @@ import {
   ClipboardCheck,
   Goal,
   MessageSquareText,
-  Play,
   RefreshCw,
   SquareTerminal,
   Trash2,
@@ -40,7 +38,6 @@ import { fonts } from '../lib/typography'
 import type {
   CodexBackgroundTerminal,
   CodexReviewTarget,
-  JsonValue,
   RuntimeOption,
 } from '../types'
 import { Text, TextInput } from './AppText'
@@ -743,7 +740,6 @@ const styles = StyleSheet.create({
   choice: { minHeight: 46, borderWidth: StyleSheet.hairlineWidth, borderRadius: 7, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 7 },
   input: { minHeight: 46, borderWidth: StyleSheet.hairlineWidth, borderRadius: 7, paddingHorizontal: 10, paddingVertical: 8, fontSize: 12.5 },
   textarea: { minHeight: 82, maxHeight: 150, borderWidth: StyleSheet.hairlineWidth, borderRadius: 7, paddingHorizontal: 10, paddingVertical: 9, fontSize: 12.5, textAlignVertical: 'top' },
-  twoColumns: { flexDirection: 'row', gap: 8 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 7 },
   action: { minHeight: 44, borderRadius: 7, paddingHorizontal: 11, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
   actionRow: { minHeight: 54, flexDirection: 'row', alignItems: 'center', gap: 9 },

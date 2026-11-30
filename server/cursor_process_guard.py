@@ -90,13 +90,6 @@ def _process_snapshot() -> dict[int, _ProcessIdentity]:
     return snapshot
 
 
-def _recursive_descendants(
-    root_pid: int,
-    snapshot: dict[int, _ProcessIdentity],
-) -> tuple[_ProcessIdentity, ...]:
-    return _recursive_descendants_from_roots((root_pid,), snapshot)
-
-
 def _recursive_descendants_from_roots(
     root_pids: tuple[int, ...],
     snapshot: dict[int, _ProcessIdentity],

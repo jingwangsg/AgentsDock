@@ -464,29 +464,6 @@ def attachment_content_response(
     )
 
 
-SecurePeerScope = Literal[
-    "teamspace.read",
-    "teamspace.write",
-    "cross_chat.instruction",
-    "cross_chat.request_reply",
-]
-
-
-class SecurePeerApprovalRequest(StrictModel):
-    idempotency_key: str = Field(min_length=8, max_length=128)
-    sas_confirmed: Literal[True]
-    expected_peer_server_identity: str = Field(min_length=8, max_length=240)
-    expected_transcript_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    scopes: list[SecurePeerScope] = Field(min_length=1, max_length=4)
-
-
-class SecurePeerRejectionRequest(StrictModel):
-    idempotency_key: str = Field(min_length=8, max_length=128)
-    expected_peer_server_identity: str = Field(min_length=8, max_length=240)
-    expected_transcript_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    reason: str | None = Field(default=None, min_length=1, max_length=160)
-
-
 class SecurePeerRevocationRequest(StrictModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
     expected_certificate_fingerprint: str = Field(

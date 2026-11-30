@@ -1,11 +1,10 @@
+import { cleanIPCError } from './file-actions'
+
 /** Helpers shared by the Claude and Codex runtime contexts. */
 
 /** Strips the Electron IPC prefix so the renderer shows the main-process message as written. */
 export function errorMessage(cause: unknown): string {
-  return (cause instanceof Error ? cause.message : String(cause))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
-    .trim()
+  return cleanIPCError(cause instanceof Error ? cause.message : String(cause))
 }
 
 export function numberField(value: unknown, key: string): number {

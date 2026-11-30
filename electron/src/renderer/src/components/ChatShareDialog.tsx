@@ -5,6 +5,7 @@ import type { Session, WorkspaceProfileScope } from '@shared/types'
 import { normalizeChatShareOrigin, type ChatShareMode, type ChatShareRecord, type CreatedChatShare } from '@shared/chat-shares'
 import { trackEvent } from '../lib/analytics'
 import { t, useLocale, type Locale } from '../lib/i18n'
+import { errorMessage } from '../lib/provider-runtime'
 import { captureWorkspaceScope } from '../lib/workspace-preferences'
 import { useTransientClose } from '../lib/transient-close'
 import { useAppStore } from '../store/app-store'
@@ -208,8 +209,7 @@ function ChatSharePanel({ target: { session, scope, initialOrigin }, onClose }: 
 }
 
 function shareError(cause: unknown): string {
-  const message = (cause instanceof Error ? cause.message : String(cause))
-    .replace(/^Error invoking remote method ['"][^'"]+['"]:\s*/i, '').replace(/^Error:\s*/i, '')
+  const message = errorMessage(cause)
   if (/\b404\b|not found|not implemented/i.test(message)) return t('chatShare.unavailable')
   return message
 }

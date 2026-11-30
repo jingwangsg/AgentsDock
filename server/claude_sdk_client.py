@@ -1796,6 +1796,7 @@ class ClaudeSDKSupervisor:
         self._receiver_task: asyncio.Task[None] | None = None
         self._ack_timeout_task: asyncio.Task[None] | None = None
         self._grace_tasks: set[asyncio.Task[None]] = set()
+        self._observer_tasks: set[asyncio.Task[None]] = set()
         self._active_run: ClaudeSDKRunHandle | None = None
         self._pending_goal_clear: _ClearGoal | None = None
         # Task id -> (task type, description), for the agents and shells the CLI still tracks.
@@ -3568,7 +3569,9 @@ class ClaudeSDKSupervisor:
             self._inflight_tasks[task_id] = (task_type, description, wake_start_run)
         if unowned and self._unowned_task_observer is not None and (task_ended or (wake_start_run and task_type == "local_agent")):
             # Off the actor: the observer takes the same lifecycle lock as rewind.
-            asyncio.create_task(self._notify_unowned_task(command.message, wake_start_run))
+            observer_task = asyncio.create_task(self._notify_unowned_task(command.message, wake_start_run))
+            self._observer_tasks.add(observer_task)
+            observer_task.add_done_callback(self._observer_tasks.discard)
         if active is None or active.done:
             # A finished background task's notification, or the turn's first
             # frames, mean Claude works on a turn no run owns until its Result.
@@ -3720,7 +3723,9 @@ class ClaudeSDKSupervisor:
                 if self._awaiting_observer is not None:
                     # Off the actor: the observer may answer with a command
                     # on this same queue (release_awaiting_run).
-                    asyncio.create_task(self._notify_awaiting(active.run_id))
+                    observer_task = asyncio.create_task(self._notify_awaiting(active.run_id))
+                    self._observer_tasks.add(observer_task)
+                    observer_task.add_done_callback(self._observer_tasks.discard)
                 return
             await self._end_active_run(active, command.message, keep_background_tracking=interrupted_alone)
             if had_inflight_tasks and forced_run_end and not interrupted_alone:

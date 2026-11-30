@@ -20,7 +20,7 @@ import { DEFAULT_SERVER_URL } from '@shared/server-url'
 import { openInZedInput } from '@shared/ssh-host-alias'
 import type { AgentFile, ChatReference, TeamReference } from '@shared/types'
 import { chatIdToken, chatReferenceDisplayText, liveChatReferenceTitle, parseStoredChatReferences } from '../lib/chat-references'
-import { saveAgentFile } from '../lib/file-actions'
+import { cleanIPCError, saveAgentFile } from '../lib/file-actions'
 import { parseStoredTeamReferences, teamReferenceText } from '../lib/team-references'
 import { openTeamMessageLink, parseTeamMessageLink } from '../lib/team-message-links'
 import { useTransientClose } from '../lib/transient-close'
@@ -156,8 +156,7 @@ export const MarkdownContent = memo(function MarkdownContent({
     // One-letter "schemes" are Windows drive letters.
     const path = decoded.trim()
     if (sessionId && path && !window.agentsDock.sharedChat && !/^[a-z][a-z0-9+.-]+:/i.test(path)) {
-      const ipcMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
-        .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
+      const ipcMessage = (error: unknown) => cleanIPCError(error instanceof Error ? error.message : String(error))
       const openByPath = () => {
         const state = useAppStore.getState()
         if (state.profiles.find(profile => profile.id === state.activeProfileId)?.serverUrl === DEFAULT_SERVER_URL) {
