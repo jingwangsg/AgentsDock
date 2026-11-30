@@ -111,6 +111,7 @@ export interface ClaudeRuntimeSnapshot {
   /** True while the active run is compacting its context; absent on older servers. */
   compacting?: boolean
   goal?: ClaudeGoal | null
+  goal_starting?: boolean
   pending_interactions: ClaudePendingInteraction[]
   policy?: ClaudeRuntimePolicy | null
   features?: ClaudeRuntimeFeatures | null
@@ -123,6 +124,38 @@ export interface ClaudeRuntimeSnapshot {
   usage_generation?: number | null
   provider_session_id?: string | null
   fallback_transport?: string | null
+}
+
+export type CursorGoalStatus = 'active' | 'paused' | 'complete' | 'cleared'
+
+export interface CursorGoal {
+  goal_id?: string
+  objective: string
+  status: CursorGoalStatus
+  active_duration_ms?: number
+  last_accrued_at_ms?: number
+  continuation_count?: number
+  idle_continuations?: number
+  context_tokens_added?: number
+}
+
+export interface CursorGoalInput {
+  objective?: string
+  action?: 'start' | 'continue' | 'resume'
+}
+
+export interface CursorRuntimeFeatures {
+  goals?: boolean
+}
+
+export interface CursorRuntimeSnapshot {
+  available: boolean
+  persisted_session?: boolean
+  status?: CodexThreadStatus | null
+  features?: CursorRuntimeFeatures | null
+  goal?: CursorGoal | null
+  goal_starting?: boolean
+  goal_clearing?: boolean
 }
 
 export type ClaudeMcpServerStatus =
@@ -1675,6 +1708,7 @@ export interface HealthCapabilities {
   provider_jobs_access_control_v1?: ProviderJobsAccessControlCapability
   codex_controls?: InteractiveProviderCapability
   claude_controls?: InteractiveProviderCapability
+  cursor_controls?: InteractiveProviderCapability
   gemini_backend?: { available: boolean; version: number; native_resume?: boolean; goals?: boolean }
   cursor_backend?: CursorBackendCapability
   agent_team_mail_v1?: AgentTeamMailCapability

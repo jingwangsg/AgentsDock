@@ -29,20 +29,22 @@ const mocks = {
   'expo-document-picker': `export async function getDocumentAsync(){return {canceled:true}}`,
   'expo-image-picker': `export async function launchImageLibraryAsync(){return {canceled:true}}`,
   '@expo/ui/community/menu': `export const MenuView='MenuView';`,
-  'lucide-react-native': `export const AlertCircle='AlertCircle', ArrowDown='ArrowDown', ArrowUp='ArrowUp', Check='Check', ChevronDown='ChevronDown', ChevronRight='ChevronRight', CornerDownRight='CornerDownRight', File='File', Mail='Mail', MessageCircleMore='MessageCircleMore', MessageSquarePlus='MessageSquarePlus', MessageSquareShare='MessageSquareShare', Paperclip='Paperclip', Pencil='Pencil', Search='Search', Send='Send', Square='Square', Trash2='Trash2', X='X', Server='Server', RefreshCw='RefreshCw';`,
+  'lucide-react-native': `export const AlertCircle='AlertCircle', ArrowDown='ArrowDown', ArrowUp='ArrowUp', Check='Check', ChevronDown='ChevronDown', ChevronRight='ChevronRight', CornerDownRight='CornerDownRight', File='File', Goal='Goal', Mail='Mail', MessageCircleMore='MessageCircleMore', MessageSquarePlus='MessageSquarePlus', MessageSquareShare='MessageSquareShare', Paperclip='Paperclip', Pencil='Pencil', Search='Search', Send='Send', Square='Square', Trash2='Trash2', X='X', Server='Server', RefreshCw='RefreshCw';`,
   '../store/useAppStore': `export const useAppStore=globalThis.__teamComposerFixture.store; export const client=globalThis.__teamComposerFixture.client; export const attachmentImageSource=(connection, sessionId, fileId)=>({ uri: connection.fileURL(sessionId, fileId), headers: connection.authHeaders(), cacheKey: 'local-server/' + sessionId + '/' + fileId }); export const capturedConnectionIsCurrent=(connection, profileId, generation)=>{ const state=useAppStore.getState(); return client===connection && connection.isValidated && state.activeProfileId===profileId && state.profileGeneration===generation && state.connected && !state.connecting && !state.switchingProfileId };`,
   '../lib/analytics': `export function trackEvent(){}`,
   '../lib/app-keyboard': `export async function dismissAppKeyboard(){}`,
   './AppText': `import {forwardRef,createElement} from 'react'; export const Text='Text'; export const TextInput=forwardRef((props,ref)=>createElement('TextInput',{...props,ref}));`,
   './BackendMark': `export const BackendMark='BackendMark';`,
-  './CodexGoalBar': `export const CodexGoalBar=()=>null, CodexGoalEditorSheet=()=>null;`,
+  './CodexGoalBar': `import { createElement } from 'react'; export const CodexGoalBar=()=>null, CodexGoalEditorSheet=({visible})=>visible ? createElement('CodexGoalEditorSheet',{testID:'codex-goal-editor-sheet'}) : null;`,
   './ClaudeGoalBar': `export const ClaudeGoalBar=()=>null;`,
-  './AntigravityGoalBar': `export const AntigravityGoalBar=()=>null;`,
-  './WorkingDirectoryPicker': `export const WorkingDirectoryPicker=()=>null;`,
+  './CursorGoalBar': `import { createElement } from 'react'; export const CursorGoalBar=()=>null, CursorGoalEditorSheet=({visible})=>visible ? createElement('CursorGoalEditorSheet',{testID:'cursor-goal-editor-sheet'}) : null;`,
+  './AntigravityGoalBar': `import { createElement } from 'react'; export const AntigravityGoalBar=()=>null, AntigravityGoalControls=({open})=>open ? createElement('AntigravityGoalEditorSheet',{testID:'antigravity-goal-editor-sheet'}) : null;`,
+  './WorkingDirectoryPicker': `export const WorkingDirectoryPicker=({chipVisible,trailing})=>chipVisible ? trailing ?? null : null;`,
   './SideChatSheet': `export const SideChatButton=()=>null, SideChatSheet=()=>null;`,
   './TextPromptDialog': `export const useTextPrompt=()=>({promptText:async options=>{globalThis.__teamComposerFixture.prompts?.push(options);return null},textPromptDialog:null});`,
-  './CodexRuntimeContext': `export const useCodexRuntime=()=>({refresh:async()=>{}});`,
-  './ClaudeRuntimeContext': `export const useClaudeRuntime=()=>({refresh:async()=>{}});`,
+  './CodexRuntimeContext': `export const useCodexRuntime=()=>({refresh:async()=>{},...(globalThis.__teamComposerFixture.codexRuntime??{})});`,
+  './ClaudeRuntimeContext': `export const useClaudeRuntime=()=>({refresh:async()=>{},...(globalThis.__teamComposerFixture.claudeRuntime??{})});`,
+  './CursorRuntimeContext': `export const useCursorRuntime=()=>({refresh:async()=>{},...(globalThis.__teamComposerFixture.cursorRuntime??{})});`,
   './FullscreenImageViewer': `export const FullscreenViewerCloseButton='FullscreenViewerCloseButton', SwipeDismissImage='SwipeDismissImage';`,
 }
 const outfile = path.resolve('build/tmp', `team-composer-tests-${process.pid}.mjs`)
@@ -450,19 +452,67 @@ test('rejected target selections do not lock the picker, and captured handlers c
 
 test('a bare /goal opens the Antigravity goal editor without a turn, and `/goal <objective>` goes to the CLI as the message',async()=>{
   reset({sessions:[{id:'chat',title:'Mobile',backend:'gemini'}],health:{...health(),capabilities:{...health().capabilities,gemini_backend:{available:true,version:1,goals:true}}}})
-  fixture.prompts=[]
   const renderer=await render()
   try{
+    assert.equal(byID(renderer,'composer-goal-button').length,1)
+    assert.equal(byID(renderer,'composer-goal-button')[0].props.accessibilityLabel,'Antigravity goal')
     await type(renderer,'/goal')
     await click(renderer,'chat-send')
     assert.equal(fixture.sends.length,0)
-    assert.equal(fixture.prompts.length,1)
-    assert.equal(fixture.prompts[0].title,'Antigravity goal')
+    assert.equal(byID(renderer,'antigravity-goal-editor-sheet').length,1)
     await type(renderer,'/goal ship it')
     await click(renderer,'chat-send')
     assert.equal(fixture.sends.length,1)
     assert.equal(fixture.sends[0][3].admittedDraft,'/goal ship it')
-  }finally{delete fixture.prompts;await act(async()=>renderer.unmount())}
+  }finally{await act(async()=>renderer.unmount())}
+})
+
+test('Cursor goal button and /goal commands drive native Cursor goals',async()=>{
+  const setCalls=[], clearCalls=[]
+  fixture.cursorRuntime={
+    supported:true,
+    runtime:{available:true,features:{goals:true},goal:{objective:'Finish tests',status:'active'}},
+    setGoal:async input=>{setCalls.push(input);return null},
+    clearGoal:async()=>{clearCalls.push(true);return null},
+  }
+  reset({sessions:[{id:'chat',title:'Mobile',backend:'cursor'}],health:{...health(),capabilities:{...health().capabilities,cursor_controls:{available:true,version:1,features:{goals:true}}}}})
+  const renderer=await render()
+  try{
+    const button=byID(renderer,'composer-goal-button')[0]
+    assert.ok(button,'Cursor chat renders a visible Goal button')
+    assert.equal(button.props.accessibilityLabel,'Cursor goal')
+    assert.equal(button.props.accessibilityState?.selected,true,'active Cursor goal highlights the Goal button')
+    await click(renderer,'composer-goal-button')
+    assert.equal(byID(renderer,'cursor-goal-editor-sheet').length,1)
+    await type(renderer,'/goal ship cursor goals')
+    await click(renderer,'chat-send')
+    assert.equal(fixture.sends.length,0)
+    assert.deepEqual(setCalls,[{objective:'ship cursor goals',action:'start'}])
+    await type(renderer,'/goal clear')
+    await click(renderer,'chat-send')
+    assert.equal(clearCalls.length,1)
+  }finally{delete fixture.cursorRuntime;await act(async()=>renderer.unmount())}
+})
+
+test('composer Goal button appears for Codex and Claude chats when goals are available and opens their editors',async()=>{
+  fixture.codexRuntime={goalsSupported:true,goalsEnabled:true,runtime:{goal:null}}
+  reset({sessions:[{id:'chat',title:'Mobile',backend:'codex'}]})
+  let renderer=await render()
+  try{
+    assert.equal(byID(renderer,'composer-goal-button')[0].props.accessibilityLabel,'Codex goal')
+    await click(renderer,'composer-goal-button')
+    assert.equal(byID(renderer,'codex-goal-editor-sheet').length,1)
+  }finally{delete fixture.codexRuntime;await act(async()=>renderer.unmount())}
+
+  fixture.claudeRuntime={supported:true,runtime:{features:{goals:true},goal:null}}
+  fixture.prompts=[]
+  reset({sessions:[{id:'chat',title:'Mobile',backend:'claude'}]})
+  renderer=await render()
+  try{
+    assert.equal(byID(renderer,'composer-goal-button')[0].props.accessibilityLabel,'Claude goal')
+    await click(renderer,'composer-goal-button')
+    assert.equal(fixture.prompts[0].title,'Claude goal')
+  }finally{delete fixture.claudeRuntime;delete fixture.prompts;await act(async()=>renderer.unmount())}
 })
 
 test('composer disables Send while granted access is being revoked',async()=>{

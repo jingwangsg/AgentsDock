@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, test } from 'node:test'
 import { act, create, type ReactTestRenderer } from 'react-test-renderer'
-import { AntigravityGoalBar } from '../src/components/AntigravityGoalBar'
+import { AntigravityGoalBar, AntigravityGoalControls } from '../src/components/AntigravityGoalBar'
 import type { GeminiGoal, Health, Session } from '../src/types'
-import { resetComponentStore } from './component-mocks/app-store'
+import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import { Alert } from './component-mocks/react-native'
 
 const health = { ok: true, capabilities: { gemini_backend: { available: true, version: 1, goals: true } } } as unknown as Health
@@ -69,4 +69,96 @@ test('an achieved or cleared goal, or a server without Antigravity goals, shows 
     assert.equal(nodes(tree, 'antigravity-goal-bar').length, 0)
     await act(async () => mounted.splice(0).forEach(each => each.unmount()))
   }
+})
+
+test('AntigravityGoalControls editor submits, shows waiting feedback until goal updates, and supports Clear & stop', async () => {
+  reset(null)
+  const setCalls: string[] = []
+  let clearCalls = 0
+  let open = true
+  setTestClient({
+    setGeminiGoal: async (_id, objective) => { setCalls.push(objective); return { accepted: true } },
+    clearGeminiGoal: async () => { clearCalls += 1; return { accepted: true } },
+  })
+  let tree!: ReactTestRenderer
+  const renderControls = () => (
+    <AntigravityGoalControls
+      sessionId="chat-a"
+      open={open}
+      onOpenChange={next => { open = next }}
+      onEdit={() => { open = true }}
+    />
+  )
+  await act(async () => { tree = create(renderControls()) })
+  mounted.push(tree)
+
+  assert.equal(nodes(tree, 'antigravity-goal-editor').length, 1)
+  await act(async () => {
+    nodes(tree, 'antigravity-goal-objective-input')[0].props.onChangeText('Ship Antigravity mobile parity')
+  })
+  await act(async () => { nodes(tree, 'antigravity-goal-submit')[0].props.onPress() })
+  assert.deepEqual(setCalls, ['Ship Antigravity mobile parity'])
+  assert.equal(open, false)
+
+  // Re-render with closed sheet: waiting status shows above the composer until gemini_goal arrives.
+  await act(async () => { tree.update(renderControls()) })
+  assert.equal(nodes(tree, 'antigravity-goal-status').length, 1)
+  assert.match(texts(tree), /Waiting for Antigravity/)
+
+  // Server delivers gemini_goal_changed -> waiting clears and active bar appears.
+  await act(async () => {
+    useAppStore.setState({
+      sessions: [{
+        id: 'chat-a',
+        backend: 'gemini',
+        gemini_goal: { objective: 'Ship Antigravity mobile parity', status: 'active', set_at: new Date().toISOString() },
+      } as Session],
+      activeSessionIds: new Set(['chat-a']),
+    })
+  })
+  assert.equal(nodes(tree, 'antigravity-goal-status').length, 0)
+  assert.equal(nodes(tree, 'antigravity-goal-bar').length, 1)
+
+  // Opening the editor while active shows current progress, busy notice, and Clear & stop confirmation.
+  open = true
+  await act(async () => { tree.update(renderControls()) })
+  assert.equal(nodes(tree, 'antigravity-goal-progress').length, 1)
+  assert.match(texts(tree), /Saving stops that work, then replaces this goal\./)
+  await act(async () => { nodes(tree, 'antigravity-goal-editor-clear')[0].props.onPress() })
+  assert.equal(Alert.__calls[0].title, 'Clear the goal and stop current work?')
+  await act(async () => { Alert.__calls[0].buttons?.find(button => button.style === 'destructive')?.onPress?.() })
+  assert.equal(clearCalls, 1)
+  assert.equal(open, false)
+})
+
+test('AntigravityGoalControls preserves draft and displays inline error when save fails, allowing retry', async () => {
+  reset({ ...goal, status: 'achieved', ended_at: new Date().toISOString() })
+  let failOnce = true
+  let open = true
+  setTestClient({
+    setGeminiGoal: async () => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('Enter a goal for Antigravity')
+      }
+      return { accepted: true }
+    },
+  })
+  let tree!: ReactTestRenderer
+  const renderControls = () => (
+    <AntigravityGoalControls sessionId="chat-a" open={open} onOpenChange={next => { open = next }} onEdit={() => { open = true }} />
+  )
+  await act(async () => { tree = create(renderControls()) })
+  mounted.push(tree)
+
+  assert.match(texts(tree), /Achieved/)
+  await act(async () => { nodes(tree, 'antigravity-goal-objective-input')[0].props.onChangeText('Next milestone') })
+  await act(async () => { nodes(tree, 'antigravity-goal-submit')[0].props.onPress() })
+  assert.equal(open, true)
+  assert.match(texts(tree), /Enter a goal for Antigravity/)
+  assert.equal(nodes(tree, 'antigravity-goal-objective-input')[0].props.value, 'Next milestone')
+
+  // Retry succeeds and closes the sheet.
+  await act(async () => { nodes(tree, 'antigravity-goal-submit')[0].props.onPress() })
+  assert.equal(open, false)
 })

@@ -28,6 +28,8 @@ import type {
   ClaudeMcpControlInput,
   ClaudeMcpSnapshot,
   ClaudeRuntimeSnapshot,
+  CursorGoalInput,
+  CursorRuntimeSnapshot,
   ChatReference,
   CrossServerChatsSnapshot,
   CrossServerChatInput,
@@ -960,6 +962,18 @@ export class AgentServerClient {
   /** The CLI's `/goal clear`; a running turn is stopped first. */
   clearGeminiGoal(sessionId: string): Promise<{ accepted: boolean }> {
     return this.delete(`/api/sessions/${encodeURIComponent(sessionId)}/gemini/goal`)
+  }
+
+  cursorRuntime(sessionId: string): Promise<CursorRuntimeSnapshot> {
+    return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/cursor/runtime`)
+  }
+
+  setCursorGoal(sessionId: string, input: CursorGoalInput): Promise<CursorRuntimeSnapshot> {
+    return this.put(`/api/sessions/${encodeURIComponent(sessionId)}/cursor/goal`, input)
+  }
+
+  clearCursorGoal(sessionId: string): Promise<CursorRuntimeSnapshot> {
+    return this.delete(`/api/sessions/${encodeURIComponent(sessionId)}/cursor/goal`)
   }
 
   refreshClaudeContextUsage(sessionId: string): Promise<ClaudeRuntimeSnapshot> {

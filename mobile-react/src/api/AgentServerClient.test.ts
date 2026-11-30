@@ -445,6 +445,16 @@ globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
           created_at: '2026-08-05T00:00:00Z',
         },
       }
+    } else if (path.endsWith('/cursor/runtime') || path.endsWith('/cursor/goal')) {
+      value = {
+        available: true,
+        persisted_session: true,
+        status: { type: 'idle' },
+        features: { goals: true },
+        goal: null,
+        goal_starting: false,
+        goal_clearing: false,
+      }
     } else if (path.endsWith('/codex/goal')) {
       value = { goal: null, time_budget_seconds: null }
     } else if (path.endsWith('/codex/rollback')) {
@@ -863,6 +873,34 @@ try {
   assert(fetchRecords.at(-1)?.method === 'PUT' && fetchRecords.at(-1)?.url === 'https://codex.example/api/sessions/session%20%2F%3F/gemini/goal' && JSON.parse(fetchRecords.at(-1)?.body ?? '{}').objective === 'tests pass', 'Antigravity goals use PUT /gemini/goal with the objective')
   await codex.clearGeminiGoal('session /?')
   assert(fetchRecords.at(-1)?.method === 'DELETE' && fetchRecords.at(-1)?.url.endsWith('/gemini/goal'), 'Clearing an Antigravity goal uses DELETE /gemini/goal')
+  const cursorRuntime = await codex.cursorRuntime('session /?')
+  assert(
+    cursorRuntime.features?.goals === true
+      && fetchRecords.at(-1)?.method === 'GET'
+      && fetchRecords.at(-1)?.url === 'https://codex.example/api/sessions/session%20%2F%3F/cursor/runtime',
+    'Cursor runtime reads GET /cursor/runtime',
+  )
+  await codex.setCursorGoal('session /?', { objective: 'tests pass', action: 'start' })
+  assert(
+    fetchRecords.at(-1)?.method === 'PUT'
+      && fetchRecords.at(-1)?.url === 'https://codex.example/api/sessions/session%20%2F%3F/cursor/goal'
+      && JSON.stringify(JSON.parse(fetchRecords.at(-1)?.body ?? '{}')) === JSON.stringify({ objective: 'tests pass', action: 'start' }),
+    'Starting a Cursor goal uses PUT /cursor/goal with objective and action',
+  )
+  await codex.setCursorGoal('session /?', { action: 'continue' })
+  assert(
+    fetchRecords.at(-1)?.method === 'PUT'
+      && JSON.stringify(JSON.parse(fetchRecords.at(-1)?.body ?? '{}')) === JSON.stringify({ action: 'continue' }),
+    'Continuing a Cursor goal sends action=continue to PUT /cursor/goal',
+  )
+  await codex.setCursorGoal('session /?', { action: 'resume' })
+  assert(
+    fetchRecords.at(-1)?.method === 'PUT'
+      && JSON.stringify(JSON.parse(fetchRecords.at(-1)?.body ?? '{}')) === JSON.stringify({ action: 'resume' }),
+    'Resuming a Cursor goal sends action=resume to PUT /cursor/goal',
+  )
+  await codex.clearCursorGoal('session /?')
+  assert(fetchRecords.at(-1)?.method === 'DELETE' && fetchRecords.at(-1)?.url.endsWith('/cursor/goal'), 'Clearing a Cursor goal uses DELETE /cursor/goal')
   const chatReference = {
     session_id: 'target',
     display_title_snapshot: 'Target',
@@ -1132,6 +1170,9 @@ try {
     ['stop turn', () => validationClient.stopTurn('session')],
     ['Codex runtime', () => validationClient.codexRuntime('session')],
     ['Claude runtime', () => validationClient.claudeRuntime('session')],
+    ['Cursor runtime', () => validationClient.cursorRuntime('session')],
+    ['set Cursor goal', () => validationClient.setCursorGoal('session', { objective: 'ship', action: 'start' })],
+    ['clear Cursor goal', () => validationClient.clearCursorGoal('session')],
     ['Claude MCP status', () => validationClient.claudeMcp('session')],
     ['Claude MCP control', () => validationClient.controlClaudeMcp('session', { version: 1, action: 'reconnect', server_name: 'calendar', expected_generation: 'generation' })],
     ['refresh Claude context usage', () => validationClient.refreshClaudeContextUsage('session')],

@@ -13,6 +13,7 @@ import { ClaudeInteractionShelf } from './ClaudeInteractionShelf'
 import { ClaudeRuntimeProvider } from './ClaudeRuntimeContext'
 import { CodexInteractionShelf } from './CodexInteractionShelf'
 import { CodexRuntimeProvider } from './CodexRuntimeContext'
+import { CursorRuntimeProvider } from './CursorRuntimeContext'
 import { Composer, type ComposerShellAction } from './Composer'
 import { Timeline } from './Timeline'
 import { RunActivityBar } from './RunActivityBar'
@@ -180,7 +181,13 @@ export function ChatScreen({ sessionId, compact, inlineInspectorAvailable, sideb
     </View>
   )
   if (welcome) return content
-  return <CodexRuntimeProvider sessionId={sessionId}><ClaudeRuntimeProvider sessionId={sessionId}>{content}</ClaudeRuntimeProvider></CodexRuntimeProvider>
+  return (
+    <CodexRuntimeProvider sessionId={sessionId}>
+      <ClaudeRuntimeProvider sessionId={sessionId}>
+        <CursorRuntimeProvider sessionId={sessionId}>{content}</CursorRuntimeProvider>
+      </ClaudeRuntimeProvider>
+    </CodexRuntimeProvider>
+  )
 }
 const styles = StyleSheet.create({
   root: { flex: 1, minWidth: 0 },
