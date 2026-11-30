@@ -182,5 +182,22 @@ class LoopbackSocksProxyTest {
     for (host in listOf("999.999.999.999", "internal.corp:foo", "128.0.0.1", "127.0.0.01", "localhost.example", "::2", "::ffff:192.168.1.1", ":::1", "[::1")) {
       assertFalse("expected non-loopback: $host", isLoopback(host))
     }
+    for (host in listOf("0.0.0.0", "0.1.2.3", "::", "[::]", "::ffff:0.0.0.0")) {
+      assertTrue("expected unspecified: $host", isUnspecified(host))
+    }
+  }
+
+  @Test fun unspecifiedAddressRefusedWithoutTunnel() {
+    proxy.route = TunnelRoute("browser_test", server.url("/api/sessions/browser_test/ports/").toString(), "token", allHosts = true)
+    Socket("127.0.0.1", proxy.start()).use { page ->
+      val input = DataInputStream(page.getInputStream())
+      page.getOutputStream().write(byteArrayOf(5, 1, 0))
+      assertEquals(listOf<Byte>(5, 0), ByteArray(2).also(input::readFully).toList())
+      page.getOutputStream().write(byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 80))
+      val reply = ByteArray(10).also(input::readFully)
+      assertEquals(listOf<Byte>(5, 2, 0, 1, 0, 0, 0, 0, 0, 0), reply.toList())
+      assertEquals(-1, input.read())
+    }
+    assertEquals(0, server.requestCount)
   }
 }

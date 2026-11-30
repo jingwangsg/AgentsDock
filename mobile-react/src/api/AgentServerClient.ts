@@ -146,6 +146,7 @@ const UPLOAD_RESPONSE_TIMEOUT_MS = 5 * 60_000
 const UPLOAD_TIMEOUT_CAP_MS = 8 * 60 * 60_000
 const FATAL_WEBSOCKET_CLOSE_CODES = new Set([4401, 4404, 4409])
 const EVENTS_STREAM_PROTOCOL = 'agentsdock-events-v1'
+const TERMINAL_STREAM_PROTOCOL = 'agentsdock-terminal-v1'
 const SESSION_SUMMARY_STREAM_PROTOCOL = 'agentsdock-session-summaries-v1'
 // v1 plus folder_order packets; a server without it accepts v1 from the same offer.
 const SESSION_SUMMARY_STREAM_PROTOCOL_V2 = 'agentsdock-session-summaries-v2'
@@ -1243,6 +1244,23 @@ export class AgentServerClient {
     return this.post(`/api/sessions/${encodeURIComponent(sessionId)}/terminal/action`, { action, target: target ?? null })
   }
   async deleteTerminal(sessionId: string): Promise<void> { await this.delete(`/api/sessions/${encodeURIComponent(sessionId)}/terminal`) }
+  terminalSocketConfig(sessionId: string, cwd?: string | null): { url: string; protocols?: string[] } {
+    const endpoint = new URL(this.url(`/api/sessions/${encodeURIComponent(sessionId)}/terminal/ws`))
+    endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:'
+    endpoint.searchParams.set('columns', '100')
+    endpoint.searchParams.set('rows', '30')
+    if (cwd) endpoint.searchParams.set('cwd', cwd)
+    const token = this.authHeaders()['X-ZenithDock-Token'] ?? ''
+    if (this.configuration.websocketSubprotocolAuth) {
+      const protocols = [
+        TERMINAL_STREAM_PROTOCOL,
+        ...(token ? [`agentsdock-token.${base64(token).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`] : []),
+      ]
+      return { url: endpoint.toString(), protocols }
+    }
+    if (token) endpoint.searchParams.set('token', token)
+    return { url: endpoint.toString() }
+  }
 
   async previewDigest(sourceSessionId: string, targetSessionId: string, detail: string, userPrompt: string): Promise<string> {
     return (await this.post<{ digest: string }>(`/api/sessions/${encodeURIComponent(sourceSessionId)}/digest`, {

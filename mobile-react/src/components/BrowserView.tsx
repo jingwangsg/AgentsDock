@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Platform, StyleSheet, View } from 'react-native'
+import { BackHandler, Platform, StyleSheet, View } from 'react-native'
 import WebView, { type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview'
 import { ArrowLeft, ArrowRight, RotateCw } from 'lucide-react-native'
 import { releaseBrowserRouting, routeBrowserThroughServer, suspendBrowserRouting } from 'agentsdock-browser-loopback'
@@ -24,6 +24,21 @@ const REPORT_PAGE_TITLE = `(function () {
 })();
 true;`
 
+function isAllowedBrowserRequest(url: string): boolean {
+  if (url === 'about:blank') return true
+  try {
+    const parsed = new URL(url)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+function safeBrowserURL(raw: string | null | undefined): string {
+  const trimmed = raw?.trim() ?? ''
+  return trimmed && isAllowedBrowserRequest(trimmed) ? trimmed : ''
+}
+
 /** A browser tab: a web view with an address bar; the tab record follows the page so other devices see where it is. */
 export function BrowserView({ surface }: { surface: Surface }) {
   const colors = usePalette()
@@ -36,9 +51,9 @@ export function BrowserView({ surface }: { surface: Surface }) {
   const webViewProfile = `agentsdock-browser-${encodeURIComponent(activeProfileId ?? 'none')}-${surface.id}`
   const view = useRef<WebView>(null)
   // Later navigation changes `uri`; the web view reloads only when it changes.
-  const [uri, setUri] = useState(surface.url ?? '')
-  const [currentUrl, setCurrentUrl] = useState(surface.url ?? '')
-  const [address, setAddress] = useState(surface.url ?? '')
+  const [uri, setUri] = useState(() => safeBrowserURL(surface.url))
+  const [currentUrl, setCurrentUrl] = useState(() => safeBrowserURL(surface.url))
+  const [address, setAddress] = useState(() => safeBrowserURL(surface.url))
   const [history, setHistory] = useState({ canGoBack: false, canGoForward: false })
   // Pages load through the selected server's network, its localhost included as on the desktop;
   // the page waits until that routing is in place. A server that cannot dial a named host gets
@@ -81,12 +96,22 @@ export function BrowserView({ surface }: { surface: Surface }) {
       current = false
     }
   }, [webViewProfile, allHosts, connected, validationRevision])
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !history.canGoBack) return
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      view.current?.goBack()
+      return true
+    })
+    return () => subscription.remove()
+  }, [history.canGoBack])
   const navigated = (state: WebViewNavigation) => {
     setHistory({ canGoBack: state.canGoBack, canGoForward: state.canGoForward })
-    if (!state.url || state.url === 'about:blank') return
+    if (!state.url || state.url === 'about:blank' || !isAllowedBrowserRequest(state.url)) return
     setCurrentUrl(state.url)
     setAddress(state.url)
-    if (!state.loading && state.url !== surface.url) void updateSurface(surface.id, { url: state.url }, profileGeneration)
+    if (connected && client.isValidated && !state.loading && state.url !== surface.url) {
+      void updateSurface(surface.id, { url: state.url }, profileGeneration)
+    }
   }
   const titled = (event: WebViewMessageEvent) => {
     let title: unknown
@@ -96,7 +121,9 @@ export function BrowserView({ surface }: { surface: Surface }) {
       return
     }
     const trimmed = typeof title === 'string' ? title.trim() : ''
-    if (trimmed && trimmed !== surface.page_title) void updateSurface(surface.id, { page_title: trimmed }, profileGeneration)
+    if (connected && client.isValidated && trimmed && trimmed !== surface.page_title) {
+      void updateSurface(surface.id, { page_title: trimmed }, profileGeneration)
+    }
   }
   const submit = () => {
     const next = browserAddressURL(address)
@@ -144,6 +171,8 @@ export function BrowserView({ surface }: { surface: Surface }) {
           webViewProfile={webViewProfile}
           ref={view}
           source={{ uri }}
+          originWhitelist={['http://*', 'https://*', 'about:blank']}
+          onShouldStartLoadWithRequest={request => isAllowedBrowserRequest(request.url)}
           // Without profile support Android web views share one HTTP cache keyed by URL, so a tab would show, and
           // take the title of, the page another server returned for the same address, such as one localhost port
           // on two servers. No effect on iOS, where the profile's data store has its own cache.

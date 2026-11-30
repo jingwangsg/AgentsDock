@@ -26,7 +26,7 @@ export function surfaceSubline(surface: Surface, shellCwd?: string | null): stri
  */
 export async function promptSurfaceRename(
   surface: Surface,
-  promptText: (options: { title: string; initialValue: string; confirmLabel: string; placeholder: string }) => Promise<string | null>,
+  promptText: (options: { title: string; initialValue: string; confirmLabel: string; placeholder: string; allowEmpty?: boolean }) => Promise<string | null>,
   shellTitle?: string | null,
 ): Promise<UpdateSurfaceInput | null> {
   const initialValue = surfaceTitle(surface, shellTitle)
@@ -35,6 +35,7 @@ export async function promptSurfaceRename(
     initialValue,
     confirmLabel: 'Rename',
     placeholder: surface.kind === 'terminal' ? 'Terminal' : 'Browser',
+    allowEmpty: true,
   })
   // Accepting the shell's live title unchanged would freeze it as the name.
   if (value === null || (shellTitle && value === initialValue)) return null

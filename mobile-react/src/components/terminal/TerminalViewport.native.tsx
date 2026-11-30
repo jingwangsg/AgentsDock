@@ -30,6 +30,7 @@ type CopyRequest = {
 
 export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewportProps>(function TerminalViewport({
   socketURL,
+  socketProtocols,
   backgroundHex,
   foregroundHex,
   cursorHex,
@@ -65,13 +66,23 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
   const visibleRef = useRef(visible)
   const exitedRef = useRef(exited)
   exitedRef.current = exited
+  const socketKey = useMemo(() => {
+    try {
+      const parsed = new URL(socketURL)
+      parsed.searchParams.delete('token')
+      return parsed.toString()
+    } catch {
+      return socketURL.split('?')[0] ?? socketURL
+    }
+  }, [socketURL])
+  const protocolsKey = socketProtocols?.join(',') ?? ''
   // The page starts with what holds when it loads; later changes are applied in place, so a theme switch,
   // a font size change or hiding the tab keeps the connection and the screen.
   const html = useMemo(
     () => terminalHTML({
-      socketURL, standalone, fontFamily: `${TERMINAL_FONT_FAMILY}, "${PROMPT_GLYPH_FONT_FAMILY}"`, options: optionsRef.current, visible: visibleRef.current, exited: exitedRef.current,
+      socketURL, socketProtocols, standalone, fontFamily: `${TERMINAL_FONT_FAMILY}, "${PROMPT_GLYPH_FONT_FAMILY}"`, options: optionsRef.current, visible: visibleRef.current, exited: exitedRef.current,
     }),
-    [socketURL, standalone, webViewKey],
+    [socketURL, protocolsKey, standalone, webViewKey],
   )
 
   const inject = (script: string): boolean => {
@@ -185,7 +196,7 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
         return
       }
       case 'clipboard':
-        if (typeof message.text === 'string') void Clipboard.setStringAsync(message.text).catch(() => undefined)
+        if (visibleRef.current && typeof message.text === 'string') void Clipboard.setStringAsync(message.text).catch(() => undefined)
         return
       case 'link': {
         // The page offers only http(s) links; the web view itself never navigates. Any program can make any
@@ -219,7 +230,7 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
 
   return <><WebView
     {...viewProps}
-    key={`${socketURL}:${webViewKey}`}
+    key={`${socketKey}:${webViewKey}`}
     ref={webView}
     testID="terminal-webview"
     source={{ html, baseUrl: PAGE_URL }}

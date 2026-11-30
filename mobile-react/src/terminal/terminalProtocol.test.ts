@@ -95,7 +95,7 @@ class FakeSocket extends EventTarget {
   readyState = 0
   binaryType = 'blob'
   sent: (string | Uint8Array)[] = []
-  constructor(readonly url: string) {
+  constructor(readonly url: string, readonly protocols?: string[]) {
     super()
     FakeSocket.sockets.push(this)
   }
@@ -118,20 +118,21 @@ class FakeSocket extends EventTarget {
   }
 }
 
-function connect(standalone: boolean) {
+function connect(standalone: boolean, protocols?: string[]) {
   FakeSocket.sockets = []
   const states: TerminalLinkState[] = []
   const data: [string, number][] = []
   const resyncs: number[] = []
   const link = openTerminalConnection({
     url: 'ws://127.0.0.1:7850/api/sessions/term_1/terminal/ws?columns=100&rows=30&token=t',
+    protocols,
     standalone,
     columns: 80,
     rows: 24,
     onState: state => { states.push(state) },
     onResync: bytes => { resyncs.push(bytes) },
     onData: (text, bytes) => { data.push([text, bytes]) },
-    createSocket: url => new FakeSocket(url) as unknown as WebSocket,
+    createSocket: (url, socketProtocols) => new FakeSocket(url, socketProtocols) as unknown as WebSocket,
   })
   return { link, states, data, resyncs, socket: () => FakeSocket.sockets.at(-1)! }
 }
@@ -266,4 +267,27 @@ test('pending input drops all subsequent bytes once the 1 MiB cap overflows inst
   assert.equal(flushed.length, 1000 * 1024)
   assert.equal(flushed.endsWith('TAIL'), false)
   link.close()
+})
+
+test('trailingSequencesStart includes multi-byte nF ESC charset designations', () => {
+  const probe = '\x1b(B\x1b)0\x1b[0c'
+  assert.equal(trailingSequencesStart(`hello${probe}`), 5)
+})
+
+test('openTerminalConnection forwards subprotocols and reconnectNow wakes a waiting backoff immediately', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const protocols = ['agentsdock-terminal-v1', 'agentsdock-token.dG9rZW4']
+    const { link, socket } = connect(true, protocols)
+    assert.deepEqual(socket().protocols, protocols)
+    socket().closed(1006)
+    const countAfterClose = FakeSocket.sockets.length
+    // Backoff has not elapsed yet, but foreground resume kicks reconnect immediately.
+    link.reconnectNow()
+    assert.equal(FakeSocket.sockets.length, countAfterClose + 1)
+    assert.deepEqual(socket().protocols, protocols)
+    link.close()
+  } finally {
+    mock.timers.reset()
+  }
 })

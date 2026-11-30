@@ -11,6 +11,7 @@ export interface TextPromptOptions {
   confirmLabel?: string
   destructive?: boolean
   placeholder?: string
+  allowEmpty?: boolean
 }
 
 /**
@@ -46,6 +47,7 @@ export function useTextPrompt() {
   }, [])
 
   const colors = usePalette()
+  const canSubmit = Boolean(request?.allowEmpty || value.trim())
   const textPromptDialog = <Modal
     visible={request !== null}
     transparent
@@ -83,7 +85,7 @@ export function useTextPrompt() {
           placeholderTextColor={colors.muted}
           returnKeyType="done"
           submitBehavior="blurAndSubmit"
-          onSubmitEditing={() => { if (value.trim()) settle(value) }}
+          onSubmitEditing={() => { if (canSubmit) settle(value) }}
           style={[styles.input, { color: colors.text, backgroundColor: colors.background, borderColor: colors.border }]}
         />
         <View style={styles.actions}>
@@ -97,12 +99,12 @@ export function useTextPrompt() {
             testID="text-prompt-confirm"
             accessibilityRole="button"
             accessibilityLabel={request.confirmLabel ?? 'OK'}
-            accessibilityState={{ disabled: !value.trim() }}
-            disabled={!value.trim()}
+            accessibilityState={{ disabled: !canSubmit }}
+            disabled={!canSubmit}
             onPress={() => settle(value)}
             style={({ pressed }) => [styles.button, {
               backgroundColor: request.destructive ? colors.red : colors.blue,
-              opacity: !value.trim() ? 0.35 : pressed ? 0.65 : 1,
+              opacity: !canSubmit ? 0.35 : pressed ? 0.65 : 1,
             }]}
           ><Text style={[styles.buttonText, { color: colors.textOnAccent }]}>{request.confirmLabel ?? 'OK'}</Text></Pressable>
         </View>

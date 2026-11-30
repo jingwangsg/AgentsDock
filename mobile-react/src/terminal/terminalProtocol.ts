@@ -35,8 +35,8 @@ type TerminalControl = { type?: string; name?: string; message?: string; replay_
 
 const replayByteCount = (control: TerminalControl) => typeof control.replay_bytes === 'number' ? control.replay_bytes : null
 
-// An escape sequence starting at `lastIndex`: CSI, OSC or DCS/APC/PM/SOS strings, or a two-byte ESC.
-const SEQUENCE_AT = /(?:\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^X][^\x1b]*\x1b\\|\x1b[\x20-\x7e])/y
+// An escape sequence starting at `lastIndex`: CSI, OSC or DCS/APC/PM/SOS strings, nF (ESC + intermediates + final), or two-byte ESC.
+const SEQUENCE_AT = /(?:\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^X][^\x1b]*\x1b\\|\x1b(?:[\x20-\x2f]+[\x30-\x7e]|[\x30-\x7e]))/y
 
 function matchesExactlyTo(data: string, start: number, end: number): boolean {
   SEQUENCE_AT.lastIndex = start
@@ -126,12 +126,16 @@ export interface TerminalLink {
   /** xterm.js's binary output (X10 mouse reports past column 95): one byte per character. */
   writeBinary(data: string): void
   resize(columns: number, rows: number): void
+  /** If waiting on reconnect backoff, reset delay and attempt immediately (e.g. app foregrounded). */
+  reconnectNow(): void
   close(): void
 }
 
 interface TerminalLinkOptions {
   /** The terminal WebSocket URL; the current size is set on every attempt. */
   url: string
+  /** Optional WebSocket subprotocols (e.g. `agentsdock-terminal-v1` + `agentsdock-token.<b64url>`). */
+  protocols?: string[]
   standalone: boolean
   columns: number
   rows: number
@@ -143,7 +147,7 @@ interface TerminalLinkOptions {
   onResync(replayBytes: number): void
   /** Output in order, decoded across frames; `byteLength` counts the frame's bytes (0 for a text frame). */
   onData(text: string, byteLength: number): void
-  createSocket?(url: string): WebSocket
+  createSocket?(url: string, protocols?: string[]): WebSocket
 }
 
 /**
@@ -152,7 +156,7 @@ interface TerminalLinkOptions {
  * frames of at most 64 KiB once the server said `ready`, keeping what is typed meanwhile in order.
  */
 export function openTerminalConnection(options: TerminalLinkOptions): TerminalLink {
-  const createSocket = options.createSocket ?? (url => new WebSocket(url))
+  const createSocket = options.createSocket ?? ((url, protocols) => (protocols?.length ? new WebSocket(url, protocols) : new WebSocket(url)))
   const encoder = new TextEncoder()
   let columns = options.columns
   let rows = options.rows
@@ -242,7 +246,7 @@ export function openTerminalConnection(options: TerminalLinkOptions): TerminalLi
     unacknowledged = 0
     if (ackTimer) clearTimeout(ackTimer)
     ackTimer = null
-    const current = createSocket(url.toString())
+    const current = createSocket(url.toString(), options.protocols)
     current.binaryType = 'arraybuffer'
     socket = current
     watchdog = setTimeout(() => {
@@ -335,6 +339,13 @@ export function openTerminalConnection(options: TerminalLinkOptions): TerminalLi
       columns = nextColumns
       rows = nextRows
       if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'resize', columns, rows }))
+    },
+    reconnectNow() {
+      if (stopped || socket || retry === null) return
+      clearTimeout(retry)
+      retry = null
+      retryDelay = 500
+      connect()
     },
     close: stop,
   }

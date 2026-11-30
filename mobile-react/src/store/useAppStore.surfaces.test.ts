@@ -216,4 +216,63 @@ assert.equal(await useAppStore.getState().switchServerProfile('other'), true)
 assert.deepEqual(useAppStore.getState().surfaces, [])
 assert.equal(useAppStore.getState().selectedSurfaceId, null)
 
+// Concurrent updateSurface calls merge per-field so an older folder write does not clobber a newer URL edit,
+// and reorderSurfaces preserves concurrent field mutations instead of overwriting them with stale server snapshots.
+client.markValidated()
+const gen = useAppStore.getState().profileGeneration
+useAppStore.setState({
+  connected: true,
+  connecting: false,
+  workspaceAdopting: false,
+  surfaces: [
+    surface({ id: 'browser_race', kind: 'browser', folder: 'Research', url: 'https://initial.example', page_title: 'Initial' }),
+    surface({ id: 'term_race', kind: 'terminal', folder: 'Research' }),
+  ],
+  surfacesRevision: 4,
+  selectedSurfaceId: 'browser_race',
+  error: null,
+})
+let resolveFolderPatch!: (value: Surface) => void
+let resolveReorder!: (value: Surface[]) => void
+client.updateSurface = async (id, patch) => {
+  if ('folder' in patch) return new Promise<Surface>(resolve => { resolveFolderPatch = resolve })
+  return surface({ id, kind: 'browser', folder: 'Research', url: patch.url ?? 'https://initial.example', page_title: 'Navigated', updated_at: '2026-10-05T00:00:00Z' })
+}
+client.reorderSurfaces = async () => new Promise<Surface[]>(resolve => { resolveReorder = resolve })
+const folderUpdate = useAppStore.getState().updateSurface('browser_race', { folder: 'General' }, gen)
+const urlOk = await useAppStore.getState().updateSurface('browser_race', { url: 'https://navigated.example' }, gen)
+assert.equal(urlOk, true)
+resolveFolderPatch(surface({ id: 'browser_race', kind: 'browser', folder: 'General', url: 'https://initial.example', updated_at: '2026-10-04T00:00:00Z' }))
+assert.equal(await folderUpdate, true)
+assert.equal(useAppStore.getState().surfaces.find(item => item.id === 'browser_race')?.folder, 'General')
+assert.equal(useAppStore.getState().surfaces.find(item => item.id === 'browser_race')?.url, 'https://navigated.example')
+
+// Reorder concurrent with an edit keeps the new order AND the concurrent URL edit.
+const reorderInFlight = useAppStore.getState().reorderSurfaces(['term_race', 'browser_race'], gen)
+await useAppStore.getState().updateSurface('browser_race', { url: 'https://after-reorder.example' }, gen)
+resolveReorder([
+  surface({ id: 'term_race', kind: 'terminal', folder: 'Research' }),
+  surface({ id: 'browser_race', kind: 'browser', folder: 'General', url: 'https://stale-before-edit.example' }),
+])
+await reorderInFlight
+assert.deepEqual(useAppStore.getState().surfaces.map(item => item.id), ['term_race', 'browser_race'])
+assert.equal(useAppStore.getState().surfaces.find(item => item.id === 'browser_race')?.url, 'https://after-reorder.example')
+
+// A failed updateSurface resets surfacesRevision to null and returns false.
+client.updateSurface = async () => { throw new Error('server rejected') }
+client.listSurfaces = async () => { throw new Error('offline') }
+assert.equal(await useAppStore.getState().updateSurface('browser_race', { name: 'Bad' }, gen), false)
+assert.equal(useAppStore.getState().surfacesRevision, null)
+useAppStore.setState({ error: null })
+
+// openLinkInBrowser does NOT fall back to the system browser if the user switched profiles mid-flight.
+opened.length = 0
+let rejectCreate!: (error: Error) => void
+client.createSurface = () => new Promise<Surface>((_resolve, reject) => { rejectCreate = reject })
+const openingLink = useAppStore.getState().openLinkInBrowser('https://switched-away.example', null)
+useAppStore.setState({ activeProfileId: 'uninitialized', profileGeneration: gen + 1 })
+rejectCreate(new Error('stale profile'))
+await openingLink
+assert.deepEqual(opened, [])
+
 console.log('useAppStore surfaces ok')
