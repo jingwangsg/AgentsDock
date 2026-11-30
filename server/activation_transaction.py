@@ -1115,11 +1115,6 @@ def _current_config_metadata(path: Path) -> dict[str, Any] | None:
     }
 
 
-def _current_config_digest(path: Path) -> str | None:
-    metadata = _current_config_metadata(path)
-    return None if metadata is None else str(metadata["sha256"])
-
-
 def _config_staging_paths(
     destination: Path,
     transaction_id: str,

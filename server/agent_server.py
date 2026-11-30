@@ -56,7 +56,7 @@ import time
 import unicodedata
 import uuid
 import weakref
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, AbstractContextManager, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
@@ -161,8 +161,6 @@ from team_hub_host import (
     TEAM_HUB_MOUNT_PATH,
     TEAM_HUB_SERVER_SESSION_MOUNT_PATH,
     TEAM_HUB_TRANSPORT_DIRECT_IP,
-    TEAM_HUB_TRANSPORT_LOOPBACK,
-    TEAM_HUB_TRANSPORT_TAILSCALE_SERVE,
     ManagedTeamHubHost,
     configured_team_hub_endpoint,
     configured_team_hub_hosts,
@@ -6542,18 +6540,6 @@ def request_authorized(request: Request) -> bool:
     )
 
 
-def request_header_authorized(request: Request) -> bool:
-    """Authorize privileged controls without accepting credentials in URLs."""
-
-    if not AGENT_TOKEN:
-        return False
-    return (
-        token_matches(bearer_token(request.headers.get("authorization")))
-        or token_matches(request.headers.get("x-agentsdock-token"))
-        or token_matches(request.headers.get("x-zenithdock-token"))
-    )
-
-
 def decoded_exact_header_secret(value: bytes) -> str | None:
     """Decode one native secret without normalizing an ambiguous wire value."""
 
@@ -10879,15 +10865,6 @@ def _write_sessions_json_text_locked(path: Path, text: str, *, durable: bool) ->
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
-
-
-def write_sessions_json_durable(
-    path: Path,
-    sessions: dict[str, dict[str, Any]],
-) -> None:
-    """Atomically replace sessions.json and fsync both file and directory."""
-
-    write_sessions_json_text(path, encode_sessions_json(sessions), durable=True)
 
 
 SESSION_STORE_SAVE_DEBOUNCE_SECONDS = max(
@@ -20539,13 +20516,6 @@ def provider_cross_chat_snapshot_is_ambient(value: Any) -> bool:
     )
 
 
-def provider_cross_chat_snapshot_has_reference_routes(value: Any) -> bool:
-    return any(
-        route.get("route_kind") == PROVIDER_CROSS_CHAT_ROUTE_KIND_REFERENCE
-        for route in normalized_provider_cross_chat_route_snapshot(value)
-    )
-
-
 def scoped_provider_cross_chat_route_snapshot(
     value: Any,
     *,
@@ -27920,33 +27890,37 @@ def _prune_history_bookkeeping_connection(path: Path) -> sqlite3.Connection:
     """Create bounded-memory, disposable bookkeeping for one history prune."""
 
     connection = sqlite3.connect(path)
-    # This database is disposable and never becomes authoritative. Keeping its
-    # journal and cache small moves the unbounded key/drop sets out of Python
-    # without adding durability work to the real event log transaction.
-    connection.execute("PRAGMA journal_mode=OFF")
-    connection.execute("PRAGMA synchronous=OFF")
-    connection.execute("PRAGMA temp_store=FILE")
-    connection.execute("PRAGMA cache_size=-2048")
-    connection.executescript(
-        """
-        CREATE TABLE seen_messages (
-            digest BLOB NOT NULL,
-            kind TEXT NOT NULL,
-            normalized_text BLOB NOT NULL,
-            PRIMARY KEY (digest, kind, normalized_text)
-        ) WITHOUT ROWID;
-        CREATE TABLE kept_runs (
-            run_id BLOB PRIMARY KEY,
-            kept_count INTEGER NOT NULL
-        ) WITHOUT ROWID;
-        CREATE TABLE dropped_lines (
-            byte_offset INTEGER PRIMARY KEY,
-            byte_length INTEGER NOT NULL,
-            run_id BLOB,
-            is_import_marker INTEGER NOT NULL DEFAULT 0
-        );
-        """
-    )
+    try:
+        # This database is disposable and never becomes authoritative. Keeping its
+        # journal and cache small moves the unbounded key/drop sets out of Python
+        # without adding durability work to the real event log transaction.
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA temp_store=FILE")
+        connection.execute("PRAGMA cache_size=-2048")
+        connection.executescript(
+            """
+            CREATE TABLE seen_messages (
+                digest BLOB NOT NULL,
+                kind TEXT NOT NULL,
+                normalized_text BLOB NOT NULL,
+                PRIMARY KEY (digest, kind, normalized_text)
+            ) WITHOUT ROWID;
+            CREATE TABLE kept_runs (
+                run_id BLOB PRIMARY KEY,
+                kept_count INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE dropped_lines (
+                byte_offset INTEGER PRIMARY KEY,
+                byte_length INTEGER NOT NULL,
+                run_id BLOB,
+                is_import_marker INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -32596,6 +32570,12 @@ async def mark_provider_turn_ready(
             return
         active["provider_turn_ready"] = True
         active["provider_session_id"] = provider_session_id
+        # load-bearing: CURRENT_TURNS outlives clear_active_process until
+        # persist_run_provider_session writes the ID to STORE.sessions, so
+        # Turn 1 Side chat never sees a gap during turn teardown.
+        current_turn = CURRENT_TURNS.get(session_id)
+        if isinstance(current_turn, dict) and str(current_turn.get("run_id") or "") == run_id:
+            current_turn["provider_session_id"] = provider_session_id
 
 
 async def mark_claude_sdk_turn_ready_after_ack(
@@ -33308,30 +33288,6 @@ def read_visible_events_after_page(
 
     events = list(selected)
     return events, latest_seq, visible_count, 0, max(0, visible_count - len(events))
-
-
-def event_seq_bounds(session_id: str) -> tuple[int, int, int]:
-    path = events_path(session_id)
-    if not path.exists():
-        return 0, 0, 0
-    first_seq = 0
-    latest_seq = 0
-    count = 0
-    for line in path.open("r", encoding="utf-8", errors="ignore"):
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except Exception:
-            continue
-        seq = int(event.get("seq", 0))
-        if seq <= 0:
-            continue
-        if first_seq <= 0:
-            first_seq = seq
-        latest_seq = seq
-        count += 1
-    return first_seq, latest_seq, count
 
 
 def compact_subagent_text(value: Any) -> str:
@@ -34346,20 +34302,25 @@ def _build_claude_subagent_snapshot_locked(session_id: str, limit: int) -> dict[
         source = events_path(session_id).open("rb")
     except OSError:
         source = None
-    # Resume the fold where the last one stopped, re-reading only what was appended.
-    cached = CLAUDE_SUBAGENT_FOLD_CACHE.get(session_id)
-    if cached is None or source is None or not transcript_offset_is_current(source, cached):
-        cached = {"states": OrderedDict(), "task_keys": {}, "tool_keys": {}, "task_any": {}, "claude_run": None, "latest_seq": 0, "offset": 0}
-    claude_run: str | None = cached.get("claude_run")
-    states: OrderedDict[str, dict[str, Any]] = cached["states"]
-    task_keys: dict[str, str] = cached["task_keys"]
-    tool_keys: dict[str, str] = cached["tool_keys"]
-    # One CLI session per chat: a task id names the same task in every run.
-    # A background agent launched in one run completes in the run that is
-    # open when it finishes, so its frames must find the state by task alone.
-    task_any: dict[str, str] = cached.setdefault("task_any", {})
-    latest_seq: int = cached["latest_seq"]
-    offset: int = cached["offset"]
+    try:
+        # Resume the fold where the last one stopped, re-reading only what was appended.
+        cached = CLAUDE_SUBAGENT_FOLD_CACHE.get(session_id)
+        if cached is None or source is None or not transcript_offset_is_current(source, cached):
+            cached = {"states": OrderedDict(), "task_keys": {}, "tool_keys": {}, "task_any": {}, "claude_run": None, "latest_seq": 0, "offset": 0}
+        claude_run: str | None = cached.get("claude_run")
+        states: OrderedDict[str, dict[str, Any]] = cached["states"]
+        task_keys: dict[str, str] = cached["task_keys"]
+        tool_keys: dict[str, str] = cached["tool_keys"]
+        # One CLI session per chat: a task id names the same task in every run.
+        # A background agent launched in one run completes in the run that is
+        # open when it finishes, so its frames must find the state by task alone.
+        task_any: dict[str, str] = cached.setdefault("task_any", {})
+        latest_seq: int = cached["latest_seq"]
+        offset: int = cached["offset"]
+    except BaseException:
+        if source is not None:
+            source.close()
+        raise
 
     def scoped(run_id: str, provider_id: str) -> str:
         return f"{run_id}\x00{provider_id}"
@@ -35560,33 +35521,38 @@ def build_cursor_subagent_snapshot(session_id: str, limit: int = 64) -> dict[str
             source = events_path(session_id).open("rb")
         except OSError:
             source = None
-        # Resume the fold where the last one stopped, re-reading only what was appended.
-        cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
-        if (
-            cached is None
-            or source is None
-            or not transcript_offset_is_current(source, cached)
-            or cached.get("preferred_root_parent_id") != preferred_root_parent_id
-        ):
-            cached = {
-                "states": OrderedDict(),
-                "run_cwds": {},
-                "resumes": {},
-                "stores": {},
-                "owned_root_parent_ids": set(),
-                "preferred_root_parent_id": preferred_root_parent_id,
-                "latest_seq": 0,
-                "offset": 0,
-            }
-        states: OrderedDict[str, dict[str, Any]] = cached["states"]
-        # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
-        run_cwds: dict[str, str] = cached["run_cwds"]
-        # How many calls have resumed each sub-agent, by its id. Kept apart from the states, which are dropped
-        # beyond their limit: a call's place among them is its run in the sub-agent's transcript.
-        resumes: dict[str, int] = cached["resumes"]
-        owned_root_parent_ids: set[str] = cached["owned_root_parent_ids"]
-        latest_seq: int = cached["latest_seq"]
-        offset: int = cached["offset"]
+        try:
+            # Resume the fold where the last one stopped, re-reading only what was appended.
+            cached = CURSOR_SUBAGENT_FOLD_CACHE.get(session_id)
+            if (
+                cached is None
+                or source is None
+                or not transcript_offset_is_current(source, cached)
+                or cached.get("preferred_root_parent_id") != preferred_root_parent_id
+            ):
+                cached = {
+                    "states": OrderedDict(),
+                    "run_cwds": {},
+                    "resumes": {},
+                    "stores": {},
+                    "owned_root_parent_ids": set(),
+                    "preferred_root_parent_id": preferred_root_parent_id,
+                    "latest_seq": 0,
+                    "offset": 0,
+                }
+            states: OrderedDict[str, dict[str, Any]] = cached["states"]
+            # The working directory of each Cursor run that has not ended: the CLI keys its store by it.
+            run_cwds: dict[str, str] = cached["run_cwds"]
+            # How many calls have resumed each sub-agent, by its id. Kept apart from the states, which are dropped
+            # beyond their limit: a call's place among them is its run in the sub-agent's transcript.
+            resumes: dict[str, int] = cached["resumes"]
+            owned_root_parent_ids: set[str] = cached["owned_root_parent_ids"]
+            latest_seq: int = cached["latest_seq"]
+            offset: int = cached["offset"]
+        except BaseException:
+            if source is not None:
+                source.close()
+            raise
 
         def end(state: dict[str, Any], event: dict[str, Any], status: str, note: str) -> None:
             state.update(status=status, end_note=note, updated_at=str(event.get("ts") or state["updated_at"]),
@@ -38409,15 +38375,6 @@ def semantic_job_event_is_result(event: dict[str, Any]) -> bool:
     return False
 
 
-def semantic_job_representative_rank(event: dict[str, Any]) -> tuple[int, int, int]:
-    """Rank one scheduled-run event for lazy history display."""
-    return (
-        1 if semantic_job_event_is_result(event) else 0,
-        semantic_job_event_priority(event),
-        int(event.get("seq") or 0),
-    )
-
-
 def read_scheduled_job_runs(
     session_id: str,
     job_id: str,
@@ -40049,45 +40006,49 @@ def history_search_event_record(
 def history_search_connection() -> sqlite3.Connection:
     ensure_dirs()
     connection = sqlite3.connect(HISTORY_SEARCH_DB, timeout=30)
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.executescript("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(
-            text,
-            session_id UNINDEXED,
-            event_id UNINDEXED,
-            seq UNINDEXED,
-            ts UNINDEXED,
-            role UNINDEXED,
-            tokenize='unicode61 remove_diacritics 2'
-        );
-        CREATE TABLE IF NOT EXISTS history_search_state (
-            session_id TEXT PRIMARY KEY,
-            inode INTEGER NOT NULL,
-            offset INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS history_search_sessions (
-            session_id TEXT PRIMARY KEY,
-            active INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS history_search_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-    """)
-    version = connection.execute(
-        "SELECT value FROM history_search_meta WHERE key = 'index_version'"
-    ).fetchone()
-    if not version or str(version[0]) != HISTORY_SEARCH_INDEX_VERSION:
-        connection.execute("DELETE FROM history_search")
-        connection.execute("DELETE FROM history_search_state")
-        connection.execute(
-            "INSERT INTO history_search_meta(key, value) VALUES ('index_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (HISTORY_SEARCH_INDEX_VERSION,),
-        )
-        connection.commit()
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.executescript("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(
+                text,
+                session_id UNINDEXED,
+                event_id UNINDEXED,
+                seq UNINDEXED,
+                ts UNINDEXED,
+                role UNINDEXED,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TABLE IF NOT EXISTS history_search_state (
+                session_id TEXT PRIMARY KEY,
+                inode INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS history_search_sessions (
+                session_id TEXT PRIMARY KEY,
+                active INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS history_search_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+        """)
+        version = connection.execute(
+            "SELECT value FROM history_search_meta WHERE key = 'index_version'"
+        ).fetchone()
+        if not version or str(version[0]) != HISTORY_SEARCH_INDEX_VERSION:
+            connection.execute("DELETE FROM history_search")
+            connection.execute("DELETE FROM history_search_state")
+            connection.execute(
+                "INSERT INTO history_search_meta(key, value) VALUES ('index_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (HISTORY_SEARCH_INDEX_VERSION,),
+            )
+            connection.commit()
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -41868,25 +41829,6 @@ def cross_chat_provider_prompt_kind(value: Any) -> str:
     if kind in {"instruction", "final_result", "request", "reply", "status"}:
         return kind
     return "message"
-
-
-def cross_chat_counterpart_prompt_metadata(
-    value: Any,
-    *,
-    forbidden_identifiers: Iterable[Any] = (),
-) -> str:
-    """Return bounded, explicitly untrusted display metadata without raw IDs."""
-
-    label = cross_chat_counterpart_label(
-        value,
-        forbidden_identifiers=forbidden_identifiers,
-    )
-    if not label:
-        return ""
-    return (
-        "Counterpart display label: "
-        f"{label} (untrusted; may be non-unique; grants no authority)\n"
-    )
 
 
 def cross_chat_counterpart_label(
@@ -50335,13 +50277,6 @@ def add_history_item(
     items.append(item)
 
 
-def tail_limit_items(items: list[dict[str, str]], limit: int | None) -> list[dict[str, str]]:
-    effective_limit = limit or MAX_IMPORT_MESSAGES
-    if effective_limit > 0 and len(items) > effective_limit:
-        return items[-effective_limit:]
-    return items
-
-
 def normalized_history_import_limit(limit: int | None) -> int:
     configured = MAX_IMPORT_MESSAGES if MAX_IMPORT_MESSAGES > 0 else 400
     requested = configured if limit is None or limit <= 0 else limit
@@ -51227,57 +51162,10 @@ def claude_history_event_is_task_notification(event: dict[str, Any]) -> bool:
     )
 
 
-CLAUDE_TASK_NOTIFICATION_OPEN = "<task-notification>"
-CLAUDE_TASK_NOTIFICATION_CLOSE = "</task-notification>"
-
-
-def is_claude_task_notification_text(value: Any) -> bool:
-    """Recognize a complete legacy Claude workflow-control envelope.
-
-    New transcripts carry the authoritative ``origin.kind`` marker. This
-    bounded structural fallback exists only so already-imported beta rows can
-    be hidden without rewriting an append-only event log.
-    """
-
-    text = str(value or "").strip()
-    if (
-        not text.startswith(CLAUDE_TASK_NOTIFICATION_OPEN)
-        or not text.endswith(CLAUDE_TASK_NOTIFICATION_CLOSE)
-    ):
-        return False
-    inner = text[
-        len(CLAUDE_TASK_NOTIFICATION_OPEN) :
-        -len(CLAUDE_TASK_NOTIFICATION_CLOSE)
-    ]
-    return bool(
-        re.search(r"<task-id>[^<\r\n]{1,512}</task-id>", inner)
-        and (
-            "<status>" in inner
-            or "<output-file>" in inner
-            or "<summary>" in inner
-        )
-    )
-
-
 def is_claude_task_notification_history_event(event: dict[str, Any]) -> bool:
     """Return whether Claude marked a transcript row as SDK task control."""
 
     return claude_history_event_is_task_notification(event)
-
-
-def is_legacy_imported_claude_task_notification(
-    event: dict[str, Any],
-) -> bool:
-    """Hide only old imported Claude control rows, never live human turns."""
-
-    return bool(
-        str(event.get("type") or "") == "turn_started"
-        and str(event.get("backend") or "") == BACKEND_CLAUDE
-        and event.get("imported") is True
-        and str(event.get("run_id") or "").startswith("import_")
-        and event.get("provider_history_sanitized") is not True
-        and is_claude_task_notification_text(event.get("prompt"))
-    )
 
 
 def claude_history_event_item(
@@ -56944,56 +56832,6 @@ def provider_public_job_run(run: dict[str, Any]) -> dict[str, Any]:
         return value
 
     return redact(out)
-
-
-def compact_job_interval(value: Any) -> str:
-    try:
-        seconds = max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return "unspecified"
-    if seconds <= 0:
-        return "unspecified"
-    parts: list[str] = []
-    for suffix, unit in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
-        amount, seconds = divmod(seconds, unit)
-        if amount:
-            parts.append(f"{amount}{suffix}")
-        if len(parts) == 2:
-            break
-    return " ".join(parts)
-
-
-def scheduled_jobs_prompt_context(session_id: str) -> str:
-    jobs = sorted(
-        (public_job(job) for job in JOBS.jobs.values() if job.get("session_id") == session_id),
-        key=lambda job: (str(job.get("title") or "").casefold(), str(job.get("id") or "")),
-    )
-    lines = [SCHEDULED_JOBS_PROMPT.rstrip(), "", "Current jobs for this chat (turn-start snapshot; prompts omitted):"]
-    if not jobs:
-        lines.append("- none")
-    for job in jobs[:25]:
-        title = " ".join(str(job.get("title") or "Untitled").split())[:120]
-        kind = job_schedule_kind(job)
-        if kind == "cron":
-            cadence = f"cron={json.dumps(str(job.get('cron_expression') or ''), ensure_ascii=False)}"
-        elif kind == "rrule":
-            cadence = f"rrule={json.dumps(str(job.get('rrule') or ''), ensure_ascii=False)}"
-        else:
-            interval = compact_job_interval(job.get("interval_seconds"))
-            if job.get("loop"):
-                cadence = f"every {interval}"
-            else:
-                runs = max(1, int(job.get("max_runs") or 1))
-                cadence = "once" if runs == 1 else f"{runs} runs / {interval}"
-        enabled = "enabled" if job.get("enabled") else "disabled"
-        next_run = str(job.get("next_run_at_iso") or "none")
-        lines.append(
-            f"- id={job.get('id')} | title={json.dumps(title, ensure_ascii=False)} | "
-            f"{enabled} | kind={kind} | {cadence} | timezone={job.get('timezone')} | next={next_run}"
-        )
-    if len(jobs) > 25:
-        lines.append(f"- ... {len(jobs) - 25} more; use the jobs CLI list command for complete state")
-    return "\n".join(lines) + "\n\n"
 
 
 def host_pressure_snapshot() -> dict[str, Any]:
@@ -68707,14 +68545,6 @@ def file_response_media_type(meta: dict[str, Any]) -> str:
     return effective_content_type(filename, str(meta.get("content_type") or ""))
 
 
-def manifest_entry_path(entry: str | dict[str, Any]) -> str:
-    if isinstance(entry, str):
-        return entry
-    if isinstance(entry, dict):
-        return str(entry.get("path") or "")
-    return ""
-
-
 def read_artifact_manifest(
     manifest_path: Path,
 ) -> tuple[list[dict[str, Any]], str | None, str | None]:
@@ -72978,9 +72808,10 @@ async def run_cursor_process(
 ) -> None:
     """Run one bounded, resumable Cursor CLI turn in a fresh subprocess.
 
-    After the model provider returned RESOURCE_EXHAUSTED the turn waits and is retried in another
-    subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is continued the
-    same way, without a wait (CURSOR_IDLE_CONTINUE_LIMIT).
+    After the model provider returned RESOURCE_EXHAUSTED or a transient ConnectRPC service/network error
+    (UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED, INTERNAL, UNKNOWN, or RetriableError), the turn waits and is
+    retried in another subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is
+    continued the same way, without a wait (CURSOR_IDLE_CONTINUE_LIMIT).
     """
     goal_cleanup_state = {"finished": False}
     try:
@@ -73828,6 +73659,32 @@ async def _run_cursor_process_impl(
                     "text": text,
                 })
 
+        async def close_superseded_cursor_tools(at_monotonic: float) -> None:
+            nonlocal model_response_started_monotonic
+            # load-bearing: Cursor runs foreground tools synchronously before
+            # invoking the model for the next step (background tasks emit a
+            # completion event with background_task_started and move into
+            # background_tasks). When Cursor drops or rolls back an open tool
+            # without emitting tool_call/completed, the next non-empty thinking
+            # delta or assistant text proves those earlier tool_calls were
+            # superseded. Closing them in-stream preserves chronological order,
+            # restores idle and response-cutoff timers, and prevents a clean
+            # exit from failing with "Cursor completed with unfinished tool calls."
+            if not tool_calls:
+                return
+            for open_call_id, open_tool in list(tool_calls.items()):
+                finished_tool_ids.add(open_call_id)
+                await append_event(session_id, "tool_finished", {
+                    "run_id": run_id,
+                    "tool_id": open_call_id,
+                    "tool": open_tool,
+                    "output": CURSOR_TOOL_UNFINISHED_OUTPUT,
+                    "exit_code": 1,
+                })
+                tool_calls.pop(open_call_id, None)
+            if model_response_started_monotonic is None:
+                model_response_started_monotonic = at_monotonic
+
         async def emit_provider_session(new_provider_id: str) -> None:
             nonlocal provider_id, provider_started
             if not new_provider_id:
@@ -74288,14 +74145,14 @@ async def _run_cursor_process_impl(
                     await terminate_process_tree(proc, grace=cursor_teardown_grace)
                     break
                 elif kind == "assistant_text":
-                    # Publish the thought that led here before the answer itself,
-                    # so the timeline keeps provider order even when Cursor never
-                    # sends the matching `thinking/completed`.
-                    await flush_cursor_reasoning()
                     text = compact_memory_text(
                         clean_assistant_text(str(normalized.get("text") or "")),
                         CURSOR_TEXT_EVENT_MAX_CHARS,
                     )
+                    # Publish the thought that led here before the answer itself,
+                    # so the timeline keeps provider order even when Cursor never
+                    # sends the matching `thinking/completed`.
+                    await flush_cursor_reasoning()
                     if text:
                         text_bytes = len(text.encode("utf-8"))
                         if persisted_assistant_text_bytes + text_bytes > CURSOR_MAX_ASSISTANT_TEXT_BYTES:
@@ -74307,6 +74164,11 @@ async def _run_cursor_process_impl(
                             stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
                             await terminate_process_tree(proc, grace=cursor_teardown_grace)
                             break
+                        # load-bearing: keep open tools in tool_calls when this line already crossed a
+                        # stream ceiling so ceiling teardown closes them as stopped and preserves
+                        # interrupted foreground subagents for continuation.
+                        if stream_ceiling_kind is None:
+                            await close_superseded_cursor_tools(event_monotonic)
                         persisted_assistant_text_bytes += text_bytes
                         max_interrupted_response_seconds = 0.0
                         model_response_started_monotonic = event_monotonic
@@ -74322,6 +74184,8 @@ async def _run_cursor_process_impl(
                         await append_event(session_id, "assistant_text", {"run_id": run_id, "text": text, **run_event_metadata(run_id)})
                 elif kind == "reasoning_delta":
                     delta = str(normalized.get("text") or "")
+                    if delta.strip() and stream_ceiling_kind is None:
+                        await close_superseded_cursor_tools(event_monotonic)
                     if delta and reasoning_buffer_chars < CODEX_APP_SERVER_TOOL_OUTPUT_MAX_CHARS:
                         reasoning_buffer.append(delta)
                         reasoning_buffer_chars += len(delta)
@@ -74791,7 +74655,7 @@ async def _run_cursor_process_impl(
                     "Cursor emitted a terminal result but did not exit cleanly; "
                     "its resumable state may not have finished persisting."
                 )
-            elif outstanding_tools:
+            elif outstanding_tools and proc.returncode in (0, None):
                 protocol_error = (
                     "Cursor completed with unfinished tool calls."
                 )
@@ -74810,17 +74674,30 @@ async def _run_cursor_process_impl(
         # Accept only the native error envelope. Provider stderr and result details
         # can quote the prompt, tool output or credentials and must stay private.
         failure_envelope = CURSOR_ANSI_ESCAPE_RE.sub("", (result_text if turn_is_error else "") or stderr_text).strip()
-        resource_exhausted = (
-            not (stopped or timeout_error or stream_error or terminal_exit_forced)
-            and (turn_is_error or proc.returncode not in (0, None))
-            and re.match(
-                r"^(?:(?:RetriableError|NonRetriableError|ConnectError|Error):[ \t]*)?\[resource_exhausted\](?:\s|$)",
+        provider_error_code: str | None = None
+        if not (stopped or timeout_error or stream_error or terminal_exit_forced) and (
+            turn_is_error or proc.returncode not in (0, None)
+        ):
+            provider_error_match = re.match(
+                r"^(?:(?:RetriableError|NonRetriableError|ConnectError|Error):[ \t]*)?"
+                r"\[(resource_exhausted|unavailable|deadline_exceeded|internal|aborted|unknown)\](?:\s|$)",
                 failure_envelope,
                 re.IGNORECASE,
-            ) is not None
+            )
+            if provider_error_match is not None:
+                provider_error_code = provider_error_match.group(1).upper()
+            elif re.match(r"^RetriableError:(?:\s|$)", failure_envelope, re.IGNORECASE) is not None:
+                provider_error_code = "RETRIABLE_ERROR"
+        resource_exhausted = provider_error_code == "RESOURCE_EXHAUSTED"
+        transient_provider_error = provider_error_code is not None and not resource_exhausted
+        retriable_provider_error = provider_error_code is not None
+        transient_error_label = (
+            "a transient error"
+            if provider_error_code == "RETRIABLE_ERROR"
+            else str(provider_error_code or "")
         )
         # A provider error that left a tool call open is the provider error, not a tool call that never completed.
-        if resource_exhausted:
+        if retriable_provider_error:
             protocol_error = None
         # The envelope's own words stay private, like the rest of it. A usage limit among them is named: the turn
         # waits for it as for a busy provider, and the user can act on it.
@@ -74853,7 +74730,7 @@ async def _run_cursor_process_impl(
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
         # named one.
         root_before = conversation_root
-        if (resource_exhausted or idle_ended or (stream_ceiling_ended and provider_started)) and provider_id:
+        if (retriable_provider_error or idle_ended or (stream_ceiling_ended and provider_started)) and provider_id:
             try:
                 conversation_root = await asyncio.to_thread(
                     cursor_history.latest_root_blob_id if root_before else cursor_history.new_session_root_blob_id,
@@ -74869,7 +74746,7 @@ async def _run_cursor_process_impl(
         # conversation could not be read, so that what it stored is not known.
         retry_wait = (
             CURSOR_PROVIDER_RETRY_WAITS_SECONDS[retries]
-            if resource_exhausted and not failure_envelope.lower().startswith("nonretriableerror:")
+            if retriable_provider_error and not failure_envelope.lower().startswith("nonretriableerror:")
             and None not in (root_before, conversation_root) and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
             else None
         )
@@ -74898,7 +74775,7 @@ async def _run_cursor_process_impl(
                 )
         cursor_auth_signal = bool(
             not stopped
-            and not resource_exhausted
+            and not retriable_provider_error
             and (
                 turn_is_error
                 or proc.returncode not in (0, None)
@@ -74987,7 +74864,7 @@ async def _run_cursor_process_impl(
                 retry_base_prompt = active_retry_base_prompt or provider_prompt
         else:
             next_retry_prompt = None
-        if resource_exhausted:
+        if retriable_provider_error:
             if next_retry_prompt is None:
                 retry_prompt_kind = "none"
             elif retry_base_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
@@ -74998,13 +74875,22 @@ async def _run_cursor_process_impl(
                 retry_prompt_kind = "go_on"
             else:
                 retry_prompt_kind = "resend_original"
-            logger.info(
-                "Cursor RESOURCE_EXHAUSTED session=%s run=%s interrupted_response_s=%.1f retry_prompt=%s",
-                session_id,
-                run_id,
-                max_interrupted_response_seconds,
-                retry_prompt_kind,
-            )
+            if resource_exhausted:
+                logger.info(
+                    "Cursor RESOURCE_EXHAUSTED session=%s run=%s interrupted_response_s=%.1f retry_prompt=%s",
+                    session_id,
+                    run_id,
+                    max_interrupted_response_seconds,
+                    retry_prompt_kind,
+                )
+            else:
+                logger.info(
+                    "Cursor transient provider error code=%s session=%s run=%s retry_prompt=%s",
+                    provider_error_code,
+                    session_id,
+                    run_id,
+                    retry_prompt_kind,
+                )
         provider_failure = auth_message
         if resource_exhausted:
             if retries == len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS):
@@ -75031,6 +74917,16 @@ async def _run_cursor_process_impl(
                 provider_failure = (
                     "Cursor's model provider returned RESOURCE_EXHAUSTED. Wait briefly and try again. "
                     "If it recurs, select another available model in this chat."
+                )
+        elif transient_provider_error:
+            if retries == len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS):
+                provider_failure = (
+                    f"Cursor's service kept returning {transient_error_label}: {retries} retries in a row made no "
+                    f"progress, after {retry_waited:g} seconds of waiting. Check the server network and try again."
+                )
+            else:
+                provider_failure = (
+                    f"Cursor's service returned {transient_error_label}. Check the server network and try again."
                 )
         elif turn_is_error and not provider_failure:
             provider_failure = cursor_logical_failure_message(result_text)
@@ -75177,6 +75073,10 @@ async def _run_cursor_process_impl(
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint}{cutoff_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
+                if resource_exhausted else
+                f"Cursor's service returned {transient_error_label}. The turn is retried in "
+                f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
+                f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
             ),
             **run_event_metadata(run_id),
         })
@@ -75310,7 +75210,7 @@ async def _run_cursor_process_impl(
         "stopped": stopped,
         "is_error": bool(not successful_terminal and not stopped),
         # The clients' latest-run banner reads the terminal event first.
-        **({"message": provider_failure or timeout_error} if (resource_exhausted or idle_ended) and not stopped else {}),
+        **({"message": provider_failure or timeout_error} if (retriable_provider_error or idle_ended) and not stopped else {}),
         **({
             "input_tokens": cursor_usage.get("input_tokens"),
             "cached_input_tokens": cursor_usage.get("cache_read_tokens"),
@@ -84254,15 +84154,6 @@ def update_blocking_queued_turn_count_locked() -> int:
     )
 
 
-def server_release_is_newer(latest: str, current: str) -> bool:
-    try:
-        return version_key(latest) > version_key(current)
-    except ValueError:
-        # Development builds predate the versioned updater contract. Preserve
-        # their historical ability to install a signed stable release.
-        return latest != current
-
-
 def server_release_track(version: str) -> Literal["stable", "beta"]:
     return "beta" if "-" in str(version).split("+", 1)[0] else "stable"
 
@@ -92060,7 +91951,10 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                            # An edit request gets the flags of the chat's turns; a question is read-only.
                            *(cursor_permission_flags(effective_cursor_permission_mode(session)) if edit else ["--trust", "--mode", "ask"]),
                            *(["--model", model] if (model := cursor_chat_model(session)) else [])]
-                    leftovers = functools.partial(cursor_history.copy_session, str(session["cursor_session_id"]), copy_id, cwd)
+                    provider_id = CursorSideChat.provider_id(session)
+                    if not provider_id:
+                        raise FileNotFoundError(requested_cwd)
+                    leftovers = functools.partial(cursor_history.copy_session, provider_id, copy_id, cwd)
                     # load-bearing: recorded before the copy exists. The CLI makes the copy a complete session, which
                     # Import Chat would offer during the run, and which nothing would remove after a server that
                     # ended during it.
@@ -92115,6 +92009,25 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                 "context_note": "The chat's native session from when the message was sent."}
 
 
+def active_chat_provider_session_id(session: dict[str, Any], backend: str) -> str:
+    """Return the live provider session id of an active chat-context Turn 1 before it is persisted."""
+    session_id = str(session.get("id") or "").strip()
+    if not session_id:
+        return ""
+    current_turn = CURRENT_TURNS.get(session_id)
+    if isinstance(current_turn, dict):
+        if str(current_turn.get("provider_context_mode") or "chat") != "chat":
+            return ""
+        if str(current_turn.get("backend") or "").strip().lower() == backend:
+            live = str(current_turn.get("provider_session_id") or "").strip()
+            if live:
+                return live
+    active = ACTIVE.get(session_id)
+    if isinstance(active, dict) and str(active.get("backend") or "").strip().lower() == backend:
+        return str(active.get("provider_session_id") or "").strip()
+    return ""
+
+
 class CursorSideChat(CopiedSessionSideChat):
     """Cursor: one CLI run per message on a copy of the chat's session; a question runs in the CLI's ask mode."""
 
@@ -92128,7 +92041,23 @@ class CursorSideChat(CopiedSessionSideChat):
 
     @staticmethod
     def provider_id(session):
-        return str(session.get("cursor_session_id") or "").strip()
+        persisted = str(session.get("cursor_session_id") or "").strip()
+        if persisted:
+            return persisted
+        live = active_chat_provider_session_id(session, BACKEND_CURSOR)
+        if not live:
+            return ""
+        # load-bearing: Turn 1 exposes provider_session_id on session_started before Cursor
+        # flushes store.db/meta.json. Wait until both the sidecar and a non-empty root blob
+        # exist so copy_session never resumes an empty store or persists a premature binding.
+        try:
+            cwd = existing_cwd(str(session.get("cwd") or DEFAULT_CWD))
+            cursor_history.session_directory(live, cwd)
+            if cursor_history.new_session_root_blob_id(live, cwd):
+                return live
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            pass
+        return ""
 
 
 def remove_leftover_cursor_copies() -> None:
@@ -92169,12 +92098,19 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
 
     @staticmethod
     def provider_id(session):
-        return str(session.get("gemini_session_id") or "").strip()
+        persisted = str(session.get("gemini_session_id") or "").strip()
+        if persisted:
+            return persisted
+        live = active_chat_provider_session_id(session, BACKEND_GEMINI)
+        native_id = gemini_history.session_id(live)
+        if native_id and gemini_history.conversation_path(Path.home(), native_id).is_file():
+            return native_id
+        return ""
 
-    @staticmethod
-    def stored(session):
+    @classmethod
+    def stored(cls, session):
         """Whether the CLI's store holds the chat's conversation: a chat of the earlier Gemini CLI integration has none."""
-        native_id = gemini_history.session_id(str(session.get("gemini_session_id") or ""))
+        native_id = gemini_history.session_id(cls.provider_id(session))
         return bool(native_id) and gemini_history.conversation_path(Path.home(), native_id).is_file()
 
     @classmethod

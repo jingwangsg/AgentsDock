@@ -1,5 +1,5 @@
 // Localized display strings use semantic catalog keys.
-import { t, getLocale } from '@shared/i18n'
+import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
 import { AlertTriangle, CheckCircle2, CircleHelp, RefreshCw, XCircle } from 'lucide-react'
 import { CodexWriterRelease, isActiveWriterError } from './CodexWriterRelease'
@@ -261,7 +261,8 @@ function latestChatRunError(events: Event[] | undefined, backend: Backend): stri
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]
     if (event.run_id !== latestRunId || (event.backend && event.backend !== backend) || !isTimelineError(event)) continue
-    return compactError(event)
+    const text = compactError(event)
+    if (text) return text
   }
   return ''
 }

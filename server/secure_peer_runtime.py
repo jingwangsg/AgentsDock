@@ -5490,41 +5490,6 @@ class SecurePeerRuntime:
                 self._team_cache_entry_locks.pop(target, None)
                 self._prune_empty_team_cache_directories_locked()
 
-    def _pin_team_cache_entry_locked(
-        self,
-        target: Path,
-        sidecar: Path,
-        attachment: Mapping[str, Any],
-    ) -> AttachmentFileLease:
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        descriptor = -1
-        try:
-            descriptor = os.open(target, flags)
-            info = os.fstat(descriptor)
-            metadata = self._team_cache_read_sidecar(sidecar)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_size != int(attachment["byte_size"])
-                or metadata is None
-                or metadata.get("inode") != info.st_ino
-                or metadata.get("mtime_ns") != info.st_mtime_ns
-                or metadata.get("sha256") != attachment["sha256"]
-            ):
-                raise OSError("Team attachment cache inode changed")
-        except (OSError, ValueError) as exc:
-            if descriptor >= 0:
-                with suppress(OSError):
-                    os.close(descriptor)
-            raise SecurePeerError(
-                "cache_unavailable", "Team attachment cache is unavailable", 503
-            ) from exc
-        self._team_cache_pins[target] = self._team_cache_pins.get(target, 0) + 1
-        return self._team_cache_lease_for_pinned_descriptor_locked(
-            target, descriptor
-        )
-
     def _team_cache_lease_for_pinned_descriptor_locked(
         self, target: Path, descriptor: int
     ) -> AttachmentFileLease:

@@ -1,5 +1,45 @@
 # Public development log
 
+## 2026-11-30 — Keep replyless live traces open, close abandoned Cursor tools & local Desktop 169 package
+
+- **Live run activity disclosure (`062d23b1`, `electron/`):**
+  - Updated `TraceDisclosure` in `electron/src/renderer/src/components/TimelineRows.tsx` so a live turn that ends or is interrupted without a final assistant response (`hasFinalResponse === false`) keeps its expanded activity trace open instead of collapsing immediately; normal completed turns with a final response still auto-collapse into the summary row, and historical turns still mount collapsed.
+- **Cursor abandoned tool calls & terminal error deduplication (`2814a735`, `server/`, `electron/`):**
+  - Server (`server/agent_server.py`): added `close_superseded_cursor_tools` in `_run_cursor_process_impl` to close still-open foreground `tool_calls` in-stream (`exit_code: 1`, `CURSOR_TOOL_UNFINISHED_OUTPUT`) and restore `model_response_started_monotonic` when a subsequent non-empty `reasoning_delta` or `assistant_text` arrives on a non-ceiling line. Prevents discarded Cursor tool calls from leaving stale open tools that silence idle/cutoff timers, emit a trailing `Worked for 0s` activity block, and fail clean exits as `Cursor completed with unfinished tool calls.`, while preserving genuine premature-exit protocol errors and stream-ceiling teardown (`CURSOR_TOOL_STOPPED_OUTPUT` and interrupted sub-agent tracking).
+  - Desktop (`electron/src/renderer/src/lib/timeline.ts`, `electron/src/renderer/src/components/RuntimeHealth.tsx`): updated `TimelineProjector` to still stamp `finishedAt`/`terminalSeq` on a failed `turn_finished` while suppressing a redundant red `Turn Finished` card when the same `run_id` already emitted an error and `turn_finished` adds no new detail; updated `latestChatRunError` so an empty `turn_finished { is_error: true }` no longer masks the preceding error message in `RuntimeHealthNotice`.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `tests.test_run_cursor` + `tests.test_subagent_snapshot` (`180/180` passed, including regressions for abandoned tools superseded by thinking/assistant output, reconnect replay, restored idle auto-continue, and stream-ceiling open-tool teardown).
+  - Scripts (`scripts/`): `scripts/tests/verify_electron_compile_output.test.mjs` and `scripts/tests/project_license.test.mjs` (`13/13` passed).
+  - Desktop (`electron/`): `tsc --noEmit` (0 errors); Vitest (`timeline.test.ts`, `RuntimeHealth.test.tsx`, `TimelineRows*.test.tsx`, `timeline-minimap.test.ts`, `455/455` passed); `electron-vite build` + `verify_electron_compile_output.mjs`; isolated offscreen built Electron + isolated `agent_server.py` E2E runs verified both live-trace stop/steer/collapse transitions (6/6 checks) and Cursor abandoned-tool clean completion plus genuine premature-result single-card error and `RuntimeHealthNotice` rendering; built and verified `AgentsDock-0.2.0-169-mac-arm64.pkg` (`pkgutil --expand-full`, `codesign --verify --deep --strict`, `CFBundleVersion=169`).
+- **Untested boundaries:** Interactive manual launch of the packaged macOS Desktop build 169 `.pkg` against a live server; live long-running Cursor CLI reproduction on a remote host (E2E used an isolated local CLI harness); server runtime deployment (requires restarting/updating the server separately when desired).
+- Availability: local Desktop `.pkg` (build 169) built; source pushed to `origin/main` (not a public GitHub Release).
+
+## 2026-11-30 — Codebase cleanup merge & local Desktop 168 package
+
+- **Codebase audit cleanup (`4ed400f6` / `3873b7e4`):**
+  - Merged `chore/codebase-smell-cleanup` into `main` across `server/`, `electron/`, `mobile-react/`, and `scripts/` (90 files, net `-620` lines): removed verified dead code and orphan exports, fixed resource/timer/listener leaks and packaging manifest drift, while preserving all public API/IPC/schema contracts.
+- **Verification:**
+  - Server (`server/`): `bash -n deploy.sh`, `py_compile` across modified modules, and 81/81 targeted unittest cases (`test_npm_release_package`, `test_release_file_manifest_isolated`, `test_agentsdock_emergency`, `test_cursor_process_guard`, `test_side_chat_carriers`, `test_subagent_snapshot`, and `test_run_cursor` transient-error cases).
+  - Scripts (`scripts/`): `bash -n scripts/build_electron_mas.sh` and `scripts/tests/*.test.mjs` (`125/125` passed).
+  - Desktop (`electron/`): `npm run typecheck` (0 errors); targeted Vitest (`ipc`, `timeline`, `TeamMessagesBoard`, `app-store`, `601/601` passed); `electron-vite build` + `verify_electron_compile_output.mjs`; built and verified `AgentsDock-0.2.0-168-mac-arm64.pkg` (`pkgutil --expand-full`, `codesign --verify --deep --strict`, `CFBundleVersion=168`).
+  - Mobile (`mobile-react/`): `npm run typecheck` (0 errors); `test:history`, `test:downloads`, `test:analytics`, `test:upload`, `test:server-setup`, and `tests/interaction-reliability.test.mjs` (`41/41` passed).
+- **Untested boundaries:** Interactive launch of the packaged macOS Desktop build 168 `.pkg` window against a live server; server runtime deployment (server-side changes from `91907d4b` and `4ed400f6` require restarting/updating the server separately when desired).
+- Availability: local Desktop `.pkg` (build 168) built and attached to chat; source pushed to `origin/main` (not a public GitHub Release).
+
+## 2026-11-30 — Cursor transient service error retry, non-zero exit open-tool handling & active Turn 1 Side chat
+
+- **Cursor transient ConnectRPC error classification and automatic retry (`server/agent_server.py`):**
+  - Extended `run_cursor` error-envelope classification beyond `[resource_exhausted]` to cover transient ConnectRPC service/network codes (`[unavailable]`, `[aborted]`, `[deadline_exceeded]`, `[internal]`, `[unknown]`) and `RetriableError:` (excluding `NonRetriableError:`).
+  - Transient failures now enter the existing `CURSOR_PROVIDER_RETRY_WAITS_SECONDS` backoff/resume loop, preserve and pass interrupted sub-agent lists to the retry process via `format_cursor_interrupted_subagents_note`, and report the allowlisted code in commentary notices, error events, logs, and `turn_finished.message` without ever reflecting raw stderr or prompt text.
+  - Restricted the `"Cursor completed with unfinished tool calls."` protocol error to clean process exits (`proc.returncode in (0, None)`), so a non-zero CLI crash with open tool calls or sub-agents reports the actual failure or retries cleanly instead of mislabeling it as a protocol violation.
+- **Side chat during active Turn 1 (`server/agent_server.py`):**
+  - Stored live `provider_session_id` on `CURRENT_TURNS` in `mark_provider_turn_ready` (preventing a teardown gap before `persist_run_provider_session` writes `sessions.json`) and resolved live chat-context Turn 1 sessions in `CursorSideChat.provider_id`, `CopiedSessionSideChat.ask`, and `AntigravitySideChat.provider_id`/`stored` once the provider's native store holds non-empty conversation state on disk.
+- **Verification:**
+  - Server unit tests: `tests.test_run_cursor` (`144/144`, including 3 new transient-error / open-subagent / non-zero-exit regression cases), `tests.test_side_chat_carriers`, `tests.test_side_questions_isolated`, and `tests.test_side_chat_sync_isolated` (`67/67`, including 3 new active Turn 1 Side chat cases); `py_compile` passed.
+  - Live isolated `agent_server` + real `cursor-agent` end-to-end checks: verified automatic retry recovery after a real `[unavailable]` connection failure without leaking proxy details, and verified `POST /api/sessions/{id}/side-chat` returning HTTP 202 and answering with live Turn 1 context while Turn 1 remained active (`cursor_session_id` unpersisted) plus a follow-up after Turn 1 completed with no 410 drift.
+- **Untested boundaries:** Live Antigravity (`agy`) Turn 1 Side chat (covered by unit tests only); packaged desktop/mobile UI checks (server-only change).
+- Availability: source pushed to `origin/main`.
+
 ## 2026-11-30 — Auto-scroll expanded reasoning traces, default-collapsed mobile tool rows & local Desktop 167 / Android 109 packages
 
 - **Reasoning trace expand auto-scroll on Desktop and Mobile (`electron/`, `mobile-react/`):**

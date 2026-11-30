@@ -468,6 +468,10 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
   // Phones connect to the same hub over Tailscale; the token stays in the main process.
   const [pairingUrl, setPairingUrl] = useState<string | null>(null)
   const [tokenCopied, setTokenCopied] = useState(false)
+  const tokenCopyTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (tokenCopyTimerRef.current !== null) window.clearTimeout(tokenCopyTimerRef.current)
+  }, [])
   const hubHasToken = Boolean(hub?.hasAccessToken)
   useEffect(() => {
     if (!hubHasToken) return
@@ -477,8 +481,12 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
   }, [hubHasToken])
   const copyToken = async () => {
     if (!await window.agentsDock.hub.copyToken()) return
+    if (tokenCopyTimerRef.current !== null) window.clearTimeout(tokenCopyTimerRef.current)
     setTokenCopied(true)
-    window.setTimeout(() => setTokenCopied(false), 2_000)
+    tokenCopyTimerRef.current = window.setTimeout(() => {
+      tokenCopyTimerRef.current = null
+      setTokenCopied(false)
+    }, 2_000)
   }
 
   const [mirrorDraft, setMirrorDraft] = useState<{ hubUrl: string; accessToken: string } | null>(null)

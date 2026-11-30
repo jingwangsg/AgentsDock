@@ -333,7 +333,7 @@ function explicitSemanticEventJobId(event: Event): string {
   return event.job_id?.trim() || event.job?.id?.trim() || ''
 }
 
-function semanticEventJobRunIds(event: Event): string[] {
+export function semanticEventJobRunIds(event: Event): string[] {
   return [...new Set([
     event.run_id,
     event.job_status_run_id,
@@ -342,7 +342,7 @@ function semanticEventJobRunIds(event: Event): string[] {
   ].map(value => value?.trim() || '').filter(Boolean))]
 }
 
-function semanticJobOccurrenceIdentity(event: Event): string {
+export function semanticJobOccurrenceIdentity(event: Event): string {
   const explicit = event.job_occurrence_id?.trim() || ''
   if (explicit) return `id:${explicit.slice(0, 160)}`
   const scheduledAt = event.job_scheduled_run_at ?? event.job?.scheduled_run_at

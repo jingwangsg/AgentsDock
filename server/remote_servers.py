@@ -1859,6 +1859,7 @@ class RemoteServerManager:
         self.forwards: dict[str, SSHForward] = {}
         self.forward_tunnels: dict[str, Tunnel] = {}
         self.jobs: dict[str, DeployJob] = {}
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         # remote_id -> (rejected_token, monotonic deadline); invalidated immediately if the token changes.
         self._auth_mismatch: dict[str, tuple[str, float]] = {}
         http_options: dict[str, Any] = {
@@ -1998,7 +1999,9 @@ class RemoteServerManager:
         for stale in (current, self.bulk_tunnels.pop(server.id, None), self.stream_tunnels.pop(server.id, None),
                       self.surface_tunnels.pop(server.id, None)):
             if stale is not None:
-                asyncio.create_task(stale.stop())
+                task = asyncio.create_task(stale.stop())
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
         on_route = (lambda route, remote_id=server.id: self._keep_ssh_alias(remote_id, route)) if self.ssh_aliases else None
         tunnel = Tunnel(server, self._revive_unless_bootstrapping, on_route=on_route, provider_auth_source=self.provider_auth_source)
         self.tunnels[server.id] = tunnel
@@ -2210,7 +2213,9 @@ class RemoteServerManager:
             self.tunnels[remote_id].server = server
             # So the alias takes the new name from the route that forward resolved.
             if "name" in changes and self.ssh_aliases and (route := self.tunnels[remote_id]._route) is not None:
-                asyncio.create_task(self._keep_ssh_alias(remote_id, route))
+                task = asyncio.create_task(self._keep_ssh_alias(remote_id, route))
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
         return server, job
 
     async def probe_health(self, server: RemoteServer) -> dict[str, Any] | None:

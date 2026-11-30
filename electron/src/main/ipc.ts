@@ -453,9 +453,7 @@ export function registerIpc(
   handleWithEvent('files:upload', (event, sessionId, paths) => service.uploadFiles(event.sender.id, sessionId, paths))
   handle('files:list', (sessionId, offset, limit, contentPrefix) => service.listFiles(sessionId, offset, limit, contentPrefix))
   handle('files:event', (sessionId, fileId) => service.fileEvent(sessionId, fileId))
-  ipcMain.removeHandler('files:read-text')
-  ipcMain.handle('files:read-text', async (event, sessionId, file, requestId) => {
-    requireTrustedSender(event, 'files:read-text')
+  handleWithEvent('files:read-text', async (event, sessionId, file, requestId) => {
     const key = artifactTextReadKey(event, sessionId, requestId)
     artifactTextReads.get(key)?.abort()
     const controller = new AbortController()
@@ -466,9 +464,7 @@ export function registerIpc(
       if (artifactTextReads.get(key) === controller) artifactTextReads.delete(key)
     }
   })
-  ipcMain.removeHandler('files:read-text:cancel')
-  ipcMain.handle('files:read-text:cancel', (event, sessionId, requestId) => {
-    requireTrustedSender(event, 'files:read-text:cancel')
+  handleWithEvent('files:read-text:cancel', (event, sessionId, requestId) => {
     const key = artifactTextReadKey(event, sessionId, requestId)
     const controller = artifactTextReads.get(key)
     if (!controller) return false
@@ -481,9 +477,7 @@ export function registerIpc(
   handle('files:open-linked', (sessionId, target) => service.openLinkedFile(sessionId, target))
   handle('files:open-local-path', (sessionId, target) => service.openLocalPath(sessionId, target))
   handle('files:reveal', (sessionId, file) => service.revealFile(sessionId, file))
-  ipcMain.removeHandler('files:begin-drag')
-  ipcMain.handle('files:begin-drag', (event, sessionId, file) => {
-    requireTrustedSender(event, 'files:begin-drag')
+  handleWithEvent('files:begin-drag', (event, sessionId, file) => {
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) return false
     return service.beginDrag(sessionId, file, window)

@@ -1834,6 +1834,116 @@ sys.exit(7)
         )
         self.assertFalse(events[-1]["is_error"])
 
+    async def test_transient_connect_errors_retry_keep_stderr_private_and_report_code_on_exhaustion(self) -> None:
+        for code, stderr_text, expected_label in (
+            ("unavailable", "Error: [unavailable] getaddrinfo ENOTFOUND secret-host.internal\n", "UNAVAILABLE"),
+            ("aborted", "Error: [aborted] read ECONNRESET secret-reset-detail\n", "ABORTED"),
+            ("deadline_exceeded", "\x1b[31mConnectError: [deadline_exceeded] secret-deadline\x1b[0m\n", "DEADLINE_EXCEEDED"),
+            ("internal", "ConnectError: [internal] secret-internal-trace\n", "INTERNAL"),
+            ("unknown", "Error: [unknown] secret-unknown-detail\n", "UNKNOWN"),
+            ("retriable", "RetriableError: secret-bare-retriable-detail\n", "a transient error"),
+        ):
+            with self.subTest(retry_code=code), patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), self.assertLogs(agent_server.logger, level="INFO") as logs:
+                self.session.pop("cursor_session_id", None)
+                script = self._retried_cli(
+                    {"events": [], "root": "root-1", "exit": 1, "stderr": stderr_text},
+                    {"events": [_result_event("Recovered.")], "root": "root-2"},
+                )
+                events = await self._run_script(script, run_id=f"run-transient-{code}")
+                self.assertFalse(events[-1]["is_error"])
+                self.assertEqual(len(self._cli_starts()), 2)
+                self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+                self.assertEqual(self._notices(events), [
+                    f"Cursor's service returned {expected_label}. The turn is retried in 0 seconds. "
+                    "This is retry 1 of at most 1 in a row without progress."
+                ])
+                self.assertNotIn("secret-", json.dumps(events))
+                self.assertNotIn("secret-", "\n".join(logs.output))
+
+        # Exhausted transient error reports the classified code instead of "stderr was omitted".
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)):
+            self.session.pop("cursor_session_id", None)
+            fail = {"exit": 1, "stderr": "Error: [unavailable] connect ECONNREFUSED secret-proxy:1\n"}
+            events = await self._run_script(self._retried_cli(fail, fail), run_id="run-transient-exhausted")
+            error = next(event for event in events if event["type"] == "error")
+            terminal = events[-1]
+            self.assertTrue(terminal["is_error"])
+            self.assertIn("kept returning UNAVAILABLE: 1 retries in a row made no progress", error["message"])
+            self.assertNotIn("stderr was omitted", error["message"])
+            self.assertEqual(terminal.get("message"), error["message"])
+            self.assertNotIn("secret-proxy", json.dumps(events))
+
+        # NonRetriableError with a transient code is not retried, still keeps stderr private and names the code.
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)):
+            self.session.pop("cursor_session_id", None)
+            non_retriable = {"exit": 1, "stderr": "NonRetriableError: [unavailable] secret-nonretriable\n"}
+            events = await self._run_script(self._retried_cli(non_retriable), run_id="run-transient-nonretriable")
+            error = next(event for event in events if event["type"] == "error")
+            terminal = events[-1]
+            self.assertEqual(len(self._cli_starts()), 1)
+            self.assertEqual(self._notices(events), [])
+            self.assertEqual(error["message"], "Cursor's service returned UNAVAILABLE. Check the server network and try again.")
+            self.assertEqual(terminal.get("message"), error["message"])
+            self.assertNotIn("secret-nonretriable", json.dumps(events))
+
+    async def test_transient_error_with_open_subagents_retries_and_resumes_without_protocol_error(self) -> None:
+        # Exact regression for a host network drop ([unavailable]) while parallel subagents are running:
+        # must NOT fail with "Cursor completed with unfinished tool calls."; instead closes the open tool
+        # rows, retries automatically, and passes the interrupted subagent IDs to the retry start.
+        with patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)):
+            self.session.pop("cursor_session_id", None)
+            self.session.pop("cursor_interrupted_subagents", None)
+            script = self._retried_cli(
+                {
+                    "events": [
+                        *self._task("call-sub-1", "Audit browser"),
+                        *self._task("call-sub-2", "Audit terminal"),
+                    ],
+                    "root": "root-sub-1",
+                    "exit": 1,
+                    "stderr": "Error: [unavailable] connect ECONNREFUSED secret-proxy-host\n",
+                },
+                {"events": [_result_event("Both audits done.")], "root": "root-sub-2"},
+            )
+            self._sub_agent_stores({"agent-sub-1": "call-sub-1", "agent-sub-2": "call-sub-2"})
+            events = await self._run_script(script, run_id="run-subagents-unavailable")
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual([e for e in events if e["type"] == "error"], [])
+        self.assertEqual(len(self._cli_starts()), 2)
+        retry_start = self._cli_starts()[1]
+        self.assertIn("--resume", retry_start["argv"])
+        self.assertIn("agent ID agent-sub-1", retry_start["prompt"])
+        self.assertIn("agent ID agent-sub-2", retry_start["prompt"])
+        self.assertEqual(len(self._notices(events)), 1)
+        self.assertIn("Cursor's service returned UNAVAILABLE.", self._notices(events)[0])
+        self.assertNotIn("secret-proxy-host", json.dumps(events))
+
+    async def test_nonzero_exit_with_open_tool_does_not_report_unfinished_tool_protocol_error(self) -> None:
+        script = _event_script(
+            [
+                _init_event(),
+                {
+                    "type": "tool_call",
+                    "subtype": "started",
+                    "call_id": "open-shell",
+                    "tool_call": {"shellToolCall": {"args": {"command": "sleep 30"}}},
+                    "session_id": "cursor-sess-test",
+                },
+            ],
+            exit_code=1,
+            stderr_text="opaque-private-crash-detail\n",
+        )
+        events = await self._run_script(script, run_id="run-nonzero-open-tool")
+        finished = next(event for event in events if event["type"] == "tool_finished")
+        self.assertEqual(finished["tool_id"], "open-shell")
+        self.assertEqual(finished["exit_code"], 1)
+        error = next(event for event in events if event["type"] == "error")
+        self.assertNotIn("unfinished tool calls", error["message"])
+        self.assertIn("Cursor exited 1.", error["message"])
+        self.assertIn("stderr was omitted", error["message"])
+        self.assertNotIn("opaque-private-crash-detail", json.dumps(events))
+        self.assertTrue(events[-1]["is_error"])
+
     async def test_the_absolute_turn_timeout_bounds_a_turn_whose_every_start_makes_progress(self) -> None:
         agent_server.CURSOR_TURN_TIMEOUT_SECONDS = 100
         # Each start runs a tool before the provider fails, so every wait is the first of the schedule, 30
@@ -2137,6 +2247,100 @@ print({last!r}, flush=True)
             "process_started", "tool_started", "tool_finished", "provider_session", "turn_finished",
         ])
         self.assertEqual((events[2]["exit_code"], events[-1]["is_error"]), (0, False))
+
+    async def test_abandoned_tool_is_closed_before_next_model_step_and_clean_exit_succeeds(self) -> None:
+        abandoned_start = {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "call-abandoned",
+            "tool_call": {"readToolCall": {"args": {"path": "vit_kernels.cuh"}}},
+            "session_id": "cursor-sess-test",
+        }
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "**Next step**\n\nMoving on."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        assistant_msg = {
+            "type": "assistant",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Milestone complete."}]},
+        }
+        # 1. Abandoned tool superseded by next thinking step (and later replayed on reconnect) closes
+        # chronologically before the new reasoning, never trails after assistant_text, and exits cleanly.
+        with patch.object(agent_server, "record_runtime_failure") as failure:
+            events = await self._run_script(_event_script([
+                _init_event(),
+                abandoned_start,
+                thinking_delta,
+                thinking_done,
+                *TOOL_CALL,
+                abandoned_start,
+                assistant_msg,
+                _result_event("Milestone complete."),
+            ]))
+        types = [event["type"] for event in events]
+        self.assertEqual(types, [
+            "process_started",
+            "tool_started",
+            "tool_finished",
+            "reasoning_summary",
+            "tool_started",
+            "tool_finished",
+            "assistant_text",
+            "provider_session",
+            "turn_finished",
+        ])
+        self.assertEqual(
+            (events[2]["tool_id"], events[2]["exit_code"], events[2]["output"]),
+            ("call-abandoned", 1, agent_server.CURSOR_TOOL_UNFINISHED_OUTPUT),
+        )
+        self.assertEqual((events[-1]["is_error"], events[-1]["exit_code"], events[-1]["result_text"]), (False, 0, "Milestone complete."))
+        failure.assert_not_called()
+
+        # 2. Abandoned tool superseded directly by assistant_text (no thinking in between) closes
+        # before assistant_text and also succeeds cleanly.
+        self.session.pop("cursor_session_id", None)
+        with patch.object(agent_server, "record_runtime_failure") as failure:
+            direct_events = await self._run_script(
+                _event_script([
+                    _init_event(),
+                    abandoned_start,
+                    assistant_msg,
+                    _result_event("Milestone complete."),
+                ]),
+                run_id="run-abandoned-direct-assistant",
+            )
+        self.assertEqual([event["type"] for event in direct_events], [
+            "process_started",
+            "tool_started",
+            "tool_finished",
+            "assistant_text",
+            "provider_session",
+            "turn_finished",
+        ])
+        self.assertEqual(direct_events[2]["tool_id"], "call-abandoned")
+        self.assertFalse(direct_events[-1]["is_error"])
+        self.assertEqual(direct_events[-1]["result_text"], "Milestone complete.")
+        failure.assert_not_called()
+
+    async def test_abandoned_tool_closed_by_next_thinking_restores_idle_continue(self) -> None:
+        abandoned_start = {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "call-abandoned-idle",
+            "tool_call": {"readToolCall": {"args": {"path": "notes.md"}}},
+            "session_id": "cursor-sess-test",
+        }
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Continuing."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        script = self._retried_cli(
+            {"events": [abandoned_start, thinking_delta, thinking_done], "root": "root-1", "hang": 60},
+            {"events": [_result_event("Recovered after idle.")], "root": "root-2"},
+        )
+        with self._idle_limit_after_init(0.5), patch.object(agent_server, "record_runtime_failure") as failure:
+            events = await self._run_script(script, run_id="run-abandoned-idle-continue")
+        self.assertEqual(len(self._cli_starts()), 2)
+        self.assertEqual(self._notices(events), [self.CONTINUED.format(1)])
+        self.assertEqual((events[-1]["is_error"], events[-1]["result_text"]), (False, "Recovered after idle."))
+        failure.assert_not_called()
 
     async def test_a_silent_start_with_no_tool_call_open_is_continued_and_the_turn_ends_normally(self) -> None:
         # The first start ends a tool call, repeats the call's start line and then prints nothing more: no call

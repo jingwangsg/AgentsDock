@@ -113,7 +113,6 @@ SCOPE_ORDER = (
 CAPABILITIES = frozenset({"teamspace", "cross_chat", "cert_renewal", "durable_pairing_approval"})
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{7,239}$")
-_LABEL_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,160}$")
 _HEX_FP_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _POLL_TOKEN_RE = re.compile(r"^pairpoll\.[A-Za-z0-9_-]{43}$")
 _HUB_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,239}"
@@ -121,7 +120,6 @@ _UUID4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
 _PAIR_ID_RE = _UUID4_RE
-_PEER_ID_RE = _UUID4_RE
 _ENVELOPE_ID_RE = _UUID4_RE
 
 
@@ -494,13 +492,6 @@ def _decode_b64(value: Any, field: str, minimum: int, maximum: int) -> bytes:
     if not minimum <= len(decoded) <= maximum:
         raise SecurePeerError("invalid_request", f"{field} is invalid", 422)
     return decoded
-
-
-def _atomic_secret(path: Path, data: bytes) -> None:
-    try:
-        create_secret_file(path, data)
-    except FileExistsError:
-        pass
 
 
 def _load_private_key(path: Path) -> Ed25519PrivateKey:

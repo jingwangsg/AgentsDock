@@ -3,7 +3,7 @@ import { AlertTriangle, CircleCheck, CircleHelp, CircleX, RefreshCw, Skull } fro
 import { Pressable, StyleSheet, View } from 'react-native'
 import type { Backend, Event, RuntimeDiagnostic } from '../types'
 import { errorMessage } from '../lib/format'
-import { runtimeDiagnosticFor, runtimeLabel, runtimeNeedsAttention } from '../lib/runtime'
+import { runtimeDiagnosticFor, runtimeLabel } from '../lib/runtime'
 import { geminiBackendSupported, runtimeSelectionError, cursorBackendAvailable, cursorBackendSupported, cursorBackendUnavailableReason } from '../lib/runtime-catalog'
 import { isTimelineError } from '../lib/timeline'
 import { client, useAppStore } from '../store/useAppStore'

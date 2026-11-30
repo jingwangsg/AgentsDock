@@ -4,7 +4,7 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
 import { hasTimelineChangeSignal } from '@shared/timeline-change-signal'
 import { agentFileBelongsToSession, eventFileForSession } from '@shared/session-files'
 import { hasProviderUserProvenance, isImportedClaudeControlCompanion, isImportedCodexRuntimeContext, isImportedProviderControlMetadata, isImportedProviderInterruption, isImportedSourceProvenRepair, isImportedSourceProvenAssistantReplay, isImportedSourceProvenNativeReplay } from '@shared/provider-origin'
-import { codexLifecycleSemanticKey, crossChatSemanticKey, isAsyncCrossChatMessage, isCompactionCompletedEvent, isCompactionLifecycleKey, isCompactionStartedEvent, isNativeSteerEvent, isNativeSteerTransitionStop, providerInteractionAuditKey } from '@shared/semantic-timeline'
+import { codexLifecycleSemanticKey, crossChatSemanticKey, isAsyncCrossChatMessage, isCompactionCompletedEvent, isCompactionLifecycleKey, isCompactionStartedEvent, isNativeSteerEvent, isNativeSteerTransitionStop, providerInteractionAuditKey, semanticEventJobRunIds, semanticJobOccurrenceIdentity } from '@shared/semantic-timeline'
 import { isChatMailboxEvent } from '@shared/chat-inbox'
 
 export type TimelineItem = TurnItem | SystemItem | JobItem
@@ -201,15 +201,6 @@ const jobStatusTypes = new Set([
   'turn_started', 'turn_finished', 'turn_stopped'
 ])
 
-function jobLinkedRunIds(event: Event): string[] {
-  return [...new Set([
-    event.run_id,
-    event.job_status_run_id,
-    event.job_latest_status_run_id,
-    event.job_latest_run_id
-  ].map(value => value?.trim() || '').filter(Boolean))]
-}
-
 export function isHandoffDigestEvent(event: Event): boolean {
   return event.type !== 'provider_session_reset' && Boolean(event.digest_job_id) &&
     (event.purpose === 'handoff_digest' || event.type.startsWith('handoff_digest_'))
@@ -327,6 +318,7 @@ export class TimelineProjector {
   private readonly suppressedProviderEchoRuns = new Set<string>()
   private readonly silentInputRuns = new Set<string>()
   private readonly runBackends = new Map<string, NonNullable<Event['backend']>>()
+  private readonly errorMessagesByRun = new Map<string, Set<string>>()
   private nativeCommentaryRecords: NativeCommentaryRecord[] = []
   private discardedCommentaryThroughSecond = Number.NEGATIVE_INFINITY
   private readonly scope: TimelineProjectionScope
@@ -426,7 +418,7 @@ export class TimelineProjector {
       if (isImportedProviderControlMetadata(event)) continue
       const jobId = event.job_id?.trim() || event.job?.id?.trim() || ''
       if (!jobId) continue
-      for (const runId of jobLinkedRunIds(event)) {
+      for (const runId of semanticEventJobRunIds(event)) {
         if (this.unfoldedRuns.has(runId)) continue
         const priorFallback = this.latestJobById.has(runId)
         if (!this.jobByRun.has(runId) && (this.turnByRun.has(runId) || priorFallback)) return false
@@ -441,7 +433,7 @@ export class TimelineProjector {
       if (title) this.jobTitles.set(jobId, title)
       // Explicit server job ownership also appears on metadata-light output
       // and job_summary pages without purpose or a retained start event.
-      for (const runId of jobLinkedRunIds(event)) if (!this.unfoldedRuns.has(runId)) this.jobByRun.set(runId, jobId)
+      for (const runId of semanticEventJobRunIds(event)) if (!this.unfoldedRuns.has(runId)) this.jobByRun.set(runId, jobId)
     }
 
     // A chat can hold turns of an earlier backend, so a turn is read by its own: its start, process and end
@@ -753,8 +745,30 @@ export class TimelineProjector {
     // Errors belong in the visible timeline even when they carry the active
     // run ID. Handle them before the generic run/trace branches below.
     if (isTimelineError(event)) {
+      const runId = event.run_id?.trim() || ''
+      const normalizedError = normalizeAssistantOutput(eventErrorText(event))
+      if (event.type === 'turn_finished') {
+        const existingTurn = runId ? this.turnByRun.get(runId) : this.activeTurn
+        if (existingTurn) {
+          const finished = this.writableTurn(existingTurn)
+          finished.finishedAt = event.ts
+          finished.terminalSeq = event.seq
+          this.assistantByTurn.delete(finished.key)
+          if (this.activeTurn?.id === finished.id) this.activeTurn = null
+        } else if (this.activeTurn?.runId === event.run_id) {
+          this.activeTurn = null
+        }
+        // A failed turn_finished that follows an explicit error for the same run
+        // with no new detail (either empty or repeating the same message) must
+        // not append a redundant "Turn Finished" red card.
+        const priorErrors = runId ? this.errorMessagesByRun.get(runId) : undefined
+        if (priorErrors && (!normalizedError || priorErrors.has(normalizedError))) return
+      } else if (runId) {
+        const seen = this.errorMessagesByRun.get(runId) ?? new Set<string>()
+        if (normalizedError) seen.add(normalizedError)
+        this.errorMessagesByRun.set(runId, seen)
+      }
       this.addItem({ kind: 'system', id: `event:${event.id}`, key: `event:${event.id}`, seq: event.seq, event })
-      if (event.type === 'turn_finished' && this.activeTurn?.runId === event.run_id) this.activeTurn = null
       return
     }
 
@@ -1147,7 +1161,7 @@ export class TimelineProjector {
     const explicitGroupId = String(event.job_timeline_group_id || '').trim()
     const jobRunKey = runId ? `${jobId}\0${runId}` : ''
     const priorOccurrenceKey = jobRunKey ? this.jobOccurrenceByJobRun.get(jobRunKey) : undefined
-    const stableOccurrenceId = jobOccurrenceIdentity(event)
+    const stableOccurrenceId = semanticJobOccurrenceIdentity(event)
     const stableOccurrenceKey = stableOccurrenceId
       ? `${jobId}\0occurrence:${stableOccurrenceId}`
       : ''
@@ -1611,19 +1625,6 @@ function isLeakedChildCompaction(event: Event, expectedRootThreadId?: string | n
 
 function positiveEventCount(value: number | null | undefined): number {
   return Number.isFinite(value) && Number(value) > 0 ? Math.floor(Number(value)) : 0
-}
-
-function jobOccurrenceIdentity(event: Event): string {
-  const explicit = event.job_occurrence_id?.trim() || ''
-  if (explicit) return `id:${explicit.slice(0, 160)}`
-  const scheduledAt = event.job_scheduled_run_at ?? event.job?.scheduled_run_at
-  if (scheduledAt != null && Number.isFinite(Number(scheduledAt))) {
-    return `scheduled:${Number(scheduledAt).toFixed(6)}`
-  }
-  const scheduledAtIso = event.job_scheduled_run_at_iso?.trim()
-    || event.job?.scheduled_run_at_iso?.trim()
-    || ''
-  return scheduledAtIso ? `scheduled-iso:${scheduledAtIso.slice(0, 160)}` : ''
 }
 
 export function projectTimeline(

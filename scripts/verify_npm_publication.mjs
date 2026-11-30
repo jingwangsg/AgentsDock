@@ -16,7 +16,7 @@ const MAX_ARCHIVE = 200 * 1024 * 1024
 const hash = (bytes, algorithm = 'sha256', encoding = 'hex') => createHash(algorithm).update(bytes).digest(encoding)
 
 function readRegular(path, limit) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
   try {
     const stat = fstatSync(fd)
     if (!stat.isFile() || stat.size > limit) throw new Error('Publication inputs must be bounded regular files.')

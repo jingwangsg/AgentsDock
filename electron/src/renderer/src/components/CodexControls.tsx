@@ -1,6 +1,7 @@
 // Localized display strings use semantic catalog keys.
 import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
+import { errorMessage } from '../lib/provider-runtime'
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as Tooltip from '@radix-ui/react-tooltip'
@@ -918,10 +919,7 @@ function runSilently(operation: Promise<unknown>): void {
 }
 
 function controlErrorMessage(cause: unknown): string {
-  return (cause instanceof Error ? cause.message : String(cause))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
-    .trim()
+  return errorMessage(cause)
 }
 
 function numberValue(value: JsonValue | undefined): number {

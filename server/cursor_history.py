@@ -24,7 +24,7 @@ its transcript.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -908,9 +908,9 @@ def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | N
     copy = source.with_name(copy_id)
     copy.mkdir(mode=0o700)
     try:
-        original = sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True)
-        target = sqlite3.connect(copy / "store.db")
-        try:
+        with ExitStack() as stack:
+            original = stack.enter_context(closing(sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True)))
+            target = stack.enter_context(closing(sqlite3.connect(copy / "store.db")))
             original.backup(target)
             metadata = json.loads(bytes.fromhex(target.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
             metadata["agentId"] = copy_id
@@ -921,9 +921,6 @@ def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | N
                 metadata["latestRootBlobId"] = root_blob_id
             with target:
                 target.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(metadata).encode().hex(),))
-        finally:
-            original.close()
-            target.close()
         shutil.copyfile(source / "meta.json", copy / "meta.json")
     except BaseException:
         shutil.rmtree(copy, ignore_errors=True)
@@ -1125,9 +1122,9 @@ def copy_subagent_session(
     created_parent_dir = not parent_transcript_dir.exists()
     try:
         connect_timeout = min(0.5, max(0.05, float(timeout_seconds)))
-        original = sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=connect_timeout)
-        target = sqlite3.connect(copy / "store.db", timeout=connect_timeout)
-        try:
+        with ExitStack() as stack:
+            original = stack.enter_context(closing(sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=connect_timeout)))
+            target = stack.enter_context(closing(sqlite3.connect(copy / "store.db", timeout=connect_timeout)))
             _backup_sqlite_with_timeout(original, target, timeout_seconds=timeout_seconds)
             row = target.execute("SELECT value FROM meta WHERE key = '0'").fetchone()
             if not row:
@@ -1162,9 +1159,6 @@ def copy_subagent_session(
                 metadata["latestRootBlobId"] = root_blob_id
             with target:
                 target.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(metadata).encode().hex(),))
-        finally:
-            original.close()
-            target.close()
         source_meta = source / "meta.json"
         if source_meta.is_file() and safe_path(source_meta, root):
             shutil.copyfile(source_meta, copy / "meta.json")
@@ -1200,8 +1194,12 @@ def open_store(provider_id: str, cwd: str) -> sqlite3.Connection:
     ``prompt_roots`` reads every root of the store."""
     source, _sidecar = session_directory(provider_id, cwd)
     store = sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
-    store.execute("PRAGMA query_only = ON")
-    store.execute("PRAGMA trusted_schema = OFF")
+    try:
+        store.execute("PRAGMA query_only = ON")
+        store.execute("PRAGMA trusted_schema = OFF")
+    except BaseException:
+        store.close()
+        raise
     return store
 
 

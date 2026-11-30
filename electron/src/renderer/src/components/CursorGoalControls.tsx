@@ -4,6 +4,7 @@ import { LoaderCircle } from 'lucide-react'
 import { t } from '@shared/i18n'
 import type { CursorGoalInput } from '@shared/types'
 import { useLocale } from '../lib/i18n'
+import { errorMessage } from '../lib/provider-runtime'
 import { useAppStore } from '../store/app-store'
 import { useCursorRuntime } from './CursorRuntimeContext'
 import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar } from './GoalDialog'
@@ -87,8 +88,7 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
     } catch (cause) {
       if (scopeRef.current !== requestScope) return
       errorAction.current = next === null ? 'clear' : 'set'
-      setError((cause instanceof Error ? cause.message : String(cause))
-        .replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^Error:\s*/i, '').trim())
+      setError(errorMessage(cause))
     }
   }
 

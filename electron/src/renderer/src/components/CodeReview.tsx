@@ -26,6 +26,10 @@ export function CodeReview({ target, onClose }: { target: CodeReviewTarget | nul
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+  }, [])
   const [activeFile, setActiveFile] = useState(0)
   const [filter, setFilter] = useState('')
   const [view, setView] = useState<'tree' | 'flat'>('tree')
@@ -102,8 +106,12 @@ export function CodeReview({ target, onClose }: { target: CodeReviewTarget | nul
   const copy = async () => {
     try {
       await window.agentsDock.native.writeClipboard(source)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
       setCopied(true)
-      window.setTimeout(() => setCopied(false), 1200)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopied(false)
+      }, 1200)
     } catch (reason) {
       useAppStore.getState().setError(reason instanceof Error ? reason.message : String(reason))
     }

@@ -75,7 +75,3 @@ export function codeEditorLanguage(path: string): CodeEditorLanguageDefinition {
 
   return { id, label: LANGUAGE_LABELS[id] }
 }
-
-export function codeEditorLanguageLabel(path: string): string {
-  return codeEditorLanguage(path).label
-}

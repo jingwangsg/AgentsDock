@@ -18,11 +18,6 @@ export function scaleAppFont(size: number, scale: number): number {
   return Math.round(size * clampAppFontScale(scale) * 2) / 2
 }
 
-// Compatibility aliases keep persisted profile migration and the Markdown
-// renderer stable while the preference expands from chat-only to app-wide.
-export const CHAT_FONT_SCALE_MIN = APP_FONT_SCALE_MIN
-export const CHAT_FONT_SCALE_MAX = APP_FONT_SCALE_MAX
-export const CHAT_FONT_SCALE_STEP = APP_FONT_SCALE_STEP
-export const CHAT_FONT_SCALE_DEFAULT = APP_FONT_SCALE_DEFAULT
-export const clampChatFontScale = clampAppFontScale
+// Compatibility alias keeps the Markdown renderer stable while the
+// preference expands from chat-only to app-wide.
 export const scaleChatFont = scaleAppFont

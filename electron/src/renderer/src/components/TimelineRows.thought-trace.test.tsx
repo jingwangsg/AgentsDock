@@ -1,4 +1,4 @@
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Event } from '@shared/types'
 import { setLocale } from '@shared/i18n'
@@ -95,24 +95,35 @@ describe.each(chats)('thoughts of a $name chat', chat => {
       : ['thought:2', 'tools', 'thought:6'])
   })
 
-  it('stay out of the text when Stop ends the turn, and no row changes place', () => {
+  it('stay out of the text and keep the live trace open when Stop ends the turn, and no row changes place', () => {
     const before = rows(cuts.running, true)
     const view = render(activities(before))
+    const beforeShown = shown(view.container)
     const after = rows(cuts.stopped, false)
     view.rerender(activities(after))
-    // The activity closes as it does when a turn completes. Only text that was text stays laid out.
-    expect(shown(view.container)).toEqual(interim)
-    expect(view.container.querySelector('.run-activity-summary')).toHaveTextContent('You stopped after')
+    // Stopping before a final answer leaves the live trace open (thoughts stay one-line thoughts, never text).
+    expect(shown(view.container)).toEqual(beforeShown)
+    const toggle = view.container.querySelector<HTMLButtonElement>('.run-activity-summary')!
+    expect(toggle).toHaveTextContent('You stopped after')
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
     expect(identity(after)).toEqual(identity(before))
+    // Manual collapse folds the trace cleanly; only text that was text stays laid out.
+    fireEvent.click(toggle)
+    expect(shown(view.container)).toEqual(interim)
   })
 
-  it('stay out of the text when Send now interrupts the turn, and no row above the new message changes place', () => {
+  it('stay out of the text and keep the live trace open when Send now interrupts the turn, and no row above the new message changes place', () => {
     const before = rows(cuts.queued, true)
     const view = render(activities(before))
+    const beforeShown = shown(view.container)
     const after = rows(cuts.sentNow, true)
     view.rerender(activities(after))
-    expect(shown(view.container)).toEqual(interim)
+    expect(shown(view.container)).toEqual(beforeShown)
+    const toggle = view.container.querySelector<HTMLButtonElement>('[data-activity="turn:run-live:activity"] .run-activity-summary')!
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
     expect(identity(after)).toEqual([...identity(before), 'message:turn:run-next:user:event-11'])
+    fireEvent.click(toggle)
+    expect(shown(view.container)).toEqual(interim)
   })
 
   it('are folded with the activity when the turn completes, and the answer is a message', () => {

@@ -5,10 +5,16 @@ the server's SIDE_CHAT_CARRIERS alone. A backend that registers a carrier theref
 tests register one for a backend the server does not know and use nothing but the entry points.
 """
 import asyncio
+from contextlib import closing
+import hashlib
+import json
+import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
+import uuid
 
 import agent_server as server
 from side_questions import SideChatCarrier, SideQuestionError, SyncedSideChats
@@ -153,6 +159,169 @@ class SideChatCarrierTests(unittest.IsolatedAsyncioTestCase):
                 await server.create_native_side_chat("chat")
             self.assertEqual(refused.exception.status_code, 503)
             await (await server.create_canvas_comment_side_chat("chat")).ask(question, history=[])
+
+
+class ActiveTurnOneSideChatTests(unittest.IsolatedAsyncioTestCase):
+    def _write_cursor_store(self, config_dir: Path, cwd: str, provider_id: str, root_blob_id: str) -> Path:
+        bucket = hashlib.md5(cwd.encode(), usedforsecurity=False).hexdigest()
+        session_dir = config_dir / "chats" / bucket / provider_id
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "meta.json").write_text(json.dumps({"cwd": cwd}))
+        with closing(sqlite3.connect(session_dir / "store.db")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BLOB)")
+            meta = {"agentId": provider_id, "latestRootBlobId": root_blob_id}
+            db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('0', ?)", (json.dumps(meta).encode().hex(),))
+            if root_blob_id:
+                db.execute("INSERT OR REPLACE INTO blobs (id, data) VALUES (?, ?)", (root_blob_id, b"\x0a\x20" + b"\x00" * 32))
+            db.commit()
+        return session_dir
+
+    async def test_cursor_turn_one_side_chat_resolves_live_provider_id_once_store_has_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cwd = str(root / "workspace")
+            Path(cwd).mkdir()
+            config_dir = root / "cursor-config"
+            provider_id = str(uuid.uuid4())
+            chat = {"id": "cursor-chat-1", "backend": server.BACKEND_CURSOR, "cwd": cwd}
+
+            with (
+                patch.dict(os.environ, {"CURSOR_CONFIG_DIR": str(config_dir)}),
+                patch.dict(server.STORE.sessions, {"cursor-chat-1": chat}),
+                patch.dict(server.ACTIVE, {
+                    "cursor-chat-1": {"run_id": "run-1", "backend": server.BACKEND_CURSOR, "provider_turn_ready": False},
+                }),
+                patch.dict(server.CURRENT_TURNS, {
+                    "cursor-chat-1": {"run_id": "run-1", "backend": server.BACKEND_CURSOR, "provider_context_mode": "chat"},
+                }),
+            ):
+                await server.mark_provider_turn_ready("cursor-chat-1", "run-1", provider_id)
+                self.assertEqual(server.CURRENT_TURNS["cursor-chat-1"]["provider_session_id"], provider_id)
+
+                # Before Cursor writes a root blob, provider_id stays empty so no premature binding is saved.
+                self._write_cursor_store(config_dir, cwd, provider_id, root_blob_id="")
+                self.assertEqual(server.CursorSideChat.provider_id(chat), "")
+                with self.assertRaises(SideQuestionError) as early:
+                    await server.create_native_side_chat("cursor-chat-1")
+                self.assertEqual(early.exception.status_code, 409)
+
+                # Once a root blob is flushed, Turn 1 Side chat binds cleanly even before cursor_session_id is persisted.
+                self._write_cursor_store(config_dir, cwd, provider_id, root_blob_id="ab" * 32)
+                self.assertEqual(server.CursorSideChat.provider_id(chat), provider_id)
+                native = await server.create_native_side_chat("cursor-chat-1")
+
+                # Clearing ACTIVE during teardown before persist_run_provider_session keeps the binding valid via CURRENT_TURNS.
+                await server.clear_active_process("cursor-chat-1", expected_run_id="run-1")
+                self.assertEqual(server.CursorSideChat.provider_id(chat), provider_id)
+                self.assertEqual(native.current()["id"], "cursor-chat-1")
+
+                # Standalone turns never leak their provider session into the chat's Side chat.
+                server.CURRENT_TURNS["cursor-chat-1"]["provider_context_mode"] = "standalone"
+                self.assertEqual(server.CursorSideChat.provider_id(chat), "")
+
+                # Once Turn 1 persists cursor_session_id and clears CURRENT_TURNS, the binding stays valid with zero 410.
+                chat["cursor_session_id"] = provider_id
+                server.CURRENT_TURNS.pop("cursor-chat-1", None)
+                self.assertEqual(server.CursorSideChat.provider_id(chat), provider_id)
+                self.assertEqual(native.current()["cursor_session_id"], provider_id)
+
+    async def test_cursor_turn_one_copied_side_chat_copies_live_provider_id_without_persisted_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cwd = str(root / "workspace")
+            Path(cwd).mkdir()
+            config_dir = root / "cursor-config"
+            provider_id = str(uuid.uuid4())
+            self._write_cursor_store(config_dir, cwd, provider_id, root_blob_id="cd" * 32)
+            chat = {"id": "cursor-chat-2", "backend": server.BACKEND_CURSOR, "cwd": cwd}
+
+            copied_sources: list[str] = []
+
+            class FakeStdin:
+                def write(self, _data: bytes) -> None:
+                    pass
+                async def drain(self) -> None:
+                    pass
+                def close(self) -> None:
+                    pass
+
+            class FakeStdout:
+                def __init__(self) -> None:
+                    self._lines = [json.dumps({"type": "result", "is_error": False, "result": "About 3x faster."}).encode() + b"\n"]
+                def __aiter__(self):
+                    return self
+                async def __anext__(self) -> bytes:
+                    if not self._lines:
+                        raise StopAsyncIteration
+                    return self._lines.pop(0)
+
+            class FakeProc:
+                returncode = 0
+                stdin = FakeStdin()
+                stdout = FakeStdout()
+
+            async def fake_subprocess(*_args, **_kwargs):
+                return FakeProc()
+
+            def fake_copy_session(source_id: str, copy_id: str, copy_cwd: str):
+                copied_sources.append(source_id)
+                return []
+
+            with (
+                patch.dict(os.environ, {"CURSOR_CONFIG_DIR": str(config_dir)}),
+                patch.dict(server.STORE.sessions, {"cursor-chat-2": chat}),
+                patch.dict(server.CURRENT_TURNS, {
+                    "cursor-chat-2": {
+                        "run_id": "run-2",
+                        "backend": server.BACKEND_CURSOR,
+                        "provider_context_mode": "chat",
+                        "provider_session_id": provider_id,
+                    },
+                }),
+                patch.object(server, "HUB_PROVIDER_INSTALL", False),
+                patch.object(server, "resolve_cursor_executable", return_value="/usr/bin/true"),
+                patch.object(server.cursor_history, "copy_session", side_effect=fake_copy_session),
+                patch.object(server.SIDE_QUESTIONS.synced.store, "record_copy"),
+                patch.object(server.SIDE_QUESTIONS.synced.store, "forget_copy"),
+                patch.object(asyncio, "create_subprocess_exec", side_effect=fake_subprocess),
+            ):
+                native = await server.create_native_side_chat("cursor-chat-2")
+                result = await native.ask("How much faster?", history=[])
+                self.assertEqual(result["answer"], "About 3x faster.")
+                self.assertEqual(copied_sources, [provider_id])
+
+    async def test_antigravity_turn_one_side_chat_resolves_live_provider_id_once_conversation_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp).resolve()
+            native_id = str(uuid.uuid4())
+            chat = {"id": "gemini-chat-1", "backend": server.BACKEND_GEMINI, "cwd": str(fake_home)}
+
+            with (
+                patch.object(server.Path, "home", return_value=fake_home),
+                patch.dict(server.STORE.sessions, {"gemini-chat-1": chat}),
+                patch.dict(server.CURRENT_TURNS, {
+                    "gemini-chat-1": {
+                        "run_id": "run-g1",
+                        "backend": server.BACKEND_GEMINI,
+                        "provider_context_mode": "chat",
+                        "provider_session_id": native_id,
+                    },
+                }),
+            ):
+                # Before the conversation SQLite file appears on disk, provider_id and stored stay false.
+                self.assertEqual(server.AntigravitySideChat.provider_id(chat), "")
+                self.assertFalse(server.AntigravitySideChat.stored(chat))
+
+                conv = server.gemini_history.conversation_path(fake_home, native_id)
+                conv.parent.mkdir(parents=True, exist_ok=True)
+                conv.write_bytes(b"")
+                self.assertEqual(server.AntigravitySideChat.provider_id(chat), native_id)
+                self.assertTrue(server.AntigravitySideChat.stored(chat))
+
+                server.CURRENT_TURNS["gemini-chat-1"]["provider_context_mode"] = "standalone"
+                self.assertEqual(server.AntigravitySideChat.provider_id(chat), "")
+                self.assertFalse(server.AntigravitySideChat.stored(chat))
 
 
 if __name__ == "__main__":
