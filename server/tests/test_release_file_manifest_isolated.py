@@ -27,6 +27,7 @@ NEW_MODULES = {
     "server_instances.py",
     "chat_mailbox.py",
     "cross_server_mail.py",
+    "group_chats.py",
     "claude_background_reconciliation.py",
     "claude_model_catalog.py", "codex_model_catalog.py",
     "agentsdock_canvas.py", "remote_servers.py",

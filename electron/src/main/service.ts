@@ -14,7 +14,7 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
 import { isImportedHistoryRecord, isImportedProviderControlMetadata, mergeProviderInterruptionEvent } from '../shared/provider-origin'
 import type { ChatShareMode, CreateChatShareInput } from '../shared/chat-shares'
 import type { WorkspaceGitAction, WorkspaceGitStatus, WorkspaceGitView } from '../shared/workspace-git'
-import type { CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, HandoverTemplatePreference, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
+import type { CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateGroupChatInput, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, GroupChat, GroupChatDetailSnapshot, GroupChatEvent, GroupChatListSnapshot, GroupChatMember, GroupChatMemberRef, HandoverTemplatePreference, SendGroupMessageInput, SessionExportFormat, Surface, UpdateGroupChatInput, UpdateSurfaceInput } from '../shared/types'
 import { buildCanvasPage, type CanvasHostTheme } from './canvas-protocol'
 import { sameCanvasState } from '../shared/canvas'
 import { CanvasCache } from './canvas-cache'
@@ -498,6 +498,11 @@ export class AppService {
   private sessionSummaryStreamStop: (() => void) | null = null
   private sessionSummaryStreamGeneration: number | null = null
   private sessionSummaryStreamServerIdentity: string | null = null
+  private groupChatStreamStop: (() => void) | null = null
+  private groupChatStreamClient: AgentServerClient | null = null
+  private groupChatStreamGroupId: string | null = null
+  private groupChatStreamGeneration: number | null = null
+  private groupChatStreamLastSeq = 0
   private rendererReadyWindows = new WeakSet<BrowserWindow>()
   private rendererGrantEpochs = new Map<number, number>()
   private rendererFileOperations = new Map<number, Set<AbortController>>()
@@ -799,6 +804,7 @@ export class AppService {
     cleanup(() => this.closeAllTimelineSubscriptions())
     cleanup(() => this.stopEmergencyStream())
     cleanup(() => this.stopSessionSummaryStream())
+    cleanup(() => this.stopGroupChatStream())
     cleanup(() => this.mailHints.retire())
     this.pendingNotificationRoutes = []
     this.rendererReadyWindows = new WeakSet<BrowserWindow>()
@@ -4376,6 +4382,20 @@ export class AppService {
       })
     }, (order, revision) => {
       if (this.isValidatedScope(scope)) this.adoptFolderOrder(scope, order, revision)
+    }, group => {
+      if (!this.isCurrentScope(scope) || !this.isValidatedScope(scope)) return
+      this.emit('group-chats:summary', {
+        profileId: scope.profileId,
+        profileGeneration: scope.generation,
+        group
+      })
+    }, groupId => {
+      if (!this.isCurrentScope(scope) || !this.isValidatedScope(scope)) return
+      this.emit('group-chats:deleted', {
+        profileId: scope.profileId,
+        profileGeneration: scope.generation,
+        groupId
+      })
     })
     if (!this.isCurrentScope(scope)) {
       stop()
@@ -5109,6 +5129,149 @@ export class AppService {
 
   createCrossServerChat(expected: WorkspaceProfileScope, input: CrossServerChatInput): Promise<Session> {
     return this.withCrossServerClient(expected, client => client.createCrossServerChat(input))
+  }
+
+  listGroupChats(expected: WorkspaceProfileScope): Promise<GroupChatListSnapshot> {
+    return this.withCrossServerClient(expected, client => client.listGroupChats())
+  }
+
+  async createGroupChat(expected: WorkspaceProfileScope, input: CreateGroupChatInput): Promise<GroupChat> {
+    const scope = this.requireWorkspaceScope(expected)
+    await this.ensureValidatedScope(scope)
+    const entryIdentity = input.entry_server_identity
+      ?? this.settings.serverIdentity(scope.profileId)?.trim()
+      ?? this.health?.server_identity?.trim()
+      ?? undefined
+    return this.withCrossServerClient(expected, client => client.createGroupChat({
+      ...input,
+      ...(entryIdentity ? { entry_server_identity: entryIdentity } : {})
+    }))
+  }
+
+  getGroupChat(
+    expected: WorkspaceProfileScope,
+    groupId: string,
+    options?: { after?: number; before?: number; limit?: number }
+  ): Promise<GroupChatDetailSnapshot> {
+    return this.withCrossServerClient(expected, client => client.getGroupChat(groupId, options))
+  }
+
+  updateGroupChat(expected: WorkspaceProfileScope, groupId: string, patch: UpdateGroupChatInput): Promise<GroupChat> {
+    return this.withCrossServerClient(expected, client => client.updateGroupChat(groupId, patch))
+  }
+
+  async deleteGroupChat(expected: WorkspaceProfileScope, groupId: string): Promise<void> {
+    await this.withCrossServerClient(expected, client => client.deleteGroupChat(groupId))
+    if (this.groupChatStreamGroupId === groupId) this.stopGroupChatStream()
+  }
+
+  addGroupChatMembers(
+    expected: WorkspaceProfileScope,
+    groupId: string,
+    members: GroupChatMemberRef[]
+  ): Promise<{ group: GroupChat; added: GroupChatMember[]; events: GroupChatEvent[] }> {
+    return this.withCrossServerClient(expected, client => client.addGroupChatMembers(groupId, members))
+  }
+
+  removeGroupChatMember(
+    expected: WorkspaceProfileScope,
+    groupId: string,
+    member: GroupChatMemberRef
+  ): Promise<{ group: GroupChat; event: GroupChatEvent }> {
+    return this.withCrossServerClient(expected, client => client.removeGroupChatMember(groupId, member))
+  }
+
+  sendGroupChatMessage(
+    expected: WorkspaceProfileScope,
+    groupId: string,
+    input: SendGroupMessageInput
+  ): Promise<{ group: GroupChat; event: GroupChatEvent; added_members: GroupChatMember[]; deduplicated: boolean }> {
+    return this.withCrossServerClient(expected, client => client.sendGroupChatMessage(groupId, input))
+  }
+
+  stopGroupChat(
+    expected: WorkspaceProfileScope,
+    groupId: string
+  ): Promise<{ group: GroupChat; event: GroupChatEvent; cancelled_count: number }> {
+    return this.withCrossServerClient(expected, client => client.stopGroupChat(groupId))
+  }
+
+  markGroupChatRead(expected: WorkspaceProfileScope, groupId: string, seq?: number): Promise<GroupChat> {
+    return this.withCrossServerClient(expected, client => client.markGroupChatRead(groupId, seq))
+  }
+
+  async subscribeGroupChat(expected: WorkspaceProfileScope, groupId: string, afterSeq?: number): Promise<void> {
+    const scope = this.requireWorkspaceScope(expected)
+    await this.ensureValidatedScope(scope)
+    if (
+      this.groupChatStreamStop
+      && this.groupChatStreamGroupId === groupId
+      && this.groupChatStreamGeneration === scope.generation
+    ) {
+      if (afterSeq !== undefined && afterSeq > this.groupChatStreamLastSeq) {
+        this.groupChatStreamLastSeq = afterSeq
+      }
+      return
+    }
+    this.stopGroupChatStream()
+    const hubUrl = /^(.*)\/api\/remote\/[^/]+$/.exec(normalizeServerURL(scope.serverUrl))?.[1]
+    const streamClient = hubUrl
+      ? this.clientFactory(hubUrl, await this.settings.accessTokenForConnectionAsync(scope.profileId))
+      : scope.client
+    if (!this.isCurrentScope(scope)) {
+      if (streamClient !== scope.client) streamClient.dispose()
+      return
+    }
+    this.groupChatStreamGroupId = groupId
+    this.groupChatStreamGeneration = scope.generation
+    this.groupChatStreamLastSeq = Math.max(0, afterSeq ?? 0)
+    this.groupChatStreamClient = streamClient !== scope.client ? streamClient : null
+    const stop = streamClient.groupChatEventStream(
+      groupId,
+      () => (this.groupChatStreamLastSeq > 0 ? this.groupChatStreamLastSeq : undefined),
+      packet => {
+        if (!this.isCurrentScope(scope) || this.groupChatStreamGroupId !== groupId) return
+        if (packet.event && packet.event.seq > this.groupChatStreamLastSeq) {
+          this.groupChatStreamLastSeq = packet.event.seq
+        }
+        this.emit('group-chats:event', {
+          profileId: scope.profileId,
+          profileGeneration: scope.generation,
+          packet
+        })
+      },
+      (connected, error) => {
+        if (!this.isCurrentScope(scope)) return
+        if (!connected && error) appLog('group-chats', 'group chat stream reconnecting', {
+          profileId: scope.profileId,
+          groupId,
+          error
+        })
+      }
+    )
+    if (!this.isCurrentScope(scope) || this.groupChatStreamGroupId !== groupId) {
+      stop()
+      if (streamClient !== scope.client) streamClient.dispose()
+      return
+    }
+    this.groupChatStreamStop = stop
+  }
+
+  unsubscribeGroupChat(groupId?: string): void {
+    if (groupId && this.groupChatStreamGroupId !== groupId) return
+    this.stopGroupChatStream()
+  }
+
+  private stopGroupChatStream(): void {
+    const stop = this.groupChatStreamStop
+    const ownedClient = this.groupChatStreamClient
+    this.groupChatStreamStop = null
+    this.groupChatStreamClient = null
+    this.groupChatStreamGroupId = null
+    this.groupChatStreamGeneration = null
+    this.groupChatStreamLastSeq = 0
+    stop?.()
+    ownedClient?.dispose()
   }
 
   async createAgentHandoffRoute(
@@ -8258,6 +8421,7 @@ export class AppService {
     retire(() => this.flushEventCache())
     retire(() => this.closeAllTimelineSubscriptions())
     retire(() => this.stopEmergencyStream())
+    retire(() => this.stopGroupChatStream())
     retire(() => this.mailHints.retire())
     this.focusedSessionId = null
     retire(() => this.disconnectAllTerminals())

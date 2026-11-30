@@ -4493,6 +4493,7 @@ describe('AgentServerClient emergency contact bridge', () => {
     expect(socket.url.pathname).toBe('/api/session-summaries/events')
     expect(socket.url.searchParams.get('token')).toBeNull()
     expect(socket.protocols).toEqual([
+      'agentsdock-session-summaries-v3',
       'agentsdock-session-summaries-v2',
       'agentsdock-session-summaries-v1',
       `agentsdock-token.${Buffer.from('stream-secret', 'utf8').toString('base64url')}`
@@ -4500,6 +4501,8 @@ describe('AgentServerClient emergency contact bridge', () => {
     const row: Session = { id: 'bg', title: 'Background', backend: 'claude', latest_agent_event_type: 'turn_finished', latest_agent_event_seq: 9 }
     socket.emit('open')
     socket.emit('message', JSON.stringify({ type: 'session_summary', server_identity: 'server-expected', session: row }))
+    socket.emit('message', JSON.stringify({ type: 'group_chat_summary', server_identity: 'server-expected', group: { id: 'grp-1', title: 'Team' } }))
+    socket.emit('message', JSON.stringify({ type: 'group_chat_deleted', server_identity: 'server-expected', group_id: 'grp-1' }))
     socket.emit('message', JSON.stringify({ type: 'session_summary', server_identity: 'server-expected', session: { id: 'x' } }))
     expect(received).toEqual([row])
     expect(states).toEqual([

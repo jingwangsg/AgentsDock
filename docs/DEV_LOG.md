@@ -1,5 +1,25 @@
 # Public development log
 
+## 2026-11-30 — Cross-server Group Chat (Server, Desktop, Mobile)
+
+- **Server (`server/group_chats.py`, `server/agent_server.py`, `server/cross_server_mail.py`, release manifests):**
+  - Added Hub-hosted cross-server Group Chat orchestration backed by a WAL SQLite store (`STATE_DIR/group_chats/group_chats.db`) with `group_chats_v1` capability advertisement in `/api/health`, `group_chats_supported` reporting and idempotent `client_request_id` creation on `/api/cross-server/chats`, and `agentsdock-session-summaries-v3` WebSocket protocol negotiation (`group_chat_summary`, `group_chat_deleted`).
+  - Executed every group member turn in an isolated `_group_chat_internal` execution session keyed by `(home_server_identity, group_id, member_session_id, membership_id)` without inheriting native provider thread IDs; hid internal sessions from public listing/search/broadcast APIs (`404` on `/api/sessions/{sid}`) and retired them on kick or group deletion.
+  - Enforced purpose policy denials (`group_chat_broadcast` denied Jobs, Emergency, and Team read/send/mail), bounded whole-wave auto-relay (`max_relay_rounds` default `3`, range `0..10`), structured no-reply (`{"agentsdock_group_action":"no_reply"}`), lost-ACK dispatch reconciliation, offline cancellation tracking (`pending_cancellations`), and exact `stop_epoch`/`dispatch_id` cancellation.
+  - Added `group_chats.py` to `server/scripts/package_release.py`, `server/install.sh`, `server/deploy.sh`, and `server/tests/test_release_file_manifest_isolated.py`.
+- **Desktop (`electron/`):**
+  - Added Group Chat IPC/preload/store/WebSocket support (`agentsdock-session-summaries-v3`, Hub-hoisted group REST and event streams for proxy remote profiles, foreground-only pane exclusivity preserving open chats).
+  - Added `New Group Chat` folder menu action gated on `group_chats_v1`, sidebar `GroupChatRow` (with running indicator, unread dot, rename/move/delete context menu), and `GroupChatPane` (editable title, relay-round selector, member pills with remote badges / jump-to-local-chat / kick, cross-server `@` mention picker disabling legacy remotes, inline idempotent agent creation modal, Markdown timeline with round badges, stop/delete, and `en` / `zh-CN` localization).
+- **Mobile (`mobile-react/`):**
+  - Added Hub-hoisted Group Chat REST and live WebSocket clients (`agentsdock-session-summaries-v3` + group event stream), Zustand store actions/listeners with foreground exclusivity, `New Group Chat` folder action gated on `group_chats_v1`, sidebar `GroupChatRow`, and `GroupChatScreen` (header, rename prompt, relay picker, member pills with kick, cross-server `@` mention popover, add-agent sheet disabling legacy servers, inline `NewAgentSheet` creation, and Markdown timeline).
+- **Verification:**
+  - Server (`server/`): `tests.test_group_chats`, `tests.test_release_file_manifest_isolated`, `tests.test_cross_server_mail`, `tests.test_new_agent_chats`, and `tests.test_session_summary_events` (`59/59` passed).
+  - Desktop (`electron/`): `tsc --noEmit` (0 errors); Vitest (`GroupChatPane.test.tsx`, `Sidebar.rename.test.tsx`, `server-client.test.ts`, `252/252` passed); `electron-vite build` + `verify_electron_compile_output.mjs` passed.
+  - Mobile (`mobile-react/`): `npm run typecheck` (0 errors); `AgentServerClient.test.ts` and `npm run test:history` passed.
+  - Real-app isolated E2E (2 real isolated servers Hub + Remote A with real Codex and Claude provider turns, plus real built Electron app driven over CDP with dark/light screenshot inspection): verified bearer auth enforcement (`401`), cross-server chat catalog (`group_chats_supported: true`), idempotent cross-server agent creation, `agentsdock-session-summaries-v3` negotiation, live 2-round cross-server relay between Hub Codex and Remote Claude (`group_agent_message` + `group_relay_paused`), private-chat isolation and hidden execution session `404` / retirement on kick and delete, full-height `GroupChatPane` layout fix, `@` mention atomic invite-on-send, rename, kick, stop, delete, and zero console/page errors.
+- **Untested boundaries:** Physical iOS / Android device and simulator interactive verification of `GroupChatScreen`; SSH-tunneled multi-host remote deployments (`manage_tunnels=True`); live server runtime deployment.
+- Availability: source merged to `main`.
+
 ## 2026-11-30 — Browser & Terminal Surface security, lifecycle, and UI hardening
 
 - **Server (`c502807b`, `server/agent_server.py`, `server/remote_servers.py`):**

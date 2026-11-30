@@ -1,5 +1,5 @@
 import type { ProviderUsageScope, ProviderUsageSnapshot, UsageBackend } from './provider-usage'
-import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, HandoverTemplatePreference, RuntimeCliUpdate, ServerRunningChats, Surface, UpdateSurfaceInput } from './types'
+import type { CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateGroupChatInput, CreateSurfaceInput, GroupChat, GroupChatDetailSnapshot, GroupChatEvent, GroupChatListSnapshot, GroupChatMember, GroupChatMemberRef, HandoverTemplatePreference, RuntimeCliUpdate, SendGroupMessageInput, ServerRunningChats, Surface, UpdateGroupChatInput, UpdateSurfaceInput } from './types'
 import type { CanvasHostTheme } from './canvas'
 import type { ChatOutputsSummary } from './chat-outputs'
 import type { OpenInZedRequest } from './ssh-host-alias'
@@ -592,6 +592,20 @@ export interface AgentsDockAPI {
     pair(scope: WorkspaceProfileScope, input: CrossServerPairInput): Promise<void>
     /** The hub creates the chat on the named server; the composer then pairs it like a picked chat. */
     createChat(scope: WorkspaceProfileScope, input: CrossServerChatInput): Promise<Session>
+  }
+  groupChats: {
+    list(scope: WorkspaceProfileScope): Promise<GroupChatListSnapshot>
+    create(scope: WorkspaceProfileScope, input: CreateGroupChatInput): Promise<GroupChat>
+    get(scope: WorkspaceProfileScope, groupId: string, options?: { after?: number; before?: number; limit?: number }): Promise<GroupChatDetailSnapshot>
+    update(scope: WorkspaceProfileScope, groupId: string, patch: UpdateGroupChatInput): Promise<GroupChat>
+    delete(scope: WorkspaceProfileScope, groupId: string): Promise<void>
+    addMembers(scope: WorkspaceProfileScope, groupId: string, members: GroupChatMemberRef[]): Promise<{ group: GroupChat; added: GroupChatMember[]; events: GroupChatEvent[] }>
+    removeMember(scope: WorkspaceProfileScope, groupId: string, member: GroupChatMemberRef): Promise<{ group: GroupChat; event: GroupChatEvent }>
+    sendMessage(scope: WorkspaceProfileScope, groupId: string, input: SendGroupMessageInput): Promise<{ group: GroupChat; event: GroupChatEvent; added_members: GroupChatMember[]; deduplicated: boolean }>
+    stop(scope: WorkspaceProfileScope, groupId: string): Promise<{ group: GroupChat; event: GroupChatEvent; cancelled_count: number }>
+    markRead(scope: WorkspaceProfileScope, groupId: string, seq?: number): Promise<GroupChat>
+    subscribe(scope: WorkspaceProfileScope, groupId: string, afterSeq?: number): Promise<void>
+    unsubscribe(groupId?: string): Promise<void>
   }
   agentTeamMailRoutes: {
     list(scope: WorkspaceProfileScope, sessionId: string): Promise<AgentTeamMailRoutesSnapshot>

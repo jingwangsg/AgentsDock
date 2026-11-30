@@ -28,6 +28,7 @@ import { DigestDialog, JobDialog, ProcessDialog, SearchDialog, ServerSetupDialog
 import { ResumeChatDialog } from './ResumeChatDialog'
 import { Inspector } from './Inspector'
 import { Sidebar } from './Sidebar'
+import { GroupChatScreen } from './GroupChatScreen'
 import { SurfaceScreen } from './SurfaceScreen'
 import { ServerProfilesSheet, type ServerProfileListItem } from './ServerProfiles'
 import { TerminalView } from './TerminalView'
@@ -71,6 +72,7 @@ function AppShellContent() {
   const serverURL = useAppStore(state => state.serverURL)
   const selectedId = useAppStore(state => state.selectedSessionId)
   const selectedSurface = useAppStore(useShallow(state => state.surfaces.find(surface => surface.id === state.selectedSurfaceId) ?? null))
+  const selectedGroupChat = useAppStore(useShallow(state => state.groupChats.find(group => group.id === state.selectedGroupChatId) ?? null))
   const selected = useAppStore(useShallow(state => {
     const session = state.sessions.find(value => value.id === state.selectedSessionId)
     return session ? {
@@ -135,7 +137,7 @@ function AppShellContent() {
   const connectionKey = `${activeProfileId ?? 'none'}:${profileGeneration}`
   const chatLayout = chatWorkspaceLayout(width, height)
   const compact = chatLayout.compact
-  const onScreenSessionId = compact && !mobileChatOpen ? null : (selectedSurface ? null : selected?.id ?? null)
+  const onScreenSessionId = compact && !mobileChatOpen ? null : (selectedSurface || selectedGroupChat ? null : selected?.id ?? null)
   // Each terminal tab opened in this app run stays mounted and connected while another tab or chat is in
   // front, as the desktop does, so a hidden shell still rings its bell and posts notifications. A tab never opened
   // does not connect.
@@ -200,6 +202,12 @@ function AppShellContent() {
     if (id && id !== shownSurfaceId.current && compact && !mobileChatOpen) openMobileChat()
     shownSurfaceId.current = id
   }, [compact, mobileChatOpen, openMobileChat, selectedSurface])
+  const shownGroupChatId = useRef<string | null>(null)
+  useEffect(() => {
+    const id = selectedGroupChat?.id ?? null
+    if (id && id !== shownGroupChatId.current && compact && !mobileChatOpen) openMobileChat()
+    shownGroupChatId.current = id
+  }, [compact, mobileChatOpen, openMobileChat, selectedGroupChat])
   const toggleSidebar = useCallback(() => {
     const next = !sidebarCollapsed
     setSidebarCollapsed(next)
@@ -228,6 +236,10 @@ function AppShellContent() {
   const quickNewSurface = useCallback(async (folder: string, kind: SurfaceKind) => {
     // Selecting the new tab brings the pane forward on a phone (the selectedSurface effect above).
     await useAppStore.getState().createSurface(kind, folder, profileGeneration)
+    requestAnimationFrame(dismissAppKeyboard)
+  }, [profileGeneration])
+  const quickNewGroupChat = useCallback(async (folder: string) => {
+    await useAppStore.getState().createGroupChat(folder, undefined, profileGeneration)
     requestAnimationFrame(dismissAppKeyboard)
   }, [profileGeneration])
   const quickNewChat = useCallback(async (preset?: { folder: string; backend: Backend }) => {
@@ -332,14 +344,14 @@ function AppShellContent() {
     void readSidebarCollapsed().then(collapsed => { if (active) setSidebarCollapsed(collapsed) })
     return () => { active = false }
   }, [])
-  useEffect(() => { if (!selectedId && !selectedSurface) setMobileChatOpen(false) }, [selectedId, selectedSurface])
+  useEffect(() => { if (!selectedId && !selectedSurface && !selectedGroupChat) setMobileChatOpen(false) }, [selectedId, selectedSurface, selectedGroupChat])
   // Folding a book-style device mid-chat drops from two panes to one: keep the
   // open chat in view instead of falling back to the list.
   const previousCompact = useRef(compact)
   useEffect(() => {
-    if (compact && !previousCompact.current && (selectedId || selectedSurface)) setMobileChatOpen(true)
+    if (compact && !previousCompact.current && (selectedId || selectedSurface || selectedGroupChat)) setMobileChatOpen(true)
     previousCompact.current = compact
-  }, [compact, selectedId, selectedSurface])
+  }, [compact, selectedId, selectedSurface, selectedGroupChat])
   useEffect(() => {
     if (!compact || !mobileChatOpen) return
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -452,17 +464,19 @@ function AppShellContent() {
 
   if (!initialized) return <View style={[styles.fill, { backgroundColor: colors.background }]}><Loading label="Starting AgentsDock" /></View>
 
-  const sidebar = <Sidebar key={`sidebar:${connectionKey}`} profiles={serverProfileItems} activeProfileId={activeProfileId} switchingProfileId={switchingProfileId} onSwitchServer={switchServer} onSetupServer={() => openServers('edit-active')} onManageServers={() => openServers('manage')} onSettings={openSettings} onTeamNetwork={openTeamNetwork} onNewChat={() => void quickNewChat()} onResumeChat={() => { setResumeChat(true); requestAnimationFrame(dismissAppKeyboard) }} onNewChatIn={(folder, backend) => void quickNewChat({ folder, backend })} onNewSurfaceIn={(folder, kind) => void quickNewSurface(folder, kind)} onOpenChat={() => { trackEvent('chat_opened'); openMobileChat() }} />
+  const sidebar = <Sidebar key={`sidebar:${connectionKey}`} profiles={serverProfileItems} activeProfileId={activeProfileId} switchingProfileId={switchingProfileId} onSwitchServer={switchServer} onSetupServer={() => openServers('edit-active')} onManageServers={() => openServers('manage')} onSettings={openSettings} onTeamNetwork={openTeamNetwork} onNewChat={() => void quickNewChat()} onResumeChat={() => { setResumeChat(true); requestAnimationFrame(dismissAppKeyboard) }} onNewChatIn={(folder, backend) => void quickNewChat({ folder, backend })} onNewSurfaceIn={(folder, kind) => void quickNewSurface(folder, kind)} onNewGroupChatIn={folder => void quickNewGroupChat(folder)} onOpenChat={() => { trackEvent('chat_opened'); openMobileChat() }} />
   // The collapsed rail stays mounted (see sidebarWidth), so it must also leave
   // the accessibility tree or screen readers land on invisible controls.
   const sidebarRail = <View style={{ width: sidebarWidth(width, sidebarCollapsed), overflow: 'hidden' }} accessibilityElementsHidden={sidebarCollapsed} importantForAccessibility={sidebarCollapsed ? 'no-hide-descendants' : 'auto'}>{sidebar}</View>
   const chat = selected
     ? <ChatScreen key={`${connectionKey}:${selected.id}`} sessionId={selected.id} compact={compact} inlineInspectorAvailable={chatLayout.inlineInspectorAvailable} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} onBack={closeMobileChat} onOptions={openOptions} onSearch={openSearch} onToggleInspector={() => setInspectorVisible(value => !value)} onReview={openReview} onChanges={() => openInspectorAction('changes')} onSetupServer={() => openServers('edit-active')} onOpenMcp={() => openClaudeMcp(selected.id)} onShellAction={action => { if (action === 'details') openOptions(); else if (action === 'new-chat') void quickNewChat(); else openInspectorAction(action) }} />
     : <NoChat connecting={connecting} onSettings={() => openServers('manage')} onShowChatList={!compact && sidebarCollapsed ? toggleSidebar : undefined} />
-  // A selected terminal or browser tab takes the chat's place until a chat is opened again.
+  // A selected terminal, browser tab, or group chat takes the chat's place until a chat is opened again.
   const content = selectedSurface
     ? terminalInFront ? null : <SurfaceScreen key={`${connectionKey}:${selectedSurface.id}`} surface={selectedSurface} active compact={compact} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} onBack={closeMobileChat} />
-    : chat
+    : selectedGroupChat
+      ? <GroupChatScreen key={`${connectionKey}:group:${selectedGroupChat.id}`} group={selectedGroupChat} compact={compact} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} onBack={closeMobileChat} />
+      : chat
   // Kept terminal tabs, in a fixed order so that switching tabs never moves a web view; the hidden ones stay laid
   // out at full size, so their shells keep their width.
   const terminalLayer = keptTerminals.map(surface => {
@@ -471,13 +485,13 @@ function AppShellContent() {
       <SurfaceScreen surface={surface} active={front} compact={compact} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={toggleSidebar} onBack={closeMobileChat} />
     </View>
   })
-  const mobilePaneOpen = mobileChatOpen && Boolean(selectedSurface || selected)
+  const mobilePaneOpen = mobileChatOpen && Boolean(selectedSurface || selectedGroupChat || selected)
 
   return <View style={[styles.fill, { backgroundColor: colors.background }]}>
     <AndroidUpdateCoordinator />
     {error && !showServerSetup ? <View testID="global-error-slot" style={styles.errorSlot}><View style={[styles.error, { backgroundColor: colors.surface, borderColor: colors.red }]}><AlertCircle size={17} color={colors.red} /><View style={styles.errorContent}><Text style={[styles.errorText, { color: colors.text }]} numberOfLines={canCancelPendingServerUpdate ? 4 : 3}>{error}</Text>{canCancelPendingServerUpdate ? <Pressable accessibilityRole="button" accessibilityLabel="Cancel scheduled server update" accessibilityHint="Cancels the pending update so messages can be sent again" accessibilityState={{ disabled: cancelingServerUpdate, busy: cancelingServerUpdate }} testID="error-cancel-server-update" disabled={cancelingServerUpdate} onPress={() => { void cancelCurrentServerUpdate() }} style={({ pressed }) => [styles.errorAction, { backgroundColor: colors.raised, borderColor: colors.border, opacity: cancelingServerUpdate ? 0.45 : pressed ? 0.68 : 1 }]}>{cancelingServerUpdate ? <ActivityIndicator size="small" color={colors.blue} /> : <Text style={[styles.errorActionText, { color: colors.blue }]}>Cancel update</Text>}</Pressable> : null}</View>{!canCancelPendingServerUpdate ? <IconButton icon={Settings} size={15} onPress={openSettings} label="Settings" testID="error-settings" /> : null}<IconButton icon={X} size={15} onPress={clearError} disabled={cancelingServerUpdate} label="Dismiss" testID="error-dismiss" /></View></View> : null}
     {!showServerSetup ? <WaitingForYouBanner onScreenSessionId={onScreenSessionId} onOpen={sessionId => { void useAppStore.getState().selectSession(sessionId); openMobileChat() }} /> : null}
-    {compact ? <View style={styles.fill}>{sidebar}{modalScopeCurrent && (mobilePaneOpen || terminalLayer.length) ? <MobileChatPane open={mobilePaneOpen} width={width} backgroundColor={colors.background} onClose={closeMobileChat}>{mobilePaneOpen ? content : null}{terminalLayer}</MobileChatPane> : null}</View> : <View style={styles.workspace}>{sidebarRail}<View style={styles.chat}>{content}{terminalLayer}</View>{showInspector && selected && !selectedSurface && !isWelcomeSession(selected.id) ? <View style={{ width: Math.min(350, width * 0.29) }}><Inspector key={`inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => openInspectorAction('digest')} onJob={jobId => openInspectorAction('job', jobId)} onTerminal={() => openInspectorAction('terminal')} onProcesses={() => openInspectorAction('processes')} onTmux={() => openInspectorAction('tmux')} onChanges={() => openInspectorAction('changes')} /></View> : null}</View>}
+    {compact ? <View style={styles.fill}>{sidebar}{modalScopeCurrent && (mobilePaneOpen || terminalLayer.length) ? <MobileChatPane open={mobilePaneOpen} width={width} backgroundColor={colors.background} onClose={closeMobileChat}>{mobilePaneOpen ? content : null}{terminalLayer}</MobileChatPane> : null}</View> : <View style={styles.workspace}>{sidebarRail}<View style={styles.chat}>{content}{terminalLayer}</View>{showInspector && selected && !selectedSurface && !selectedGroupChat && !isWelcomeSession(selected.id) ? <View style={{ width: Math.min(350, width * 0.29) }}><Inspector key={`inspector:${connectionKey}:${selected.id}`} sessionId={selected.id} onDigest={() => openInspectorAction('digest')} onJob={jobId => openInspectorAction('job', jobId)} onTerminal={() => openInspectorAction('terminal')} onProcesses={() => openInspectorAction('processes')} onTmux={() => openInspectorAction('tmux')} onChanges={() => openInspectorAction('changes')} /></View> : null}</View>}
 
     <ServerSetupDialog
       visible={showServerSetup}
