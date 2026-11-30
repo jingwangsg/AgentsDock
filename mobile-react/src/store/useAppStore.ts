@@ -18,11 +18,17 @@ import type {
   CrossServerChats,
   TeamReference,
   CreateJobInput,
+  CreateGroupChatInput,
   CreateSessionInput,
   Event,
   FailedUpload,
   FolderOrder,
+  GroupChat,
+  GroupChatEvent,
+  GroupChatMemberRef,
   Health,
+  SendGroupMessageInput,
+  UpdateGroupChatInput,
   Job,
   JobRunResponse,
   JobRunHistoryPage,
@@ -820,6 +826,12 @@ interface AppState {
   /** The server's `surfaces_revision` that `surfaces` was read at; null until the first read. */
   surfacesRevision: number | null
   selectedSurfaceId: string | null
+  groupChats: GroupChat[]
+  groupChatsRevision: number | null
+  selectedGroupChatId: string | null
+  groupChatEvents: Record<string, GroupChatEvent[]>
+  groupChatHasMore: Record<string, boolean>
+  groupChatLoading: boolean
   snapshots: Record<string, Snapshot>
   historyWindow: HistoryWindow | null
   loadingSessionId: string | null
@@ -932,6 +944,17 @@ interface AppState {
   /** A web link from a chat opens in the app's browser tab: the tab already showing it, else a new one in the chat's folder. */
   openLinkInBrowser(url: string, sourceSessionId: string | null): Promise<void>
   selectSurface(surfaceId: string | null): void
+  refreshGroupChats(expectedGeneration?: number): Promise<void>
+  createGroupChat(folder: string, input?: Omit<CreateGroupChatInput, 'folder'>, expectedGeneration?: number): Promise<GroupChat | null>
+  selectGroupChat(groupId: string | null, expectedGeneration?: number): Promise<void>
+  loadOlderGroupChatEvents(groupId: string): Promise<number>
+  updateGroupChat(groupId: string, patch: UpdateGroupChatInput, expectedGeneration?: number): Promise<GroupChat | null>
+  deleteGroupChat(groupId: string, expectedGeneration?: number): Promise<boolean>
+  addGroupChatMembers(groupId: string, members: GroupChatMemberRef[], expectedGeneration?: number): Promise<boolean>
+  removeGroupChatMember(groupId: string, member: GroupChatMemberRef, expectedGeneration?: number): Promise<boolean>
+  sendGroupChatMessage(groupId: string, input: SendGroupMessageInput, expectedGeneration?: number): Promise<boolean>
+  stopGroupChat(groupId: string, expectedGeneration?: number): Promise<boolean>
+  markGroupChatRead(groupId: string, seq?: number, expectedGeneration?: number): Promise<void>
   updateSurface(surfaceId: string, patch: UpdateSurfaceInput, expectedGeneration?: number): Promise<boolean>
   reorderSurfaces(ids: string[], expectedGeneration?: number): Promise<void>
   removeSurface(surfaceId: string, expectedGeneration?: number): Promise<void>
@@ -1047,6 +1070,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   surfaces: [],
   surfacesRevision: null,
   selectedSurfaceId: null,
+  groupChats: [],
+  groupChatsRevision: null,
+  selectedGroupChatId: null,
+  groupChatEvents: {},
+  groupChatHasMore: {},
+  groupChatLoading: false,
   snapshots: {},
   historyWindow: null,
   loadingSessionId: null,
@@ -1135,6 +1164,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           surfaces: [],
           surfacesRevision: null,
           selectedSurfaceId: null,
+          groupChats: [],
+          groupChatsRevision: null,
+          selectedGroupChatId: null,
+          groupChatEvents: {},
+          groupChatHasMore: {},
+          groupChatLoading: false,
           pins,
           drafts: workspace.drafts,
           chatReferencesBySession: workspace.chatReferencesBySession ?? {},
@@ -1706,6 +1741,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     void updateBadge(get())
     // Read tabs now rather than at the next chat-list poll, a minute away.
     if (health.surfaces_revision !== undefined) void get().refreshSurfaces(scope.generation)
+    if (health.capabilities?.group_chats_v1?.available === true) void get().refreshGroupChats(scope.generation)
     // Only with the chat list loaded: a server without a shared folder order takes this device's, built from the chats' folders.
     if (sessionsResult.status === 'fulfilled') void syncFolderOrder(scope, health)
     const saves: Promise<void>[] = [saveCurrentWorkspace(get)]
@@ -1957,6 +1993,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Any device creating, changing, or closing a tab moves the revision; an unchanged one spares the list fetch.
       // Compare with the list's own revision: connecting and the runtime refresh store health without reading tabs.
       if (health.surfaces_revision !== undefined && health.surfaces_revision !== get().surfacesRevision) void get().refreshSurfaces(scope.generation)
+      if (
+        health.capabilities?.group_chats_v1?.available === true
+        && (hubProxyRemoteId(get().serverURL) !== null || health.group_chats_revision === undefined || health.group_chats_revision !== get().groupChatsRevision)
+      ) {
+        void get().refreshGroupChats(scope.generation)
+      }
       void syncFolderOrder(scope, health)
       // Chats that are not on screen have no timeline stream, so their turn
       // ends surface only here, when polled health drops them from `active`.
@@ -2037,7 +2079,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectSurface(surfaceId) {
-    set(state => ({ selectedSurfaceId: surfaceId && state.surfaces.some(surface => surface.id === surfaceId) ? surfaceId : null }))
+    stopGroupChatStream()
+    set(state => ({
+      selectedSurfaceId: surfaceId && state.surfaces.some(surface => surface.id === surfaceId) ? surfaceId : null,
+      selectedGroupChatId: null,
+    }))
   },
 
   async openLinkInBrowser(url, sourceSessionId) {
@@ -2164,6 +2210,242 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  async refreshGroupChats(expectedGeneration) {
+    let scope: ConnectionScope
+    try { scope = captureValidatedConnection(get, expectedGeneration) } catch { return }
+    const token = ++groupChatsRefreshToken
+    try {
+      const snapshot = await scope.client.listGroupChats()
+      if (!connectionIsCurrent(scope) || token !== groupChatsRefreshToken) return
+      const sorted = [...snapshot.groups].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+      set(state => ({
+        groupChats: sorted,
+        groupChatsRevision: get().health?.group_chats_revision ?? snapshot.revision,
+        selectedGroupChatId: sorted.some(item => item.id === state.selectedGroupChatId) ? state.selectedGroupChatId : null,
+      }))
+    } catch {
+      // Keep existing list on transient error or legacy hub.
+    }
+  },
+
+  async createGroupChat(folder, input, expectedGeneration) {
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope) return null
+    const entryIdentity = get().health?.server_identity?.trim() || undefined
+    try {
+      const group = await scope.client.createGroupChat({
+        folder,
+        ...input,
+        ...(entryIdentity && !input?.entry_server_identity ? { entry_server_identity: entryIdentity } : {}),
+      })
+      if (!connectionIsCurrent(scope)) return null
+      set(state => ({
+        groupChats: upsertMobileGroupChatList(state.groupChats, group),
+        selectedSurfaceId: null,
+        selectedGroupChatId: group.id,
+        groupChatEvents: { ...state.groupChatEvents, [group.id]: state.groupChatEvents[group.id] ?? [] },
+        groupChatHasMore: { ...state.groupChatHasMore, [group.id]: false },
+      }))
+      await get().selectGroupChat(group.id, scope.generation)
+      return group
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return null
+    }
+  },
+
+  async selectGroupChat(groupId, expectedGeneration) {
+    if (expectedGeneration !== undefined && expectedGeneration !== get().profileGeneration) return
+    if (!groupId) {
+      stopGroupChatStream()
+      set({ selectedGroupChatId: null, groupChatLoading: false })
+      return
+    }
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope) return
+    const selection = ++groupChatSelectionToken
+    // Foreground-only exclusivity: close surface tab, keep selectedSessionId intact underneath.
+    set({ selectedSurfaceId: null, selectedGroupChatId: groupId, groupChatLoading: true })
+    stopGroupChatStream()
+    try {
+      const detail = await scope.client.getGroupChat(groupId, { limit: 100 })
+      if (!connectionIsCurrent(scope) || selection !== groupChatSelectionToken) return
+      const mergedEvents = mergeMobileGroupEvents(get().groupChatEvents[groupId] ?? [], detail.events)
+      const lastSeq = mergedEvents.length ? mergedEvents[mergedEvents.length - 1].seq : detail.group.latest_seq
+      set(state => ({
+        groupChats: upsertMobileGroupChatList(state.groupChats, detail.group),
+        groupChatEvents: { ...state.groupChatEvents, [groupId]: mergedEvents },
+        groupChatHasMore: { ...state.groupChatHasMore, [groupId]: detail.has_more },
+        groupChatLoading: false,
+      }))
+      startGroupChatStream(scope, groupId, lastSeq)
+      if (detail.group.unread && lastSeq > 0) void get().markGroupChatRead(groupId, lastSeq, scope.generation)
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope) && selection === groupChatSelectionToken) {
+        set({ groupChatLoading: false, error: errorMessage(error) })
+      }
+    }
+  },
+
+  async loadOlderGroupChatEvents(groupId) {
+    const scope = validatedConnectionOrReport(get, set)
+    if (!scope) return 0
+    const existing = get().groupChatEvents[groupId] ?? []
+    const oldest = existing[0]?.seq
+    if (!oldest || oldest <= 1) return 0
+    try {
+      const detail = await scope.client.getGroupChat(groupId, { before: oldest, limit: 100 })
+      if (!connectionIsCurrent(scope)) return 0
+      set(state => ({
+        groupChats: upsertMobileGroupChatList(state.groupChats, detail.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeMobileGroupEvents(detail.events, state.groupChatEvents[groupId] ?? []),
+        },
+        groupChatHasMore: { ...state.groupChatHasMore, [groupId]: detail.has_more },
+      }))
+      return detail.events.length
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return 0
+    }
+  },
+
+  async updateGroupChat(groupId, patch, expectedGeneration) {
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope) return null
+    try {
+      const updated = await scope.client.updateGroupChat(groupId, patch)
+      if (!connectionIsCurrent(scope)) return null
+      set(state => ({ groupChats: upsertMobileGroupChatList(state.groupChats, updated) }))
+      return updated
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return null
+    }
+  },
+
+  async deleteGroupChat(groupId, expectedGeneration) {
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope) return false
+    try {
+      await scope.client.deleteGroupChat(groupId)
+      if (!connectionIsCurrent(scope)) return false
+      if (get().selectedGroupChatId === groupId) stopGroupChatStream()
+      set(state => {
+        const nextEvents = { ...state.groupChatEvents }
+        const nextHasMore = { ...state.groupChatHasMore }
+        delete nextEvents[groupId]
+        delete nextHasMore[groupId]
+        return {
+          groupChats: state.groupChats.filter(item => item.id !== groupId),
+          selectedGroupChatId: state.selectedGroupChatId === groupId ? null : state.selectedGroupChatId,
+          groupChatEvents: nextEvents,
+          groupChatHasMore: nextHasMore,
+        }
+      })
+      return true
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+
+  async addGroupChatMembers(groupId, members, expectedGeneration) {
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope || !members.length) return false
+    try {
+      const result = await scope.client.addGroupChatMembers(groupId, members)
+      if (!connectionIsCurrent(scope)) return false
+      set(state => ({
+        groupChats: upsertMobileGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeMobileGroupEvents(state.groupChatEvents[groupId] ?? [], result.events),
+        },
+      }))
+      return true
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+
+  async removeGroupChatMember(groupId, member, expectedGeneration) {
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope) return false
+    try {
+      const result = await scope.client.removeGroupChatMember(groupId, member)
+      if (!connectionIsCurrent(scope)) return false
+      set(state => ({
+        groupChats: upsertMobileGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeMobileGroupEvents(state.groupChatEvents[groupId] ?? [], [result.event]),
+        },
+      }))
+      return true
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+
+  async sendGroupChatMessage(groupId, input, expectedGeneration) {
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope) return false
+    try {
+      const result = await scope.client.sendGroupChatMessage(groupId, {
+        ...input,
+        client_request_id: input.client_request_id ?? newIdempotencyKey(),
+      })
+      if (!connectionIsCurrent(scope)) return false
+      set(state => ({
+        groupChats: upsertMobileGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeMobileGroupEvents(state.groupChatEvents[groupId] ?? [], [result.event]),
+        },
+      }))
+      return true
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+
+  async stopGroupChat(groupId, expectedGeneration) {
+    const scope = validatedConnectionOrReport(get, set, expectedGeneration)
+    if (!scope) return false
+    try {
+      const result = await scope.client.stopGroupChat(groupId)
+      if (!connectionIsCurrent(scope)) return false
+      set(state => ({
+        groupChats: upsertMobileGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeMobileGroupEvents(state.groupChatEvents[groupId] ?? [], [result.event]),
+        },
+      }))
+      return true
+    } catch (error) {
+      if (!isStaleConnectionError(error, scope)) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+
+  async markGroupChatRead(groupId, seq, expectedGeneration) {
+    let scope: ConnectionScope
+    try { scope = captureValidatedConnection(get, expectedGeneration) } catch { return }
+    try {
+      const updated = await scope.client.markGroupChatRead(groupId, seq)
+      if (!connectionIsCurrent(scope)) return
+      set(state => ({ groupChats: upsertMobileGroupChatList(state.groupChats, updated) }))
+    } catch {
+      // Ignore transient read receipt failures.
+    }
+  },
+
   async selectSession(sessionId, expectedGeneration, options) {
     if (expectedGeneration !== undefined && expectedGeneration !== get().profileGeneration) return
     const scope = captureConnection()
@@ -2172,11 +2454,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     cancelSyncRecovery(set)
     historyPagingEpoch += 1
     stopSelectedStream()
+    if (!options?.preserveSurface) stopGroupChatStream()
     const existing = get().snapshots[sessionId]
     set(state => ({
       selectedSessionId: sessionId,
-      // Opening a chat leaves the terminal or browser tab, unless syncing the underlying chat in the background.
+      // Opening a chat leaves the terminal, browser tab, or group chat, unless syncing the underlying chat in the background.
       selectedSurfaceId: options?.preserveSurface ? state.selectedSurfaceId : null,
+      selectedGroupChatId: options?.preserveSurface ? state.selectedGroupChatId : null,
       historyWindow: null,
       error: null,
       liveConnected: false,
@@ -4729,6 +5013,12 @@ async function prepareServerProfileActivation(
       surfaces: [],
       surfacesRevision: null,
       selectedSurfaceId: null,
+      groupChats: [],
+      groupChatsRevision: null,
+      selectedGroupChatId: null,
+      groupChatEvents: {},
+      groupChatHasMore: {},
+      groupChatLoading: false,
       selectedSessionId: selected,
       snapshots: selected && snapshot ? { [selected]: snapshot } : {},
       subagentsBySession: {},
@@ -5159,6 +5449,12 @@ async function acceptHealthIdentity(
         surfaces: [],
         surfacesRevision: null,
         selectedSurfaceId: null,
+        groupChats: [],
+        groupChatsRevision: null,
+        selectedGroupChatId: null,
+        groupChatEvents: {},
+        groupChatHasMore: {},
+        groupChatLoading: false,
         pins,
         drafts: workspace.drafts,
         chatReferencesBySession: workspace.chatReferencesBySession ?? {},
@@ -6307,6 +6603,65 @@ let backgroundTurnIds = new Set<string>()
  * merges exactly like a polled row, so the sidebar, the waiting banner and both
  * notifications follow within a second.
  */
+let groupChatsRefreshToken = 0
+let groupChatSelectionToken = 0
+let groupChatStreamStop: (() => void) | null = null
+let groupChatStreamLastSeq = 0
+
+function upsertMobileGroupChatList(list: GroupChat[], incoming: GroupChat): GroupChat[] {
+  const next = list.some(item => item.id === incoming.id)
+    ? list.map(item => (item.id === incoming.id ? incoming : item))
+    : [incoming, ...list]
+  return [...next].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+}
+
+function mergeMobileGroupEvents(existing: GroupChatEvent[], incoming: GroupChatEvent[]): GroupChatEvent[] {
+  if (!incoming.length) return existing
+  const bySeq = new Map<number, GroupChatEvent>()
+  for (const event of existing) bySeq.set(event.seq, event)
+  for (const event of incoming) bySeq.set(event.seq, event)
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+}
+
+function stopGroupChatStream(): void {
+  const stop = groupChatStreamStop
+  groupChatStreamStop = null
+  groupChatStreamLastSeq = 0
+  stop?.()
+}
+
+function startGroupChatStream(scope: ConnectionScope, groupId: string, initialLastSeq: number): void {
+  stopGroupChatStream()
+  groupChatStreamLastSeq = Math.max(0, initialLastSeq)
+  groupChatStreamStop = scope.client.groupChatEventStream(
+    groupId,
+    () => (groupChatStreamLastSeq > 0 ? groupChatStreamLastSeq : undefined),
+    {
+      canConnect: () => NativeAppState.currentState === 'active',
+      onPacket: packet => {
+        if (!connectionIsCurrent(scope)) return
+        if (packet.event && packet.event.seq > groupChatStreamLastSeq) {
+          groupChatStreamLastSeq = packet.event.seq
+        }
+        useAppStore.setState(state => ({
+          groupChats: upsertMobileGroupChatList(state.groupChats, packet.group),
+          ...(packet.event
+            ? {
+                groupChatEvents: {
+                  ...state.groupChatEvents,
+                  [groupId]: mergeMobileGroupEvents(state.groupChatEvents[groupId] ?? [], [packet.event]),
+                },
+              }
+            : {}),
+        }))
+        if (useAppStore.getState().selectedGroupChatId === groupId && packet.event && packet.group.unread) {
+          void useAppStore.getState().markGroupChatRead(groupId, packet.event.seq, scope.generation)
+        }
+      },
+    },
+  )
+}
+
 function startSessionSummaryStream(): void {
   stopSessionSummaryStream()
   const get = useAppStore.getState
@@ -6324,11 +6679,32 @@ function startSessionSummaryStream(): void {
     onFolderOrder: pushed => {
       if (NativeAppState.currentState === 'active' && pushed.server_identity === get().health?.server_identity) adoptFolderOrder(scope, pushed)
     },
+    onGroupChatSummary: group => {
+      if (!connectionIsCurrent(scope) || !get().connected) return
+      useAppStore.setState(state => ({ groupChats: upsertMobileGroupChatList(state.groupChats, group) }))
+    },
+    onGroupChatDeleted: groupId => {
+      if (!connectionIsCurrent(scope) || !get().connected) return
+      if (get().selectedGroupChatId === groupId) stopGroupChatStream()
+      useAppStore.setState(state => {
+        const nextEvents = { ...state.groupChatEvents }
+        const nextHasMore = { ...state.groupChatHasMore }
+        delete nextEvents[groupId]
+        delete nextHasMore[groupId]
+        return {
+          groupChats: state.groupChats.filter(item => item.id !== groupId),
+          selectedGroupChatId: state.selectedGroupChatId === groupId ? null : state.selectedGroupChatId,
+          groupChatEvents: nextEvents,
+          groupChatHasMore: nextHasMore,
+        }
+      })
+    },
   })
 }
 
 function stopSessionSummaryStream(): void {
   backgroundTurnIds.clear()
+  stopGroupChatStream()
   const stop = summaryStreamStop
   summaryStreamStop = null
   stop?.()

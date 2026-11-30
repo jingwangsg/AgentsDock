@@ -53,6 +53,7 @@ FILES = (
     "agentsdock_chats.py",
     "chat_mailbox.py",
     "cross_server_mail.py",
+    "group_chats.py",
     "agentsdock_emergency.py",
     "agentsdock_publish.py",
     "agentsdock_mail.py",

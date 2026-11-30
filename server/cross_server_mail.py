@@ -298,6 +298,7 @@ class End:
     identity: str
     name: str  # "" for the hub: the composer shows no server tag for its chats
     accepts_attachments = True  # False for a remote that predates mail attachments
+    group_chats_supported = True  # False for a remote that predates group_chats_v1
     # Where a chat created here without a working directory starts; "" when not known. A remote's is read
     # once, when the relay first reaches it: it only names the placeholder, the chat starts in the current one.
     default_cwd = ""
@@ -328,14 +329,19 @@ def advertises_attachments(health: dict | None) -> bool:
     return ((((health or {}).get("capabilities") or {}).get(CAPABILITY) or {}).get("attachments")) is True
 
 
+def advertises_group_chats(health: dict | None) -> bool:
+    return ((((health or {}).get("capabilities") or {}).get("group_chats_v1") or {}).get("available")) is True
+
+
 class RemoteEnd(End):
     def __init__(self, http: httpx.AsyncClient, server: Any, identity: str, *, accepts_attachments: bool = False,
-                 default_cwd: str = "") -> None:
+                 group_chats_supported: bool = False, default_cwd: str = "") -> None:
         self.http = http
         self.server = server
         self.identity = identity
         self.name = server.name
         self.accepts_attachments = accepts_attachments
+        self.group_chats_supported = group_chats_supported
         self.default_cwd = default_cwd
 
     async def _request(self, method: str, path: str, *, timeout: float = REMOTE_REQUEST_TIMEOUT, **kwargs: Any) -> Any:
@@ -442,6 +448,28 @@ class RemoteEnd(End):
                 detail = str((exc.response.json() or {}).get("detail") or "")
             raise Refused(detail or "HTTP 400") from exc
 
+    async def describe_group_member(self, session_id: str) -> dict:
+        return dict(await self._request("GET", f"/api/admin/group-chats/members/{session_id}"))
+
+    async def submit_group_dispatch(self, payload: dict) -> dict:
+        return dict((await self._request("POST", "/api/admin/group-chats/dispatches", json=payload)).get("receipt") or {})
+
+    async def get_group_dispatch(self, dispatch_id: str) -> dict | None:
+        response = await self.http.request(
+            "GET", f"http://127.0.0.1:{self.server.local_port}/api/admin/group-chats/dispatches/{dispatch_id}",
+            headers={"X-AgentsDock-Token": self.server.token}, timeout=REMOTE_REQUEST_TIMEOUT,
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return dict((response.json() or {}).get("receipt") or {})
+
+    async def cancel_group_dispatch(self, dispatch_id: str) -> dict | None:
+        return dict(await self._request("POST", f"/api/admin/group-chats/dispatches/{dispatch_id}/cancel", json={}))
+
+    async def retire_group_context(self, payload: dict) -> None:
+        await self._request("POST", "/api/admin/group-chats/contexts/retire", json=payload)
+
 
 class Relay:
     """Move outbox items between the hub and its remotes; the hub's pair registry decides."""
@@ -491,6 +519,7 @@ class Relay:
                 continue
             self.remote_ends[server.id] = RemoteEnd(self.remotes.http, server, identity,
                                                     accepts_attachments=advertises_attachments(health),
+                                                    group_chats_supported=advertises_group_chats(health),
                                                     default_cwd=str(health.get("default_cwd") or ""))
 
     async def _supervise(self) -> None:

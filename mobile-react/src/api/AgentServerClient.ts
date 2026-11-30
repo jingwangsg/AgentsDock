@@ -34,6 +34,16 @@ import type {
   CrossServerChatsSnapshot,
   CrossServerChatInput,
   CrossServerPairInput,
+  CreateGroupChatInput,
+  GroupChat,
+  GroupChatDetailSnapshot,
+  GroupChatEvent,
+  GroupChatListSnapshot,
+  GroupChatMember,
+  GroupChatMemberRef,
+  GroupChatStreamPacket,
+  SendGroupMessageInput,
+  UpdateGroupChatInput,
   CanvasCommentAnchor,
   CanvasCommentInput,
   CanvasCommentThread,
@@ -150,6 +160,8 @@ const TERMINAL_STREAM_PROTOCOL = 'agentsdock-terminal-v1'
 const SESSION_SUMMARY_STREAM_PROTOCOL = 'agentsdock-session-summaries-v1'
 // v1 plus folder_order packets; a server without it accepts v1 from the same offer.
 const SESSION_SUMMARY_STREAM_PROTOCOL_V2 = 'agentsdock-session-summaries-v2'
+// v2 plus group_chat_summary and group_chat_deleted packets (group_chats_v1).
+const SESSION_SUMMARY_STREAM_PROTOCOL_V3 = 'agentsdock-session-summaries-v3'
 
 /** A summary stream v2 packet: the shared folder order after a change. */
 export interface PushedFolderOrder extends FolderOrder {
@@ -1088,6 +1100,41 @@ export class AgentServerClient {
   async createCrossServerChat(input: CrossServerChatInput): Promise<Session> {
     return (await this.request<{ session: Session }>('/api/cross-server/chats', { method: 'POST', body: JSON.stringify(input) }, 30_000, false, 'standard', 'hub')).session
   }
+  listGroupChats(): Promise<GroupChatListSnapshot> {
+    return this.request('/api/group-chats', {}, 30_000, false, 'standard', 'hub')
+  }
+  async createGroupChat(input: CreateGroupChatInput): Promise<GroupChat> {
+    return (await this.request<{ group: GroupChat }>('/api/group-chats', { method: 'POST', body: JSON.stringify(input) }, 30_000, false, 'standard', 'hub')).group
+  }
+  getGroupChat(groupId: string, options?: { after?: number; before?: number; limit?: number }): Promise<GroupChatDetailSnapshot> {
+    const params = new URLSearchParams()
+    if (options?.after !== undefined) params.set('after', String(options.after))
+    if (options?.before !== undefined) params.set('before', String(options.before))
+    if (options?.limit !== undefined) params.set('limit', String(options.limit))
+    const query = params.toString()
+    return this.request(`/api/group-chats/${encodeURIComponent(groupId)}${query ? `?${query}` : ''}`, {}, 30_000, false, 'standard', 'hub')
+  }
+  async updateGroupChat(groupId: string, patch: UpdateGroupChatInput): Promise<GroupChat> {
+    return (await this.request<{ group: GroupChat }>(`/api/group-chats/${encodeURIComponent(groupId)}`, { method: 'PATCH', body: JSON.stringify(patch) }, 30_000, false, 'standard', 'hub')).group
+  }
+  async deleteGroupChat(groupId: string): Promise<void> {
+    await this.request(`/api/group-chats/${encodeURIComponent(groupId)}`, { method: 'DELETE' }, 30_000, false, 'standard', 'hub')
+  }
+  addGroupChatMembers(groupId: string, members: GroupChatMemberRef[]): Promise<{ group: GroupChat; added: GroupChatMember[]; events: GroupChatEvent[] }> {
+    return this.request(`/api/group-chats/${encodeURIComponent(groupId)}/members`, { method: 'POST', body: JSON.stringify({ members }) }, 30_000, false, 'standard', 'hub')
+  }
+  removeGroupChatMember(groupId: string, member: GroupChatMemberRef): Promise<{ group: GroupChat; event: GroupChatEvent }> {
+    return this.request(`/api/group-chats/${encodeURIComponent(groupId)}/members/remove`, { method: 'POST', body: JSON.stringify(member) }, 30_000, false, 'standard', 'hub')
+  }
+  sendGroupChatMessage(groupId: string, input: SendGroupMessageInput): Promise<{ group: GroupChat; event: GroupChatEvent; added_members: GroupChatMember[]; deduplicated: boolean }> {
+    return this.request(`/api/group-chats/${encodeURIComponent(groupId)}/messages`, { method: 'POST', body: JSON.stringify(input) }, 30_000, false, 'standard', 'hub')
+  }
+  stopGroupChat(groupId: string): Promise<{ group: GroupChat; event: GroupChatEvent; cancelled_count: number }> {
+    return this.request(`/api/group-chats/${encodeURIComponent(groupId)}/stop`, { method: 'POST', body: '{}' }, 30_000, false, 'standard', 'hub')
+  }
+  async markGroupChatRead(groupId: string, seq?: number): Promise<GroupChat> {
+    return (await this.request<{ group: GroupChat }>(`/api/group-chats/${encodeURIComponent(groupId)}/read`, { method: 'POST', body: JSON.stringify(seq !== undefined ? { seq } : {}) }, 30_000, false, 'standard', 'hub')).group
+  }
   agentHandoffRoutes(sessionId: string): Promise<AgentCrossChatRoutesSnapshot> {
     return this.get(`/api/sessions/${encodeURIComponent(sessionId)}/agent-handoff-routes`)
   }
@@ -1427,6 +1474,8 @@ export class AgentServerClient {
   sessionSummaryStream(handlers: {
     onSession: (session: Session) => void
     onFolderOrder: (packet: PushedFolderOrder) => void
+    onGroupChatSummary?: (group: GroupChat) => void
+    onGroupChatDeleted?: (groupId: string) => void
     onOpen: () => void
     canConnect?: () => boolean
   }): () => void {
@@ -1464,7 +1513,7 @@ export class AgentServerClient {
       clearConnectTimeout()
       clearStableConnectionTimer()
       const url = new URL(endpoint)
-      const protocols = [SESSION_SUMMARY_STREAM_PROTOCOL_V2, SESSION_SUMMARY_STREAM_PROTOCOL]
+      const protocols = [SESSION_SUMMARY_STREAM_PROTOCOL_V3, SESSION_SUMMARY_STREAM_PROTOCOL_V2, SESSION_SUMMARY_STREAM_PROTOCOL]
       if (handlers.canConnect && !handlers.canConnect()) return
       if (scope.configuration.websocketSubprotocolAuth && token) {
         protocols.push(`agentsdock-token.${base64(token).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`)
@@ -1493,12 +1542,17 @@ export class AgentServerClient {
       connectingSocket.onmessage = message => {
         if (stopped || socket !== connectingSocket) return
         try {
-          const packet = JSON.parse(String(message.data)) as { type?: unknown; session?: Session; server_identity?: unknown; order?: unknown; revision?: unknown }
+          const packet = JSON.parse(String(message.data)) as { type?: unknown; session?: Session; server_identity?: unknown; order?: unknown; revision?: unknown; group?: GroupChat; group_id?: unknown }
           if (packet.type === 'session_summary' && packet.session && typeof packet.session.id === 'string') handlers.onSession(packet.session)
           else if (
             packet.type === 'folder_order' && typeof packet.server_identity === 'string' && Number.isInteger(packet.revision)
             && Array.isArray(packet.order) && packet.order.every(name => typeof name === 'string')
           ) handlers.onFolderOrder(packet as PushedFolderOrder)
+          else if (packet.type === 'group_chat_summary' && packet.group && typeof packet.group.id === 'string') {
+            handlers.onGroupChatSummary?.(packet.group)
+          } else if (packet.type === 'group_chat_deleted' && typeof packet.group_id === 'string') {
+            handlers.onGroupChatDeleted?.(packet.group_id)
+          }
         } catch { /* malformed packets are ignored */ }
       }
       connectingSocket.onclose = event => {
@@ -1519,6 +1573,108 @@ export class AgentServerClient {
       stopped = true
       clearConnectTimeout()
       clearStableConnectionTimer()
+      if (retry) clearTimeout(retry)
+      retry = null
+      const activeSocket = socket
+      socket = null
+      unregister()
+      activeSocket?.close()
+    }
+    this.transportStops.add(stop)
+    connect()
+    return stop
+  }
+
+  groupChatEventStream(
+    groupId: string,
+    afterSeq: () => number | undefined,
+    handlers: {
+      onPacket: (packet: GroupChatStreamPacket) => void
+      onOpen?: () => void
+      canConnect?: () => boolean
+    },
+  ): () => void {
+    const scope = this.captureScope()
+    const baseURL = hubProxyBaseURL(scope.configuration.baseURL) ?? scope.configuration.baseURL
+    const token = scope.configuration.token
+    let socket: WebSocket | null = null
+    let stopped = false
+    let retryDelay = STREAM_RETRY_INITIAL_MS
+    let retry: ReturnType<typeof setTimeout> | null = null
+    let connectTimeout: ReturnType<typeof setTimeout> | null = null
+    let stableConnectionTimer: ReturnType<typeof setTimeout> | null = null
+    const clearTimers = () => {
+      if (connectTimeout) clearTimeout(connectTimeout)
+      if (stableConnectionTimer) clearTimeout(stableConnectionTimer)
+      connectTimeout = null
+      stableConnectionTimer = null
+    }
+    const unregister = () => { this.transportStops.delete(stop) }
+    const scheduleRetry = () => {
+      if (stopped || retry) return
+      const delay = retryDelay
+      retryDelay = Math.min(STREAM_RETRY_MAX_MS, retryDelay * 2)
+      retry = setTimeout(() => {
+        retry = null
+        connect()
+      }, delay)
+    }
+    const connect = () => {
+      if (stopped || !this.isAddressOpen) return
+      if (handlers.canConnect && !handlers.canConnect()) return
+      clearTimers()
+      const url = new URL(buildURL(baseURL, `/api/group-chats/${encodeURIComponent(groupId)}/events`))
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+      const after = afterSeq()
+      if (after !== undefined) url.searchParams.set('after', String(after))
+      const protocols = [EVENTS_STREAM_PROTOCOL]
+      if (scope.configuration.websocketSubprotocolAuth && token) {
+        protocols.push(`agentsdock-token.${base64(token).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`)
+      } else if (token) url.searchParams.set('token', token)
+      try {
+        socket = new WebSocket(url.toString(), protocols)
+      } catch {
+        scheduleRetry()
+        return
+      }
+      const connectingSocket = socket
+      connectTimeout = setTimeout(() => {
+        if (stopped || socket !== connectingSocket || connectingSocket.readyState !== WebSocket.CONNECTING) return
+        connectingSocket.close()
+      }, STREAM_CONNECT_TIMEOUT_MS)
+      connectingSocket.onopen = () => {
+        if (stopped || socket !== connectingSocket) return
+        clearTimers()
+        stableConnectionTimer = setTimeout(() => {
+          stableConnectionTimer = null
+          if (!stopped && socket === connectingSocket && connectingSocket.readyState === WebSocket.OPEN) retryDelay = STREAM_RETRY_INITIAL_MS
+        }, STREAM_STABLE_CONNECTION_MS)
+        handlers.onOpen?.()
+      }
+      connectingSocket.onmessage = message => {
+        if (stopped || socket !== connectingSocket) return
+        try {
+          const packet = JSON.parse(String(message.data)) as GroupChatStreamPacket
+          if ((packet.type === 'group_event' || packet.type === 'group_state') && packet.group_id === groupId && packet.group) {
+            handlers.onPacket(packet)
+          }
+        } catch { /* ignore malformed packets */ }
+      }
+      connectingSocket.onclose = event => {
+        clearTimers()
+        if (socket === connectingSocket) socket = null
+        if (stopped) return
+        if (FATAL_WEBSOCKET_CLOSE_CODES.has(event.code)) {
+          stopped = true
+          unregister()
+          return
+        }
+        scheduleRetry()
+      }
+    }
+    const stop = () => {
+      stopped = true
+      clearTimers()
       if (retry) clearTimeout(retry)
       retry = null
       const activeSocket = socket

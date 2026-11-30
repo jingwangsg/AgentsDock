@@ -1,8 +1,8 @@
 import { create } from 'zustand'
 import type {
-  AgentCrossChatRoutesSnapshot, AgentFile, Backend, BootstrapPayload, ChatReference, ChatSyncStatus, CreateSessionInput, CrossServerChats, Event, ForwardedPort, Health, Job, NativeFileRef, QueuedTurn, TeamReference,
+  AgentCrossChatRoutesSnapshot, AgentFile, Backend, BootstrapPayload, ChatReference, ChatSyncStatus, CreateSessionInput, CrossServerChats, Event, ForwardedPort, GroupChat, GroupChatEvent, GroupChatMemberRef, Health, Job, NativeFileRef, QueuedTurn, SendGroupMessageInput, TeamReference,
   ProfileBootstrapPayload, ProfileConnectionEvent, ProfileNotificationRoute, ProviderCommandSelection, PublicServerProfile, RuntimeCatalog, Session, SessionSnapshot,
-  ServerForceRestartConfirmation, SessionExportFormat, Surface, SurfaceKind, TimelinePage, UpdateServerProfilePatch, UpdateSurfaceInput, WorkspaceProfileScope
+  ServerForceRestartConfirmation, SessionExportFormat, Surface, SurfaceKind, TimelinePage, UpdateGroupChatInput, UpdateServerProfilePatch, UpdateSurfaceInput, WorkspaceProfileScope
 } from '@shared/types'
 import { updateQueuedTurns as reduceQueuedTurns } from '@shared/queue'
 import { unreadCount } from '@shared/chat-visibility'
@@ -239,6 +239,12 @@ interface AppState {
   surfaces: Surface[]
   surfacesRevision: number | undefined
   selectedSurfaceId: string | null
+  groupChats: GroupChat[]
+  groupChatsRevision: number | undefined
+  selectedGroupChatId: string | null
+  groupChatEvents: Record<string, GroupChatEvent[]>
+  groupChatHasMore: Record<string, boolean>
+  groupChatLoading: boolean
   inspectorVisible: boolean
   activeSessionIds: Set<string>
   turnAdmissionTokens: Record<string, string>
@@ -327,6 +333,17 @@ interface AppState {
   selectSurface(surfaceId: string): void
   updateSurface(surfaceId: string, patch: UpdateSurfaceInput): Promise<void>
   removeSurface(surfaceId: string): Promise<void>
+  refreshGroupChats(revision?: number): Promise<void>
+  createGroupChat(folder: string, title?: string, members?: GroupChatMemberRef[]): Promise<GroupChat | null>
+  selectGroupChat(groupId: string | null): Promise<void>
+  loadOlderGroupChatEvents(groupId: string): Promise<number>
+  updateGroupChat(groupId: string, patch: UpdateGroupChatInput): Promise<GroupChat | null>
+  deleteGroupChat(groupId: string): Promise<boolean>
+  addGroupChatMembers(groupId: string, members: GroupChatMemberRef[]): Promise<boolean>
+  removeGroupChatMember(groupId: string, member: GroupChatMemberRef): Promise<boolean>
+  sendGroupChatMessage(groupId: string, input: SendGroupMessageInput): Promise<boolean>
+  stopGroupChat(groupId: string): Promise<boolean>
+  markGroupChatRead(groupId: string, seq?: number): Promise<void>
   setArchivedCollapsed(value: boolean): void
   setInspectorVisible(value: boolean): void
   setModal<K extends keyof ModalState>(key: K, value: boolean): void
@@ -519,6 +536,37 @@ let surfacesRefreshToken = 0
 let surfacesRefreshInFlightRevision: number | null = null
 let surfaceFieldSeqCounter = 0
 const surfaceFieldSeqs = new Map<string, Partial<Record<keyof UpdateSurfaceInput, number>>>()
+let groupChatsRefreshToken = 0
+let groupChatsRefreshInFlight = false
+let groupChatSelectionToken = 0
+
+function upsertGroupChatList(list: GroupChat[], incoming: GroupChat): GroupChat[] {
+  const next = list.some(item => item.id === incoming.id)
+    ? list.map(item => (item.id === incoming.id ? incoming : item))
+    : [incoming, ...list]
+  return [...next].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+}
+
+function mergeGroupChatEventsList(existing: GroupChatEvent[], incoming: GroupChatEvent[]): GroupChatEvent[] {
+  if (!incoming.length) return existing
+  const bySeq = new Map<number, GroupChatEvent>()
+  for (const event of existing) bySeq.set(event.seq, event)
+  for (const event of incoming) bySeq.set(event.seq, event)
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+}
+
+function maybeRefreshGroupChatsForHealth(health: Health | null | undefined, get: () => AppState): void {
+  if (!health?.ok) return
+  if (health.capabilities?.group_chats_v1?.available !== true) return
+  if (!window.agentsDock?.groupChats) return
+  const state = get()
+  const activeProfile = state.profiles.find(profile => profile.id === state.activeProfileId)
+  const isProxy = Boolean(activeProfile && /\/api\/remote\/[^/]+\/?$/.test(activeProfile.serverUrl))
+  const revision = health.group_chats_revision
+  if (!isProxy && revision !== undefined && revision === state.groupChatsRevision) return
+  if (groupChatsRefreshInFlight) return
+  void state.refreshGroupChats(revision)
+}
 
 // localStorage, not setWorkspacePreference: switching servers keeps the layout.
 const INSPECTOR_VISIBLE_KEY = 'agentsdock:inspector-visible'
@@ -608,6 +656,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   surfaces: [],
   surfacesRevision: undefined,
   selectedSurfaceId: null,
+  groupChats: [],
+  groupChatsRevision: undefined,
+  selectedGroupChatId: null,
+  groupChatEvents: {},
+  groupChatHasMore: {},
+  groupChatLoading: false,
   // Archived starts collapsed on every launch and server switch; expanding it lasts only this session.
   archivedCollapsed: true,
   // The shared-chat page loads this store too; a browser that blocks storage throws on access.
@@ -757,7 +811,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (incompatible && get().error !== error) set({ error })
       // The revision moves whenever any device opens, renames, or closes a tab. The bootstrap may already
       // carry the current revision while no tab is loaded yet, so compare with the loaded list, not the last health.
-      if (connected && payload.health) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+      if (connected && payload.health) {
+        maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+        maybeRefreshGroupChatsForHealth(payload.health, get)
+      }
       if (connected && (!current.connected || serverInstanceChanged)) {
         const repairScope = captureProfileScope(get())
         for (const [sessionId, snapshot] of Object.entries(get().snapshots)) {
@@ -1113,6 +1170,41 @@ export const useAppStore = create<AppState>((set, get) => ({
           } } }
         })
       }),
+      window.agentsDock.events.on('group-chats:summary', payload => {
+        if (!profileEventMatches(payload, get())) return
+        set(state => ({ groupChats: upsertGroupChatList(state.groupChats, payload.group) }))
+      }),
+      window.agentsDock.events.on('group-chats:deleted', payload => {
+        if (!profileEventMatches(payload, get())) return
+        set(state => {
+          const nextEvents = { ...state.groupChatEvents }
+          const nextHasMore = { ...state.groupChatHasMore }
+          delete nextEvents[payload.groupId]
+          delete nextHasMore[payload.groupId]
+          return {
+            groupChats: state.groupChats.filter(item => item.id !== payload.groupId),
+            selectedGroupChatId: state.selectedGroupChatId === payload.groupId ? null : state.selectedGroupChatId,
+            groupChatEvents: nextEvents,
+            groupChatHasMore: nextHasMore
+          }
+        })
+      }),
+      window.agentsDock.events.on('group-chats:event', payload => {
+        if (!profileEventMatches(payload, get())) return
+        const { packet } = payload
+        const groupId = packet.group_id
+        set(state => {
+          const existing = state.groupChatEvents[groupId] ?? []
+          const nextList = packet.event ? mergeGroupChatEventsList(existing, [packet.event]) : existing
+          return {
+            groupChats: upsertGroupChatList(state.groupChats, packet.group),
+            ...(packet.event ? { groupChatEvents: { ...state.groupChatEvents, [groupId]: nextList } } : {})
+          }
+        })
+        if (get().selectedGroupChatId === groupId && packet.event && packet.group.unread) {
+          void get().markGroupChatRead(groupId, packet.event.seq)
+        }
+      }),
       window.agentsDock.events.on('native:notification', route => {
         void openProfileNotificationRoute(route, get).catch(error => get().setError(errorMessage(error)))
       }),
@@ -1144,7 +1236,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       // again only when the connection changes, so the cached health here can be the only copy of the
       // current tab revision for a long while.
       surfacesRefreshInFlightRevision = null
-      if (payload.health?.ok) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+      if (payload.health?.ok) {
+        maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+        maybeRefreshGroupChatsForHealth(payload.health, get)
+      }
       bufferingBootstrapConnections = false
       const bootstrapConnection = bootstrapConnections.get(bootstrapConnectionKey({
         profileId: payload.activeProfileId ?? '',
@@ -1211,7 +1306,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         forwardedPorts: [],
         forwardedPortsRevision: 0
       })
-      if (payload.health?.ok) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+      if (payload.health?.ok) {
+        maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+        maybeRefreshGroupChatsForHealth(payload.health, get)
+      }
       updateBadge(payload.sessions)
       workspaceTransition.follow(refreshProfileAfterBootstrap(payload.activeProfileId, payload.profileGeneration, get, set))
       await hydrateVisibleChatPanes(get)
@@ -1284,7 +1382,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         forwardedPorts: [],
         forwardedPortsRevision: 0
       })
-      if (payload.health?.ok) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+      if (payload.health?.ok) {
+        maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+        maybeRefreshGroupChatsForHealth(payload.health, get)
+      }
       updateBadge(payload.sessions)
       workspaceTransition.follow(refreshProfileAfterBootstrap(payload.activeProfileId, payload.profileGeneration, get, set))
       await hydrateVisibleChatPanes(get)
@@ -1325,8 +1426,14 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async selectSessionInPane(sessionId, pane, force = false, focus = true, suppressErrors = false) {
     if (get().switchingProfileId || !get().sessions.some(session => session.id === sessionId)) return
-    // Opening a chat by any route (sidebar, new chat, switcher, notification) leaves the terminal or browser tab.
-    if (get().selectedSurfaceId) set({ selectedSurfaceId: null })
+    // Opening a chat by any route (sidebar, new chat, switcher, notification) leaves the terminal, browser, or group chat foreground view.
+    if (get().selectedSurfaceId || get().selectedGroupChatId) {
+      const prevGroupId = get().selectedGroupChatId
+      set({ selectedSurfaceId: null, selectedGroupChatId: null })
+      if (prevGroupId) {
+        if (window.agentsDock?.groupChats) void window.agentsDock.groupChats.unsubscribe(prevGroupId).catch(() => undefined)
+      }
+    }
     const scope = captureProfileScope(get())
     const previousSync = get().syncBySession[sessionId]
     const previousFocusedSync = get().selectedSessionId === sessionId
@@ -2962,7 +3069,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   selectSurface(surfaceId) {
-    set({ selectedSurfaceId: get().surfaces.some(surface => surface.id === surfaceId) ? surfaceId : null })
+    const prevGroupId = get().selectedGroupChatId
+    set({
+      selectedSurfaceId: get().surfaces.some(surface => surface.id === surfaceId) ? surfaceId : null,
+      selectedGroupChatId: null
+    })
+    if (prevGroupId) {
+      if (window.agentsDock?.groupChats) void window.agentsDock.groupChats.unsubscribe(prevGroupId).catch(() => undefined)
+    }
   },
   async openLinkInBrowser(url, sourceSessionId) {
     const state = get()
@@ -3046,6 +3160,260 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!profileScopeMatches(scope, get())) return
       set({ error: errorMessage(error) })
       void get().refreshSurfaces()
+    }
+  },
+  async refreshGroupChats(targetRevision) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return
+    const token = ++groupChatsRefreshToken
+    groupChatsRefreshInFlight = true
+    try {
+      const snapshot = await window.agentsDock.groupChats.list(ws)
+      if (!profileScopeMatches(scope, get()) || token !== groupChatsRefreshToken) return
+      const sorted = [...snapshot.groups].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+      set(state => ({
+        groupChats: sorted,
+        selectedGroupChatId: sorted.some(item => item.id === state.selectedGroupChatId) ? state.selectedGroupChatId : null,
+        groupChatsRevision: targetRevision ?? snapshot.revision
+      }))
+    } catch {
+      // Legacy hub or transient error: keep current list without surfacing noisy errors on background polls.
+    } finally {
+      if (token === groupChatsRefreshToken) groupChatsRefreshInFlight = false
+    }
+  },
+  async createGroupChat(folder, title, members) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return null
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return null
+    try {
+      const group = await window.agentsDock.groupChats.create(ws, {
+        folder,
+        ...(title?.trim() ? { title: title.trim() } : {}),
+        ...(members?.length ? { members } : {})
+      })
+      if (!profileScopeMatches(scope, get())) return null
+      set(state => ({
+        groupChats: upsertGroupChatList(state.groupChats, group),
+        selectedSurfaceId: null,
+        selectedGroupChatId: group.id,
+        groupChatEvents: { ...state.groupChatEvents, [group.id]: state.groupChatEvents[group.id] ?? [] },
+        groupChatHasMore: { ...state.groupChatHasMore, [group.id]: false }
+      }))
+      await get().selectGroupChat(group.id)
+      return group
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return null
+    }
+  },
+  async selectGroupChat(groupId) {
+    const prevGroupId = get().selectedGroupChatId
+    const ws = captureWorkspaceScope(get())
+    if (!groupId) {
+      set({ selectedGroupChatId: null, groupChatLoading: false })
+      if (prevGroupId && window.agentsDock?.groupChats) {
+        void window.agentsDock.groupChats.unsubscribe(prevGroupId).catch(() => undefined)
+      }
+      return
+    }
+    if (get().switchingProfileId || !window.agentsDock?.groupChats || !ws) return
+    const scope = captureProfileScope(get())
+    const selection = ++groupChatSelectionToken
+    // Foreground-only exclusivity: close surface tab, keep underlying chat/split panes intact.
+    set({ selectedSurfaceId: null, selectedGroupChatId: groupId, groupChatLoading: true })
+    if (prevGroupId && prevGroupId !== groupId) {
+      void window.agentsDock.groupChats.unsubscribe(prevGroupId).catch(() => undefined)
+    }
+    try {
+      const detail = await window.agentsDock.groupChats.get(ws, groupId, { limit: 100 })
+      if (!profileScopeMatches(scope, get()) || selection !== groupChatSelectionToken) return
+      const mergedEvents = mergeGroupChatEventsList(get().groupChatEvents[groupId] ?? [], detail.events)
+      const lastSeq = mergedEvents.length ? mergedEvents[mergedEvents.length - 1].seq : detail.group.latest_seq
+      set(state => ({
+        groupChats: upsertGroupChatList(state.groupChats, detail.group),
+        groupChatEvents: { ...state.groupChatEvents, [groupId]: mergedEvents },
+        groupChatHasMore: { ...state.groupChatHasMore, [groupId]: detail.has_more },
+        groupChatLoading: false
+      }))
+      await window.agentsDock.groupChats.subscribe(ws, groupId, lastSeq)
+      if (detail.group.unread && lastSeq > 0) {
+        void get().markGroupChatRead(groupId, lastSeq)
+      }
+    } catch (error) {
+      if (profileScopeMatches(scope, get()) && selection === groupChatSelectionToken) {
+        set({ groupChatLoading: false, error: errorMessage(error) })
+      }
+    }
+  },
+  async loadOlderGroupChatEvents(groupId) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return 0
+    const ws = captureWorkspaceScope(get())
+    const scope = captureProfileScope(get())
+    if (!ws) return 0
+    const existing = get().groupChatEvents[groupId] ?? []
+    const oldest = existing[0]?.seq
+    if (!oldest || oldest <= 1) return 0
+    try {
+      const detail = await window.agentsDock.groupChats.get(ws, groupId, { before: oldest, limit: 100 })
+      if (!profileScopeMatches(scope, get())) return 0
+      set(state => ({
+        groupChats: upsertGroupChatList(state.groupChats, detail.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeGroupChatEventsList(detail.events, state.groupChatEvents[groupId] ?? [])
+        },
+        groupChatHasMore: { ...state.groupChatHasMore, [groupId]: detail.has_more }
+      }))
+      return detail.events.length
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return 0
+    }
+  },
+  async updateGroupChat(groupId, patch) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return null
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return null
+    try {
+      const updated = await window.agentsDock.groupChats.update(ws, groupId, patch)
+      if (!profileScopeMatches(scope, get())) return null
+      set(state => ({ groupChats: upsertGroupChatList(state.groupChats, updated) }))
+      return updated
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return null
+    }
+  },
+  async deleteGroupChat(groupId) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return false
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return false
+    try {
+      await window.agentsDock.groupChats.delete(ws, groupId)
+      if (!profileScopeMatches(scope, get())) return false
+      set(state => {
+        const nextEvents = { ...state.groupChatEvents }
+        const nextHasMore = { ...state.groupChatHasMore }
+        delete nextEvents[groupId]
+        delete nextHasMore[groupId]
+        return {
+          groupChats: state.groupChats.filter(item => item.id !== groupId),
+          selectedGroupChatId: state.selectedGroupChatId === groupId ? null : state.selectedGroupChatId,
+          groupChatEvents: nextEvents,
+          groupChatHasMore: nextHasMore
+        }
+      })
+      return true
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+  async addGroupChatMembers(groupId, members) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats || !members.length) return false
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return false
+    try {
+      const result = await window.agentsDock.groupChats.addMembers(ws, groupId, members)
+      if (!profileScopeMatches(scope, get())) return false
+      set(state => ({
+        groupChats: upsertGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeGroupChatEventsList(state.groupChatEvents[groupId] ?? [], result.events)
+        }
+      }))
+      return true
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+  async removeGroupChatMember(groupId, member) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return false
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return false
+    try {
+      const result = await window.agentsDock.groupChats.removeMember(ws, groupId, member)
+      if (!profileScopeMatches(scope, get())) return false
+      set(state => ({
+        groupChats: upsertGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeGroupChatEventsList(state.groupChatEvents[groupId] ?? [], [result.event])
+        }
+      }))
+      return true
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+  async sendGroupChatMessage(groupId, input) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return false
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return false
+    const payload: SendGroupMessageInput = {
+      ...input,
+      client_request_id: input.client_request_id ?? secureRandomUUID()
+    }
+    try {
+      const result = await window.agentsDock.groupChats.sendMessage(ws, groupId, payload)
+      if (!profileScopeMatches(scope, get())) return false
+      set(state => ({
+        groupChats: upsertGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeGroupChatEventsList(state.groupChatEvents[groupId] ?? [], [result.event])
+        }
+      }))
+      return true
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+  async stopGroupChat(groupId) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return false
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return false
+    try {
+      const result = await window.agentsDock.groupChats.stop(ws, groupId)
+      if (!profileScopeMatches(scope, get())) return false
+      set(state => ({
+        groupChats: upsertGroupChatList(state.groupChats, result.group),
+        groupChatEvents: {
+          ...state.groupChatEvents,
+          [groupId]: mergeGroupChatEventsList(state.groupChatEvents[groupId] ?? [], [result.event])
+        }
+      }))
+      return true
+    } catch (error) {
+      if (profileScopeMatches(scope, get())) set({ error: errorMessage(error) })
+      return false
+    }
+  },
+  async markGroupChatRead(groupId, seq) {
+    if (get().switchingProfileId || !window.agentsDock?.groupChats) return
+    const scope = captureProfileScope(get())
+    const ws = captureWorkspaceScope(get())
+    if (!ws) return
+    try {
+      const updated = await window.agentsDock.groupChats.markRead(ws, groupId, seq)
+      if (!profileScopeMatches(scope, get())) return
+      set(state => ({ groupChats: upsertGroupChatList(state.groupChats, updated) }))
+    } catch {
+      // Non-critical read receipt error.
     }
   },
   setArchivedCollapsed(value) { set({ archivedCollapsed: value }) },
@@ -3537,6 +3905,12 @@ function workspaceStateFromBootstrap(
     surfaces: [],
     surfacesRevision: undefined,
     selectedSurfaceId: null,
+    groupChats: [],
+    groupChatsRevision: undefined,
+    selectedGroupChatId: null,
+    groupChatEvents: {},
+    groupChatHasMore: {},
+    groupChatLoading: false,
     // As for the sessions the server sends later: a collapsed folder opens for an alert in it or in one of its subfolders.
     collapsedFolders: new Set(payload.collapsedFolders.filter(folder => ![...emergencyFolders].some(alerted => folderIsWithin(alerted, folder)))),
     archivedCollapsed: payload.sessions.some(session => session.archived && !session.scheduled_job_run && activeEmergencyAlert(session))
@@ -3685,7 +4059,10 @@ async function runProfileRefresh(
         chatReferencesBySession,
         teamReferencesBySession
       })
-      if (payload.health?.ok) maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+      if (payload.health?.ok) {
+        maybeRefreshSurfacesForRevision(payload.health.surfaces_revision, get)
+        maybeRefreshGroupChatsForHealth(payload.health, get)
+      }
       updateBadge(payload.sessions)
       void hydrateVisibleChatPanes(get)
       return
@@ -3738,7 +4115,10 @@ async function runProfileRefresh(
         clearProfileVolatileState()
         pendingNamespaceAdoption = null
         set(workspaceStateFromBootstrap(recovered, selectedSessionId, true, layout))
-        if (recovered.health?.ok) maybeRefreshSurfacesForRevision(recovered.health.surfaces_revision, get)
+        if (recovered.health?.ok) {
+          maybeRefreshSurfacesForRevision(recovered.health.surfaces_revision, get)
+          maybeRefreshGroupChatsForHealth(recovered.health, get)
+        }
         updateBadge(recovered.sessions)
         void hydrateVisibleChatPanes(get)
       } catch (recoveryError) {
@@ -3912,6 +4292,12 @@ function releaseFailedNamespaceAdoption(
     surfaces: [],
     surfacesRevision: undefined,
     selectedSurfaceId: null,
+    groupChats: [],
+    groupChatsRevision: undefined,
+    selectedGroupChatId: null,
+    groupChatEvents: {},
+    groupChatHasMore: {},
+    groupChatLoading: false,
     chatPanes: { primary: selectedSessionId, secondary: null },
     focusedChatPane: 'primary',
     snapshots: {},
@@ -4035,6 +4421,9 @@ function clearProfileVolatileState(): void {
   surfacesRefreshToken += 1
   surfacesRefreshInFlightRevision = null
   surfaceFieldSeqs.clear()
+  groupChatsRefreshToken += 1
+  groupChatsRefreshInFlight = false
+  groupChatSelectionToken += 1
   pendingSessionPatchVersion = 0
   if (liveEventTimer != null) window.clearTimeout(liveEventTimer)
   liveEventTimer = null

@@ -1651,11 +1651,19 @@ try {
   await summaries.health()
   const pushedRows: string[] = []
   const pushedOrders: unknown[] = []
-  summaries.sessionSummaryStream({ onSession: row => { pushedRows.push(row.id) }, onFolderOrder: packet => { pushedOrders.push(packet) }, onOpen: () => undefined })
+  const pushedGroups: string[] = []
+  const deletedGroups: string[] = []
+  summaries.sessionSummaryStream({
+    onSession: row => { pushedRows.push(row.id) },
+    onFolderOrder: packet => { pushedOrders.push(packet) },
+    onGroupChatSummary: group => { pushedGroups.push(group.id) },
+    onGroupChatDeleted: groupId => { deletedGroups.push(groupId) },
+    onOpen: () => undefined,
+  })
   const summarySocket = FakeWebSocket.instances[0]
   assert(
-    JSON.stringify(summarySocket?.protocols) === JSON.stringify(['agentsdock-session-summaries-v2', 'agentsdock-session-summaries-v1', `agentsdock-token.${Buffer.from('summary-token').toString('base64url')}`]),
-    `The summary stream offers v2, then v1, then the token, got ${JSON.stringify(summarySocket?.protocols)}`,
+    JSON.stringify(summarySocket?.protocols) === JSON.stringify(['agentsdock-session-summaries-v3', 'agentsdock-session-summaries-v2', 'agentsdock-session-summaries-v1', `agentsdock-token.${Buffer.from('summary-token').toString('base64url')}`]),
+    `The summary stream offers v3, v2, then v1, then the token, got ${JSON.stringify(summarySocket?.protocols)}`,
   )
   summarySocket.emitOpen()
   const folderOrder = { type: 'folder_order', server_identity: 'srv-summary', order: ['Lab', 'General'], revision: 101 }
@@ -1664,9 +1672,12 @@ try {
     { ...folderOrder, order: ['Lab', 7], revision: 102 },
     { ...folderOrder, revision: '103' },
     { type: 'session_summary', server_identity: 'srv-summary', session: { id: 'chat-1' } },
+    { type: 'group_chat_summary', server_identity: 'srv-summary', group: { id: 'grp-1', title: 'Team' } },
+    { type: 'group_chat_deleted', server_identity: 'srv-summary', group_id: 'grp-1' },
   ]) summarySocket.onmessage?.({ data: JSON.stringify(packet) })
   assert(JSON.stringify(pushedOrders) === JSON.stringify([folderOrder]), `Only a well-formed folder_order packet reaches onFolderOrder, got ${JSON.stringify(pushedOrders)}`)
-  assert(pushedRows.join() === 'chat-1', 'Chat rows still reach onSession on v2')
+  assert(pushedRows.join() === 'chat-1', 'Chat rows still reach onSession on v3')
+  assert(pushedGroups.join() === 'grp-1' && deletedGroups.join() === 'grp-1', 'Group chat updates reach handlers on v3')
   summaries.dispose()
   globalThis.fetch = fetchBeforeNegotiation
 
@@ -1789,6 +1800,45 @@ try {
     assert(legacyConfig.protocols === undefined, 'legacy terminal WS omits subprotocols')
     modern.dispose()
     legacy.dispose()
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+}
+
+{
+  // Group chats live on the hub for proxy profiles ({hub}/api/remote/{id}) and on the active server directly otherwise.
+  const fetchBefore = globalThis.fetch
+  const calls: Array<{ url: string; method: string; token: string | null }> = []
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      token: new Headers(init?.headers).get('X-ZenithDock-Token'),
+    })
+    return Promise.resolve(new Response(JSON.stringify({
+      groups: [],
+      server_identity: 'hub-id',
+      revision: 1,
+      group: { id: 'grp-1', title: 'Team' },
+      event: { id: 'e1', seq: 1 },
+      added_members: [],
+      deduplicated: false,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+  }) as typeof fetch
+  try {
+    const proxied = new AgentServerClient('http://hub.example:7850/api/remote/mac-a', 'hub-secret')
+    await proxied.listGroupChats()
+    await proxied.createGroupChat({ folder: 'General', entry_server_identity: 'remote-a' })
+    await proxied.sendGroupChatMessage('grp-1', { text: 'hello' })
+    assert(
+      JSON.stringify(calls) === JSON.stringify([
+        { url: 'http://hub.example:7850/api/group-chats', method: 'GET', token: 'hub-secret' },
+        { url: 'http://hub.example:7850/api/group-chats', method: 'POST', token: 'hub-secret' },
+        { url: 'http://hub.example:7850/api/group-chats/grp-1/messages', method: 'POST', token: 'hub-secret' },
+      ]),
+      `Expected hub-hoisted group chat URLs, got ${JSON.stringify(calls)}`,
+    )
+    proxied.dispose()
   } finally {
     globalThis.fetch = fetchBefore
   }

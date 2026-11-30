@@ -3,12 +3,12 @@ import { AccessibilityInfo, Image, Platform, Pressable, StyleSheet, View, useWin
 import * as Clipboard from 'expo-clipboard'
 import DraggableFlatList, { ScaleDecorator, type DragEndParams } from 'react-native-draggable-flatlist'
 import { MenuView, type MenuAction, type MenuComponentRef } from './material/MenuView'
-import { Bell, CheckCircle2, ChevronDown, ChevronRight, FolderPlus, Globe, Network, Plus, RefreshCw, Search, Server, Settings, Terminal, GripVertical, Undo2, X } from 'lucide-react-native'
+import { Bell, CheckCircle2, ChevronDown, ChevronRight, FolderPlus, Globe, Network, Plus, RefreshCw, Search, Server, Settings, Terminal, GripVertical, Undo2, Users, X } from 'lucide-react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { client, noteUserScroll, useAppStore } from '../store/useAppStore'
 import { Alert } from '../lib/alert'
 import { radius, usePalette } from '../theme'
-import type { Backend, ChatSearchTarget, CrossServerChats, Session, Surface, SurfaceKind, TimelineSearchResult } from '../types'
+import type { Backend, ChatSearchTarget, CrossServerChats, GroupChat, Session, Surface, SurfaceKind, TimelineSearchResult } from '../types'
 import { buildHandoverMessage, routeHintMentionsAvailable, supportedCrossChatTargetBackends } from '../lib/chat-references'
 import { backendLabel, formatChatDateTime, isUnread, runtimeSummary } from '../lib/format'
 import { sidebarVisibleSessions, compareSessions, orderedSessionSections, providerSessionId, resolveSidebarDrop, sessionSection, sharesFolderOrder, sidebarFolderOrder } from '../lib/session-order'
@@ -24,6 +24,7 @@ import { sidebarContentResult } from '../lib/sidebar-search'
 import { isWelcomeSession } from '../lib/welcome-session'
 import { Text, TextInput } from './AppText'
 import { BackendMark } from './BackendMark'
+import { groupVisibleForServer } from './GroupChatScreen'
 import { ChatTargetPicker, useCrossServerTargets } from './Composer'
 import { useTextPrompt, type TextPromptOptions } from './TextPromptDialog'
 import { IconButton } from './ui'
@@ -36,7 +37,11 @@ const HANDOVER_NOTICE_TIMEOUT_MS = 4_500
 type FolderStatusKind = 'waiting' | 'running' | 'unread'
 /** Pixels a subfolder's header and rows are indented for each level below the top level. */
 const SUBFOLDER_INDENT = 14
-type Row = { kind: 'header'; key: string; title: string; folder: string; count: number; sessions: Session[] } | { kind: 'session'; key: string; session: Session; searchResult?: TimelineSearchResult } | { kind: 'surface'; key: string; surface: Surface }
+type Row =
+  | { kind: 'header'; key: string; title: string; folder: string; count: number; sessions: Session[] }
+  | { kind: 'session'; key: string; session: Session; searchResult?: TimelineSearchResult }
+  | { kind: 'surface'; key: string; surface: Surface }
+  | { kind: 'group'; key: string; group: GroupChat }
 
 type ProfileScope = {
   activeProfileId: string | null
@@ -67,7 +72,7 @@ function sessionScopeIsCurrent(scope: ProfileScope, sessionId: string): boolean 
     && state.sessions.some(session => session.id === sessionId)
 }
 
-export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitchServer, onSetupServer, onManageServers, onSettings, onTeamNetwork, onNewChat, onResumeChat, onNewChatIn, onNewSurfaceIn, onOpenChat }: {
+export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitchServer, onSetupServer, onManageServers, onSettings, onTeamNetwork, onNewChat, onResumeChat, onNewChatIn, onNewSurfaceIn, onNewGroupChatIn, onOpenChat }: {
   profiles: readonly ServerProfileListItem[]
   activeProfileId: string | null
   switchingProfileId?: string | null
@@ -80,6 +85,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
   onResumeChat: () => void
   onNewChatIn: (folder: string, backend: Backend) => void
   onNewSurfaceIn: (folder: string, kind: SurfaceKind) => void
+  onNewGroupChatIn?: (folder: string) => void
   onOpenChat?: () => void
 }) {
   const colors = usePalette()
@@ -93,6 +99,9 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
   const surfaces = useAppStore(state => state.surfaces)
   const selectedSurfaceId = useAppStore(state => state.selectedSurfaceId)
   const selectSurface = useAppStore(state => state.selectSurface)
+  const groupChats = useAppStore(state => state.groupChats)
+  const selectedGroupChatId = useAppStore(state => state.selectedGroupChatId)
+  const selectGroupChat = useAppStore(state => state.selectGroupChat)
   const active = useAppStore(state => state.activeSessionIds)
   const folderOrder = useAppStore(state => state.folderOrder)
   const collapsedFolders = useAppStore(state => state.collapsedFolders)
@@ -350,8 +359,9 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
       ? visible.filter(session => session.title.toLowerCase().includes(clean) || matchedByContent.has(session.id))
           .sort((a, b) => Number(b.title.toLowerCase().includes(clean)) - Number(a.title.toLowerCase().includes(clean)))
       : visible
-    // Tabs are not searched.
-    const sections = orderedSessionSections(filtered, folderOrder, true, !clean, clean ? [] : surfaces.map(surface => surface.folder))
+    const visibleGroups = groupChats.filter(group => groupVisibleForServer(group, health?.server_identity?.trim() || null))
+    const extraFolders = clean ? [] : [...surfaces.map(surface => surface.folder), ...visibleGroups.map(group => group.folder || 'General')]
+    const sections = orderedSessionSections(filtered, folderOrder, true, !clean, extraFolders)
     return sections.flatMap<Row>(section => {
       const folder = section.id
       // A collapsed folder hides its subfolders with its chats and tabs; its own header stays. A search lists every
@@ -362,8 +372,9 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
       // The header of a collapsed folder also counts and marks the chats and tabs of the subfolders it hides.
       const values = folderCollapsed ? sections.flatMap(inner => folderIsWithin(inner.id, folder) ? inner.sessions : []) : section.sessions
       const tabs = clean ? [] : surfaces.filter(surface => folderCollapsed ? folderIsWithin(surface.folder, folder) : surface.folder === folder)
+      const groups = clean ? [] : visibleGroups.filter(group => folderCollapsed ? folderIsWithin(group.folder || 'General', folder) : (group.folder || 'General') === folder)
       return [
-        { kind: 'header', key: `header:${folder}`, title: folderOwnName(folder), folder, count: values.length + tabs.length, sessions: values },
+        { kind: 'header', key: `header:${folder}`, title: folderOwnName(folder), folder, count: values.length + tabs.length + groups.length, sessions: values },
         ...((folderCollapsed ? [] : [
           ...values.map(session => ({
             kind: 'session' as const,
@@ -375,11 +386,12 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
             // transcript.
             searchResult: sidebarContentResult(session.title, clean, contentResults.get(session.id)),
           })),
+          ...groups.map(group => ({ kind: 'group' as const, key: `group:${group.id}`, group })),
           ...tabs.map(surface => ({ kind: 'surface' as const, key: surface.id, surface })),
         ])),
       ]
     })
-  }, [collapsed, folderOrder, query, searchResults, sessions, surfaces, selected])
+  }, [collapsed, folderOrder, groupChats, health?.server_identity, query, searchResults, sessions, surfaces, selected])
   const openSessionRow = useCallback((session: Session, result?: TimelineSearchResult) => {
     if (!sessionScopeIsCurrent(profileScope, session.id) || openingSearchResult.current) return
     dismissSearchKeyboard()
@@ -622,8 +634,13 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
       })().finally(() => setDropped(current => current?.data === data ? null : current))
       return
     }
-    // Chat and folder drops are judged without the tab rows, which sit after the chats of a folder.
-    const chatRows = data.filter((row): row is Exclude<Row, { kind: 'surface' }> => row.kind !== 'surface')
+    if (moved.kind === 'group') {
+      setDropped({ base: rows, data, refused: true })
+      setDropped(current => current?.data === data ? null : current)
+      return
+    }
+    // Chat and folder drops are judged without the tab or group rows, which sit after the chats of a folder.
+    const chatRows = data.filter((row): row is Exclude<Row, { kind: 'surface' } | { kind: 'group' }> => row.kind !== 'surface' && row.kind !== 'group')
     // A drop made while the server changed is refused (and drawn back) like any other.
     const drop = profileScopeIsCurrent(profileScope) ? resolveSidebarDrop(chatRows, chatRows.indexOf(moved), sessions, folders, sharesFolderOrder(health)) : null
     setDropped({ base: rows, data, refused: !drop })
@@ -728,8 +745,8 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
         onScrollBeginDrag={() => { noteUserScroll(); dismissSearchKeyboard() }}
         contentContainerStyle={styles.list}
         renderItem={({ item, drag }) => {
-          // A subfolder's header, chats and tabs are indented by its depth. Pinned and Archived are top-level sections.
-          const folder = item.kind === 'header' ? item.folder : item.kind === 'surface' ? item.surface.folder : sessionSection(item.session)
+          // A subfolder's header, chats, groups and tabs are indented by its depth. Pinned and Archived are top-level sections.
+          const folder = item.kind === 'header' ? item.folder : item.kind === 'surface' ? item.surface.folder : item.kind === 'group' ? (item.group.folder || 'General') : sessionSection(item.session)
           return <ScaleDecorator activeScale={1.03}><View style={{ marginLeft: SUBFOLDER_INDENT * folderSegments(folder).slice(1).length }}>{item.kind === 'header' ? <FolderHeader
           item={item}
           status={query.trim() ? [] : folderStatusKinds(item.sessions, active)}
@@ -737,6 +754,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
           collapsed={collapsed.has(item.folder)}
           backends={chatBackends}
           geminiError={geminiError}
+          groupChatsAvailable={health?.capabilities?.group_chats_v1?.available === true}
           folders={folders}
           canMoveUp={Boolean(folderNeighbor(item.folder, 'up'))}
           canMoveDown={Boolean(folderNeighbor(item.folder, 'down'))}
@@ -754,10 +772,24 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
           onMove={direction => moveFolder(item.folder, direction)}
           onNewChat={backend => onNewChatIn(item.folder, backend)}
           onNewSurface={kind => onNewSurfaceIn(item.folder, kind)}
+          onNewGroupChat={() => onNewGroupChatIn?.(item.folder)}
           onNewSubfolder={() => createFolder(item.folder)}
           onRename={() => renameFolder(item.folder)}
           onMoveTo={destination => { void renameFolderTo(profileScope, item.folder, folderPathIn(destination, folderOwnName(item.folder))) }}
           onDelete={() => deleteFolder(item.folder)}
+        /> : item.kind === 'group' ? <GroupChatRow
+          group={item.group}
+          profileScope={profileScope}
+          selected={selectedGroupChatId === item.group.id}
+          folders={folders}
+          onDismissKeyboard={dismissSearchKeyboard}
+          onLift={openMenu => lift(openMenu, drag)}
+          onPress={() => {
+            dismissSearchKeyboard()
+            void selectGroupChat(item.group.id, profileScope.profileGeneration)
+            onOpenChat?.()
+          }}
+          promptText={promptText}
         /> : item.kind === 'surface' ? <SurfaceRow
           surface={item.surface}
           onLift={openMenu => lift(openMenu, drag)}
@@ -776,7 +808,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
           return <SessionRow
             session={item.session}
             profileScope={profileScope}
-            selected={selected === item.session.id && !selectedSurfaceId}
+            selected={selected === item.session.id && !selectedSurfaceId && !selectedGroupChatId}
             running={active.has(item.session.id)}
             searchSnippet={item.searchResult?.snippet}
             opening={openingSearchResultId === item.searchResult?.event_id}
@@ -849,13 +881,14 @@ function folderStatusKinds(sessions: Session[], active: ReadonlySet<string>): Fo
 }
 const FOLDER_STATUS_LABEL: Record<FolderStatusKind, string> = { waiting: 'waiting for you', running: 'agent running', unread: 'unread messages' }
 
-function FolderHeader({ item, status, profileScope, collapsed, backends, geminiError, folders, canMoveUp, canMoveDown, onDismissKeyboard, onLift, onToggle, onMove, onNewChat, onNewSurface, onNewSubfolder, onRename, onMoveTo, onDelete }: {
+function FolderHeader({ item, status, profileScope, collapsed, backends, geminiError, groupChatsAvailable, folders, canMoveUp, canMoveDown, onDismissKeyboard, onLift, onToggle, onMove, onNewChat, onNewSurface, onNewGroupChat, onNewSubfolder, onRename, onMoveTo, onDelete }: {
   item: Extract<Row, { kind: 'header' }>
   status: FolderStatusKind[]
   profileScope: ProfileScope
   collapsed: boolean
   backends: Backend[]
   geminiError: string | null
+  groupChatsAvailable: boolean
   folders: string[]
   canMoveUp: boolean
   canMoveDown: boolean
@@ -865,6 +898,7 @@ function FolderHeader({ item, status, profileScope, collapsed, backends, geminiE
   onMove: (direction: 'up' | 'down') => void
   onNewChat: (backend: Backend) => void
   onNewSurface: (kind: SurfaceKind) => void
+  onNewGroupChat: () => void
   onNewSubfolder: () => void
   onRename: () => void
   /** null: to the top level. */
@@ -882,6 +916,7 @@ function FolderHeader({ item, status, profileScope, collapsed, backends, geminiE
     else if (id === 'gemini-unavailable' && geminiError) Alert.alert(backendLabel('gemini'), geminiError)
     else if (id === 'new-terminal') onNewSurface('terminal')
     else if (id === 'new-browser') onNewSurface('browser')
+    else if (id === 'new-group-chat') onNewGroupChat()
     else if (id === 'new-subfolder') onNewSubfolder()
     else if (id === 'rename') onRename()
     else if (id === 'move-top') onMoveTo(null)
@@ -899,6 +934,7 @@ function FolderHeader({ item, status, profileScope, collapsed, backends, geminiE
     ...(geminiError ? [{ id: 'gemini-unavailable', title: `New ${backendLabel('gemini')} chat · Unavailable`, image: 'plus' } satisfies MenuAction] : []),
     { id: 'new-terminal', title: 'New Terminal', image: 'terminal' },
     { id: 'new-browser', title: 'New Browser', image: 'globe' },
+    ...(groupChatsAvailable ? [{ id: 'new-group-chat', title: 'New Group Chat', image: 'person.3' } satisfies MenuAction] : []),
     { id: 'new-subfolder', title: 'New Subfolder', image: 'folder.badge.plus' },
     { id: 'rename', title: 'Rename Folder', image: 'pencil' },
     ...(parent !== null || destinations.length ? [{ id: 'move-to', title: 'Move Folder To', image: 'folder', subactions: [
@@ -1111,6 +1147,87 @@ function SessionRow({ session, profileScope, selected, running, searchSnippet, o
   // trailing edge and opened from the row's own long press instead.
   if (welcome) return pressableRow
   return <View style={styles.sessionShell}>{pressableRow}<MenuView ref={menu} testID={`chat-actions-${session.id}`} title={session.title} actions={actions} onPressAction={event => runAction(event.nativeEvent.event)} style={styles.menuAnchor}><View style={styles.menuAnchorContent} /></MenuView></View>
+}
+
+function GroupChatRow({ group, profileScope, selected, folders, onDismissKeyboard, onLift, onPress, promptText }: {
+  group: GroupChat
+  profileScope: ProfileScope
+  selected: boolean
+  folders: string[]
+  onDismissKeyboard: () => void
+  onLift: (openMenu: () => void) => void
+  onPress: () => void
+  promptText: (options: TextPromptOptions) => Promise<string | null>
+}) {
+  const colors = usePalette()
+  const updateGroupChat = useAppStore(state => state.updateGroupChat)
+  const deleteGroupChat = useAppStore(state => state.deleteGroupChat)
+  const menu = useRef<MenuComponentRef>(null)
+  const destinations = folders.filter(folder => folder !== (group.folder || 'General'))
+  const actions: MenuAction[] = [
+    { id: 'rename', title: 'Rename Group Chat', image: 'pencil' },
+    ...(destinations.length ? [{
+      id: 'move',
+      title: 'Move to Folder',
+      image: 'folder',
+      subactions: destinations.map(folder => ({ id: `move:${encodeURIComponent(folder)}`, title: folder } satisfies MenuAction)),
+    } satisfies MenuAction] : []),
+    { id: 'delete', title: 'Delete Group Chat', image: 'trash', attributes: { destructive: true } },
+  ]
+  const runAction = (id: string) => {
+    if (!profileScopeIsCurrent(profileScope)) return
+    if (id === 'rename') {
+      onDismissKeyboard()
+      void promptText({
+        title: 'Rename Group Chat',
+        initialValue: group.title,
+        confirmLabel: 'Rename',
+        placeholder: 'Group chat title',
+      }).then(value => {
+        const next = value?.trim()
+        if (next && next !== group.title && profileScopeIsCurrent(profileScope)) {
+          void updateGroupChat(group.id, { title: next }, profileScope.profileGeneration)
+        }
+      })
+    } else if (id.startsWith('move:')) {
+      void updateGroupChat(group.id, { folder: decodeURIComponent(id.slice(5)) }, profileScope.profileGeneration)
+    } else if (id === 'delete') {
+      Alert.alert(
+        'Delete Group Chat',
+        `Delete "${group.title}"? Member agents' own chats are not affected.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Delete', style: 'destructive', onPress: () => void deleteGroupChat(group.id, profileScope.profileGeneration) },
+        ],
+      )
+    }
+  }
+  const subline = `${group.members.length === 1 ? '1 agent' : `${group.members.length} agents`}${group.running ? ' · Running' : ''}`
+  const row = (
+    <Pressable
+      testID={`group-row-${group.id}`}
+      accessibilityRole="button"
+      accessibilityLabel={group.title}
+      accessibilityHint="Tap to open. Long press for group chat actions."
+      accessibilityState={{ selected }}
+      delayLongPress={350}
+      onLongPress={() => onLift(() => menu.current?.show())}
+      onPress={() => { if (profileScopeIsCurrent(profileScope)) onPress() }}
+      style={({ pressed }) => [styles.session, styles.sessionInShell, {
+        backgroundColor: selected ? colors.selected : pressed ? colors.raised : colors.background,
+        borderColor: 'transparent',
+      }]}
+    >
+      {selected ? <View pointerEvents="none" style={[styles.selectedIndicator, { backgroundColor: colors.blue }]} /> : null}
+      <View style={[styles.backendStatus, styles.tabIcon]}><Users size={18} color={colors.blue} /></View>
+      <View style={styles.sessionText}>
+        <Text style={[styles.sessionTitle, { color: colors.text }]} numberOfLines={1}>{group.title}</Text>
+        <Text style={[styles.sessionMeta, styles.tabMeta, { color: colors.muted }]} numberOfLines={1}>{subline}</Text>
+      </View>
+      {group.running ? <View style={[styles.headerStatusDot, { backgroundColor: colors.green }]} /> : group.unread ? <View style={[styles.headerStatusDot, { backgroundColor: colors.blue }]} /> : null}
+    </Pressable>
+  )
+  return <View style={styles.sessionShell}>{row}<MenuView ref={menu} testID={`group-actions-${group.id}`} title={group.title} actions={actions} onPressAction={event => runAction(event.nativeEvent.event)} style={styles.menuAnchor}><View style={styles.menuAnchorContent} /></MenuView></View>
 }
 
 function SurfaceRow({ surface, profileScope, selected, onDismissKeyboard, onLift, onDragStart, onPress, promptText }: {

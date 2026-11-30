@@ -350,6 +350,20 @@ const api: AgentsDockAPI = {
     pair: (scope, input) => ipcRenderer.invoke('cross-server:pair', scope, input),
     createChat: (scope, input) => ipcRenderer.invoke('cross-server:create-chat', scope, input)
   },
+  groupChats: {
+    list: scope => ipcRenderer.invoke('group-chats:list', scope),
+    create: (scope, input) => ipcRenderer.invoke('group-chats:create', scope, input),
+    get: (scope, groupId, options) => ipcRenderer.invoke('group-chats:get', scope, groupId, options),
+    update: (scope, groupId, patch) => ipcRenderer.invoke('group-chats:update', scope, groupId, patch),
+    delete: (scope, groupId) => ipcRenderer.invoke('group-chats:delete', scope, groupId),
+    addMembers: (scope, groupId, members) => ipcRenderer.invoke('group-chats:members:add', scope, groupId, members),
+    removeMember: (scope, groupId, member) => ipcRenderer.invoke('group-chats:members:remove', scope, groupId, member),
+    sendMessage: (scope, groupId, input) => ipcRenderer.invoke('group-chats:messages:send', scope, groupId, input),
+    stop: (scope, groupId) => ipcRenderer.invoke('group-chats:stop', scope, groupId),
+    markRead: (scope, groupId, seq) => ipcRenderer.invoke('group-chats:read', scope, groupId, seq),
+    subscribe: (scope, groupId, afterSeq) => ipcRenderer.invoke('group-chats:subscribe', scope, groupId, afterSeq),
+    unsubscribe: groupId => ipcRenderer.invoke('group-chats:unsubscribe', groupId)
+  },
   agentTeamMailRoutes: {
     list: (scope, sessionId) => ipcRenderer.invoke('agent-team-mail-routes:list', scope, sessionId),
     remove: (scope, sessionId, routeId, expectedRevision) => ipcRenderer.invoke('agent-team-mail-routes:remove', scope, sessionId, routeId, expectedRevision)

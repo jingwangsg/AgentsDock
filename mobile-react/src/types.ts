@@ -783,6 +783,8 @@ export interface CrossServerChats {
   chats: ChatSearchTarget[]
   /** Hidden on the hub: offered for no new pair or chat. Absent from a hub older than hiding. */
   hidden?: boolean
+  /** True when the remote server advertises group_chats_v1 and can join group chats. */
+  group_chats_supported?: boolean
   /** That server's default directory (normally its home), where a chat created without a working directory starts. Absent from an older hub. */
   default_cwd?: string
 }
@@ -811,6 +813,149 @@ export interface CrossServerChatInput {
   backend: Backend
   model: string | null
   effort: string | null
+  client_request_id?: string
+}
+
+export interface GroupChatsCapability {
+  available: boolean
+  version: number
+  dispatch_protocol?: number
+  cross_server?: boolean
+  stream_protocol?: string
+  max_relay_rounds_default?: number
+  max_relay_rounds_limit?: number
+}
+
+export interface GroupChatMemberRef {
+  server_identity?: string
+  session_id: string
+}
+
+export interface GroupChatMember {
+  membership_id: string
+  key: string
+  server_identity: string
+  server_name: string
+  session_id: string
+  title: string
+  backend: Backend | string
+  joined_seq: number
+  last_delivered_seq: number
+  joined_at: string
+}
+
+export interface GroupChatActiveMember {
+  dispatch_id: string
+  membership_id: string
+  state: 'queued' | 'running'
+  wave_id: number
+  relay_round: number
+  run_id: string | null
+  queued_id: string | null
+  started_at: string
+}
+
+export interface GroupChatPendingCancellation {
+  dispatch_id: string
+  membership_id: string
+  member_key: string
+  server_identity: string
+  session_id: string
+  title: string
+  state: string
+}
+
+export interface GroupChat {
+  id: string
+  home_server_identity: string
+  home_server_name: string
+  entry_server_identity: string
+  folder: string
+  title: string
+  max_relay_rounds: number
+  wave_id: number
+  stop_epoch: number
+  latest_seq: number
+  last_read_seq: number
+  unread: boolean
+  member_count: number
+  members: GroupChatMember[]
+  active_members: Record<string, GroupChatActiveMember>
+  pending_cancellations: GroupChatPendingCancellation[]
+  running: boolean
+  created_at: string
+  updated_at: string
+  latest_event_at: string
+}
+
+export type GroupChatEventType =
+  | 'group_user_message'
+  | 'group_agent_message'
+  | 'group_member_joined'
+  | 'group_member_removed'
+  | 'group_relay_paused'
+  | 'group_delivery_error'
+  | 'group_stopped'
+
+export interface GroupChatEvent {
+  group_id: string
+  seq: number
+  id: string
+  type: GroupChatEventType | string
+  wave_id: number
+  relay_round: number
+  sender_kind: 'user' | 'agent' | 'system'
+  sender_membership_id: string | null
+  sender_server_identity: string | null
+  sender_server_name: string | null
+  sender_session_id: string | null
+  sender_title: string | null
+  sender_backend: string | null
+  text: string
+  dispatch_id: string | null
+  client_request_id: string | null
+  metadata: Record<string, unknown>
+  ts: string
+}
+
+export interface GroupChatListSnapshot {
+  groups: GroupChat[]
+  server_identity: string
+  revision: number
+}
+
+export interface GroupChatDetailSnapshot {
+  group: GroupChat
+  events: GroupChatEvent[]
+  has_more: boolean
+  latest_seq: number
+}
+
+export interface CreateGroupChatInput {
+  title?: string
+  folder?: string
+  entry_server_identity?: string
+  members?: GroupChatMemberRef[]
+  max_relay_rounds?: number
+}
+
+export interface UpdateGroupChatInput {
+  title?: string
+  folder?: string
+  max_relay_rounds?: number
+}
+
+export interface SendGroupMessageInput {
+  text: string
+  add_members?: GroupChatMemberRef[]
+  client_request_id?: string
+}
+
+export interface GroupChatStreamPacket {
+  type: 'group_event' | 'group_state'
+  group_id: string
+  event?: GroupChatEvent
+  group: GroupChat
 }
 
 /** Exact, user-selected Team Network recipient authority. Offsets are UTF-16. */
@@ -1739,7 +1884,9 @@ export interface HealthCapabilities {
   session_prefetch_v1?: { available: boolean; version: number }
   /** The shared folder order (GET/PUT `path`), pushed as folder_order packets on summary stream v2. */
   folder_order_v1?: { available: boolean; version: number; path: string; stream_protocol: string }
-  [key: string]: JsonValue | InteractiveProviderCapability | CursorBackendCapability | ScheduledJobsCapability | AgentEmergencyAlertsCapability | ProviderJobsAccessControlCapability | AgentTeamMailCapability | CrossChatHandoffsCapability | TeamHubV1Capability | ServerUpdatesCapability | WorkingDirectoryCompletionCapability | RemoteServersCapability | SessionRewindCapability | LocalProviderCommandsCapability | undefined
+  /** Cross-server group chats hosted on the hub or direct server. */
+  group_chats_v1?: GroupChatsCapability
+  [key: string]: JsonValue | InteractiveProviderCapability | CursorBackendCapability | ScheduledJobsCapability | AgentEmergencyAlertsCapability | ProviderJobsAccessControlCapability | AgentTeamMailCapability | CrossChatHandoffsCapability | TeamHubV1Capability | ServerUpdatesCapability | WorkingDirectoryCompletionCapability | RemoteServersCapability | SessionRewindCapability | LocalProviderCommandsCapability | GroupChatsCapability | undefined
 }
 
 /** A sidebar tab that is not a chat: a shell on the server, or a web page. The server keeps the list so every client shows the same tabs. */
@@ -1785,6 +1932,8 @@ export interface Health {
   surfaces_revision?: number
   /** Moves with every change to the shared folder order (folder_order_v1). */
   folder_order_revision?: number
+  /** Moves whenever a group chat on this host changes. */
+  group_chats_revision?: number
   api_contract_version?: number
   active?: string[]
   active_sessions?: string[]

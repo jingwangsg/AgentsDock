@@ -10,9 +10,9 @@ import {
 } from '@dnd-kit/core'
 import {
   Archive, ArchiveRestore, ArrowDown, ArrowUp, Bell, ChevronDown, ChevronRight, Clock3, Download, Folder, FolderPlus, Forward, Globe, GripVertical, Inbox, LoaderCircle, MoreHorizontal,
-  Columns2, Copy, History, PanelLeftClose, Pencil, Pin, PinOff, Plus, RefreshCw, Search, Settings, Share2, SquareTerminal, Trash2, Undo2, UsersRound, X
+  Columns2, Copy, History, PanelLeftClose, Pencil, Pin, PinOff, Plus, RefreshCw, Search, Settings, Share2, SquareTerminal, Trash2, Undo2, Users, UsersRound, X
 } from 'lucide-react'
-import type { Session, Surface } from '@shared/types'
+import type { GroupChat, Session, Surface } from '@shared/types'
 import { isHiddenRunChat, sessionUnread } from '@shared/chat-visibility'
 import { folderIsWithin, folderOwnName, folderParent, folderPathIn, folderSegments, folderTree } from '@shared/folders'
 import { completedPrefixForkAvailable } from '@shared/session-fork'
@@ -30,10 +30,11 @@ import { useTerminalStatus } from '../lib/terminal-status'
 import { getWorkspacePreference, setWorkspacePreference } from '../lib/workspace-preferences'
 import { handleMenuCommand, selectMailHintPending, selectBulletinHintPending, useAppStore } from '../store/app-store'
 import { BackendMark } from './BackendMark'
+import { groupVisibleForServer } from './GroupChatPane'
 import { ServerSelector } from './ServerSelector'
 import { ShortcutTooltip } from './ShortcutTooltip'
 
-interface Section { id: string; title: string; sessions: Session[]; surfaces: Surface[]; kind: 'pinned' | 'folder' | 'archived' | 'search' }
+interface Section { id: string; title: string; sessions: Session[]; surfaces: Surface[]; groupChats: GroupChat[]; kind: 'pinned' | 'folder' | 'archived' | 'search' }
 interface DropIndicator { id: string; placement: 'before' | 'after' | 'inside' }
 interface DragItemData { type: 'session' | 'folder'; label?: string; section?: string }
 
@@ -66,8 +67,10 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
   const sessions = useAppStore(state => state.sessions)
   const surfaces = useAppStore(state => state.surfaces)
   const selectedSurfaceId = useAppStore(state => state.selectedSurfaceId)
-  // While a terminal or browser tab is open, no chat row reads as selected.
-  const selectedId = useAppStore(state => state.selectedSurfaceId ? null : state.selectedSessionId)
+  const groupChats = useAppStore(state => state.groupChats)
+  const selectedGroupChatId = useAppStore(state => state.selectedGroupChatId)
+  // While a terminal, browser tab, or group chat is open, no chat row reads as selected.
+  const selectedId = useAppStore(state => (state.selectedSurfaceId || state.selectedGroupChatId) ? null : state.selectedSessionId)
   // A run chat stays listed while it is the open chat, also behind a terminal or browser tab.
   const openSessionId = useAppStore(state => state.selectedSessionId)
   const chatPanes = useAppStore(state => state.chatPanes)
@@ -94,7 +97,11 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
   const sidebarScrollingUntil = useRef(0)
   const sidebarScrollTimer = useRef<number | null>(null)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: SIDEBAR_LONG_PRESS }))
-  const sections = useMemo(() => buildSections(listedSessions, folderOrder, '', undefined, surfaces), [listedSessions, folderOrder, surfaces, getLocale()])
+  const visibleGroupChats = useMemo(
+    () => groupChats.filter(group => groupVisibleForServer(group, serverIdentity)),
+    [groupChats, serverIdentity]
+  )
+  const sections = useMemo(() => buildSections(listedSessions, folderOrder, '', undefined, surfaces, visibleGroupChats), [listedSessions, folderOrder, surfaces, visibleGroupChats, getLocale()])
   const computedFolders = useMemo(() => sidebarFolders(listedSessions, folderOrder), [folderOrder, listedSessions])
   const stableFolders = useRef(computedFolders)
   if (!stringArraysEqual(stableFolders.current, computedFolders)) stableFolders.current = computedFolders
@@ -292,6 +299,7 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
               section={section}
               selectedId={selectedId}
               selectedSurfaceId={selectedSurfaceId}
+              selectedGroupChatId={selectedGroupChatId}
               chatPanes={chatPanes}
               collapsed={sectionCollapsed}
               headerSessions={headerSessions}
@@ -301,7 +309,7 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
               isSidebarScrolling={isSidebarScrolling}
             />
           })}
-          {!sections.some(section => section.sessions.length || section.surfaces.length) && <div className="sidebar-empty">{t("ui.Sidebar.Sidebar.no_chats_found_14dbfb5")}</div>}
+          {!sections.some(section => section.sessions.length || section.surfaces.length || section.groupChats.length) && <div className="sidebar-empty">{t("ui.Sidebar.Sidebar.no_chats_found_14dbfb5")}</div>}
         </div>
         <DragOverlay dropAnimation={null}>{dragging && <div className="drag-overlay"><GripVertical size={13} />{dragging.label}</div>}</DragOverlay>
       </DndContext>
@@ -312,8 +320,8 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
   )
 }
 
-function SidebarSection({ section, selectedId, selectedSurfaceId, chatPanes, collapsed, headerSessions, drop, suppressClick, folders, isSidebarScrolling }: {
-  section: Section; selectedId: string | null; selectedSurfaceId: string | null; chatPanes: { primary: string | null; secondary: string | null }; collapsed: boolean; headerSessions: Session[]; drop: DropIndicator | null; suppressClick: (id: string) => boolean
+function SidebarSection({ section, selectedId, selectedSurfaceId, selectedGroupChatId, chatPanes, collapsed, headerSessions, drop, suppressClick, folders, isSidebarScrolling }: {
+  section: Section; selectedId: string | null; selectedSurfaceId: string | null; selectedGroupChatId: string | null; chatPanes: { primary: string | null; secondary: string | null }; collapsed: boolean; headerSessions: Session[]; drop: DropIndicator | null; suppressClick: (id: string) => boolean
   folders: string[]; isSidebarScrolling: () => boolean
 }) {
   useLocale()
@@ -336,10 +344,82 @@ function SidebarSection({ section, selectedId, selectedSurfaceId, chatPanes, col
       {!collapsed && section.sessions.map(session => (
         <SessionRow key={session.id} session={session} selected={session.id === selectedId} visiblePane={splitOpen ? chatPanes.primary === session.id ? 'primary' : chatPanes.secondary === session.id ? 'secondary' : null : null} sectionId={section.id} dropIndicator={drop?.id === `session:${session.id}` ? `drop-${drop.placement}` : ''} suppressClick={suppressClick} folders={folders} isSidebarScrolling={isSidebarScrolling} />
       ))}
+      {!collapsed && section.groupChats.map(group => (
+        <GroupChatRow key={group.id} group={group} selected={group.id === selectedGroupChatId} folders={folders} />
+      ))}
       {!collapsed && section.surfaces.map(surface => (
         <SurfaceRow key={surface.id} surface={surface} selected={surface.id === selectedSurfaceId} />
       ))}
     </section>
+  )
+}
+
+function GroupChatRow({ group, selected, folders }: { group: GroupChat; selected: boolean; folders: string[] }) {
+  useLocale()
+  const select = () => {
+    window.dispatchEvent(new Event('agentsdock:close-teamspace'))
+    void useAppStore.getState().selectGroupChat(group.id)
+  }
+  const memberText = group.members.length === 1
+    ? t('groupChat.membersCount.one')
+    : t('groupChat.membersCount.other', { count: group.members.length })
+  const subline = group.running ? `${memberText} · ${t('groupChat.running')}` : memberText
+  const destinations = folders.filter(folder => folder !== group.folder)
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger asChild>
+        <div
+          className={`session-row group-chat-row ${selected ? 'selected' : ''}`}
+          role="button"
+          tabIndex={0}
+          onClick={select}
+          onKeyDown={event => { if (event.key === 'Enter') select() }}
+        >
+          <Users size={17} aria-hidden="true" />
+          <span className="session-copy">
+            <strong>{group.title}</strong>
+            <small>{subline}</small>
+          </span>
+          {group.running ? (
+            <LoaderCircle size={13} className="spin group-chat-row-spinner" aria-label={t('groupChat.running')} />
+          ) : group.unread ? (
+            <span className="status-dot unread" aria-label="unread" />
+          ) : null}
+        </div>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Content className="menu-content">
+          <MenuItem icon={Pencil} label={t('groupChat.renameMenu')} onSelect={() => {
+            select()
+            window.setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('agentsdock:rename-group-chat', { detail: { groupId: group.id } }))
+            }, 0)
+          }} />
+          {destinations.length > 0 && (
+            <ContextMenu.Sub>
+              <ContextMenu.SubTrigger className="menu-item">
+                <Folder size={14} />{t('groupChat.moveToFolder')}<ChevronRight size={13} className="submenu-arrow" />
+              </ContextMenu.SubTrigger>
+              <ContextMenu.Portal>
+                <ContextMenu.SubContent className="menu-content" sideOffset={3}>
+                  {destinations.map(folder => (
+                    <ContextMenu.Item key={folder} className="menu-item" onSelect={() => void useAppStore.getState().updateGroupChat(group.id, { folder })}>
+                      {folder}
+                    </ContextMenu.Item>
+                  ))}
+                </ContextMenu.SubContent>
+              </ContextMenu.Portal>
+            </ContextMenu.Sub>
+          )}
+          <ContextMenu.Separator className="menu-separator" />
+          <MenuItem icon={Trash2} label={t('groupChat.deleteMenu')} danger onSelect={() => {
+            if (window.confirm(t('groupChat.deleteConfirm', { title: group.title }))) {
+              void useAppStore.getState().deleteGroupChat(group.id)
+            }
+          }} />
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
   )
 }
 
@@ -443,6 +523,9 @@ function FolderHeader({ section, collapsed, headerSessions, drop, onToggle, supp
             title={geminiError} onSelect={() => useAppStore.getState().setError(geminiError)} />}
           <MenuItem icon={SquareTerminal} label={t('ui.sidebar.newTerminal')} onSelect={() => void useAppStore.getState().createSurface('terminal', section.title)} />
           <MenuItem icon={Globe} label={t('ui.sidebar.newBrowser')} onSelect={() => void useAppStore.getState().createSurface('browser', section.title)} />
+          {health?.capabilities?.group_chats_v1?.available === true && (
+            <MenuItem icon={Users} label={t('ui.sidebar.newGroupChat')} onSelect={() => void useAppStore.getState().createGroupChat(section.title)} />
+          )}
           <ContextMenu.Separator className="menu-separator" />
           <MenuItem icon={FolderPlus} label={t('ui.sidebar.newSubfolder')} onSelect={() => window.dispatchEvent(new CustomEvent('agentsdock:new-subfolder', { detail: { parent: section.title } }))} />
           <MenuItem icon={Pencil} label={t('ui.sidebar.renameFolder')} onSelect={() => window.dispatchEvent(new CustomEvent('agentsdock:rename-folder', { detail: { folder: section.title } }))} />
@@ -675,9 +758,9 @@ function MenuItem({ icon: Icon, label, onSelect, danger, disabled, title }: { ic
   return <ContextMenu.Item className={`menu-item ${danger ? 'danger' : ''}`} disabled={disabled} title={title} onSelect={onSelect}><Icon size={14} />{label}</ContextMenu.Item>
 }
 
-export function buildSections(sessions: Session[], folderOrder: string[], query: string, historySessionIds: Set<string> = new Set(), surfaces: Surface[] = []): Section[] {
+export function buildSections(sessions: Session[], folderOrder: string[], query: string, historySessionIds: Set<string> = new Set(), surfaces: Surface[] = [], groupChats: GroupChat[] = []): Section[] {
   const filtered = rankSessionsForSearch(sessions, query, historySessionIds)
-  if (query.trim()) return filtered.length ? [{ id: 'search', title: t("ui.Sidebar.buildSections.matches_98abff2"), sessions: filtered, surfaces: [], kind: 'search' }] : []
+  if (query.trim()) return filtered.length ? [{ id: 'search', title: t("ui.Sidebar.buildSections.matches_98abff2"), sessions: filtered, surfaces: [], groupChats: [], kind: 'search' }] : []
   const pinned = filtered.filter(session => session.pinned && !session.archived)
   const archived = filtered.filter(session => session.archived)
   const byFolder = new Map<string, Session[]>()
@@ -685,12 +768,20 @@ export function buildSections(sessions: Session[], folderOrder: string[], query:
     const folder = session.folder?.trim() || 'General'
     byFolder.set(folder, [...(byFolder.get(folder) ?? []), session])
   }
-  // A folder that only a terminal or browser tab lives in still gets listed, after the chat folders of its parent.
-  const folders = folderTree([...sidebarFolders(filtered, folderOrder), ...[...new Set(surfaces.map(surface => surface.folder))].sort()])
+  // A folder that only a terminal, browser tab, or group chat lives in still gets listed, after the chat folders of its parent.
+  const extraFolders = [...new Set([...surfaces.map(surface => surface.folder), ...groupChats.map(group => group.folder || 'General')])].sort()
+  const folders = folderTree([...sidebarFolders(filtered, folderOrder), ...extraFolders])
   return [
-    ...(pinned.length ? [{ id: 'pinned', title: t("ui.Sidebar.buildSections.pinned_f20c879"), sessions: pinned, surfaces: [], kind: 'pinned' as const }] : []),
-    ...folders.map(folder => ({ id: `folder:${folder}`, title: folder, sessions: byFolder.get(folder) ?? [], surfaces: surfaces.filter(surface => surface.folder === folder), kind: 'folder' as const })),
-    ...(archived.length ? [{ id: 'archived', title: t("ui.Sidebar.buildSections.archived_bdb8650"), sessions: archived, surfaces: [], kind: 'archived' as const }] : [])
+    ...(pinned.length ? [{ id: 'pinned', title: t("ui.Sidebar.buildSections.pinned_f20c879"), sessions: pinned, surfaces: [], groupChats: [], kind: 'pinned' as const }] : []),
+    ...folders.map(folder => ({
+      id: `folder:${folder}`,
+      title: folder,
+      sessions: byFolder.get(folder) ?? [],
+      surfaces: surfaces.filter(surface => surface.folder === folder),
+      groupChats: groupChats.filter(group => (group.folder || 'General') === folder),
+      kind: 'folder' as const
+    })),
+    ...(archived.length ? [{ id: 'archived', title: t("ui.Sidebar.buildSections.archived_bdb8650"), sessions: archived, surfaces: [], groupChats: [], kind: 'archived' as const }] : [])
   ]
 }
 

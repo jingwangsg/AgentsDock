@@ -1,7 +1,7 @@
 import { createReadStream, openAsBlob } from 'node:fs'
 import { parseProviderUsage, type ProviderUsageSnapshot, type UsageBackend } from '../shared/provider-usage'
 import { parseCodexAuthStatus } from '../shared/codex-auth'
-import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, HandoverTemplatePreference, RuntimeCliUpdate, SessionExportFormat, Surface, UpdateSurfaceInput } from '../shared/types'
+import type { BackgroundActivityItem, CanvasCommentAnchor, CanvasCommentInput, CanvasCommentThread, CanvasRecord, CanvasSummary, CodexKillWritersResult, CreateGroupChatInput, CreateSurfaceInput, CursorGoalInput, CursorRuntimeSnapshot, FolderOrder, GroupChat, GroupChatDetailSnapshot, GroupChatEvent, GroupChatListSnapshot, GroupChatMember, GroupChatMemberRef, GroupChatStreamPacket, HandoverTemplatePreference, RuntimeCliUpdate, SendGroupMessageInput, SessionExportFormat, Surface, UpdateGroupChatInput, UpdateSurfaceInput } from '../shared/types'
 import { parseCodexProviderConfiguration, parseCodexProviderModels, parseCodexProviderTestResult, validateCodexProviderInput, validateCodexProviderModelTestInput, validateCodexProviderSelection } from '../shared/codex-provider'
 import { randomUUID } from 'node:crypto'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
@@ -219,6 +219,8 @@ const SESSION_SUMMARY_STREAM_PROTOCOL = 'agentsdock-session-summaries-v1'
 // v1 plus folder_order packets carrying the shared folder order (folder_order_v1). An older server accepts only
 // v1 and sends chat rows alone.
 const SESSION_SUMMARY_STREAM_PROTOCOL_V2 = 'agentsdock-session-summaries-v2'
+// v2 plus group_chat_summary and group_chat_deleted packets (group_chats_v1).
+const SESSION_SUMMARY_STREAM_PROTOCOL_V3 = 'agentsdock-session-summaries-v3'
 const SESSION_SUMMARY_STREAM_MAX_PACKET_CHARS = 256 * 1024
 const EVENTS_STREAM_PROTOCOL = 'agentsdock-events-v1'
 const TERMINAL_STREAM_PROTOCOL = 'agentsdock-terminal-v1'
@@ -1657,6 +1659,65 @@ export class AgentServerClient {
     await this.post('/api/cross-server/pairs', input)
   }
 
+  listGroupChats(): Promise<GroupChatListSnapshot> {
+    return this.get('/api/group-chats')
+  }
+
+  async createGroupChat(input: CreateGroupChatInput): Promise<GroupChat> {
+    return (await this.post<{ group: GroupChat }>('/api/group-chats', input)).group
+  }
+
+  getGroupChat(
+    groupId: string,
+    options?: { after?: number; before?: number; limit?: number }
+  ): Promise<GroupChatDetailSnapshot> {
+    const params = new URLSearchParams()
+    if (options?.after !== undefined) params.set('after', String(options.after))
+    if (options?.before !== undefined) params.set('before', String(options.before))
+    if (options?.limit !== undefined) params.set('limit', String(options.limit))
+    const query = params.toString()
+    return this.get(`/api/group-chats/${encodeURIComponent(groupId)}${query ? `?${query}` : ''}`)
+  }
+
+  async updateGroupChat(groupId: string, patch: UpdateGroupChatInput): Promise<GroupChat> {
+    return (await this.patch<{ group: GroupChat }>(`/api/group-chats/${encodeURIComponent(groupId)}`, patch)).group
+  }
+
+  async deleteGroupChat(groupId: string): Promise<void> {
+    await this.delete(`/api/group-chats/${encodeURIComponent(groupId)}`)
+  }
+
+  addGroupChatMembers(
+    groupId: string,
+    members: GroupChatMemberRef[]
+  ): Promise<{ group: GroupChat; added: GroupChatMember[]; events: GroupChatEvent[] }> {
+    return this.post(`/api/group-chats/${encodeURIComponent(groupId)}/members`, { members })
+  }
+
+  removeGroupChatMember(
+    groupId: string,
+    member: GroupChatMemberRef
+  ): Promise<{ group: GroupChat; event: GroupChatEvent }> {
+    return this.post(`/api/group-chats/${encodeURIComponent(groupId)}/members/remove`, member)
+  }
+
+  sendGroupChatMessage(
+    groupId: string,
+    input: SendGroupMessageInput
+  ): Promise<{ group: GroupChat; event: GroupChatEvent; added_members: GroupChatMember[]; deduplicated: boolean }> {
+    return this.post(`/api/group-chats/${encodeURIComponent(groupId)}/messages`, input)
+  }
+
+  stopGroupChat(
+    groupId: string
+  ): Promise<{ group: GroupChat; event: GroupChatEvent; cancelled_count: number }> {
+    return this.post(`/api/group-chats/${encodeURIComponent(groupId)}/stop`, {})
+  }
+
+  async markGroupChatRead(groupId: string, seq?: number): Promise<GroupChat> {
+    return (await this.post<{ group: GroupChat }>(`/api/group-chats/${encodeURIComponent(groupId)}/read`, seq !== undefined ? { seq } : {})).group
+  }
+
   async createAgentHandoffRoute(
     sessionId: string,
     input: CreateAgentCrossChatRouteInput
@@ -2712,7 +2773,9 @@ export class AgentServerClient {
     expectedServerIdentity: string,
     onSession: (session: Session) => void,
     onState: (connected: boolean, error?: string) => void,
-    onFolderOrder: (order: string[], revision: number) => void
+    onFolderOrder: (order: string[], revision: number) => void,
+    onGroupChatSummary: (group: GroupChat) => void = () => undefined,
+    onGroupChatDeleted: (groupId: string) => void = () => undefined
   ): () => void {
     const expectedIdentity = expectedServerIdentity.trim()
     if (!expectedIdentity || expectedIdentity.length > 240) {
@@ -2726,6 +2789,7 @@ export class AgentServerClient {
       timedOutError: 'Session summary stream timed out',
       interruptedError: 'Session summary stream disconnected',
       open: () => new WebSocket(endpoint, [
+        SESSION_SUMMARY_STREAM_PROTOCOL_V3,
         SESSION_SUMMARY_STREAM_PROTOCOL_V2,
         SESSION_SUMMARY_STREAM_PROTOCOL,
         ...agentTokenWebSocketProtocols(configuration.token)
@@ -2753,7 +2817,11 @@ export class AgentServerClient {
           }
           if (packet.type === 'session_summary' && isSessionSummaryPacket(packet.session)) onSession(packet.session)
           else if (packet.type === 'folder_order' && isFolderOrder(packet) && packet.order) onFolderOrder(packet.order, packet.revision)
-          else rejectPacket('Session summary stream sent an invalid update')
+          else if (packet.type === 'group_chat_summary' && packet.group && typeof (packet.group as { id?: unknown }).id === 'string') {
+            onGroupChatSummary(packet.group as GroupChat)
+          } else if (packet.type === 'group_chat_deleted' && typeof packet.group_id === 'string') {
+            onGroupChatDeleted(packet.group_id)
+          } else rejectPacket('Session summary stream sent an invalid update')
         } catch {
           rejectPacket('Session summary stream sent malformed JSON')
         }
@@ -2767,6 +2835,55 @@ export class AgentServerClient {
         if (fatalError) {
           link.stop()
           onState(false, fatalError)
+          return
+        }
+        link.disconnect(event.reason || undefined)
+      },
+      onDisconnect: error => onState(false, error)
+    }).stop
+  }
+
+  groupChatEventStream(
+    groupId: string,
+    afterSeq: () => number | undefined,
+    onPacket: (packet: GroupChatStreamPacket) => void,
+    onState: (connected: boolean, error?: string) => void
+  ): () => void {
+    const configuration = this.configuration
+    return reconnectingSocket(configuration, {
+      connectTimeoutMs: 10_000,
+      timedOutError: 'Group chat stream timed out',
+      interruptedError: 'Group chat stream disconnected',
+      open: () => {
+        const endpoint = new URL(configurationURL(configuration, `/api/group-chats/${encodeURIComponent(groupId)}/events`))
+        endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:'
+        const after = afterSeq()
+        if (after !== undefined) endpoint.searchParams.set('after', String(after))
+        return new WebSocket(endpoint, [
+          EVENTS_STREAM_PROTOCOL,
+          ...agentTokenWebSocketProtocols(configuration.token)
+        ])
+      },
+      onOpen: (_socket, link) => {
+        link.established()
+        link.resetBackoff()
+        onState(true)
+      },
+      onMessage: (message, socket, link) => {
+        try {
+          const packet = JSON.parse(String(message.data)) as GroupChatStreamPacket
+          if ((packet.type === 'group_event' || packet.type === 'group_state') && packet.group_id === groupId && packet.group) {
+            onPacket(packet)
+          }
+        } catch {
+          socket.close(1008, 'Malformed group chat event')
+          link.disconnect('Malformed group chat event')
+        }
+      },
+      onClose: (event, link) => {
+        if (event.code === 4401 || event.code === 4404) {
+          link.stop()
+          onState(false, event.code === 4404 ? 'Group chat not found' : 'Group chat authorization failed')
           return
         }
         link.disconnect(event.reason || undefined)

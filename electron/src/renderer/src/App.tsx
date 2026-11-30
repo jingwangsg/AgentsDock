@@ -39,6 +39,7 @@ import { SideChatController } from './lib/side-chat'
 import { Sidebar } from './components/Sidebar'
 import { WaitingForYouBanner } from './components/WaitingForYouBanner'
 import { SurfaceStack } from './components/SurfacePane'
+import { GroupChatPane } from './components/GroupChatPane'
 import { TeamNetwork, type PendingSecurePeerInvite, type TeamNetworkMailboxTarget, type TeamNetworkMessageTarget, type TeamNetworkSection } from './components/TeamNetwork'
 import { CanvasPane, canvasNameFromPath, type CanvasTarget } from './components/CanvasPane'
 import { Timeline } from './components/Timeline'
@@ -225,13 +226,17 @@ export function App() {
   const surfaces = useAppStore(state => state.surfaces)
   const selectedSurfaceId = useAppStore(state => state.selectedSurfaceId)
   const selectedSurface = surfaces.find(surface => surface.id === selectedSurfaceId) ?? null
+  const groupChats = useAppStore(state => state.groupChats)
+  const selectedGroupChatId = useAppStore(state => state.selectedGroupChatId)
+  const selectedGroupChat = groupChats.find(group => group.id === selectedGroupChatId) ?? null
   const reviewTarget = scopedReviewTarget?.profileId === activeProfileId && scopedReviewTarget.profileGeneration === profileGeneration
     ? scopedReviewTarget.target
     : null
   // With the Team Network UI hidden the pane never opens, whatever sets the scope key.
   const teamspaceOpen = TEAM_NETWORK_UI_ENABLED && teamspaceScopeKey === activeRenderKey
   const surfaceOpen = Boolean(selectedSurface) && !teamspaceOpen
-  const canvasOpen = Boolean(canvasTarget && selectedSession && canvasTarget.sessionId === selectedSession.id && !teamspaceOpen && !surfaceOpen)
+  const groupChatOpen = Boolean(selectedGroupChat) && !teamspaceOpen && !surfaceOpen
+  const canvasOpen = Boolean(canvasTarget && selectedSession && canvasTarget.sessionId === selectedSession.id && !teamspaceOpen && !surfaceOpen && !groupChatOpen)
   const previousTeamspaceOpen = useRef(false)
   useEffect(() => {
     if (teamspaceOpen && !previousTeamspaceOpen.current) trackEvent('team_network_opened')
@@ -243,7 +248,7 @@ export function App() {
   }, [sidebarVisible])
   const reviewVisible = Boolean(reviewTarget) && inspectorTab === 'review'
   const dockOpen = inspectorVisible || reviewVisible
-  const visibleDockOpen = !teamspaceOpen && !surfaceOpen && dockOpen
+  const visibleDockOpen = !teamspaceOpen && !surfaceOpen && !groupChatOpen && dockOpen
   const splitOpen = Boolean(primarySession && secondarySession)
   const clearFileDragTimeout = useCallback(() => {
     if (fileDragTimeout.current !== null) {
@@ -492,7 +497,7 @@ export function App() {
           : null
       if (!pane) return
       const state = useAppStore.getState()
-      if (state.selectedSurfaceId) return
+      if (state.selectedSurfaceId || state.selectedGroupChatId) return
       const { primary, secondary } = state.chatPanes
       if (
         !primary
@@ -875,7 +880,7 @@ export function App() {
     <main className={`app-shell ${sidebarVisible ? '' : 'sidebar-hidden '}${visibleDockOpen ? 'inspector-open' : ''}${reviewVisible && !teamspaceOpen ? ' review-open' : ''}${teamspaceOpen ? ' teamspace-open' : ''}${switchingProfileId ? ' profile-switching' : ''}`} style={columnStyle}>
       <ChatFontApplier />
       <Sidebar key={`sidebar:${activeRenderKey}`} hidden={!sidebarVisible} />
-      <section className={`conversation-pane${teamspaceOpen ? ' teamspace-pane' : surfaceOpen ? '' : splitOpen ? ' split-open' : selectedSession ? ' workspace-editor-open' : ''}${canvasOpen ? ' canvas-open' : ''}`} aria-busy={Boolean(switchingProfileId)} inert={switchingProfileId ? true : undefined}>
+      <section className={`conversation-pane${teamspaceOpen ? ' teamspace-pane' : (surfaceOpen || groupChatOpen) ? '' : splitOpen ? ' split-open' : selectedSession ? ' workspace-editor-open' : ''}${canvasOpen ? ' canvas-open' : ''}`} aria-busy={Boolean(switchingProfileId)} inert={switchingProfileId ? true : undefined}>
         <SurfaceStack surfaces={surfaces} selectedId={surfaceOpen ? selectedSurfaceId : null} sidebarVisible={sidebarVisible} onSidebarToggle={toggleSidebar} />
         {teamspaceOpen
           ? <TeamNetwork
@@ -894,6 +899,13 @@ export function App() {
           />
           : surfaceOpen
           ? null
+          : groupChatOpen && selectedGroupChat
+          ? <GroupChatPane
+            key={`${activeRenderKey}:group:${selectedGroupChat.id}`}
+            group={selectedGroupChat}
+            sidebarVisible={sidebarVisible}
+            onSidebarToggle={toggleSidebar}
+          />
           : splitOpen && primarySession && secondarySession
           ? <>
             <ChatSplitView

@@ -85,6 +85,7 @@ import websockets
 import team_mail_grants
 import chat_mailbox
 import cross_server_mail
+import group_chats
 import workspace_git
 import agentsdock_canvas
 import remote_servers
@@ -868,6 +869,8 @@ EMERGENCY_WEBSOCKET_PROTOCOL = "agentsdock-emergency-v1"
 SESSION_SUMMARY_WEBSOCKET_PROTOCOL = "agentsdock-session-summaries-v1"
 # v1 plus the shared folder order (folder_order packets); a v1 client closes on a packet type it does not know.
 SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V2 = "agentsdock-session-summaries-v2"
+# v2 plus group_chat_summary and group_chat_deleted packets; a v2 client closes on unknown packet types.
+SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V3 = "agentsdock-session-summaries-v3"
 EVENTS_WEBSOCKET_PROTOCOL = "agentsdock-events-v1"
 TERMINAL_WEBSOCKET_PROTOCOL = "agentsdock-terminal-v1"
 EMERGENCY_AUTHORITY_DENIED_PURPOSES = {
@@ -876,6 +879,7 @@ EMERGENCY_AUTHORITY_DENIED_PURPOSES = {
     "secure_peer_handoff_delivery",
     "handoff_digest",
     "handoff_digest_delivery",
+    group_chats.DISPATCH_PURPOSE,
 }
 PROVIDER_CROSS_CHAT_ROUTE_DEFAULT_ACTIONS = ("instruction",)
 PROVIDER_CROSS_CHAT_ROUTE_KIND_AMBIENT = "ambient_local"
@@ -14792,6 +14796,7 @@ HUB = SubscriberHub()
 EMERGENCY_HUB_KEY = "__agentsdock_emergency_alerts__"
 SESSION_SUMMARY_HUB_KEY = "__agentsdock_session_summaries__"
 SESSION_SUMMARY_V2_HUB_KEY = "__agentsdock_session_summaries_v2__"
+SESSION_SUMMARY_V3_HUB_KEY = "__agentsdock_session_summaries_v3__"
 
 
 async def close_port_tunnel_websocket(
@@ -15033,14 +15038,14 @@ async def broadcast_session_summary(sess: dict[str, Any]) -> None:
     Clients stream events only for the chat on screen; without this, another
     chat's turn end or provider question reached them with the list poll.
     """
-    if sess.get("_fork_initializing"):
+    if sess.get("_fork_initializing") or sess.get("_group_chat_internal"):
         return
     packet = {
         "type": "session_summary",
         "server_identity": server_identity(),
         "session": public_session(sess, summary=True),
     }
-    for key in (SESSION_SUMMARY_HUB_KEY, SESSION_SUMMARY_V2_HUB_KEY):
+    for key in (SESSION_SUMMARY_HUB_KEY, SESSION_SUMMARY_V2_HUB_KEY, SESSION_SUMMARY_V3_HUB_KEY):
         await HUB.broadcast(key, packet)
 
 
@@ -17773,6 +17778,12 @@ def ensure_session_not_initializing(session_id: str) -> None:
         raise HTTPException(status_code=409, detail="session fork is still initializing")
 
 
+def ensure_session_public(session_id: str) -> None:
+    session = STORE.sessions.get(session_id)
+    if isinstance(session, dict) and session.get("_group_chat_internal"):
+        raise HTTPException(status_code=404, detail="session not found")
+
+
 def ensure_session_not_deleting(session_id: str) -> None:
     ensure_session_not_initializing(session_id)
     if (
@@ -18070,6 +18081,11 @@ async def append_event(
                 concise_error_message(exc),
             )
         await report_standalone_job_run(session_id, event)
+    if (STORE.sessions.get(session_id) or {}).get("_group_chat_internal"):
+        if event_type == "turn_started":
+            await notify_group_chat_exec_turn_started(session_id, event)
+        elif event_type in {"turn_stopped", "turn_unqueued"}:
+            await notify_group_chat_exec_turn_stopped(session_id, event)
     return event
 
 
@@ -22350,7 +22366,7 @@ def provider_turn_may_manage_jobs(
     """
 
     normalized_purpose = str(purpose or "").strip()
-    if normalized_purpose == "secure_peer_handoff_delivery":
+    if normalized_purpose in {"secure_peer_handoff_delivery", group_chats.DISPATCH_PURPOSE}:
         return False
     if normalized_purpose == "cross_chat_handoff_delivery":
         return (
@@ -29611,7 +29627,8 @@ async def save_folder_order(order: list[str]) -> None:
     # A chat move waits for this write; on a stalled network filesystem the other requests do not.
     await asyncio.to_thread(write)
     FOLDER_ORDER, FOLDER_ORDER_REVISION = order, revision
-    await HUB.broadcast(SESSION_SUMMARY_V2_HUB_KEY, folder_order_packet())
+    for key in (SESSION_SUMMARY_V2_HUB_KEY, SESSION_SUMMARY_V3_HUB_KEY):
+        await HUB.broadcast(key, folder_order_packet())
 
 
 async def remember_folder(folder: Any) -> None:
@@ -40214,6 +40231,7 @@ def active_history_search_session_ids() -> set[str]:
         if isinstance(session, dict)
         and not bool(session.get("archived"))
         and not bool(session.get("_fork_initializing"))
+        and not bool(session.get("_group_chat_internal"))
     }
 
 
@@ -50002,19 +50020,22 @@ def schedule_model_capacity_resend(session_id: str, event: dict[str, Any]) -> No
 async def append_turn_finished_event(session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     # Persist before the terminal notification. Existing session-list refresh /
     # polling paths pick up the title without a new protocol or synthetic turn.
+    is_group_internal = bool((STORE.sessions.get(session_id) or {}).get("_group_chat_internal"))
     try:
         if (
-            not payload.get("imported")
+            not is_group_internal
+            and not payload.get("imported")
             and not str(payload.get("run_id") or "").startswith("import_")
         ):
             await refresh_native_session_title(session_id)
         event = await append_event(session_id, "turn_finished", payload)
         # Optional metadata work cannot delay/fail the terminal event or add a
         # hidden user turn. Its own task owns and reaps independent providers.
-        try:
-            schedule_generated_session_title(session_id, event)
-        except Exception as exc:
-            logger.debug("title scheduling skipped error=%s", type(exc).__name__)
+        if not is_group_internal:
+            try:
+                schedule_generated_session_title(session_id, event)
+            except Exception as exc:
+                logger.debug("title scheduling skipped error=%s", type(exc).__name__)
     except BaseException as write_error:
         # Execution has ended even when its terminal record cannot be written
         # (for example ENOSPC). Do not invent a persisted event or forward a
@@ -50060,6 +50081,8 @@ async def append_turn_finished_event(session_id: str, payload: dict[str, Any]) -
                 concise_error_message(exc),
             )
         await report_standalone_job_run(session_id, event)
+        if is_group_internal:
+            await notify_group_chat_exec_turn_finished(session_id, event)
     schedule_model_capacity_resend(session_id, event)
     return event
 
@@ -81744,6 +81767,8 @@ async def _start_turn_locked(
                                  "mailbox_wake_through_seq": mailbox_wake_claim["through_seq"],
                                  "provider_input_sha256": hashlib.sha256(req.prompt.encode("utf-8")).hexdigest(),
                                  "provider_generated": True})
+        if req.purpose == group_chats.DISPATCH_PURPOSE and req.client_request_id:
+            run_metadata["group_dispatch_id"] = req.client_request_id
         run_metadata = {key: value for key, value in run_metadata.items() if value is not None}
         if run_metadata:
             RUN_METADATA[run_id] = run_metadata
@@ -82009,13 +82034,14 @@ async def _start_turn_locked(
         register_session_task(SESSION_TURN_TASKS, session_id, turn_task)
         provider_task_committed = True
         try:
-            first_line = (req.prompt.strip().splitlines() or ["New chat"])[0]
-            title_changed = await STORE.adopt_auto_title(
-                session_id, first_line[:72] or "New chat", source="prompt",
-                prompt_seed=req.prompt if req.purpose is None else None,
-            )
-            if not title_changed:
-                await STORE.update(session_id, {})
+            if req.purpose != group_chats.DISPATCH_PURPOSE and not sess.get("_group_chat_internal"):
+                first_line = (req.prompt.strip().splitlines() or ["New chat"])[0]
+                title_changed = await STORE.adopt_auto_title(
+                    session_id, first_line[:72] or "New chat", source="prompt",
+                    prompt_seed=req.prompt if req.purpose is None else None,
+                )
+                if not title_changed:
+                    await STORE.update(session_id, {})
         except Exception:
             # Provider ownership is already committed. Title persistence is a
             # presentation enhancement and cannot turn an accepted live run
@@ -86332,10 +86358,23 @@ async def lifespan(app: FastAPI):
     )
     await REMOTE_SERVERS.start()
     CROSS_SERVER_RELAY.start()
+
+    async def recover_group_chats_after_queue_recovery() -> None:
+        with suppress(Exception):
+            await queue_recovery_task
+        with suppress(Exception):
+            await GROUP_CHATS.recover_on_startup()
+
+    group_chats_recovery_task = asyncio.create_task(
+        recover_group_chats_after_queue_recovery(),
+        name="group-chats-startup-recovery",
+    )
     try:
         yield
     finally:
         SERVER_SHUTTING_DOWN = True
+        group_chats_recovery_task.cancel()
+        await bounded_shutdown_phase("group-chats", GROUP_CHATS.shutdown())
         await CROSS_SERVER_RELAY.stop()
         await bounded_shutdown_phase("terminal-shells", kill_terminal_shells(close_admission=True))
         await bounded_shutdown_phase("remote-servers", REMOTE_SERVERS.stop())
@@ -89873,6 +89912,7 @@ async def health() -> dict[str, Any]:
         "server_update": server_update_health_projection(),
         "surfaces_revision": SURFACES_REVISION,
         "folder_order_revision": FOLDER_ORDER_REVISION,
+        "group_chats_revision": GROUP_CHATS.revision,
         "state_dir": str(STATE_DIR),
         "default_backend": DEFAULT_BACKEND,
         "default_cwd": existing_cwd(DEFAULT_CWD),
@@ -89914,6 +89954,15 @@ async def health() -> dict[str, Any]:
             "folder_order_v1": {
                 "available": True, "version": 1, "path": "/api/folders/order",
                 "stream_protocol": SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V2,
+            },
+            "group_chats_v1": {
+                "available": True,
+                "version": 1,
+                "dispatch_protocol": 1,
+                "cross_server": bool(AGENT_TOKEN),
+                "stream_protocol": SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V3,
+                "max_relay_rounds_default": group_chats.DEFAULT_MAX_RELAY_ROUNDS,
+                "max_relay_rounds_limit": group_chats.MAX_MAX_RELAY_ROUNDS,
             },
             "team_hub_v1": team_hub_capability,
             "team_hub_host_control_v1": team_hub_host_control_capability(),
@@ -95734,7 +95783,7 @@ async def list_sessions(summary: bool = False) -> dict[str, Any]:
     sessions = [
         public_session(session, summary=summary, handover_target_ids=handover_target_ids)
         for session in sorted_sessions(list(STORE.sessions.values()))
-        if not session.get("_fork_initializing")
+        if not session.get("_fork_initializing") and not session.get("_group_chat_internal")
     ]
     return {"sessions": sessions}
 
@@ -96370,6 +96419,7 @@ async def export_session(session_id: str, format: Literal["markdown", "html", "j
     """Download a chat: readable Markdown or HTML, or its client-safe event log."""
 
     ensure_session_not_initializing(session_id)
+    ensure_session_public(session_id)
     sess = STORE.sessions.get(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
@@ -96499,6 +96549,7 @@ async def get_session(
     repair. Servers before this flag ignore it and treat the read as an open.
     """
     ensure_session_not_initializing(session_id)
+    ensure_session_public(session_id)
     sess = STORE.sessions.get(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
@@ -100624,6 +100675,7 @@ async def acknowledge_session_emergency(
 
 @app.delete("/api/sessions/{session_id}")
 async def delete_session(session_id: str) -> dict[str, Any]:
+    ensure_session_public(session_id)
     async with delete_request(session_id), session_lifecycle_lock(session_id):
         ensure_session_not_initializing(session_id)
         if session_id in DELETED_SESSION_TOMBSTONES:
@@ -101449,6 +101501,7 @@ def claude_steered_message_boundary(
 
 @app.post("/api/sessions/{session_id}/fork")
 async def fork_session(session_id: str, req: ForkSessionRequest) -> dict[str, Any]:
+    ensure_session_public(session_id)
     cleanup_state: dict[str, str | None] = {}
     async with session_lifecycle_lock(session_id):
         try:
@@ -103121,6 +103174,7 @@ MAX_TURN_REQUEST_RECEIPTS = 1024
 
 @app.post("/api/sessions/{session_id}/turns")
 async def post_turn(session_id: str, req: TurnRequest) -> dict[str, Any]:
+    ensure_session_public(session_id)
     MODEL_CAPACITY_RESEND_ATTEMPTS.pop(session_id, None)
     if req.steer_interrupted_run_id is not None:
         # Only server-owned Send-now promotion may attribute a turn to an interrupted run.
@@ -103200,6 +103254,7 @@ async def search_chats(
             session_id == exclude_session_id
             or session.get("archived")
             or session.get("_fork_initializing")
+            or session.get("_group_chat_internal")
             or session_id in DELETING_SESSIONS
             or session_id in DELETED_SESSION_TOMBSTONES
         ):
@@ -106852,6 +106907,7 @@ async def run_explicit_stop_operation(
 
 @app.post("/api/sessions/{session_id}/stop")
 async def stop_turn_endpoint(session_id: str) -> dict[str, Any]:
+    ensure_session_public(session_id)
     # Serialize only Stop admission with turn admission. Provider interrupts,
     # subagent teardown, and bounded terminal confirmation continue under the
     # narrower EXPLICIT_STOP_OPERATIONS fence so unrelated route reads and
@@ -109308,15 +109364,29 @@ async def session_summary_events(ws: WebSocket) -> None:
     each row as it merges a polled row, so background chats notify within a
     second instead of on the poll.
     """
-    v2 = SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V2 in websocket_requested_protocols(ws)
-    protocol = SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V2 if v2 else SESSION_SUMMARY_WEBSOCKET_PROTOCOL
-    hub_key = SESSION_SUMMARY_V2_HUB_KEY if v2 else SESSION_SUMMARY_HUB_KEY
+    requested_protocols = websocket_requested_protocols(ws)
+    v3 = SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V3 in requested_protocols
+    v2 = (not v3) and (SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V2 in requested_protocols)
+    protocol = (
+        SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V3
+        if v3
+        else SESSION_SUMMARY_WEBSOCKET_PROTOCOL_V2
+        if v2
+        else SESSION_SUMMARY_WEBSOCKET_PROTOCOL
+    )
+    hub_key = (
+        SESSION_SUMMARY_V3_HUB_KEY
+        if v3
+        else SESSION_SUMMARY_V2_HUB_KEY
+        if v2
+        else SESSION_SUMMARY_HUB_KEY
+    )
     selected_subprotocol = websocket_endpoint_subprotocol(ws, protocol)
     if not websocket_authorized(ws):
         await ws.accept(subprotocol=selected_subprotocol)
         await ws.close(code=4401)
         return
-    if protocol not in websocket_requested_protocols(ws):
+    if protocol not in requested_protocols:
         await ws.accept(subprotocol=selected_subprotocol)
         await ws.close(code=4406)
         return
@@ -109328,7 +109398,7 @@ async def session_summary_events(ws: WebSocket) -> None:
         if not await HUB.register_accepted(hub_key, ws):
             await close_event_websocket_over_capacity(ws)
             return
-        if v2 and FOLDER_ORDER is not None:
+        if (v2 or v3) and FOLDER_ORDER is not None:
             # A client that reconnects takes the changes it missed while its socket was down.
             await ws.send_json(folder_order_packet())
         while True:
@@ -110003,7 +110073,13 @@ async def accept_cross_server_title(request: dict[str, Any]) -> None:
 
 def describe_cross_server_session(session_id: str) -> dict[str, Any]:
     session = STORE.sessions.get(session_id)
-    if not session or session.get("archived") or session_id in DELETING_SESSIONS:
+    if (
+        not session
+        or session.get("archived")
+        or session.get("_fork_initializing")
+        or session.get("_group_chat_internal")
+        or session_id in DELETING_SESSIONS
+    ):
         raise cross_server_mail.Refused("chat was not found")
     backend = str(session.get("backend") or DEFAULT_BACKEND)
     if not cross_chat_target_backend_supported(backend):
@@ -110297,6 +110373,7 @@ async def list_cross_server_chats() -> dict[str, Any]:
             {"server_identity": end.identity, "name": end.name, "chats": chats,
              # Clients offer no new pair or chat on a hidden remote, though it may be the server a client is on.
              "hidden": isinstance(end, cross_server_mail.RemoteEnd) and end.server.hidden,
+             "group_chats_supported": bool(getattr(end, "group_chats_supported", False)),
              # The placeholder of "Create new agent"'s empty Working directory field.
              "default_cwd": end.default_cwd}
             # Any other failure leaves the server out: only live servers' chats can be picked.
@@ -110316,22 +110393,44 @@ class CrossServerChatRequest(BaseModel):
     backend: str | None = Field(default=None, max_length=32)
     model: str | None = Field(default=None, max_length=256)
     effort: str | None = Field(default=None, max_length=64)
+    client_request_id: str | None = Field(default=None, max_length=128)
 
 
 @app.post("/api/cross-server/chats")
 async def create_cross_server_chat(req: CrossServerChatRequest) -> dict[str, Any]:
-    """Create a chat on a server under this hub; the composer's "Create new agent" then pairs it like a picked chat."""
+    """Create a chat on a server under this hub; supports optional client_request_id idempotency."""
+    clean_req_id = str(req.client_request_id or "").strip() or None
+    payload = req.model_dump(exclude={"server_identity", "client_request_id"}, exclude_none=True)
+    payload_hash = group_chats.canonical_hash(payload) if clean_req_id else ""
+    if clean_req_id:
+        try:
+            existing = await GROUP_CHATS.get_idempotent_agent_creation(
+                clean_req_id,
+                server_identity=req.server_identity,
+                payload_hash=payload_hash,
+            )
+        except group_chats.GroupChatError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        if existing is not None:
+            return {"session": existing, "deduplicated": True}
     end = CROSS_SERVER_RELAY.ends().get(req.server_identity)
     if end is None:
         raise HTTPException(status_code=409, detail="that server is unreachable or does not support cross-server mail")
     try:
-        session = await end.create(req.model_dump(exclude={"server_identity"}, exclude_none=True))
+        session = await end.create(payload)
     except HTTPException:
         raise
     except cross_server_mail.Refused as exc:
         raise refused_as_http(exc) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"could not create the chat: {concise_error_message(exc)}") from exc
+    if clean_req_id and isinstance(session, dict) and session.get("id"):
+        await GROUP_CHATS.record_idempotent_agent_creation(
+            clean_req_id,
+            server_identity=req.server_identity,
+            payload_hash=payload_hash,
+            session=session,
+        )
     return {"session": session}
 
 
@@ -110440,6 +110539,610 @@ CROSS_SERVER_RELAY = cross_server_mail.Relay(
     local=LOCAL_CROSS_SERVER_END, remotes=REMOTE_SERVERS,
     ledger=CROSS_CHAT.cross_server_call,
 )
+
+
+# ---------------------------------------------------------------------------
+# Cross-server multi-agent Group Chats (host + target isolated execution)
+# ---------------------------------------------------------------------------
+
+GROUP_CHAT_HUB_PREFIX = "__agentsdock_group_chat__:"
+
+
+def group_chat_hub_key(group_id: str) -> str:
+    return f"{GROUP_CHAT_HUB_PREFIX}{group_id}"
+
+
+def describe_local_group_member(session_id: str) -> dict[str, Any]:
+    session = STORE.sessions.get(session_id)
+    if (
+        not session
+        or session.get("archived")
+        or session.get("_fork_initializing")
+        or session.get("_group_chat_internal")
+        or session_id in DELETING_SESSIONS
+        or session_id in DELETED_SESSION_TOMBSTONES
+    ):
+        raise group_chats.GroupChatError("chat was not found or is archived", 404)
+    return {
+        "server_identity": server_identity(),
+        "server_name": AGENTSDOCK_SERVER_DISPLAY_NAME,
+        "session_id": session_id,
+        "title": str(session.get("title") or "Untitled"),
+        "backend": str(session.get("backend") or DEFAULT_BACKEND),
+    }
+
+
+async def _resolve_group_chat_end(target_server_identity: str) -> cross_server_mail.End:
+    end = CROSS_SERVER_RELAY.ends().get(target_server_identity)
+    if end is None:
+        with suppress(Exception):
+            await CROSS_SERVER_RELAY.refresh()
+        end = CROSS_SERVER_RELAY.ends().get(target_server_identity)
+    if end is None:
+        raise group_chats.GroupChatError("target server is unreachable", 409)
+    if isinstance(end, cross_server_mail.RemoteEnd) and not end.group_chats_supported:
+        # Re-probe once in case the remote was upgraded since startup
+        health_doc = await REMOTE_SERVERS.probe_health(end.server)
+        if cross_server_mail.advertises_group_chats(health_doc):
+            end.group_chats_supported = True
+        else:
+            raise group_chats.GroupChatError(
+                f"Server '{end.name}' requires AgentsServer update (group_chats_v1) to join group chats.",
+                409,
+            )
+    return end
+
+
+async def _resolve_group_member_metadata(target_server_identity: str, session_id: str) -> dict[str, Any]:
+    if target_server_identity == server_identity():
+        return describe_local_group_member(session_id)
+    end = await _resolve_group_chat_end(target_server_identity)
+    assert isinstance(end, cross_server_mail.RemoteEnd)
+    try:
+        info = await end.describe_group_member(session_id)
+    except cross_server_mail.Refused as exc:
+        raise group_chats.GroupChatError(str(exc), 404) from exc
+    except Exception as exc:
+        raise group_chats.GroupChatError(
+            f"Could not inspect member on {end.name}: {concise_error_message(exc)}", 502
+        ) from exc
+    return {
+        "server_identity": target_server_identity,
+        "server_name": str(info.get("server_name") or end.name or ""),
+        "session_id": str(info.get("session_id") or session_id),
+        "title": str(info.get("title") or "Untitled"),
+        "backend": str(info.get("backend") or DEFAULT_BACKEND),
+    }
+
+
+async def _submit_remote_group_dispatch(target_server_identity: str, payload: dict[str, Any]) -> dict[str, Any]:
+    end = await _resolve_group_chat_end(target_server_identity)
+    assert isinstance(end, cross_server_mail.RemoteEnd)
+    try:
+        return await end.submit_group_dispatch(payload)
+    except cross_server_mail.Refused as exc:
+        raise group_chats.GroupChatError(str(exc), 409) from exc
+
+
+async def _get_remote_group_dispatch(target_server_identity: str, dispatch_id: str) -> dict[str, Any] | None:
+    end = CROSS_SERVER_RELAY.ends().get(target_server_identity)
+    if not isinstance(end, cross_server_mail.RemoteEnd):
+        return None
+    return await end.get_group_dispatch(dispatch_id)
+
+
+async def _cancel_remote_group_dispatch(target_server_identity: str, dispatch_id: str) -> dict[str, Any] | None:
+    end = CROSS_SERVER_RELAY.ends().get(target_server_identity)
+    if not isinstance(end, cross_server_mail.RemoteEnd):
+        raise group_chats.GroupChatError("target server is unreachable", 502)
+    return await end.cancel_group_dispatch(dispatch_id)
+
+
+async def _retire_remote_group_context(target_server_identity: str, payload: dict[str, Any]) -> None:
+    end = CROSS_SERVER_RELAY.ends().get(target_server_identity)
+    if isinstance(end, cross_server_mail.RemoteEnd):
+        await end.retire_group_context(payload)
+
+
+async def _ensure_local_group_exec_session(
+    home_server_identity: str,
+    group_id: str,
+    member_session_id: str,
+    membership_id: str,
+    group_title: str,
+) -> str:
+    """Create or return an isolated hidden execution session for a group membership.
+
+    Copies only runtime settings from `member_session_id` (backend, model, effort, cwd,
+    codex_provider, gemini_permission_mode, system_prompt). Never copies native provider
+    conversation/thread IDs, guaranteeing separate provider context from 1-on-1 private chat
+    and from every other group chat.
+    """
+    source = STORE.sessions.get(member_session_id)
+    if (
+        not source
+        or source.get("archived")
+        or source.get("_fork_initializing")
+        or source.get("_group_chat_internal")
+        or member_session_id in DELETING_SESSIONS
+        or member_session_id in DELETED_SESSION_TOMBSTONES
+    ):
+        raise group_chats.GroupChatError("member chat no longer exists or is archived", 404)
+
+    for sid, existing in list(STORE.sessions.items()):
+        owner = existing.get("_group_chat_owner") if isinstance(existing, dict) else None
+        if (
+            existing.get("_group_chat_internal")
+            and isinstance(owner, dict)
+            and owner.get("home_server_identity") == home_server_identity
+            and owner.get("group_id") == group_id
+            and owner.get("member_session_id") == member_session_id
+            and owner.get("membership_id") == membership_id
+        ):
+            return sid
+
+    req = CreateSessionRequest(
+        title=f"[Group] {source.get('title') or member_session_id}",
+        folder=str(source.get("folder") or "General"),
+        cwd=source.get("cwd"),
+        backend=str(source.get("backend") or DEFAULT_BACKEND),
+        model=source.get("model"),
+        effort=source.get("effort"),
+        system_prompt=source.get("system_prompt"),
+        codex_provider=source.get("codex_provider"),
+        gemini_permission_mode=source.get("gemini_permission_mode"),
+        import_history=False,
+    )
+    exec_sess = await STORE.create(req)
+    exec_sid = str(exec_sess["id"])
+    async with STORE._lock:
+        current = STORE.sessions.get(exec_sid)
+        if current is not None:
+            current["_group_chat_internal"] = True
+            current["_title_source"] = "manual"
+            current["_group_chat_owner"] = {
+                "home_server_identity": home_server_identity,
+                "group_id": group_id,
+                "group_title": group_title,
+                "member_session_id": member_session_id,
+                "membership_id": membership_id,
+            }
+            if source.get("codex_provider_binding") is not None:
+                current["codex_provider_binding"] = copy.deepcopy(source.get("codex_provider_binding"))
+            if source.get("codex_provider_revision") is not None:
+                current["codex_provider_revision"] = source.get("codex_provider_revision")
+        await STORE.save()
+    return exec_sid
+
+
+async def _admit_local_group_exec_turn(
+    exec_session_id: str,
+    dispatch_id: str,
+    prompt: str,
+    display_prompt: str,
+) -> dict[str, Any]:
+    sess = STORE.sessions.get(exec_session_id)
+    if not sess or not sess.get("_group_chat_internal"):
+        raise group_chats.GroupChatError("isolated group execution session not found", 404)
+    backend = str(sess.get("backend") or DEFAULT_BACKEND).strip().lower()
+    client_caps = sorted(CROSS_CHAT_DELIVERY_CAPABILITIES_BY_BACKEND.get(backend, frozenset()))
+    req = TurnRequest(
+        prompt=prompt,
+        display_prompt=display_prompt,
+        purpose=group_chats.DISPATCH_PURPOSE,
+        client_request_id=dispatch_id,
+        client_capabilities=client_caps,
+    )
+    return await admit_turn(exec_session_id, req)
+
+
+async def _cancel_local_group_exec_turn(
+    exec_session_id: str,
+    queued_id: str | None,
+    run_id: str | None,
+) -> dict[str, Any]:
+    if exec_session_id not in STORE.sessions:
+        return {"cancelled": True, "already_gone": True}
+    if queued_id:
+        with suppress(HTTPException):
+            await unqueue_turn(exec_session_id, queued_id)
+            return {"cancelled": True, "method": "unqueued"}
+    if run_id:
+        result = await stop_turn(
+            exec_session_id,
+            expected_run_id=run_id,
+            pause_queued_turns_on_stop=False,
+        )
+        return {"cancelled": bool(result.get("stopped") or result.get("pending") or result.get("superseded")), "method": "stopped"}
+    return {"cancelled": False}
+
+
+async def _inspect_local_group_exec_turn_finished(exec_session_id: str, run_id: str) -> dict[str, Any] | None:
+    if not run_id or exec_session_id not in STORE.sessions:
+        return None
+    def _scan() -> dict[str, Any] | None:
+        for evt in reversed(list(iter_session_events(exec_session_id))):
+            if evt.get("type") == "turn_finished" and str(evt.get("run_id") or "") == run_id:
+                return evt
+        return None
+    return await asyncio.to_thread(_scan)
+
+
+async def _is_local_group_exec_turn_live(
+    exec_session_id: str,
+    run_id: str | None,
+    queued_id: str | None,
+) -> bool:
+    async with ACTIVE_LOCK:
+        active = ACTIVE.get(exec_session_id)
+        if active and (not run_id or str(active.get("run_id") or "") == run_id):
+            return True
+    if queued_id:
+        async with QUEUE_LOCK:
+            queue = QUEUED_TURNS.get(exec_session_id) or ()
+            if any(item.get("queued_id") == queued_id for item in queue):
+                return True
+    return False
+
+
+async def _retire_local_group_exec_session(exec_session_id: str) -> None:
+    if exec_session_id not in STORE.sessions:
+        return
+    if not (STORE.sessions.get(exec_session_id) or {}).get("_group_chat_internal"):
+        return
+    async with ACTIVE_LOCK:
+        if exec_session_id in BUSY_SESSIONS or exec_session_id in ACTIVE:
+            return
+    async with STORE._lock:
+        sess = STORE.sessions.get(exec_session_id)
+        if not sess or not sess.get("_group_chat_internal"):
+            return
+        STORE.sessions.pop(exec_session_id, None)
+        await STORE.save()
+    with suppress(Exception):
+        await asyncio.to_thread(delete_session_owned_file_records, exec_session_id)
+    with suppress(OSError):
+        await asyncio.to_thread(delete_session_local_roots, exec_session_id)
+    with suppress(Exception):
+        await forget_event_seq(exec_session_id)
+
+
+async def broadcast_group_chat_summary(group: dict[str, Any]) -> None:
+    await HUB.broadcast(SESSION_SUMMARY_V3_HUB_KEY, {
+        "type": "group_chat_summary",
+        "server_identity": server_identity(),
+        "group": group,
+    })
+
+
+async def broadcast_group_chat_deleted(group_id: str) -> None:
+    await HUB.broadcast(SESSION_SUMMARY_V3_HUB_KEY, {
+        "type": "group_chat_deleted",
+        "server_identity": server_identity(),
+        "group_id": group_id,
+    })
+
+
+async def broadcast_group_chat_event(group_id: str, packet: dict[str, Any]) -> None:
+    await HUB.broadcast(group_chat_hub_key(group_id), {
+        "server_identity": server_identity(),
+        **packet,
+    })
+
+
+GROUP_CHATS = group_chats.GroupChatManager(
+    db_path=STATE_DIR / "group_chats" / "group_chats.db",
+    local_server_identity=server_identity,
+    local_server_name=lambda: AGENTSDOCK_SERVER_DISPLAY_NAME,
+    resolve_member_metadata=_resolve_group_member_metadata,
+    submit_remote_dispatch=_submit_remote_group_dispatch,
+    get_remote_dispatch=_get_remote_group_dispatch,
+    cancel_remote_dispatch=_cancel_remote_group_dispatch,
+    retire_remote_context=_retire_remote_group_context,
+    ensure_local_exec_session=_ensure_local_group_exec_session,
+    admit_local_exec_turn=_admit_local_group_exec_turn,
+    cancel_local_exec_turn=_cancel_local_group_exec_turn,
+    inspect_local_exec_turn_finished=_inspect_local_group_exec_turn_finished,
+    is_local_exec_turn_live=_is_local_group_exec_turn_live,
+    retire_local_exec_session=_retire_local_group_exec_session,
+    broadcast_group_summary=broadcast_group_chat_summary,
+    broadcast_group_deleted=broadcast_group_chat_deleted,
+    broadcast_group_event=broadcast_group_chat_event,
+)
+
+
+async def notify_group_chat_exec_turn_started(session_id: str, event: dict[str, Any]) -> None:
+    with suppress(Exception):
+        await GROUP_CHATS.on_exec_turn_started(
+            session_id,
+            run_id=str(event.get("run_id") or ""),
+            queued_id=event.get("queued_id"),
+            dispatch_id=event.get("group_dispatch_id") or event.get("client_request_id"),
+        )
+
+
+async def notify_group_chat_exec_turn_stopped(session_id: str, event: dict[str, Any]) -> None:
+    with suppress(Exception):
+        await GROUP_CHATS.on_exec_turn_stopped(
+            session_id,
+            run_id=event.get("run_id"),
+            queued_id=event.get("queued_id"),
+            dispatch_id=event.get("group_dispatch_id"),
+        )
+
+
+async def notify_group_chat_exec_turn_finished(session_id: str, event: dict[str, Any]) -> None:
+    with suppress(Exception):
+        await GROUP_CHATS.on_exec_turn_finished(session_id, event)
+
+
+class GroupMemberRef(BaseModel):
+    server_identity: str = Field(default="", max_length=96)
+    session_id: str = Field(min_length=1, max_length=128)
+
+
+class CreateGroupChatRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=160)
+    folder: str | None = Field(default=None, max_length=240)
+    entry_server_identity: str | None = Field(default=None, max_length=96)
+    members: list[GroupMemberRef] = Field(default_factory=list, max_length=64)
+    max_relay_rounds: int | None = Field(default=None, ge=0, le=10)
+
+
+class UpdateGroupChatRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=160)
+    folder: str | None = Field(default=None, max_length=240)
+    max_relay_rounds: int | None = Field(default=None, ge=0, le=10)
+
+
+class AddGroupMembersRequest(BaseModel):
+    members: list[GroupMemberRef] = Field(min_length=1, max_length=64)
+
+
+class RemoveGroupMemberRequest(BaseModel):
+    server_identity: str = Field(default="", max_length=96)
+    session_id: str = Field(min_length=1, max_length=128)
+
+
+class SendGroupMessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=64_000)
+    add_members: list[GroupMemberRef] = Field(default_factory=list, max_length=64)
+    client_request_id: str | None = Field(default=None, max_length=128)
+
+
+class ReadGroupChatRequest(BaseModel):
+    seq: int | None = Field(default=None, ge=0)
+
+
+class GroupDispatchRequest(BaseModel):
+    dispatch_id: str = Field(min_length=1, max_length=64)
+    home_server_identity: str = Field(min_length=1, max_length=96)
+    group_id: str = Field(min_length=1, max_length=64)
+    group_title: str = Field(default="Group Chat", max_length=160)
+    member_session_id: str = Field(min_length=1, max_length=128)
+    membership_id: str = Field(min_length=1, max_length=64)
+    wave_id: int = Field(default=0, ge=0)
+    relay_round: int = Field(default=0, ge=0)
+    prompt: str = Field(min_length=1, max_length=256_000)
+    display_prompt: str = Field(default="", max_length=1000)
+
+
+class RetireGroupContextRequest(BaseModel):
+    home_server_identity: str = Field(min_length=1, max_length=96)
+    group_id: str = Field(min_length=1, max_length=64)
+    member_session_id: str = Field(min_length=1, max_length=128)
+    membership_id: str = Field(min_length=1, max_length=64)
+
+
+def _group_error_as_http(exc: group_chats.GroupChatError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@app.get("/api/group-chats")
+async def list_group_chats_endpoint() -> dict[str, Any]:
+    groups = await GROUP_CHATS.list_groups()
+    return {
+        "groups": groups,
+        "server_identity": server_identity(),
+        "revision": GROUP_CHATS.revision,
+    }
+
+
+@app.post("/api/group-chats")
+async def create_group_chat_endpoint(req: CreateGroupChatRequest) -> dict[str, Any]:
+    try:
+        group = await GROUP_CHATS.create_group(
+            title=req.title,
+            folder=req.folder,
+            entry_server_identity=req.entry_server_identity,
+            members=[m.model_dump() for m in req.members],
+            max_relay_rounds=req.max_relay_rounds,
+        )
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+    return {"group": group}
+
+
+@app.get("/api/group-chats/{group_id}")
+async def get_group_chat_endpoint(
+    group_id: str,
+    after: int | None = Query(default=None, ge=0),
+    before: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=100, ge=1, le=group_chats.MAX_EVENTS_PAGE_LIMIT),
+) -> dict[str, Any]:
+    try:
+        return await GROUP_CHATS.get_group(group_id, after=after, before=before, limit=limit)
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+
+
+@app.patch("/api/group-chats/{group_id}")
+async def update_group_chat_endpoint(group_id: str, req: UpdateGroupChatRequest) -> dict[str, Any]:
+    try:
+        group = await GROUP_CHATS.update_group(
+            group_id,
+            title=req.title,
+            folder=req.folder,
+            max_relay_rounds=req.max_relay_rounds,
+        )
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+    return {"group": group}
+
+
+@app.delete("/api/group-chats/{group_id}")
+async def delete_group_chat_endpoint(group_id: str) -> dict[str, Any]:
+    try:
+        await GROUP_CHATS.delete_group(group_id)
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+    return {"ok": True, "group_id": group_id}
+
+
+@app.post("/api/group-chats/{group_id}/members")
+async def add_group_chat_members_endpoint(group_id: str, req: AddGroupMembersRequest) -> dict[str, Any]:
+    try:
+        return await GROUP_CHATS.add_members(group_id, [m.model_dump() for m in req.members])
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+
+
+@app.post("/api/group-chats/{group_id}/members/remove")
+async def remove_group_chat_member_endpoint(group_id: str, req: RemoveGroupMemberRequest) -> dict[str, Any]:
+    try:
+        return await GROUP_CHATS.remove_member(
+            group_id,
+            server_identity=req.server_identity,
+            session_id=req.session_id,
+        )
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+
+
+@app.post("/api/group-chats/{group_id}/messages")
+async def send_group_chat_message_endpoint(group_id: str, req: SendGroupMessageRequest) -> dict[str, Any]:
+    try:
+        return await GROUP_CHATS.send_user_message(
+            group_id,
+            text=req.text,
+            add_members=[m.model_dump() for m in req.add_members],
+            client_request_id=req.client_request_id,
+        )
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+
+
+@app.post("/api/group-chats/{group_id}/stop")
+async def stop_group_chat_endpoint(group_id: str) -> dict[str, Any]:
+    try:
+        return await GROUP_CHATS.stop_group(group_id)
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+
+
+@app.post("/api/group-chats/{group_id}/read")
+async def read_group_chat_endpoint(group_id: str, req: ReadGroupChatRequest) -> dict[str, Any]:
+    try:
+        group = await GROUP_CHATS.mark_read(group_id, seq=req.seq)
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+    return {"group": group}
+
+
+@app.websocket("/api/group-chats/{group_id}/events")
+async def group_chat_events_ws(ws: WebSocket, group_id: str) -> None:
+    selected_subprotocol = websocket_endpoint_subprotocol(ws, EVENTS_WEBSOCKET_PROTOCOL)
+    if not websocket_authorized(ws):
+        await ws.accept(subprotocol=selected_subprotocol)
+        await ws.close(code=4401)
+        return
+    try:
+        after_param = ws.query_params.get("after")
+        after_seq = int(after_param) if after_param is not None and after_param.strip() != "" else None
+    except ValueError:
+        after_seq = None
+    try:
+        snapshot = await GROUP_CHATS.get_group(
+            group_id,
+            after=after_seq if after_seq is not None else None,
+            limit=group_chats.MAX_EVENTS_PAGE_LIMIT,
+        )
+    except group_chats.GroupChatError:
+        await ws.accept(subprotocol=selected_subprotocol)
+        await ws.close(code=4404)
+        return
+    await ws.accept(subprotocol=selected_subprotocol)
+    hub_key = group_chat_hub_key(group_id)
+    try:
+        if not await HUB.reserve(hub_key, ws):
+            await close_event_websocket_over_capacity(ws)
+            return
+        if not await HUB.register_accepted(hub_key, ws):
+            await close_event_websocket_over_capacity(ws)
+            return
+        if after_seq is not None:
+            for evt in snapshot["events"]:
+                await ws.send_json({
+                    "type": "group_event",
+                    "server_identity": server_identity(),
+                    "group_id": group_id,
+                    "event": evt,
+                    "group": snapshot["group"],
+                })
+        await ws.send_json({
+            "type": "group_state",
+            "server_identity": server_identity(),
+            "group_id": group_id,
+            "group": snapshot["group"],
+        })
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await HUB.unsubscribe(hub_key, ws)
+
+
+# Target-side admin endpoints for cross-server Hub -> Remote group execution
+@app.get("/api/admin/group-chats/members/{session_id}")
+async def admin_describe_group_member(session_id: str, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    try:
+        return describe_local_group_member(session_id)
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+
+
+@app.post("/api/admin/group-chats/dispatches")
+async def admin_accept_group_dispatch(req: GroupDispatchRequest, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    try:
+        receipt = await GROUP_CHATS.accept_target_dispatch(req.model_dump())
+    except group_chats.GroupChatError as exc:
+        raise _group_error_as_http(exc) from exc
+    return {"receipt": receipt}
+
+
+@app.get("/api/admin/group-chats/dispatches/{dispatch_id}")
+async def admin_get_group_dispatch(dispatch_id: str, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    receipt = await GROUP_CHATS.get_target_dispatch(dispatch_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail="dispatch not found")
+    return {"receipt": receipt}
+
+
+@app.post("/api/admin/group-chats/dispatches/{dispatch_id}/cancel")
+async def admin_cancel_group_dispatch(dispatch_id: str, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    return await GROUP_CHATS.cancel_target_dispatch(dispatch_id)
+
+
+@app.post("/api/admin/group-chats/contexts/retire")
+async def admin_retire_group_context(req: RetireGroupContextRequest, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    await GROUP_CHATS.retire_target_context(req.model_dump())
+    return {"ok": True}
 
 
 @app.put("/api/sessions/{session_id}/workspace/absolute-file")
