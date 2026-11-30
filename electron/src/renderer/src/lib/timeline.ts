@@ -318,6 +318,7 @@ export class TimelineProjector {
   private readonly suppressedProviderEchoRuns = new Set<string>()
   private readonly silentInputRuns = new Set<string>()
   private readonly runBackends = new Map<string, NonNullable<Event['backend']>>()
+  private readonly errorMessagesByRun = new Map<string, Set<string>>()
   private nativeCommentaryRecords: NativeCommentaryRecord[] = []
   private discardedCommentaryThroughSecond = Number.NEGATIVE_INFINITY
   private readonly scope: TimelineProjectionScope
@@ -744,8 +745,30 @@ export class TimelineProjector {
     // Errors belong in the visible timeline even when they carry the active
     // run ID. Handle them before the generic run/trace branches below.
     if (isTimelineError(event)) {
+      const runId = event.run_id?.trim() || ''
+      const normalizedError = normalizeAssistantOutput(eventErrorText(event))
+      if (event.type === 'turn_finished') {
+        const existingTurn = runId ? this.turnByRun.get(runId) : this.activeTurn
+        if (existingTurn) {
+          const finished = this.writableTurn(existingTurn)
+          finished.finishedAt = event.ts
+          finished.terminalSeq = event.seq
+          this.assistantByTurn.delete(finished.key)
+          if (this.activeTurn?.id === finished.id) this.activeTurn = null
+        } else if (this.activeTurn?.runId === event.run_id) {
+          this.activeTurn = null
+        }
+        // A failed turn_finished that follows an explicit error for the same run
+        // with no new detail (either empty or repeating the same message) must
+        // not append a redundant "Turn Finished" red card.
+        const priorErrors = runId ? this.errorMessagesByRun.get(runId) : undefined
+        if (priorErrors && (!normalizedError || priorErrors.has(normalizedError))) return
+      } else if (runId) {
+        const seen = this.errorMessagesByRun.get(runId) ?? new Set<string>()
+        if (normalizedError) seen.add(normalizedError)
+        this.errorMessagesByRun.set(runId, seen)
+      }
       this.addItem({ kind: 'system', id: `event:${event.id}`, key: `event:${event.id}`, seq: event.seq, event })
-      if (event.type === 'turn_finished' && this.activeTurn?.runId === event.run_id) this.activeTurn = null
       return
     }
 

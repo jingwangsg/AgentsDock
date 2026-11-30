@@ -3931,6 +3931,41 @@ describe('projectTimeline', () => {
     ], []))
     expect(rows.map(row => row.kind)).toEqual(['message', 'progress'])
   })
+
+  it('suppresses redundant empty or duplicate turn_finished error rows after a run error while finishing the turn', () => {
+    const emptyTerminal = projectTimeline([
+      event(1, 'turn_started', { run_id: 'run-1', backend: 'cursor', prompt: 'Run task' }),
+      event(2, 'tool_started', { run_id: 'run-1', tool: { id: 't1', name: 'read' } }),
+      event(3, 'tool_finished', { run_id: 'run-1', tool_id: 't1', exit_code: 1, output: 'Cursor tool did not emit a completion event.' }),
+      event(4, 'error', { run_id: 'run-1', backend: 'cursor', message: 'Cursor completed with unfinished tool calls.' }),
+      event(5, 'turn_finished', { run_id: 'run-1', backend: 'cursor', is_error: true, result_text: '' })
+    ], [])
+    const emptySystem = emptyTerminal.filter(item => item.kind === 'system')
+    expect(emptySystem).toHaveLength(1)
+    expect(emptySystem[0].event.type).toBe('error')
+    const turn = emptyTerminal.find(item => item.kind === 'turn')
+    expect(turn?.kind === 'turn' ? turn.finishedAt : undefined).toBe('2026-07-09T10:00:05Z')
+
+    const duplicateTerminal = projectTimeline([
+      event(1, 'turn_started', { run_id: 'run-2', backend: 'cursor', prompt: 'Run task' }),
+      event(2, 'error', { run_id: 'run-2', backend: 'cursor', message: "Cursor's service returned UNAVAILABLE." }),
+      event(3, 'turn_finished', { run_id: 'run-2', backend: 'cursor', is_error: true, message: "Cursor's service returned UNAVAILABLE." })
+    ], [])
+    expect(duplicateTerminal.filter(item => item.kind === 'system').map(item => item.event.type)).toEqual(['error'])
+
+    const distinctTerminal = projectTimeline([
+      event(1, 'turn_started', { run_id: 'run-3', backend: 'cursor', prompt: 'Run task' }),
+      event(2, 'error', { run_id: 'run-3', backend: 'cursor', message: 'First error detail.' }),
+      event(3, 'turn_finished', { run_id: 'run-3', backend: 'cursor', is_error: true, message: 'Additional terminal detail.' })
+    ], [])
+    expect(distinctTerminal.filter(item => item.kind === 'system').map(item => item.event.type)).toEqual(['error', 'turn_finished'])
+
+    const standaloneTerminal = projectTimeline([
+      event(1, 'turn_started', { run_id: 'run-4', backend: 'cursor', prompt: 'Run task' }),
+      event(2, 'turn_finished', { run_id: 'run-4', backend: 'cursor', is_error: true, message: 'Standalone terminal failure.' })
+    ], [])
+    expect(standaloneTerminal.filter(item => item.kind === 'system').map(item => item.event.type)).toEqual(['turn_finished'])
+  })
 })
 
 describe('parseUnifiedDiff', () => {

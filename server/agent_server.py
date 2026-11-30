@@ -73499,6 +73499,32 @@ async def _run_cursor_process_impl(
                     "text": text,
                 })
 
+        async def close_superseded_cursor_tools(at_monotonic: float) -> None:
+            nonlocal model_response_started_monotonic
+            # load-bearing: Cursor runs foreground tools synchronously before
+            # invoking the model for the next step (background tasks emit a
+            # completion event with background_task_started and move into
+            # background_tasks). When Cursor drops or rolls back an open tool
+            # without emitting tool_call/completed, the next non-empty thinking
+            # delta or assistant text proves those earlier tool_calls were
+            # superseded. Closing them in-stream preserves chronological order,
+            # restores idle and response-cutoff timers, and prevents a clean
+            # exit from failing with "Cursor completed with unfinished tool calls."
+            if not tool_calls:
+                return
+            for open_call_id, open_tool in list(tool_calls.items()):
+                finished_tool_ids.add(open_call_id)
+                await append_event(session_id, "tool_finished", {
+                    "run_id": run_id,
+                    "tool_id": open_call_id,
+                    "tool": open_tool,
+                    "output": CURSOR_TOOL_UNFINISHED_OUTPUT,
+                    "exit_code": 1,
+                })
+                tool_calls.pop(open_call_id, None)
+            if model_response_started_monotonic is None:
+                model_response_started_monotonic = at_monotonic
+
         async def emit_provider_session(new_provider_id: str) -> None:
             nonlocal provider_id, provider_started
             if not new_provider_id:
@@ -73959,14 +73985,14 @@ async def _run_cursor_process_impl(
                     await terminate_process_tree(proc, grace=cursor_teardown_grace)
                     break
                 elif kind == "assistant_text":
-                    # Publish the thought that led here before the answer itself,
-                    # so the timeline keeps provider order even when Cursor never
-                    # sends the matching `thinking/completed`.
-                    await flush_cursor_reasoning()
                     text = compact_memory_text(
                         clean_assistant_text(str(normalized.get("text") or "")),
                         CURSOR_TEXT_EVENT_MAX_CHARS,
                     )
+                    # Publish the thought that led here before the answer itself,
+                    # so the timeline keeps provider order even when Cursor never
+                    # sends the matching `thinking/completed`.
+                    await flush_cursor_reasoning()
                     if text:
                         text_bytes = len(text.encode("utf-8"))
                         if persisted_assistant_text_bytes + text_bytes > CURSOR_MAX_ASSISTANT_TEXT_BYTES:
@@ -73978,6 +74004,11 @@ async def _run_cursor_process_impl(
                             stream_error = f"Cursor exceeded the bounded per-start {stream_ceiling_detail}."
                             await terminate_process_tree(proc, grace=cursor_teardown_grace)
                             break
+                        # load-bearing: keep open tools in tool_calls when this line already crossed a
+                        # stream ceiling so ceiling teardown closes them as stopped and preserves
+                        # interrupted foreground subagents for continuation.
+                        if stream_ceiling_kind is None:
+                            await close_superseded_cursor_tools(event_monotonic)
                         persisted_assistant_text_bytes += text_bytes
                         max_interrupted_response_seconds = 0.0
                         model_response_started_monotonic = event_monotonic
@@ -73993,6 +74024,8 @@ async def _run_cursor_process_impl(
                         await append_event(session_id, "assistant_text", {"run_id": run_id, "text": text, **run_event_metadata(run_id)})
                 elif kind == "reasoning_delta":
                     delta = str(normalized.get("text") or "")
+                    if delta.strip() and stream_ceiling_kind is None:
+                        await close_superseded_cursor_tools(event_monotonic)
                     if delta and reasoning_buffer_chars < CODEX_APP_SERVER_TOOL_OUTPUT_MAX_CHARS:
                         reasoning_buffer.append(delta)
                         reasoning_buffer_chars += len(delta)

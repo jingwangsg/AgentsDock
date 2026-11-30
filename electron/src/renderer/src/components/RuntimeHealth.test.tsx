@@ -574,4 +574,44 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
     expect(useAppStore.getState().runtimeCatalog?.backends.codex.diagnostic?.last_error).toBeNull()
     expect(useAppStore.getState().error).toBeNull()
   })
+
+  it('reads the preceding run error when turn_finished marks is_error without a message', () => {
+    useAppStore.setState({
+      health: {
+        ok: true,
+        capabilities: { cursor_backend: { available: true, required: false, message: 'Cursor backend is supported.', action: null, version: 2 } },
+        runtimes: {
+          cursor: {
+            backend: 'cursor',
+            status: 'ready',
+            available: true,
+            installed: true,
+            authenticated: true,
+            message: 'Cursor is installed and authenticated.',
+            checked_at: '2026-07-30T20:02:00Z',
+          }
+        }
+      },
+      runtimeCatalog: readyCatalog,
+      snapshots: {
+        'cursor-chat': {
+          session: { id: 'cursor-chat', title: 'Cursor Chat', backend: 'cursor' },
+          events: [
+            { id: 'e1', seq: 1, session_id: 'cursor-chat', backend: 'cursor', type: 'turn_started', run_id: 'run-1', ts: '2026-11-30T08:40:00Z', prompt: 'Go' },
+            { id: 'e2', seq: 2, session_id: 'cursor-chat', backend: 'cursor', type: 'error', run_id: 'run-1', ts: '2026-11-30T08:43:20Z', message: 'Cursor completed with unfinished tool calls.' },
+            { id: 'e3', seq: 3, session_id: 'cursor-chat', backend: 'cursor', type: 'turn_finished', run_id: 'run-1', ts: '2026-11-30T08:43:20Z', is_error: true, result_text: '' },
+          ],
+          queuedTurns: [],
+          files: [],
+          hasMoreEvents: false,
+          filesTotal: 0,
+          cachedAt: 0,
+        }
+      }
+    })
+
+    render(<RuntimeHealthNotice backend="cursor" sessionId="cursor-chat" />)
+
+    expect(screen.getByRole('status')).toHaveTextContent('Cursor completed with unfinished tool calls.')
+  })
 })

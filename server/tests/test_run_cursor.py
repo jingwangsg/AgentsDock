@@ -2248,6 +2248,100 @@ print({last!r}, flush=True)
         ])
         self.assertEqual((events[2]["exit_code"], events[-1]["is_error"]), (0, False))
 
+    async def test_abandoned_tool_is_closed_before_next_model_step_and_clean_exit_succeeds(self) -> None:
+        abandoned_start = {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "call-abandoned",
+            "tool_call": {"readToolCall": {"args": {"path": "vit_kernels.cuh"}}},
+            "session_id": "cursor-sess-test",
+        }
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "**Next step**\n\nMoving on."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        assistant_msg = {
+            "type": "assistant",
+            "session_id": "cursor-sess-test",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Milestone complete."}]},
+        }
+        # 1. Abandoned tool superseded by next thinking step (and later replayed on reconnect) closes
+        # chronologically before the new reasoning, never trails after assistant_text, and exits cleanly.
+        with patch.object(agent_server, "record_runtime_failure") as failure:
+            events = await self._run_script(_event_script([
+                _init_event(),
+                abandoned_start,
+                thinking_delta,
+                thinking_done,
+                *TOOL_CALL,
+                abandoned_start,
+                assistant_msg,
+                _result_event("Milestone complete."),
+            ]))
+        types = [event["type"] for event in events]
+        self.assertEqual(types, [
+            "process_started",
+            "tool_started",
+            "tool_finished",
+            "reasoning_summary",
+            "tool_started",
+            "tool_finished",
+            "assistant_text",
+            "provider_session",
+            "turn_finished",
+        ])
+        self.assertEqual(
+            (events[2]["tool_id"], events[2]["exit_code"], events[2]["output"]),
+            ("call-abandoned", 1, agent_server.CURSOR_TOOL_UNFINISHED_OUTPUT),
+        )
+        self.assertEqual((events[-1]["is_error"], events[-1]["exit_code"], events[-1]["result_text"]), (False, 0, "Milestone complete."))
+        failure.assert_not_called()
+
+        # 2. Abandoned tool superseded directly by assistant_text (no thinking in between) closes
+        # before assistant_text and also succeeds cleanly.
+        self.session.pop("cursor_session_id", None)
+        with patch.object(agent_server, "record_runtime_failure") as failure:
+            direct_events = await self._run_script(
+                _event_script([
+                    _init_event(),
+                    abandoned_start,
+                    assistant_msg,
+                    _result_event("Milestone complete."),
+                ]),
+                run_id="run-abandoned-direct-assistant",
+            )
+        self.assertEqual([event["type"] for event in direct_events], [
+            "process_started",
+            "tool_started",
+            "tool_finished",
+            "assistant_text",
+            "provider_session",
+            "turn_finished",
+        ])
+        self.assertEqual(direct_events[2]["tool_id"], "call-abandoned")
+        self.assertFalse(direct_events[-1]["is_error"])
+        self.assertEqual(direct_events[-1]["result_text"], "Milestone complete.")
+        failure.assert_not_called()
+
+    async def test_abandoned_tool_closed_by_next_thinking_restores_idle_continue(self) -> None:
+        abandoned_start = {
+            "type": "tool_call",
+            "subtype": "started",
+            "call_id": "call-abandoned-idle",
+            "tool_call": {"readToolCall": {"args": {"path": "notes.md"}}},
+            "session_id": "cursor-sess-test",
+        }
+        thinking_delta = {"type": "thinking", "subtype": "delta", "session_id": "cursor-sess-test", "text": "Continuing."}
+        thinking_done = {"type": "thinking", "subtype": "completed", "session_id": "cursor-sess-test"}
+        script = self._retried_cli(
+            {"events": [abandoned_start, thinking_delta, thinking_done], "root": "root-1", "hang": 60},
+            {"events": [_result_event("Recovered after idle.")], "root": "root-2"},
+        )
+        with self._idle_limit_after_init(0.5), patch.object(agent_server, "record_runtime_failure") as failure:
+            events = await self._run_script(script, run_id="run-abandoned-idle-continue")
+        self.assertEqual(len(self._cli_starts()), 2)
+        self.assertEqual(self._notices(events), [self.CONTINUED.format(1)])
+        self.assertEqual((events[-1]["is_error"], events[-1]["result_text"]), (False, "Recovered after idle."))
+        failure.assert_not_called()
+
     async def test_a_silent_start_with_no_tool_call_open_is_continued_and_the_turn_ends_normally(self) -> None:
         # The first start ends a tool call, repeats the call's start line and then prints nothing more: no call
         # is open, so the idle limit ends it.
