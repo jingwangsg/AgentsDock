@@ -1,5 +1,28 @@
 # Public development log
 
+## 2026-11-30 — Browser & Terminal Surface security, lifecycle, and UI hardening
+
+- **Server (`c502807b`, `server/agent_server.py`, `server/remote_servers.py`):**
+  - Hardened browser port tunnels against SSRF and DNS rebinding (`validate_port_tunnel_ip`, `canonical_port_tunnel_host`, single `getaddrinfo` resolution and direct validated-IP dialing blocking link-local, unspecified, multicast, cloud metadata, zone IDs, and non-canonical numeric hosts).
+  - Propagated downstream WebSocket write backpressure (`WebSocketSendAsInUvicorn051Protocol.wait_for_drain`) in `bridge_port_tunnel` and `remote_servers.py`.
+  - Passed workdir/home/shell via positional argv (`$argv[1..3]` in `fish`, `"$1" "$2" "$3"` in POSIX shells) in `spawn_terminal_shell`.
+  - Blocked unauthenticated cross-origin browser access to `/api/surfaces` and `/terminal` while preserving native clients and mobile's reserved `.invalid` terminal WebView origin on `/terminal/ws`.
+  - Added shutdown/quiesce admission fences (`TERMINAL_SHELLS_ADMISSION_CLOSED`, `PortTunnelRegistry._closed`), `asyncio.shield` tunnel release, `WeakValueDictionary` lifecycle locks, bounded `held_reports`, atomic `surfaces.json` with persisted monotonic `revision`, `SURFACE_LIMIT=512`, and surface URL/field validation (`422`).
+- **Desktop (`cc2a9cef`, `electron/`):**
+  - Replaced synthetic port-443 listener with `PortTunnelManager.registerBridgeSlot`, hardened SOCKS5 validation and `!allHosts` `safeDirectLookup`, added fail-closed browser partitions (`socks5://127.0.0.1:0`, `<-loopback>`), `%2D`-encoded partition segments, `app.on('session-created')` permission denial, `chrome-untrusted:` / `will-frame-navigate` guards, and profile/generation-scoped surface IPCs.
+  - Synced ECMA-48 nF ESC replay parsing in `terminal-replay.ts`, added per-field surface merge seqs, delayed `BrowserSurface` mount, IME `isComposing` / `Escape` / `Ctrl+P` / narrow CSS fixes, and cancelled pending `SurfacePane` rename `requestAnimationFrame` on unmount.
+- **Mobile (`07a17bea`, `mobile-react/`):**
+  - Enforced `http/https/about:blank` whitelist and Android hardware back-button history in `BrowserView`.
+  - Added per-route RFC 1929 SOCKS5 auth and fail-closed foreground recovery to iOS `LoopbackSocksProxy`; added background/foreground fail-closed lifecycle, bounded 64-thread pool, active-bridge teardown, `OnDestroy` shutdown, OkHttp 30s ping, and unspecified-address blocks to Android `LoopbackSocksProxy`.
+  - Switched mobile terminal WebSocket auth to `Sec-WebSocket-Protocol` when supported, synced `xtermAssets.ts`, gated OSC 52 clipboard on visibility, scoped terminal font zoom/exited status by profile, and fixed cross-folder surface DnD, folder deletion tab migration, and empty-rename clearing.
+- **Verification:**
+  - Server (`server/`): `tests.test_browser_tunnel`, `tests.test_standalone_terminal`, and `tests.test_websocket_protocol` all passed on the merged tree.
+  - Desktop (`electron/`): `tsc --noEmit` (0 errors); Vitest (`browser-proxy`, `webview-guards`, `service`, `BrowserSurface`, `terminal-replay`, `app-store.surfaces`, `578/578` passed); `electron-vite build` + `verify_electron_compile_output.mjs` passed.
+  - Mobile (`mobile-react/`): `tsc --noEmit` (0 errors); `test:terminal` (`39/39`), `browser-tab-contract` (`5/5`), `AgentServerClient.test.ts`, `useAppStore.surfaces.test.ts`; iOS Swift `LoopbackSocksProxyTests` (`17/17`); Android Gradle `:agentsdock-browser-loopback:compileDebugKotlin` + `:agentsdock-browser-loopback:testDebugUnitTest` (`LoopbackSocksProxyTest`, `7/7` passed).
+  - Real-app isolated E2E (built Electron + isolated `agent_server.py`, zero console errors, screenshots visually inspected): verified live `fish` PTY execution and inline rename persistence on Terminal Surface; verified `%2D` partition encoding, live SOCKS5 -> WebSocket port tunnel -> loopback HTTP page rendering and URL/title persistence on Browser Surface; verified live fail-closed on unauthenticated server without `port_forwarding_v1`, live CSWSH `403`, invalid `javascript:` URL `422`, and live SSRF `169.254.169.254` tunnel rejection (`4400`).
+- **Untested boundaries:** Physical Android / iOS device and emulator interactive testing for `BrowserView` / `TerminalView` native proxy lifecycle; server runtime deployment.
+- Availability: source merged to `main`.
+
 ## 2026-11-30 — Keep replyless live traces open, close abandoned Cursor tools & local Desktop 169 package
 
 - **Live run activity disclosure (`062d23b1`, `electron/`):**
