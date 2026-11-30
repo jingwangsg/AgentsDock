@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-12-01 — Local Desktop 170 `.pkg` & Android 110 sideload `.apk`
+
+- Built local install packages from `main` (`95f41100`, including Browser & Terminal Surface hardening and Cross-server Group Chat):
+  - **Desktop (`electron/`):** synced icon/build and packaged `AgentsDock-0.2.0-170-mac-arm64.pkg` (`CFBundleVersion=170`, verified with `pkgutil --expand-full` and `codesign --verify --deep --strict`, ad-hoc signed, not notarized).
+  - **Android (`mobile-react/`):** verified `agentsdock-browser-loopback` synced into `node_modules` (zero source diff against `modules/agentsdock-browser-loopback`), verified Android contract tests (`android-platform-contract` and `android-updater-contract`, `11/11` passed for `versionCode=110`), and packaged `AgentsDock-0.1.1-110-sideload.apk` (`aapt2 dump badging` confirmed `versionCode='110' versionName='0.1.1'`, `apksigner verify` confirmed valid APK Signature Scheme v2).
+- **Untested boundaries:** Interactive installation/launch of the packaged macOS `.pkg` (build 170) and Android `.apk` (build 110) on target devices; server runtime deployment.
+- Availability: local Desktop `.pkg` (build 170) and local Android sideload `.apk` (build 110) built and attached to chat (not a public GitHub Release).
+
 ## 2026-11-30 — Cross-server Group Chat (Server, Desktop, Mobile)
 
 - **Server (`server/group_chats.py`, `server/agent_server.py`, `server/cross_server_mail.py`, release manifests):**
