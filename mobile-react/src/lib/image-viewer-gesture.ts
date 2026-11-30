@@ -3,9 +3,8 @@ export const IMAGE_VIEWER_DISMISS_FLING_DISTANCE = 24
 export const IMAGE_VIEWER_DISMISS_VELOCITY = 850
 export const IMAGE_VIEWER_MIN_SCALE = 1
 export const IMAGE_VIEWER_MAX_SCALE = 4
+export const IMAGE_VIEWER_DOUBLE_TAP_SCALE = 2.5
 export const IMAGE_VIEWER_ZOOM_EPSILON = 0.02
-
-const IMAGE_VIEWER_ZOOM_STEPS = [1, 1.5, 2, 3, 4] as const
 
 export function clampImageViewerScale(value: number): number {
   'worklet'
@@ -16,16 +15,6 @@ export function clampImageViewerScale(value: number): number {
 export function imageViewerIsZoomed(value: number): boolean {
   'worklet'
   return Number.isFinite(value) && value > IMAGE_VIEWER_MIN_SCALE + IMAGE_VIEWER_ZOOM_EPSILON
-}
-
-export function nextImageViewerScale(value: number, direction: -1 | 1): number {
-  const scale = clampImageViewerScale(value)
-  if (direction > 0) {
-    return IMAGE_VIEWER_ZOOM_STEPS.find(step => step > scale + IMAGE_VIEWER_ZOOM_EPSILON)
-      ?? IMAGE_VIEWER_MAX_SCALE
-  }
-  return [...IMAGE_VIEWER_ZOOM_STEPS].reverse().find(step => step < scale - IMAGE_VIEWER_ZOOM_EPSILON)
-    ?? IMAGE_VIEWER_MIN_SCALE
 }
 
 /** Keep a viewport-sized image from exposing empty space while it is panned. */
@@ -40,22 +29,25 @@ export function clampImageViewerTranslation(
   return Math.max(-maximum, Math.min(maximum, translation))
 }
 
-/** Preserve the point beneath the user's fingers when a pinch changes scale. */
+/** Keep the image point initially beneath the user's fingers aligned with their current midpoint as a pinch scales or pans. */
 export function imageViewerPinchTranslation(
   startTranslation: number,
   focalPoint: number,
   viewportDimension: number,
   startScale: number,
   nextScale: number,
+  startFocalPoint = focalPoint,
 ): number {
   'worklet'
   if (!Number.isFinite(viewportDimension) || viewportDimension <= 0) return 0
   const initialScale = clampImageViewerScale(startScale)
   const resolvedScale = clampImageViewerScale(nextScale)
   const initialTranslation = Number.isFinite(startTranslation) ? startTranslation : 0
-  const focal = Number.isFinite(focalPoint) ? focalPoint : viewportDimension / 2
+  const center = viewportDimension / 2
+  const currentFocal = Number.isFinite(focalPoint) ? focalPoint : center
+  const initialFocal = Number.isFinite(startFocalPoint) ? startFocalPoint : currentFocal
   const ratio = resolvedScale / initialScale
-  const desired = (focal - viewportDimension / 2) * (1 - ratio) + initialTranslation * ratio
+  const desired = (currentFocal - center) - (initialFocal - center - initialTranslation) * ratio
   return clampImageViewerTranslation(desired, viewportDimension, resolvedScale)
 }
 

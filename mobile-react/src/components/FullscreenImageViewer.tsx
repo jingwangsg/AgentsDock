@@ -1,21 +1,18 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, type ReactNode } from 'react'
 import { Pressable, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from 'react-native'
-import { Gesture, GestureDetector } from 'react-native-gesture-handler'
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler'
 import Animated, { cancelAnimation, runOnJS, useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated'
-import { X, ZoomIn, ZoomOut } from 'lucide-react-native'
+import { X } from 'lucide-react-native'
 import {
   clampImageViewerScale,
   clampImageViewerTranslation,
-  IMAGE_VIEWER_MAX_SCALE,
+  IMAGE_VIEWER_DOUBLE_TAP_SCALE,
   IMAGE_VIEWER_MIN_SCALE,
-  IMAGE_VIEWER_ZOOM_EPSILON,
   imageViewerIsZoomed,
   imageViewerPinchTranslation,
-  nextImageViewerScale,
   shouldDismissImageViewer,
 } from '../lib/image-viewer-gesture'
 import { usePalette } from '../theme'
-import { Text } from './AppText'
 
 const SPRING_BACK = { damping: 22, stiffness: 240 }
 const ZOOM_TIMING = { duration: 160 }
@@ -35,8 +32,6 @@ export function SwipeDismissImage({
   style?: StyleProp<ViewStyle>
   resetKey?: string
 }) {
-  const colors = usePalette()
-  const [committedScale, setCommittedScale] = useState(IMAGE_VIEWER_MIN_SCALE)
   const viewportWidth = useSharedValue(0)
   const viewportHeight = useSharedValue(0)
   const scale = useSharedValue(IMAGE_VIEWER_MIN_SCALE)
@@ -44,36 +39,30 @@ export function SwipeDismissImage({
   const translateY = useSharedValue(0)
   const dismissY = useSharedValue(0)
   const pinchStartScale = useSharedValue(IMAGE_VIEWER_MIN_SCALE)
+  const pinchScaleAnchor = useSharedValue(1)
   const pinchStartX = useSharedValue(0)
   const pinchStartY = useSharedValue(0)
+  const pinchStartFocalX = useSharedValue(0)
+  const pinchStartFocalY = useSharedValue(0)
   const pinchActive = useSharedValue(false)
+  const pinchPaused = useSharedValue(false)
   const panStartX = useSharedValue(0)
   const panStartY = useSharedValue(0)
   const panOwnsZoom = useSharedValue(false)
   const dismissEnabled = Boolean(onDismiss)
   const dismiss = useCallback(() => onDismiss?.(), [onDismiss])
-  const publishScale = useCallback((value: number) => {
-    const bounded = clampImageViewerScale(value)
-    setCommittedScale(current => Math.abs(current - bounded) <= 0.001 ? current : bounded)
-  }, [])
   const resetZoom = useCallback((animated: boolean) => {
+    cancelAnimation(scale)
+    cancelAnimation(translateX)
+    cancelAnimation(translateY)
+    cancelAnimation(dismissY)
     scale.value = animated ? withTiming(IMAGE_VIEWER_MIN_SCALE, ZOOM_TIMING) : IMAGE_VIEWER_MIN_SCALE
     translateX.value = animated ? withTiming(0, ZOOM_TIMING) : 0
     translateY.value = animated ? withTiming(0, ZOOM_TIMING) : 0
     dismissY.value = animated ? withSpring(0, SPRING_BACK) : 0
-    publishScale(IMAGE_VIEWER_MIN_SCALE)
-  }, [dismissY, publishScale, scale, translateX, translateY])
-  const setScaleFromControl = useCallback((direction: -1 | 1) => {
-    cancelAnimation(scale)
-    cancelAnimation(translateX)
-    cancelAnimation(translateY)
-    const nextScale = nextImageViewerScale(scale.value, direction)
-    scale.value = withTiming(nextScale, ZOOM_TIMING)
-    translateX.value = withTiming(clampImageViewerTranslation(translateX.value, viewportWidth.value, nextScale), ZOOM_TIMING)
-    translateY.value = withTiming(clampImageViewerTranslation(translateY.value, viewportHeight.value, nextScale), ZOOM_TIMING)
-    dismissY.value = withSpring(0, SPRING_BACK)
-    publishScale(nextScale)
-  }, [dismissY, publishScale, scale, translateX, translateY, viewportHeight, viewportWidth])
+    pinchActive.value = false
+    pinchPaused.value = false
+  }, [dismissY, pinchActive, pinchPaused, scale, translateX, translateY])
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
     const width = Math.max(0, event.nativeEvent.layout.width)
     const height = Math.max(0, event.nativeEvent.layout.height)
@@ -90,25 +79,48 @@ export function SwipeDismissImage({
   const pinchGesture = useMemo(() => Gesture.Pinch()
     .withTestId(`${gestureTestID}-pinch`)
     .cancelsTouchesInView(false)
-    .onBegin(() => {
+    .onStart(event => {
       cancelAnimation(scale)
       cancelAnimation(translateX)
       cancelAnimation(translateY)
+      cancelAnimation(dismissY)
       pinchActive.value = true
+      pinchPaused.value = false
       dismissY.value = 0
       pinchStartScale.value = scale.value
+      pinchScaleAnchor.value = Number.isFinite(event.scale) && event.scale > 0 ? event.scale : 1
       pinchStartX.value = translateX.value
       pinchStartY.value = translateY.value
-      runOnJS(publishScale)(scale.value)
+      pinchStartFocalX.value = event.focalX
+      pinchStartFocalY.value = event.focalY
     })
     .onUpdate(event => {
-      const nextScale = clampImageViewerScale(pinchStartScale.value * event.scale)
+      if (!pinchActive.value) return
+      if (event.numberOfPointers === 1) {
+        // Android keeps PinchGestureHandler active after one finger lifts and
+        // snaps focalX/focalY to the remaining finger; hold the 2-finger frame.
+        pinchPaused.value = true
+        return
+      }
+      const eventScale = Number.isFinite(event.scale) && event.scale > 0 ? event.scale : 1
+      if (pinchPaused.value) {
+        pinchPaused.value = false
+        pinchStartScale.value = scale.value
+        pinchScaleAnchor.value = eventScale
+        pinchStartX.value = translateX.value
+        pinchStartY.value = translateY.value
+        pinchStartFocalX.value = event.focalX
+        pinchStartFocalY.value = event.focalY
+        return
+      }
+      const nextScale = clampImageViewerScale(pinchStartScale.value * (eventScale / pinchScaleAnchor.value))
       translateX.value = imageViewerPinchTranslation(
         pinchStartX.value,
         event.focalX,
         viewportWidth.value,
         pinchStartScale.value,
         nextScale,
+        pinchStartFocalX.value,
       )
       translateY.value = imageViewerPinchTranslation(
         pinchStartY.value,
@@ -116,34 +128,84 @@ export function SwipeDismissImage({
         viewportHeight.value,
         pinchStartScale.value,
         nextScale,
+        pinchStartFocalY.value,
       )
       scale.value = nextScale
     })
     .onEnd(() => {
+      pinchActive.value = false
+      pinchPaused.value = false
       if (!imageViewerIsZoomed(scale.value)) {
         scale.value = withSpring(IMAGE_VIEWER_MIN_SCALE, SPRING_BACK)
         translateX.value = withSpring(0, SPRING_BACK)
         translateY.value = withSpring(0, SPRING_BACK)
-        runOnJS(publishScale)(IMAGE_VIEWER_MIN_SCALE)
-        pinchActive.value = false
         return
       }
       translateX.value = withSpring(clampImageViewerTranslation(translateX.value, viewportWidth.value, scale.value), SPRING_BACK)
       translateY.value = withSpring(clampImageViewerTranslation(translateY.value, viewportHeight.value, scale.value), SPRING_BACK)
-      runOnJS(publishScale)(scale.value)
-      pinchActive.value = false
     })
     .onFinalize((_event, success) => {
       if (success || !pinchActive.value) return
+      pinchActive.value = false
+      pinchPaused.value = false
       cancelAnimation(scale)
       cancelAnimation(translateX)
       cancelAnimation(translateY)
-      scale.value = withSpring(pinchStartScale.value, SPRING_BACK)
-      translateX.value = withSpring(pinchStartX.value, SPRING_BACK)
-      translateY.value = withSpring(pinchStartY.value, SPRING_BACK)
       dismissY.value = withSpring(0, SPRING_BACK)
-      pinchActive.value = false
-    }), [dismissY, gestureTestID, pinchActive, pinchStartScale, pinchStartX, pinchStartY, publishScale, scale, translateX, translateY, viewportHeight, viewportWidth])
+      if (!imageViewerIsZoomed(scale.value)) {
+        scale.value = withSpring(IMAGE_VIEWER_MIN_SCALE, SPRING_BACK)
+        translateX.value = withSpring(0, SPRING_BACK)
+        translateY.value = withSpring(0, SPRING_BACK)
+        return
+      }
+      translateX.value = withSpring(clampImageViewerTranslation(translateX.value, viewportWidth.value, scale.value), SPRING_BACK)
+      translateY.value = withSpring(clampImageViewerTranslation(translateY.value, viewportHeight.value, scale.value), SPRING_BACK)
+    }), [
+    dismissY,
+    gestureTestID,
+    pinchActive,
+    pinchPaused,
+    pinchScaleAnchor,
+    pinchStartFocalX,
+    pinchStartFocalY,
+    pinchStartScale,
+    pinchStartX,
+    pinchStartY,
+    scale,
+    translateX,
+    translateY,
+    viewportHeight,
+    viewportWidth,
+  ])
+
+  const doubleTapGesture = useMemo(() => Gesture.Tap()
+    .withTestId(`${gestureTestID}-double-tap`)
+    .numberOfTaps(2)
+    .maxDistance(24)
+    .cancelsTouchesInView(false)
+    .onEnd((event, success) => {
+      if (!success || pinchActive.value || event.numberOfPointers > 1) return
+      cancelAnimation(scale)
+      cancelAnimation(translateX)
+      cancelAnimation(translateY)
+      cancelAnimation(dismissY)
+      dismissY.value = withSpring(0, SPRING_BACK)
+      if (imageViewerIsZoomed(scale.value)) {
+        scale.value = withTiming(IMAGE_VIEWER_MIN_SCALE, ZOOM_TIMING)
+        translateX.value = withTiming(0, ZOOM_TIMING)
+        translateY.value = withTiming(0, ZOOM_TIMING)
+        return
+      }
+      scale.value = withTiming(IMAGE_VIEWER_DOUBLE_TAP_SCALE, ZOOM_TIMING)
+      translateX.value = withTiming(
+        imageViewerPinchTranslation(0, event.x, viewportWidth.value, IMAGE_VIEWER_MIN_SCALE, IMAGE_VIEWER_DOUBLE_TAP_SCALE),
+        ZOOM_TIMING,
+      )
+      translateY.value = withTiming(
+        imageViewerPinchTranslation(0, event.y, viewportHeight.value, IMAGE_VIEWER_MIN_SCALE, IMAGE_VIEWER_DOUBLE_TAP_SCALE),
+        ZOOM_TIMING,
+      )
+    }), [dismissY, gestureTestID, pinchActive, scale, translateX, translateY, viewportHeight, viewportWidth])
 
   const panGesture = useMemo(() => Gesture.Pan()
     .withTestId(gestureTestID)
@@ -151,7 +213,11 @@ export function SwipeDismissImage({
     .maxPointers(1)
     .minDistance(6)
     .cancelsTouchesInView(false)
-    .onBegin(() => {
+    .onStart(() => {
+      if (pinchActive.value) return
+      cancelAnimation(translateX)
+      cancelAnimation(translateY)
+      cancelAnimation(dismissY)
       panOwnsZoom.value = imageViewerIsZoomed(scale.value)
       panStartX.value = translateX.value
       panStartY.value = translateY.value
@@ -190,7 +256,11 @@ export function SwipeDismissImage({
     .onFinalize((_event, success) => {
       if (!success) dismissY.value = withSpring(0, SPRING_BACK)
     }), [dismiss, dismissEnabled, dismissY, gestureTestID, panOwnsZoom, panStartX, panStartY, pinchActive, scale, translateX, translateY, viewportHeight, viewportWidth])
-  const imageGesture = useMemo(() => Gesture.Simultaneous(pinchGesture, panGesture), [panGesture, pinchGesture])
+
+  const imageGesture = useMemo(
+    () => Gesture.Simultaneous(pinchGesture, Gesture.Race(panGesture, doubleTapGesture)),
+    [doubleTapGesture, panGesture, pinchGesture],
+  )
   const animatedStyle = useAnimatedStyle(() => ({
     opacity: Math.max(0.45, 1 - dismissY.value / 360),
     transform: [
@@ -200,55 +270,19 @@ export function SwipeDismissImage({
     ],
   }))
 
-  const zoomed = committedScale > IMAGE_VIEWER_MIN_SCALE + IMAGE_VIEWER_ZOOM_EPSILON
-  const zoomLabel = `${Number(committedScale.toFixed(1))}×`
-  return <View onLayout={handleLayout} style={[style, styles.zoomViewport]}>
+  // load-bearing: Android React Native <Modal> opens a separate native Dialog
+  // window outside App.tsx's root, so RNGH gestures inside modals need a local
+  // GestureHandlerRootView (no-op when already nested under a root view).
+  return <GestureHandlerRootView onLayout={handleLayout} style={[style, styles.zoomViewport]}>
     <GestureDetector gesture={imageGesture}>
-      <Animated.View collapsable={false} testID={testID} style={[StyleSheet.absoluteFill, animatedStyle]}>
-        {children}
-      </Animated.View>
-    </GestureDetector>
-    <View pointerEvents="box-none" style={styles.zoomControlsPosition}>
-      <View style={[styles.zoomControls, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Zoom image out"
-          accessibilityState={{ disabled: !zoomed }}
-          testID={`${testID}-zoom-out`}
-          disabled={!zoomed}
-          hitSlop={4}
-          onPress={() => setScaleFromControl(-1)}
-          style={({ pressed }) => [styles.zoomButton, { opacity: !zoomed ? 0.3 : pressed ? 0.62 : 1 }]}
-        >
-          <ZoomOut size={19} color={colors.text} />
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Reset image zoom"
-          accessibilityState={{ disabled: !zoomed }}
-          testID={`${testID}-zoom-reset`}
-          disabled={!zoomed}
-          hitSlop={4}
-          onPress={() => resetZoom(true)}
-          style={({ pressed }) => [styles.zoomButton, { opacity: !zoomed ? 0.3 : pressed ? 0.62 : 1 }]}
-        >
-          <Text style={[styles.zoomLabel, { color: colors.text }]}>{zoomLabel}</Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Zoom image in"
-          accessibilityState={{ disabled: committedScale >= IMAGE_VIEWER_MAX_SCALE - IMAGE_VIEWER_ZOOM_EPSILON }}
-          testID={`${testID}-zoom-in`}
-          disabled={committedScale >= IMAGE_VIEWER_MAX_SCALE - IMAGE_VIEWER_ZOOM_EPSILON}
-          hitSlop={4}
-          onPress={() => setScaleFromControl(1)}
-          style={({ pressed }) => [styles.zoomButton, { opacity: committedScale >= IMAGE_VIEWER_MAX_SCALE - IMAGE_VIEWER_ZOOM_EPSILON ? 0.3 : pressed ? 0.62 : 1 }]}
-        >
-          <ZoomIn size={19} color={colors.text} />
-        </Pressable>
+      {/* Attach GestureDetector to an untransformed viewport view so focalX/Y stay in stable viewport coordinates. */}
+      <View collapsable={false} style={StyleSheet.absoluteFill}>
+        <Animated.View collapsable={false} testID={testID} style={[StyleSheet.absoluteFill, animatedStyle]}>
+          {children}
+        </Animated.View>
       </View>
-    </View>
-  </View>
+    </GestureDetector>
+  </GestureHandlerRootView>
 }
 
 export function SwipeDismissVideoSurface({
@@ -298,8 +332,4 @@ export function FullscreenViewerCloseButton({ onPress, label, testID }: { onPres
 const styles = StyleSheet.create({
   close: { width: 48, height: 48, flexShrink: 0, borderRadius: 24, borderWidth: StyleSheet.hairlineWidth, alignItems: 'center', justifyContent: 'center' },
   zoomViewport: { overflow: 'hidden' },
-  zoomControlsPosition: { position: 'absolute', top: 10, right: 10, zIndex: 6 },
-  zoomControls: { height: 44, borderRadius: 22, borderWidth: StyleSheet.hairlineWidth, flexDirection: 'row', alignItems: 'center', overflow: 'hidden' },
-  zoomButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
-  zoomLabel: { fontSize: 11, fontWeight: '800', fontVariant: ['tabular-nums'] },
 })

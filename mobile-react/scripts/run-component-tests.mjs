@@ -30,6 +30,8 @@ const aliases = new Map(Object.entries({
   'expo-file-system/legacy': 'tests/mocks/expo-file-system.ts',
   'expo-image': 'tests/component-mocks/react-native.ts',
   'expo-image-picker': 'tests/component-mocks/native-wrappers.ts',
+  'react-native-gesture-handler': 'tests/component-mocks/gesture-handler.ts',
+  'react-native-reanimated': 'tests/component-mocks/reanimated.ts',
 }).map(([name, path]) => [name, resolve(projectRoot, path)]))
 
 try {
