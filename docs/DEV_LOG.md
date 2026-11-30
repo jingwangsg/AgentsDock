@@ -1,5 +1,19 @@
 # Public development log
 
+## 2026-11-30 — Cursor transient service error retry, non-zero exit open-tool handling & active Turn 1 Side chat
+
+- **Cursor transient ConnectRPC error classification and automatic retry (`server/agent_server.py`):**
+  - Extended `run_cursor` error-envelope classification beyond `[resource_exhausted]` to cover transient ConnectRPC service/network codes (`[unavailable]`, `[aborted]`, `[deadline_exceeded]`, `[internal]`, `[unknown]`) and `RetriableError:` (excluding `NonRetriableError:`).
+  - Transient failures now enter the existing `CURSOR_PROVIDER_RETRY_WAITS_SECONDS` backoff/resume loop, preserve and pass interrupted sub-agent lists to the retry process via `format_cursor_interrupted_subagents_note`, and report the allowlisted code in commentary notices, error events, logs, and `turn_finished.message` without ever reflecting raw stderr or prompt text.
+  - Restricted the `"Cursor completed with unfinished tool calls."` protocol error to clean process exits (`proc.returncode in (0, None)`), so a non-zero CLI crash with open tool calls or sub-agents reports the actual failure or retries cleanly instead of mislabeling it as a protocol violation.
+- **Side chat during active Turn 1 (`server/agent_server.py`):**
+  - Stored live `provider_session_id` on `CURRENT_TURNS` in `mark_provider_turn_ready` (preventing a teardown gap before `persist_run_provider_session` writes `sessions.json`) and resolved live chat-context Turn 1 sessions in `CursorSideChat.provider_id`, `CopiedSessionSideChat.ask`, and `AntigravitySideChat.provider_id`/`stored` once the provider's native store holds non-empty conversation state on disk.
+- **Verification:**
+  - Server unit tests: `tests.test_run_cursor` (`144/144`, including 3 new transient-error / open-subagent / non-zero-exit regression cases), `tests.test_side_chat_carriers`, `tests.test_side_questions_isolated`, and `tests.test_side_chat_sync_isolated` (`67/67`, including 3 new active Turn 1 Side chat cases); `py_compile` passed.
+  - Live isolated `agent_server` + real `cursor-agent` end-to-end checks: verified automatic retry recovery after a real `[unavailable]` connection failure without leaking proxy details, and verified `POST /api/sessions/{id}/side-chat` returning HTTP 202 and answering with live Turn 1 context while Turn 1 remained active (`cursor_session_id` unpersisted) plus a follow-up after Turn 1 completed with no 410 drift.
+- **Untested boundaries:** Live Antigravity (`agy`) Turn 1 Side chat (covered by unit tests only); packaged desktop/mobile UI checks (server-only change).
+- Availability: source pushed to `origin/main`.
+
 ## 2026-11-30 — Auto-scroll expanded reasoning traces, default-collapsed mobile tool rows & local Desktop 167 / Android 109 packages
 
 - **Reasoning trace expand auto-scroll on Desktop and Mobile (`electron/`, `mobile-react/`):**

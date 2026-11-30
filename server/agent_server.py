@@ -32436,6 +32436,12 @@ async def mark_provider_turn_ready(
             return
         active["provider_turn_ready"] = True
         active["provider_session_id"] = provider_session_id
+        # load-bearing: CURRENT_TURNS outlives clear_active_process until
+        # persist_run_provider_session writes the ID to STORE.sessions, so
+        # Turn 1 Side chat never sees a gap during turn teardown.
+        current_turn = CURRENT_TURNS.get(session_id)
+        if isinstance(current_turn, dict) and str(current_turn.get("run_id") or "") == run_id:
+            current_turn["provider_session_id"] = provider_session_id
 
 
 async def mark_claude_sdk_turn_ready_after_ack(
@@ -72818,9 +72824,10 @@ async def run_cursor_process(
 ) -> None:
     """Run one bounded, resumable Cursor CLI turn in a fresh subprocess.
 
-    After the model provider returned RESOURCE_EXHAUSTED the turn waits and is retried in another
-    subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is continued the
-    same way, without a wait (CURSOR_IDLE_CONTINUE_LIMIT).
+    After the model provider returned RESOURCE_EXHAUSTED or a transient ConnectRPC service/network error
+    (UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED, INTERNAL, UNKNOWN, or RetriableError), the turn waits and is
+    retried in another subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is
+    continued the same way, without a wait (CURSOR_IDLE_CONTINUE_LIMIT).
     """
     goal_cleanup_state = {"finished": False}
     try:
@@ -74631,7 +74638,7 @@ async def _run_cursor_process_impl(
                     "Cursor emitted a terminal result but did not exit cleanly; "
                     "its resumable state may not have finished persisting."
                 )
-            elif outstanding_tools:
+            elif outstanding_tools and proc.returncode in (0, None):
                 protocol_error = (
                     "Cursor completed with unfinished tool calls."
                 )
@@ -74650,17 +74657,30 @@ async def _run_cursor_process_impl(
         # Accept only the native error envelope. Provider stderr and result details
         # can quote the prompt, tool output or credentials and must stay private.
         failure_envelope = CURSOR_ANSI_ESCAPE_RE.sub("", (result_text if turn_is_error else "") or stderr_text).strip()
-        resource_exhausted = (
-            not (stopped or timeout_error or stream_error or terminal_exit_forced)
-            and (turn_is_error or proc.returncode not in (0, None))
-            and re.match(
-                r"^(?:(?:RetriableError|NonRetriableError|ConnectError|Error):[ \t]*)?\[resource_exhausted\](?:\s|$)",
+        provider_error_code: str | None = None
+        if not (stopped or timeout_error or stream_error or terminal_exit_forced) and (
+            turn_is_error or proc.returncode not in (0, None)
+        ):
+            provider_error_match = re.match(
+                r"^(?:(?:RetriableError|NonRetriableError|ConnectError|Error):[ \t]*)?"
+                r"\[(resource_exhausted|unavailable|deadline_exceeded|internal|aborted|unknown)\](?:\s|$)",
                 failure_envelope,
                 re.IGNORECASE,
-            ) is not None
+            )
+            if provider_error_match is not None:
+                provider_error_code = provider_error_match.group(1).upper()
+            elif re.match(r"^RetriableError:(?:\s|$)", failure_envelope, re.IGNORECASE) is not None:
+                provider_error_code = "RETRIABLE_ERROR"
+        resource_exhausted = provider_error_code == "RESOURCE_EXHAUSTED"
+        transient_provider_error = provider_error_code is not None and not resource_exhausted
+        retriable_provider_error = provider_error_code is not None
+        transient_error_label = (
+            "a transient error"
+            if provider_error_code == "RETRIABLE_ERROR"
+            else str(provider_error_code or "")
         )
         # A provider error that left a tool call open is the provider error, not a tool call that never completed.
-        if resource_exhausted:
+        if retriable_provider_error:
             protocol_error = None
         # The envelope's own words stay private, like the rest of it. A usage limit among them is named: the turn
         # waits for it as for a busy provider, and the user can act on it.
@@ -74693,7 +74713,7 @@ async def _run_cursor_process_impl(
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
         # named one.
         root_before = conversation_root
-        if (resource_exhausted or idle_ended or (stream_ceiling_ended and provider_started)) and provider_id:
+        if (retriable_provider_error or idle_ended or (stream_ceiling_ended and provider_started)) and provider_id:
             try:
                 conversation_root = await asyncio.to_thread(
                     cursor_history.latest_root_blob_id if root_before else cursor_history.new_session_root_blob_id,
@@ -74709,7 +74729,7 @@ async def _run_cursor_process_impl(
         # conversation could not be read, so that what it stored is not known.
         retry_wait = (
             CURSOR_PROVIDER_RETRY_WAITS_SECONDS[retries]
-            if resource_exhausted and not failure_envelope.lower().startswith("nonretriableerror:")
+            if retriable_provider_error and not failure_envelope.lower().startswith("nonretriableerror:")
             and None not in (root_before, conversation_root) and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
             else None
         )
@@ -74738,7 +74758,7 @@ async def _run_cursor_process_impl(
                 )
         cursor_auth_signal = bool(
             not stopped
-            and not resource_exhausted
+            and not retriable_provider_error
             and (
                 turn_is_error
                 or proc.returncode not in (0, None)
@@ -74827,7 +74847,7 @@ async def _run_cursor_process_impl(
                 retry_base_prompt = active_retry_base_prompt or provider_prompt
         else:
             next_retry_prompt = None
-        if resource_exhausted:
+        if retriable_provider_error:
             if next_retry_prompt is None:
                 retry_prompt_kind = "none"
             elif retry_base_prompt == CURSOR_PROVIDER_CUTOFF_SMALLER_RETRY_PROMPT:
@@ -74838,13 +74858,22 @@ async def _run_cursor_process_impl(
                 retry_prompt_kind = "go_on"
             else:
                 retry_prompt_kind = "resend_original"
-            logger.info(
-                "Cursor RESOURCE_EXHAUSTED session=%s run=%s interrupted_response_s=%.1f retry_prompt=%s",
-                session_id,
-                run_id,
-                max_interrupted_response_seconds,
-                retry_prompt_kind,
-            )
+            if resource_exhausted:
+                logger.info(
+                    "Cursor RESOURCE_EXHAUSTED session=%s run=%s interrupted_response_s=%.1f retry_prompt=%s",
+                    session_id,
+                    run_id,
+                    max_interrupted_response_seconds,
+                    retry_prompt_kind,
+                )
+            else:
+                logger.info(
+                    "Cursor transient provider error code=%s session=%s run=%s retry_prompt=%s",
+                    provider_error_code,
+                    session_id,
+                    run_id,
+                    retry_prompt_kind,
+                )
         provider_failure = auth_message
         if resource_exhausted:
             if retries == len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS):
@@ -74871,6 +74900,16 @@ async def _run_cursor_process_impl(
                 provider_failure = (
                     "Cursor's model provider returned RESOURCE_EXHAUSTED. Wait briefly and try again. "
                     "If it recurs, select another available model in this chat."
+                )
+        elif transient_provider_error:
+            if retries == len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS):
+                provider_failure = (
+                    f"Cursor's service kept returning {transient_error_label}: {retries} retries in a row made no "
+                    f"progress, after {retry_waited:g} seconds of waiting. Check the server network and try again."
+                )
+            else:
+                provider_failure = (
+                    f"Cursor's service returned {transient_error_label}. Check the server network and try again."
                 )
         elif turn_is_error and not provider_failure:
             provider_failure = cursor_logical_failure_message(result_text)
@@ -75017,6 +75056,10 @@ async def _run_cursor_process_impl(
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint}{cutoff_hint} The turn is retried in "
                 f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
+                if resource_exhausted else
+                f"Cursor's service returned {transient_error_label}. The turn is retried in "
+                f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
+                f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
             ),
             **run_event_metadata(run_id),
         })
@@ -75150,7 +75193,7 @@ async def _run_cursor_process_impl(
         "stopped": stopped,
         "is_error": bool(not successful_terminal and not stopped),
         # The clients' latest-run banner reads the terminal event first.
-        **({"message": provider_failure or timeout_error} if (resource_exhausted or idle_ended) and not stopped else {}),
+        **({"message": provider_failure or timeout_error} if (retriable_provider_error or idle_ended) and not stopped else {}),
         **({
             "input_tokens": cursor_usage.get("input_tokens"),
             "cached_input_tokens": cursor_usage.get("cache_read_tokens"),
@@ -91849,7 +91892,10 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                            # An edit request gets the flags of the chat's turns; a question is read-only.
                            *(cursor_permission_flags(effective_cursor_permission_mode(session)) if edit else ["--trust", "--mode", "ask"]),
                            *(["--model", model] if (model := cursor_chat_model(session)) else [])]
-                    leftovers = functools.partial(cursor_history.copy_session, str(session["cursor_session_id"]), copy_id, cwd)
+                    provider_id = CursorSideChat.provider_id(session)
+                    if not provider_id:
+                        raise FileNotFoundError(requested_cwd)
+                    leftovers = functools.partial(cursor_history.copy_session, provider_id, copy_id, cwd)
                     # load-bearing: recorded before the copy exists. The CLI makes the copy a complete session, which
                     # Import Chat would offer during the run, and which nothing would remove after a server that
                     # ended during it.
@@ -91904,6 +91950,25 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                 "context_note": "The chat's native session from when the message was sent."}
 
 
+def active_chat_provider_session_id(session: dict[str, Any], backend: str) -> str:
+    """Return the live provider session id of an active chat-context Turn 1 before it is persisted."""
+    session_id = str(session.get("id") or "").strip()
+    if not session_id:
+        return ""
+    current_turn = CURRENT_TURNS.get(session_id)
+    if isinstance(current_turn, dict):
+        if str(current_turn.get("provider_context_mode") or "chat") != "chat":
+            return ""
+        if str(current_turn.get("backend") or "").strip().lower() == backend:
+            live = str(current_turn.get("provider_session_id") or "").strip()
+            if live:
+                return live
+    active = ACTIVE.get(session_id)
+    if isinstance(active, dict) and str(active.get("backend") or "").strip().lower() == backend:
+        return str(active.get("provider_session_id") or "").strip()
+    return ""
+
+
 class CursorSideChat(CopiedSessionSideChat):
     """Cursor: one CLI run per message on a copy of the chat's session; a question runs in the CLI's ask mode."""
 
@@ -91917,7 +91982,23 @@ class CursorSideChat(CopiedSessionSideChat):
 
     @staticmethod
     def provider_id(session):
-        return str(session.get("cursor_session_id") or "").strip()
+        persisted = str(session.get("cursor_session_id") or "").strip()
+        if persisted:
+            return persisted
+        live = active_chat_provider_session_id(session, BACKEND_CURSOR)
+        if not live:
+            return ""
+        # load-bearing: Turn 1 exposes provider_session_id on session_started before Cursor
+        # flushes store.db/meta.json. Wait until both the sidecar and a non-empty root blob
+        # exist so copy_session never resumes an empty store or persists a premature binding.
+        try:
+            cwd = existing_cwd(str(session.get("cwd") or DEFAULT_CWD))
+            cursor_history.session_directory(live, cwd)
+            if cursor_history.new_session_root_blob_id(live, cwd):
+                return live
+        except (OSError, sqlite3.Error, ValueError, KeyError):
+            pass
+        return ""
 
 
 def remove_leftover_cursor_copies() -> None:
@@ -91958,12 +92039,19 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
 
     @staticmethod
     def provider_id(session):
-        return str(session.get("gemini_session_id") or "").strip()
+        persisted = str(session.get("gemini_session_id") or "").strip()
+        if persisted:
+            return persisted
+        live = active_chat_provider_session_id(session, BACKEND_GEMINI)
+        native_id = gemini_history.session_id(live)
+        if native_id and gemini_history.conversation_path(Path.home(), native_id).is_file():
+            return native_id
+        return ""
 
-    @staticmethod
-    def stored(session):
+    @classmethod
+    def stored(cls, session):
         """Whether the CLI's store holds the chat's conversation: a chat of the earlier Gemini CLI integration has none."""
-        native_id = gemini_history.session_id(str(session.get("gemini_session_id") or ""))
+        native_id = gemini_history.session_id(cls.provider_id(session))
         return bool(native_id) and gemini_history.conversation_path(Path.home(), native_id).is_file()
 
     @classmethod
