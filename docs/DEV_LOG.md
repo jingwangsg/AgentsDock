@@ -1,5 +1,19 @@
 # Public development log
 
+## 2026-11-30 — Auto-scroll expanded reasoning traces, default-collapsed mobile tool rows & local Desktop 167 / Android 109 packages
+
+- **Reasoning trace expand auto-scroll on Desktop and Mobile (`electron/`, `mobile-react/`):**
+  - Desktop (`electron/src/renderer/src/components/TimelineRows.tsx`): expanding `TraceRow` now scrolls `.trace-details` to its bottom and aligns the last expanded activity item to the outer `[data-virtuoso-scroller]` viewport bottom (with a two-frame settle pass for Virtuoso ResizeObserver remeasurement and continued alignment once the initial on-demand trace page resolves); user `wheel`, `pointerdown`, or `touchstart` immediately cancels pending auto-scroll.
+  - Mobile (`mobile-react/src/components/Timeline.tsx`, `mobile-react/src/components/TimelineRows.tsx`): expanding `TraceRowView` notifies `Timeline` via a stable-identity callback (`onTraceExpanded`, preserving `TimelineRowView` memoization) to align the expanded row's last item (`scrollToEnd` for the last row, `scrollToIndex({ viewPosition: 1, viewOffset: bottomInset + 20 })` for earlier rows) across a two-frame + 150 ms settle pass, cancelling immediately on drag (`onScrollBeginDrag`), session switch, or collapse.
+- **Default-collapsed paired tool calls on Mobile (`mobile-react/`):**
+  - Added `buildMobileTraceItems` and tool formatting/status helpers in `mobile-react/src/lib/trace-detail.ts` to pair `tool_started` and `tool_finished` events (matching by `tool_id`/`tool.id` with legacy name + `run_id` fallback) in chronological order with reasoning summaries.
+  - Updated `TraceRowView` with a default-collapsed `TraceToolRow` showing only the tool type name and compact status (`Running` / `Stopped` / `Exit N` / `Failed` / `Success`) until tapped, lazily rendering `Input` and `Result` sections with copy actions only when expanded. Desktop non-Codex `ToolEvent` already collapsed to type + status by default; Codex native single-line parity on Desktop remains preserved.
+- **Verification:**
+  - Desktop (`electron/`): `npm run typecheck` (0 errors); Vitest `Timeline.test.tsx`, `TimelineRows.test.tsx`, `TimelineRows.codex-grouping.test.tsx`, `TimelineRows.codex-activity.test.tsx` (`197/197` passed, including 3 new expand-scroll/cancel cases); `npm run build` + `verify_electron_compile_output.mjs`; built and verified `AgentsDock-0.2.0-167-mac-arm64.pkg` (`pkgutil --expand-full`, `codesign --verify --deep --strict`, `CFBundleVersion=167`).
+  - Mobile (`mobile-react/`): `npm run typecheck` (0 errors); `run-history-tests.mjs` + `src/lib/trace-detail.test.ts`; `tests/cursor-thought-trace-rendering.test.mjs`, `tests/trace-expand-scroll.test.mjs`, `tests/timeline-subagents.test.mjs`, `tests/interaction-reliability.test.mjs`, `tests/queue-attachments-and-copy-contract.test.mjs` (`52/52` passed); `run-component-tests.mjs tests/run-activity-bar.test.tsx` (`7/7` passed); `android-platform-contract` and `android-updater-contract` (`11/11` passed); built and verified `AgentsDock-0.1.1-109-sideload.apk` (`aapt2 dump badging` `versionCode='109' versionName='0.1.1'`, `apksigner verify` v2 valid).
+- **Untested boundaries:** Interactive manual scroll testing of long reasoning traces in the packaged Mac Electron build 167 app window and on physical Android / iOS devices against a live server.
+- Availability: local Desktop `.pkg` (build 167) and local Android sideload `.apk` (build 109) built; source pushed to `origin/main`.
+
 ## 2026-11-30 — Mobile goal controls across all backends, pinch-to-zoom image viewer & local Android 108 package
 
 - **Mobile goal UI for Cursor, Antigravity (`gemini`), Claude, and Codex (`mobile-react/`):**
