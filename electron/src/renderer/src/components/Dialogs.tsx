@@ -2,6 +2,7 @@
 import { getLocale } from '@shared/i18n'
 import { localeOptions } from '@shared/locales'
 import { useLocale } from '../lib/i18n'
+import { errorMessage } from '../lib/provider-runtime'
 import { acceleratorFromKeyboardEvent, formatAccelerator } from '../lib/hotkey'
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
@@ -5028,10 +5029,7 @@ export function JobDialog() {
 }
 
 function message(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
-    .trim()
+  return errorMessage(error)
 }
 
 function formatElapsed(totalSeconds: number): string {

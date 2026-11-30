@@ -95,7 +95,8 @@ def raise_alert(
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
             try:
-                detail = json.loads(raw).get("detail") or raw
+                parsed = json.loads(raw)
+                detail = (parsed.get("detail") if isinstance(parsed, dict) else None) or raw
             except json.JSONDecodeError:
                 detail = raw
             raise CLIError(

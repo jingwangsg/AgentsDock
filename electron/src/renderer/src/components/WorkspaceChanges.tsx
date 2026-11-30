@@ -8,6 +8,7 @@ import { buildFileTree, type FileTreeDirectory, type FileTreeNode } from '@share
 import type { WorkspaceProfileScope } from '@shared/types'
 import { WORKSPACE_GIT_INDEX, WORKSPACE_GIT_WORKTREE, type WorkspaceGitAction, type WorkspaceGitCompare, type WorkspaceGitCompareDiff, type WorkspaceGitConflict, type WorkspaceGitDiff, type WorkspaceGitRefs, type WorkspaceGitStatus } from '@shared/workspace-git'
 import { useLocale } from '../lib/i18n'
+import { errorMessage } from '../lib/provider-runtime'
 import { buildMonacoDiffModel } from '../lib/monaco-diff-model'
 import { parseReviewableDiff } from '../lib/unified-diff'
 import { useWorkspaceGitLabels } from '../lib/workspace-git-labels'
@@ -130,7 +131,7 @@ function WorkspaceChangesPanel({ scope, sessionId, active = true, readOnly = fal
       setDetail(next)
       if (next.kind === 'conflict') setResult(next.value.result)
     }).catch(cause => {
-      if (mounted.current && epoch === detailEpoch.current) setDetailError(errorText(cause))
+      if (mounted.current && epoch === detailEpoch.current) setDetailError(errorMessage(cause))
     }).finally(() => {
       if (mounted.current && epoch === detailEpoch.current) setDetailLoading(false)
     })
@@ -148,7 +149,7 @@ function WorkspaceChangesPanel({ scope, sessionId, active = true, readOnly = fal
       setCompared(next)
       setComparePath(current => current && next.files.some(file => file.path === current) ? current : next.files[0]?.path ?? null)
     }).catch(cause => {
-      if (mounted.current && epoch === compareEpoch.current) setCompareError(errorText(cause))
+      if (mounted.current && epoch === compareEpoch.current) setCompareError(errorMessage(cause))
     }).finally(() => {
       if (mounted.current && epoch === compareEpoch.current) setCompareLoading(false)
     })
@@ -163,7 +164,7 @@ function WorkspaceChangesPanel({ scope, sessionId, active = true, readOnly = fal
     void git.compareDiff(owner.scope, owner.sessionId, compare.base, compare.target, comparePath).then(next => {
       if (mounted.current && epoch === compareDetailEpoch.current) setCompareDetail(next)
     }).catch(cause => {
-      if (mounted.current && epoch === compareDetailEpoch.current) setCompareDetailError(errorText(cause))
+      if (mounted.current && epoch === compareDetailEpoch.current) setCompareDetailError(errorMessage(cause))
     }).finally(() => {
       if (mounted.current && epoch === compareDetailEpoch.current) setCompareDetailLoading(false)
     })
@@ -179,7 +180,7 @@ function WorkspaceChangesPanel({ scope, sessionId, active = true, readOnly = fal
       const next = await git.refs(owner.scope, owner.sessionId)
       if (mounted.current) setRefs(next)
     } catch (cause) {
-      if (mounted.current) setCompareError(errorText(cause))
+      if (mounted.current) setCompareError(errorMessage(cause))
     } finally {
       if (mounted.current) setRefsLoading(false)
     }
@@ -205,7 +206,7 @@ function WorkspaceChangesPanel({ scope, sessionId, active = true, readOnly = fal
       if (selection && !next.files.some(file => matchesSelection(file, selection))) { setSelection(null); setDetail(null) }
     } catch (cause) {
       if (!mounted.current) return
-      setError(errorText(cause))
+      setError(errorMessage(cause))
       // Never retry a mutation. One read reconciles ambiguous/stale results.
       try {
         const next = await git.status(owner.scope, owner.sessionId)
@@ -496,13 +497,8 @@ function matchesSelection(file: FileEntry, selection: Selection): boolean {
   return file.path === selection.path && (selection.view === 'conflict' ? file.conflicted : selection.view === 'staged' ? file.staged && !file.conflicted : (file.unstaged || file.untracked) && !file.conflicted)
 }
 
-function errorText(cause: unknown): string {
-  return (cause instanceof Error ? cause.message : String(cause))
-    .replace(/^(?:Error:\s*)?Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
-}
-
 function gitError(cause: unknown, update: string, noRepository: string): string {
-  const message = errorText(cause)
+  const message = errorMessage(cause)
   if (/not a git repository|no git repository|not_git_repository/i.test(message)) return noRepository
   if (/404|not found|unsupported|not implemented/i.test(message)) return update
   return message

@@ -11,10 +11,7 @@ import {
 import { AppState as NativeAppState } from 'react-native'
 import {
   codexControlsCapability,
-  codexStatusLabel,
-  codexStatusTone,
   latestCodexControlEventSeq,
-  remainingAutoResolveSeconds,
 } from '../lib/codex-controls'
 import { capturedConnectionIsCurrent, client, useAppStore } from '../store/useAppStore'
 import { mergeGoalSnapshot } from '../lib/codex-goals'

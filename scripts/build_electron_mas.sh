@@ -105,8 +105,9 @@ env CSC_IDENTITY_AUTO_DISCOVERY=false \
 
 codesign --verify --deep --strict "$APP"
 AGENTSDOCK_EXPECTED_BUNDLE_ID="$MAS_APP_ID" "$ROOT/scripts/audit_electron_bundle.sh" "$APP"
-ENTITLEMENTS="$(mktemp -t agentsdock-entitlements).plist"
-trap 'rm -f "$ENTITLEMENTS"' EXIT
+ENTITLEMENTS_DIR="$(mktemp -d -t agentsdock-entitlements)"
+ENTITLEMENTS="$ENTITLEMENTS_DIR/entitlements.plist"
+trap 'rm -rf "$ENTITLEMENTS_DIR"' EXIT
 codesign -d --entitlements :- "$APP" > "$ENTITLEMENTS" 2>/dev/null
 if [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.app-sandbox' "$ENTITLEMENTS")" != true ]]; then
   echo "MAS staging app is missing the App Sandbox entitlement." >&2

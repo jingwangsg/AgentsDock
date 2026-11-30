@@ -77,8 +77,8 @@ import {
   workspaceTabNavigationTarget
 } from '../lib/workspace-shortcuts'
 import { useTransientClose } from '../lib/transient-close'
+import { errorMessage } from '../lib/provider-runtime'
 import type { CodeMirrorNavigationRequest, CodeMirrorViewState } from './CodeMirrorEditor'
-import { MarkdownContent } from './MarkdownContent'
 import { ShortcutKey } from './ShortcutTooltip'
 import { useWorkspaceGitLabels } from '../lib/workspace-git-labels'
 import './WorkspaceEditor.css'
@@ -2326,7 +2326,6 @@ export function WorkspaceEditor({
     let resolvePendingOutcome!: (outcome: PendingOpenOutcome) => void
     const outcomePromise = new Promise<PendingOpenOutcome>(resolve => { resolvePendingOutcome = resolve })
     pendingOpenOutcomesRef.current.set(path, outcomePromise)
-    let opened = false
     let pendingOutcomeState: PendingOpenOutcome = { kind: 'stale' }
     setOpeningPath(path)
     setPaletteError(null)
@@ -2370,7 +2369,6 @@ export function WorkspaceEditor({
         }
         setPendingClosePath(null)
       }
-      opened = true
       pendingOutcomeState = { kind: 'opened', path }
       return true
     } catch (error) {
@@ -2390,7 +2388,6 @@ export function WorkspaceEditor({
       ) {
         releasePendingOpen(path, pendingReservation)
         await openArtifactFile(fallbackArtifact, location, targetGroup)
-        opened = true
         pendingOutcomeState = { kind: 'opened', path: artifactTabPath(fallbackArtifact) }
         return true
       } else if (
@@ -2507,7 +2504,6 @@ export function WorkspaceEditor({
     let resolvePendingOutcome!: (outcome: PendingOpenOutcome) => void
     const outcomePromise = new Promise<PendingOpenOutcome>(resolve => { resolvePendingOutcome = resolve })
     pendingOpenOutcomesRef.current.set(path, outcomePromise)
-    let opened = false
     let pendingOutcomeState: PendingOpenOutcome = { kind: 'stale' }
     setOpeningPath(path)
     setPaletteError(null)
@@ -2558,7 +2554,6 @@ export function WorkspaceEditor({
         size: file.size,
         writable: externalFile.writable
       })
-      opened = true
       pendingOutcomeState = { kind: 'opened', path: resolvedPath }
       return true
     } catch (error) {
@@ -5389,13 +5384,6 @@ function workspaceDeleteMessage(entry: WorkspaceEntry, files: OpenWorkspaceFile[
     return t('editor.thisPermanentlyDeletesTheFolderAndEverythingInsideItOnAgentsserver')
   }
   return t('editor.thisPermanentlyDeletesTheFileOnAgentsserverThisCannotBeUndone')
-}
-
-function errorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
-    .trim()
 }
 
 function logWorkspaceFile(message: string, data: Record<string, unknown>): void {

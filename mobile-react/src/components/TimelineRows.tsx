@@ -1162,7 +1162,7 @@ const styles = StyleSheet.create({
   traceDetailLimitText: { fontSize: 10.5, lineHeight: 15 },
   progressWrap: { marginHorizontal: 14, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 12, paddingTop: 5, paddingBottom: 3, overflow: 'hidden' },
   progressMeta: { paddingTop: 5, paddingBottom: 3, fontSize: 10, fontWeight: '700' },
-  progressItem: { paddingTop: 4, paddingBottom: 5 }, progressActivity: { fontSize: 11, lineHeight: 16, fontWeight: '600' },
+  progressItem: { paddingTop: 4, paddingBottom: 5 },
   mediaRow: { marginHorizontal: 14, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, padding: 10, gap: 10 }, mediaTitle: { fontSize: 12, fontWeight: '800' },
   job: { marginHorizontal: 14, borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, padding: 12, gap: 9 },
   emergencyAcknowledge: { minHeight: 38, alignSelf: 'flex-start', borderRadius: 6, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center' },

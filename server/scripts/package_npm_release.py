@@ -18,16 +18,17 @@ import subprocess
 import tarfile
 import tempfile
 
-from package_release import FILES, DIRECTORY_FILES, validate_release_files, validate_release_directory
+from package_release import (
+    DIRECTORY_FILES,
+    EXECUTABLE_FILES,
+    FILES,
+    validate_release_directory,
+    validate_release_files,
+)
 
 PACKAGE_NAME = "@agentsdock/server"
 MANIFEST_NAME = "agents-server-npm-manifest.json"
 VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.([1-9][0-9]*))?$")
-EXECUTABLE_FILES = {
-    "install.sh", "uninstall.sh", "agentsdock_jobs.py", "agentsdock_chats.py",
-    "agentsdock_emergency.py", "agentsdock_publish.py", "agentsdock_mail.py",
-    "agentsdock_team.py", "update_runner.py",
-}
 
 
 def runtime_files() -> tuple[str, ...]:

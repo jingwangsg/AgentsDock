@@ -103,7 +103,9 @@ export class SubagentEventProjector {
     if (raw.type === 'system' && (subtype === 'task_notification' || subtype === 'task_updated') && taskId) {
       const state = this.states.get(key(event.session_id, runId, taskId))
       if (!state || event.seq < state.seq) return null
-      const patch = subtype === 'task_updated' && raw.patch && typeof raw.patch === 'object' ? raw.patch : {}
+      const patch: Record<string, unknown> = subtype === 'task_updated' && raw.patch && typeof raw.patch === 'object' && !Array.isArray(raw.patch)
+        ? (raw.patch as Record<string, unknown>)
+        : {}
       const status = normalizeStatus(patch.status || raw.status || state.status)
       if (!isActiveStatus(state.status) && isActiveStatus(status)) return null
       state.status = status
@@ -173,22 +175,23 @@ function projectedEvent(source: Event, state: LiveSubagentState): Event {
   }
 }
 
-function parseRecord(value: string): Record<string, any> {
+function parseRecord(value: string): Record<string, unknown> {
   try {
-    const parsed = JSON.parse(value)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    const parsed: unknown = JSON.parse(value)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
   } catch {
     return {}
   }
 }
 
-function childActivity(raw: Record<string, any>): string {
-  const message = raw.message && typeof raw.message === 'object' ? raw.message : {}
+function childActivity(raw: Record<string, unknown>): string {
+  const message = raw.message && typeof raw.message === 'object' ? raw.message as Record<string, unknown> : {}
   const content = Array.isArray(message.content) ? message.content : []
-  for (const block of content) {
-    if (!block || typeof block !== 'object') continue
+  for (const item of content) {
+    if (!item || typeof item !== 'object') continue
+    const block = item as Record<string, unknown>
     if (block.type === 'tool_use') {
-      const input = block.input && typeof block.input === 'object' ? block.input : {}
+      const input = block.input && typeof block.input === 'object' ? block.input as Record<string, unknown> : {}
       return compact(input.description || input.command || `Using ${block.name || 'tool'}`)
     }
     if (block.type === 'text' && block.text) return compact(block.text)

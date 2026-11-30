@@ -48,7 +48,6 @@ from .auth import (
     _identity,
     _require_team_role,
     _token_digest,
-    _ttl,
     _write_transaction,
     bootstrap_personal_team,
     issue_invitation,
@@ -60,7 +59,6 @@ from .database import LATEST_SCHEMA_VERSION, MIGRATIONS, open_database
 from .mail_hints import MailArrival, MailHintBroker, MailHintSubscription
 from .notification_hints import BulletinChange, NotificationBroker, NotificationCursor
 from .security import (
-    ACCESS_TOKEN_TTL_SECONDS,
     BOOTSTRAP_PROOF_TTL_SECONDS,
     SESSION_TTL_SECONDS,
     AccessTokenSigner,

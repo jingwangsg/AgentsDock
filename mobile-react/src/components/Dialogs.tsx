@@ -9,7 +9,6 @@ import { Calendar, Check, ChevronDown, Clock, Copy, ExternalLink, KeyRound, Minu
 import type { AgentServerClient } from '../api/AgentServerClient'
 import { defaultScheduleWallTime, effectiveScheduleKind, formatScheduleWallTime, JOB_INTERVAL_PRESETS_SECONDS, jobLoopsForever, jobNextRunUpdatePatch, jobScheduleFields, jobScheduleUpdatePatch, mergeScheduleWallTimePickerValue, parseScheduleWallTime, scheduleWallTimeUtcDay, scheduleWallTimePickerDate, type JobStartMode, validateJobNextRun, validateJobSchedule } from '../lib/job-schedule'
 import { AGENTS_SERVER_REPOSITORY_URL } from '../lib/server-setup'
-import { trackEvent } from '../lib/analytics'
 import { dismissAppKeyboard } from '../lib/app-keyboard'
 import { backendLabel } from '../lib/format'
 import { selectConnectionNotice } from '../lib/server-profile-ui'

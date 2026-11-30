@@ -155,16 +155,6 @@ export interface PushedFolderOrder extends FolderOrder {
   server_identity: string
 }
 
-export interface ServerErrorDetail {
-  code?: string
-  message?: string
-  action?: string
-  retryable?: boolean
-  delivery_uncertain?: boolean
-  queued_id?: string
-  [key: string]: unknown
-}
-
 export interface CodeDiffResponse {
   text: string
   truncated: boolean
@@ -1432,9 +1422,14 @@ export class AgentServerClient {
     let retryDelay = STREAM_RETRY_INITIAL_MS
     let retry: ReturnType<typeof setTimeout> | null = null
     let connectTimeout: ReturnType<typeof setTimeout> | null = null
+    let stableConnectionTimer: ReturnType<typeof setTimeout> | null = null
     const clearConnectTimeout = () => {
       if (connectTimeout) clearTimeout(connectTimeout)
       connectTimeout = null
+    }
+    const clearStableConnectionTimer = () => {
+      if (stableConnectionTimer) clearTimeout(stableConnectionTimer)
+      stableConnectionTimer = null
     }
     const unregister = () => { this.transportStops.delete(stop) }
     const scheduleRetry = () => {
@@ -1449,6 +1444,7 @@ export class AgentServerClient {
     const connect = () => {
       if (stopped || !this.isAddressOpen) return
       clearConnectTimeout()
+      clearStableConnectionTimer()
       const url = new URL(endpoint)
       const protocols = [SESSION_SUMMARY_STREAM_PROTOCOL_V2, SESSION_SUMMARY_STREAM_PROTOCOL]
       if (handlers.canConnect && !handlers.canConnect()) return
@@ -1469,7 +1465,9 @@ export class AgentServerClient {
       connectingSocket.onopen = () => {
         if (stopped || socket !== connectingSocket) return
         clearConnectTimeout()
-        setTimeout(() => {
+        clearStableConnectionTimer()
+        stableConnectionTimer = setTimeout(() => {
+          stableConnectionTimer = null
           if (!stopped && socket === connectingSocket && connectingSocket.readyState === WebSocket.OPEN) retryDelay = STREAM_RETRY_INITIAL_MS
         }, STREAM_STABLE_CONNECTION_MS)
         handlers.onOpen()
@@ -1487,6 +1485,7 @@ export class AgentServerClient {
       }
       connectingSocket.onclose = event => {
         clearConnectTimeout()
+        clearStableConnectionTimer()
         if (socket === connectingSocket) socket = null
         if (stopped) return
         if (FATAL_WEBSOCKET_CLOSE_CODES.has(event.code)) {
@@ -1501,6 +1500,7 @@ export class AgentServerClient {
     const stop = () => {
       stopped = true
       clearConnectTimeout()
+      clearStableConnectionTimer()
       if (retry) clearTimeout(retry)
       retry = null
       const activeSocket = socket

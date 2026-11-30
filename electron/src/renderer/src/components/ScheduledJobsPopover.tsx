@@ -9,6 +9,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Event as AgentEvent, Health, Job, ProviderJobsAccess, RuntimeCatalog, Session } from '@shared/types'
 import { runtimeSelectionError } from '@shared/runtime-catalog'
 import { trackEvent } from '../lib/analytics'
+import { cleanIPCError } from '../lib/file-actions'
 import { describeJobSchedule } from '../lib/job-schedule'
 import { PROVIDER_JOBS_ACCESS_MODES, providerJobsAccessLabel, providerJobsAccessState } from '../lib/provider-jobs-access'
 import { useAppStore } from '../store/app-store'
@@ -207,9 +208,7 @@ export function ScheduledJobsPopover({ session }: { session: Session }) {
 }
 
 function jobDeleteErrorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : t("ui.ScheduledJobsPopover.jobDeleteErrorMessage.the_scheduled_job_could_not_be_deleted_a3a9125"))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
+  return cleanIPCError(error instanceof Error ? error.message : t("ui.ScheduledJobsPopover.jobDeleteErrorMessage.the_scheduled_job_could_not_be_deleted_a3a9125"))
 }
 
 type JobMenuStatus = 'disabled' | 'running' | 'scheduled'
@@ -344,7 +343,5 @@ function jobEventRunningState(event: AgentEvent): boolean | null {
 }
 
 function jobActionErrorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : t('ui.ScheduledJobsPopover.actionFailed'))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
+  return cleanIPCError(error instanceof Error ? error.message : t('ui.ScheduledJobsPopover.actionFailed'))
 }

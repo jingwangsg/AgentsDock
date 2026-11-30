@@ -59,10 +59,18 @@ const MediaTile = memo(function MediaTile({ file, sessionId, profileScope, works
   // Its absolute path on the server: where the agent wrote it, else the server's stored copy (uploads).
   const absolutePath = file.source_path || file.path || null
   const [pathCopied, setPathCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+  }, [])
   const copyPath = async () => {
     await window.agentsDock.native.writeClipboard(absolutePath!)
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
     setPathCopied(true)
-    window.setTimeout(() => setPathCopied(false), 1500)
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null
+      setPathCopied(false)
+    }, 1500)
   }
   const pinId = `file:${file.id}`
   const togglePin = async () => {

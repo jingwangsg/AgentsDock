@@ -62,7 +62,6 @@ import type {
   Event,
   FilesPage,
   ForwardedPort,
-  Health,
   MirrorHubInput,
   JsonValue,
   LanguageSettingsSnapshot,

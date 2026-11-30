@@ -1,5 +1,6 @@
 import { getLocale, t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
+import { errorMessage } from '../lib/provider-runtime'
 import { legacyOutgoingDeliveryStatus, outgoingDeliveryStatus } from '../lib/cross-chat-delivery-status'
 import { timelineCount, timelineEventLabel, timelineStatusLabel } from '../lib/timeline-labels'
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent } from 'react'
@@ -279,10 +280,7 @@ function runTimelineAction(operation: Promise<unknown>): void {
 }
 
 function timelineActionError(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error))
-    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
-    .replace(/^Error:\s*/i, '')
-    .trim()
+  return errorMessage(error)
 }
 
 function mergeTraceEvents(first: Event[], second: Event[]): Event[] {
@@ -2452,12 +2450,6 @@ function CrossChatView({ item, sessionId, profileScope }: { item: SystemItem; se
   </article>
 }
 
-function crossChatAuthorizationLabel(kind: Event['handoff_authorization_kind'] | Event['exchange_authorization_kind']): string | null {
-  if (kind === 'configured_route') return t('timeline.ui.agentAuthoredSameServerAccess')
-  if (kind === 'explicit_prompt') return t('timeline.ui.userAddressed')
-  return null
-}
-
 function crossChatTitle(event: Event, counterpartTitle: string, currentSessionId: string): string {
   const status = String(event.handoff_status || event.status || event.type).toLocaleLowerCase()
   const source = event.source_session_id?.trim() || ''
@@ -2536,7 +2528,7 @@ function digestStatusText(event: Event): string {
 function JobView({ item, sessionId, profileScope, pinnedItemIds }: { item: JobItem; sessionId: string; profileScope: WorkspaceProfileScope | null; pinnedItemIds: ReadonlySet<string> }) {
   useLocale()
   const selection = useMemo(() => jobDisplaySelection(item), [item])
-  const { latest, latestSource, previous, updates } = selection
+  const { latest, latestSource, previous } = selection
   const presentation = useMemo(() => jobResultPresentation(latest), [latest])
   const latestStatusSource = item.latestStatus ?? latest
   const latestStatus = useMemo(

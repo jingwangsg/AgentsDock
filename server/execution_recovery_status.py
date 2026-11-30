@@ -17,7 +17,6 @@ import re
 import stat
 import subprocess
 import sys
-from typing import Any
 
 import execution_install as files
 from execution_preparation import _check_binding

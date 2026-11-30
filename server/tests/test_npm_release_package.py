@@ -174,6 +174,14 @@ class NpmReleasePackageTests(unittest.TestCase):
                         member = archive.getmember(member_name)
                         self.assertTrue(member.isfile())
                         self.assertEqual(archive.extractfile(member).read(), expected)
+            # Both packagers must agree on every runtime member's bytes and executable bit
+            # (matching scripts/verify_server_runtime_parity.py).
+            for name in package.runtime_files():
+                npm_member = npm.getmember(f"package/server/{name}")
+                legacy_member = legacy.getmember(f"agents-server-{version}/{name}")
+                with self.subTest(parity=name):
+                    self.assertEqual(npm_member.size, legacy_member.size)
+                    self.assertEqual(npm_member.mode & 0o111, legacy_member.mode & 0o111)
 
     @unittest.skipUnless(shutil.which("npm"), "npm required for actual offline pack proof")
     def test_real_standalone_npm_pack_keeps_its_own_license_notice_and_source_commit(self):

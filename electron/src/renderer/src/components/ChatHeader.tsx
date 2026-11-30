@@ -2,7 +2,7 @@
 import { folderTree } from '@shared/folders'
 import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { Archive, ArchiveRestore, ArrowLeftRight, Check, ChevronRight, Code, Columns2, Copy, Download, Folder, Forward, GitFork, History, Layers, LoaderCircle, MoreHorizontal, PanelLeft, PanelRight, PanelRightClose, Pin, RefreshCw, Trash2, X } from 'lucide-react'
 import type { Session } from '@shared/types'
@@ -78,16 +78,24 @@ export function ChatHeader({
   }, [currentFolder, folderOrder, sessions])
   const [title, setTitle] = useState(session?.title ?? '')
   const [sessionIdCopied, setSessionIdCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false)
   const [splitMenuRequested, setSplitMenuRequested] = useState(false)
   useTransientClose(actionsMenuOpen, () => {
     setActionsMenuOpen(false)
     setSplitMenuRequested(false)
   })
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+  }, [])
   useEffect(() => setTitle(session?.title ?? ''), [session?.id, session?.title])
   useEffect(() => {
     setActionsMenuOpen(false)
     setSplitMenuRequested(false)
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
     setSessionIdCopied(false)
   }, [session?.id, profileId, profileGeneration])
   useEffect(() => {
@@ -109,8 +117,12 @@ export function ChatHeader({
   const copySessionId = () => {
     if (!sessionIdValue) return
     void window.agentsDock.native.writeClipboard(sessionIdValue).then(() => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
       setSessionIdCopied(true)
-      window.setTimeout(() => setSessionIdCopied(false), 1200)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setSessionIdCopied(false)
+      }, 1200)
     }).catch(() => undefined)
   }
   return (
