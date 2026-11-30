@@ -1,5 +1,17 @@
 # Public development log
 
+## 2026-11-30 — Codebase cleanup merge & local Desktop 168 package
+
+- **Codebase audit cleanup (`4ed400f6` / `3873b7e4`):**
+  - Merged `chore/codebase-smell-cleanup` into `main` across `server/`, `electron/`, `mobile-react/`, and `scripts/` (90 files, net `-620` lines): removed verified dead code and orphan exports, fixed resource/timer/listener leaks and packaging manifest drift, while preserving all public API/IPC/schema contracts.
+- **Verification:**
+  - Server (`server/`): `bash -n deploy.sh`, `py_compile` across modified modules, and 81/81 targeted unittest cases (`test_npm_release_package`, `test_release_file_manifest_isolated`, `test_agentsdock_emergency`, `test_cursor_process_guard`, `test_side_chat_carriers`, `test_subagent_snapshot`, and `test_run_cursor` transient-error cases).
+  - Scripts (`scripts/`): `bash -n scripts/build_electron_mas.sh` and `scripts/tests/*.test.mjs` (`125/125` passed).
+  - Desktop (`electron/`): `npm run typecheck` (0 errors); targeted Vitest (`ipc`, `timeline`, `TeamMessagesBoard`, `app-store`, `601/601` passed); `electron-vite build` + `verify_electron_compile_output.mjs`; built and verified `AgentsDock-0.2.0-168-mac-arm64.pkg` (`pkgutil --expand-full`, `codesign --verify --deep --strict`, `CFBundleVersion=168`).
+  - Mobile (`mobile-react/`): `npm run typecheck` (0 errors); `test:history`, `test:downloads`, `test:analytics`, `test:upload`, `test:server-setup`, and `tests/interaction-reliability.test.mjs` (`41/41` passed).
+- **Untested boundaries:** Interactive launch of the packaged macOS Desktop build 168 `.pkg` window against a live server; server runtime deployment (server-side changes from `91907d4b` and `4ed400f6` require restarting/updating the server separately when desired).
+- Availability: local Desktop `.pkg` (build 168) built and attached to chat; source pushed to `origin/main` (not a public GitHub Release).
+
 ## 2026-11-30 — Cursor transient service error retry, non-zero exit open-tool handling & active Turn 1 Side chat
 
 - **Cursor transient ConnectRPC error classification and automatic retry (`server/agent_server.py`):**

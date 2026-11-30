@@ -25,7 +25,7 @@
   "build": {
     "appId": "com.zhengyiluo.AgentsDock",
     "productName": "AgentsDock",
-    "buildVersion": "167",
+    "buildVersion": "168",
     "asar": true,
     "directories": {
       "output": "dist"
