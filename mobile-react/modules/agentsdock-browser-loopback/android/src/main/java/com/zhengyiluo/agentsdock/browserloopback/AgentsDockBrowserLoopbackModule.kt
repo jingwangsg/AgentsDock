@@ -24,10 +24,16 @@ private val LOOPBACK_RULES = listOf("localhost", "*.localhost", "127.0.0.0/8", "
  * release clears it.
  */
 class AgentsDockBrowserLoopbackModule : Module() {
-  private val proxy = LoopbackSocksProxy(OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build())
+  private val proxy = LoopbackSocksProxy(
+    OkHttpClient.Builder()
+      .readTimeout(0, TimeUnit.MILLISECONDS)
+      .pingInterval(30, TimeUnit.SECONDS)
+      .build(),
+  )
   private val main = Handler(Looper.getMainLooper())
   private var activeTabId: String? = null
   private var proxyOverrideInstalled = false
+  private var suspendedRoute: TunnelRoute? = null
 
   override fun definition() = ModuleDefinition {
     Name(MODULE_NAME)
@@ -36,13 +42,32 @@ class AgentsDockBrowserLoopbackModule : Module() {
       if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) ||
         (!allHosts && !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE_REVERSE_BYPASS))
       ) {
+        var clearOverride = false
         synchronized(proxy) {
           if (activeTabId == tabId) {
+            suspendedRoute = null
             proxy.route = null
-            proxy.dropConnections()
+            if (proxyOverrideInstalled && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+              activeTabId = null
+              proxyOverrideInstalled = false
+              proxy.stop()
+              clearOverride = true
+            } else {
+              proxy.dropConnections()
+            }
           }
         }
-        promise.resolve(false)
+        if (clearOverride) {
+          main.post {
+            try {
+              ProxyController.getInstance().clearProxyOverride(Runnable::run) { promise.resolve(false) }
+            } catch (_: Throwable) {
+              promise.resolve(false)
+            }
+          }
+        } else {
+          promise.resolve(false)
+        }
         return@AsyncFunction
       }
       // Expo runs route, suspend, and release one at a time, in call order, on its AsyncFunctionQueue thread,
@@ -66,6 +91,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
           }
         } catch (t: Throwable) {
           if (activeTabId == tabId) {
+            suspendedRoute = null
             proxy.route = null
             proxy.dropConnections()
           } else if (activeTabId == null && !proxyOverrideInstalled && proxy.route == null) {
@@ -75,6 +101,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
           return@AsyncFunction
         }
         activeTabId = tabId
+        suspendedRoute = null
         proxy.route = nextRoute
         if (previousRoute != null && previousRoute != nextRoute) {
           proxy.dropConnections()
@@ -92,6 +119,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
           } catch (t: Throwable) {
             synchronized(proxy) {
               if (proxy.route === nextRoute && activeTabId == tabId) {
+                suspendedRoute = null
                 proxy.route = null
                 if (proxyOverrideInstalled) {
                   // Keep activeTabId and the local listener alive fail-closed so releaseAsync/OnDestroy
@@ -115,6 +143,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
       // or server re-validation.
       synchronized(proxy) {
         if (activeTabId == tabId) {
+          suspendedRoute = null
           proxy.route = null
           proxy.dropConnections()
         }
@@ -130,6 +159,7 @@ class AgentsDockBrowserLoopbackModule : Module() {
         }
         activeTabId = null
         proxyOverrideInstalled = false
+        suspendedRoute = null
         proxy.route = null
         proxy.stop()
         main.post {
@@ -142,13 +172,36 @@ class AgentsDockBrowserLoopbackModule : Module() {
       }
     }
 
+    OnActivityEntersBackground {
+      // Drop open tunnels while keeping the proxy override and listener installed (fail-closed) so
+      // backgrounded WebViews release server tunnel slots and cannot leak to phone localhost.
+      synchronized(proxy) {
+        if (proxy.route != null) {
+          suspendedRoute = proxy.route
+          proxy.route = null
+          proxy.dropConnections()
+        }
+      }
+    }
+
+    OnActivityEntersForeground {
+      synchronized(proxy) {
+        val resume = suspendedRoute
+        suspendedRoute = null
+        if (resume != null && activeTabId == resume.tabId && proxy.route == null) {
+          proxy.route = resume
+        }
+      }
+    }
+
     OnDestroy {
       val hadRoute = synchronized(proxy) {
         val active = activeTabId != null || proxy.route != null || proxyOverrideInstalled
         activeTabId = null
         proxyOverrideInstalled = false
+        suspendedRoute = null
         proxy.route = null
-        proxy.stop()
+        proxy.shutdown()
         active
       }
       if (hadRoute && WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {

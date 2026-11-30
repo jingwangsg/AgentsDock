@@ -586,7 +586,9 @@ export class AppService {
   private readonly zedTunnels = new PortTunnelManager()
   /** Per server, the chat a Zed tunnel's connections name and the client they use; replaced on every Open in Zed. */
   private readonly zedTunnelTargets = new Map<string, { sessionId: string; client: AgentServerClient }>()
-  private readonly browserProxies = new Map<string, { proxy: BrowserProxy; ready: Promise<string> }>()
+  private readonly zedTunnelClients = new Map<string, Set<AgentServerClient>>()
+  private readonly browserProxies = new Map<string, { proxy: BrowserProxy; partition: string; ready: Promise<string> }>()
+  private readonly preparedBrowserPartitions = new Set<string>()
   private browserProxySuspended = false
   private readonly openedBrowserPartitions = new Set<string>()
   private readonly removeTeamHubProfile: (profileId: string) => Promise<void | { rollback(): void; cleanupWarning?: string }>
@@ -805,7 +807,7 @@ export class AppService {
     cleanup(() => this.disconnectAllTerminals())
     this.terminalLeases.clear()
     cleanup(() => this.portTunnels.disposeAll())
-    cleanup(() => this.zedTunnels.disposeAll())
+    cleanup(() => this.disposeAllZedTunnels())
     cleanup(() => this.disposeBrowserProxies())
     cleanup(() => this.notificationPopups?.dispose())
     cleanup(() => this.fileUploadGrants.clear())
@@ -2375,6 +2377,7 @@ export class AppService {
       throw error
     }
     if (before && profileConnectionChanged(before, patch)) {
+      this.disposeZedTunnel(profileId)
       this.invalidateProfileHealthProbe(profileId)
       this.setProfileRuntime(profileId, {
         connectionState: 'cached',
@@ -2459,6 +2462,7 @@ export class AppService {
           preActivationCleanupError = await this.cleanupRetiredProfileAuthority(profileId, retiredNamespaces)
         }
       }
+      if (profileConnectionChanged(before, patch)) this.disposeZedTunnel(profileId)
       this.assertProfileSelection(profileId, intent, revision)
     } catch (error) {
       nextClient.dispose()
@@ -2586,6 +2590,7 @@ export class AppService {
       this.cache.removeServerNamespaces(cacheNamespaces)
       this.canvasCache.removeServerNamespaces(cacheNamespaces)
       this.settings.removeProfile(profileId)
+      this.disposeZedTunnel(profileId)
       this.sideQuestions.cancelProfile(profileId)
       await this.sweepProfileBrowserPartitions(profileId)
     } catch (error) { throw error }
@@ -3233,8 +3238,8 @@ export class AppService {
     return sessions
   }
 
-  async listSurfaces(): Promise<Surface[]> {
-    const scope = this.captureScope()
+  async listSurfaces(expected?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>): Promise<Surface[]> {
+    const scope = expected ? this.requireProfileScope(expected.profileId, expected.profileGeneration) : this.captureScope()
     await this.ensureValidatedScope(scope)
     // Snapshot existing browser proxies before the request so an older in-flight listSurfaces()
     // cannot prune a newer tab created or prepared while this request was running.
@@ -3247,7 +3252,8 @@ export class AppService {
       if (surfaces.some(surface => surface.id === id && surface.kind === 'browser')) continue
       entry.proxy.dispose()
       this.browserProxies.delete(id)
-      prunedPartitions.push(this.browserPartitionName(scope.profileId, scope.namespace, id))
+      this.preparedBrowserPartitions.delete(entry.partition)
+      prunedPartitions.push(entry.partition)
     }
     if (prunedPartitions.length) {
       await Promise.all(prunedPartitions.map(partition => this.clearBrowserPartition(partition, true)))
@@ -3255,30 +3261,63 @@ export class AppService {
     return surfaces
   }
 
-  async createSurface(input: CreateSurfaceInput): Promise<Surface> {
-    return this.withScope(client => client.createSurface(input))
+  async createSurface(
+    input: CreateSurfaceInput,
+    expected?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>
+  ): Promise<Surface> {
+    const scope = expected ? this.requireProfileScope(expected.profileId, expected.profileGeneration) : this.captureScope()
+    await this.ensureValidatedScope(scope)
+    this.assertCurrentScope(scope)
+    const surface = await scope.client.createSurface(input)
+    this.assertCurrentScope(scope)
+    return surface
   }
 
-  async updateSurface(surfaceId: string, patch: UpdateSurfaceInput): Promise<Surface> {
-    return this.withScope(client => client.updateSurface(surfaceId, patch))
+  async updateSurface(
+    surfaceId: string,
+    patch: UpdateSurfaceInput,
+    expected?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>
+  ): Promise<Surface> {
+    this.requireSurfaceId(surfaceId)
+    const scope = expected ? this.requireProfileScope(expected.profileId, expected.profileGeneration) : this.captureScope()
+    await this.ensureValidatedScope(scope)
+    this.assertCurrentScope(scope)
+    const surface = await scope.client.updateSurface(surfaceId, patch)
+    this.assertCurrentScope(scope)
+    return surface
   }
 
-  async removeSurface(surfaceId: string): Promise<void> {
-    const scope = this.captureScope()
+  async removeSurface(
+    surfaceId: string,
+    expected?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>
+  ): Promise<void> {
+    this.requireSurfaceId(surfaceId)
+    const scope = expected ? this.requireProfileScope(expected.profileId, expected.profileGeneration) : this.captureScope()
     await this.ensureValidatedScope(scope)
     if (isStandaloneTerminalId(surfaceId)) this.disconnectTerminal(surfaceId)
     await scope.client.deleteSurface(surfaceId)
     this.assertCurrentScope(scope)
-    const hadProxy = this.browserProxies.has(surfaceId)
-    this.browserProxies.get(surfaceId)?.proxy.dispose()
+    const existing = this.browserProxies.get(surfaceId)
+    const hadProxy = existing !== undefined
+    existing?.proxy.dispose()
     this.browserProxies.delete(surfaceId)
+    const partition = existing?.partition ?? this.browserPartitionName(scope.profileId, scope.namespace, surfaceId)
+    this.preparedBrowserPartitions.delete(partition)
     if (hadProxy || surfaceId.startsWith('browser_')) {
-      await this.clearBrowserPartition(this.browserPartitionName(scope.profileId, scope.namespace, surfaceId), hadProxy)
+      await this.clearBrowserPartition(partition, hadProxy)
     }
   }
 
-  async prepareBrowser(surfaceId: string): Promise<string> {
-    const scope = this.captureScope()
+  isPreparedBrowserPartition(partition: string): boolean {
+    return this.preparedBrowserPartitions.has(partition)
+  }
+
+  async prepareBrowser(
+    surfaceId: string,
+    expected?: Pick<WorkspaceProfileScope, 'profileId' | 'profileGeneration'>
+  ): Promise<string> {
+    this.requireSurfaceId(surfaceId)
+    const scope = expected ? this.requireProfileScope(expected.profileId, expected.profileGeneration) : this.captureScope()
     await this.ensureValidatedScope(scope)
     this.assertCurrentScope(scope)
     const existing = this.browserProxies.get(surfaceId)
@@ -3289,10 +3328,12 @@ export class AppService {
       return partition
     }
     const proxy = new BrowserProxy()
+    const partition = this.browserPartitionName(scope.profileId, scope.namespace, surfaceId)
     // load-bearing: read once, here, where the scope has just passed its check. A failed health check clears
     // this.health until the next good one; read per connection, a tab's pages would load from this Mac in between.
     const allHosts = this.health?.capabilities?.browser_tunnel_hosts_v1?.available === true
-    let entry!: { proxy: BrowserProxy; ready: Promise<string> }
+    let entry!: { proxy: BrowserProxy; partition: string; ready: Promise<string> }
+    let partitionConfigured = false
     const assertActiveEntry = (): void => {
       this.assertCurrentScope(scope)
       if (this.browserProxies.get(surfaceId) !== entry) throw new Error('Browser tab was closed.')
@@ -3310,27 +3351,61 @@ export class AppService {
         return scope.client.portTunnelSocket(surfaceId, port, host)
       }, allHosts)
       assertActiveEntry()
-      const partition = this.browserPartitionName(scope.profileId, scope.namespace, surfaceId)
       const browserSession = session.fromPartition(partition)
       this.openedBrowserPartitions.add(partition)
+      partitionConfigured = true
       configureBrowserTabPermissions(browserSession)
       await browserSession.setProxy(config)
       assertActiveEntry()
       await browserSession.closeAllConnections()
       assertActiveEntry()
+      this.preparedBrowserPartitions.add(partition)
       return partition
     })()
-    entry = { proxy, ready }
+    entry = { proxy, partition, ready }
     this.browserProxies.set(surfaceId, entry)
     try { return await ready } catch (error) {
       proxy.dispose()
+      this.preparedBrowserPartitions.delete(partition)
       if (this.browserProxies.get(surfaceId) === entry) this.browserProxies.delete(surfaceId)
+      if (partitionConfigured) this.failCloseBrowserPartition(partition)
       throw error
     }
   }
 
+  private requireSurfaceId(surfaceId: string): void {
+    if (
+      typeof surfaceId !== 'string'
+      || !/^[A-Za-z0-9_.:-]{1,128}$/.test(surfaceId)
+      || surfaceId.includes('..')
+    ) {
+      throw new Error('Invalid tab identifier.')
+    }
+  }
+
+  private encodePartitionSegment(value: string): string {
+    // Encode `-` so profileId and namespace segments never collide across the `-` delimiter.
+    return encodeURIComponent(value).replace(/-/g, '%2D')
+  }
+
   private browserPartitionName(profileId: string, namespace: string, surfaceId: string): string {
-    return `${BROWSER_PARTITION_PREFIX}${encodeURIComponent(profileId)}-${encodeURIComponent(namespace)}-${surfaceId}`
+    this.requireSurfaceId(surfaceId)
+    return `${BROWSER_PARTITION_PREFIX}${this.encodePartitionSegment(profileId)}-${this.encodePartitionSegment(namespace)}-${surfaceId}`
+  }
+
+  private failCloseBrowserPartition(partition: string): void {
+    if (!partition.startsWith(BROWSER_PARTITION_PREFIX)) return
+    try {
+      const browserSession = session.fromPartition(partition)
+      void browserSession.setProxy({
+        mode: 'fixed_servers',
+        proxyRules: 'socks5://127.0.0.1:0',
+        proxyBypassRules: '<-loopback>'
+      }).catch(() => undefined)
+      void browserSession.closeAllConnections().catch(() => undefined)
+    } catch {
+      // Best-effort fail-closed teardown.
+    }
   }
 
   private browserPartitionsDirectory(): string | null {
@@ -3363,7 +3438,13 @@ export class AppService {
   private async clearBrowserPartitionSession(partition: string): Promise<void> {
     if (!partition.startsWith(BROWSER_PARTITION_PREFIX)) return
     this.openedBrowserPartitions.delete(partition)
+    this.preparedBrowserPartitions.delete(partition)
     const browserSession = session.fromPartition(partition)
+    await browserSession.setProxy({
+      mode: 'fixed_servers',
+      proxyRules: 'socks5://127.0.0.1:0',
+      proxyBypassRules: '<-loopback>'
+    }).catch(() => undefined)
     await browserSession.closeAllConnections().catch(() => undefined)
     await browserSession.clearStorageData().catch(() => undefined)
     await browserSession.clearCache().catch(() => undefined)
@@ -3388,17 +3469,30 @@ export class AppService {
 
   private async sweepProfileBrowserPartitions(profileId: string, namespaces?: readonly string[]): Promise<void> {
     const dirPrefix = BROWSER_PARTITION_PREFIX.slice('persist:'.length)
-    const profilePrefix = `${dirPrefix}${encodeURIComponent(profileId)}-`
-    const namespacePrefixes = namespaces
-      ? namespaces.map(value => value.trim()).filter(Boolean).map(ns => `${profilePrefix}${encodeURIComponent(ns)}-`)
+    const encodedProfile = this.encodePartitionSegment(profileId)
+    const legacyProfile = encodeURIComponent(profileId)
+    const profilePrefixes = encodedProfile === legacyProfile
+      ? [`${dirPrefix}${encodedProfile}-`]
+      : [`${dirPrefix}${encodedProfile}-`, `${dirPrefix}${legacyProfile}-`]
+    const trimmedNamespaces = namespaces ? namespaces.map(value => value.trim()).filter(Boolean) : null
+    if (trimmedNamespaces && trimmedNamespaces.length === 0) return
+    const namespacePrefixes = trimmedNamespaces
+      ? trimmedNamespaces.flatMap(ns => {
+          const encodedNs = this.encodePartitionSegment(ns)
+          const legacyNs = encodeURIComponent(ns)
+          const nsVariants = encodedNs === legacyNs ? [encodedNs] : [encodedNs, legacyNs]
+          return profilePrefixes.flatMap(prefix => nsVariants.map(variant => `${prefix}${variant}-`))
+        })
       : null
-    if (namespacePrefixes && namespacePrefixes.length === 0) return
     const matchesName = (name: string): boolean => {
       if (!name.startsWith(dirPrefix)) return false
-      const candidates = [name, safeDecode(name)]
+      // Compare raw name (keeping `%2D` distinct from `-`) and a single `%25`->`%` unescape
+      // so Chromium's percent-encoding of `%` on disk matches without re-introducing `-` collisions.
+      const unescapedPercent = name.replace(/%25/gi, '%')
+      const candidates = unescapedPercent === name ? [name] : [name, unescapedPercent]
       return namespacePrefixes
         ? candidates.some(candidate => namespacePrefixes.some(prefix => candidate.startsWith(prefix)))
-        : candidates.some(candidate => candidate.startsWith(profilePrefix))
+        : candidates.some(candidate => profilePrefixes.some(prefix => candidate.startsWith(prefix)))
     }
     const partitionsToClear = new Set<string>()
     for (const partition of this.openedBrowserPartitions) {
@@ -3423,8 +3517,14 @@ export class AppService {
 
   private disposeBrowserProxies(): void {
     this.browserProxySuspended = false
-    for (const { proxy } of this.browserProxies.values()) proxy.dispose()
+    const partitionsToFailClose: string[] = []
+    for (const { proxy, partition } of this.browserProxies.values()) {
+      proxy.dispose()
+      if (this.openedBrowserPartitions.has(partition)) partitionsToFailClose.push(partition)
+    }
     this.browserProxies.clear()
+    this.preparedBrowserPartitions.clear()
+    for (const partition of partitionsToFailClose) this.failCloseBrowserPartition(partition)
   }
 
   async createSession(input: CreateSessionInput): Promise<Session> {
@@ -6252,18 +6352,51 @@ export class AppService {
     }
     this.requirePortForwardingCapability()
     this.requireActivePortTunnelSession(request.sessionId)
+    const token = await this.settings.accessTokenForConnectionAsync(scope.profileId)
+    this.assertCurrentScope(scope)
     // Each connection reads the latest target: a reused tunnel must name a chat the server still
     // lists (the first one may be archived by now), and it needs a client that outlives the scope,
-    // whose client closes its sockets when the profile switches.
-    const target = { sessionId: request.sessionId, client: this.clientFactory(scope.serverUrl, await this.settings.accessTokenForConnectionAsync(scope.profileId)) }
+    // whose client closes its sockets when the profile switches. Keep earlier clients tracked so
+    // already-open Zed SSH connections stay alive until the profile is updated, removed, or stopped.
+    const target = { sessionId: request.sessionId, client: this.clientFactory(scope.serverUrl, token) }
     this.zedTunnelTargets.set(scope.profileId, target)
+    let trackedClients = this.zedTunnelClients.get(scope.profileId)
+    if (!trackedClients) {
+      trackedClients = new Set()
+      this.zedTunnelClients.set(scope.profileId, trackedClients)
+    }
+    trackedClients.add(target.client)
     // The manager's chat key is the server here: one tunnel serves every chat opened on it.
     const forwarded = await this.zedTunnels.start(scope.profileId, PORT_TUNNEL_SSH_PORT, undefined, () => {
       const current = this.zedTunnelTargets.get(scope.profileId) ?? target
       return current.client.portTunnelSocket(current.sessionId, PORT_TUNNEL_SSH_PORT)
     })
+    this.assertCurrentScope(scope)
     // launchZed rewrites the alias with the tunnel's port, then runs the CLI.
     await launchZed(request, forwarded.localPort)
+  }
+
+  private disposeZedTunnel(profileId: string): void {
+    const existing = this.zedTunnelTargets.get(profileId)
+    this.zedTunnelTargets.delete(profileId)
+    const tracked = this.zedTunnelClients.get(profileId)
+    this.zedTunnelClients.delete(profileId)
+    this.zedTunnels.disposeSession?.(profileId)
+    const clients = new Set<AgentServerClient>(tracked ?? [])
+    if (existing) clients.add(existing.client)
+    for (const client of clients) client.dispose?.()
+  }
+
+  private disposeAllZedTunnels(): void {
+    const clients = new Set<AgentServerClient>()
+    for (const entry of this.zedTunnelTargets.values()) clients.add(entry.client)
+    for (const set of this.zedTunnelClients.values()) {
+      for (const client of set) clients.add(client)
+    }
+    this.zedTunnelTargets.clear()
+    this.zedTunnelClients.clear()
+    this.zedTunnels.disposeAll?.()
+    for (const client of clients) client.dispose?.()
   }
   zedWorkspaceFolders(request: Pick<OpenInZedRequest, 'sshHost' | 'hostAlias'>): Promise<string[]> {
     return readZedWorkspaceFolders(request)
@@ -8240,6 +8373,7 @@ export class AppService {
     profileId: string,
     retiredNamespaces: readonly string[]
   ): Promise<string | null> {
+    this.disposeZedTunnel(profileId)
     this.sideQuestions.cancelProfile(profileId)
     const namespaces = [...new Set([
       ...(this.pendingProfileAuthorityNamespaces.get(profileId) ?? []),

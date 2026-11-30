@@ -400,6 +400,7 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
               ? { ...state.snapshots, [session.id]: { ...snapshot, session: nextSession } }
               : state.snapshots,
             selectedSessionId: session.id,
+            selectedSurfaceId: null,
             historyWindow: null,
             error: null,
             liveConnected: false,
@@ -511,10 +512,10 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
     const tabs = state.surfaces
       .filter(surface => folderIsWithin(surface.folder, from))
       .map(surface => updateSurface(surface.id, { folder: renamedFolder(surface.folder, from, to) }, scope.profileGeneration))
-    const [moved] = await Promise.all([Promise.all(chats), Promise.all(tabs)])
-    // A chat that was not renamed still holds the old folder, so this device's order and the collapsed folders
-    // keep it; updateSession has shown the error.
-    if (!profileScopeIsCurrent(scope) || !moved.every(Boolean)) return
+    const [movedChats, movedTabs] = await Promise.all([Promise.all(chats), Promise.all(tabs)])
+    // A chat or tab that was not renamed still holds the old folder, so this device's order and the collapsed folders
+    // keep it; updateSession/updateSurface has shown the error.
+    if (!profileScopeIsCurrent(scope) || !movedChats.every(Boolean) || !movedTabs.every(Boolean)) return
     // load-bearing: renamed first, the folder subscriber re-adds the old name from a chat not yet moved.
     if (!shared) void setFolderOrder(renamed, scope.profileGeneration)
     // Read now: the chats were being renamed meanwhile. A collapsed folder the renamed one is now within is
@@ -553,13 +554,17 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
       ? others.includes('General') ? 'General' : others.length ? others[0] : folder === 'General' ? null : 'General'
       : others.find(entry => folderPath(entry) === parent) ?? parent
     const moving = sessions.filter(session => !isWelcomeSession(session.id) && folderIsWithin(session.folder?.trim() || 'General', folder))
-    if (!destination && moving.length) {
-      Alert.alert('Create another folder first', `The chats in “${folder}” need somewhere to go.`)
+    const movingTabs = surfaces.filter(surface => folderIsWithin(surface.folder, folder))
+    if (!destination && (moving.length || movingTabs.length)) {
+      Alert.alert('Create another folder first', `The chats and tabs in “${folder}” need somewhere to go.`)
       return
     }
-    void Promise.all(destination ? moving.map(session => updateSession(session.id, { folder: destination }, scope.profileGeneration)) : []).then(moved => {
-      // A chat that did not move still holds the folder, so the order keeps it; updateSession has shown the error.
-      if (!profileScopeIsCurrent(scope) || !moved.every(Boolean)) return
+    void Promise.all([
+      Promise.all(destination ? moving.map(session => updateSession(session.id, { folder: destination }, scope.profileGeneration)) : []),
+      Promise.all(destination ? movingTabs.map(surface => updateSurface(surface.id, { folder: destination }, scope.profileGeneration)) : []),
+    ]).then(([movedChats, movedTabs]) => {
+      // A chat or tab that did not move still holds the folder, so the order keeps it; updateSession/updateSurface has shown the error.
+      if (!profileScopeIsCurrent(scope) || !movedChats.every(Boolean) || !movedTabs.every(Boolean)) return
       void setFolderOrder(others, scope.profileGeneration)
       // Read now: the chats were being moved meanwhile.
       const collapsedNow = useAppStore.getState().collapsedFolders
@@ -608,10 +613,13 @@ export function Sidebar({ profiles, activeProfileId, switchingProfileId, onSwitc
       const accepted = profileScopeIsCurrent(profileScope) && folder !== null && (orderChanged || folderChanged)
       setDropped({ base: rows, data, refused: !accepted })
       if (!accepted) return
-      void Promise.all([
-        orderChanged ? reorderSurfaces(ids, profileScope.profileGeneration) : Promise.resolve(),
-        folderChanged ? updateSurface(moved.surface.id, { folder }, profileScope.profileGeneration) : Promise.resolve(),
-      ]).finally(() => setDropped(current => current?.data === data ? null : current))
+      void (async () => {
+        if (folderChanged) {
+          const movedOk = await updateSurface(moved.surface.id, { folder }, profileScope.profileGeneration)
+          if (!movedOk) return
+        }
+        if (orderChanged) await reorderSurfaces(ids, profileScope.profileGeneration)
+      })().finally(() => setDropped(current => current?.data === data ? null : current))
       return
     }
     // Chat and folder drops are judged without the tab rows, which sit after the chats of a folder.

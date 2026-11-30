@@ -173,6 +173,7 @@ if (!app.requestSingleInstanceLock()) {
       })
       appLog('main', 'IPC registered')
       denySessionPermissions(session.defaultSession)
+      app.on('session-created', created => denySessionPermissions(created))
       session.defaultSession.protocol.handle('agentsdock-media', async request => {
         const resource = parseMediaURL(request.url)
         if (!service || !resource) return mediaNotFoundResponse()
@@ -223,7 +224,7 @@ if (!app.requestSingleInstanceLock()) {
         }
       })
       createMenu(() => mainWindow)
-      mainWindow = createWindow()
+      mainWindow = createWindow({ isPreparedPartition: partition => service?.isPreparedBrowserPartition(partition) ?? false })
       installSecurePeerDeepLinkWindow(mainWindow, securePeerDeepLinks)
       service.addWindow(mainWindow)
       service.start()
@@ -260,7 +261,7 @@ if (!app.requestSingleInstanceLock()) {
     app.on('activate', () => {
       language?.refreshSystemLocale()
       if (BrowserWindow.getAllWindows().length === 0) {
-        mainWindow = createWindow()
+        mainWindow = createWindow({ isPreparedPartition: partition => service?.isPreparedBrowserPartition(partition) ?? false })
         installSecurePeerDeepLinkWindow(mainWindow, securePeerDeepLinks)
         service?.addWindow(mainWindow)
       } else {
@@ -301,7 +302,7 @@ function errorDetails(error: unknown): { message: string; stack?: string } {
   return { message: String(error) }
 }
 
-function createWindow(): BrowserWindow {
+function createWindow(options?: { isPreparedPartition?: (partition: string) => boolean }): BrowserWindow {
   const platformWindowOptions = process.platform === 'darwin'
     ? {
         titleBarStyle: 'hiddenInset' as const,
@@ -351,7 +352,9 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' }
   })
   window.webContents.on('will-navigate', event => event.preventDefault())
-  installBrowserWebviewGuards(window)
+  installBrowserWebviewGuards(window, process.platform, {
+    isPreparedPartition: options?.isPreparedPartition
+  })
   installWindowCloseFlush(window, {
     onTimeout: requestId => appLog('persistence', 'renderer close flush timed out', { requestId })
   })

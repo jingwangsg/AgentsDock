@@ -36,24 +36,33 @@ function SurfacePane({ surface, active, sidebarVisible, onSidebarToggle }: {
   // while focused so an edit never lands in a title that changed underneath it.
   const [draft, setDraft] = useState<string | null>(null)
   const draftStart = useRef('')
+  const cancellingRef = useRef(false)
   const title = draft ?? displayTitle
   const titleInput = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
+    let frame: number | null = null
     const rename = (event: Event) => {
       if ((event as CustomEvent<{ surfaceId?: string }>).detail?.surfaceId !== surface.id) return
       // The sidebar selects this tab first; focus once React has shown it.
-      window.requestAnimationFrame(() => {
+      if (frame !== null) window.cancelAnimationFrame(frame)
+      frame = window.requestAnimationFrame(() => {
+        frame = null
         titleInput.current?.focus()
         titleInput.current?.select()
       })
     }
     window.addEventListener('agentsdock:rename-surface', rename)
-    return () => window.removeEventListener('agentsdock:rename-surface', rename)
+    return () => {
+      if (frame !== null) window.cancelAnimationFrame(frame)
+      window.removeEventListener('agentsdock:rename-surface', rename)
+    }
   }, [surface.id])
   // An emptied field drops the rename, so the default title (page or shell title, or "Terminal") returns.
   const save = () => {
+    const cancelled = cancellingRef.current
+    cancellingRef.current = false
     setDraft(null)
-    if (draft === null || draft === draftStart.current) return
+    if (cancelled || draft === null || draft === draftStart.current) return
     const name = draft.trim() || null
     if (name !== surface.name) void useAppStore.getState().updateSurface(surface.id, { name })
   }
@@ -68,10 +77,20 @@ function SurfacePane({ surface, active, sidebarVisible, onSidebarToggle }: {
             aria-label={t('surface.rename', { name: displayTitle })}
             value={title}
             size={Math.max(1, Array.from(title).length)}
-            onFocus={() => { draftStart.current = displayTitle; setDraft(displayTitle) }}
+            onFocus={() => { cancellingRef.current = false; draftStart.current = displayTitle; setDraft(displayTitle) }}
             onChange={event => setDraft(event.target.value)}
             onBlur={save}
-            onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return
+              if (event.key === 'Enter') {
+                event.currentTarget.blur()
+              } else if (event.key === 'Escape') {
+                event.preventDefault()
+                cancellingRef.current = true
+                setDraft(null)
+                event.currentTarget.blur()
+              }
+            }}
           />
         </div>
         <small>{surfaceSubline(surface, status.cwd)}</small>

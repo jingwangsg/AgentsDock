@@ -1,5 +1,5 @@
-// An escape sequence starting at `lastIndex`: CSI, OSC or DCS/APC/PM/SOS strings, or a two-byte ESC.
-const SEQUENCE_AT = /(?:\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^X][^\x1b]*\x1b\\|\x1b[\x20-\x7e])/y
+// An escape sequence starting at `lastIndex`: CSI, OSC or DCS/APC/PM/SOS strings, nF (ESC + intermediates + final), or two-byte ESC.
+const SEQUENCE_AT = /(?:\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^X][^\x1b]*\x1b\\|\x1b(?:[\x20-\x2f]+[\x30-\x7e]|[\x30-\x7e]))/y
 
 function matchesExactlyTo(data: string, start: number, end: number): boolean {
   SEQUENCE_AT.lastIndex = start

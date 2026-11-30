@@ -32,6 +32,7 @@ export type TerminalViewportHandle = {
 
 export type TerminalViewportProps = ViewProps & {
   socketURL: string
+  socketProtocols?: string[]
   backgroundHex: string
   foregroundHex: string
   cursorHex: string

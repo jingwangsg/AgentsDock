@@ -400,6 +400,7 @@ const startReplay = (replayBytes: number | null) => {
 }
 const connect = (): TerminalLink => openTerminalConnection({
   url: config.socketURL,
+  protocols: config.socketProtocols,
   standalone: config.standalone,
   columns: term.cols,
   rows: term.rows,
@@ -424,7 +425,7 @@ const connect = (): TerminalLink => openTerminalConnection({
 // The first attempt asks for the size the view has now. A shell that exited stays exited until restart().
 fitIfLaidOut()
 // load-bearing: onState reads `link` only for `connected`, which arrives after this assignment.
-let link: TerminalLink = config.exited ? { write() {}, writeBinary() {}, resize() {}, close() {} } : connect()
+let link: TerminalLink = config.exited ? { write() {}, writeBinary() {}, resize() {}, reconnectNow() {}, close() {} } : connect()
 term.onData(data => link.write(withModifiers(data)))
 term.onBinary(data => link.writeBinary(data))
 term.onResize(({ cols, rows }) => {
@@ -500,6 +501,7 @@ window.__agentsDockTerminal = {
     shown = on
     setDisplay()
     claimSize(wasOutOfSight)
+    if (!outOfSight()) link.reconnectNow()
   },
   restart: () => {
     link.close()
@@ -518,6 +520,7 @@ window.addEventListener('beforeunload', () => {
 let hiddenPage = document.hidden
 document.addEventListener('visibilitychange', () => {
   claimSize(!shown || hiddenPage)
+  if (!document.hidden && shown) link.reconnectNow()
   hiddenPage = document.hidden
 })
 setDisplay()

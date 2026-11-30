@@ -33,14 +33,14 @@ test('promptSurfaceRename asks with the current title and turns the answer into 
   const answer = (value: string | null) => async (options: unknown) => { asked = options; return value }
   const browser = surface({ kind: 'browser', page_title: 'Example Domain' })
   assert.deepEqual(await promptSurfaceRename(browser, answer('Docs')), { name: 'Docs' })
-  assert.deepEqual(asked, { title: 'Rename Tab', initialValue: 'Example Domain', confirmLabel: 'Rename', placeholder: 'Browser' })
+  assert.deepEqual(asked, { title: 'Rename Tab', initialValue: 'Example Domain', confirmLabel: 'Rename', placeholder: 'Browser', allowEmpty: true })
   assert.equal(await promptSurfaceRename(browser, answer(null)), null, 'cancel sends nothing')
   const named = surface({ kind: 'terminal', name: 'Build' })
   assert.deepEqual(await promptSurfaceRename(named, answer('  ')), { name: null }, 'an emptied name returns to the default title')
   assert.equal(await promptSurfaceRename(named, answer('Build')), null, 'the same name sends nothing')
   assert.equal(await promptSurfaceRename(surface({ kind: 'terminal' }), answer('')), null, 'emptying an unnamed tab sends nothing')
   assert.equal(await promptSurfaceRename(surface({ kind: 'terminal' }), answer('htop'), 'htop'), null, 'the shell title accepted unchanged sends nothing')
-  assert.deepEqual(asked, { title: 'Rename Tab', initialValue: 'htop', confirmLabel: 'Rename', placeholder: 'Terminal' })
+  assert.deepEqual(asked, { title: 'Rename Tab', initialValue: 'htop', confirmLabel: 'Rename', placeholder: 'Terminal', allowEmpty: true })
 })
 
 test('browserAddressURL keeps web URLs, adds a scheme to hosts, searches words, refuses other schemes', () => {

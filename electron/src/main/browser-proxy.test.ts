@@ -302,4 +302,40 @@ describe('BrowserProxy', () => {
     recovered.write('after-reconnect')
     expect((await echoed)[0].toString()).toBe('after-reconnect')
   })
+
+  it('uses a listenerless bridge slot without opening an extra raw TCP port-443 listener', async () => {
+    const { proxy, socket } = await connectProxy(() => new EchoWebSocket(), true)
+    expect(await socksConnect(socket, 'intranet.example', 443)).toBe(0)
+    const tunnels = (proxy as unknown as { tunnels: { list(): unknown[] } }).tunnels
+    expect(tunnels.list()).toEqual([])
+  })
+
+  it('rejects empty domains, unspecified addresses, non-canonical numeric hosts, and link-local direct dials cleanly', async () => {
+    const { connect, ports, hosts } = await connectProxy(() => new EchoWebSocket(), false)
+
+    // Empty domain (ATYP=3, len=0) gets SOCKS5 0x07 and closes the connection cleanly.
+    const emptyDomain = await connect()
+    let resp = once(emptyDomain, 'data')
+    emptyDomain.write(Buffer.from([5, 1, 0]))
+    await resp
+    const emptyClosed = once(emptyDomain, 'close')
+    resp = once(emptyDomain, 'data')
+    emptyDomain.write(Buffer.from([5, 1, 0, 3, 0, 0, 80]))
+    expect((await resp)[0][1]).toBe(7)
+    await emptyClosed
+
+    // Unspecified, non-canonical numeric IPv4, and link-local direct dials are refused with SOCKS5 0x02.
+    for (const badHost of ['0.0.0.0', '0.1.2.3', '::', '0177.0.0.1', '2130706433', '0x7f000001', '127.1', '169.254.169.254', 'fe80::1']) {
+      const s = await connect()
+      const closed = once(s, 'close')
+      expect(await socksConnect(s, badHost, 80)).toBe(2)
+      await closed
+    }
+
+    // Hex-form IPv4-mapped loopback (::ffff:7f00:1) routes through the server loopback tunnel, never local Mac.
+    const hexMapped = await connect()
+    expect(await socksConnect(hexMapped, '::ffff:7f00:1', 8089)).toBe(0)
+    expect(ports).toEqual([8089])
+    expect(hosts).toEqual([undefined])
+  })
 })

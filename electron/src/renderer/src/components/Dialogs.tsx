@@ -1103,7 +1103,11 @@ export function FolderDialog() {
     if (!folderSegments(name).length) return
     const path = folderPathIn(parent, name)
     // folderTree adds the parents that exist only in a subfolder's path: such a folder is listed already.
-    const existing = new Set(folderTree([...folderOrder, ...sessions.map(session => session.folder?.trim() || 'General')]).map(folder => folder.toLocaleLowerCase()))
+    const existing = new Set(folderTree([
+      ...folderOrder,
+      ...sessions.map(session => session.folder?.trim() || 'General'),
+      ...useAppStore.getState().surfaces.map(surface => surface.folder?.trim() || 'General')
+    ]).map(folder => folder.toLocaleLowerCase()))
     if (existing.has(path.toLocaleLowerCase())) {
       useAppStore.getState().setError(`Folder “${path}” already exists.`)
       return

@@ -371,11 +371,14 @@ struct LoopbackSocksProxyTests {
     }
 
     run("loopback hosts are recognized without resolving names") { _ in
-      for host in ["localhost", "LOCALHOST.", "a.localhost", "127.1.2.3", "::1", "[::1]"] {
+      for host in ["localhost", "LOCALHOST.", "a.localhost", "127.1.2.3", "::1", "[::1]", "::ffff:127.0.0.1", "::ffff:7f00:1"] {
         check(isLoopback(host), "\(host) is loopback")
       }
-      for host in ["128.0.0.1", "localhost.example", "example.com", "127.1", "::2"] {
+      for host in ["128.0.0.1", "localhost.example", "example.com", "127.1", "::2", "::ffff:192.168.1.1"] {
         check(!isLoopback(host), "\(host) is not loopback")
+      }
+      for host in ["0.0.0.0", "0.1.2.3", "::", "[::]", "::ffff:0.0.0.0"] {
+        check(isUnspecified(host), "\(host) is unspecified")
       }
     }
 
@@ -426,6 +429,61 @@ struct LoopbackSocksProxyTests {
       check(Date().timeIntervalSince(startEmptyDomain) < 2.0, "zero-length domain should not hang")
       check(server.next(within: 1) == nil, "no tunnel opened for empty domain")
       c2.close()
+      proxy.close()
+    }
+
+    run("per-session RFC 1929 SOCKS5 auth rejects unauthenticated and wrong credentials and accepts matching credentials") { server in
+      let cred = SocksCredential(username: "ad", password: "secret-password")
+      let proxy = LoopbackSocksProxy(credential: cred)
+      proxy.queue.sync { proxy.route = TunnelRoute(tunnelPrefix: server.prefix, token: "tok", allHosts: true) }
+      let ready = DispatchSemaphore(value: 0)
+      var port: UInt16?
+      proxy.start(port: 0) { port = $0; ready.signal() }
+      ready.wait()
+      let boundPort = port!
+
+      // 1) Offering only no-auth (0x00) is rejected with 05 FF.
+      let cNoAuth = Socket.connect(boundPort)
+      cNoAuth.write([5, 1, 0])
+      check(cNoAuth.read(2) == [5, 0xFF], "no-auth rejected when credential set")
+      check(cNoAuth.readToEnd().isEmpty, "no-auth connection closes")
+      cNoAuth.close()
+
+      // 2) Wrong password gets RFC 1929 failure 01 01 and closes.
+      let cWrong = Socket.connect(boundPort)
+      cWrong.write([5, 2, 0, 2])
+      check(cWrong.read(2) == [5, 2], "selects user/pass method")
+      let u = Array("ad".utf8), bad = Array("wrong".utf8)
+      cWrong.write([1, UInt8(u.count)] + u + [UInt8(bad.count)] + bad)
+      check(cWrong.read(2) == [1, 1], "wrong password rejected")
+      check(cWrong.readToEnd().isEmpty, "wrong password closes")
+      cWrong.close()
+      check(server.next(within: 1) == nil, "no tunnel on bad credentials")
+
+      // 3) Matching credentials succeed and tunnel localhost.
+      let cOk = Socket.connect(boundPort)
+      cOk.write([5, 2, 0, 2])
+      check(cOk.read(2) == [5, 2], "selects user/pass method")
+      let p = Array("secret-password".utf8)
+      cOk.write([1, UInt8(u.count)] + u + [UInt8(p.count)] + p)
+      check(cOk.read(2) == [1, 0], "valid credentials accepted")
+      let host = Array("localhost".utf8)
+      cOk.write([5, 1, 0, 3, UInt8(host.count)] + host + [0x20, 0x49])
+      guard let tunnel = server.next() else { check(false, "no tunnel opened after valid auth"); proxy.close(); return }
+      tunnel.accept(protocol: "agentsdock-port-tunnel-v1")
+      check(cOk.read(10) == [5, 0, 0, 1, 0, 0, 0, 0, 0, 0], "CONNECT granted after auth")
+      cOk.close()
+      tunnel.socket.close()
+      proxy.close()
+    }
+
+    run("unspecified destination 0.0.0.0 is refused without opening a tunnel") { server in
+      let (proxy, port) = startProxy(server, allHosts: true)
+      let client = Socket.connect(port)
+      client.write([5, 1, 0] + [5, 1, 0, 1, 0, 0, 0, 0, 0, 80])
+      check(client.read(12) == refused, "0.0.0.0 refused")
+      check(server.next(within: 1) == nil, "no tunnel for 0.0.0.0")
+      client.close()
       proxy.close()
     }
 

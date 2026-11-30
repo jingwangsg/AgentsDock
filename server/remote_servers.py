@@ -3330,9 +3330,16 @@ def register_remote_server_routes(
 
         async def pump_down() -> None:
             flow_control = False
+            wait_drain = (
+                ws.scope.get("agentsdock.ws_wait_for_drain")
+                if hasattr(ws, "scope") and isinstance(ws.scope, dict)
+                else None
+            )
             async for message in upstream:
                 if isinstance(message, bytes):
                     await ws.send_bytes(message)
+                    if callable(wait_drain):
+                        await asyncio.wait_for(wait_drain(), timeout=60.0)
                     if flow_control and upstream.state is websockets.protocol.State.OPEN:
                         # After the client took the bytes: one that reads slowly then slows its own tunnel.
                         # load-bearing: a remote that has closed the tunnel takes no acknowledgement, and the

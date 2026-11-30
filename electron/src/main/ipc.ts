@@ -329,11 +329,11 @@ export function registerIpc(
   handle('sessions:bulk-import', items => service.bulkImportSessions(
     parseBulkImportSessionItems(items, LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT)
   ))
-  handle('surfaces:list', () => service.listSurfaces())
-  handle('surfaces:create', input => service.createSurface(input))
-  handle('surfaces:update', (surfaceId, patch) => service.updateSurface(surfaceId, patch))
-  handle('surfaces:remove', surfaceId => service.removeSurface(surfaceId))
-  handle('surfaces:browser:prepare', surfaceId => service.prepareBrowser(surfaceId))
+  handle('surfaces:list', scope => service.listSurfaces(scope))
+  handle('surfaces:create', (input, scope) => service.createSurface(input, scope))
+  handle('surfaces:update', (surfaceId, patch, scope) => service.updateSurface(surfaceId, patch, scope))
+  handle('surfaces:remove', (surfaceId, scope) => service.removeSurface(surfaceId, scope))
+  handle('surfaces:browser:prepare', (surfaceId, scope) => service.prepareBrowser(surfaceId, scope))
   handle('folders:set-order', (scope, order) => service.setFolderOrder(scope, order))
   handle('provider-commands:list', (sessionId, refresh) => service.providerCommands(sessionId, Boolean(refresh)))
 

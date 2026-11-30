@@ -1759,4 +1759,39 @@ try {
   }
 }
 
+{
+  // terminalSocketConfig sends the token via Sec-WebSocket-Protocol once health advertises websocket_auth_v1,
+  // and keeps the legacy query fallback on older servers without that capability.
+  const fetchBefore = globalThis.fetch
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const capabilities = url.startsWith('https://term-subprotocol.example') ? { websocket_auth_v1: { available: true } } : {}
+    return new Response(JSON.stringify({ ok: true, api_contract_version: 8, server_identity: 'srv', capabilities }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }) as typeof fetch
+  try {
+    const modern = new AgentServerClient('https://term-subprotocol.example', 'term-secret')
+    await modern.health()
+    const modernConfig = modern.terminalSocketConfig('term_1', '/work')
+    const modernUrl = new URL(modernConfig.url)
+    assert(modernUrl.searchParams.get('token') === null, 'modern terminal WS must not leak token in query string')
+    assert(modernUrl.searchParams.get('cwd') === '/work', 'cwd preserved on terminal WS URL')
+    assert(
+      JSON.stringify(modernConfig.protocols) === JSON.stringify(['agentsdock-terminal-v1', `agentsdock-token.${Buffer.from('term-secret').toString('base64url')}`]),
+      `unexpected modern terminal protocols: ${JSON.stringify(modernConfig.protocols)}`,
+    )
+    const legacy = new AgentServerClient('https://term-legacy.example', 'term-secret')
+    await legacy.health()
+    const legacyConfig = legacy.terminalSocketConfig('term_1')
+    assert(new URL(legacyConfig.url).searchParams.get('token') === 'term-secret', 'legacy terminal WS keeps query token fallback')
+    assert(legacyConfig.protocols === undefined, 'legacy terminal WS omits subprotocols')
+    modern.dispose()
+    legacy.dispose()
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+}
+
 console.log('agent server client scope regressions passed')

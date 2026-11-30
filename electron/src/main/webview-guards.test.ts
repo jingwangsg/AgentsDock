@@ -142,5 +142,52 @@ describe('webview-guards', () => {
     expect(windowOpenHandler?.({ url: 'https://example.com/popup' })).toEqual({ action: 'deny' })
     expect(loadURL).toHaveBeenCalledWith('https://example.com/popup')
     await Promise.resolve()
+
+    // chrome-untrusted: and subframe navigation to blocked schemes are denied.
+    expect(isBlockedBrowserGuestNavigationURL('chrome-untrusted://terminal/')).toBe(true)
+    const frameNavBlocked = { url: 'file:///etc/passwd', preventDefault: vi.fn() }
+    guest.emit('will-frame-navigate', frameNavBlocked)
+    expect(frameNavBlocked.preventDefault).toHaveBeenCalledOnce()
+
+    // Hardened webPreferences and prepared-partition gating on will-attach-webview.
+    const prepared = new Set(['persist:agentsdock-browser-ok'])
+    const gatedWebContents = Object.assign(new EventEmitter(), { send: vi.fn(), isDestroyed: () => true })
+    installBrowserWebviewGuards({ webContents: gatedWebContents } as never, 'darwin', {
+      isPreparedPartition: partition => prepared.has(partition)
+    })
+    const unpreparedEvent = { preventDefault: vi.fn() }
+    const prefs: Record<string, unknown> = { preload: '/evil.js', webSecurity: false, plugins: true, webviewTag: true }
+    gatedWebContents.emit('will-attach-webview', unpreparedEvent, prefs, {
+      partition: 'persist:agentsdock-browser-unprepared',
+      src: 'https://example.com'
+    })
+    expect(unpreparedEvent.preventDefault).toHaveBeenCalledOnce()
+    expect(prefs).toMatchObject({
+      nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      plugins: false,
+      experimentalFeatures: false,
+      webviewTag: false
+    })
+
+    const preparedEvent = { preventDefault: vi.fn() }
+    gatedWebContents.emit('will-attach-webview', preparedEvent, {}, {
+      partition: 'persist:agentsdock-browser-ok',
+      src: 'https://example.com'
+    })
+    expect(preparedEvent.preventDefault).not.toHaveBeenCalled()
+
+    // Relaying shortcut after host webContents is destroyed must not send or throw.
+    const guest2 = Object.assign(new EventEmitter(), { loadURL: vi.fn(), setWindowOpenHandler: vi.fn() })
+    gatedWebContents.emit('did-attach-webview', {}, guest2)
+    guest2.emit('before-input-event', { preventDefault: vi.fn() }, {
+      type: 'keyDown', key: 'b', meta: true, control: false, alt: false, shift: false
+    })
+    expect(gatedWebContents.send).not.toHaveBeenCalled()
   })
 })

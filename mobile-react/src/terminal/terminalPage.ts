@@ -31,6 +31,7 @@ export interface TerminalPageOptions {
 
 export interface TerminalPageConfig {
   socketURL: string
+  socketProtocols?: string[]
   /** A terminal tab (acknowledges output), not a chat's tmux session. */
   standalone: boolean
   /** The system monospace font, then a bundled fallback for prompt glyphs it lacks. */

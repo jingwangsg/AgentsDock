@@ -337,9 +337,9 @@ function AppShellContent() {
   // open chat in view instead of falling back to the list.
   const previousCompact = useRef(compact)
   useEffect(() => {
-    if (compact && !previousCompact.current && selectedId) setMobileChatOpen(true)
+    if (compact && !previousCompact.current && (selectedId || selectedSurface)) setMobileChatOpen(true)
     previousCompact.current = compact
-  }, [compact, selectedId])
+  }, [compact, selectedId, selectedSurface])
   useEffect(() => {
     if (!compact || !mobileChatOpen) return
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {

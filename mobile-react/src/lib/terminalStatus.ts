@@ -25,6 +25,66 @@ export function updateTerminalStatus(surfaceId: string, patch: Partial<TerminalS
   for (const listener of listeners.get(surfaceId) ?? []) listener()
 }
 
+export function clearTerminalStatus(surfaceId: string): void {
+  if (!statuses.delete(surfaceId)) return
+  for (const listener of listeners.get(surfaceId) ?? []) listener()
+}
+
+export function clearAllTerminalStatuses(): void {
+  if (!statuses.size) return
+  const keys = [...statuses.keys()]
+  statuses.clear()
+  for (const key of keys) {
+    for (const listener of listeners.get(key) ?? []) listener()
+  }
+}
+
+// Per-profile ephemeral UI state for terminal tabs (zoom and exited state), scoped by profile ID so
+// switching servers never leaks zoom or exited status across profiles with matching tab IDs.
+const fontZooms = new Map<string, number>()
+const exitedTerminals = new Set<string>()
+
+function profileScopedKey(profileId: string | null, surfaceId: string): string {
+  return `${encodeURIComponent(profileId ?? 'none')}:${surfaceId}`
+}
+
+export function getTerminalFontZoom(profileId: string | null, surfaceId: string): number {
+  return fontZooms.get(profileScopedKey(profileId, surfaceId)) ?? 0
+}
+
+export function setTerminalFontZoom(profileId: string | null, surfaceId: string, zoom: number): void {
+  const key = profileScopedKey(profileId, surfaceId)
+  if (zoom === 0) fontZooms.delete(key)
+  else fontZooms.set(key, zoom)
+}
+
+export function isTerminalExited(profileId: string | null, surfaceId: string): boolean {
+  return exitedTerminals.has(profileScopedKey(profileId, surfaceId))
+}
+
+export function setTerminalExited(profileId: string | null, surfaceId: string, exited: boolean): void {
+  const key = profileScopedKey(profileId, surfaceId)
+  if (exited) exitedTerminals.add(key)
+  else exitedTerminals.delete(key)
+}
+
+export function clearTerminalTabRuntime(profileId: string | null, surfaceId: string): void {
+  const key = profileScopedKey(profileId, surfaceId)
+  fontZooms.delete(key)
+  exitedTerminals.delete(key)
+  clearTerminalStatus(surfaceId)
+}
+
+export function clearProfileTerminalRuntime(profileId: string | null): void {
+  const prefix = `${encodeURIComponent(profileId ?? 'none')}:`
+  for (const key of [...fontZooms.keys()]) {
+    if (key.startsWith(prefix)) fontZooms.delete(key)
+  }
+  for (const key of [...exitedTerminals]) {
+    if (key.startsWith(prefix)) exitedTerminals.delete(key)
+  }
+}
+
 export function useTerminalStatus(surfaceId: string): TerminalStatus {
   return useSyncExternalStore(
     listener => {

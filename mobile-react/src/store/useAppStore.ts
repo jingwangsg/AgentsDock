@@ -3,6 +3,7 @@ import { rememberedFolderOrder, sharesFolderOrder, sidebarFolderOrder, unreadCou
 import { sessionNeedsProviderInteraction } from '../lib/claude-controls'
 import { newIdempotencyKey } from '../lib/team-network'
 import { remoteChatTitlesFrom } from '../lib/live-chat-title'
+import { clearAllTerminalStatuses, clearProfileTerminalRuntime, clearTerminalTabRuntime } from '../lib/terminalStatus'
 import { isImportedHistoryRecord, isImportedProviderControlMetadata } from '../lib/provider-origin'
 import { AppState as NativeAppState, Linking } from 'react-native'
 import NetInfo from '@react-native-community/netinfo'
@@ -165,6 +166,8 @@ let selectionEpoch = 0
 let historyPagingEpoch = 0
 let timelineSeekIntentEpoch = 0
 let surfacesMutationEpoch = 0
+let surfaceFieldSeqCounter = 0
+const surfaceFieldSeqs = new Map<string, Partial<Record<'name' | 'folder' | 'url' | 'page_title', number>>>()
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 let periodicRefreshInFlight = false
 let inactiveProbeInFlight = false
@@ -929,7 +932,7 @@ interface AppState {
   /** A web link from a chat opens in the app's browser tab: the tab already showing it, else a new one in the chat's folder. */
   openLinkInBrowser(url: string, sourceSessionId: string | null): Promise<void>
   selectSurface(surfaceId: string | null): void
-  updateSurface(surfaceId: string, patch: UpdateSurfaceInput, expectedGeneration?: number): Promise<void>
+  updateSurface(surfaceId: string, patch: UpdateSurfaceInput, expectedGeneration?: number): Promise<boolean>
   reorderSurfaces(ids: string[], expectedGeneration?: number): Promise<void>
   removeSurface(surfaceId: string, expectedGeneration?: number): Promise<void>
   selectSession(sessionId: string, expectedGeneration?: number, options?: { preserveSurface?: boolean }): Promise<void>
@@ -1520,6 +1523,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (profileId === get().activeProfileId) throw new Error('The active server changed while removal was being saved.')
       removedOwnedSecondAddress = get().secondAddressInUse?.profileId === profileId
       set(state => ({ profiles: state.profiles.filter(profile => profile.id !== profileId) }))
+      clearProfileTerminalRuntime(profileId)
       await deleteProfileToken(profileId, removed.credentialVersion).catch(() => undefined)
     })
     if (removedOwnedSecondAddress) {
@@ -2038,31 +2042,63 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async openLinkInBrowser(url, sourceSessionId) {
     const state = get()
+    const startProfileId = state.activeProfileId
+    const startGeneration = state.profileGeneration
     const existing = state.surfaces.find(surface => surface.kind === 'browser' && sameWebAddress(surface.url, url))
     if (existing) {
       state.selectSurface(existing.id)
       return
     }
     const source = sourceSessionId ? state.sessions.find(session => session.id === sourceSessionId) : null
-    const created = await state.createSurface('browser', source?.folder?.trim() || 'General', undefined, url)
-    // Offline, a stale profile or a refusing server: the link still has to open somewhere.
-    if (!created) void Linking.openURL(url).catch(() => undefined)
+    const created = await state.createSurface('browser', source?.folder?.trim() || 'General', startGeneration, url)
+    // Offline, a stale profile or a refusing server: the link still has to open somewhere,
+    // unless the user switched servers while the create request was in flight.
+    const now = get()
+    if (!created && now.activeProfileId === startProfileId && now.profileGeneration === startGeneration) {
+      void Linking.openURL(url).catch(() => undefined)
+    }
   },
 
   async updateSurface(surfaceId, patch, expectedGeneration) {
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
-    if (!scope || !get().surfaces.some(surface => surface.id === surfaceId)) return
+    if (!scope || !get().surfaces.some(surface => surface.id === surfaceId)) return false
+    const patchedFields = (['name', 'folder', 'url', 'page_title'] as const).filter(key => key in patch)
+    const seqs = surfaceFieldSeqs.get(surfaceId) ?? {}
+    const sentSeqs: Partial<Record<'name' | 'folder' | 'url' | 'page_title', number>> = {}
+    for (const key of patchedFields) {
+      const nextSeq = ++surfaceFieldSeqCounter
+      seqs[key] = nextSeq
+      sentSeqs[key] = nextSeq
+    }
+    surfaceFieldSeqs.set(surfaceId, seqs)
     surfacesMutationEpoch += 1
     set(state => ({ surfaces: state.surfaces.map(surface => surface.id === surfaceId ? { ...surface, ...patch } : surface) }))
     try {
       const updated = await scope.client.updateSurface(surfaceId, patch)
-      if (!connectionIsCurrent(scope)) return
+      if (!connectionIsCurrent(scope)) return false
       surfacesMutationEpoch += 1
-      set(state => ({ surfaces: state.surfaces.map(surface => surface.id === surfaceId ? updated : surface) }))
+      set(state => ({
+        surfaces: state.surfaces.map(surface => {
+          if (surface.id !== surfaceId) return surface
+          const latestSeqs = surfaceFieldSeqs.get(surfaceId)
+          const merged: Surface = { ...surface, updated_at: updated.updated_at }
+          for (const key of patchedFields) {
+            if (latestSeqs?.[key] === sentSeqs[key]) {
+              if (key === 'name') merged.name = updated.name
+              else if (key === 'folder') merged.folder = updated.folder
+              else if (key === 'url') merged.url = updated.url
+              else if (key === 'page_title') merged.page_title = updated.page_title
+            }
+          }
+          return merged
+        }),
+      }))
+      return true
     } catch (error) {
-      if (isStaleConnectionError(error, scope)) return
-      set({ error: errorMessage(error) })
+      if (isStaleConnectionError(error, scope)) return false
+      set({ error: errorMessage(error), surfacesRevision: null })
       void get().refreshSurfaces(scope.generation)
+      return false
     }
   },
 
@@ -2077,16 +2113,33 @@ export const useAppStore = create<AppState>((set, get) => ({
       const listed = ids.map(id => surfaces.find(surface => surface.id === id) as Surface)[Symbol.iterator]()
       return surfaces.map(surface => chosen.has(surface.id) ? listed.next().value as Surface : surface)
     }
-    surfacesMutationEpoch += 1
+    const requestEpoch = ++surfacesMutationEpoch
     set(state => ({ surfaces: slots(state.surfaces) }))
     try {
       const surfaces = await scope.client.reorderSurfaces(ids)
       if (!connectionIsCurrent(scope)) return
+      const concurrentMutation = surfacesMutationEpoch !== requestEpoch
       surfacesMutationEpoch += 1
-      set({ surfaces })
+      if (!concurrentMutation) {
+        set({ surfaces })
+      } else {
+        set(state => {
+          const currentById = new Map(state.surfaces.map(item => [item.id, item]))
+          const ordered: Surface[] = []
+          for (const item of surfaces) {
+            const current = currentById.get(item.id)
+            if (current) {
+              ordered.push(current)
+              currentById.delete(item.id)
+            }
+          }
+          for (const remaining of currentById.values()) ordered.push(remaining)
+          return { surfaces: ordered }
+        })
+      }
     } catch (error) {
       if (isStaleConnectionError(error, scope)) return
-      set({ error: errorMessage(error) })
+      set({ error: errorMessage(error), surfacesRevision: null })
       void get().refreshSurfaces(scope.generation)
     }
   },
@@ -2095,15 +2148,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     const scope = validatedConnectionOrReport(get, set, expectedGeneration)
     if (!scope || !get().surfaces.some(surface => surface.id === surfaceId)) return
     surfacesMutationEpoch += 1
+    surfaceFieldSeqs.delete(surfaceId)
+    clearTerminalTabRuntime(scope.profileId, surfaceId)
     set(state => ({
       surfaces: state.surfaces.filter(surface => surface.id !== surfaceId),
       selectedSurfaceId: state.selectedSurfaceId === surfaceId ? null : state.selectedSurfaceId,
     }))
     try {
       await scope.client.deleteSurface(surfaceId)
+      if (connectionIsCurrent(scope)) surfacesMutationEpoch += 1
     } catch (error) {
       if (isStaleConnectionError(error, scope)) return
-      set({ error: errorMessage(error) })
+      set({ error: errorMessage(error), surfacesRevision: null })
       void get().refreshSurfaces(scope.generation)
     }
   },
@@ -4648,6 +4704,8 @@ async function prepareServerProfileActivation(
     const address = profileAddress(profile, get().profiles)
     const scope = installConnection(profileId, address, token, namespace, set)
     const previousUnread = unreadCount(get().sessions)
+    surfaceFieldSeqs.clear()
+    clearAllTerminalStatuses()
     set(state => ({
       profiles: state.profiles.map(value => value.id === profileId
         ? { ...value, connectionState: sessions.length ? 'cached' : 'connecting', cachedUnreadCount: unreadCount(sessions), lastConnectionError: null }
@@ -5084,6 +5142,8 @@ async function acceptHealthIdentity(
       const snapshot = selected ? await loadSnapshot(targetNamespace, selected) : null
       if (!connectionIsCurrent(scope)) return
       subagentsRefreshInFlight.clear()
+      surfaceFieldSeqs.clear()
+      clearAllTerminalStatuses()
       set(state => ({
         profiles: state.profiles.map(value => value.id === profile.id
           ? publicProfile(updated, value.hasAccessToken, {
@@ -5096,6 +5156,9 @@ async function acceptHealthIdentity(
           : value),
         serverConfigured: true,
         sessions,
+        surfaces: [],
+        surfacesRevision: null,
+        selectedSurfaceId: null,
         pins,
         drafts: workspace.drafts,
         chatReferencesBySession: workspace.chatReferencesBySession ?? {},

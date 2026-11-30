@@ -52,3 +52,18 @@ test('an iOS browser tab uses the data store its profile names, and the tab rout
 test('an edge swipe does not walk a browser tab history, as on Android', () => {
   assert.match(view, /allowsBackForwardNavigationGestures=\{false\}/)
 })
+
+test('browser tabs validate URLs, restrict WebView schemes, handle Android back, and keep native proxies hardened', async () => {
+  const iosModule = await readFile(resolve('modules/agentsdock-browser-loopback/ios/AgentsDockBrowserLoopbackModule.swift'), 'utf8')
+  const androidModule = await readFile(resolve('modules/agentsdock-browser-loopback/android/src/main/java/com/zhengyiluo/agentsdock/browserloopback/AgentsDockBrowserLoopbackModule.kt'), 'utf8')
+  const nativeTerminal = await readFile(resolve('src/components/terminal/TerminalViewport.native.tsx'), 'utf8')
+  assert.match(view, /originWhitelist=\{\['http:\/\/\*', 'https:\/\/\*', 'about:blank'\]\}/)
+  assert.match(view, /onShouldStartLoadWithRequest=\{request => isAllowedBrowserRequest\(request\.url\)\}/)
+  assert.match(view, /BackHandler\.addEventListener\('hardwareBackPress'/)
+  assert.match(iosModule, /config\.applyCredential\(username: route\.credential\.username, password: route\.credential\.password\)/)
+  assert.match(iosModule, /listen\(profile, route, failClosedOnError: true\)/)
+  assert.match(androidModule, /OnActivityEntersBackground/)
+  assert.match(androidModule, /OnActivityEntersForeground/)
+  assert.match(androidModule, /proxy\.shutdown\(\)/)
+  assert.match(nativeTerminal, /if \(visibleRef\.current && typeof message\.text === 'string'\)/)
+})

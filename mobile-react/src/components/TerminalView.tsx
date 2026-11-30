@@ -5,7 +5,7 @@ import { AArrowDown, AArrowUp, CaseSensitive, ChevronDown, ChevronLeft, ChevronR
 import { AgentServerClientDisposedError, type AgentServerClient } from '../api/AgentServerClient'
 import { surfaceTitle } from '../lib/surfaces'
 import { useTerminalSettings } from '../lib/terminalSettings'
-import { updateTerminalStatus } from '../lib/terminalStatus'
+import { clearTerminalStatus, getTerminalFontZoom, isTerminalExited, setTerminalExited, setTerminalFontZoom, updateTerminalStatus } from '../lib/terminalStatus'
 import { scaleAppFont } from '../lib/typography'
 import { capturedConnectionIsCurrent, client, notifyTerminalTab, useAppStore } from '../store/useAppStore'
 import { TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN, clampTerminalFontSize, type TerminalFindOptions } from '../terminal/terminalPage'
@@ -30,10 +30,6 @@ const TERMINAL_KEYS: { name: TerminalRowKey; label: string; description?: string
   { name: 'prompt-previous', label: '⤒ Prompt', description: 'Previous prompt' }, { name: 'prompt-next', label: '⤓ Prompt', description: 'Next prompt' },
   ...Array.from({ length: 12 }, (_, index) => ({ name: `f${index + 1}` as TerminalKeyName, label: `F${index + 1}` })),
 ]
-// A tab's own zoom (A−/A+, pinch, Ctrl+=/−/0) for this app run, kept when the tab's view is let go and made again.
-const fontZooms = new Map<string, number>()
-// Terminal tabs whose shell exited, until the user asks for a new shell: a view made again must not start one.
-const exitedTerminals = new Set<string>()
 
 /** What a terminal shows: a chat's tmux session or a terminal tab's shell on the server. */
 type TerminalTarget = { id: string; cwd?: string | null }
@@ -100,7 +96,7 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
   const [statusMessage, setStatusMessage] = useState('')
   const [notice, setNotice] = useState('')
   const [modifiers, setModifiers] = useState<TerminalModifierState>({ ctrl: false, alt: false })
-  const [fontZoom, setFontZoom] = useState(() => fontZooms.get(terminal.id) ?? 0)
+  const [fontZoom, setFontZoom] = useState(() => getTerminalFontZoom(activeProfileId, terminal.id))
   // 0 while the find bar is closed; each Find request bumps it so an open bar takes the focus again.
   const [findRequest, setFindRequest] = useState(0)
   const [findResults, setFindResults] = useState<{ index: number; count: number } | null>(null)
@@ -127,7 +123,7 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
     const hidden = Keyboard.addListener(ios ? 'keyboardWillHide' : 'keyboardDidHide', () => setKeyboardOverlap(0))
     return () => { shown.remove(); hidden.remove() }
   }, [])
-  useEffect(() => { fontZooms.set(terminal.id, fontZoom) }, [fontZoom, terminal.id])
+  useEffect(() => { setTerminalFontZoom(activeProfileId, terminal.id, fontZoom) }, [activeProfileId, fontZoom, terminal.id])
   useEffect(() => {
     if (!active) {
       void viewport.current?.blur().catch(() => undefined)
@@ -162,8 +158,8 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
       noticeTimer.current = null
     }
   }, [connectionKey, refresh, tmux])
-  const socketURL = useMemo(
-    () => terminalSocketURL(connection, terminal),
+  const socketConfig = useMemo(
+    () => connection.terminalSocketConfig(terminal.id, terminal.cwd),
     [connection, connectionKey, terminal.cwd, terminal.id],
   )
   const action = async (name: 'new-window' | 'split-right' | 'split-down' | 'next-window' | 'previous-window' | 'kill-window' | 'select-window', target?: string) => {
@@ -308,7 +304,8 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
       <TerminalViewport
         key={`${connectionKey}:${terminal.id}`}
         ref={viewport}
-        socketURL={socketURL}
+        socketURL={socketConfig.url}
+        socketProtocols={socketConfig.protocols}
         backgroundHex={colors.surface}
         foregroundHex={colors.text}
         cursorHex={colors.blue}
@@ -317,7 +314,7 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
         fontSize={fontSize}
         standalone={standalone}
         visible={active}
-        exited={exitedTerminals.has(terminal.id)}
+        exited={isTerminalExited(activeProfileId, terminal.id)}
         dark={dark}
         cursorStyle={settings.cursorStyle}
         cursorBlink={settings.cursorBlink}
@@ -332,7 +329,8 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
           setStatusMessage(value.message ?? '')
           // A reconnect's reason is stale once the terminal is back or exited.
           if (value.message || value.status === 'Connected' || value.status === 'Exited') setNotice(value.message ?? '')
-          if (standalone && value.status === 'Exited') exitedTerminals.add(terminal.id)
+          if (standalone && value.status === 'Exited') setTerminalExited(activeProfileId, terminal.id, true)
+          if (standalone && value.status === 'Connected') setTerminalExited(activeProfileId, terminal.id, false)
           if (value.status === 'Connected' && tmux) void refresh()
         }}
         onModifiers={setModifiers}
@@ -349,7 +347,8 @@ function ScopedTerminalView({ terminal, tmux, active, onClose, connection, conne
           testID="terminal-restart"
           onPress={() => {
             setNotice('')
-            exitedTerminals.delete(terminal.id)
+            setTerminalExited(activeProfileId, terminal.id, false)
+            if (standalone) clearTerminalStatus(terminal.id)
             void viewport.current?.restart?.()
           }}
           style={[styles.endedButton, { borderColor: colors.border }]}
@@ -438,18 +437,6 @@ function TerminalFindBar({ viewport, focusRequest, results, onResults, onClose }
     <IconButton icon={X} size={14} label="Close find" testID="terminal-find-close" onPress={onClose} />
   </View>
 }
-
-function terminalSocketURL(connection: AgentServerClient, terminal: TerminalTarget): string {
-  const endpoint = new URL(connection.url(`/api/sessions/${encodeURIComponent(terminal.id)}/terminal/ws`))
-  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:'
-  endpoint.searchParams.set('columns', '100')
-  endpoint.searchParams.set('rows', '30')
-  if (terminal.cwd) endpoint.searchParams.set('cwd', terminal.cwd)
-  const token = connection.authHeaders()['X-ZenithDock-Token'] ?? ''
-  if (token) endpoint.searchParams.set('token', token)
-  return endpoint.toString()
-}
-
 
 const styles = StyleSheet.create({
   root: { flex: 1, minHeight: 0, borderTopWidth: StyleSheet.hairlineWidth, overflow: 'hidden' },

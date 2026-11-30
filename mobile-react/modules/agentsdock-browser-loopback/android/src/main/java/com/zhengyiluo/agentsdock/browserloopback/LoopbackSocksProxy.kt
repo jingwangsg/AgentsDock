@@ -17,7 +17,9 @@ import java.net.Socket
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 private const val TUNNEL_PROTOCOL = "agentsdock-port-tunnel-v1"
@@ -25,6 +27,7 @@ private const val TOKEN_PROTOCOL_PREFIX = "agentsdock-token."
 private const val HANDSHAKE_TIMEOUT_MS = 10_000
 private const val TUNNEL_OPEN_TIMEOUT_SECONDS = 15L
 private const val READ_CHUNK_BYTES = 64 * 1024
+private const val MAX_CONCURRENT_TUNNELS = 64
 // The server takes frames up to 1 MiB; past this much unsent data the local reader waits.
 private const val SEND_HIGH_WATER_BYTES = 1024 * 1024L
 
@@ -45,28 +48,49 @@ class LoopbackSocksProxy(private val http: OkHttpClient) {
   @Volatile var route: TunnelRoute? = null
   private var listener: ServerSocket? = null
   private val connections = ConcurrentHashMap.newKeySet<Socket>()
-  private val workers = Executors.newCachedThreadPool { task -> Thread(task, "browser-loopback").apply { isDaemon = true } }
+  private val activeBridges = ConcurrentHashMap<WebSocket, TunnelBridge>()
+  private val workers = ThreadPoolExecutor(
+    0,
+    MAX_CONCURRENT_TUNNELS,
+    60L,
+    TimeUnit.SECONDS,
+    SynchronousQueue(),
+  ) { task -> Thread(task, "browser-loopback").apply { isDaemon = true } }
 
   /** Starts listening if needed and returns the port. */
   @Synchronized fun start(): Int {
     listener?.let { return it.localPort }
     val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     listener = socket
-    workers.execute {
+    Thread({
       while (!socket.isClosed) {
         val client = try { socket.accept() } catch (_: IOException) { break }
         // stop() may have run after accept() returned; a connection it missed would be served under the next tab's route.
         val tracked = synchronized(this) { listener === socket && connections.add(client) }
-        if (tracked) workers.execute { serve(client) } else closeQuietly(client)
+        if (!tracked) {
+          closeQuietly(client)
+          continue
+        }
+        try {
+          workers.execute { serve(client) }
+        } catch (_: RejectedExecutionException) {
+          connections.remove(client)
+          closeQuietly(client)
+        }
       }
-    }
+    }, "browser-loopback-accept").apply { isDaemon = true }.start()
     return socket.localPort
   }
 
-  /** Drops every open tunnel connection while keeping the listener bound so new connects fail closed. */
+  /** Drops every open and connecting tunnel while keeping the listener bound so new connects fail closed. */
   @Synchronized fun dropConnections() {
     for (client in connections) closeQuietly(client)
     connections.clear()
+    for ((ws, bridge) in activeBridges.entries) {
+      val wasOpening = bridge.abort()
+      if (wasOpening) ws.cancel() else ws.close(1000, "Local connection closed")
+    }
+    activeBridges.clear()
   }
 
   /** Stops listening and drops every open connection. */
@@ -74,6 +98,14 @@ class LoopbackSocksProxy(private val http: OkHttpClient) {
     listener?.close()
     listener = null
     dropConnections()
+  }
+
+  /** Permanently shuts down the proxy, its worker threads, and OkHttp's idle connections. */
+  @Synchronized fun shutdown() {
+    stop()
+    workers.shutdownNow()
+    http.dispatcher.executorService.shutdown()
+    http.connectionPool.evictAll()
   }
 
   private fun serve(client: Socket) {
@@ -84,36 +116,53 @@ class LoopbackSocksProxy(private val http: OkHttpClient) {
       val output = client.getOutputStream()
       val request = readConnectRequest(input, output) ?: return
       val route = route
-      if (route == null || !(route.allHosts || isLoopback(request.host))) {
+      if (route == null || isUnspecified(request.host) || !(route.allHosts || isLoopback(request.host))) {
         request.reply(output, granted = false)
         return
       }
       val hostQuery = if (isLoopback(request.host)) "" else "?host=${URLEncoder.encode(request.host, "UTF-8")}"
       val bridge = TunnelBridge(client, output, request)
-      tunnel = http.newWebSocket(
+      val openedTunnel = http.newWebSocket(
         Request.Builder()
           .url("${route.tunnelPrefix}${request.port}/tunnel/ws$hostQuery")
           .header("Sec-WebSocket-Protocol", "$TUNNEL_PROTOCOL, $TOKEN_PROTOCOL_PREFIX${route.token.encodeUtf8().base64Url().trimEnd('=')}")
           .build(),
         bridge,
       )
+      tunnel = openedTunnel
+      val stillTracked = synchronized(this) {
+        if (connections.contains(client)) {
+          activeBridges[openedTunnel] = bridge
+          true
+        } else {
+          false
+        }
+      }
+      if (!stillTracked) {
+        bridge.abort()
+        openedTunnel.cancel()
+        return
+      }
       if (!bridge.awaitOpen()) {
-        tunnel.cancel()
+        openedTunnel.cancel()
         return
       }
       client.soTimeout = 0
       val buffer = ByteArray(READ_CHUNK_BYTES)
       while (true) {
         val count = input.read(buffer)
-        if (count < 0 || !tunnel.send(buffer.toByteString(0, count))) break
-        while (tunnel.queueSize() > SEND_HIGH_WATER_BYTES && !bridge.finished) Thread.sleep(10)
+        if (count < 0 || !openedTunnel.send(buffer.toByteString(0, count))) break
+        while (openedTunnel.queueSize() > SEND_HIGH_WATER_BYTES && !bridge.finished) Thread.sleep(10)
       }
     } catch (_: IOException) {
     } catch (_: InterruptedException) {
     } finally {
       // A destination such as Ray's dashboard never ends an idle tunnel itself, and the server
       // counts each open tunnel against the tab's limit.
-      tunnel?.close(1000, "Local connection closed")
+      tunnel?.let { ws ->
+        activeBridges.remove(ws)
+        ws.close(1000, "Local connection closed")
+      }
       connections.remove(client)
       closeQuietly(client)
     }
@@ -204,6 +253,18 @@ private class TunnelBridge(
   override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = finish()
 
   override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = finish()
+
+  fun abort(): Boolean {
+    synchronized(this) {
+      if (state == State.CLOSED) return false
+      val wasOpening = state == State.OPENING
+      state = State.CLOSED
+      finished = true
+      opened.countDown()
+      closeQuietly(client)
+      return wasOpening
+    }
+  }
 
   private fun finish() {
     synchronized(this) {
@@ -357,6 +418,18 @@ private fun parseIpv6(value: String): ByteArray? {
     bytes[i * 2 + 1] = (groups[i] and 0xff).toByte()
   }
   return bytes
+}
+
+/** Unspecified addresses (0.0.0.0/8, ::, ::ffff:0.0.0.0/8) must never be dialed. */
+internal fun isUnspecified(host: String): Boolean {
+  val trimmed = host.lowercase().trimEnd('.')
+  val name = if (trimmed.startsWith("[") && trimmed.endsWith("]")) trimmed.substring(1, trimmed.length - 1) else trimmed
+  parseIpv4(name)?.let { return it[0] == 0.toByte() }
+  if (':' !in name) return false
+  val bytes = parseIpv6(name) ?: return false
+  if (bytes.all { it == 0.toByte() }) return true
+  val mapped = (0 until 10).all { bytes[it] == 0.toByte() } && bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()
+  return mapped && bytes[12] == 0.toByte()
 }
 
 /** localhost names and loopback literals only; a name is never resolved here. */

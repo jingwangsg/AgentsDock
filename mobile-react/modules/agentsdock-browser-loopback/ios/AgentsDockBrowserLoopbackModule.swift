@@ -9,12 +9,14 @@ import WebKit
 /// one app-wide override; release ends only that tab's.
 public final class AgentsDockBrowserLoopbackModule: Module {
   private final class Route {
-    let proxy = LoopbackSocksProxy()
+    let credential = SocksCredential.random()
+    let proxy: LoopbackSocksProxy
     let store: WKWebsiteDataStore // held so the proxy setting outlives a store no web view holds yet
     let directHosts: [String]
     let allHosts: Bool
     var appliedPort: UInt16?
     init(store: WKWebsiteDataStore, directHosts: [String], allHosts: Bool) {
+      self.proxy = LoopbackSocksProxy(credential: credential)
       self.store = store
       self.directHosts = directHosts
       self.allHosts = allHosts
@@ -75,7 +77,8 @@ public final class AgentsDockBrowserLoopbackModule: Module {
     }
 
     OnAppEntersForeground {
-      for (profile, route) in routes { listen(profile, route) { _ in } }
+      // Keep the existing proxy configuration installed (fail-closed) if rebinding fails after resume.
+      for (profile, route) in routes { listen(profile, route, failClosedOnError: true) { _ in } }
     }
 
     OnDestroy {
@@ -111,7 +114,7 @@ public final class AgentsDockBrowserLoopbackModule: Module {
 
   /// Binds the route's listener, on the profile's previous port when it is free, and points the
   /// tab's data store at it. Main queue.
-  private func listen(_ profile: String, _ route: Route, done: @escaping (Bool) -> Void) {
+  private func listen(_ profile: String, _ route: Route, failClosedOnError: Bool = false, done: @escaping (Bool) -> Void) {
     // Routes exist only on iOS 17, where routeAsync creates them.
     guard #available(iOS 17.0, *) else { done(false); return }
     let store = route.store
@@ -119,15 +122,18 @@ public final class AgentsDockBrowserLoopbackModule: Module {
       DispatchQueue.main.async {
         guard let self, self.routes[profile] === route else { done(false); return }
         guard let port else {
-          // Unrouted: pages load from the phone, as the caller is told.
-          store.proxyConfigurations = []
-          route.appliedPort = nil
+          if !failClosedOnError {
+            // Unrouted on initial setup: pages load from the phone, as the caller is told.
+            store.proxyConfigurations = []
+            route.appliedPort = nil
+          }
           done(false)
           return
         }
         self.ports[profile] = port
         if route.appliedPort != port {
           var config = ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
+          config.applyCredential(username: route.credential.username, password: route.credential.password)
           if route.allHosts {
             // Network.framework matches these as domain suffixes and wants IPv6 literals bare.
             config.excludedDomains = route.directHosts.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) }
