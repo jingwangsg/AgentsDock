@@ -1,5 +1,18 @@
 # Public development log
 
+## 2026-11-30 — Mobile goal controls across all backends, pinch-to-zoom image viewer & local Android 108 package
+
+- **Mobile goal UI for Cursor, Antigravity (`gemini`), Claude, and Codex (`mobile-react/`):**
+  - Added typed Cursor runtime/goal client APIs (`AgentServerClient.cursorRuntime`, `setCursorGoal`, `clearCursorGoal`), capability/status helpers (`src/lib/cursor-controls.ts`), event-driven `CursorRuntimeProvider` (zero idle polling, profile/generation/session fences, serialized mutations), `CursorGoalBar`, and `CursorGoalEditorSheet` (`Continue`, `Resume`, `Edit`, `Clear`/`Clear & stop`, live clock only while actively running).
+  - Expanded `AntigravityGoalBar` with `AntigravityGoalControls` and `AntigravityGoalEditorSheet` (waiting/error notices and scope fences), added `goal_starting` feedback to `ClaudeGoalBar`, updated `GoalBar` to stack leading actions safely on narrow phones, wired `/goal` (including `/goal <objective>` and `/goal clear`) for Cursor, and added a composer toolbar Goal button (`testID="composer-goal-button"`) for all four goal-capable backends.
+- **Fullscreen image viewer gesture zoom (`mobile-react/`):**
+  - Removed the floating `[- 1× +]` zoom pill overlay from `SwipeDismissImage` (`src/components/FullscreenImageViewer.tsx`) and dropped the unused `nextImageViewerScale` step helper (`src/lib/image-viewer-gesture.ts`).
+  - Wrapped `SwipeDismissImage` in `GestureHandlerRootView` so Android React Native `<Modal>` dialogs deliver native touches to `react-native-gesture-handler`, attached `GestureDetector` to an untransformed static viewport container for stable focal coordinates, anchored pinch state in `.onStart` with simultaneous two-finger panning (`imageViewerPinchTranslation`), guarded Android single-finger trailing lift (`event.numberOfPointers === 1`) without blocking iPadOS trackpad pinch (`numberOfPointers === 0`), and added double-tap `1×`/`2.5×` toggle alongside zoomed one-finger pan and `1×` swipe-to-dismiss.
+- **Verification:**
+  - `mobile-react/`: `npm run typecheck` (0 errors); `test:history`, `test:downloads`, `test:analytics`, `test:upload`, `test:terminal`, `test:server-setup`; unit tests (`cursor-controls`, `image-viewer-gesture`, `AgentServerClient --native-mocks`); component tests (`cursor-goal-bar` 5/5, `antigravity-goal-bar` 5/5, `claude-goal-bar` 3/3, `codex-goals-ui` 15/15, `fullscreen-image-viewer`); contract suites (`tests/*.test.mjs`, `470 passed, 0 failed, 1 skipped`, including `android-platform-contract` and `android-updater-contract` `11/11`); built and verified `AgentsDock-0.1.1-108-sideload.apk` (`aapt2 dump badging` `versionCode='108' versionName='0.1.1'`, `apksigner verify` v2 valid).
+- **Untested boundaries:** Live on-device Android / iOS simulator touch interaction for the new pinch-to-zoom viewer and mobile Cursor/Antigravity goal sheets against a live server (no Android device/emulator or booted iOS simulator was attached in this environment).
+- Availability: local Android sideload `.apk` (build 108) built; source pushed to `origin/main`.
+
 ## 2026-11-30 — Merged-tree verification & local Desktop 166 / Android 107 packages
 
 - Integrated Cursor scheduled jobs (`feat/cursor-scheduled-jobs`), Cursor interrupted sub-agent survival and recovery (`fix/cursor-interrupted-subagents-survival`), and Claude/Codex interrupted sub-agent lifecycle fixes (`fix/claude-codex-interrupted-subagents`) onto `main` after independent read-only reviews, and aligned `server/tests/test_session_forking.py` with `SESSION_LIFECYCLE_UPDATE_FIELDS` including `handover_and_archive`.
