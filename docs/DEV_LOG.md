@@ -1,5 +1,19 @@
 # Public development log
 
+## 2026-11-30 — Keep replyless live traces open, close abandoned Cursor tools & local Desktop 169 package
+
+- **Live run activity disclosure (`062d23b1`, `electron/`):**
+  - Updated `TraceDisclosure` in `electron/src/renderer/src/components/TimelineRows.tsx` so a live turn that ends or is interrupted without a final assistant response (`hasFinalResponse === false`) keeps its expanded activity trace open instead of collapsing immediately; normal completed turns with a final response still auto-collapse into the summary row, and historical turns still mount collapsed.
+- **Cursor abandoned tool calls & terminal error deduplication (`2814a735`, `server/`, `electron/`):**
+  - Server (`server/agent_server.py`): added `close_superseded_cursor_tools` in `_run_cursor_process_impl` to close still-open foreground `tool_calls` in-stream (`exit_code: 1`, `CURSOR_TOOL_UNFINISHED_OUTPUT`) and restore `model_response_started_monotonic` when a subsequent non-empty `reasoning_delta` or `assistant_text` arrives on a non-ceiling line. Prevents discarded Cursor tool calls from leaving stale open tools that silence idle/cutoff timers, emit a trailing `Worked for 0s` activity block, and fail clean exits as `Cursor completed with unfinished tool calls.`, while preserving genuine premature-exit protocol errors and stream-ceiling teardown (`CURSOR_TOOL_STOPPED_OUTPUT` and interrupted sub-agent tracking).
+  - Desktop (`electron/src/renderer/src/lib/timeline.ts`, `electron/src/renderer/src/components/RuntimeHealth.tsx`): updated `TimelineProjector` to still stamp `finishedAt`/`terminalSeq` on a failed `turn_finished` while suppressing a redundant red `Turn Finished` card when the same `run_id` already emitted an error and `turn_finished` adds no new detail; updated `latestChatRunError` so an empty `turn_finished { is_error: true }` no longer masks the preceding error message in `RuntimeHealthNotice`.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `tests.test_run_cursor` + `tests.test_subagent_snapshot` (`180/180` passed, including regressions for abandoned tools superseded by thinking/assistant output, reconnect replay, restored idle auto-continue, and stream-ceiling open-tool teardown).
+  - Scripts (`scripts/`): `scripts/tests/verify_electron_compile_output.test.mjs` and `scripts/tests/project_license.test.mjs` (`13/13` passed).
+  - Desktop (`electron/`): `tsc --noEmit` (0 errors); Vitest (`timeline.test.ts`, `RuntimeHealth.test.tsx`, `TimelineRows*.test.tsx`, `timeline-minimap.test.ts`, `455/455` passed); `electron-vite build` + `verify_electron_compile_output.mjs`; isolated offscreen built Electron + isolated `agent_server.py` E2E runs verified both live-trace stop/steer/collapse transitions (6/6 checks) and Cursor abandoned-tool clean completion plus genuine premature-result single-card error and `RuntimeHealthNotice` rendering; built and verified `AgentsDock-0.2.0-169-mac-arm64.pkg` (`pkgutil --expand-full`, `codesign --verify --deep --strict`, `CFBundleVersion=169`).
+- **Untested boundaries:** Interactive manual launch of the packaged macOS Desktop build 169 `.pkg` against a live server; live long-running Cursor CLI reproduction on a remote host (E2E used an isolated local CLI harness); server runtime deployment (requires restarting/updating the server separately when desired).
+- Availability: local Desktop `.pkg` (build 169) built; source pushed to `origin/main` (not a public GitHub Release).
+
 ## 2026-11-30 — Codebase cleanup merge & local Desktop 168 package
 
 - **Codebase audit cleanup (`4ed400f6` / `3873b7e4`):**
