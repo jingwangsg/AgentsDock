@@ -26,6 +26,9 @@ node_modules
 .venv/
 .test-state/
 .claude/
+!/.claude/
+/.claude/*
+!/.claude/skills/
 .codex/
 .agentsdock/
 tmp/

@@ -794,4 +794,63 @@ describe('ImportChatsDialog', () => {
     await screen.findByText('Codex chat')
     expect(screen.getByText('Showing the 2 most recent local chats; search covers only these.')).toBeInTheDocument()
   })
+
+  it('filters by agent via server query when backend_filter is advertised and client-side otherwise', async () => {
+    const user = userEvent.setup()
+    const cursorCandidate: LocalSessionCandidate = {
+      provider_session_id: 'cursor-cuda', backend: 'cursor', label: 'Turbo Stage3 C++/CUDA',
+      updated_at: '2026-12-01T00:00:00Z', cwd: '/work/herorun'
+    }
+    useAppStore.setState({
+      health: {
+        ...supportedHealth,
+        capabilities: {
+          local_session_import_v1: { ...supportedHealth.capabilities!.local_session_import_v1!, backend_filter: true },
+          local_session_import_cursor_v1: { available: true, version: 1, history_mode: 'initial_text_snapshot' }
+        }
+      }
+    })
+    const listLocal = vi.fn(async (backend?: string) => (
+      backend === 'cursor' ? [cursorCandidate] : folderedCandidates
+    ))
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: { sessions: { listLocal } } as unknown as AgentsDockAPI
+    })
+    render(<ImportChatsDialog />)
+
+    await screen.findByTitle('/work/b')
+    expect(listLocal).toHaveBeenCalledTimes(1)
+    expect(listLocal).toHaveBeenLastCalledWith()
+
+    const filters = screen.getByRole('group', { name: 'Filter by agent' })
+    await user.click(within(filters).getByRole('button', { name: 'Cursor' }))
+    await screen.findByText('Turbo Stage3 C++/CUDA')
+    expect(listLocal).toHaveBeenLastCalledWith('cursor')
+    expect(screen.queryByTitle('/work/b')).not.toBeInTheDocument()
+
+    // Older server without backend_filter filters loaded rows locally without refetching.
+    cleanup()
+    useAppStore.setState({
+      health: {
+        ...supportedHealth,
+        capabilities: {
+          ...supportedHealth.capabilities,
+          local_session_import_cursor_v1: { available: true, version: 1, history_mode: 'initial_text_snapshot' }
+        }
+      }
+    })
+    const legacyListLocal = vi.fn().mockResolvedValue([...folderedCandidates, cursorCandidate])
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: { sessions: { listLocal: legacyListLocal } } as unknown as AgentsDockAPI
+    })
+    render(<ImportChatsDialog />)
+    await screen.findByTitle('/work/herorun')
+    expect(legacyListLocal).toHaveBeenCalledTimes(1)
+    await user.click(within(screen.getByRole('group', { name: 'Filter by agent' })).getByRole('button', { name: 'Cursor' }))
+    expect(screen.getByText('Turbo Stage3 C++/CUDA')).toBeInTheDocument()
+    expect(screen.queryByText('Codex chat')).not.toBeInTheDocument()
+    expect(legacyListLocal).toHaveBeenCalledTimes(1)
+  })
 })

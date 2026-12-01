@@ -7786,6 +7786,36 @@ describe('local session import', () => {
     expect(client.listLocalSessions).toHaveBeenCalledWith(500, backend === 'cursor', backend === 'gemini')
   })
 
+  it('passes backend filter to server when advertised and falls back to client filtering on older servers', async () => {
+    const mixed: LocalSessionCandidate[] = [
+      { provider_session_id: 'codex-1', backend: 'codex', label: 'Codex', updated_at: '2026-09-20T00:00:00Z', cwd: '/work' },
+      { provider_session_id: 'cursor-1', backend: 'cursor', label: 'Cursor', updated_at: '2026-09-19T00:00:00Z', cwd: '/work' }
+    ]
+    const withFilter: Health = {
+      ...importHealth,
+      capabilities: {
+        local_session_import_v1: { ...importHealth.capabilities!.local_session_import_v1!, backend_filter: true },
+        local_session_import_cursor_v1: { available: true, version: 1, history_mode: 'initial_text_snapshot' }
+      }
+    }
+    const clientWithFilter = fakeClient({ health: async () => withFilter, listLocalSessions: async () => [mixed[1]] })
+    const { service: serviceWithFilter } = createProfileService({ 'http://a.test:7850': [clientWithFilter] })
+    await expect(serviceWithFilter.listLocalSessions('cursor')).resolves.toEqual([mixed[1]])
+    expect(clientWithFilter.listLocalSessions).toHaveBeenCalledWith(500, true, false, 'cursor')
+
+    const legacyHealth: Health = {
+      ...importHealth,
+      capabilities: {
+        ...importHealth.capabilities,
+        local_session_import_cursor_v1: { available: true, version: 1, history_mode: 'initial_text_snapshot' }
+      }
+    }
+    const legacyClient = fakeClient({ health: async () => legacyHealth, listLocalSessions: async () => mixed })
+    const { service: legacyService } = createProfileService({ 'http://a.test:7850': [legacyClient] })
+    await expect(legacyService.listLocalSessions('cursor')).resolves.toEqual([mixed[1]])
+    expect(legacyClient.listLocalSessions).toHaveBeenCalledWith(500, true, false)
+  })
+
   it('rejects a Cursor import on an old server before sending any mutation', async () => {
     const client = fakeClient({ health: async () => importHealth })
     const { service } = createProfileService({ 'http://a.test:7850': [client] })

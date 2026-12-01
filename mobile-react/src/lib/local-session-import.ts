@@ -45,6 +45,10 @@ export function localSessionImportListLimit(capability: LocalSessionImportCapabi
   return Math.min(capability.max_list_items, LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT)
 }
 
+export function localSessionImportBackendFilterSupported(health: Health | null | undefined): boolean {
+  return localSessionImportCapability(health)?.backend_filter === true
+}
+
 export function localSessionImportKey(backend: Backend, providerSessionId: string): string {
   return `${backend}\u0000${providerSessionId}`
 }

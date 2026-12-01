@@ -483,6 +483,88 @@ class RemoteBootstrapEnvTests(unittest.TestCase):
         finally:
             local_dir.chmod(0o755)
 
+    def test_warns_when_claude_or_cursor_hook_script_is_missing(self) -> None:
+        import json
+
+        install = self.shared / ".agentsdock-server-test"
+        (install / "server" / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+        (install / "server" / "agent_server.py").touch()
+        python = install / "server" / ".venv" / "bin" / "python"
+        python.symlink_to(sys.executable)
+        with tarfile.open(install / "upload.tgz", "w:gz") as tar:
+            tar.add(install / "server" / "agent_server.py", arcname="agent_server.py")
+            for name in ("remote_deploy_drain.py", "server_instances.py", "execution_http.py"):
+                tar.add(SCRIPT.parent / name, arcname=name)
+
+        def run_bootstrap() -> str:
+            res = subprocess.run(
+                ["bash", str(SCRIPT), str(install), "59877", str(self.shared)],
+                check=True, capture_output=True, text=True,
+                env={"HOME": str(self.home), "PATH": self.path, "AGENTSDOCK_HUB_PROOF": "d" * 64},
+            )
+            return res.stdout
+
+        claude_dir = self.shared / ".claude"
+        claude_dir.mkdir(parents=True)
+        settings_path = claude_dir / "settings.json"
+        missing_hook = claude_dir / "hooks" / "tool_blocker.py"
+        settings_path.write_text(json.dumps({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "Bash",
+                    "hooks": [
+                        {"type": "command", "command": "python3 $HOME/.claude/hooks/tool_blocker.py"},
+                        {"type": "command", "command": "f=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/guarded.py\"; if [ -f \"$f\" ]; then exec python3 \"$f\"; fi"},
+                    ],
+                }],
+                "Notification": [{
+                    "matcher": "",
+                    "hooks": [
+                        {"type": "command", "command": "printf '\\a'"},
+                        {"type": "command", "command": "python3 -c 'print(1)'"},
+                        {"type": "command", "command": "cat >> $HOME/.claude/hook.log"},
+                    ],
+                }],
+            },
+        }))
+
+        cursor_dir = self.shared / ".cursor"
+        cursor_dir.mkdir(parents=True)
+        (cursor_dir / "hooks.json").write_text(json.dumps({
+            "hooks": {
+                "beforeShellExecution": [
+                    {"command": "bash ~/.cursor/hooks/missing_cursor_hook.sh"},
+                ],
+            },
+        }))
+
+        out = run_bootstrap()
+        self.assertIn(f"Warning: {settings_path} references missing hook script {missing_hook}", out)
+        self.assertIn(f"Warning: {settings_path} references missing hook script {claude_dir / 'hooks' / 'guarded.py'}", out)
+        self.assertIn(f"Warning: {cursor_dir / 'hooks.json'} references missing hook script {cursor_dir / 'hooks' / 'missing_cursor_hook.sh'}", out)
+        self.assertNotIn("hook.log", out)
+        self.assertNotIn("printf", out)
+
+        # A broken symlink is also flagged as missing.
+        (claude_dir / "hooks").mkdir(parents=True)
+        missing_hook.symlink_to(self.root / "dangling-target.py")
+        out_broken = run_bootstrap()
+        self.assertIn(f"Warning: {settings_path} references missing hook script {missing_hook}", out_broken)
+
+        # Once all referenced scripts exist, no hook warnings are emitted.
+        missing_hook.unlink()
+        missing_hook.write_text("import sys; sys.exit(0)\n")
+        (claude_dir / "hooks" / "guarded.py").write_text("import sys; sys.exit(0)\n")
+        (cursor_dir / "hooks").mkdir(parents=True)
+        (cursor_dir / "hooks" / "missing_cursor_hook.sh").write_text("#!/bin/sh\nexit 0\n")
+        out_clean = run_bootstrap()
+        self.assertNotIn("references missing hook script", out_clean)
+
+        # Malformed settings.json never aborts deployment.
+        settings_path.write_text("{not valid json")
+        out_bad = run_bootstrap()
+        self.assertNotIn("references missing hook script", out_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

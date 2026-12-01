@@ -27,14 +27,17 @@ import { sideChatSyncAvailable, type SyncedSideChat, sideQuestionLimit, sideQues
 import { parseBulletinHintRefresh } from '../shared/team-bulletin-hints'
 import {
   snapshotImportSupported,
+  localSessionImportBackendFilterSupported,
   localSessionImportBatchLimit,
   localSessionImportListLimit,
   parseBulkImportSessionItems,
+  parseLocalSessionBackendFilter,
   requireLocalSessionImportCapability
 } from '../shared/local-session-import'
 import type {
   AddServerProfileInput,
   AgentFile,
+  Backend,
   AgentCrossChatRoute,
   AgentCrossChatRouteUpdateResult,
   AgentCrossChatRoutesSnapshot,
@@ -3569,14 +3572,22 @@ export class AppService {
     return sessions
   }
 
-  async listLocalSessions(): Promise<LocalSessionCandidate[]> {
+  async listLocalSessions(backend?: Backend): Promise<LocalSessionCandidate[]> {
+    const requestedBackend = parseLocalSessionBackendFilter(backend)
     const scope = this.captureScope()
     await this.ensureValidatedScope(scope)
     const capability = requireLocalSessionImportCapability(this.health)
-    const candidates = await scope.client.listLocalSessions(localSessionImportListLimit(capability),
-      snapshotImportSupported(this.health, 'cursor'), snapshotImportSupported(this.health, 'gemini'))
+    const includeCursor = snapshotImportSupported(this.health, 'cursor')
+    const includeGemini = snapshotImportSupported(this.health, 'gemini')
+    const limit = localSessionImportListLimit(capability)
+    const serverFilter = requestedBackend !== undefined && localSessionImportBackendFilterSupported(this.health)
+    const candidates = serverFilter
+      ? await scope.client.listLocalSessions(limit, includeCursor, includeGemini, requestedBackend)
+      : await scope.client.listLocalSessions(limit, includeCursor, includeGemini)
     this.assertCurrentScope(scope)
-    return candidates
+    return requestedBackend !== undefined && !serverFilter
+      ? candidates.filter(candidate => candidate.backend === requestedBackend)
+      : candidates
   }
 
   async bulkImportSessions(items: BulkImportSessionItem[]): Promise<BulkImportSessionResult[]> {

@@ -78,6 +78,52 @@ def earlier_chat_runtimes(state_dir: Path, default_backend: str) -> dict[tuple[s
     return {key: max(found, key=lambda owner: owner[0])[1:] for key, found in owners.items()}
 
 
+def sibling_cwds(state_dir: Path) -> set[str]:
+    """Working directories seen in sibling installs, used as MD5-verified hints when Cursor's meta.json was truncated."""
+    cwds: set[str] = set()
+    for old_state in sibling_states(state_dir):
+        try:
+            rows = json.loads((old_state / "sessions.json").read_text(encoding="utf-8")).values()
+        except (OSError, ValueError, AttributeError):
+            continue
+        for row in rows:
+            if isinstance(row, dict):
+                cwd = row.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    cwds.add(cwd.strip())
+    return cwds
+
+
+def sibling_side_chat_provider_keys(state_dir: Path) -> set[tuple[str, str]]:
+    """Side-chat copies and Codex side forks recorded in sibling installs, read-only.
+
+    When a cluster remote moves to a new install directory after a crash, any
+    uncleaned side-chat copy from the old install remains recorded in its
+    ``side_chats.sqlite3``; excluding those keys keeps stale copies out of Resume chat.
+    """
+    keys: set[tuple[str, str]] = set()
+    for old_state in sibling_states(state_dir):
+        database = old_state / "side_chats.sqlite3"
+        if database.is_symlink() or not database.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as connection:
+                connection.execute("PRAGMA query_only = ON")
+                connection.execute("PRAGMA trusted_schema = OFF")
+                tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "provider_copies" in tables:
+                    for backend, copy_id in connection.execute("SELECT backend, copy FROM provider_copies"):
+                        if isinstance(backend, str) and backend and isinstance(copy_id, str) and copy_id:
+                            keys.add((backend.strip().lower(), copy_id))
+                if "provider_threads" in tables:
+                    for (thread_id,) in connection.execute("SELECT thread FROM provider_threads"):
+                        if isinstance(thread_id, str) and thread_id:
+                            keys.add(("codex", thread_id))
+        except (OSError, sqlite3.Error):
+            continue
+    return keys
+
+
 def carry_over(
     state_dir: Path,
     session_id: str,

@@ -12,6 +12,7 @@ import type {
   AgentTextFile,
   AppUpdateStatus,
   AppUpdateTrack,
+  Backend,
   BootstrapPayload,
   BulkImportSessionItem,
   BulkImportSessionResult,
@@ -453,7 +454,7 @@ export interface AgentsDockAPI {
     acknowledgeEmergency(sessionId: string, alertId: string): Promise<Session>
     importHistory(sessionId: string, force?: boolean): Promise<TimelinePage>
     reloadHistory(sessionId: string): Promise<SessionHistoryReloadResult>
-    listLocal(): Promise<LocalSessionCandidate[]>
+    listLocal(backend?: Backend): Promise<LocalSessionCandidate[]>
     bulkImport(items: BulkImportSessionItem[]): Promise<BulkImportSessionResult[]>
     /** Saves the chat's conversation through a native save dialog; null when cancelled. */
     export(sessionId: string, format: SessionExportFormat): Promise<string | null>

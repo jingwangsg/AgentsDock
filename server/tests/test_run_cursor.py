@@ -203,6 +203,8 @@ class RunCursorTests(unittest.IsolatedAsyncioTestCase):
         self.previous_sessions_file = agent_server.SESSIONS_FILE
         self.previous_cursor_bin = agent_server.CURSOR_BIN
         self.previous_startup_timeout = agent_server.CURSOR_STARTUP_TIMEOUT_SECONDS
+        self.previous_startup_retry_limit = agent_server.CURSOR_STARTUP_RETRY_LIMIT
+        self.previous_crash_retry_waits = agent_server.CURSOR_CRASH_RETRY_WAITS_SECONDS
         self.previous_turn_timeout = agent_server.CURSOR_TURN_TIMEOUT_SECONDS
         self.previous_idle_timeout = agent_server.CURSOR_IDLE_TIMEOUT_SECONDS
         self.previous_idle_warn = agent_server.CURSOR_IDLE_WARN_SECONDS
@@ -280,6 +282,8 @@ class RunCursorTests(unittest.IsolatedAsyncioTestCase):
         agent_server.SESSIONS_FILE = self.previous_sessions_file
         agent_server.CURSOR_BIN = self.previous_cursor_bin
         agent_server.CURSOR_STARTUP_TIMEOUT_SECONDS = self.previous_startup_timeout
+        agent_server.CURSOR_STARTUP_RETRY_LIMIT = self.previous_startup_retry_limit
+        agent_server.CURSOR_CRASH_RETRY_WAITS_SECONDS = self.previous_crash_retry_waits
         agent_server.CURSOR_TURN_TIMEOUT_SECONDS = self.previous_turn_timeout
         agent_server.CURSOR_IDLE_TIMEOUT_SECONDS = self.previous_idle_timeout
         agent_server.CURSOR_IDLE_WARN_SECONDS = self.previous_idle_warn
@@ -816,7 +820,11 @@ sys.exit(7)
             agent_server,
             "cursor_auth_probe_state",
             return_value="ready",
-        ) as confirm:
+        ) as confirm, patch.object(
+            agent_server,
+            "CURSOR_CRASH_RETRY_WAITS_SECONDS",
+            (),
+        ):
             events = await self._run_script(
                 script,
                 run_id="run-cursor-project-401",
@@ -1035,16 +1043,17 @@ print('{{"type":"future_schema","payload":"{secret}"', flush=True)
             ),
         )
 
-        stderr_events = await self._run_script(
-            f'''#!/usr/bin/env python3
+        with patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", ()):
+            stderr_events = await self._run_script(
+                f'''#!/usr/bin/env python3
 import json, sys
 print(json.dumps({{"type":"system","subtype":"init","session_id":"cursor-sess-test","cwd":".","model":"Auto"}}), flush=True)
 sys.stderr.write("{secret}")
 sys.stderr.flush()
 sys.exit(7)
 ''',
-            run_id="run-stderr-private",
-        )
+                run_id="run-stderr-private",
+            )
         self.assertNotIn(secret, json.dumps(stderr_events))
         stderr_error = next(
             event for event in stderr_events if event["type"] == "error"
@@ -1933,7 +1942,8 @@ sys.exit(7)
             exit_code=1,
             stderr_text="opaque-private-crash-detail\n",
         )
-        events = await self._run_script(script, run_id="run-nonzero-open-tool")
+        with patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", ()):
+            events = await self._run_script(script, run_id="run-nonzero-open-tool")
         finished = next(event for event in events if event["type"] == "tool_finished")
         self.assertEqual(finished["tool_id"], "open-shell")
         self.assertEqual(finished["exit_code"], 1)
@@ -1943,6 +1953,334 @@ sys.exit(7)
         self.assertIn("stderr was omitted", error["message"])
         self.assertNotIn("opaque-private-crash-detail", json.dumps(events))
         self.assertTrue(events[-1]["is_error"])
+
+    async def test_startup_timeout_retries_automatically_and_recovers_turn(self) -> None:
+        agent_server.CURSOR_STARTUP_TIMEOUT_SECONDS = 1.0
+        agent_server.CURSOR_TURN_TIMEOUT_SECONDS = 20
+
+        # 1. Turn 1 startup hang retries immediately with the original prompt (no --resume) and succeeds.
+        with patch.object(agent_server, "record_runtime_failure") as failure:
+            self.session.pop("cursor_session_id", None)
+            self.session.pop("cursor_instruction_hash", None)
+            script = self._retried_cli(
+                {"init": False, "hang": 5},
+                {"events": [_result_event("Recovered turn 1.")], "root": "root-1"},
+            )
+            events = await self._run_script(script, run_id="run-startup-retry-turn1")
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "Recovered turn 1.")
+        self.assertNotIn("message", events[-1])
+        self.assertEqual([e for e in events if e["type"] == "error"], [])
+        failure.assert_not_called()
+        starts = self._cli_starts()
+        self.assertEqual(len(starts), 2)
+        self.assertNotIn("--resume", starts[0]["argv"])
+        self.assertNotIn("--resume", starts[1]["argv"])
+        self.assertTrue(starts[1]["prompt"].endswith("[Current user prompt]\nhello"))
+        self.assertEqual(self._notices(events), [
+            "Cursor did not initialize within 1 seconds, and its process was ended. "
+            "The turn retries automatically in a new process. "
+            "This is retry 1 of at most 3 in a row without progress."
+        ])
+        self.assertEqual(self.session.get("cursor_session_id"), "cursor-sess-test")
+        self.assertIn("cursor_instruction_hash", self.session)
+
+        # 2. Resumed chat: prompt NOT stored before hang -> resends original prompt;
+        # prompt WAS stored before hang -> resumes with "go on".
+        for case, step_patch, expected_prompt_check in (
+            ("not_stored", {}, lambda p: p.endswith("[Current user prompt]\nhello")),
+            ("stored_before_init", {"root": "root-1"}, lambda p: p == "go on"),
+        ):
+            with self.subTest(case=case):
+                self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test")
+                script = self._retried_cli(
+                    {"init": False, "hang": 5, **step_patch},
+                    {"events": [_result_event(f"OK {case}")], "root": "root-2"},
+                    root="root-0",
+                )
+                events = await self._run_script(script, run_id=f"run-startup-resumed-{case}")
+                self.assertFalse(events[-1]["is_error"])
+                starts = self._cli_starts()
+                self.assertEqual(len(starts), 2)
+                self.assertEqual(starts[1]["argv"][starts[1]["argv"].index("--resume") + 1], "cursor-sess-test")
+                self.assertTrue(expected_prompt_check(starts[1]["prompt"]), starts[1]["prompt"])
+
+        # 3. Resumed chat with unreadable store fails closed without retrying.
+        self.session.update(cursor_session_id="cursor-sess-test", session_id="cursor-sess-test")
+        script = self._retried_cli(
+            {"init": False, "store": "no store", "hang": 5},
+            {"events": [_result_event("Should not run")]},
+            root="root-0",
+        )
+        events = await self._run_script(script, run_id="run-startup-unreadable-store")
+        self.assertTrue(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 1)
+        self.assertEqual(self._notices(events), [])
+
+    async def test_startup_timeout_exhaustion_auth_guard_stdin_timeout_and_stop(self) -> None:
+        agent_server.CURSOR_STARTUP_TIMEOUT_SECONDS = 1.0
+        agent_server.CURSOR_TURN_TIMEOUT_SECONDS = 30
+
+        # 1. Exhaustion after 3 retries names the retry count on error and turn_finished.message.
+        self.session.pop("cursor_session_id", None)
+        hang = {"init": False, "hang": 5}
+        events = await self._run_script(
+            self._retried_cli(hang, hang, hang, hang),
+            run_id="run-startup-exhausted",
+        )
+        self.assertEqual(len(self._cli_starts()), 4)
+        self.assertEqual(len(self._notices(events)), 3)
+        error, = (e for e in events if e["type"] == "error")
+        self.assertEqual(
+            error["message"],
+            "Cursor did not initialize within 1 seconds. "
+            "The turn had already been retried automatically 3 times in a row without progress.",
+        )
+        self.assertEqual((events[-1]["is_error"], events[-1].get("message")), (True, error["message"]))
+        self.assertNotIn(self.session_id, agent_server.BUSY_SESSIONS)
+
+        # 2. Confirmed auth failure on stderr before startup hang fails fast (0 retries).
+        auth_hang_script = """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("Authentication required. Please sign in. private-auth-startup\\n")
+sys.stderr.flush()
+time.sleep(5)
+"""
+        with patch.object(agent_server, "cursor_auth_probe_state", return_value="unauthenticated") as probe:
+            events = await self._run_script(auth_hang_script, run_id="run-startup-auth-fail")
+        probe.assert_called_once()
+        self.assertEqual(self._notices(events), [])
+        error, = (e for e in events if e["type"] == "error")
+        self.assertIn("Cursor authentication failed", error["message"])
+        self.assertEqual(events[-1].get("message"), error["message"])
+        self.assertNotIn("private-auth-startup", json.dumps(events))
+
+        # 3. NonRetriableError on stderr before startup hang fails fast (0 retries).
+        nonretriable_hang_script = """#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("NonRetriableError: [invalid_argument] secret-bad-arg\\n")
+sys.stderr.flush()
+time.sleep(5)
+"""
+        events = await self._run_script(nonretriable_hang_script, run_id="run-startup-nonretriable")
+        self.assertEqual(self._notices(events), [])
+        self.assertTrue(events[-1]["is_error"])
+        self.assertNotIn("secret-bad-arg", json.dumps(events))
+
+        # 4. Stdin drain TimeoutError is treated as startup timeout and retries cleanly.
+        real_write = agent_server.write_cursor_process_stdin
+        stdin_calls = 0
+
+        async def timeout_once_write(proc, prompt):
+            nonlocal stdin_calls
+            stdin_calls += 1
+            if stdin_calls == 1:
+                raise asyncio.TimeoutError()
+            return await real_write(proc, prompt)
+
+        script = self._retried_cli(
+            {"events": [_result_event("Recovered after stdin timeout.")], "root": "root-1"},
+        )
+        with patch.object(agent_server, "write_cursor_process_stdin", side_effect=timeout_once_write):
+            events = await self._run_script(script, run_id="run-startup-stdin-timeout")
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "Recovered after stdin timeout.")
+        self.assertEqual(stdin_calls, 2)
+        self.assertEqual(len(self._notices(events)), 1)
+
+        # 5. Stop requested during a startup hang ends the turn as stopped with 0 retries.
+        self.session.pop("cursor_session_id", None)
+        task = self._start_script(self._retried_cli({"init": False, "hang": 10}, {"events": [_result_event()]}), "run-startup-stop")
+        try:
+            for _ in range(500):
+                if self.calls.exists() and self.calls.read_text().strip():
+                    break
+                await asyncio.sleep(0.01)
+            result = await asyncio.wait_for(agent_server.stop_turn(
+                self.session_id, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False,
+            ), timeout=8)
+            await asyncio.wait_for(task, timeout=8)
+        finally:
+            task.cancel()
+        self.assertTrue(result["stopped"])
+        stopped_events = [e for e in self._read_events() if e.get("run_id") == "run-startup-stop"]
+        self.assertEqual(len(self._cli_starts()), 1)
+        self.assertEqual(self._notices(stopped_events), [])
+        self.assertEqual([e for e in stopped_events if e["type"] == "error"], [])
+        self.assertEqual((stopped_events[-1]["stopped"], stopped_events[-1]["is_error"]), (True, False))
+
+    async def test_unexpected_nonzero_exit_recovers_automatically_and_preserves_subagents_and_progress(self) -> None:
+        # 1. Production regression: active run with open subagent crashes with exit 1 + opaque 77-byte stderr.
+        # Closes open tool, collects interrupted subagent, logs privately, recovers with "go on" + note.
+        secret_77 = "opaque-77-byte-cursor-stderr-secret-" + ("x" * 41)
+        with patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (0, 0)), self.assertLogs(agent_server.logger, level="WARNING") as logs:
+            self.session.pop("cursor_session_id", None)
+            self.session.pop("cursor_interrupted_subagents", None)
+            script = self._retried_cli(
+                {
+                    "events": [
+                        *TOOL_CALL,
+                        *self._task("call-sub-crash", "Train stage3"),
+                    ],
+                    "root": "root-crash-1",
+                    "exit": 1,
+                    "stderr": secret_77 + "\n",
+                },
+                {"events": [_result_event("Job completed after crash recovery.")], "root": "root-crash-2"},
+            )
+            self._sub_agent_stores({"agent-sub-crash": "call-sub-crash"})
+            events = await self._run_script(script, run_id="run-crash-recover-subagent")
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "Job completed after crash recovery.")
+        self.assertEqual([e for e in events if e["type"] == "error"], [])
+        self.assertEqual(len(self._cli_starts()), 2)
+        retry_start = self._cli_starts()[1]
+        self.assertEqual(retry_start["argv"][retry_start["argv"].index("--resume") + 1], "cursor-sess-test")
+        self.assertTrue(retry_start["prompt"].startswith("go on"))
+        self.assertIn("agent ID agent-sub-crash", retry_start["prompt"])
+        self.assertEqual(len(self._notices(events)), 1)
+        self.assertIn("Cursor exited unexpectedly (exit code 1).", self._notices(events)[0])
+        self.assertNotIn("opaque-77-byte", json.dumps(events))
+        self.assertNotIn("opaque-77-byte", "\n".join(logs.output))
+
+        # 2. Progress reset: each crash after persisted completed tool resets crash_retries so long jobs survive.
+        with patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (0,)):
+            self.session.pop("cursor_session_id", None)
+            script = self._retried_cli(
+                {"events": TOOL_CALL, "root": "root-p1", "exit": 1, "stderr": "boom-1\n"},
+                {"events": TOOL_CALL, "root": "root-p2", "exit": 1, "stderr": "boom-2\n"},
+                {"events": [_result_event("Survived both crashes.")], "root": "root-p3"},
+            )
+            events = await self._run_script(script, run_id="run-crash-progress-reset")
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(len(self._cli_starts()), 3)
+        self.assertEqual(len(self._notices(events)), 2)
+
+        # 3. Anti-runaway: repeated crash that only starts a tool without completing it exhausts crash_retries.
+        open_only = [
+            {
+                "type": "tool_call",
+                "subtype": "started",
+                "call_id": "open-only",
+                "tool_call": {"shellToolCall": {"args": {"command": "echo hi"}}},
+                "session_id": "cursor-sess-test",
+            }
+        ]
+        with patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (0, 0)):
+            self.session.pop("cursor_session_id", None)
+            script = self._retried_cli(
+                {"events": open_only, "root": "root-open-1", "exit": 1, "stderr": "secret-loop\n"},
+                {"events": open_only, "root": "root-open-2", "exit": 1, "stderr": "secret-loop\n"},
+                {"events": open_only, "root": "root-open-3", "exit": 1, "stderr": "secret-loop\n"},
+            )
+            events = await self._run_script(script, run_id="run-crash-exhausted")
+        self.assertEqual(len(self._cli_starts()), 3)
+        self.assertEqual(len(self._notices(events)), 2)
+        error, = (e for e in events if e["type"] == "error")
+        self.assertIn("Cursor exited 1.", error["message"])
+        self.assertIn("retried automatically 2 times in a row without progress", error["message"])
+        self.assertEqual((events[-1]["is_error"], events[-1].get("message")), (True, error["message"]))
+        self.assertNotIn("secret-loop", json.dumps(events))
+
+    async def test_premature_clean_eof_and_broken_startup_stdin_recover_automatically(self) -> None:
+        # 1. Premature clean exit 0 without result AFTER saving conversation progress recovers with "go on".
+        with patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (0,)):
+            self.session.pop("cursor_session_id", None)
+            script = self._retried_cli(
+                {"events": TOOL_CALL, "root": "root-eof-1", "exit": 0},
+                {"events": [_result_event("Finished after EOF recovery.")], "root": "root-eof-2"},
+            )
+            events = await self._run_script(script, run_id="run-premature-eof-recover")
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "Finished after EOF recovery.")
+        self.assertEqual([e for e in events if e["type"] == "error"], [])
+        self.assertEqual(len(self._cli_starts()), 2)
+        self.assertEqual(self._cli_starts()[1]["prompt"], "go on")
+        self.assertIn("exited without emitting a terminal result", self._notices(events)[0])
+
+        # 2. Broken stdin pipe on startup recovers cleanly in a new process.
+        real_write = agent_server.write_cursor_process_stdin
+        stdin_attempts = 0
+
+        async def broken_once_write(proc, prompt):
+            nonlocal stdin_attempts
+            stdin_attempts += 1
+            if stdin_attempts == 1:
+                raise RuntimeError("Cursor closed stdin before accepting the prompt")
+            return await real_write(proc, prompt)
+
+        with patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (0,)), patch.object(
+            agent_server, "write_cursor_process_stdin", side_effect=broken_once_write,
+        ):
+            self.session.pop("cursor_session_id", None)
+            script = self._retried_cli(
+                {"events": [_result_event("Recovered after broken stdin.")], "root": "root-stdin-1"},
+            )
+            events = await self._run_script(script, run_id="run-stdin-broken-recover")
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "Recovered after broken stdin.")
+        self.assertEqual(stdin_attempts, 2)
+        self.assertIn("closed its input stream during startup", self._notices(events)[0])
+
+    async def test_expanded_transient_envelopes_retry_and_permanent_connect_codes_fail_fast(self) -> None:
+        # 1. [canceled], multi-line leading warning + ConnectError, and transient network/result errors retry.
+        for case, step, expected_notice in (
+            (
+                "canceled",
+                {"root": "root-1", "exit": 1, "stderr": "ConnectError: [canceled] secret-cancel\n"},
+                "Cursor's service returned CANCELED.",
+            ),
+            (
+                "multiline_warning_unavailable",
+                {
+                    "root": "root-1",
+                    "exit": 1,
+                    "stderr": "(node:1234) ExperimentalWarning: fetch\nConnectError: [unavailable] secret-multiline\n",
+                },
+                "Cursor's service returned UNAVAILABLE.",
+            ),
+            (
+                "fetch_failed_stderr",
+                {"root": "root-1", "exit": 1, "stderr": "TypeError: fetch failed secret-host\n"},
+                "Cursor's service returned a transient error.",
+            ),
+            (
+                "connection_stalled_result",
+                {"root": "root-1", "events": [_result_event("Error: Connection stalled secret-stalled", is_error=True)]},
+                "Cursor's service returned a transient error.",
+            ),
+        ):
+            with self.subTest(case=case), patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), patch.object(
+                agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (),
+            ):
+                self.session.pop("cursor_session_id", None)
+                script = self._retried_cli(
+                    step,
+                    {"events": [_result_event("Recovered.")], "root": "root-2"},
+                )
+                events = await self._run_script(script, run_id=f"run-expanded-transient-{case}")
+                self.assertFalse(events[-1]["is_error"], events)
+                self.assertEqual(len(self._cli_starts()), 2)
+                self.assertIn(expected_notice, self._notices(events)[0])
+                self.assertNotIn("secret-", json.dumps(events))
+
+        # 2. Permanent ConnectRPC codes and account/model errors fail fast (0 retries) even with crash recovery on.
+        for case, step in (
+            ("invalid_argument", {"exit": 1, "stderr": "ConnectError: [invalid_argument] secret-arg\n"}),
+            ("permission_denied", {"exit": 1, "stderr": "Error: [permission_denied] secret-perm\n"}),
+            ("not_found", {"exit": 1, "stderr": "ConnectError: [not_found] secret-missing\n"}),
+            ("free_plan_model", {"exit": 1, "stderr": "Free plans can only use Auto model\n"}),
+        ):
+            with self.subTest(permanent=case), patch.object(agent_server, "CURSOR_PROVIDER_RETRY_WAITS_SECONDS", (0,)), patch.object(
+                agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (0, 0),
+            ):
+                self.session.pop("cursor_session_id", None)
+                script = self._retried_cli(step, {"events": [_result_event("Should not run")]})
+                events = await self._run_script(script, run_id=f"run-permanent-{case}")
+                self.assertTrue(events[-1]["is_error"])
+                self.assertEqual(len(self._cli_starts()), 1)
+                self.assertEqual(self._notices(events), [])
+                self.assertNotIn("secret-", json.dumps(events))
 
     async def test_the_absolute_turn_timeout_bounds_a_turn_whose_every_start_makes_progress(self) -> None:
         agent_server.CURSOR_TURN_TIMEOUT_SECONDS = 100
@@ -1972,6 +2310,49 @@ sys.exit(7)
             ["Cursor exceeded the absolute turn timeout of 34 seconds."],
         )
         self.assertTrue(events[-1]["is_error"])
+
+    async def test_zero_absolute_turn_timeout_disables_wall_clock_limit_including_across_retries(self) -> None:
+        self.assertEqual(self.previous_turn_timeout, 0.0)
+        agent_server.CURSOR_TURN_TIMEOUT_SECONDS = 0.0
+        # Multi-start retry wait with 0 = unlimited (would trip a positive cap after 60s of skipped waits).
+        with self._retry_clock():
+            events = await self._run_script(
+                self._retried_cli(
+                    {"events": TOOL_CALL, **EXHAUSTED},
+                    {"events": TOOL_CALL, **EXHAUSTED},
+                    {"events": [_result_event("done")]},
+                )
+            )
+        self.assertEqual(len(self._cli_starts()), 3)
+        self.assertEqual(len(self._notices(events)), 2)
+        self.assertFalse(any(event["type"] == "error" for event in events))
+        self.assertFalse(events[-1]["is_error"])
+        self.assertEqual(events[-1]["result_text"], "done")
+
+        # Readline TimeoutError poll path while a tool call stays open with 0 = unlimited.
+        slow_tool_script = """#!/usr/bin/env python3
+import json, sys, time
+_ = sys.stdin.read()
+for ev in (
+    {"type": "system", "subtype": "init", "session_id": "cursor-sess-test", "cwd": ".", "model": "Auto"},
+    {"type": "tool_call", "subtype": "started", "call_id": "slow-1", "session_id": "cursor-sess-test",
+     "tool_call": {"shellToolCall": {"args": {"command": "sleep 0.1"}}}},
+):
+    print(json.dumps(ev), flush=True)
+time.sleep(0.12)
+for ev in (
+    {"type": "tool_call", "subtype": "completed", "call_id": "slow-1", "session_id": "cursor-sess-test",
+     "tool_call": {"shellToolCall": {"args": {"command": "sleep 0.1"}, "result": {"success": {"exitCode": 0, "stdout": "ok"}}}}},
+    {"type": "assistant", "session_id": "cursor-sess-test", "message": {"role": "assistant", "content": [{"type": "text", "text": "completed"}]}},
+    {"type": "result", "subtype": "success", "is_error": False, "result": "completed", "session_id": "cursor-sess-test"},
+):
+    print(json.dumps(ev), flush=True)
+"""
+        with self._idle_limit_after_init(0.04):
+            slow_events = await self._run_script(slow_tool_script, run_id="run-cursor-notimeout-slow")
+        self.assertFalse(any(event["type"] == "error" for event in slow_events))
+        self.assertFalse(slow_events[-1]["is_error"])
+        self.assertEqual(slow_events[-1]["result_text"], "completed")
 
     async def test_a_retry_that_cannot_be_started_ends_the_turn_with_what_the_earlier_starts_produced(self) -> None:
         target = Path(self.cwd) / "hello.py"
@@ -2439,7 +2820,9 @@ print({last!r}, flush=True)
             ("the provider reported an error", {"events": [*TOOL_CALL, _result_event("provider failure", is_error=True)]}),
             ("the stream could not be read", {"events": [*TOOL_CALL, {"type": "unknown", "session_id": "cursor-sess-test"}]}),
         ):
-            with self.subTest(case=case), patch.object(agent_server.cursor_history, "find_session", return_value=saved) as lookup:
+            with self.subTest(case=case), patch.object(agent_server.cursor_history, "find_session", return_value=saved) as lookup, patch.object(
+                agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", (),
+            ):
                 for key in ("cursor_session_id", "session_id", "cursor_instruction_hash"):
                     self.session.pop(key, None)  # The case before bound the chat and recorded its instructions.
                 script = self._retried_cli({"root": "root-1", **first}, {"events": [_result_event("Done.")]})
@@ -2664,7 +3047,7 @@ print({last!r}, flush=True)
         for attempt in (
             "the CLI ended before its init line", "the CLI ended after its init line with nothing stored", "the CLI answered",
         ):
-            with self.subTest(attempt=attempt):
+            with self.subTest(attempt=attempt), patch.object(agent_server, "CURSOR_CRASH_RETRY_WAITS_SECONDS", ()):
                 turn = await self._send(script, "Please go on.")
                 # The note is the server's, sent to the CLI after the message; the timeline's row is the message.
                 self.assertEqual(turn["prompt"], "Please go on.")
@@ -4705,15 +5088,17 @@ while True:
     async def test_startup_timeout_fails_and_releases_turn(self) -> None:
         agent_server.CURSOR_STARTUP_TIMEOUT_SECONDS = 0.05
         agent_server.CURSOR_TURN_TIMEOUT_SECONDS = 1
-        events = await self._run_script(
-            """#!/usr/bin/env python3
+        with patch.object(agent_server, "CURSOR_STARTUP_RETRY_LIMIT", 0):
+            events = await self._run_script(
+                """#!/usr/bin/env python3
 import time
 time.sleep(10)
 """
-        )
+            )
         terminal = next(event for event in events if event["type"] == "turn_finished")
         self.assertTrue(terminal["is_error"])
         self.assertEqual(terminal["result_text"], "")
+        self.assertIn("Cursor did not initialize within 0.05 seconds.", terminal.get("message") or "")
         self.assertNotIn(self.session_id, agent_server.BUSY_SESSIONS)
 
     async def test_absolute_timeout_applies_despite_continuous_output(self) -> None:

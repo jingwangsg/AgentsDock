@@ -43,6 +43,15 @@ export function localSessionImportSupported(health: Health | null | undefined): 
   return localSessionImportCapability(health) != null
 }
 
+export function localSessionImportBackendFilterSupported(health: Health | null | undefined): boolean {
+  return localSessionImportCapability(health)?.backend_filter === true
+}
+
+export function parseLocalSessionBackendFilter(value: unknown): Backend | undefined {
+  if (value === undefined || value === null) return undefined
+  return parseBackend(value, 'backend filter')
+}
+
 export function snapshotImportSupported(health: Health | null | undefined, backend: 'cursor' | 'gemini'): boolean {
   const capability = health?.capabilities?.[`local_session_import_${backend}_v1`]
   return localSessionImportSupported(health)

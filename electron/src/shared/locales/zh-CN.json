@@ -1832,6 +1832,8 @@
   "ui.Dialogs.ImportChatsDialog.supported_cli_history": "选择本机上的 Claude Code、Codex 和 Cursor CLI 会话。",
   "ui.Dialogs.ImportChatsDialog.cursor_snapshot_history": "导入本机上的 Claude Code、Codex 和 Cursor CLI 会话。Cursor 仅导入历史文字快照，不同步历史工具记录及之后在原生客户端中的更改。",
   "ui.Dialogs.ImportChatsDialog.search_local_chats": "搜索本机会话",
+  "ui.Dialogs.ImportChatsDialog.filter_by_agent": "按 Agent 筛选",
+  "ui.Dialogs.ImportChatsDialog.filter_all": "全部",
   "ui.Dialogs.ImportChatsDialog.no_matching_local_chats": "没有匹配的本机会话。",
   "ui.Dialogs.ImportChatsDialog.list_truncated": "仅显示最近的 {count} 个本机会话，搜索仅覆盖这些会话。",
   "ui.Dialogs.ImportChatsDialog.choose_the_matching_agent_b4392a9": "选择匹配的 Agent：",

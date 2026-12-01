@@ -61,11 +61,15 @@ Each turn launches the exact admitted executable in print mode with
 `--output-format stream-json`. The runner:
 
 - drains stderr concurrently with a bounded retained tail;
-- enforces startup, idle, absolute wall-clock, and post-terminal-exit limits.
+- enforces startup, idle, optional absolute wall-clock, and post-terminal-exit
+  limits. `AGENTSDOCK_CURSOR_TURN_TIMEOUT_SECONDS` defaults to `0` (disabled /
+  unlimited, matching `CLAUDE_SDK_TURN_TIMEOUT_SECONDS`); setting a positive
+  value enforces a hard wall-clock ceiling across starts and retry waits.
   The idle limit (`AGENTSDOCK_CURSOR_IDLE_TIMEOUT_SECONDS`, 900 s without a
   stream line) does not run while a tool call the CLI started is open: the CLI
   prints nothing between a call's start line and its end line, for a sub-agent
-  (`task`), a shell command or an `await`. The absolute limit and Stop bound
+  (`task`), a shell command or an `await`. Stop (and any configured positive
+  `AGENTSDOCK_CURSOR_TURN_TIMEOUT_SECONDS`) bounds
   such a call. The same holds while work that a call left in the background
   still runs (a command started there or moved there at its timeout, a
   sub-agent started there): the CLI stays alive and silent until that work
@@ -73,10 +77,11 @@ Each turn launches the exact admitted executable in print mode with
   names the work (`shellId` or `agentId`, with a `backgroundReason`), and the
   CLI reports its end under the same id in a `task_notification` line or in
   the result of an `await` call. A turn whose background command never ends
-  therefore stays open until Stop or the absolute limit.
-  A start that the idle limit or a per-start stream ceiling ends is continued in the
-  same turn (for a stream ceiling, only after session init and when the conversation
-  root advanced on disk). Per-start stream ceilings are `CURSOR_MAX_STREAM_EVENTS`
+  therefore stays open until Stop (or a configured positive turn timeout).
+  A start that the startup limit (`AGENTSDOCK_CURSOR_STARTUP_TIMEOUT_SECONDS`,
+  120 s before session init), the idle limit, or a per-start stream ceiling ends
+  is retried/continued in the same turn (for a stream ceiling, only after session
+  init and when the conversation root advanced on disk). Per-start stream ceilings are `CURSOR_MAX_STREAM_EVENTS`
   (default 100,000, floor 20,000; counting non-delta lines), `CURSOR_MAX_STREAM_BYTES`
   (default 512 MiB, floor 32 MiB; counting all raw stdout bytes including
   `thinking/delta`), `CURSOR_MAX_TOOL_CALLS` (default 4,096 tool calls), and the
@@ -90,8 +95,20 @@ Each turn launches the exact admitted executable in print mode with
   auto-continue with single-line guidance naming the file when known. A separate
   non-continuable per-start cap `CURSOR_MAX_ASSISTANT_TEXT_BYTES` (default 32 MiB,
   floor 16 MiB) bounds persisted `assistant_text` without auto-continuing.
-  Idle continues (`idle_continues`) and stream-ceiling continues (`ceiling_continues`)
-  are counted separately against `CURSOR_IDLE_CONTINUE_LIMIT` (3): idle continues send
+  Idle continues (`idle_continues`), startup retries (`startup_retries`, against
+  `CURSOR_STARTUP_RETRY_LIMIT`, 3), unexpected-exit recoveries (`crash_retries`,
+  against `CURSOR_CRASH_RETRY_WAITS_SECONDS = (15, 30, 60, 120, 180)`), and
+  stream-ceiling continues (`ceiling_continues`) are counted separately from each
+  other and from transient provider/network retries (`CURSOR_PROVIDER_RETRY_WAITS_SECONDS`,
+  up to 8 retries for `RESOURCE_EXHAUSTED`, `[unavailable]`, `[aborted]`,
+  `[deadline_exceeded]`, `[internal]`, `[unknown]`, `[canceled]`, `RetriableError:`,
+  and transient transport/gateway errors): startup retries restart immediately without
+  a wait; unexpected-exit recoveries cover unclassified non-zero exits, premature
+  clean EOF after the CLI saved conversation progress on disk, and broken stdin pipes
+  during startup, resetting only after persisted completed progress (a finished tool or
+  assistant text on an advanced root) and failing fast on confirmed authentication,
+  `NonRetriableError:`, permanent ConnectRPC codes, model/plan errors, approvals, or
+  unreadable stores; idle continues send
   `go on`, whereas stream-ceiling continues close open foreground tools and active
   foreground/background `task` sub-agents with `"Cursor tool stopped before completion."`
   (marking sub-agents `"stopped"`) and send a truthful `[AgentsDock stream ceiling continue]`
@@ -228,6 +245,9 @@ test-created `__pycache__` directories.
 
 Helper-enabled turns now use the private native-CLI MCP integration described
 in [Cursor provider MCP](docs/CURSOR_PROVIDER_MCP.md). It preserves print-mode
-history and Default permissions. Older Shell-based handoff limitations in
-this historical integration note do not describe that new path. Native app
+history and Default permissions, and registers private per-run `postToolUse` /
+`postToolUseFailure` hooks in the ephemeral plugin directory so active Cursor
+turns receive the standard unread-mailbox hint over the run-scoped broker
+without editing `~/.cursor/hooks.json`. Older Shell-based handoff limitations
+in this historical integration note do not describe that new path. Native app
 acceptance is tracked separately from transport and fixture tests.

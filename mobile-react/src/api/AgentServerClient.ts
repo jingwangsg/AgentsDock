@@ -593,8 +593,8 @@ export class AgentServerClient {
   async sessionsWithProviderIds(): Promise<Session[]> {
     return (await this.get<{ sessions: Session[] }>('/api/sessions')).sessions
   }
-  async listLocalSessions(limit: number, includeCursor = false, includeGemini = false): Promise<LocalSessionCandidate[]> {
-    const response = await this.get<unknown>(`/api/local-sessions?limit=${limit}${includeCursor ? '&include_cursor=true' : ''}${includeGemini ? '&include_gemini=true' : ''}`)
+  async listLocalSessions(limit: number, includeCursor = false, includeGemini = false, backend?: Backend): Promise<LocalSessionCandidate[]> {
+    const response = await this.get<unknown>(`/api/local-sessions?limit=${limit}${includeCursor ? '&include_cursor=true' : ''}${includeGemini ? '&include_gemini=true' : ''}${backend ? `&backend=${encodeURIComponent(backend)}` : ''}`)
     return parseLocalSessionCandidatesResponse(response, limit)
   }
   async bulkImportSessions(items: BulkImportSessionItem[]): Promise<BulkImportSessionResult[]> {

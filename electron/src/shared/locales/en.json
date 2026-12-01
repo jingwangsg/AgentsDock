@@ -1832,6 +1832,8 @@
   "ui.Dialogs.ImportChatsDialog.supported_cli_history": "Choose from local Claude Code, Codex and Cursor CLI chats.",
   "ui.Dialogs.ImportChatsDialog.cursor_snapshot_history": "Import local Claude Code, Codex and Cursor CLI chats. Cursor imports a text snapshot; earlier tools and later native edits are not synced.",
   "ui.Dialogs.ImportChatsDialog.search_local_chats": "Search local chats",
+  "ui.Dialogs.ImportChatsDialog.filter_by_agent": "Filter by agent",
+  "ui.Dialogs.ImportChatsDialog.filter_all": "All",
   "ui.Dialogs.ImportChatsDialog.no_matching_local_chats": "No local chats match your search.",
   "ui.Dialogs.ImportChatsDialog.list_truncated": "Showing the {count} most recent local chats; search covers only these.",
   "ui.Dialogs.ImportChatsDialog.choose_the_matching_agent_b4392a9": "Choose the matching agent:",

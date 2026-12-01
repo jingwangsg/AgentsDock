@@ -3,6 +3,8 @@ import asyncio
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 import tempfile
@@ -11,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 from cursor_provider_mcp import (
     CursorToolBroker, CursorRuntimeProfile, MCP_NAME, MCP_ALLOW, ENV_PORT, ENV_SECRET,
-    MAX_MESSAGE, permission_snapshot, config_root, read_config,
+    MAX_MESSAGE, MAIL_HINT_MAX_BYTES, PLUGIN_NAME, permission_snapshot, config_root, read_config,
 )
 
 
@@ -62,12 +64,44 @@ class ProfileTests(unittest.TestCase):
                 self.assertNotIn("--force", flags)
                 self.assertNotIn("--approve-mcps", flags)
                 self.assertEqual((overlay / "cli-config.json").stat().st_mode & 0o777, 0o600)
+                plugin_dir = Path(flags[flags.index("--plugin-dir") + 1])
+                self.assertFalse((plugin_dir / "hooks" / "hooks.json").exists())
             finally:
                 profile.close()
             self.assertFalse(overlay.exists())
             self.assertEqual((config / "chats/first-session").read_text(), "remember this turn")
             self.assertEqual((config / "cli-config.json").read_text(), original)
             self.assertTrue(((config / "projects").resolve()).is_dir())
+
+    def test_profile_mail_hook_registers_private_plugin_hooks_without_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            config = home / ".cursor"
+            config.mkdir(parents=True)
+            cwd = root / "workspace"
+            cwd.mkdir()
+            env = {"HOME": str(home), "PATH": os.defpath, ENV_PORT: "1", ENV_SECRET: "super-secret-value"}
+            profile = CursorRuntimeProfile(env, str(cwd), mail_hook=True)
+            try:
+                _injected, flags = profile.prepare()
+                plugin_dir = Path(flags[flags.index("--plugin-dir") + 1])
+                hooks_file = plugin_dir / "hooks" / "hooks.json"
+                self.assertTrue(hooks_file.is_file())
+                self.assertEqual(hooks_file.stat().st_mode & 0o777, 0o600)
+                raw = hooks_file.read_text(encoding="utf-8")
+                self.assertNotIn("super-secret-value", raw)
+                parsed = json.loads(raw)
+                self.assertEqual(parsed["version"], 1)
+                self.assertEqual(set(parsed["hooks"]), {"postToolUse", "postToolUseFailure"})
+                for event_name in ("postToolUse", "postToolUseFailure"):
+                    entries = parsed["hooks"][event_name]
+                    self.assertEqual(len(entries), 1)
+                    self.assertIn("--mail-hook", entries[0]["command"])
+                self.assertFalse((config / "hooks.json").exists())
+            finally:
+                profile.close()
+            self.assertFalse(hooks_file.exists())
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "requires a native FIFO")
     def test_repository_fifo_is_rejected_without_blocking(self):
@@ -139,6 +173,64 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             await asyncio.open_connection("127.0.0.1", int(self.env[ENV_PORT]))
 
+    async def test_mail_hint_ipc_and_cli_hook_fail_open(self):
+        received = []
+
+        async def mail_hint(hook_input):
+            received.append(hook_input)
+            if hook_input.get("oversized"):
+                return "x" * (MAIL_HINT_MAX_BYTES + 1)
+            if hook_input.get("empty"):
+                return None
+            return "Unread agent mail is available."
+
+        broker = CursorToolBroker({"name": "run"}, self.executor, mail_hint=mail_hint)
+        env = await broker.start()
+        self.addAsyncCleanup(broker.close)
+        script = str(Path(__file__).resolve().parents[1] / "cursor_provider_mcp.py")
+        hook_env = {**os.environ, **env}
+        payload = {"hook_event_name": "postToolUse", "conversation_id": "conv-1", "tool_name": "Shell"}
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, script, "--mail-hook"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=hook_env,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout), {"additional_context": "Unread agent mail is available."})
+        self.assertEqual(received, [payload])
+
+        for extra in ({"empty": True}, {"oversized": True}):
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, script, "--mail-hook"],
+                input=json.dumps({**payload, **extra}),
+                capture_output=True,
+                text=True,
+                env=hook_env,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout), {})
+
+        # Invalid stdin or closed broker must fail open with {} and exit 0.
+        await broker.close()
+        for raw_in in ("not-json", json.dumps(payload)):
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, script, "--mail-hook"],
+                input=raw_in,
+                capture_output=True,
+                text=True,
+                env=hook_env,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout), {})
+
 
 class CursorOwnerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -193,6 +285,126 @@ class CursorOwnerTests(unittest.IsolatedAsyncioTestCase):
         self.server.CURRENT_TURNS["chat"]["run_id"] = "run_successor"
         with self.assertRaises(self.server.ProviderToolError):
             await self.snapshot()
+
+
+class CursorMailHintHookTests(unittest.IsolatedAsyncioTestCase):
+    async def test_run_cursor_mail_hook_enforces_owner_and_parent_fence(self):
+        import agent_server as server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".cursor").mkdir(parents=True)
+            cwd = root / "workspace"
+            cwd.mkdir()
+            ready = asyncio.Event()
+            ready.set()
+            active: dict = {}
+            state = {
+                "ACTIVE": {"chat": active},
+                "CURRENT_TURNS": {"chat": {"run_id": "run_cursor_mail"}},
+                "BUSY_SESSIONS": {"chat"},
+                "STOPPED_RUNS": set(),
+                "DELETING_SESSIONS": set(),
+                "DELETED_SESSION_TOMBSTONES": set(),
+                "CHAT_MAILBOX_PENDING": {"chat"},
+                "STORE": SimpleNamespace(sessions={"chat": {"cwd": str(cwd)}}),
+                "ACTIVE_LOCK": asyncio.Lock(),
+                "CROSS_CHAT_CAPABILITY_LOCK": asyncio.Lock(),
+                "CROSS_CHAT_CAPABILITIES": {
+                    "tok": {
+                        "source_session_id": "chat",
+                        "source_run_id": "run_cursor_mail",
+                        "authority_path": str(server.CROSS_CHAT_AUTHORITY_ROOT / ("run_cursor_mail-" + "0" * 32 + ".json")),
+                        "provider_runtime_env": {},
+                    }
+                },
+            }
+
+            async def call_hook(tool_env: dict[str, str], payload: dict) -> dict:
+                reader, writer = await asyncio.open_connection("127.0.0.1", int(tool_env[ENV_PORT]))
+                writer.write((json.dumps({
+                    "secret": tool_env[ENV_SECRET],
+                    "method": "mail_hint",
+                    "hook_input": payload,
+                }) + "\n").encode())
+                await writer.drain()
+                line = await asyncio.wait_for(reader.readline(), 2)
+                writer.close()
+                await writer.wait_closed()
+                return json.loads(line)["result"]
+
+            async def fake_run_cursor_process(session_id, run_id, prompt, selected, manifest_path, **_kwargs):
+                active.update({
+                    "run_id": run_id,
+                    "backend": server.BACKEND_CURSOR,
+                    "transport": "exec",
+                    "proc": SimpleNamespace(returncode=None),
+                    "provider_turn_ready": True,
+                    "provider_tools_ready": ready,
+                    "provider_session_id": "cursor-conv-parent",
+                    "cursor_mcp_owner_token": selected["_cursor_mcp_owner_token"],
+                })
+                tool_env = selected["_cursor_tool_env"]
+                flags = selected["_cursor_tool_flags"]
+                plugin_dir = Path(flags[flags.index("--plugin-dir") + 1])
+                self.assertTrue((plugin_dir / "hooks" / "hooks.json").is_file())
+
+                # Subagents, interrupts, wrong hook events, and foreign/missing conversations must not steal the hint.
+                for rejected in (
+                    {"hook_event_name": "preToolUse", "conversation_id": "cursor-conv-parent"},
+                    {"hook_event_name": "postToolUseFailure", "conversation_id": "cursor-conv-parent", "is_interrupt": True},
+                    {"hook_event_name": "postToolUse", "conversation_id": "cursor-conv-parent", "agent_id": "sub-1"},
+                    {"hook_event_name": "postToolUse", "conversation_id": "cursor-conv-parent", "parent_tool_use_id": "tu-1"},
+                    {"hook_event_name": "postToolUse", "conversation_id": "cursor-conv-parent", "parent_tool_call_id": "tc-1"},
+                    {"hook_event_name": "postToolUse", "conversation_id": "cursor-conv-child"},
+                    {"hook_event_name": "postToolUse", "conversation_id": "cursor-conv-parent", "session_id": "other"},
+                    {"hook_event_name": "postToolUse"},
+                ):
+                    with self.subTest(rejected=rejected):
+                        self.assertEqual(await call_hook(tool_env, rejected), {})
+                        self.assertFalse(active.get("chat_mailbox_hint_sent"))
+
+                # Valid parent postToolUse consumes the unread batch hint once.
+                first = await call_hook(tool_env, {
+                    "hook_event_name": "postToolUse",
+                    "conversation_id": "cursor-conv-parent",
+                    "session_id": "cursor-conv-parent",
+                    "tool_name": "Shell",
+                })
+                self.assertIn("Unread agent mail is available", first.get("additional_context", ""))
+                self.assertTrue(active.get("chat_mailbox_hint_sent"))
+
+                # Second hook in the same unread wave returns empty (no spam).
+                self.assertEqual(await call_hook(tool_env, {
+                    "hook_event_name": "postToolUse",
+                    "conversation_id": "cursor-conv-parent",
+                }), {})
+
+                # After reading clears the hint flag and a new message arrives, postToolUseFailure also delivers.
+                active.pop("chat_mailbox_hint_sent", None)
+                second = await call_hook(tool_env, {
+                    "hook_event_name": "postToolUseFailure",
+                    "conversation_id": "cursor-conv-parent",
+                    "is_interrupt": False,
+                })
+                self.assertIn("Unread agent mail is available", second.get("additional_context", ""))
+
+                # Stopped run must not deliver even after flag reset.
+                active.pop("chat_mailbox_hint_sent", None)
+                active["stop_requested"] = True
+                self.assertEqual(await call_hook(tool_env, {
+                    "hook_event_name": "postToolUse",
+                    "conversation_id": "cursor-conv-parent",
+                }), {})
+
+            with ExitStack() as stack:
+                for name, value in state.items():
+                    stack.enter_context(patch.object(server, name, value))
+                stack.enter_context(patch.object(server, "agent_runner_env", return_value={"HOME": str(home), "PATH": os.defpath}))
+                stack.enter_context(patch.object(server, "chat_mailbox_pairs", return_value={"pair-1"}))
+                stack.enter_context(patch.object(server, "run_cursor_process", side_effect=fake_run_cursor_process))
+                await server.run_cursor("chat", "run_cursor_mail", "hello", {"cwd": str(cwd)}, root / "manifest.json")
 
 
 if __name__ == "__main__":

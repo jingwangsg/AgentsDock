@@ -89,6 +89,10 @@ const terminalNormalizedCrossChatEvents = new WeakMap<
   Event,
   Map<NonNullable<Event['exchange_status']>, Event>
 >()
+const inboxNormalizedCrossChatEvents = new WeakMap<
+  Event,
+  Map<NonNullable<Event['inbox_state']>, Event>
+>()
 const importedDeliveryPresentationEvents = new WeakMap<Event, Event>()
 // One thought event per server packet, for the same reason as above.
 const cursorThoughtEvents = new WeakMap<Event, Event>()
@@ -819,17 +823,37 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
     mediaRow: MediaRow | null
     displaySeq: number
   }> = []
-  // Pending incoming messages belong exclusively to the ordinary queue. Once
-  // admitted, anchor them at execution start before ordering around user work.
+  // Pending legacy incoming messages belong exclusively to the ordinary queue
+  // until execution starts. Mailbox messages arrive directly in the inbox and
+  // anchor on receipt (or migration), folding later read/cancel/delete updates.
   const displayItems = items.flatMap(item => {
     if (!('kind' in item) || item.kind !== 'system' || !isAsyncCrossChatMessage(item.event)) return [item]
     const lifecycle = (item.events ?? [item.event]).filter(isAsyncCrossChatMessage)
-    const latest = lifecycle.at(-1)!
+    let latest = lifecycle.at(-1)
+    if (!latest) return []
     const incoming = latest.target_session_id === latest.session_id && latest.source_session_id !== latest.session_id
+    const mailbox = lifecycle.some(isChatMailboxEvent)
+    if (mailbox) {
+      const priority = { unread: 1, read: 2, cancelled: 3, deleted: 4 }
+      const terminal = lifecycle.reduce<Event | undefined>((current, event) => event.inbox_state
+        && priority[event.inbox_state] > (current?.inbox_state ? priority[current.inbox_state] : 0) ? event : current, undefined)
+      if (terminal?.inbox_state && latest.inbox_state !== terminal.inbox_state) {
+        latest = crossChatEventWithInboxState(latest, terminal.inbox_state)
+      }
+    }
+    if (mailbox && incoming && latest.inbox_state === 'deleted') return []
     const arrived = incoming ? lifecycle.find(event => (
-      event.type === 'chat_conversation_message_started' || event.type === 'chat_conversation_message_delivered'
+      mailbox && (event.type === 'chat_conversation_message_received' || event.type === 'chat_conversation_message_mailbox_migrated')
+      || event.type === 'chat_conversation_message_started' || event.type === 'chat_conversation_message_delivered'
     )) : lifecycle[0]
-    return arrived ? [{ ...item, seq: arrived.seq, anchorTs: arrived.ts, crossChatMessage: true }] : []
+    return arrived ? [{
+      ...item,
+      seq: arrived.seq,
+      anchorTs: mailbox ? latest.received_at || arrived.ts : arrived.ts,
+      event: latest,
+      events: lifecycle,
+      crossChatMessage: true,
+    }] : []
   })
   for (const item of displayItems.sort((a, b) => a.seq - b.seq)) {
     if ('kind' in item) { rows.push(item); continue }
@@ -1783,7 +1807,13 @@ export function crossChatSemanticKey(event: Event): string | null {
 /** Only the exact negotiated one-way protocol uses independent message cards. */
 export function isAsyncCrossChatMessage(event: Event): boolean {
   return event.conversation_mode === 'async_route_v1'
-    && /^chat_conversation_message_(registered|received|queued|started|delivered|cancelled|failed)$/u.test(event.type)
+    && (/^chat_conversation_message_(registered|received|queued|started|delivered|cancelled|failed)$/u.test(event.type)
+      || event.delivery_mode === 'mailbox' && /^chat_conversation_message_(mailbox_migrated|read|deleted)$/u.test(event.type))
+}
+
+export function isChatMailboxEvent(event: Event): boolean {
+  return event.conversation_mode === 'async_route_v1' && event.delivery_mode === 'mailbox'
+    && /^chat_conversation_message_(registered|received|mailbox_migrated|read|cancelled|deleted)$/u.test(event.type)
 }
 
 function crossChatExchangeId(event: Event): string {
@@ -1817,6 +1847,23 @@ function crossChatEventWithStatus(
   if (cached) return cached
   const normalized = { ...event, exchange_status: status }
   byStatus.set(status, normalized)
+  return normalized
+}
+
+function crossChatEventWithInboxState(
+  event: Event,
+  inboxState: NonNullable<Event['inbox_state']>,
+): Event {
+  if (event.inbox_state === inboxState) return event
+  let byState = inboxNormalizedCrossChatEvents.get(event)
+  if (!byState) {
+    byState = new Map()
+    inboxNormalizedCrossChatEvents.set(event, byState)
+  }
+  const cached = byState.get(inboxState)
+  if (cached) return cached
+  const normalized = { ...event, inbox_state: inboxState }
+  byState.set(inboxState, normalized)
   return normalized
 }
 

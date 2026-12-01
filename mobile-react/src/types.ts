@@ -1183,6 +1183,10 @@ export interface Event {
   cross_chat_envelope_id?: string | null
   watch_id?: string | null
   conversation_mode?: 'async_route_v1' | null
+  delivery_mode?: 'mailbox' | null
+  inbox_state?: 'unread' | 'read' | 'cancelled' | 'deleted' | null
+  received_at?: string | null
+  read_at?: string | null
   conversation_id?: string | null
   message_id?: string | null
   correlation_id?: string | null
@@ -1460,6 +1464,7 @@ export interface LocalSessionImportCapability extends ServerCapability {
   version: number
   max_batch_items: number
   max_list_items: number
+  backend_filter?: boolean
 }
 
 export interface WorkingDirectoryCompletionCapability extends ServerCapability {

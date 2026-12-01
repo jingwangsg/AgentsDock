@@ -17,6 +17,7 @@ import secrets
 import socket
 import stat
 import itertools
+import shlex
 import sys
 import tempfile
 import subprocess
@@ -27,6 +28,8 @@ MCP_SERVER_KEY = "provider"
 MCP_NAME = "plugin-" + PLUGIN_NAME + "-" + MCP_SERVER_KEY
 MCP_ALLOW = "Mcp(" + MCP_NAME + ":run)"
 MAX_MESSAGE = 2 * 1024 * 1024
+MAIL_HINT_MAX_BYTES = 2048
+MAIL_HOOK_TIMEOUT_SECONDS = 5
 ENV_PORT = "AGENTSDOCK_CURSOR_TOOL_PORT"
 ENV_SECRET = "AGENTSDOCK_CURSOR_TOOL_SECRET"
 
@@ -34,9 +37,10 @@ ENV_SECRET = "AGENTSDOCK_CURSOR_TOOL_SECRET"
 class CursorToolBroker:
     """One run's authenticated IPC endpoint, with bounded in-flight work."""
 
-    def __init__(self, definition: dict, execute: Any):
+    def __init__(self, definition: dict, execute: Any, mail_hint: Any = None):
         self.definition = definition
         self.execute = execute
+        self.mail_hint = mail_hint
         self.secret = secrets.token_urlsafe(48)
         self.server = None
         self.tasks: set[asyncio.Task] = set()
@@ -86,6 +90,16 @@ class CursorToolBroker:
                 # The callback rechecks the actual live process/run/capability.
                 text, error = await self.execute(request.get("arguments"), key)
                 result = {"content": [{"type": "text", "text": text}], "isError": error}
+            elif request.get("method") == "mail_hint":
+                hook_input = request.get("hook_input")
+                if not isinstance(hook_input, dict):
+                    raise ValueError("invalid provider hook payload")
+                notice = await self.mail_hint(hook_input) if callable(self.mail_hint) else None
+                if (isinstance(notice, str) and notice.strip()
+                        and len(notice.encode("utf-8", "surrogatepass")) <= MAIL_HINT_MAX_BYTES):
+                    result = {"additional_context": notice}
+                else:
+                    result = {}
             else:
                 raise ValueError("unsupported provider IPC method")
             response = {"result": result}
@@ -107,13 +121,13 @@ class CursorToolBroker:
             self.tasks.discard(task)
 
 
-def broker_request(method: str, **payload) -> Any:
+def broker_request(method: str, *, timeout: float = 240, **payload) -> Any:
     request = {"method": method, "secret": os.environ[ENV_SECRET], **payload}
     data = (json.dumps(request) + "\n").encode()
     if len(data) > MAX_MESSAGE:
         raise ValueError("provider request exceeds limit")
-    with socket.create_connection(("127.0.0.1", int(os.environ[ENV_PORT])), timeout=5) as conn:
-        conn.settimeout(240)
+    with socket.create_connection(("127.0.0.1", int(os.environ[ENV_PORT])), timeout=min(5, timeout)) as conn:
+        conn.settimeout(timeout)
         conn.sendall(data)
         with conn.makefile("rb") as stream:
             line = stream.readline(MAX_MESSAGE + 1)
@@ -123,6 +137,20 @@ def broker_request(method: str, **payload) -> Any:
         if "error" in response:
             raise ValueError(response["error"])
         return response["result"]
+
+
+def mail_hook_main() -> None:
+    """Cursor postToolUse/postToolUseFailure hook; fails open on any error."""
+    result: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        raw = sys.stdin.buffer.read(MAX_MESSAGE + 1)
+        if raw and len(raw) <= MAX_MESSAGE:
+            payload = json.loads(raw)
+            if isinstance(payload, dict):
+                response = broker_request("mail_hint", timeout=2, hook_input=payload)
+                if isinstance(response, dict):
+                    result = response
+    print(json.dumps(result), flush=True)
 
 
 def mcp_main() -> None:
@@ -224,11 +252,12 @@ def permission_snapshot(base: dict, projects: list[dict]) -> dict:
 class CursorRuntimeProfile:
     """Ephemeral config/plugin; never writes native config, auth or history."""
 
-    def __init__(self, env: dict[str, str], cwd: str):
+    def __init__(self, env: dict[str, str], cwd: str, *, mail_hook: bool = False):
         self.temp = None
         self.path = None
         self.env = env
         self.cwd = Path(cwd).resolve()
+        self.mail_hook = mail_hook
 
     def prepare(self) -> tuple[dict[str, str], list[str]]:
         original = config_root(self.env)
@@ -276,6 +305,23 @@ class CursorRuntimeProfile:
             "command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp"],
             "env": {key: self.env[key] for key in (ENV_PORT, ENV_SECRET)}}}}))
         (plugin / "mcp.json").chmod(0o600)
+        if self.mail_hook:
+            hook_command = (
+                f"{shlex.quote(sys.executable)} "
+                f"{shlex.quote(str(Path(__file__).resolve()))} --mail-hook"
+            )
+            hook_entry = [{"command": hook_command, "timeout": MAIL_HOOK_TIMEOUT_SECONDS}]
+            hooks_dir = plugin / "hooks"
+            hooks_dir.mkdir(parents=True, mode=0o700)
+            hooks_file = hooks_dir / "hooks.json"
+            hooks_file.write_text(json.dumps({
+                "version": 1,
+                "hooks": {
+                    "postToolUse": hook_entry,
+                    "postToolUseFailure": hook_entry,
+                },
+            }), encoding="utf-8")
+            hooks_file.chmod(0o600)
         return {"CURSOR_CONFIG_DIR": str(config_dir)}, ["--disable-project-configs", "--plugin-dir", str(plugin)]
 
     def close(self) -> None:
@@ -284,6 +330,9 @@ class CursorRuntimeProfile:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--mcp"]:
-        raise SystemExit("Only the run-bound MCP transport may invoke this module")
-    mcp_main()
+    if sys.argv[1:] == ["--mcp"]:
+        mcp_main()
+    elif sys.argv[1:] == ["--mail-hook"]:
+        mail_hook_main()
+    else:
+        raise SystemExit("Only the run-bound MCP transport or mail hook may invoke this module")

@@ -1955,6 +1955,7 @@ export interface LocalSessionImportCapability extends ServerCapability {
   version: 1
   max_batch_items: number
   max_list_items: number
+  backend_filter?: boolean
 }
 
 export interface ServerRestartWorkCounts {

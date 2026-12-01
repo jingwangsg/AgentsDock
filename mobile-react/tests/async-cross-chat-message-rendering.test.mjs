@@ -422,3 +422,34 @@ test('a confirmed legacy cancellation updates the card and removes its cancel ac
     assert.equal(byID(renderer, 'cross-chat-cancel-handoff-message-a').length, 0)
   } finally { await act(async () => renderer.unmount()) }
 })
+
+test('incoming mailbox messages render immediately on receipt and update from Unread to Read', async () => {
+  reset()
+  const received = event({
+    type: 'chat_conversation_message_received',
+    delivery_mode: 'mailbox',
+    inbox_state: 'unread',
+    handoff_status: 'stored',
+    received_at: '2026-09-10T10:00:00Z',
+  })
+  const renderer = await render(received)
+  try {
+    assert.match(visible(renderer), /Renamed agent/)
+    assert.match(visible(renderer), /Unread/)
+    assert.equal(flatten(byID(renderer, 'cross-chat-async-message-message-a-surface')[0].props.style).alignSelf, 'flex-end')
+    const read = event({
+      id: 'event-b',
+      seq: 2,
+      ts: '2026-09-10T10:01:00Z',
+      type: 'chat_conversation_message_read',
+      delivery_mode: 'mailbox',
+      inbox_state: 'read',
+      handoff_status: 'read',
+      received_at: '2026-09-10T10:00:00Z',
+      read_at: '2026-09-10T10:01:00Z',
+    })
+    await act(async () => renderer.update(React.createElement(TimelineRowView, props(row([received, read])))))
+    assert.match(visible(renderer), /Read/)
+    assert.doesNotMatch(visible(renderer), /Unread/)
+  } finally { await act(async () => renderer.unmount()) }
+})

@@ -519,6 +519,8 @@ describe('AgentServerClient local session import', () => {
     expect(String(fetcher.mock.calls[0][0])).toContain(`?limit=200&include_${backend}=true`)
     await client.listLocalSessions(200)
     expect(String(fetcher.mock.calls[1][0])).not.toContain('include_')
+    await client.listLocalSessions(200, backend === 'cursor', backend === 'gemini', backend)
+    expect(String(fetcher.mock.calls[2][0])).toContain(`?limit=200&include_${backend}=true&backend=${backend}`)
   })
 
   it('lists local session candidates from GET /api/local-sessions', async () => {

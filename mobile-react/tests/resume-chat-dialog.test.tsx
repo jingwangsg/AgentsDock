@@ -282,3 +282,52 @@ test('resumes a Gemini UUID in its original workspace with independent history o
   assert.equal(calls.creates[0]?.cwd, '/work/gemini')
   assert.equal(calls.creates[0]?.providerId, id)
 })
+
+test('provider filter chips query the server by backend when backend_filter is advertised', async () => {
+  const cursorCandidate: LocalSessionCandidate = {
+    provider_session_id: 'cursor-c1',
+    backend: 'cursor',
+    label: 'C++ CUDA kernel',
+    updated_at: '2026-10-05T08:00:00Z',
+    cwd: '/work/cuda',
+  }
+  useAppStore.setState({
+    health: {
+      ...health,
+      capabilities: {
+        local_session_import_v1: { ...capability, backend_filter: true },
+        local_session_import_cursor_v1: { available: true, version: 1, history_mode: 'initial_text_snapshot' },
+      },
+    },
+  } as never)
+  setTestClient({
+    listLocalSessions: async (...args: unknown[]) => {
+      calls.list.push(args)
+      return args[3] === 'cursor' ? [cursorCandidate] : candidates
+    },
+    bulkImportSessions: async (items: BulkImportSessionItem[]) => {
+      calls.imports.push(items)
+      return items.map(ok)
+    },
+  } as never)
+
+  await render()
+  assert.deepEqual(calls.list, [[500, true, false]])
+  await press('resume-chat-filter-cursor')
+  assert.deepEqual(calls.list, [[500, true, false], [500, true, false, 'cursor']])
+  assert.equal(byId('resume-chat-candidate').length, 1, 'provider filter expands folders automatically')
+  assert.match(text(), /C\+\+ CUDA kernel/)
+  await press('resume-chat-filter-all')
+  assert.deepEqual(calls.list, [[500, true, false], [500, true, false, 'cursor'], [500, true, false]])
+})
+
+test('provider filter chips fall back to client-side filtering on servers without backend_filter', async () => {
+  await render()
+  assert.deepEqual(calls.list, [[500, false, false]])
+  await press('resume-chat-filter-claude')
+  assert.deepEqual(calls.list, [[500, false, false]], 'legacy servers are not re-queried')
+  assert.equal(byId('resume-chat-candidate').length, 2)
+  assert.match(text(), /Fix parser/)
+  assert.match(text(), /Deploy notes/)
+  assert.doesNotMatch(text(), /Write tests/)
+})

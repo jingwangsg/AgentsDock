@@ -307,7 +307,7 @@ class CursorDiscoveryTests(CursorFixture, unittest.TestCase):
         self.assertEqual({row["label"] for row in rows}, {"Original question"})
         self.assertEqual({row["cwd"] for row in rows}, {str(self.cwd), str(other)})
 
-    def test_actual_server_envelope_is_not_the_first_message_preview(self):
+    def test_actual_server_envelope_is_unwrapped_for_preview_and_history_projection(self):
         wrapped = cursor_provider_envelope("Fix the real issue")
         event = text_event("user", f"<user_query>\n{wrapped}\n</user_query>")
         directory, transcript = self.fixture(title="New Agent", events=[event])
@@ -315,8 +315,7 @@ class CursorDiscoveryTests(CursorFixture, unittest.TestCase):
         before = [path.read_bytes() for path in paths]
         self.assertEqual(server.local_cursor_session_candidates(set())[0]["label"], "Fix the real issue")
         self.assertEqual(server.cursor_history_event_item(event, for_preview=True)["text"], "Fix the real issue")
-        # This change is display-only; do not silently alter history projection.
-        self.assertTrue(server.cursor_history_event_item(event)["text"].startswith("[AgentsDock provider instructions]"))
+        self.assertEqual(server.cursor_history_event_item(event)["text"], "Fix the real issue")
         self.assertEqual(before, [path.read_bytes() for path in paths])
 
     def test_cutoff_retry_prompts_are_omitted_from_native_import_while_user_go_on_is_kept(self):
@@ -325,16 +324,155 @@ class CursorDiscoveryTests(CursorFixture, unittest.TestCase):
             "AgentsDock ended the previous Cursor CLI process.\n"
             f"{server.CURSOR_STREAM_CEILING_CONTINUE_SUFFIX}"
         )
-        for retry_prompt in (*sorted(server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS), stream_ceiling_prompt):
-            with self.subTest(retry_prompt=retry_prompt[:24]):
-                event = text_event("user", f"<user_query>\n{retry_prompt}\n</user_query>")
-                self.assertIsNone(server.cursor_history_event_item(event))
-                self.assertIsNone(server.cursor_history_event_item(event, for_preview=True))
+        in_turn_interrupted_retry = (
+            "go on\n\n"
+            "[AgentsDock interrupted sub-agents]\n"
+            "The previous Cursor CLI process in this turn was ended while these sub-agents were still running. "
+            "They ended with it and returned nothing:\n"
+            "- Inspect logs (explore): agent ID sub-1\n"
+            "Each one still has the context of its work so far. Continue that work by calling the Task tool "
+            "with `resume` set to the agent ID and a prompt that says what remains; a command it was running "
+            "when it was interrupted did not finish.\n"
+            "[End AgentsDock interrupted sub-agents]"
+        )
+        for retry_prompt in (*sorted(server.CURSOR_PROVIDER_CUTOFF_RETRY_PROMPTS), stream_ceiling_prompt, in_turn_interrupted_retry):
+            for wrapped_query in (retry_prompt, f"[Current user prompt]\n{retry_prompt}", cursor_provider_envelope(retry_prompt)):
+                with self.subTest(retry_prompt=retry_prompt[:24], wrapped=wrapped_query[:24]):
+                    event = text_event("user", f"<user_query>\n{wrapped_query}\n</user_query>")
+                    self.assertIsNone(server.cursor_history_event_item(event))
+                    self.assertIsNone(server.cursor_history_event_item(event, for_preview=True))
         for user_text in ("go on", "Please continue with section 2"):
             with self.subTest(user_text=user_text):
                 real_event = text_event("user", f"<user_query>\n{user_text}\n</user_query>")
                 self.assertEqual(server.cursor_history_event_item(real_event)["text"], user_text)
                 self.assertEqual(server.cursor_history_event_item(real_event, for_preview=True)["text"], user_text)
+                managed_event = text_event("user", f"<user_query>\n[Current user prompt]\n{user_text}\n</user_query>")
+                self.assertEqual(server.cursor_history_event_item(managed_event, session_managed=True)["text"], user_text)
+
+    def test_managed_cursor_history_unwraps_turns_and_omits_internal_wakes_and_synthetic_prompts(self):
+        long_policy_body = (
+            "You are operating through AgentsDock, backed by AgentsServer.\n"
+            + ("- Policy detail line.\n" * 650)
+            + "- Keep the final answer concise;\n"
+        )
+        turn1 = (
+            "[AgentsDock provider instructions]\n"
+            + long_policy_body
+            + "[End AgentsDock provider instructions]\n\n"
+            "[Current user prompt]\n"
+            "First human prompt beyond 12k instruction header"
+        )
+        interrupted_suffix = (
+            "\n\n[AgentsDock interrupted sub-agents]\n"
+            "An earlier turn of this conversation was interrupted while these sub-agents were still running. "
+            "They ended with it and returned nothing:\n"
+            "- Check metrics (explore): agent ID sub-2\n"
+            "Each one still has the context of its work so far. If the message above still calls for that work, "
+            "continue it by calling the Task tool with `resume` set to the agent ID and a prompt that says what "
+            "remains; a command it was running when it was interrupted did not finish. If the message asks for "
+            "something else, leave them as they are.\n"
+            "[End AgentsDock interrupted sub-agents]\n"
+        )
+        routes_suffix = (
+            "\n\n[AgentsDock @chat routes]\n"
+            '"@Peer · host" #1: route_id=route_1 alias=peer\n'
+            "[End AgentsDock @chat routes]"
+        )
+        ts_a = "<timestamp>Monday, Nov 30, 2026, 7:49 PM (UTC)</timestamp>"
+        ts_b = "<timestamp>Monday, Nov 30, 2026, 7:55 PM (UTC)</timestamp>"
+        events = [
+            # Turn 1 (>12 KiB instructions) — real prompt must survive without truncation.
+            text_event("user", f"{ts_a}\n<user_query>\n{turn1}\n</user_query>"),
+            {"role": "assistant", "message": {"content": [{"type": "text", "text": "Checking files"}, {"type": "tool_use", "name": "Read"}]}},
+            # Mid-turn Cursor CLI re-emission of identical timestamp + user_query after tool_use.
+            text_event("user", f"{ts_a}\n<user_query>\n{turn1}\n</user_query>"),
+            text_event("assistant", "First reply"),
+            # Hidden AgentsDock mailbox wake on Turn 2 (bare [Current user prompt]) — must be omitted.
+            text_event("user", f"{ts_b}\n<user_query>\n[Current user prompt]\n{server.CHAT_MAILBOX_WAKE_PROMPT}\n</user_query>"),
+            text_event("assistant", "Handled peer mail"),
+            # Cursor CLI synthetic background-task & sub-agent notifications — must be omitted.
+            text_event("user", f"{ts_b}\n<user_query>\nBriefly inform the user about the task result and perform any follow-up actions (if needed).\n</user_query>"),
+            text_event("assistant", "Background command done"),
+            text_event("user", f"{ts_b}\n<user_query>\nPerform any necessary follow-up actions in response to the subagent completion above. If no follow-up work is needed, no further action is required. If you mention an agent or subagent in your response, link it with the `[Name](id)` Don't use generic label such as `[agent]`, `[worker]`, or `[subagent]`. Don't repeat the same confirmation every time.\n</user_query>"),
+            text_event("assistant", "Subagent done"),
+            # Turn 3: bare [Current user prompt] + @chat routes + interrupted sub-agents suffix + final-result handoff.
+            text_event(
+                "user",
+                f"{ts_b}\n<user_query>\n[Current user prompt]\nSecond human request{routes_suffix}"
+                f"{interrupted_suffix}\n\n{server.LEGACY_PROVIDER_FINAL_RESULT_HANDOFF}\n</user_query>",
+            ),
+            text_event("assistant", "Second reply"),
+            # Turn 4: Cursor <manually_attached_skills> before <timestamp> and <user_query>.
+            text_event(
+                "user",
+                "<manually_attached_skills>\n<agent_skill fullPath=\"/tmp/goal.md\">goal</agent_skill>\n</manually_attached_skills>\n"
+                f"{ts_b}\n<user_query>\n[Current user prompt]\n/goal finish all gates\n</user_query>",
+            ),
+            text_event("assistant", "Goal set"),
+            # Legitimate repeated human prompt AFTER a completed text-only assistant reply — must be kept.
+            text_event("user", f"{ts_b}\n<user_query>\n[Current user prompt]\n/goal finish all gates\n</user_query>"),
+            text_event("assistant", "Still on it"),
+        ]
+        self.fixture(title="New Agent", events=events)
+        _, items, _ = server.cursor_initial_history("native-cursor", str(self.cwd))
+        user_texts = [item["text"] for item in items if item["kind"] == "user"]
+        self.assertEqual(user_texts, [
+            "First human prompt beyond 12k instruction header",
+            "Second human request",
+            "/goal finish all gates",
+            "/goal finish all gates",
+        ])
+
+    def test_first_turn_mailbox_wake_still_marks_session_managed_and_skips_preview(self):
+        events = [
+            text_event("user", "<user_query>\n" + cursor_provider_envelope(server.CHAT_MAILBOX_WAKE_PROMPT) + "\n</user_query>"),
+            text_event("assistant", "Read peer mail"),
+            text_event("user", "<user_query>\n[Current user prompt]\nReal human follow-up\n</user_query>"),
+            text_event("assistant", "Done"),
+        ]
+        self.fixture(title="New Agent", events=events)
+        self.assertEqual(server.local_cursor_session_candidates(set())[0]["label"], "Real human follow-up")
+        _, items, _ = server.cursor_initial_history("native-cursor", str(self.cwd))
+        self.assertEqual(
+            [(item["kind"], item["text"]) for item in items],
+            [("assistant", "Read peer mail"), ("user", "Real human follow-up"), ("assistant", "Done")],
+        )
+
+    def test_native_unmanaged_session_preserves_literal_current_user_prompt_marker(self):
+        events = [
+            text_event("user", "<user_query>[Current user prompt]\nA native CLI user quotation</user_query>"),
+            text_event("assistant", "Understood"),
+        ]
+        self.fixture(title="New Agent", events=events)
+        _, items, _ = server.cursor_initial_history("native-cursor", str(self.cwd))
+        self.assertEqual(items[0]["text"], "[Current user prompt]\nA native CLI user quotation")
+
+    def test_gemini_initial_history_omits_wrapped_mailbox_wake_only(self):
+        import gemini_history
+        ctx = "Turn context"
+        wrapped_wake = (
+            f"[{gemini_history.CONTEXT_LABEL}; chars={len(ctx)}]\n"
+            f"{ctx}\n[End {gemini_history.CONTEXT_LABEL}]\n\n"
+            f"[Current user prompt]\n{server.CHAT_MAILBOX_WAKE_PROMPT}"
+        )
+        wrapped_real = (
+            f"[{gemini_history.CONTEXT_LABEL}; chars={len(ctx)}]\n"
+            f"{ctx}\n[End {gemini_history.CONTEXT_LABEL}]\n\n"
+            "[Current user prompt]\nReal Gemini question"
+        )
+        fake_rows = [
+            ("user", wrapped_wake),
+            ("assistant", "Checked inbox"),
+            ("user", wrapped_real),
+            ("assistant", "Answered"),
+        ]
+        with patch.object(server.shutil, "which", return_value="/usr/bin/agy"), \
+             patch.object(server.gemini_agent_client, "read_store", return_value=fake_rows):
+            _, items, _ = server.gemini_initial_history("11111111-1111-1111-1111-111111111111", str(self.cwd))
+        self.assertEqual(
+            [(item["kind"], item["text"]) for item in items],
+            [("assistant", "Checked inbox"), ("user", "Real Gemini question"), ("assistant", "Answered")],
+        )
 
     def test_preview_uses_real_prompt_after_length_delimited_memory(self):
         prompt = "[Current user prompt]\nThis marker is part of my example"
@@ -863,3 +1001,118 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
         result = (await server.bulk_import_sessions_guarded(self.request(), set()))["results"][0]
         self.assertEqual(result["code"], "no_messages")
         self.assertEqual(self.store.sessions, {})
+
+    async def test_truncated_meta_json_recovers_via_sibling_trusted_and_known_cwds_without_mutating_source(self):
+        # 1. Sibling recovery: 0-byte and partial JSON in a bucket with an intact sibling.
+        self.fixture("intact-sibling", title="Intact sibling")
+        zero_dir, _ = self.fixture("zero-meta", title="Zero meta chat", metadata={"latestRootBlobId": "ab" * 32})
+        partial_dir, _ = self.fixture("partial-meta", title="Partial meta chat", metadata={"latestRootBlobId": "cd" * 32})
+        (zero_dir / "meta.json").write_bytes(b"")
+        (partial_dir / "meta.json").write_text('{"schemaVersion":1,"cre', encoding="utf-8")
+
+        # Negative guards: subagent, empty root blob, empty transcript, and missing meta.json stay excluded.
+        sub_dir, _ = self.fixture("zero-subagent", metadata={"subagentInfo": {"parentId": "p"}, "latestRootBlobId": "ef" * 32})
+        (sub_dir / "meta.json").write_bytes(b"")
+        empty_root_dir, _ = self.fixture("zero-empty-root", metadata={"latestRootBlobId": ""})
+        (empty_root_dir / "meta.json").write_bytes(b"")
+        empty_tx_dir, empty_tx = self.fixture("zero-empty-tx", metadata={"latestRootBlobId": "11" * 32})
+        (empty_tx_dir / "meta.json").write_bytes(b"")
+        empty_tx.write_bytes(b"")
+        missing_dir, _ = self.fixture("unlinked-meta", metadata={"latestRootBlobId": "22" * 32})
+        (missing_dir / "meta.json").unlink()
+
+        found_ids = {row.provider_id for row in cursor_history.local_sessions()}
+        self.assertIn("zero-meta", found_ids)
+        self.assertIn("partial-meta", found_ids)
+        self.assertNotIn("zero-subagent", found_ids)
+        self.assertNotIn("zero-empty-root", found_ids)
+        self.assertNotIn("zero-empty-tx", found_ids)
+        self.assertNotIn("unlinked-meta", found_ids)
+
+        # Source meta.json remains untouched (strictly read-only discovery).
+        self.assertEqual((zero_dir / "meta.json").read_bytes(), b"")
+        self.assertIsNotNone(cursor_history.find_session("zero-meta", str(self.cwd)))
+
+        # copy_session works on a truncated-meta session, leaves source untouched, writes valid JSON to copy.
+        copy_dir, _ = cursor_history.copy_session("zero-meta", "zero-meta-copy", str(self.cwd))
+        self.assertEqual((zero_dir / "meta.json").read_bytes(), b"")
+        copied_meta = json.loads((copy_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(copied_meta["schemaVersion"], 1)
+        self.assertTrue(copied_meta["hasConversation"])
+        self.assertEqual(copied_meta["cwd"], str(self.cwd))
+        shutil.rmtree(copy_dir)
+
+        # Bulk import succeeds for the 0-byte meta.json chat.
+        bulk = await server.bulk_import_sessions_guarded(
+            server.BulkImportSessionsRequest(items=[{
+                "provider_session_id": "zero-meta", "backend": "cursor", "cwd": str(self.cwd),
+            }]),
+            set(),
+        )
+        self.assertTrue(bulk["results"][0]["ok"], bulk)
+        self.assertEqual(bulk["results"][0]["imported"], 2)
+
+        # 2. Single-chat bucket without intact sibling recovers via .workspace-trusted.
+        solo_trusted = self.root / "solo-trusted"
+        solo_trusted.mkdir()
+        solo_dir, solo_tx = self.fixture("solo-trusted-chat", cwd=solo_trusted, metadata={"latestRootBlobId": "33" * 32})
+        (solo_dir / "meta.json").write_bytes(b"")
+        self.assertNotIn("solo-trusted-chat", {row.provider_id for row in cursor_history.local_sessions()})
+        (solo_tx.parents[2] / ".workspace-trusted").write_text(
+            json.dumps({"workspacePath": str(solo_trusted)}), encoding="utf-8",
+        )
+        self.assertIn("solo-trusted-chat", {row.provider_id for row in cursor_history.local_sessions()})
+
+        # 3. Single-chat bucket without sibling or .workspace-trusted recovers via known_cwds.
+        solo_known = self.root / "solo-known"
+        solo_known.mkdir()
+        known_dir, _ = self.fixture("solo-known-chat", cwd=solo_known, metadata={"latestRootBlobId": "44" * 32})
+        (known_dir / "meta.json").write_bytes(b"")
+        self.assertNotIn("solo-known-chat", {row.provider_id for row in cursor_history.local_sessions()})
+        self.assertIn(
+            "solo-known-chat",
+            {row.provider_id for row in cursor_history.local_sessions(known_cwds=[str(solo_known)])},
+        )
+
+    async def test_backend_filter_and_bulk_import_bypass_cross_provider_limit(self):
+        # Older Cursor chat behind newer Codex chats exceeds a 1-row global cap.
+        self.fixture("older-cursor", title="Older Cursor chat", sidecar={"updatedAtMs": 1_700_000_000_000})
+        codex_rows = [
+            {
+                "provider_session_id": f"codex-{i}",
+                "backend": server.BACKEND_CODEX,
+                "label": f"Codex alert {i}",
+                "updated_at": f"2026-11-30T00:0{i}:00Z",
+                "cwd": str(self.cwd),
+            }
+            for i in range(3)
+        ]
+        with patch.object(server, "local_codex_session_candidates", return_value=codex_rows), \
+                patch.object(server, "local_claude_session_candidates", return_value=[]):
+            all_limited = await server.get_local_sessions(limit=1, include_cursor=True)
+            self.assertEqual([row["backend"] for row in all_limited["sessions"]], [server.BACKEND_CODEX])
+
+            cursor_only = await server.get_local_sessions(limit=1, include_cursor=True, backend="cursor")
+            self.assertEqual([row["provider_session_id"] for row in cursor_only["sessions"]], ["native-cursor"])
+
+            cursor_all = await server.get_local_sessions(limit=10, include_cursor=True, backend="cursor")
+            self.assertEqual({row["provider_session_id"] for row in cursor_all["sessions"]}, {"native-cursor", "older-cursor"})
+
+            # Opt-in contract preserved when include_cursor is false.
+            opt_out = await server.get_local_sessions(limit=10, include_cursor=False, backend="cursor")
+            self.assertEqual(opt_out["sessions"], [])
+
+            with self.assertRaises(server.HTTPException) as invalid:
+                await server.get_local_sessions(limit=10, backend="unknown")
+            self.assertEqual(invalid.exception.status_code, 400)
+
+            # Bulk import queries per requested backend so older-cursor imports even if global cap is 2.
+            with patch.object(server, "MAX_LOCAL_SESSION_LIST_ITEMS", 2):
+                result = (await server.bulk_import_sessions_guarded(
+                    server.BulkImportSessionsRequest(items=[{
+                        "provider_session_id": "older-cursor", "backend": "cursor", "cwd": str(self.cwd),
+                    }]),
+                    set(),
+                ))["results"][0]
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["imported"], 2)

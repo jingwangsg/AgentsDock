@@ -6,8 +6,12 @@
   A client that understands Cursor checks `local_session_import_cursor_v1`
   (`version: 1`, `history_mode: initial_text_snapshot`) and requests
   `GET /api/local-sessions?include_cursor=true`. Without opt-in, no Cursor rows
-  are returned. The bulk endpoint accepts `backend: cursor` and reports success
-  only after the text history is durably staged and committed.
+  are returned. When `local_session_import_v1.backend_filter` is `true`, a
+  client may also pass `&backend=<claude|codex|cursor|gemini>` so the bounded
+  500-row cap applies to that backend alone (and bulk import resolves each
+  requested backend independently so older filtered rows stay importable). The
+  bulk endpoint accepts `backend: cursor` and reports success only after the
+  text history is durably staged and committed.
 - Retain the provider session ID and workspace. Continuation uses the existing
   Cursor `--resume` runner, not a fresh session primed with imported text.
 - Prefer native metadata titles, then a human-message preview. `New Agent` is
@@ -19,11 +23,16 @@
   Sanitize the database name before trying the native sidecar fallback.
   Import keeps the chosen label, including native names such as `New chat` or
   `Untitled`; it does not schedule automatic renaming or change Cursor's data.
-  Preview extraction recognizes complete AgentsDock instruction/current-prompt
-  envelopes, length-delimited fork memory and validated authority/tool-binding
-  suffixes. A bare bracket heading or an incomplete/lookalike envelope is not
-  stripped. This display-only cleanup does not rewrite imported history or
-  change history reconciliation keys.
+  Preview extraction and initial snapshot import recognize complete AgentsDock
+  instruction/current-prompt envelopes, length-delimited fork memory and
+  validated authority/tool-binding/interrupted-subagents/final-result-handoff
+  suffixes, unwrap later `[Current user prompt]` turns within proven
+  AgentsDock-managed sessions, and omit AgentsDock internal mailbox wakes,
+  server-injected retries/stream-ceiling continues, Cursor CLI synthetic
+  background-task/sub-agent completion prompts, and mid-turn identical-timestamp
+  `<user_query>` re-emissions. A bare bracket heading or an incomplete/lookalike
+  envelope in an unmanaged native CLI session is not stripped. Projection is
+  read-only and does not rewrite Cursor's on-disk files.
 - Apply current/cross-instance ownership filters before the list limit and
   recheck during import. Do not expose subagents, empty sessions, ambiguous IDs,
   missing workspaces or unreadable/mismatched native stores.
@@ -40,7 +49,15 @@ Verified private-format adapter for Cursor CLI `2026.09.18-9a7762b`:
 
 1. Configuration root: `CURSOR_CONFIG_DIR`, then `XDG_CONFIG_HOME/cursor`, then
    `~/.cursor`. `chats/<md5(cwd)>/<id>/meta.json` schema 1 establishes the exact
-   workspace, conversation presence and subagent status.
+   workspace, conversation presence and subagent status. If `meta.json` exists
+   as a bounded regular file (`<= 64 KiB`) whose JSON was truncated (for example
+   0 bytes after a crash during a non-atomic CLI write), discovery and
+   `session_directory`/`copy_session` recover read-only when an exact `cwd`
+   from an intact same-bucket sibling `meta.json`, `<data-root>/projects/*/.workspace-trusted`,
+   known server/sibling working directories, or `expected_cwd` hashes to the
+   bucket (`md5(cwd) == bucket`), `store.db` confirms `agentId`, non-subagent
+   status and a non-empty root blob, and the plaintext JSONL export is non-empty.
+   Missing, symlinked, oversized, or schema-invalid sidecars are still skipped.
 2. Read-only `store.db`, `meta` key `0`, hex-encoded JSON: verify `agentId`, read
    `name` and reject `subagentInfo`. No blob table, encryption key or private
    conversation content is read/decrypted. Outside import, these functions

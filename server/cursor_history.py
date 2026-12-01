@@ -37,7 +37,7 @@ import sqlite3
 import stat
 import time
 import unicodedata
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 MAX_METADATA_BYTES = 64 * 1024
 MAX_SCAN_ENTRIES = 10_000
@@ -100,21 +100,106 @@ def safe_path(path: Path, root: Path) -> bool:
         return False
 
 
-def read_json(path: Path, root: Path) -> dict | None:
+def _read_sidecar(path: Path, root: Path) -> tuple[str, dict | None]:
     if not safe_path(path, root):
-        return None
+        return "invalid", None
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError:
+        return "invalid", None
+    try:
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                return None
+                return "invalid", None
             raw = stream.read(MAX_METADATA_BYTES + 1)
-        if len(raw) > MAX_METADATA_BYTES:
-            return None
+    except OSError:
+        return "invalid", None
+    if len(raw) > MAX_METADATA_BYTES:
+        return "invalid", None
+    try:
         value = json.loads(raw)
-        return value if isinstance(value, dict) else None
-    except (OSError, ValueError, RecursionError):
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # load-bearing: Cursor CLI overwrites meta.json non-atomically (O_TRUNC), so a crash or
+        # node preemption can leave a 0-byte or half-written regular file while store.db and the
+        # JSONL transcript remain intact. Only bounded regular files are eligible for recovery.
+        return "corrupt", None
+    except (ValueError, RecursionError):
+        return "invalid", None
+    return ("ok", value) if isinstance(value, dict) else ("invalid", None)
+
+
+def read_json(path: Path, root: Path) -> dict | None:
+    status, value = _read_sidecar(path, root)
+    return value if status == "ok" else None
+
+
+def _valid_cwd(cwd: object) -> str | None:
+    if (
+        not isinstance(cwd, str)
+        or not cwd
+        or len(cwd) > 16384
+        or any(ord(char) < 32 or ord(char) == 127 for char in cwd)
+        or not Path(cwd).is_absolute()
+        or os.path.normpath(cwd) != cwd
+    ):
         return None
+    return cwd
+
+
+def _trusted_workspace_buckets(root: Path, known_cwds: Iterable[str] = ()) -> dict[str, str]:
+    """Map md5(cwd) -> verified cwd from caller hints and Cursor's .workspace-trusted files.
+
+    Called lazily only when a bucket actually contains a corrupt/truncated meta.json. Never
+    reverses a project slug; every returned path is cryptographically verified by its MD5 bucket.
+    """
+    buckets: dict[str, str] = {}
+
+    def _register(raw: object) -> None:
+        if not isinstance(raw, str) or not raw:
+            return
+        candidates = [raw]
+        try:
+            real = os.path.realpath(raw)
+            if real != raw:
+                candidates.append(real)
+        except OSError:
+            pass
+        for candidate in candidates:
+            normalized = _valid_cwd(candidate)
+            if normalized is None:
+                continue
+            try:
+                bucket = hashlib.md5(normalized.encode(), usedforsecurity=False).hexdigest()
+                if bucket in buckets:
+                    continue
+                if Path(normalized).is_dir() and config_root(normalized).absolute() == root.absolute():
+                    buckets[bucket] = normalized
+            except (OSError, ValueError):
+                continue
+
+    for cwd in known_cwds:
+        _register(cwd)
+
+    data = data_root(os.getcwd())
+    projects = data / "projects"
+    if safe_path(projects, data):
+        remaining = MAX_SCAN_ENTRIES
+        try:
+            with os.scandir(projects) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        break
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    trusted = read_json(Path(entry.path) / ".workspace-trusted", data)
+                    if trusted is not None:
+                        _register(trusted.get("workspacePath"))
+        except OSError:
+            pass
+    return buckets
 
 
 def store_metadata(database: Path, root: Path) -> dict | None:
@@ -797,21 +882,35 @@ class LocalSession:
     transcript: Path
 
 
-def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None) -> LocalSession | None:
+def read_session(
+    directory: Path,
+    root: Path,
+    *,
+    expected_cwd: str | None = None,
+    fallback_cwd: str | None = None,
+) -> LocalSession | None:
     provider_id = directory.name
     if not IDENTIFIER.fullmatch(provider_id) or not safe_path(directory, root):
         return None
-    sidecar = read_json(directory / "meta.json", root)
-    if not sidecar or type(sidecar.get("schemaVersion")) is not int or sidecar["schemaVersion"] != 1:
-        return None
-    if sidecar.get("hasConversation") is not True or sidecar.get("isSubagent") is True:
-        return None
-    cwd = sidecar.get("cwd")
-    if (not isinstance(cwd, str) or not cwd or len(cwd) > 16384
-            or any(ord(char) < 32 or ord(char) == 127 for char in cwd)
-            or not Path(cwd).is_absolute() or os.path.normpath(cwd) != cwd):
-        return None
-    if expected_cwd is not None and cwd != expected_cwd:
+    sidecar_status, sidecar = _read_sidecar(directory / "meta.json", root)
+    recovered_sidecar = False
+    if sidecar_status == "ok":
+        assert sidecar is not None
+        if type(sidecar.get("schemaVersion")) is not int or sidecar["schemaVersion"] != 1:
+            return None
+        if sidecar.get("hasConversation") is not True or sidecar.get("isSubagent") is True:
+            return None
+        cwd = _valid_cwd(sidecar.get("cwd"))
+        if cwd is None:
+            return None
+        if expected_cwd is not None and cwd != expected_cwd:
+            return None
+    elif sidecar_status == "corrupt":
+        cwd = _valid_cwd(expected_cwd if expected_cwd is not None else fallback_cwd)
+        if cwd is None:
+            return None
+        recovered_sidecar = True
+    else:
         return None
     try:
         bucket = hashlib.md5(cwd.encode(), usedforsecurity=False).hexdigest()
@@ -826,6 +925,8 @@ def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None
         return None
     metadata = store_metadata(directory / "store.db", root)
     if not metadata or metadata["id"] != provider_id or metadata["is_subagent"]:
+        return None
+    if recovered_sidecar and metadata.get("has_root_blob") is False:
         return None
     # Native configuration and transcript data have independent roots.
     data = data_root(cwd)
@@ -842,9 +943,11 @@ def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None
             return None
     except OSError:
         return None
-    updated = sidecar.get("updatedAtMs")
+    if recovered_sidecar and info.st_size <= 0:
+        return None
+    updated = sidecar.get("updatedAtMs") if sidecar is not None else None
     timestamp = updated / 1000 if type(updated) is int and 0 < updated < 253402300800000 else info.st_mtime
-    title = native_title(metadata["title"]) or native_title(sidecar.get("title"))
+    title = native_title(metadata["title"]) or (native_title(sidecar.get("title")) if sidecar is not None else None)
     return LocalSession(provider_id, cwd, title, timestamp, transcript)
 
 
@@ -852,10 +955,39 @@ def session_directory(provider_id: str, cwd: str) -> tuple[Path, dict]:
     """A session's directory and its sidecar, which a copy of the session needs too."""
     root = config_root(cwd)
     source = next((root / "chats").glob(f"*/{provider_id}"), None) if IDENTIFIER.fullmatch(provider_id) else None
-    sidecar = read_json(source / "meta.json", root) if source is not None else None
-    if not sidecar or not isinstance(sidecar.get("cwd"), str) or not safe_path(source / "store.db", root):
+    if source is None or not safe_path(source / "store.db", root):
         raise FileNotFoundError("Cursor session store")
-    return source, sidecar
+    sidecar_status, sidecar = _read_sidecar(source / "meta.json", root)
+    if sidecar_status == "ok" and sidecar is not None and isinstance(sidecar.get("cwd"), str):
+        return source, sidecar
+    if sidecar_status == "corrupt":
+        metadata = store_metadata(source / "store.db", root)
+        if metadata and metadata["id"] == provider_id and not metadata["is_subagent"] and metadata.get("has_root_blob") is not False:
+            candidates = [cwd]
+            try:
+                real = os.path.realpath(cwd)
+                if real != cwd:
+                    candidates.append(real)
+            except OSError:
+                pass
+            for candidate in candidates:
+                normalized = _valid_cwd(candidate)
+                if normalized is None:
+                    continue
+                try:
+                    bucket = hashlib.md5(normalized.encode(), usedforsecurity=False).hexdigest()
+                    if bucket == source.parent.name and Path(normalized).is_dir():
+                        synthesized: dict[str, Any] = {
+                            "schemaVersion": 1,
+                            "hasConversation": True,
+                            "cwd": normalized,
+                        }
+                        if metadata.get("created_at_ms"):
+                            synthesized["createdAtMs"] = metadata["created_at_ms"]
+                        return source, synthesized
+                except (OSError, ValueError):
+                    continue
+    raise FileNotFoundError("Cursor session store")
 
 
 def session_paths(directory: Path, sidecar: dict, cwd: str) -> list[Path]:
@@ -921,7 +1053,10 @@ def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | N
                 metadata["latestRootBlobId"] = root_blob_id
             with target:
                 target.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(metadata).encode().hex(),))
-        shutil.copyfile(source / "meta.json", copy / "meta.json")
+        if _read_sidecar(source / "meta.json", config_root(cwd))[0] == "ok":
+            shutil.copyfile(source / "meta.json", copy / "meta.json")
+        else:
+            (copy / "meta.json").write_text(json.dumps(sidecar, separators=(",", ":")), encoding="utf-8")
     except BaseException:
         shutil.rmtree(copy, ignore_errors=True)
         raise
@@ -1283,12 +1418,13 @@ def find_session(provider_id: str, cwd: str) -> LocalSession | None:
     return read_session(root / "chats" / bucket / provider_id, root, expected_cwd=cwd)
 
 
-def local_sessions() -> Iterator[LocalSession]:
+def local_sessions(*, known_cwds: Iterable[str] = ()) -> Iterator[LocalSession]:
     root = config_root()
     chats = root / "chats"
     if not safe_path(chats, root):
         return
     remaining = MAX_SCAN_ENTRIES
+    trusted_buckets: dict[str, str] | None = None
     try:
         with os.scandir(chats) as buckets:
             for bucket in buckets:
@@ -1297,6 +1433,8 @@ def local_sessions() -> Iterator[LocalSession]:
                     return
                 if not re.fullmatch(r"[0-9a-f]{32}", bucket.name) or not bucket.is_dir(follow_symlinks=False):
                     continue
+                bucket_cwd: str | None = None
+                corrupt_dirs: list[Path] = []
                 try:
                     with os.scandir(bucket.path) as directories:
                         for entry in directories:
@@ -1305,10 +1443,35 @@ def local_sessions() -> Iterator[LocalSession]:
                                 return
                             if not entry.is_dir(follow_symlinks=False):
                                 continue
-                            session = read_session(Path(entry.path), root)
+                            directory = Path(entry.path)
+                            session = read_session(directory, root)
                             if session is not None:
+                                if bucket_cwd is None:
+                                    bucket_cwd = session.cwd
                                 yield session
+                                continue
+                            status, sidecar = _read_sidecar(directory / "meta.json", root)
+                            if status == "ok" and bucket_cwd is None and sidecar is not None:
+                                candidate_cwd = _valid_cwd(sidecar.get("cwd"))
+                                if candidate_cwd is not None:
+                                    try:
+                                        if hashlib.md5(candidate_cwd.encode(), usedforsecurity=False).hexdigest() == bucket.name:
+                                            bucket_cwd = candidate_cwd
+                                    except ValueError:
+                                        pass
+                            elif status == "corrupt":
+                                corrupt_dirs.append(directory)
                 except OSError:
                     continue
+                if corrupt_dirs:
+                    if bucket_cwd is None:
+                        if trusted_buckets is None:
+                            trusted_buckets = _trusted_workspace_buckets(root, known_cwds)
+                        bucket_cwd = trusted_buckets.get(bucket.name)
+                    if bucket_cwd is not None:
+                        for directory in corrupt_dirs:
+                            session = read_session(directory, root, fallback_cwd=bucket_cwd)
+                            if session is not None:
+                                yield session
     except OSError:
         return

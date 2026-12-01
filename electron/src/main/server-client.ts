@@ -21,10 +21,12 @@ import {
   LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT,
   parseBulkImportSessionItems,
   parseBulkImportSessionResultsResponse,
+  parseLocalSessionBackendFilter,
   parseLocalSessionCandidatesResponse
 } from '../shared/local-session-import'
 import type {
   AgentFile,
+  Backend,
   AgentCrossChatRoute,
   AgentCrossChatRoutesSnapshot,
   AgentTeamMailRoutesSnapshot,
@@ -1133,12 +1135,18 @@ export class AgentServerClient {
     return response.session
   }
 
-  async listLocalSessions(limit = LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT, includeCursor = false, includeGemini = false): Promise<LocalSessionCandidate[]> {
+  async listLocalSessions(
+    limit = LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT,
+    includeCursor = false,
+    includeGemini = false,
+    backend?: Backend
+  ): Promise<LocalSessionCandidate[]> {
     if (!Number.isInteger(limit) || limit < 1 || limit > LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT) {
       throw new Error('Import Chat local session limit is invalid.')
     }
+    const requestedBackend = parseLocalSessionBackendFilter(backend)
     const response = await this.get<unknown>(
-      `/api/local-sessions?limit=${limit}${includeCursor ? '&include_cursor=true' : ''}${includeGemini ? '&include_gemini=true' : ''}`,
+      `/api/local-sessions?limit=${limit}${includeCursor ? '&include_cursor=true' : ''}${includeGemini ? '&include_gemini=true' : ''}${requestedBackend ? `&backend=${encodeURIComponent(requestedBackend)}` : ''}`,
       this.configuration,
       DEFAULT_REQUEST_TIMEOUT_MS,
       LOCAL_SESSION_LIST_RESPONSE_MAX_BYTES

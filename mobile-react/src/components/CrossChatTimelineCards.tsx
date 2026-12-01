@@ -296,8 +296,13 @@ function CrossChatMessageCardScoped({
     }
   }
   const status = latestExchangeString(lifecycle, value => value.handoff_status)
+  const mailbox = lifecycle.some(value => value.delivery_mode === 'mailbox')
+  const inboxState = event.inbox_state ?? null
   const failed = status === 'failed' || event.type === 'chat_conversation_message_failed'
-  const cancelled = status === 'cancelled' || event.type === 'chat_conversation_message_cancelled'
+  const cancelled = status === 'cancelled' || inboxState === 'cancelled' || event.type === 'chat_conversation_message_cancelled'
+  const mailboxStatusLabel = mailbox && !failed && !cancelled
+    ? inboxState === 'read' ? 'Read' : inboxState === 'deleted' ? 'Deleted' : 'Unread'
+    : ''
   const text = expanded ? body ?? preview : longBody ? crossChatCollapsedText(preview) : preview
   const title = incoming ? counterpartTitle : `Sent to ${counterpartTitle}`
   const toggleLabel = loading ? 'Loading full message…' : expanded ? 'Show less' : 'View message'
@@ -330,6 +335,7 @@ function CrossChatMessageCardScoped({
       ><Text style={[styles.conversationBodyToggleText, { color: colors.muted }]}>{toggleLabel}</Text></Pressable> : null}
       {failed ? <InlineError message={latestExchangeString(lifecycle, value => value.message) || "Couldn't complete"} /> : null}
       {cancelled ? <Text style={[styles.note, { color: colors.muted }]}>Cancelled</Text> : null}
+      {mailboxStatusLabel ? <Text style={[styles.note, { color: colors.muted }]}>{mailboxStatusLabel}</Text> : null}
       {loadError ? <InlineError prefix="Could not load full message" message={loadError} /> : null}
     </View>
   </View>

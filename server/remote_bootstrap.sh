@@ -37,6 +37,94 @@ for check_dir in "$HOME_DIR" "$HOME_DIR/.config"; do
     log "Warning: $check_dir is group/other-writable; chat import on this host will refuse to run until you chmod g-w,o-w it."
   fi
 done
+# A copied ~/.claude/settings.json or ~/.cursor/hooks.json whose PreToolUse hook points
+# to a missing script (e.g. a partial HOME migration off a full shared mount) causes python3
+# to exit 2, which both Claude Code and Cursor CLI interpret as a hard tool block.
+if [ -f "$HOME_DIR/.claude/settings.json" ] || [ -f "$HOME_DIR/.cursor/hooks.json" ]; then
+  python3 - "$HOME_DIR" <<'PY' || true
+import json, os, re, shlex, sys
+
+home_dir = sys.argv[1].rstrip("/")
+claude_dir = os.path.join(home_dir, ".claude")
+HOME_REF = re.compile(r'(?:~|\$\{?HOME\}?|\$\{CLAUDE_CONFIG_DIR:-(?:\$HOME|~)/\.claude\})/[A-Za-z0-9._/@+-]+')
+INTERPRETERS = {"python", "python3", "bash", "sh", "zsh", "node", "ruby", "perl"}
+INLINE_FLAGS = {"-c", "-e", "-m"}
+
+def expand_ref(token):
+    token = re.sub(r'\$\{CLAUDE_CONFIG_DIR:-(?:\$HOME|~)/\.claude\}', lambda _: claude_dir, token)
+    token = token.replace("${HOME}", home_dir).replace("$HOME", home_dir)
+    if token.startswith("~/"):
+        token = home_dir + token[1:]
+    return token
+
+def missing_scripts(cmd):
+    candidates = []
+    for match in HOME_REF.finditer(cmd):
+        if re.search(r'>\s*["\']?$', cmd[:match.start()]):
+            continue
+        candidates.append(expand_ref(match.group(0)))
+    if not any(op in cmd for op in (";", "&&", "||", "|", "\n")):
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = []
+        if tokens:
+            idx = 1 if os.path.basename(tokens[0]) == "env" else 0
+            while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("/"):
+                idx += 1
+            if idx < len(tokens):
+                head = tokens[idx]
+                if head.startswith("/"):
+                    candidates.append(head)
+                if os.path.basename(head) in INTERPRETERS:
+                    for arg in tokens[idx + 1:]:
+                        if arg in INLINE_FLAGS:
+                            break
+                        if arg.startswith("-"):
+                            continue
+                        if arg.startswith(("/", "~/", "$HOME/", "${HOME}/")):
+                            candidates.append(expand_ref(arg))
+                        break
+    return [path for path in dict.fromkeys(candidates) if not os.path.isfile(path)]
+
+def hook_commands(cfg_path):
+    try:
+        with open(cfg_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        return []
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return []
+    cmds = []
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("command"), str):
+                cmds.append(item["command"])
+            nested = item.get("hooks")
+            if isinstance(nested, list):
+                for sub in nested:
+                    if isinstance(sub, dict) and sub.get("type", "command") == "command" and isinstance(sub.get("command"), str):
+                        cmds.append(sub["command"])
+    return cmds
+
+seen = set()
+for cfg in (os.path.join(home_dir, ".claude", "settings.json"), os.path.join(home_dir, ".cursor", "hooks.json")):
+    if not os.path.isfile(cfg):
+        continue
+    for cmd in hook_commands(cfg):
+        for target in missing_scripts(cmd):
+            key = (cfg, target)
+            if key in seen:
+                continue
+            seen.add(key)
+            print(f"[AgentsDock setup] Warning: {cfg} references missing hook script {target}; missing PreToolUse hooks can block Claude/Cursor tool calls (exit 2).", flush=True)
+PY
+fi
 cd "$INSTALL_DIR"
 
 DRAIN_SOURCE=

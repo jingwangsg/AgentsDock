@@ -11,7 +11,7 @@ import type { AgentFile, AppUpdateStatus, AppUpdateTrack, Backend, BulkImportSes
 import { isHiddenRunChat } from '@shared/chat-visibility'
 import { folderOwnName, folderParent, folderPath, folderPathIn, folderSegments, folderTree } from '@shared/folders'
 import { fuzzyScore } from '@shared/fuzzy'
-import { LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT, snapshotImportSupported, localSessionImportCapability, localSessionImportKey, localSessionImportListLimit, localSessionImportSupported } from '@shared/local-session-import'
+import { LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT, snapshotImportSupported, localSessionImportBackendFilterSupported, localSessionImportCapability, localSessionImportKey, localSessionImportListLimit, localSessionImportSupported } from '@shared/local-session-import'
 import { DEFAULT_SERVER_URL } from '@shared/server-url'
 import { opencodeBackendAvailable, opencodeBackendUnavailableReason, chatBackendSelection, codexCustomProviderAvailable, cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackendChoices, selectableChatBackends, type ChatBackendChoice } from '@shared/runtime-catalog'
 import { trackEvent } from '../lib/analytics'
@@ -3547,6 +3547,7 @@ export function ImportChatsDialog() {
   const [results, setResults] = useState<BulkImportSessionResult[]>([])
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [query, setQuery] = useState('')
+  const [filterBackend, setFilterBackend] = useState<'all' | Backend>('all')
   const searchRef = useRef<HTMLInputElement>(null)
   const [resumeId, setResumeId] = useState('')
   const [resumeBackend, setResumeBackend] = useState<Backend>('codex')
@@ -3577,6 +3578,7 @@ export function ImportChatsDialog() {
     setLoading(false)
     setCollapsed(new Set())
     setQuery('')
+    setFilterBackend('all')
     setResumeId('')
     setResumeNeedsDetails(false)
     setResumeNeedsChoice(false)
@@ -3660,15 +3662,57 @@ export function ImportChatsDialog() {
     return matches
   }, [candidates, ownerRows, resumeId, sessions])
 
+  const includeCursor = snapshotImportSupported(health, 'cursor')
+  const includeGemini = snapshotImportSupported(health, 'gemini')
+  const backendFilterSupported = localSessionImportBackendFilterSupported(health)
+  const filterBackends = useMemo<Backend[]>(() => [
+    'claude',
+    'codex',
+    ...(includeCursor ? (['cursor'] as const) : []),
+    ...(includeGemini ? (['gemini'] as const) : [])
+  ], [includeCursor, includeGemini])
+
+  const selectFilterBackend = (next: 'all' | Backend) => {
+    if (next === filterBackend || activeOperationEpoch.current !== null) return
+    setFilterBackend(next)
+    setSelected(new Set())
+    setResults([])
+    if (!backendFilterSupported || !supported) return
+    const epoch = ++requestEpoch.current
+    const origin = dialogScope
+    setLoading(true)
+    setLoadError(null)
+    setCandidates([])
+    const request = next === 'all'
+      ? window.agentsDock.sessions.listLocal()
+      : window.agentsDock.sessions.listLocal(next)
+    request
+      .then(list => {
+        if (currentImportDialogRequest(origin, epoch, requestEpoch.current)) setCandidates(list)
+      })
+      .catch((error: unknown) => {
+        if (currentImportDialogRequest(origin, epoch, requestEpoch.current)) setLoadError(message(error))
+      })
+      .finally(() => {
+        if (currentImportDialogRequest(origin, epoch, requestEpoch.current)) setLoading(false)
+      })
+  }
+
+  const filteredCandidates = useMemo(() => (
+    filterBackend === 'all'
+      ? candidates
+      : candidates.filter(candidate => candidate.backend === filterBackend)
+  ), [candidates, filterBackend])
+
   const searching = query.trim().length > 0
   // One haystack per row (label, folder, provider) so a query such as
   // "codex parser" can span fields; the "\n" separators never match because
   // fuzzyScore drops whitespace from the query. Sorting is stable, so equal
   // scores keep the server's updated_at order.
   const { visible, highlights } = useMemo(() => {
-    if (!searching) return { visible: candidates, highlights: new Map<string, Set<number>>() }
+    if (!searching) return { visible: filteredCandidates, highlights: new Map<string, Set<number>>() }
     const matches: { candidate: LocalSessionCandidate; score: number; hits: Set<number> }[] = []
-    for (const candidate of candidates) {
+    for (const candidate of filteredCandidates) {
       const match = fuzzyScore(query, `${candidate.label}\n${candidate.cwd ?? ''}\n${backendLabel(candidate.backend)}`)
       if (!match) continue
       const labelLength = Array.from(candidate.label).length
@@ -3679,7 +3723,7 @@ export function ImportChatsDialog() {
       visible: matches.map(match => match.candidate),
       highlights: new Map(matches.map(match => [localSessionImportKey(match.candidate.backend, match.candidate.provider_session_id), match.hits]))
     }
-  }, [candidates, query, searching])
+  }, [filteredCandidates, query, searching])
   // The server caps the scan at min(max_list_items, client hard limit); a
   // list that fills the cap may be missing older chats, so say so next to
   // the search box.
@@ -3712,9 +3756,9 @@ export function ImportChatsDialog() {
   // must show its matches, so folders open while a query is active and go
   // back to the collapsed default once it is cleared.
   useEffect(() => {
-    if (!candidates.some(candidate => candidate.cwd)) return
-    setCollapsed(searching ? new Set() : new Set(candidates.map(candidate => candidate.cwd ?? '__none__')))
-  }, [candidates, searching])
+    if (!filteredCandidates.some(candidate => candidate.cwd)) return
+    setCollapsed(searching || filterBackend !== 'all' ? new Set() : new Set(filteredCandidates.map(candidate => candidate.cwd ?? '__none__')))
+  }, [filterBackend, filteredCandidates, searching])
 
   const submit = async () => {
     if (activeOperationEpoch.current !== null) return
@@ -3738,7 +3782,9 @@ export function ImportChatsDialog() {
       } else {
         const importedKeys = new Set(outcome.filter(result => result.ok).map(result => localSessionImportKey(result.backend, result.provider_session_id)))
         try {
-          const refreshed = await window.agentsDock.sessions.listLocal()
+          const refreshed = filterBackend !== 'all' && backendFilterSupported
+            ? await window.agentsDock.sessions.listLocal(filterBackend)
+            : await window.agentsDock.sessions.listLocal()
           if (!currentImportDialogRequest(origin, epoch, requestEpoch.current)) return
           const remaining = refreshed.filter(candidate => !importedKeys.has(localSessionImportKey(candidate.backend, candidate.provider_session_id)))
           const retryableKeys = new Set(remaining.map(candidate => localSessionImportKey(candidate.backend, candidate.provider_session_id)))
@@ -3928,11 +3974,20 @@ export function ImportChatsDialog() {
         <Search size={14} aria-hidden="true" />
         <input ref={searchRef} type="search" value={query} onChange={event => setQuery(event.target.value)} aria-label={t('ui.Dialogs.ImportChatsDialog.search_local_chats')} placeholder={t('ui.Dialogs.ImportChatsDialog.search_local_chats')} maxLength={256} />
       </div>}
+      {supported && <div className="import-chats-filters" role="group" aria-label={t('ui.Dialogs.ImportChatsDialog.filter_by_agent')}>
+        <button type="button" className={`import-chats-filter${filterBackend === 'all' ? ' active' : ''}`} aria-pressed={filterBackend === 'all'} disabled={operationBusy} onClick={() => selectFilterBackend('all')}>
+          {t('ui.Dialogs.ImportChatsDialog.filter_all')}
+        </button>
+        {filterBackends.map(backend => <button key={backend} type="button" className={`import-chats-filter${filterBackend === backend ? ' active' : ''}`} aria-pressed={filterBackend === backend} disabled={operationBusy} onClick={() => selectFilterBackend(backend)}>
+          <BackendMark backend={backend} size={13} />
+          <span>{backendLabel(backend)}</span>
+        </button>)}
+      </div>}
       {loading && <p className="import-chats-status"><LoaderCircle className="spin" size={14} />{" "}{t("ui.Dialogs.ImportChatsDialog.scanning_local_chat_history_9b94771")}</p>}
       {!loading && loadError && <p className="import-chats-status" role="alert">{loadError}</p>}
-      {!loading && !loadError && candidates.length === 0 && <p className="import-chats-status">{t("ui.Dialogs.ImportChatsDialog.no_un_imported_local_chats_found_93e16e7")}</p>}
+      {!loading && !loadError && filteredCandidates.length === 0 && <p className="import-chats-status">{t("ui.Dialogs.ImportChatsDialog.no_un_imported_local_chats_found_93e16e7")}</p>}
       {!loading && !loadError && candidates.length >= listLimit && <p className="import-chats-status">{t('ui.Dialogs.ImportChatsDialog.list_truncated', { count: candidates.length })}</p>}
-      {!loading && !loadError && candidates.length > 0 && visible.length === 0 && <p className="import-chats-status">{t('ui.Dialogs.ImportChatsDialog.no_matching_local_chats')}</p>}
+      {!loading && !loadError && filteredCandidates.length > 0 && visible.length === 0 && <p className="import-chats-status">{t('ui.Dialogs.ImportChatsDialog.no_matching_local_chats')}</p>}
       {!loading && !loadError && visible.length > 0 && <>
         <div className="import-chats-toolbar">
           <span>{showGroupHeaders

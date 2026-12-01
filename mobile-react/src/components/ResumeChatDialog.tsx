@@ -6,7 +6,7 @@ import type { AgentServerClient } from '../api/AgentServerClient'
 import { dismissAppKeyboard } from '../lib/app-keyboard'
 import { backendLabel, errorMessage, formatChatDateTime } from '../lib/format'
 import { fuzzyScore } from '../lib/fuzzy'
-import { snapshotImportSupported, localSessionImportBatchLimit, localSessionImportCapability, localSessionImportKey, localSessionImportListLimit } from '../lib/local-session-import'
+import { snapshotImportSupported, localSessionImportBackendFilterSupported, localSessionImportBatchLimit, localSessionImportCapability, localSessionImportKey, localSessionImportListLimit } from '../lib/local-session-import'
 import { runtimeSelectionError, selectableChatBackends } from '../lib/runtime-catalog'
 import { isWelcomeSession } from '../lib/welcome-session'
 import { capturedConnectionIsCurrent, client, useAppStore } from '../store/useAppStore'
@@ -67,6 +67,13 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
   const listLimit = capability ? localSessionImportListLimit(capability) : null
   const includeCursor = snapshotImportSupported(health, 'cursor')
   const includeGemini = snapshotImportSupported(health, 'gemini')
+  const backendFilterSupported = localSessionImportBackendFilterSupported(health)
+  const filterBackends = useMemo<Backend[]>(() => [
+    'claude',
+    'codex',
+    ...(includeCursor ? (['cursor'] as const) : []),
+    ...(includeGemini ? (['gemini'] as const) : []),
+  ], [includeCursor, includeGemini])
   const geminiResume = health?.capabilities?.gemini_backend?.native_resume === true
   const backends = selectableChatBackends(health).filter(backend => backend !== 'gemini' || geminiResume)
   // Every open, close and operation takes a new epoch; a response applies only while its epoch and connection are current.
@@ -81,6 +88,7 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
   const [results, setResults] = useState<BulkImportSessionResult[]>([])
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [query, setQuery] = useState('')
+  const [filterBackend, setFilterBackend] = useState<'all' | Backend>('all')
   const [resumeId, setResumeId] = useState('')
   const [resumeBackend, setResumeBackend] = useState<Backend>('codex')
   const [resumeCwd, setResumeCwd] = useState('')
@@ -105,6 +113,7 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
     setResults([])
     setCollapsed(new Set())
     setQuery('')
+    setFilterBackend('all')
     setResumeId('')
     setResumeNeeds(null)
     setOwners([])
@@ -144,14 +153,39 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
     return matches
   }, [candidates, owners, resumeId, sessions])
 
+  const selectFilterBackend = (next: 'all' | Backend) => {
+    if (next === filterBackend || activeOperationEpoch.current !== null) return
+    setFilterBackend(next)
+    setSelected(new Set())
+    setResults([])
+    if (!backendFilterSupported || listLimit == null || !connectionReady) return
+    const epoch = ++requestEpoch.current
+    setLoading(true)
+    setLoadError(null)
+    setCandidates([])
+    const request = next === 'all'
+      ? connection.listLocalSessions(listLimit, includeCursor, includeGemini)
+      : connection.listLocalSessions(listLimit, includeCursor, includeGemini, next)
+    request
+      .then(list => { if (isCurrent(epoch)) setCandidates(list) })
+      .catch((error: unknown) => { if (isCurrent(epoch)) setLoadError(errorMessage(error)) })
+      .finally(() => { if (isCurrent(epoch)) setLoading(false) })
+  }
+
+  const filteredCandidates = useMemo(() => (
+    filterBackend === 'all'
+      ? candidates
+      : candidates.filter(candidate => candidate.backend === filterBackend)
+  ), [candidates, filterBackend])
+
   const searching = query.trim().length > 0
   // One haystack per row (label, folder, provider) so a query can span fields;
   // the "\n" separators never match because fuzzyScore drops whitespace from
   // the query. Sorting is stable, so equal scores keep the server's order.
   const { visibleCandidates, highlights } = useMemo(() => {
-    if (!searching) return { visibleCandidates: candidates, highlights: new Map<string, Set<number>>() }
+    if (!searching) return { visibleCandidates: filteredCandidates, highlights: new Map<string, Set<number>>() }
     const matches: { candidate: LocalSessionCandidate; score: number; hits: Set<number> }[] = []
-    for (const candidate of candidates) {
+    for (const candidate of filteredCandidates) {
       const match = fuzzyScore(query, `${candidate.label}\n${candidate.cwd ?? ''}\n${backendLabel(candidate.backend)}`)
       if (!match) continue
       const labelLength = Array.from(candidate.label).length
@@ -162,7 +196,7 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
       visibleCandidates: matches.map(match => match.candidate),
       highlights: new Map(matches.map(match => [localSessionImportKey(match.candidate.backend, match.candidate.provider_session_id), match.hits])),
     }
-  }, [candidates, query, searching])
+  }, [filteredCandidates, query, searching])
 
   // CLI transcripts have no AgentsDock folder; group them by the working
   // directory they ran in, keeping the newest project first.
@@ -182,9 +216,9 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
   // Folders start collapsed so the folder structure is what users see first;
   // a search opens them to show its matches.
   useEffect(() => {
-    if (!candidates.some(candidate => candidate.cwd)) return
-    setCollapsed(searching ? new Set() : new Set(candidates.map(candidate => candidate.cwd ?? '__none__')))
-  }, [candidates, searching])
+    if (!filteredCandidates.some(candidate => candidate.cwd)) return
+    setCollapsed(searching || filterBackend !== 'all' ? new Set() : new Set(filteredCandidates.map(candidate => candidate.cwd ?? '__none__')))
+  }, [filterBackend, filteredCandidates, searching])
 
   const close = () => {
     onClose()
@@ -250,7 +284,9 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
       setSelected(new Set())
       const importedKeys = new Set(outcome.filter(result => result.ok).map(result => localSessionImportKey(result.backend, result.provider_session_id)))
       try {
-        const refreshed = await connection.listLocalSessions(listLimit, includeCursor, includeGemini)
+        const refreshed = filterBackend !== 'all' && backendFilterSupported
+          ? await connection.listLocalSessions(listLimit, includeCursor, includeGemini, filterBackend)
+          : await connection.listLocalSessions(listLimit, includeCursor, includeGemini)
         if (isCurrent(epoch)) setCandidates(refreshed)
       } catch {
         if (isCurrent(epoch)) setCandidates(previous => previous.filter(candidate => !importedKeys.has(localSessionImportKey(candidate.backend, candidate.provider_session_id))))
@@ -465,11 +501,32 @@ function ScopedResumeChatDialog({ visible, onClose, onOpened, connection, active
             <Search size={14} color={colors.muted} />
             <TextInput testID="resume-chat-search" accessibilityLabel="Search server history" value={query} onChangeText={setQuery} placeholder="Search server history" placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} maxLength={256} style={[styles.searchInput, { color: colors.text }]} />
           </View> : null}
+          {listLimit != null ? <View style={styles.filters} accessibilityLabel="Filter by agent">
+            <Pressable
+              testID="resume-chat-filter-all"
+              accessibilityRole="button"
+              accessibilityLabel="All"
+              accessibilityState={{ selected: filterBackend === 'all', disabled: busy }}
+              disabled={busy}
+              onPress={() => selectFilterBackend('all')}
+              style={({ pressed }) => [styles.filterChip, { borderColor: filterBackend === 'all' ? colors.blue : colors.border, backgroundColor: filterBackend === 'all' ? colors.blue : colors.raised, opacity: busy ? 0.35 : pressed ? 0.65 : 1 }]}
+            ><Text style={[styles.filterChipText, { color: filterBackend === 'all' ? colors.textOnAccent : colors.text }]}>All</Text></Pressable>
+            {filterBackends.map(backend => <Pressable
+              key={backend}
+              testID={`resume-chat-filter-${backend}`}
+              accessibilityRole="button"
+              accessibilityLabel={backendLabel(backend)}
+              accessibilityState={{ selected: filterBackend === backend, disabled: busy }}
+              disabled={busy}
+              onPress={() => selectFilterBackend(backend)}
+              style={({ pressed }) => [styles.filterChip, { borderColor: filterBackend === backend ? colors.blue : colors.border, backgroundColor: filterBackend === backend ? colors.blue : colors.raised, opacity: busy ? 0.35 : pressed ? 0.65 : 1 }]}
+            ><BackendMark backend={backend} size={13} /><Text style={[styles.filterChipText, { color: filterBackend === backend ? colors.textOnAccent : colors.text }]}>{backendLabel(backend)}</Text></Pressable>)}
+          </View> : null}
           {loading ? <View style={styles.statusRow}><ActivityIndicator size="small" color={colors.blue} /><Text style={[styles.status, { color: colors.muted }]}>Scanning chat history…</Text></View> : null}
           {!loading && loadError ? <Text accessibilityRole="alert" style={[styles.status, { color: colors.muted }]}>{loadError}</Text> : null}
-          {!loading && !loadError && candidates.length === 0 ? <Text style={[styles.status, { color: colors.muted }]}>No un-imported chats found.</Text> : null}
+          {!loading && !loadError && filteredCandidates.length === 0 ? <Text style={[styles.status, { color: colors.muted }]}>No un-imported chats found.</Text> : null}
           {!loading && !loadError && listLimit != null && candidates.length >= listLimit ? <Text style={[styles.status, { color: colors.muted }]}>Showing the {candidates.length} most recent chats; search covers only these.</Text> : null}
-          {!loading && !loadError && candidates.length > 0 && visibleCandidates.length === 0 ? <Text style={[styles.status, { color: colors.muted }]}>No chats match your search.</Text> : null}
+          {!loading && !loadError && filteredCandidates.length > 0 && visibleCandidates.length === 0 ? <Text style={[styles.status, { color: colors.muted }]}>No chats match your search.</Text> : null}
           {!loading && !loadError && visibleCandidates.length > 0 ? <>
             <View style={styles.toolbar}>
               <Text style={[styles.small, styles.toolbarCount, { color: colors.muted }]}>{showGroupHeaders
@@ -591,6 +648,9 @@ const styles = StyleSheet.create({
   segmentText: { fontSize: 12, fontWeight: '700' },
   searchBox: { minHeight: 44, borderWidth: StyleSheet.hairlineWidth, borderRadius: 7, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 8 },
   searchInput: { flex: 1, minHeight: 44, fontSize: 13 },
+  filters: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  filterChip: { minHeight: 34, borderWidth: StyleSheet.hairlineWidth, borderRadius: 999, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 5 },
+  filterChipText: { fontSize: 12, fontWeight: '700' },
   statusRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   status: { fontSize: 12, lineHeight: 17 },
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 4 },

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import type { Health } from '../types'
 import {
   snapshotImportSupported,
+  localSessionImportBackendFilterSupported,
   localSessionImportBatchLimit,
   localSessionImportCapability,
   localSessionImportListLimit,
@@ -21,6 +22,8 @@ assert.notEqual(localSessionImportCapability(supported({ capabilities: { local_s
 const oversized = localSessionImportCapability(supported({ capabilities: { local_session_import_v1: { ...capability, max_batch_items: 1_000, max_list_items: 10_000 } } }))!
 assert.equal(localSessionImportBatchLimit(oversized), 25)
 assert.equal(localSessionImportListLimit(oversized), 500)
+assert.equal(localSessionImportBackendFilterSupported(supported()), false)
+assert.equal(localSessionImportBackendFilterSupported(supported({ capabilities: { local_session_import_v1: { ...capability, backend_filter: true } } })), true)
 
 // Cursor needs its own public-snapshot capability on top of the base import.
 for (const backend of ['gemini', 'cursor'] as const) {

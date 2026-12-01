@@ -1,6 +1,6 @@
 """Carrying a chat's state from a sibling install; synthetic installs under one temp home."""
 import asyncio
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
@@ -425,6 +425,38 @@ class ResumeKeepsModelTests(Installs, unittest.IsolatedAsyncioTestCase):
         chosen = await agent_server.create_session(agent_server.CreateSessionRequest(
             backend="claude", provider_session_id="claude-conversation", cwd=str(self.cwd), model="sonnet"))
         self.assertEqual(await self.model_and_effort(chosen["session"]["id"]), ("sonnet", None))
+
+    def test_sibling_side_chat_copies_and_cwds_are_read_without_modifying_sibling(self):
+        database = self.old / "side_chats.sqlite3"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS provider_copies (backend TEXT, copy TEXT, cwd TEXT NOT NULL, PRIMARY KEY(backend, copy))")
+            connection.execute("CREATE TABLE IF NOT EXISTS provider_threads (thread TEXT PRIMARY KEY)")
+            connection.execute("INSERT INTO provider_copies VALUES (?, ?, ?)", ("cursor", "stale-cursor-copy", str(self.cwd)))
+            connection.execute("INSERT INTO provider_threads VALUES (?)", ("stale-codex-fork",))
+            connection.commit()
+        (self.old / "sessions.json").write_text(json.dumps({
+            OLD_ID: {"backend": "cursor", "cursor_session_id": "main-cursor", "cwd": str(self.cwd)},
+        }))
+        before = database.read_bytes()
+
+        self.assertEqual(
+            moved_chat_state.sibling_side_chat_provider_keys(self.new),
+            {("cursor", "stale-cursor-copy"), ("codex", "stale-codex-fork")},
+        )
+        self.assertEqual(moved_chat_state.sibling_cwds(self.new), {str(self.cwd)})
+        self.assertEqual(database.read_bytes(), before)
+
+        with patch.object(
+            agent_server,
+            "local_cursor_session_candidates",
+            side_effect=lambda known_ids, **kwargs: [
+                {"provider_session_id": cid, "backend": "cursor", "label": cid, "updated_at": "2026-12-01T00:00:00Z", "cwd": str(self.cwd)}
+                for cid in ("main-cursor", "stale-cursor-copy")
+                if cid not in known_ids
+            ],
+        ):
+            candidates = agent_server.local_session_candidates(50, set(), include_cursor=True, backend="cursor")
+        self.assertEqual([row["provider_session_id"] for row in candidates], ["main-cursor"])
 
 
 if __name__ == "__main__":

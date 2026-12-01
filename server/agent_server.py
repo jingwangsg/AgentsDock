@@ -1156,14 +1156,14 @@ CURSOR_STARTUP_TIMEOUT_SECONDS = max(
     5.0,
     float(agentsdock_setting("CURSOR_STARTUP_TIMEOUT_SECONDS", "120")),
 )
+# An active Cursor turn has no useful wall-clock lifetime limit. Long-running
+# tool work, sub-agents, and overnight goals can legitimately span hours or
+# days; startup/idle limits, retry caps, per-start stream ceilings, and Stop
+# bound genuine stalls. Operators that need a hard policy ceiling may set a
+# positive value, while zero (the default) disables only this absolute bound.
 CURSOR_TURN_TIMEOUT_SECONDS = max(
-    CURSOR_STARTUP_TIMEOUT_SECONDS,
-    float(
-        agentsdock_setting(
-            "CURSOR_TURN_TIMEOUT_SECONDS",
-            str(IDLE_KILL_SECONDS),
-        )
-    ),
+    0.0,
+    float(agentsdock_setting("CURSOR_TURN_TIMEOUT_SECONDS", "0")),
 )
 CURSOR_IDLE_TIMEOUT_SECONDS = max(
     30.0,
@@ -1175,6 +1175,14 @@ CURSOR_IDLE_WARN_SECONDS = min(300.0, CURSOR_IDLE_TIMEOUT_SECONDS / 2)
 # Each costs the limit, so 3 allow an hour of silence in all (4 x 900 s); the 8 that
 # CURSOR_PROVIDER_RETRY_WAITS_SECONDS allows a busy provider would allow 2 h 15 min.
 CURSOR_IDLE_CONTINUE_LIMIT = 3
+# A Cursor start that failed to initialize within CURSOR_STARTUP_TIMEOUT_SECONDS is retried in the same turn,
+# at once: it has already waited the full startup limit. At most this many in a row without progress, then the
+# turn fails.
+CURSOR_STARTUP_RETRY_LIMIT = 3
+# Backoff waits when a Cursor CLI subprocess disconnects unexpectedly (unclassified non-zero exit,
+# premature clean EOF after saving progress, or broken stdin pipe during startup). Resets only after
+# a start persists completed progress (a finished tool call or assistant text on an advanced root).
+CURSOR_CRASH_RETRY_WAITS_SECONDS = (15, 30, 60, 120, 180)
 CURSOR_POST_TERMINAL_EXIT_SECONDS = max(
     0.1,
     float(agentsdock_setting("CURSOR_POST_TERMINAL_EXIT_SECONDS", "30")),
@@ -2152,6 +2160,27 @@ if len(CURSOR_PROMPT_PRELUDE) > MAX_PROVIDER_STATIC_INSTRUCTIONS_CHARS:
 # well above that, and 300 seconds is the longest single wait the CLI allows itself. The sum is 27.5 minutes:
 # the failure this was built for followed 21 minutes of interrupted responses.
 CURSOR_PROVIDER_RETRY_WAITS_SECONDS = (30, 60, 120, 240, 300, 300, 300, 300)
+# Structured permanent ConnectRPC status codes that must fail fast instead of retrying.
+CURSOR_PERMANENT_CONNECT_CODE_RE = re.compile(
+    r"^(?:(?:RetriableError|NonRetriableError|ConnectError|Error):[ \t]*)?"
+    r"\[(invalid_argument|permission_denied|unauthenticated|not_found|"
+    r"failed_precondition|unimplemented|already_exists|out_of_range|data_loss)\](?:\s|$)",
+    re.IGNORECASE,
+)
+# First-line transient transport / gateway / overload markers on Cursor CLI failure envelopes.
+# Matched privately to trigger bounded retries; raw envelope text is never reflected to clients.
+CURSOR_TRANSIENT_FAILURE_RE = re.compile(
+    r"\b("
+    r"econnreset|etimedout|enotfound|eai_again|econnrefused|epipe|ehostunreach|enetunreach|"
+    r"und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|"
+    r"socket hang up|fetch failed|connection reset|connection stalled|connection closed|"
+    r"stream closed|unexpected eof|broken pipe|network error|tls handshake|"
+    r"502 bad gateway|503 service unavailable|504 gateway timeout|429 too many requests|"
+    r"gateway timeout|bad gateway|service unavailable|temporarily unavailable|"
+    r"overloaded|request timed out|timed out|internal server error"
+    r")\b",
+    re.IGNORECASE,
+)
 # What a retry gives the CLI in place of the prompt when the conversation already holds the prompt. Codex and
 # Claude turns that fail at capacity are resent the same words (schedule_model_capacity_resend): at once, as a
 # user message in a new turn after the failed one. That is not used here: the request was for a wait and for
@@ -52630,25 +52659,72 @@ CURSOR_IMPORT_TOOL_BINDING_RE = re.compile(
     r"No shell fallback, credential lookup, or full-access permission is needed\. "
     r"Only this top-level agent may call it\.\n\[End AgentsDock tool binding\]\Z"
 )
+CURSOR_INTERRUPTED_SUBAGENTS_RE = re.compile(
+    r"\n\n\[AgentsDock interrupted sub-agents\]\n"
+    r"(?:The previous Cursor CLI process in this turn was ended while these sub-agents were still running\. "
+    r"They ended with it and returned nothing:|"
+    r"The message above was sent with Send now, which interrupted the running turn while these "
+    r"sub-agents were still in progress\. They ended with that turn and returned nothing:|"
+    r"An earlier turn of this conversation was interrupted while these sub-agents were still running\. "
+    r"They ended with it and returned nothing:)\n"
+    r"(?:- [^\n]*: agent ID [^\n]+\n)+"
+    r"(?:Each one still has the context of its work so far\. |"
+    r"They were interrupted before saving resumable conversation state, so calling the Task tool with )[^\n]+\n"
+    r"\[End AgentsDock interrupted sub-agents\]\Z"
+)
+CURSOR_USER_QUERY_RE = re.compile(
+    r"(?:<manually_attached_skills>[\s\S]{0,65536}?</manually_attached_skills>\s*)?"
+    r"(?:(<timestamp>[^<>\r\n]{1,128}</timestamp>)\s*)?"
+    r"<user_query>(.*)</user_query>\s*\Z",
+    flags=re.DOTALL,
+)
+# Cursor CLI appends these synthetic user-role notifications to its JSONL export when a
+# background command or sub-agent finishes; they are never human-authored prompts.
+CURSOR_SYNTHETIC_NOTIFICATION_PROMPTS = frozenset((
+    "Briefly inform the user about the task result and perform any follow-up actions (if needed).",
+    (
+        "Perform any necessary follow-up actions in response to the subagent completion above. "
+        "If no follow-up work is needed, no further action is required. "
+        "If you mention an agent or subagent in your response, link it with the `[Name](id)` "
+        "Don't use generic label such as `[agent]`, `[worker]`, or `[subagent]`. "
+        "Don't repeat the same confirmation every time."
+    ),
+))
 
 
-def cursor_import_user_preview(text: str) -> str:
-    """Unwrap a recognized server launch envelope for a display label only.
+def _unwrap_cursor_provider_envelope(
+    text: str,
+    *,
+    session_managed: bool = False,
+) -> tuple[str, bool]:
+    """Unwrap a validated AgentsDock Cursor launch envelope.
 
     Do not use a generic bracket-removal regex. A standalone current-prompt
-    marker needs a validated generated authority/tool-binding suffix. Preserve
+    marker needs a validated generated suffix, a validated instruction prefix,
+    or an already-proven AgentsDock session (`session_managed=True`). Preserve
     incomplete envelopes, ordinary quotations and markers inside the real prompt.
-    This does not rewrite provider transcripts or persisted/imported history.
+    Returns `(unwrapped_text, from_envelope)`.
     """
     original = text
-    normalized = text.strip()
-    candidate = strip_all_legacy_agentsdock_provider_authority_suffixes(
-        normalized, allow_portable_authority_root=True,
-    )
-    generated = candidate != normalized
-    binding = CURSOR_IMPORT_TOOL_BINDING_RE.search(candidate)
-    if binding is not None:
-        candidate = candidate[:binding.start()]
+    candidate = text.strip()
+    generated = False
+    final_result_suffix = "\n\n" + LEGACY_PROVIDER_FINAL_RESULT_HANDOFF
+    while True:
+        next_candidate = strip_all_legacy_agentsdock_provider_authority_suffixes(
+            candidate, allow_portable_authority_root=True,
+        ).rstrip()
+        if next_candidate.endswith(final_result_suffix):
+            next_candidate = next_candidate[:-len(final_result_suffix)].rstrip()
+        binding = CURSOR_IMPORT_TOOL_BINDING_RE.search(next_candidate)
+        if binding is not None:
+            next_candidate = next_candidate[:binding.start()].rstrip()
+        if next_candidate == candidate:
+            break
+        candidate = next_candidate
+        generated = True
+    if CURSOR_INTERRUPTED_SUBAGENTS_RE.search(candidate) is not None:
+        # Leave the block attached until after `is_cursor_provider_retry_prompt`,
+        # which uses its in-turn wording to identify hidden `go on` retries.
         generated = True
     header = (
         "[AgentsDock provider instructions]\n"
@@ -52658,39 +52734,62 @@ def cursor_import_user_preview(text: str) -> str:
     if candidate.startswith(header):
         boundary = candidate.find(footer, len(header), 64 * 1024)
         if boundary < 0:
-            return original
+            return original, False
         policy = candidate[len(header):boundary]
         if "- Keep the final answer concise;" not in policy:
-            return original
+            return original, False
         candidate = candidate[boundary + len(footer):]
         generated = True
-    if not generated:
-        return original
+    marker = "[Current user prompt]\n"
+    if not generated and not session_managed:
+        if candidate.startswith(marker):
+            inner = candidate[len(marker):]
+            if (
+                inner.strip() == CHAT_MAILBOX_WAKE_PROMPT
+                or is_cursor_provider_retry_prompt(inner, include_bare_go_on=False)
+            ):
+                return inner, True
+        return original, False
     memory = re.match(r"\[Fork memory context; chars=(\d{1,8})\]\n", candidate)
     if memory is not None:
         memory_end = memory.end() + int(memory.group(1))
         memory_footer = "\n[End Fork memory context]\n\n"
         if not candidate.startswith(memory_footer, memory_end):
-            return original
+            return original, False
         candidate = candidate[memory_end + len(memory_footer):]
-    marker = "[Current user prompt]\n"
     if candidate == marker.rstrip():
-        return ""
+        return "", True
     if candidate.startswith(marker):
-        return candidate[len(marker):]
-    return original
+        return candidate[len(marker):], True
+    return original, False
 
 
-def cursor_history_event_item(event: dict[str, Any], *, for_preview: bool = False) -> dict[str, Any] | None:
+def cursor_import_user_preview(text: str) -> str:
+    """Unwrap a recognized server launch envelope without touching Cursor's files."""
+    unwrapped, from_envelope = _unwrap_cursor_provider_envelope(text)
+    if from_envelope:
+        interrupted = CURSOR_INTERRUPTED_SUBAGENTS_RE.search(unwrapped)
+        if interrupted is not None:
+            unwrapped = unwrapped[:interrupted.start()].rstrip()
+    return unwrapped
+
+
+def _project_cursor_history_event(
+    event: dict[str, Any],
+    *,
+    session_managed: bool = False,
+) -> tuple[dict[str, Any] | None, bool, tuple[str, str] | None]:
     """Project only Cursor CLI's public text export, never internal blobs/tools."""
     role = event.get("role")
     if role not in {"user", "assistant"}:
-        return None
+        return None, False, None
     message = event.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, list):
-        return None
-    parts = []
+        return None, False, None
+    parts: list[str] = []
+    envelope_seen = False
+    user_query_key: tuple[str, str] | None = None
     for block in content:
         if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str):
             continue
@@ -52698,18 +52797,48 @@ def cursor_history_event_item(event: dict[str, Any], *, for_preview: bool = Fals
         if role == "user":
             # Cursor's native export wraps human prompts. Raw user-role tool
             # results, image reinjections and system context are not user turns.
-            match = re.fullmatch(
-                r"(?:<timestamp>[^<>\r\n]{1,128}</timestamp>\s*)?<user_query>(.*)</user_query>\s*",
-                text, flags=re.DOTALL,
-            )
+            match = CURSOR_USER_QUERY_RE.fullmatch(text)
             if match is None:
                 continue
-            if is_cursor_provider_retry_prompt(match[1], include_bare_go_on=False):
+            timestamp_tag = match.group(1) or ""
+            raw_query = match.group(2)
+            if raw_query.strip() in CURSOR_SYNTHETIC_NOTIFICATION_PROMPTS:
                 continue
-            text = cursor_import_user_preview(match[1]) if for_preview else match[1]
+            unwrapped, from_envelope = _unwrap_cursor_provider_envelope(
+                raw_query,
+                session_managed=session_managed or envelope_seen,
+            )
+            if from_envelope:
+                envelope_seen = True
+            if is_cursor_provider_retry_prompt(unwrapped, include_bare_go_on=False):
+                continue
+            text = unwrapped
+            if from_envelope:
+                interrupted = CURSOR_INTERRUPTED_SUBAGENTS_RE.search(text)
+                if interrupted is not None:
+                    text = text[:interrupted.start()].rstrip()
             text = strip_agentsdock_generated_user_text(text, provider_history=True)
+            if from_envelope and text.strip() == CHAT_MAILBOX_WAKE_PROMPT:
+                continue
+            if timestamp_tag:
+                user_query_key = (timestamp_tag, raw_query)
         parts.append(text)
-    return normalized_history_item(role, "\n".join(parts), allow_user_boilerplate=True)
+    return normalized_history_item(role, "\n".join(parts), allow_user_boilerplate=True), envelope_seen, user_query_key
+
+
+def cursor_history_event_item(
+    event: dict[str, Any],
+    *,
+    for_preview: bool = False,
+    session_managed: bool = False,
+) -> dict[str, Any] | None:
+    """Project one Cursor JSONL event for preview or initial snapshot import."""
+    del for_preview
+    item, _envelope_seen, _user_query_key = _project_cursor_history_event(
+        event,
+        session_managed=session_managed,
+    )
+    return item
 
 
 def cursor_initial_history(provider_id: str, cwd: str, limit: int | None = None) -> tuple[Path | None, list[dict[str, Any]], None]:
@@ -52719,33 +52848,67 @@ def cursor_initial_history(provider_id: str, cwd: str, limit: int | None = None)
         return None, [], None
     snapshot, _continued = provider_history_source_snapshot(session.transcript, None)
     items: deque[dict[str, Any]] = deque(maxlen=normalized_history_import_limit(limit))
+    session_managed = False
+    last_user_query_key: tuple[str, str] | None = None
+    prev_event_final_assistant = False
     for event in bounded_jsonl_events_range(
         session.transcript, 0, snapshot["source_offset"], expected_stat=snapshot["expected_stat"],
     ):
-        item = cursor_history_event_item(event)
+        item, envelope_seen, user_query_key = _project_cursor_history_event(
+            event,
+            session_managed=session_managed,
+        )
+        if envelope_seen:
+            session_managed = True
         if item is not None:
-            # The export has no immutable message IDs. Identical consecutive
-            # public messages can be legitimate; never deduplicate by text here.
-            items.append(item)
+            # Cursor CLI re-emits the active turn's exact `<timestamp>` + `<user_query>`
+            # mid-turn across tool loops / compaction. Skip only non-final repeats so
+            # legitimate repeated messages after a completed reply are preserved.
+            if not (
+                item["kind"] == "user"
+                and user_query_key is not None
+                and user_query_key == last_user_query_key
+                and not prev_event_final_assistant
+            ):
+                items.append(item)
+                if item["kind"] == "user":
+                    last_user_query_key = user_query_key
+        role = event.get("role")
+        content = event.get("message", {}).get("content") if isinstance(event.get("message"), dict) else None
+        prev_event_final_assistant = (
+            role == "assistant"
+            and isinstance(content, list)
+            and not any(isinstance(block, dict) and block.get("type") == "tool_use" for block in content)
+        )
     return session.transcript, list(items), None
 
 
-def local_cursor_session_candidates(known_provider_ids: set[str]) -> list[dict[str, Any]]:
+def local_cursor_session_candidates(
+    known_provider_ids: set[str],
+    *,
+    known_cwds: Iterable[str] = (),
+) -> list[dict[str, Any]]:
     # The copy a side run works in is a complete session of its own until the run removes it.
     known_provider_ids = known_provider_ids | SIDE_QUESTIONS.provider_thread_ids()
     candidates: dict[str, dict[str, Any]] = {}
     ambiguous: set[str] = set()
-    for session in cursor_history.local_sessions():
+    for session in cursor_history.local_sessions(known_cwds=known_cwds):
         provider_id = session.provider_id
         if provider_id in known_provider_ids or provider_id in ambiguous:
             continue
         title = cursor_history.native_title(session.title)
         preview = None
         try:
+            session_managed = False
             for index, event in enumerate(bounded_jsonl_events(session.transcript)):
                 if index >= 200:
                     break
-                item = cursor_history_event_item(event, for_preview=True)
+                item, envelope_seen, _ = _project_cursor_history_event(
+                    event,
+                    session_managed=session_managed,
+                )
+                if envelope_seen:
+                    session_managed = True
                 if item is not None and item["kind"] == "user":
                     preview = " ".join(item["text"].split())[:160]
                     break
@@ -52783,7 +52946,11 @@ def gemini_initial_history(
     goal = None
     for role, text in rows:
         if role == "user":
-            text = strip_agentsdock_generated_user_text(gemini_history.user_prompt_text(text), provider_history=True)
+            raw_prompt = gemini_history.user_prompt_text(text)
+            from_envelope = raw_prompt != text
+            text = strip_agentsdock_generated_user_text(raw_prompt, provider_history=True)
+            if from_envelope and text.strip() == CHAT_MAILBOX_WAKE_PROMPT:
+                continue
             if objective := gemini_goal_objective(text):
                 goal = {"objective": objective, "status": "active", "set_at": None}
         else:
@@ -52802,6 +52969,7 @@ def local_session_candidates(
     *,
     include_cursor: bool = False,
     include_gemini: bool = False,
+    backend: str | None = None,
 ) -> list[dict[str, Any]]:
     """Enumerate sessions not already used by this or another local instance."""
 
@@ -52812,25 +52980,48 @@ def local_session_candidates(
             for key in local_session_ownership.provider_session_keys(sess, DEFAULT_BACKEND)
         }
     known_provider_keys = known_provider_keys | other_local_instance_provider_keys()
-    claude_known = {
-        provider_id
-        for backend, provider_id in known_provider_keys
-        if backend == BACKEND_CLAUDE
-    }
-    codex_known = {
-        provider_id
-        for backend, provider_id in known_provider_keys
-        if backend == BACKEND_CODEX
-    }
-    candidates = [
-        *local_claude_session_candidates(claude_known),
-        *local_codex_session_candidates(codex_known),
-    ]
-    if include_cursor:
-        candidates.extend(local_cursor_session_candidates({
-            provider_id for backend, provider_id in known_provider_keys if backend == BACKEND_CURSOR
-        }))
-    executable = shutil.which(AGY_BIN, path=runner_env().get("PATH")) if include_gemini else None
+    try:
+        known_provider_keys = known_provider_keys | moved_chat_state.sibling_side_chat_provider_keys(STATE_DIR)
+    except Exception as exc:
+        logger.warning("sibling side-chat provider keys unavailable: %s", exc)
+    candidates: list[dict[str, Any]] = []
+    if backend is None or backend == BACKEND_CLAUDE:
+        claude_known = {
+            provider_id
+            for row_backend, provider_id in known_provider_keys
+            if row_backend == BACKEND_CLAUDE
+        }
+        candidates.extend(local_claude_session_candidates(claude_known))
+    if backend is None or backend == BACKEND_CODEX:
+        codex_known = {
+            provider_id
+            for row_backend, provider_id in known_provider_keys
+            if row_backend == BACKEND_CODEX
+        }
+        candidates.extend(local_codex_session_candidates(codex_known))
+    if include_cursor and (backend is None or backend == BACKEND_CURSOR):
+        cursor_cwds: set[str] = {
+            cwd.strip()
+            for sess in STORE.sessions.values()
+            if isinstance((cwd := sess.get("cwd")), str) and cwd.strip()
+        }
+        try:
+            cursor_cwds.update(moved_chat_state.sibling_cwds(STATE_DIR))
+        except Exception as exc:
+            logger.warning("sibling working directories unavailable: %s", exc)
+        candidates.extend(local_cursor_session_candidates(
+            {
+                provider_id
+                for row_backend, provider_id in known_provider_keys
+                if row_backend == BACKEND_CURSOR
+            },
+            known_cwds=cursor_cwds,
+        ))
+    executable = (
+        shutil.which(AGY_BIN, path=runner_env().get("PATH"))
+        if include_gemini and (backend is None or backend == BACKEND_GEMINI)
+        else None
+    )
     if executable:
         try:
             listed = gemini_agent_client.read_store(
@@ -72792,8 +72983,40 @@ async def run_cursor(
         except ProviderToolError as exc:
             return str(exc), True
 
-    broker = CursorToolBroker(codex_provider_mcp_tool_definition(), execute)
-    profile = CursorRuntimeProfile(agent_runner_env(session_id), existing_cwd(str(sess.get("cwd") or DEFAULT_CWD)))
+    async def mail_hint(hook_input: Any) -> str | None:
+        if (
+            not isinstance(hook_input, dict)
+            or hook_input.get("hook_event_name") not in {"postToolUse", "postToolUseFailure"}
+            or hook_input.get("is_interrupt") is True
+            or hook_input.get("agent_id")
+            or hook_input.get("parent_tool_use_id")
+            or hook_input.get("parent_tool_call_id")
+        ):
+            return None
+        conv_id = str(hook_input.get("conversation_id") or "").strip()
+        hook_sess_id = str(hook_input.get("session_id") or "").strip()
+        if conv_id and hook_sess_id and conv_id != hook_sess_id:
+            return None
+        hook_provider_id = conv_id or hook_sess_id
+        if not hook_provider_id:
+            return None
+        async with ACTIVE_LOCK:
+            matches, _ready = provider_tool_active_matches(
+                session_id, run_id, backend=BACKEND_CURSOR, cursor_owner_token=owner,
+            )
+            active = ACTIVE.get(session_id) or {}
+            provider_session_id = str(active.get("provider_session_id") or "").strip()
+            if not matches or not provider_session_id or hook_provider_id != provider_session_id:
+                return None
+            # No await between the owner fence and consuming chat_mailbox_hint_sent.
+            return take_chat_mailbox_hint(session_id, run_id)
+
+    broker = CursorToolBroker(codex_provider_mcp_tool_definition(), execute, mail_hint=mail_hint)
+    profile = CursorRuntimeProfile(
+        agent_runner_env(session_id),
+        existing_cwd(str(sess.get("cwd") or DEFAULT_CWD)),
+        mail_hook=True,
+    )
     try:
         tool_env = await broker.start()
         profile.env.update(tool_env)
@@ -72831,10 +73054,13 @@ async def run_cursor_process(
 ) -> None:
     """Run one bounded, resumable Cursor CLI turn in a fresh subprocess.
 
-    After the model provider returned RESOURCE_EXHAUSTED or a transient ConnectRPC service/network error
-    (UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED, INTERNAL, UNKNOWN, or RetriableError), the turn waits and is
-    retried in another subprocess (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is
-    continued the same way, without a wait (CURSOR_IDLE_CONTINUE_LIMIT).
+    After the model provider returned RESOURCE_EXHAUSTED or a transient ConnectRPC/network error
+    (UNAVAILABLE, ABORTED, DEADLINE_EXCEEDED, INTERNAL, UNKNOWN, CANCELED, RetriableError, or transient
+    transport/gateway failures), the turn waits and is retried in another subprocess
+    (CURSOR_PROVIDER_RETRY_WAITS_SECONDS). A start that the idle limit ended is continued without a wait
+    (CURSOR_IDLE_CONTINUE_LIMIT), a start that did not initialize within CURSOR_STARTUP_TIMEOUT_SECONDS is
+    retried without a wait (CURSOR_STARTUP_RETRY_LIMIT), and an unexpected CLI crash, premature EOF after
+    saving progress, or broken startup stdin pipe recovers with backoff (CURSOR_CRASH_RETRY_WAITS_SECONDS).
     """
     goal_cleanup_state = {"finished": False}
     try:
@@ -73431,10 +73657,13 @@ async def _run_cursor_process_impl(
     retries, retry_waited = 0, 0
     # Consecutive response-cutoff retries sent on an advancing conversation root (escalates to smaller chunks).
     cutoff_retries = 0
-    # The continues in a row after an idle end (without progress) and after a per-start stream ceiling are
-    # counted apart from each other and from RESOURCE_EXHAUSTED retries: each has its own limit, notice, and error.
+    # The continues in a row after an idle end (without progress), startup timeouts (without progress),
+    # unexpected CLI exits (without persisted completed progress), and per-start stream ceilings are counted
+    # apart from each other and from RESOURCE_EXHAUSTED retries: each has its own limit, notice, and error.
     idle_continues = 0
+    startup_retries = 0
     ceiling_continues = 0
+    crash_retries, crash_retry_waited = 0, 0
     # What the starts before the current one took: how many of text_parts, and how much of the absolute turn
     # timeout, their waits included.
     retried_text_parts, retried_seconds = 0, 0.0
@@ -73638,8 +73867,11 @@ async def _run_cursor_process_impl(
         terminal_exit_forced = False
         stream_error: str | None = None
         timeout_error: str | None = None
-        # Whether timeout_error is the idle limit: such a start is continued below, the other timeouts end the turn.
+        # Whether timeout_error is the idle limit or startup limit: such starts are continued/retried below,
+        # while the absolute turn timeout ends the turn.
         idle_ended = False
+        startup_timed_out = False
+        stdin_broken = False
         turn_is_error = False
         result_text = ""
         cursor_usage: dict[str, int] = {}
@@ -73729,10 +73961,22 @@ async def _run_cursor_process_impl(
                     await stdin_task
                 except asyncio.CancelledError:
                     raise
+                except asyncio.TimeoutError:
+                    startup_timed_out = True
+                    timeout_error = (
+                        "Cursor did not initialize within "
+                        f"{CURSOR_STARTUP_TIMEOUT_SECONDS:g} seconds."
+                    )
+                    await terminate_process_tree(proc, grace=cursor_teardown_grace)
                 except Exception as exc:
+                    if (
+                        isinstance(exc, RuntimeError)
+                        and "closed stdin before accepting the prompt" in str(exc)
+                    ):
+                        stdin_broken = True
                     stream_error = concise_error_message(exc)
                     await terminate_process_tree(proc, grace=cursor_teardown_grace)
-            while stream_error is None:
+            while stream_error is None and timeout_error is None:
                 now_monotonic = time.monotonic()
                 if deadline_clock_was_paused:
                     started_monotonic += max(
@@ -73754,6 +73998,7 @@ async def _run_cursor_process_impl(
                     and not provider_started
                     and elapsed >= CURSOR_STARTUP_TIMEOUT_SECONDS
                 ):
+                    startup_timed_out = True
                     timeout_error = (
                         "Cursor did not initialize within "
                         f"{CURSOR_STARTUP_TIMEOUT_SECONDS:g} seconds."
@@ -73761,7 +74006,8 @@ async def _run_cursor_process_impl(
                     await terminate_process_tree(proc, grace=cursor_teardown_grace)
                     break
                 if (
-                    not pending_live_wait
+                    CURSOR_TURN_TIMEOUT_SECONDS > 0
+                    and not pending_live_wait
                     and retried_seconds + elapsed >= CURSOR_TURN_TIMEOUT_SECONDS
                 ):
                     timeout_error = (
@@ -73770,32 +74016,19 @@ async def _run_cursor_process_impl(
                     )
                     await terminate_process_tree(proc, grace=cursor_teardown_grace)
                     break
-                startup_remaining = (
-                    CURSOR_STARTUP_TIMEOUT_SECONDS - elapsed
-                    if not provider_started and not pending_live_wait
-                    else CURSOR_TURN_TIMEOUT_SECONDS
-                )
-                turn_remaining = (
-                    CURSOR_TURN_TIMEOUT_SECONDS
-                    if pending_live_wait
-                    else CURSOR_TURN_TIMEOUT_SECONDS - retried_seconds - elapsed
-                )
+                wait_candidates = [5.0]
+                if not provider_started and not pending_live_wait:
+                    wait_candidates.append(CURSOR_STARTUP_TIMEOUT_SECONDS - elapsed)
+                if CURSOR_TURN_TIMEOUT_SECONDS > 0 and not pending_live_wait:
+                    wait_candidates.append(CURSOR_TURN_TIMEOUT_SECONDS - retried_seconds - elapsed)
                 idle_elapsed = now_monotonic - last_event_monotonic
                 idle_deadline = (
                     CURSOR_IDLE_TIMEOUT_SECONDS
                     if idle_warning_emitted
                     else CURSOR_IDLE_WARN_SECONDS
                 )
-                idle_remaining = max(0.01, idle_deadline - idle_elapsed)
-                wait_seconds = max(
-                    0.01,
-                    min(
-                        5.0,
-                        startup_remaining,
-                        turn_remaining,
-                        idle_remaining,
-                    ),
-                )
+                wait_candidates.append(max(0.01, idle_deadline - idle_elapsed))
+                wait_seconds = max(0.01, min(wait_candidates))
                 remaining_stream_bytes = max(0, CURSOR_MAX_STREAM_BYTES - stream_bytes)
                 try:
                     raw, line_bytes, oversized_head, oversized_tail, line_has_newline = await asyncio.wait_for(
@@ -73827,13 +74060,17 @@ async def _run_cursor_process_impl(
                         not provider_started
                         and elapsed >= CURSOR_STARTUP_TIMEOUT_SECONDS
                     ):
+                        startup_timed_out = True
                         timeout_error = (
                             "Cursor did not initialize within "
                             f"{CURSOR_STARTUP_TIMEOUT_SECONDS:g} seconds."
                         )
                         await terminate_process_tree(proc, grace=cursor_teardown_grace)
                         break
-                    if retried_seconds + elapsed >= CURSOR_TURN_TIMEOUT_SECONDS:
+                    if (
+                        CURSOR_TURN_TIMEOUT_SECONDS > 0
+                        and retried_seconds + elapsed >= CURSOR_TURN_TIMEOUT_SECONDS
+                    ):
                         timeout_error = (
                             "Cursor exceeded the absolute turn timeout of "
                             f"{CURSOR_TURN_TIMEOUT_SECONDS:g} seconds."
@@ -74542,6 +74779,7 @@ async def _run_cursor_process_impl(
             or stream_error
             or turn_is_error
             or proc.returncode not in (0, None)
+            or (provider_started and not terminal_event_seen)
         )
         if collect_for_start:
             # A Stop, server shutdown, stream ceiling, or retried failure ends the CLI and, inside it, the
@@ -74697,19 +74935,64 @@ async def _run_cursor_process_impl(
         # Accept only the native error envelope. Provider stderr and result details
         # can quote the prompt, tool output or credentials and must stay private.
         failure_envelope = CURSOR_ANSI_ESCAPE_RE.sub("", (result_text if turn_is_error else "") or stderr_text).strip()
+        envelope_lines = [ln.strip() for ln in failure_envelope.splitlines() if ln.strip()]
+        envelope_first_line = envelope_lines[0] if envelope_lines else ""
+        envelope_first_lower = envelope_first_line.lower()
+        non_retriable_envelope = bool(
+            envelope_first_lower.startswith("nonretriableerror:")
+            or CURSOR_PERMANENT_CONNECT_CODE_RE.match(envelope_first_line) is not None
+            or "named model" in envelope_first_lower
+            or "free plans can only use auto" in envelope_first_lower
+        )
         provider_error_code: str | None = None
+        matched_error_line = envelope_first_line
         if not (stopped or timeout_error or stream_error or terminal_exit_forced) and (
             turn_is_error or proc.returncode not in (0, None)
         ):
             provider_error_match = re.match(
                 r"^(?:(?:RetriableError|NonRetriableError|ConnectError|Error):[ \t]*)?"
-                r"\[(resource_exhausted|unavailable|deadline_exceeded|internal|aborted|unknown)\](?:\s|$)",
-                failure_envelope,
+                r"\[(resource_exhausted|unavailable|deadline_exceeded|internal|aborted|unknown|canceled|cancelled)\](?:\s|$)",
+                envelope_first_line,
                 re.IGNORECASE,
             )
             if provider_error_match is not None:
-                provider_error_code = provider_error_match.group(1).upper()
-            elif re.match(r"^RetriableError:(?:\s|$)", failure_envelope, re.IGNORECASE) is not None:
+                code_name = provider_error_match.group(1).upper()
+                provider_error_code = "CANCELED" if code_name == "CANCELLED" else code_name
+            elif re.match(r"^RetriableError:(?:\s|$)", envelope_first_line, re.IGNORECASE) is not None:
+                provider_error_code = "RETRIABLE_ERROR"
+            elif not non_retriable_envelope and len(envelope_lines) > 1:
+                # Some CLI builds emit a leading runtime warning before the ConnectRPC envelope.
+                # Require an explicit CLI error prefix on subsequent lines so quoted text cannot spoof it.
+                for candidate_line in envelope_lines[1:]:
+                    candidate_lower = candidate_line.lower()
+                    if candidate_lower.startswith("nonretriableerror:") or (
+                        re.match(r"^(?:NonRetriableError|ConnectError):[ \t]*", candidate_line, re.IGNORECASE)
+                        and CURSOR_PERMANENT_CONNECT_CODE_RE.match(candidate_line) is not None
+                    ):
+                        non_retriable_envelope = True
+                    sub_match = re.match(
+                        r"^(?:RetriableError|NonRetriableError|ConnectError):[ \t]*"
+                        r"\[(resource_exhausted|unavailable|deadline_exceeded|internal|aborted|unknown|canceled|cancelled)\](?:\s|$)",
+                        candidate_line,
+                        re.IGNORECASE,
+                    )
+                    if sub_match is not None:
+                        code_name = sub_match.group(1).upper()
+                        provider_error_code = "CANCELED" if code_name == "CANCELLED" else code_name
+                        matched_error_line = candidate_line
+                        break
+                    if non_retriable_envelope:
+                        break
+                    if re.match(r"^RetriableError:(?:\s|$)", candidate_line, re.IGNORECASE) is not None:
+                        provider_error_code = "RETRIABLE_ERROR"
+                        matched_error_line = candidate_line
+                        break
+            if (
+                provider_error_code is None
+                and not non_retriable_envelope
+                and envelope_first_line
+                and CURSOR_TRANSIENT_FAILURE_RE.search(envelope_first_line) is not None
+            ):
                 provider_error_code = "RETRIABLE_ERROR"
         resource_exhausted = provider_error_code == "RESOURCE_EXHAUSTED"
         transient_provider_error = provider_error_code is not None and not resource_exhausted
@@ -74727,7 +75010,7 @@ async def _run_cursor_process_impl(
         usage_limit_hint = (
             " Its message names a usage or rate limit: check the Cursor account."
             if resource_exhausted
-            and any(marker in failure_envelope.partition("\n")[0].lower() for marker in ("rate limit", "quota", "usage limit"))
+            and any(marker in matched_error_line.lower() for marker in ("rate limit", "quota", "usage limit"))
             else ""
         )
         # A model response that ran past CURSOR_RESPONSE_CUTOFF_SECONDS without delivering text or a tool call
@@ -74738,22 +75021,31 @@ async def _run_cursor_process_impl(
             and not usage_limit_hint
             and max_interrupted_response_seconds >= CURSOR_RESPONSE_CUTOFF_SECONDS
         )
-        # A start that added a tool call or text made progress: retries and idle_continues begin again.
-        # Do not reset ceiling_continues when this start ended on a stream ceiling, or a runaway start that
-        # emits tool calls or text before hitting the ceiling would continue indefinitely.
-        if started_tool_ids or finished_tool_ids or len(text_parts) > retried_text_parts:
-            retries, retry_waited = 0, 0
-            idle_continues = 0
-            if not stream_ceiling_ended:
-                ceiling_continues = 0
-            # The model answered the turn's prompt, so the conversation holds it.
-            prompt_stored = True
         # The conversation's root before and after this start tells what the start stored. A conversation that had
         # nothing stored may still have nothing (new_session_root_blob_id); any other store that cannot be read
         # leaves it unknown. It is read whenever the start had a conversation, also when the CLI ended before it
         # named one.
         root_before = conversation_root
-        if (retriable_provider_error or idle_ended or (stream_ceiling_ended and provider_started)) and provider_id:
+        should_refresh_root = bool(
+            provider_id
+            and not stopped
+            and (
+                retriable_provider_error
+                or idle_ended
+                or startup_timed_out
+                or (stream_ceiling_ended and provider_started)
+                or stdin_broken
+                or (stream_error is None and not turn_is_error and proc.returncode not in (0, None))
+                or (
+                    stream_error is None
+                    and not turn_is_error
+                    and proc.returncode in (0, None)
+                    and provider_started
+                    and not terminal_event_seen
+                )
+            )
+        )
+        if should_refresh_root:
             try:
                 conversation_root = await asyncio.to_thread(
                     cursor_history.latest_root_blob_id if root_before else cursor_history.new_session_root_blob_id,
@@ -74761,41 +75053,25 @@ async def _run_cursor_process_impl(
                 )
             except Exception:
                 conversation_root = None
-        if None not in (root_before, conversation_root) and conversation_root != root_before:
+        root_advanced = bool(None not in (root_before, conversation_root) and conversation_root != root_before)
+        if root_advanced:
             # The CLI stores a turn's prompt before anything else of the turn.
             prompt_stored = True
-        # The wait before a retry; None when this start is the turn's last. Not retried: an error the CLI names
-        # NonRetriableError, its name for one that Cursor's service marked as not retryable, and a start whose
-        # conversation could not be read, so that what it stored is not known.
-        retry_wait = (
-            CURSOR_PROVIDER_RETRY_WAITS_SECONDS[retries]
-            if retriable_provider_error and not failure_envelope.lower().startswith("nonretriableerror:")
-            and None not in (root_before, conversation_root) and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
-            else None
-        )
-        # Idle continues and stream-ceiling continues each keep their own counter against
-        # CURSOR_IDLE_CONTINUE_LIMIT. A stream-ceiling continue additionally requires session init and an
-        # advanced conversation root (so we resume stored progress instead of replaying a giant start).
-        if idle_ended and not stopped:
-            if None not in (root_before, conversation_root) and idle_continues < CURSOR_IDLE_CONTINUE_LIMIT:
-                retry_wait = 0
-            elif idle_continues and timeout_error:
-                timeout_error += (
-                    f" The turn had already been continued automatically {idle_continues} "
-                    f"time{'s' if idle_continues > 1 else ''} in a row without progress."
-                )
-        elif stream_ceiling_ended and provider_started and not stopped:
-            if (
-                None not in (root_before, conversation_root)
-                and conversation_root != root_before
-                and ceiling_continues < CURSOR_IDLE_CONTINUE_LIMIT
-            ):
-                retry_wait = 0
-            elif ceiling_continues and stream_error:
-                stream_error += (
-                    f" The turn had already been continued automatically {ceiling_continues} "
-                    f"time{'s' if ceiling_continues > 1 else ''} in a row."
-                )
+        # A start that added a tool call or text made progress: retries, idle_continues, and startup_retries
+        # begin again. Crash recovery resets only after persisted completed progress (a finished tool or text
+        # on an advanced store root) so a deterministic start-and-crash loop stays strictly bounded.
+        # Do not reset ceiling_continues when this start ended on a stream ceiling, or a runaway start that
+        # emits tool calls or text before hitting the ceiling would continue indefinitely.
+        if started_tool_ids or finished_tool_ids or len(text_parts) > retried_text_parts:
+            retries, retry_waited = 0, 0
+            idle_continues = 0
+            startup_retries = 0
+            if not stream_ceiling_ended:
+                ceiling_continues = 0
+            # The model answered the turn's prompt, so the conversation holds it.
+            prompt_stored = True
+        if root_advanced and (finished_tool_ids or len(text_parts) > retried_text_parts):
+            crash_retries, crash_retry_waited = 0, 0
         cursor_auth_signal = bool(
             not stopped
             and not retriable_provider_error
@@ -74825,6 +75101,132 @@ async def _run_cursor_process_impl(
             auth_message = (
                 "Cursor could not validate the failed provider request. Check the "
                 "server network and Cursor credentials, then click Recheck CLIs."
+            )
+        unexpected_exit_kind: str | None = None
+        if (
+            not stopped
+            and not SERVER_SHUTTING_DOWN
+            and not timeout_error
+            and not terminal_exit_forced
+            and not retriable_provider_error
+            and not turn_is_error
+            and not cursor_auth_failed
+            and not cursor_auth_validation_error
+            and not non_retriable_envelope
+        ):
+            if stdin_broken and not provider_started:
+                unexpected_exit_kind = "stdin_broken"
+            elif (
+                stream_error is None
+                and proc.returncode not in (0, None)
+                and not (not provider_started and proc.returncode in (64, 126, 127))
+            ):
+                unexpected_exit_kind = "nonzero_exit"
+            elif (
+                stream_error is None
+                and proc.returncode in (0, None)
+                and provider_started
+                and not terminal_event_seen
+                and root_advanced
+            ):
+                unexpected_exit_kind = "premature_eof"
+        # The wait before a retry; None when this start is the turn's last. Not retried: an error the CLI names
+        # NonRetriableError, permanent ConnectRPC / account / auth failures, and a start whose conversation could
+        # not be read, so that what it stored is not known.
+        retry_wait = (
+            CURSOR_PROVIDER_RETRY_WAITS_SECONDS[retries]
+            if retriable_provider_error
+            and not non_retriable_envelope
+            and not cursor_auth_failed
+            and not cursor_auth_validation_error
+            and None not in (root_before, conversation_root)
+            and retries < len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)
+            else None
+        )
+        crash_exhausted_message: str | None = None
+        # Idle continues, startup retries, unexpected-exit recoveries, and stream-ceiling continues each keep
+        # their own counter. A stream-ceiling continue additionally requires session init and an advanced
+        # conversation root (so we resume stored progress instead of replaying a giant start).
+        if idle_ended and not stopped:
+            if None not in (root_before, conversation_root) and idle_continues < CURSOR_IDLE_CONTINUE_LIMIT:
+                retry_wait = 0
+            elif idle_continues and timeout_error:
+                timeout_error += (
+                    f" The turn had already been continued automatically {idle_continues} "
+                    f"time{'s' if idle_continues > 1 else ''} in a row without progress."
+                )
+        elif startup_timed_out and not stopped:
+            if (
+                None not in (root_before, conversation_root)
+                and not cursor_auth_failed
+                and not cursor_auth_validation_error
+                and not non_retriable_envelope
+                and startup_retries < CURSOR_STARTUP_RETRY_LIMIT
+            ):
+                retry_wait = 0
+            elif startup_retries and timeout_error and not auth_message:
+                timeout_error += (
+                    f" The turn had already been retried automatically {startup_retries} "
+                    f"time{'s' if startup_retries > 1 else ''} in a row without progress."
+                )
+            logger.warning(
+                "Cursor startup timeout session=%s run=%s elapsed_s=%.1f retrying=%s retry=%d/%d provider_id=%s root_moved=%s stderr_bytes=%d stream_lines=%d",
+                session_id,
+                run_id,
+                time.monotonic() - started_monotonic,
+                retry_wait is not None,
+                startup_retries + (1 if retry_wait is not None else 0),
+                CURSOR_STARTUP_RETRY_LIMIT,
+                provider_id or "-",
+                root_advanced,
+                len(stderr_bytes),
+                stream_lines,
+            )
+        elif stream_ceiling_ended and provider_started and not stopped:
+            if (
+                None not in (root_before, conversation_root)
+                and root_advanced
+                and ceiling_continues < CURSOR_IDLE_CONTINUE_LIMIT
+            ):
+                retry_wait = 0
+            elif ceiling_continues and stream_error:
+                stream_error += (
+                    f" The turn had already been continued automatically {ceiling_continues} "
+                    f"time{'s' if ceiling_continues > 1 else ''} in a row."
+                )
+        elif unexpected_exit_kind is not None and not stopped:
+            if (
+                None not in (root_before, conversation_root)
+                and crash_retries < len(CURSOR_CRASH_RETRY_WAITS_SECONDS)
+            ):
+                retry_wait = CURSOR_CRASH_RETRY_WAITS_SECONDS[crash_retries]
+            elif crash_retries:
+                exhausted_suffix = (
+                    f" The turn had already been retried automatically {crash_retries} "
+                    f"time{'s' if crash_retries > 1 else ''} in a row without progress, "
+                    f"after {crash_retry_waited:g} seconds of waiting."
+                )
+                if unexpected_exit_kind == "stdin_broken" and stream_error:
+                    stream_error += exhausted_suffix
+                elif unexpected_exit_kind == "premature_eof" and protocol_error:
+                    protocol_error += exhausted_suffix
+                elif unexpected_exit_kind == "nonzero_exit":
+                    crash_exhausted_message = (
+                        f"Cursor exited {proc.returncode}. {stderr_diagnostic}{exhausted_suffix}"
+                    )
+            logger.warning(
+                "Cursor unexpected exit recovery session=%s run=%s kind=%s exit_code=%s retrying=%s attempt=%d/%d provider_id=%s root_moved=%s stderr_bytes=%d stream_lines=%d",
+                session_id,
+                run_id,
+                unexpected_exit_kind,
+                proc.returncode,
+                retry_wait is not None,
+                crash_retries + (1 if retry_wait is not None else 0),
+                len(CURSOR_CRASH_RETRY_WAITS_SECONDS),
+                provider_id or "-",
+                root_advanced,
+                len(stderr_bytes),
+                stream_lines,
             )
         # The CLI stores a turn's prompt before anything else of the turn, so a root that moved means the
         # conversation holds what this start was given: the retry resumes it with "go on", a cutoff guidance
@@ -74953,18 +75355,20 @@ async def _run_cursor_process_impl(
                 )
         elif turn_is_error and not provider_failure:
             provider_failure = cursor_logical_failure_message(result_text)
+        elif crash_exhausted_message and not provider_failure:
+            provider_failure = crash_exhausted_message
 
         if timeout_error and not stopped and retry_wait is None:
             await append_event(session_id, "error", {
                 "run_id": run_id,
                 "backend": BACKEND_CURSOR,
-                "message": timeout_error,
+                "message": auth_message or timeout_error,
                 "exit_code": proc.returncode,
                 **run_event_metadata(run_id),
             })
         elif stream_error and not stopped and retry_wait is None:
-            await append_event(session_id, "error", {"run_id": run_id, "message": f"Cursor stream failed: {stream_error}", **run_event_metadata(run_id)})
-        elif protocol_error and not stopped:
+            await append_event(session_id, "error", {"run_id": run_id, "message": auth_message or f"Cursor stream failed: {stream_error}", **run_event_metadata(run_id)})
+        elif protocol_error and not stopped and retry_wait is None:
             await append_event(session_id, "error", {
                 "run_id": run_id,
                 "backend": BACKEND_CURSOR,
@@ -75078,6 +75482,7 @@ async def _run_cursor_process_impl(
             cutoff_hint = ""
         # The notice of the wait, as public commentary in the middle of the turn. The Claude API error notice is
         # shown the same way; there the CLI wrote the text, here the server did.
+        retry_at_clock = time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))
         await append_event(session_id, "reasoning_summary", {
             "run_id": run_id,
             "phase": "commentary",
@@ -75089,16 +75494,34 @@ async def _run_cursor_process_impl(
                 "process was ended. The turn continues automatically in a new process. "
                 f"This is continue {idle_continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row without progress."
                 if idle_ended else
+                f"Cursor did not initialize within {CURSOR_STARTUP_TIMEOUT_SECONDS:g} seconds, and its process was ended. "
+                "The turn retries automatically in a new process. "
+                f"This is retry {startup_retries + 1} of at most {CURSOR_STARTUP_RETRY_LIMIT} in a row without progress."
+                if startup_timed_out else
                 f"Cursor reached the per-start {stream_ceiling_detail}, and its process was ended. "
                 "The turn continues automatically in a new process. "
                 f"This is continue {ceiling_continues + 1} of at most {CURSOR_IDLE_CONTINUE_LIMIT} in a row."
                 if stream_ceiling_ended else
+                (
+                    f"Cursor closed its input stream during startup. The turn retries automatically in a new process in "
+                    f"{retry_wait:g} seconds, at {retry_at_clock}. "
+                    f"This is recovery {crash_retries + 1} of at most {len(CURSOR_CRASH_RETRY_WAITS_SECONDS)} in a row without progress."
+                    if unexpected_exit_kind == "stdin_broken" else
+                    f"Cursor exited without emitting a terminal result. The turn continues automatically in a new process in "
+                    f"{retry_wait:g} seconds, at {retry_at_clock}. "
+                    f"This is recovery {crash_retries + 1} of at most {len(CURSOR_CRASH_RETRY_WAITS_SECONDS)} in a row without progress."
+                    if unexpected_exit_kind == "premature_eof" else
+                    f"Cursor exited unexpectedly (exit code {proc.returncode}). The turn recovers automatically in a new process in "
+                    f"{retry_wait:g} seconds, at {retry_at_clock}. "
+                    f"This is recovery {crash_retries + 1} of at most {len(CURSOR_CRASH_RETRY_WAITS_SECONDS)} in a row without progress."
+                )
+                if unexpected_exit_kind is not None else
                 f"Cursor's model provider returned RESOURCE_EXHAUSTED.{usage_limit_hint}{cutoff_hint} The turn is retried in "
-                f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
+                f"{retry_wait:g} seconds, at {retry_at_clock}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
                 if resource_exhausted else
                 f"Cursor's service returned {transient_error_label}. The turn is retried in "
-                f"{retry_wait:g} seconds, at {time.strftime('%H:%M:%S %z', time.localtime(time.time() + retry_wait))}. "
+                f"{retry_wait:g} seconds, at {retry_at_clock}. "
                 f"This is retry {retries + 1} of at most {len(CURSOR_PROVIDER_RETRY_WAITS_SECONDS)} in a row without progress."
             ),
             **run_event_metadata(run_id),
@@ -75117,8 +75540,10 @@ async def _run_cursor_process_impl(
         })
         if not bound:
             return
-        # The wait also ends at shutdown, and when the absolute turn timeout is reached.
-        wait_until = min(time.monotonic() + retry_wait, started_monotonic + CURSOR_TURN_TIMEOUT_SECONDS - retried_seconds)
+        # The wait also ends at shutdown, and when an enabled absolute turn timeout is reached.
+        wait_until = time.monotonic() + retry_wait
+        if CURSOR_TURN_TIMEOUT_SECONDS > 0:
+            wait_until = min(wait_until, started_monotonic + CURSOR_TURN_TIMEOUT_SECONDS - retried_seconds)
         while not stopped and not SERVER_SHUTTING_DOWN and (wait_left := wait_until - time.monotonic()) > 0:
             await asyncio.sleep(min(0.25, wait_left))
             stopped = run_id in STOPPED_RUNS
@@ -75126,7 +75551,7 @@ async def _run_cursor_process_impl(
         retried_seconds += time.monotonic() - started_monotonic
         if stopped or SERVER_SHUTTING_DOWN:
             break
-        if retried_seconds >= CURSOR_TURN_TIMEOUT_SECONDS:
+        if CURSOR_TURN_TIMEOUT_SECONDS > 0 and retried_seconds >= CURSOR_TURN_TIMEOUT_SECONDS:
             provider_failure = f"Cursor exceeded the absolute turn timeout of {CURSOR_TURN_TIMEOUT_SECONDS:g} seconds."
             record_runtime_failure(BACKEND_CURSOR, provider_failure, executable=cursor_bin)
             await append_event(session_id, "error", {"run_id": run_id, "backend": BACKEND_CURSOR, "message": provider_failure, "exit_code": proc.returncode, **run_event_metadata(run_id)})
@@ -75143,8 +75568,12 @@ async def _run_cursor_process_impl(
         retried_text_parts = len(text_parts)
         if idle_ended:
             idle_continues += 1
+        elif startup_timed_out:
+            startup_retries += 1
         elif stream_ceiling_ended:
             ceiling_continues += 1
+        elif unexpected_exit_kind is not None:
+            crash_retries, crash_retry_waited = crash_retries + 1, crash_retry_waited + retry_wait
         else:
             retries, retry_waited = retries + 1, retry_waited + retry_wait
     await collect_manifest(session_id, run_id, manifest_path, seen_artifacts=seen_artifacts, final=True)
@@ -75217,6 +75646,17 @@ async def _run_cursor_process_impl(
                             current["cursor_interrupted_subagents_noted_run_id"] = interrupted_subagents_noted_run_id
                     await STORE.save()
 
+    terminal_error_message = (
+        provider_failure
+        or timeout_error
+        or (f"Cursor stream failed: {stream_error}" if stream_error else None)
+        or protocol_error
+        or (
+            f"Cursor exited {proc.returncode}. {stderr_diagnostic}"
+            if proc.returncode not in (0, None) and not terminal_exit_forced
+            else None
+        )
+    )
     terminal_payload = {
         "run_id": run_id,
         "backend": BACKEND_CURSOR,
@@ -75233,7 +75673,11 @@ async def _run_cursor_process_impl(
         "stopped": stopped,
         "is_error": bool(not successful_terminal and not stopped),
         # The clients' latest-run banner reads the terminal event first.
-        **({"message": provider_failure or timeout_error} if (retriable_provider_error or idle_ended) and not stopped else {}),
+        **(
+            {"message": terminal_error_message}
+            if terminal_error_message and not stopped and not successful_terminal
+            else {}
+        ),
         **({
             "input_tokens": cursor_usage.get("input_tokens"),
             "cached_input_tokens": cursor_usage.get("cache_read_tokens"),
@@ -90046,6 +90490,7 @@ async def health() -> dict[str, Any]:
                 "version": 1,
                 "max_batch_items": MAX_BULK_IMPORT_ITEMS,
                 "max_list_items": MAX_LOCAL_SESSION_LIST_ITEMS,
+                "backend_filter": True,
             },
             "gemini_backend": {"available": True, "version": 1, "native_resume": True, "goals": True},
             "local_session_import_gemini_v1": {
@@ -95964,13 +96409,26 @@ def resumed_chat_runtime(
         return None, None
 
 
+LOCAL_SESSION_FILTER_BACKENDS = frozenset({
+    BACKEND_CLAUDE,
+    BACKEND_CODEX,
+    BACKEND_CURSOR,
+    BACKEND_GEMINI,
+})
+
+
 @app.get("/api/local-sessions")
 async def get_local_sessions(
     limit: int = Query(default=200, ge=1, le=MAX_LOCAL_SESSION_LIST_ITEMS),
     include_cursor: bool = False,
     include_gemini: bool = False,
+    backend: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """List main conversations unused by any installed same-user local instance."""
+
+    requested_backend = backend.strip().lower() if isinstance(backend, str) and backend.strip() else None
+    if requested_backend is not None and requested_backend not in LOCAL_SESSION_FILTER_BACKENDS:
+        raise HTTPException(status_code=400, detail="Unsupported local session backend filter.")
 
     async with STORE._lock:
         known_provider_keys = {
@@ -95978,9 +96436,11 @@ async def get_local_sessions(
             for session in STORE.sessions.values()
             for key in local_session_ownership.provider_session_keys(session, DEFAULT_BACKEND)
         }
-    options = {"include_cursor": True} if include_cursor else {}
+    options: dict[str, Any] = {"include_cursor": True} if include_cursor else {}
     if include_gemini:
         options["include_gemini"] = True
+    if requested_backend is not None:
+        options["backend"] = requested_backend
     sessions = await asyncio.to_thread(local_session_candidates, limit, known_provider_keys, **options)
     return {"sessions": sessions}
 
@@ -96049,12 +96509,18 @@ async def bulk_import_sessions_guarded(
                 for session in STORE.sessions.values()
                 for key in local_session_ownership.provider_session_keys(session, DEFAULT_BACKEND)
             }
-        available = await asyncio.to_thread(
-            local_session_candidates,
-            MAX_LOCAL_SESSION_LIST_ITEMS,
-            known_provider_keys | foreign_keys,
-            **{f"include_{item.backend}": True for item in req.items if item.backend in (BACKEND_CURSOR, BACKEND_GEMINI)},
-        )
+        available: list[dict[str, Any]] = []
+        requested_backends = list(dict.fromkeys(item.backend for item in req.items))
+        for requested_backend in requested_backends:
+            # Query per backend so importing an older session discovered via
+            # backend=<provider> is never evicted by another backend's 500-row cap.
+            available.extend(await asyncio.to_thread(
+                local_session_candidates,
+                MAX_LOCAL_SESSION_LIST_ITEMS,
+                known_provider_keys | foreign_keys,
+                backend=requested_backend,
+                **({f"include_{requested_backend}": True} if requested_backend in (BACKEND_CURSOR, BACKEND_GEMINI) else {}),
+            ))
         candidate_by_key = {
             (str(candidate["backend"]), str(candidate["provider_session_id"])): candidate
             for candidate in available

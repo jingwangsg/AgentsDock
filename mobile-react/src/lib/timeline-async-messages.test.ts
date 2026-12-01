@@ -96,4 +96,58 @@ assert.equal(cancelledAfterStart[0].kind === 'system' && cancelledAfterStart[0].
 
 const replacement = active.map(value => value.seq === 1 ? { ...value, handoff_preview: 'Updated retained preview' } : value)
 assert.notEqual(reuseStableTimelineRows(rows, projectTimeline(replacement, []))[0], rows[0], 'an earlier lifecycle replacement must refresh the current card')
+
+// Mailbox delivery anchors incoming messages on receipt (or migration), folds read/cancelled updates, and hides deleted incoming mail.
+const mailboxReceived = message(11, 'received', {
+  message_id: 'mailbox-1', handoff_id: 'mailbox-1', cross_chat_envelope_id: 'mailbox-1',
+  delivery_mode: 'mailbox', inbox_state: 'unread', handoff_status: 'stored',
+  received_at: '2026-09-10T10:00:11Z', handoff_preview: 'Please hand over the source code.',
+})
+const unreadMailboxRows = projectTimeline([mailboxReceived], [])
+assert.equal(unreadMailboxRows.length, 1)
+assert.equal(unreadMailboxRows[0].kind, 'system')
+if (unreadMailboxRows[0].kind !== 'system') throw new Error('Missing incoming mailbox row')
+assert.equal(unreadMailboxRows[0].crossChatMessage, true)
+assert.equal(unreadMailboxRows[0].seq, 11)
+assert.equal(unreadMailboxRows[0].anchorTs, '2026-09-10T10:00:11Z')
+assert.equal(unreadMailboxRows[0].event.inbox_state, 'unread')
+
+const mailboxRead = message(14, 'read', {
+  message_id: 'mailbox-1', handoff_id: 'mailbox-1', cross_chat_envelope_id: 'mailbox-1',
+  delivery_mode: 'mailbox', inbox_state: 'read', handoff_status: 'read',
+  received_at: '2026-09-10T10:00:11Z', read_at: '2026-09-10T10:00:14Z',
+  handoff_preview: 'Please hand over the source code.',
+})
+const readMailboxRows = projectTimeline([mailboxReceived, mailboxRead], [])
+assert.equal(readMailboxRows.length, 1, 'read receipt must fold into the incoming mailbox card rather than emit an extra system row')
+if (readMailboxRows[0].kind !== 'system') throw new Error('Missing read mailbox row')
+assert.equal(readMailboxRows[0].seq, 11, 'read receipt must preserve receipt anchor sequence')
+assert.equal(readMailboxRows[0].event.inbox_state, 'read')
+assert.deepEqual(readMailboxRows[0].representedEventIds, ['message-event-11', 'message-event-14'])
+assert.equal(reuseStableTimelineRows(readMailboxRows, projectTimeline([mailboxReceived, mailboxRead], [])), readMailboxRows, 'unchanged mailbox lifecycle preserves recycled rows')
+
+// Out-of-order replay with an earlier unread event after read must keep the higher-priority inbox_state without breaking row reuse.
+const outOfOrderMailbox = [mailboxRead, { ...mailboxReceived, seq: 15, id: 'message-event-15' }]
+const normalizedMailboxRows = projectTimeline(outOfOrderMailbox, [])
+assert.equal(normalizedMailboxRows.length, 1)
+assert.equal(normalizedMailboxRows[0].kind === 'system' && normalizedMailboxRows[0].event.inbox_state, 'read')
+assert.equal(reuseStableTimelineRows(normalizedMailboxRows, projectTimeline(outOfOrderMailbox, [])), normalizedMailboxRows)
+
+const mailboxDeleted = message(16, 'deleted', {
+  message_id: 'mailbox-1', handoff_id: 'mailbox-1', cross_chat_envelope_id: 'mailbox-1',
+  delivery_mode: 'mailbox', inbox_state: 'deleted', handoff_status: 'deleted',
+})
+assert.deepEqual(projectTimeline([mailboxReceived, mailboxDeleted], []), [], 'deleted incoming mailbox messages must be hidden')
+
+const mailboxMigrated = message(20, 'mailbox_migrated', {
+  message_id: 'mailbox-2', handoff_id: 'mailbox-2', cross_chat_envelope_id: 'mailbox-2',
+  delivery_mode: 'mailbox', inbox_state: 'unread', handoff_status: 'stored',
+})
+const migratedRows = projectTimeline([mailboxMigrated], [])
+assert.equal(migratedRows.length, 1)
+assert.equal(migratedRows[0].kind === 'system' && migratedRows[0].crossChatMessage, true)
+assert.equal(migratedRows[0].seq, 20)
+
+// Non-mailbox read/deleted events remain unrecognized protocol events.
+assert.equal(isAsyncCrossChatMessage(message(30, 'read', { delivery_mode: undefined })), false)
 console.log('async cross-chat timeline regressions passed')

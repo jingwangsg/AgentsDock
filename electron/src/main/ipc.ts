@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { localHubConfigDirs } from './local-hub'
 import { acknowledgeWindowCloseFlush, closeWindowAfterRendererFlush } from './window-close'
 import type { LazyTeamHubService } from './team-hub-lazy-service'
-import { LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT, parseBulkImportSessionItems } from '../shared/local-session-import'
+import { LOCAL_SESSION_IMPORT_HARD_LIST_LIMIT, parseBulkImportSessionItems, parseLocalSessionBackendFilter } from '../shared/local-session-import'
 import type { LanguageSettings } from './language'
 import { reportStorageError } from './storage-health'
 
@@ -323,7 +323,7 @@ export function registerIpc(
   handle('sessions:emergency:acknowledge', (sessionId, alertId) => service.acknowledgeEmergency(sessionId, alertId))
   handle('sessions:import-history', (sessionId, force) => service.importHistory(sessionId, force))
   handle('sessions:reload-history', sessionId => service.reloadHistory(sessionId))
-  handle('sessions:list-local', () => service.listLocalSessions())
+  handle('sessions:list-local', backend => service.listLocalSessions(parseLocalSessionBackendFilter(backend)))
   handle('sessions:list-with-provider-ids', () => service.listSessionsWithProviderIds())
   handle('sessions:export', (sessionId, format) => service.exportSession(sessionId, format))
   handle('sessions:bulk-import', items => service.bulkImportSessions(
