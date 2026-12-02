@@ -20,6 +20,10 @@ FAILURE = "Hub provider login is unavailable. Check the hub login and its SSH co
 # the line can wait behind a Gemini request body on the same ssh connection: up to about 2 MiB was queued ahead
 # of it in a throttled loopback test, which is 70 s at 30 KiB/s.
 ANSWER_SECONDS = 120
+# How long a lock holder waits for the hub's answer to PROBE when a newer relay could not acquire the lock.
+# A live hub answers PROBE directly without running provider auth, so a dead holder need not block recovery
+# for the full Gemini upload budget.
+PROBE_ANSWER_SECONDS = 15
 # An empty list is not a request. Every hub version answers a line it cannot read as a request with an empty
 # grant, so this line tests whether the hub still answers.
 PROBE = b"[]\n"
@@ -32,6 +36,11 @@ CODEX_CONFIG = {
 
 
 class HubLoginError(RuntimeError):
+    pass
+
+
+class HubTransportError(HubLoginError):
+    """The hub provider-auth relay could not be reached or did not reply."""
     pass
 
 
@@ -71,33 +80,39 @@ def socket_path(install):
     return Path("/tmp") / f"agentsdock-auth-{os.getuid()}-{digest}" / "socket"
 
 
-def request(install, backend, previous="", refresh=False):
+def request(install, backend, previous="", refresh=False, *, timeout=18):
     path = socket_path(install)
     try:
         info = path.parent.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise HubLoginError(FAILURE)
+    except OSError as exc:
+        raise HubTransportError(FAILURE) from exc
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise HubLoginError(FAILURE)
+    try:
         with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(18)
+            sock.settimeout(timeout)
             sock.connect(str(path))
             sock.sendall(json.dumps([backend, previous, refresh]).encode() + b"\n")
             with sock.makefile("rb") as stream:
-                result = json.loads(stream.readline(LIMIT))
-        if not isinstance(result, dict) or not isinstance(result.get("accessToken"), str) or not result["accessToken"]:
-            raise HubLoginError(FAILURE)
-        if backend == "gemini":
-            port = result.get("port")
-            if type(port) is not int or not 1 <= port <= 65535:
-                raise HubLoginError(FAILURE)
-            return {"accessToken": result["accessToken"], "port": port,
-                    "supportsAntigravity": result.get("supportsAntigravity") is True}
-        if backend == "codex":
-            if not isinstance(result.get("chatgptAccountId"), str) or not result["chatgptAccountId"]:
-                raise HubLoginError(FAILURE)
-            return {"accessToken": result["accessToken"], "chatgptAccountId": result["chatgptAccountId"]}
-        return {"accessToken": result["accessToken"]}
+                raw = stream.readline(LIMIT)
+        if not raw.endswith(b"\n"):
+            raise HubTransportError(FAILURE)
+        result = json.loads(raw)
     except (OSError, ValueError) as exc:
-        raise HubLoginError(FAILURE) from exc
+        raise HubTransportError(FAILURE) from exc
+    if not isinstance(result, dict) or not isinstance(result.get("accessToken"), str) or not result["accessToken"]:
+        raise HubLoginError(FAILURE)
+    if backend == "gemini":
+        port = result.get("port")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise HubLoginError(FAILURE)
+        return {"accessToken": result["accessToken"], "port": port,
+                "supportsAntigravity": result.get("supportsAntigravity") is True}
+    if backend == "codex":
+        if not isinstance(result.get("chatgptAccountId"), str) or not result["chatgptAccountId"]:
+            raise HubLoginError(FAILURE)
+        return {"accessToken": result["accessToken"], "chatgptAccountId": result["chatgptAccountId"]}
+    return {"accessToken": result["accessToken"]}
 
 
 def remote_relay(install):
@@ -152,7 +167,8 @@ def remote_relay(install):
                     sys.stdout.buffer.write(line)
                     sys.stdout.buffer.flush()
                     # No answer: the connection to the hub is dead. Waiting on would keep the lock.
-                    if not select.select([sys.stdin.buffer], [], [], ANSWER_SECONDS)[0]:
+                    wait_seconds = min(ANSWER_SECONDS, PROBE_ANSWER_SECONDS) if line == PROBE else ANSWER_SECONDS
+                    if not select.select([sys.stdin.buffer], [], [], wait_seconds)[0]:
                         return
                     reply = sys.stdin.buffer.readline(LIMIT)
                     if not reply.endswith(b"\n"):

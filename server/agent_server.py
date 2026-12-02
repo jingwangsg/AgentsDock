@@ -63797,14 +63797,68 @@ def auth_failure_text(value: str) -> bool:
     ))
 
 
+CURSOR_HUB_TOKEN_EXPIRY_MARGIN_SECONDS = 90
+CURSOR_HUB_CACHED_REQUEST_TIMEOUT_SECONDS = 4
+CURSOR_HUB_TOKEN_CACHE_LOCK = threading.Lock()
+# In-memory fallback for HUB_PROVIDER_INSTALL Cursor JWTs when the hub SSH auth relay is unreachable.
+# Never persisted to disk; cleared immediately if a reachable hub denies the grant.
+CURSOR_HUB_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+
+
 def cursor_hub_env(env: dict[str, str]) -> dict[str, str]:
-    grant = hub_provider_auth.request(HUB_PROVIDER_INSTALL, "cursor")
+    cache_key = str(Path(HUB_PROVIDER_INSTALL).resolve()) if HUB_PROVIDER_INSTALL else None
+    cached_token: str | None = None
+    cached_exp = 0.0
+    now = time.time()
+    if cache_key is not None:
+        with CURSOR_HUB_TOKEN_CACHE_LOCK:
+            cached = CURSOR_HUB_TOKEN_CACHE.get(cache_key)
+            if cached is not None:
+                if cached[1] > now + CURSOR_HUB_TOKEN_EXPIRY_MARGIN_SECONDS:
+                    cached_token, cached_exp = cached
+                else:
+                    CURSOR_HUB_TOKEN_CACHE.pop(cache_key, None)
+    try:
+        if cached_token is not None and cached_exp > now + 300:
+            grant = hub_provider_auth.request(
+                HUB_PROVIDER_INSTALL,
+                "cursor",
+                timeout=CURSOR_HUB_CACHED_REQUEST_TIMEOUT_SECONDS,
+            )
+        else:
+            grant = hub_provider_auth.request(HUB_PROVIDER_INSTALL, "cursor")
+    except hub_provider_auth.HubTransportError:
+        if cached_token is None or cached_exp <= time.time() + CURSOR_HUB_TOKEN_EXPIRY_MARGIN_SECONDS:
+            raise
+        logger.info("Using cached in-memory Cursor hub token while hub auth relay is unavailable")
+        token = cached_token
+    except hub_provider_auth.HubLoginError:
+        # Reachable hub explicitly denied the grant (e.g. signed out): drop any cached token.
+        if cache_key is not None:
+            with CURSOR_HUB_TOKEN_CACHE_LOCK:
+                CURSOR_HUB_TOKEN_CACHE.pop(cache_key, None)
+        raise
+    else:
+        token = grant["accessToken"]
+        if cache_key is not None:
+            exp = 0.0
+            try:
+                raw_exp = hub_provider_auth.claims(token).get("exp")
+                if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) and math.isfinite(raw_exp):
+                    exp = float(raw_exp)
+            except hub_provider_auth.HubLoginError:
+                pass
+            with CURSOR_HUB_TOKEN_CACHE_LOCK:
+                if exp > time.time() + CURSOR_HUB_TOKEN_EXPIRY_MARGIN_SECONDS:
+                    CURSOR_HUB_TOKEN_CACHE[cache_key] = (token, exp)
+                else:
+                    CURSOR_HUB_TOKEN_CACHE.pop(cache_key, None)
     # Cursor persists --auth-token into its active credential store, even on a failed turn.
     clean = {k: v for k, v in env.items() if k.upper() not in {
         "CURSOR_API_KEY", "CURSOR_API_ENDPOINT", "CURSOR_API_BASE_URL", "CURSOR_BACKEND_URL", "CURSOR_WEBSITE_URL",
         "CURSOR_AGENT_CLI_AUTHLESS_MODE",
     }}
-    return {**clean, "CURSOR_AUTH_TOKEN": grant["accessToken"], "AGENT_CLI_CREDENTIAL_STORE": "memory"}
+    return {**clean, "CURSOR_AUTH_TOKEN": token, "AGENT_CLI_CREDENTIAL_STORE": "memory"}
 
 
 def cursor_catalog_command(cmd: list[str]) -> str:

@@ -87,12 +87,14 @@ class StaleRelayTests(unittest.IsolatedAsyncioTestCase):
         self.path = auth.socket_path(self.install)
         self.addCleanup(shutil.rmtree, self.path.parent, True)
 
-    async def start_relay(self, answer_seconds=None):
+    async def start_relay(self, answer_seconds=None, probe_answer_seconds=None):
         # -I as in production: it ignores PYTHONPATH, hence the sys.path line. The relay is its own process,
         # so its wait for an answer is shortened there.
         program = ["import sys", "sys.path.insert(0, sys.argv[2])", "import hub_provider_auth as auth"]
         if answer_seconds is not None:
             program.append(f"auth.ANSWER_SECONDS = {answer_seconds}")
+        if probe_answer_seconds is not None:
+            program.append(f"auth.PROBE_ANSWER_SECONDS = {probe_answer_seconds}")
         program.append("auth.remote_relay(sys.argv[1])")
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-c", "\n".join(program), str(self.install), str(Path(auth.__file__).parent),
@@ -146,6 +148,19 @@ class StaleRelayTests(unittest.IsolatedAsyncioTestCase):
         finally:
             forward.cancel()
             await asyncio.gather(forward, return_exceptions=True)
+
+    async def test_probe_uses_shorter_probe_timeout_instead_of_full_answer_seconds(self):
+        stale = await self.start_relay(answer_seconds=120, probe_answer_seconds=0.2)
+        await self.proof_after_challenge(stale)
+        await wait_until(lambda: self.path.is_socket(), 5)
+        blocked = await self.start_relay()
+        self.assertEqual(await asyncio.wait_for(blocked.wait(), 5), 1)
+        self.assertEqual(await asyncio.wait_for(stale.stdout.readline(), 5), auth.PROBE)
+        started = time.monotonic()
+        self.assertEqual(await asyncio.wait_for(stale.wait(), 3), 0)
+        self.assertLess(time.monotonic() - started, 2.0)
+        proof = await self.proof_after_challenge(await self.start_relay())
+        self.assertEqual(len(proof), 65)
 
 
 class DelegatedLoginTests(unittest.IsolatedAsyncioTestCase):
@@ -228,3 +243,150 @@ class DelegatedLoginTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(server, "resolve_cursor_executable", return_value="fixture-cursor"), \
                     patch.object(server, "runtime_command", side_effect=renew):
                 self.assertEqual(server.hub_cursor_access_token(), renewed)
+
+
+class CursorHubTokenCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.install = Path(temp.name)
+        proof = self.install / ".hub-provider-proof"
+        proof.write_text("d" * 64)
+        proof.chmod(0o600)
+        self.path = auth.socket_path(self.install)
+        self.addCleanup(shutil.rmtree, self.path.parent, True)
+        self.addCleanup(server.CURSOR_HUB_TOKEN_CACHE.clear)
+        server.CURSOR_HUB_TOKEN_CACHE.clear()
+
+    async def start_relay(self, answer_seconds=None):
+        program = ["import sys", "sys.path.insert(0, sys.argv[2])", "import hub_provider_auth as auth"]
+        if answer_seconds is not None:
+            program.append(f"auth.ANSWER_SECONDS = {answer_seconds}")
+        program.append("auth.remote_relay(sys.argv[1])")
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", "\n".join(program), str(self.install), str(Path(auth.__file__).parent),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        self.addAsyncCleanup(self.end_relay, proc)
+        return proc
+
+    async def end_relay(self, proc):
+        if proc.returncode is None:
+            proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), 3)
+
+    async def test_falls_back_to_in_memory_jwt_when_hub_disconnects_or_hangs(self):
+        jwt = codex_token("cursor-user", expiry=time.time() + 3600)
+        relay = await self.start_relay()
+        issue = AsyncMock(return_value={"accessToken": jwt})
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                online = await asyncio.to_thread(server.cursor_hub_env, {"HOME": str(self.install)})
+            self.assertEqual(online["CURSOR_AUTH_TOKEN"], jwt)
+            self.assertEqual(online["AGENT_CLI_CREDENTIAL_STORE"], "memory")
+        finally:
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
+        self.assertFalse(self.path.exists())
+        with self.assertRaises(auth.HubTransportError):
+            await asyncio.to_thread(auth.request, self.install, "cursor")
+
+        # Clean disconnect: socket is gone, in-memory cache keeps Cursor running.
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            offline = await asyncio.to_thread(server.cursor_hub_env, {"HOME": str(self.install)})
+        self.assertEqual(offline["CURSOR_AUTH_TOKEN"], jwt)
+        self.assertEqual(offline["AGENT_CLI_CREDENTIAL_STORE"], "memory")
+
+        # Silent drop: relay accepts connection but hub never replies; fallback triggers after short cached timeout.
+        hanging = await self.start_relay(answer_seconds=30)
+        hanging.stdin.write(b"c" * 64 + b"\n")
+        await hanging.stdin.drain()
+        self.assertEqual(len(await asyncio.wait_for(hanging.stdout.readline(), 5)), 65)
+        await wait_until(lambda: self.path.is_socket(), 5)
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install), \
+                patch.object(server, "CURSOR_HUB_CACHED_REQUEST_TIMEOUT_SECONDS", 0.25):
+            started = time.monotonic()
+            stalled = await asyncio.to_thread(server.cursor_hub_env, {"HOME": str(self.install)})
+            elapsed = time.monotonic() - started
+        self.assertEqual(stalled["CURSOR_AUTH_TOKEN"], jwt)
+        self.assertLess(elapsed, 2.0)
+        # No credential file is written to disk.
+        self.assertEqual(sorted(p.name for p in self.install.iterdir()), [".hub-provider-proof"])
+
+    async def test_evicts_cache_and_fails_closed_on_explicit_hub_denial(self):
+        jwt = codex_token("cursor-user", expiry=time.time() + 3600)
+        calls = 0
+
+        async def issue(backend, previous, refresh):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"accessToken": jwt}
+            raise RuntimeError("signed out on hub")
+
+        relay = await self.start_relay()
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                first = await asyncio.to_thread(server.cursor_hub_env, {})
+                self.assertEqual(first["CURSOR_AUTH_TOKEN"], jwt)
+                with self.assertRaises(auth.HubLoginError) as ctx:
+                    await asyncio.to_thread(server.cursor_hub_env, {})
+                self.assertNotIsInstance(ctx.exception, auth.HubTransportError)
+        finally:
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
+        # Cache must be evicted so a subsequent disconnect also fails closed.
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubTransportError):
+                await asyncio.to_thread(server.cursor_hub_env, {})
+
+    async def test_does_not_reuse_near_expiry_cached_jwt(self):
+        near_expiry = codex_token("cursor-user", expiry=time.time() + 30)
+        relay = await self.start_relay()
+        issue = AsyncMock(return_value={"accessToken": near_expiry})
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                first = await asyncio.to_thread(server.cursor_hub_env, {})
+            self.assertEqual(first["CURSOR_AUTH_TOKEN"], near_expiry)
+        finally:
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubTransportError):
+                await asyncio.to_thread(server.cursor_hub_env, {})
+
+        # A cached entry whose expiry later falls inside the safety margin is also rejected.
+        cache_key = str(self.install.resolve())
+        server.CURSOR_HUB_TOKEN_CACHE[cache_key] = (near_expiry, time.time() + 30)
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubTransportError):
+                await asyncio.to_thread(server.cursor_hub_env, {})
+
+    async def test_bad_socket_parent_permissions_fail_closed_without_cache_fallback(self):
+        jwt = codex_token("cursor-user", expiry=time.time() + 3600)
+        relay = await self.start_relay()
+        issue = AsyncMock(return_value={"accessToken": jwt})
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                first = await asyncio.to_thread(server.cursor_hub_env, {})
+            self.assertEqual(first["CURSOR_AUTH_TOKEN"], jwt)
+        finally:
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
+        self.path.parent.chmod(0o755)
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubLoginError) as ctx:
+                await asyncio.to_thread(server.cursor_hub_env, {})
+            self.assertNotIsInstance(ctx.exception, auth.HubTransportError)
+        self.assertEqual(server.CURSOR_HUB_TOKEN_CACHE, {})

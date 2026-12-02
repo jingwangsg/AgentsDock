@@ -1,5 +1,17 @@
 # Public development log
 
+## 2026-12-02 — Remote Cursor in-memory hub JWT fallback & faster stale auth relay recovery
+
+- **Server (`server/hub_provider_auth.py`, `server/agent_server.py`, `server/README.md`, `server/tests/test_hub_provider_auth.py`):**
+  - Added `HubTransportError(HubLoginError)` in `hub_provider_auth.py` so `request()` distinguishes unreachable/timed-out/disconnected relay transport failures from explicit hub grant denials (`{}`) and socket-parent permission violations, and added an optional `timeout` keyword argument.
+  - Added `PROBE_ANSWER_SECONDS = 15` in `hub_provider_auth.py` so a stale remote relay lock holder receiving `PROBE` from a reconnecting hub exits after 15 s instead of waiting the full 120 s `ANSWER_SECONDS` (reserved for real login requests queued behind Gemini uploads).
+  - Updated `cursor_hub_env()` in `agent_server.py` to cache the latest valid hub-issued Cursor JWT in memory only (never written to disk), use a 4 s relay request timeout when a non-near-expiry cached JWT is available (`exp > now + 300`), fall back to the cached JWT (`exp > now + 90`) on `HubTransportError`, and immediately evict the cache and fail closed on explicit hub denial or socket security errors.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `test_hub_provider_auth` (`15/15`), `test_remote_servers` (`119/119`), and `test_run_cursor` (`152/152`, with one transient timeout test passing on immediate rerun) passed.
+  - Real isolated E2E (isolated authenticated `agent_server.py` with `AGENTSDOCK_HUB_PROVIDER_AUTH=1`, empty `HOME`, real `hub_provider_auth.py` relay, and real `cursor-agent` `2026.12.01-2cce722`): verified online Turn 1 succeeded and cached the JWT; clean relay shutdown (unlinked socket) allowed Turn 2 to succeed from memory; silent relay hang fell back after ~4 s and completed Turn 3; reconnected relay returning explicit denial (`{}`) failed Turn 4 closed (`Hub provider login is unavailable`) and evicted the cache so a subsequent offline Turn 5 also failed closed; scanned all 765 files across the isolated install/home/state/log tree and confirmed 0 JWT leaks to disk or logs.
+- **Untested boundaries:** Live remote server redeployment and hub restart (not deployed without explicit authorization); existing remote servers pick up this change on next redeploy.
+- Availability: source committed to `main` (not deployed, packaged, or released).
+
 ## 2026-12-01 — Remote bootstrap preflight warning for missing Claude/Cursor hook scripts
 
 - **Server (`server/remote_bootstrap.sh`, `server/tests/test_remote_bootstrap_env.py`):**
