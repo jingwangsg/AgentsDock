@@ -12,6 +12,13 @@ export const Polyline = 'Polyline'
 export const Polygon = 'Polygon'
 export const G = 'G'
 export const KeyboardController = { async dismiss(_options?: unknown) {} }
+export const KeyboardAvoidingView = 'KeyboardAvoidingView'
+export let mockImagePickerResult: { canceled: boolean; assets: Array<{ uri: string; fileName?: string; mimeType?: string }> } = { canceled: true, assets: [] }
+export function setMockImagePickerResult(next: typeof mockImagePickerResult): void { mockImagePickerResult = next }
+export async function launchImageLibraryAsync() { return mockImagePickerResult }
+export let mockDocumentPickerResult: { canceled: boolean; assets: Array<{ uri: string; name: string; mimeType?: string }> } = { canceled: true, assets: [] }
+export function setMockDocumentPickerResult(next: typeof mockDocumentPickerResult): void { mockDocumentPickerResult = next }
+export async function getDocumentAsync() { return mockDocumentPickerResult }
 // react-native-screens: the material overlay host draws through it.
 export const FullWindowOverlay = 'FullWindowOverlay'
 // expo-font: the material fonts load at once.

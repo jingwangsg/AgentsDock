@@ -2,6 +2,7 @@ import React, { forwardRef, useImperativeHandle } from 'react'
 
 // A browser tab's native pieces: the web view is a host element, and routing resolves as the test sets it.
 export const injectedScripts: string[] = []
+export const reloadCalls: number[] = []
 export const routeCalls: unknown[][] = []
 export const suspendCalls: string[] = []
 export const releaseCalls: string[] = []
@@ -19,6 +20,7 @@ export function setRouteHandler(handler: ((...args: unknown[]) => Promise<boolea
 
 export function resetBrowserTabMock() {
   injectedScripts.length = 0
+  reloadCalls.length = 0
   routeCalls.length = 0
   suspendCalls.length = 0
   releaseCalls.length = 0
@@ -43,7 +45,7 @@ const MockWebView = forwardRef(function MockWebView(props: Record<string, unknow
   useImperativeHandle(ref, () => ({
     goBack() {},
     goForward() {},
-    reload() {},
+    reload() { reloadCalls.push(Date.now()) },
     injectJavaScript(script: string) { injectedScripts.push(script) },
   }), [])
   return React.createElement('WebView', props)

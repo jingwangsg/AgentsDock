@@ -9,7 +9,7 @@ import { request as httpsRequest } from 'node:https'
 import { basename } from 'node:path'
 import { Readable } from 'node:stream'
 import { compactTimelineEvent, compactTimelineEvents } from '../shared/event-compaction'
-import { parseSyncedSideChat, type SyncedSideChat, parseSideQuestionAnswer, validateSideQuestionInput, type SideQuestionAnswer, type SideQuestionCancellation, type SideQuestionInput } from '../shared/side-questions'
+import { parseSyncedSideChat, type SyncedSideChat, parseSideQuestionAnswer, validateSideChatRewindInput, validateSideQuestionInput, type SideChatRewindInput, type SideQuestionAnswer, type SideQuestionCancellation, type SideQuestionInput } from '../shared/side-questions'
 import { parseChatInboxDelete, parseChatInboxPage } from '../shared/chat-inbox'
 import { parseWorkspaceGitStatus, validateWorkspaceGitAction, workspaceGitPath, workspaceGitSessionId,
   type WorkspaceGitAction, type WorkspaceGitDiff, type WorkspaceGitConflict, type WorkspaceGitView, WorkspaceGitRefs, WorkspaceGitCompare, WorkspaceGitCompareDiff, workspaceGitPointRef} from '../shared/workspace-git'
@@ -436,6 +436,12 @@ export class AgentServerClient {
   async clearSyncedSideChat(sessionId: string, sideChatId: string): Promise<SyncedSideChat> {
     return parseSyncedSideChat(await this.privilegedNativeRequest<unknown>(
       `/api/sessions/${encodeURIComponent(sessionId)}/side-chat/${encodeURIComponent(sideChatId)}`, { method: 'DELETE' }, undefined, 200, 8 * 1024 * 1024), sessionId)
+  }
+
+  async rewindSyncedSideChat(sessionId: string, input: SideChatRewindInput): Promise<SyncedSideChat> {
+    const body = validateSideChatRewindInput(input)
+    return parseSyncedSideChat(await this.privilegedNativeRequest<unknown>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/side-chat/rewind`, { method: 'POST', body: JSON.stringify(body) }, undefined, 200, 8 * 1024 * 1024), sessionId)
   }
 
   async askSideQuestion(sessionId: string, input: SideQuestionInput, signal?: AbortSignal): Promise<SideQuestionAnswer> {
@@ -3771,6 +3777,9 @@ function isPrivilegedNativeControlTarget(
     const expected = operation === 'diff' ? ['path', 'view'] : operation === 'conflict' ? ['path']
       : operation === 'compare' ? ['base', 'target'] : ['base', 'path', 'target']
     return method === 'GET' && keys.join(' ') === expected.join(' ')
+  }
+  if (/^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/side-chat\/rewind$/.test(path)) {
+    return !target.search && method === 'POST'
   }
   const syncedSideChat = /^\/api\/sessions\/[A-Za-z0-9_-]{1,128}\/side-chat(?:\/(?:requests\/)?[A-Za-z0-9_-]{1,128})?$/.exec(path)
   if (syncedSideChat) return !target.search && (path.endsWith('/side-chat') ? method === 'GET' || method === 'POST' : method === 'DELETE')

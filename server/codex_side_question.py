@@ -172,7 +172,8 @@ class NativeCodexSideChat:
                  provider_selection: dict | None = None, cwd: str | None = None,
                  fork_overrides: dict | None = None, turn_overrides: dict | None = None,
                  server_request_handler=None, durable: bool = False,
-                 resume_state: dict | None = None, persist_state=None, external_login=None):
+                 resume_state: dict | None = None, persist_state=None, external_login=None,
+                 fork_last_turn_id: str | None = None):
         if not isinstance(parent_thread_id, str) or not parent_thread_id.strip():
             raise SideQuestionError(409, "The parent Codex conversation is not available yet")
         self.parent_thread_id = parent_thread_id
@@ -185,6 +186,7 @@ class NativeCodexSideChat:
         self.server_request_handler = server_request_handler
         self.durable = durable
         self.resume_state = deepcopy(resume_state)
+        self.fork_last_turn_id = str(fork_last_turn_id).strip() if isinstance(fork_last_turn_id, str) and fork_last_turn_id.strip() else None
         self.persist_state = persist_state
         self.env = isolated_environment(env)
         self.external_login = external_login
@@ -205,6 +207,8 @@ class NativeCodexSideChat:
             self.sensitive_values = (provider_selection["api_key"],)
             self.protected_env_keys = (ENV_KEY,)
         self.thread_id: str | None = None
+        self.rollout_path: str | None = None
+        self.last_turn_id: str | None = None
         self._client: CodexAppServerClient | None = None
         self._temporary: tempfile.TemporaryDirectory | None = None
         self._opening: asyncio.Task | None = None
@@ -292,11 +296,17 @@ class NativeCodexSideChat:
             saved_id = self.resume_state.get("thread_id")
             if not self.durable or not isinstance(saved_id, str) or not saved_id or saved_id == self.parent_thread_id:
                 raise SideQuestionError(410, "Saved Codex side conversation is unavailable; clear Side chat")
-            params.pop("ephemeral", None)
             params.pop("path", None)
             if self.resume_state.get("path"):
                 params["path"] = self.resume_state["path"]
-            self.thread_id = await self._client.resume_thread(saved_id, params)
+            if self.fork_last_turn_id is not None:
+                # Rewind: fork the saved durable side thread at the last surviving turn.
+                self.thread_id = await self._client.fork_thread(saved_id, params, last_turn_id=self.fork_last_turn_id)
+                if self.thread_id == saved_id:
+                    raise SideQuestionError(503, "Codex did not create a rewound side conversation")
+            else:
+                params.pop("ephemeral", None)
+                self.thread_id = await self._client.resume_thread(saved_id, params)
         else:
             # Native ephemeral forks cannot carry deferGoalContinuation.
             self.thread_id = await self._client.fork_thread(self.parent_thread_id, params)
@@ -310,13 +320,28 @@ class NativeCodexSideChat:
         if self.durable:
             if metadata.get("ephemeral") is not False or not isinstance(metadata.get("path"), str):
                 raise SideQuestionError(503, "Codex did not save the native side conversation")
+            self.rollout_path = metadata["path"]
             if self.persist_state is not None:
                 await self.persist_state({"thread_id": self.thread_id, "path": metadata["path"]})
             await self._client.clear_thread_goal(self.thread_id)
         elif metadata.get("ephemeral") is not True or metadata.get("path") is not None:
             raise SideQuestionError(503, "Codex did not confirm an ephemeral side chat")
 
-    async def ask(self, question: str, *, on_step=None) -> str:
+    async def rewind_fork(self) -> dict[str, str]:
+        """Fork a saved durable thread at ``fork_last_turn_id`` and return its new state."""
+        if not self.durable or self.resume_state is None or not self.fork_last_turn_id:
+            raise SideQuestionError(409, "Codex side rewind requires a durable saved thread and target turn")
+        try:
+            await self._open()
+            if not self.thread_id or not self.rollout_path:
+                raise SideQuestionError(503, "Codex did not save the rewound side conversation")
+            return {"thread_id": self.thread_id, "path": self.rollout_path}
+        except CodexAppServerError:
+            raise SideQuestionError(409, "Codex could not rewind this side conversation to that turn; clear Side chat to start over") from None
+        finally:
+            await self.close()
+
+    async def ask(self, question: str, *, on_step=None, image_paths: list[str] | tuple[str, ...] = ()) -> str:
         if self._closed:
             raise SideQuestionError(409, "Side chat was closed; open a new side chat")
         if self._lock.locked():
@@ -332,8 +357,12 @@ class NativeCodexSideChat:
                 await asyncio.shield(self._opening)
                 if self._closed:
                     raise SideQuestionError(409, "Side chat was closed; open a new side chat")
+                inputs: list[dict] = [{"type": "text", "text": question}]
+                for image_path in image_paths:
+                    if isinstance(image_path, str) and image_path:
+                        inputs.append({"type": "localImage", "path": image_path})
                 turn = await self._client.start_turn(
-                    self.thread_id, [{"type": "text", "text": question}],
+                    self.thread_id, inputs,
                     overrides={**self.turn_overrides, **self.provider_turn_overrides},
                 )
                 answers: dict[str, str] = {}
@@ -359,6 +388,8 @@ class NativeCodexSideChat:
                         answer = "\n\n".join(answers.values()).strip()
                         if not answer:
                             raise SideQuestionError(502, "Codex did not return a side question answer")
+                        completed_id = completed.get("id")
+                        self.last_turn_id = str(completed_id).strip() if isinstance(completed_id, str) and completed_id.strip() else None
                         return answer
             except CodexAppServerError:
                 await self.close()

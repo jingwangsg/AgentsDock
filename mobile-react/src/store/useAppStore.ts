@@ -981,6 +981,7 @@ interface AppState {
   stopTurn(expectedGeneration?: number, expectedSessionId?: string): Promise<void>
   stopSessionTurn(sessionId: string, expectedGeneration?: number): Promise<void>
   attachFiles(files: UploadRef[], expectedGeneration?: number, expectedSessionId?: string): Promise<void>
+  addExistingUploads(files: AgentFile[], expectedGeneration?: number, expectedSessionId?: string): boolean
   removeUpload(fileId: string, expectedGeneration?: number, expectedSessionId?: string): void
   removeFailedUpload(fileUri: string, expectedGeneration?: number, expectedSessionId?: string): void
   updateSession(sessionId: string, patch: Partial<Pick<Session, 'title' | 'folder' | 'cwd' | 'backend' | 'model' | 'effort' | 'system_prompt' | 'provider_jobs_access' | 'gemini_permission_mode' | 'pinned' | 'archived' | 'handover_and_archive'>>, expectedGeneration?: number): Promise<boolean>
@@ -3760,6 +3761,31 @@ export const useAppStore = create<AppState>((set, get) => ({
         return
       }
     }
+  },
+  addExistingUploads(files, expectedGeneration, expectedSessionId) {
+    if (expectedGeneration !== undefined && expectedGeneration !== get().profileGeneration) return false
+    const id = expectedSessionId ?? get().selectedSessionId
+    if (!id || (expectedSessionId && get().selectedSessionId !== expectedSessionId)) return false
+    const target = get().sessions.find(session => session.id === id)
+    if (!target || target.archived) return false
+    const owned = files
+      .filter(file => !file.session_id || file.session_id === id)
+      .map(file => sanitizeTimelineFile(file) ?? file)
+    if (!owned.length) return false
+    set(state => {
+      const snapshot = state.snapshots[id]
+      const mergedSnapshotFiles = snapshot ? mergeFiles(snapshot.files, owned) : []
+      return {
+        uploads: { ...state.uploads, [id]: mergeFiles(state.uploads[id] ?? [], owned) },
+        snapshots: snapshot ? snapshotMapWith(state.snapshots, id, {
+          ...snapshot,
+          files: mergedSnapshotFiles,
+          filesTotal: Math.max(snapshot.filesTotal, mergedSnapshotFiles.length),
+          cachedAt: Date.now(),
+        }) : state.snapshots,
+      }
+    })
+    return true
   },
   removeUpload(fileId, expectedGeneration, expectedSessionId) {
     if (expectedGeneration !== undefined && expectedGeneration !== get().profileGeneration) return

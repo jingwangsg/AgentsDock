@@ -15,8 +15,28 @@ function initialState(): AppState {
     health: null,
     sessions: [],
     snapshots: {},
+    uploads: {},
     activeSessionIds: new Set<string>(),
     fontScale: 1,
+    addExistingUploads: (files, expectedGeneration, expectedSessionId) => {
+      const state = useAppStore.getState()
+      const sid = expectedSessionId ?? state.selectedSessionId
+      if (!sid) return false
+      if (expectedGeneration !== undefined && state.profileGeneration !== expectedGeneration) return false
+      if (expectedSessionId !== undefined && state.selectedSessionId !== expectedSessionId) return false
+      if (files.length === 0) return true
+      const current = state.uploads[sid] ?? []
+      const seen = new Set(current.map(item => item.id))
+      const added = files.filter(item => {
+        if (!item?.id || seen.has(item.id)) return false
+        seen.add(item.id)
+        return true
+      })
+      if (added.length > 0) {
+        useAppStore.setState({ uploads: { ...state.uploads, [sid]: [...current, ...added] } })
+      }
+      return true
+    },
   } as AppState
 }
 

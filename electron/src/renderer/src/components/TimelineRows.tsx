@@ -1262,11 +1262,20 @@ function summarizeTrace(events: Event[], sessionId: string, toolCount: number): 
     }
     if (event.session_id === sessionId && event.type === 'code_diff' && event.run_id) canonicalDiff = event
   }
+  const supersededCursorRetryNotice = Boolean(
+    lastThought
+    && lastTool
+    && lastTool.seq > lastThought.seq
+    && lastThought.type === 'reasoning_summary'
+    && lastThought.phase === 'commentary'
+    && lastThought.backend === 'cursor'
+    && lastThought.imported !== true
+  )
   return {
     toolCount,
     summaryCount,
     preview: boundedTracePreview(
-      traceSummaryPreview(lastThought ? traceReasoningText(lastThought) : '') || toolHeadline(lastTool),
+      (!supersededCursorRetryNotice && lastThought ? traceSummaryPreview(traceReasoningText(lastThought)) : '') || toolHeadline(lastTool),
       TRACE_HEADER_PREVIEW_CHARS
     ),
     canonicalDiff

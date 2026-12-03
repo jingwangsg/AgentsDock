@@ -248,6 +248,7 @@ export interface AgentsDockAPI {
     submit?(scope: import('./side-questions').SideQuestionScope, sessionId: string, input: import('./side-questions').SideQuestionInput): Promise<import('./side-questions').SyncedSideChat>
     stop?(scope: import('./side-questions').SideQuestionScope, sessionId: string, requestId: string): Promise<import('./side-questions').SyncedSideChat>
     clear?(scope: import('./side-questions').SideQuestionScope, sessionId: string, sideChatId: string): Promise<import('./side-questions').SyncedSideChat>
+    rewind?(scope: import('./side-questions').SideQuestionScope, sessionId: string, input: import('./side-questions').SideChatRewindInput): Promise<import('./side-questions').SyncedSideChat>
     ask(scope: import('./side-questions').SideQuestionScope, sessionId: string, input: import('./side-questions').SideQuestionInput): Promise<import('./side-questions').SideQuestionAnswer>
     cancel(scope: import('./side-questions').SideQuestionScope, sessionId: string, requestId: string): Promise<import('./side-questions').SideQuestionCancellation>
     close?(scope: import('./side-questions').SideQuestionScope, sessionId: string, sideChatId: string): Promise<void>
@@ -644,6 +645,7 @@ export interface AgentsDockAPI {
     stageNativeFile(file: File): Promise<NativeFileRef | null>
     stageNativeFiles?(files: File[]): Promise<Array<NativeFileRef | null>>
     stageClipboardImage(data: ArrayBuffer, name: string, type: string): Promise<NativeFileRef>
+    stageTextAttachment(content: string, name: string): Promise<NativeFileRef>
     upload(sessionId: string, paths: string[]): Promise<AgentFile[]>
     list(sessionId: string, offset?: number, limit?: number, contentPrefix?: string): Promise<FilesPage>
     findEvent(sessionId: string, fileId: string): Promise<Event | null>

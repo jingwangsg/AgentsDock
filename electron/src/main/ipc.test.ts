@@ -86,12 +86,14 @@ describe('Team Hub IPC registration', () => {
   })
 
   it('routes synced side-chat operations through scoped native IPC', async () => {
-    const methods = { readSyncedSideChat: vi.fn(), submitSyncedSideChat: vi.fn(), stopSyncedSideChat: vi.fn(), clearSyncedSideChat: vi.fn() }
+    const methods = { readSyncedSideChat: vi.fn(), submitSyncedSideChat: vi.fn(), stopSyncedSideChat: vi.fn(), clearSyncedSideChat: vi.fn(), rewindSyncedSideChat: vi.fn() }
     registerIpc(methods as unknown as AppService, {} as AppUpdateManager)
     const scope = { profileId: 'server-a', profileGeneration: 7, serverIdentity: 'verified-a' }
     const input = { request_id: 'request-a', question: 'Why?', side_chat_id: 'side-a' }
+    const rewind = { side_chat_id: 'side-a', to_request_id: 'request-a', expected_revision: 1 }
     const cases = [['read', 'readSyncedSideChat', undefined], ['submit', 'submitSyncedSideChat', input],
-      ['stop', 'stopSyncedSideChat', 'request-a'], ['clear', 'clearSyncedSideChat', 'side-a']] as const
+      ['stop', 'stopSyncedSideChat', 'request-a'], ['clear', 'clearSyncedSideChat', 'side-a'],
+      ['rewind', 'rewindSyncedSideChat', rewind]] as const
     for (const [operation, name, arg] of cases) {
       const args = arg === undefined ? [scope, 'chat-a'] : [scope, 'chat-a', arg]
       await harness.handlers.get(`side-chat:${operation}`)?.(trustedEvent, ...args)
@@ -876,6 +878,7 @@ describe('native file IPC registration', () => {
       chooseFiles: vi.fn().mockResolvedValue([]),
       stageNativeFiles: vi.fn().mockResolvedValue([{ path: '/tmp/native.txt', name: 'native.txt', size: 1 }]),
       stageClipboardImage: vi.fn().mockReturnValue({ path: '/tmp/image.png', name: 'image.png', size: 1 }),
+      stageTextAttachment: vi.fn().mockReturnValue({ path: '/tmp/side-chat.md', name: 'side-chat.md', size: 10, type: 'text/markdown' }),
       uploadFiles: vi.fn().mockResolvedValue([])
     }
     const service = new Proxy(methods, {
@@ -887,11 +890,13 @@ describe('native file IPC registration', () => {
     await harness.handlers.get('files:choose')?.(trustedEvent)
     await harness.handlers.get('files:stage-native-batch')?.(trustedEvent, ['/tmp/native.txt'])
     await harness.handlers.get('files:stage-clipboard')?.(trustedEvent, bytes, 'image.png', 'image/png')
+    await harness.handlers.get('files:stage-text')?.(trustedEvent, '# Side chat\n', 'side-chat.md')
     await harness.handlers.get('files:upload')?.(trustedEvent, 'chat-a', ['/tmp/image.png'])
 
     expect(methods.chooseFiles).toHaveBeenCalledWith(1)
     expect(methods.stageNativeFiles).toHaveBeenCalledWith(1, ['/tmp/native.txt'])
     expect(methods.stageClipboardImage).toHaveBeenCalledWith(1, bytes, 'image.png', 'image/png')
+    expect(methods.stageTextAttachment).toHaveBeenCalledWith(1, '# Side chat\n', 'side-chat.md')
     expect(methods.uploadFiles).toHaveBeenCalledWith(1, 'chat-a', ['/tmp/image.png'])
   })
 })

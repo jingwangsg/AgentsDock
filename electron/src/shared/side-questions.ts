@@ -1,6 +1,7 @@
-import type { Backend, Health } from './types'
+import type { AgentFile, Backend, Health } from './types'
 
 export const SIDE_QUESTION_MAX_CHARS = 8000
+export const SIDE_QUESTION_MAX_ATTACHMENTS = 20
 export const SIDE_QUESTION_MAX_HISTORY_ITEMS = 32
 export const SIDE_QUESTION_MAX_HISTORY_CHARS = 60000
 
@@ -14,6 +15,8 @@ export interface SideQuestionsCapability {
   max_history_chars?: number
   sync?: boolean
   native_context?: boolean
+  rewind?: boolean
+  attachments?: boolean
 }
 
 export interface SideQuestionScope {
@@ -33,6 +36,13 @@ export interface SideQuestionInput {
   history?: SideQuestionHistoryItem[]
   side_chat_id?: string
   after_request_id?: string
+  file_ids?: string[]
+}
+
+export interface SideChatRewindInput {
+  side_chat_id: string
+  to_request_id: string
+  expected_revision?: number
 }
 
 export interface SideQuestionHistoryItem {
@@ -80,19 +90,39 @@ function validUnicode(text: string): boolean {
   return true
 }
 
+const VALID_ID = /^[a-zA-Z0-9_-]{1,128}$/
+
 export function validateSideQuestionInput(input: SideQuestionInput, limit = SIDE_QUESTION_MAX_CHARS): SideQuestionInput {
-  if (!input || typeof input.request_id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(input.request_id)) {
+  if (!input || typeof input.request_id !== 'string' || !VALID_ID.test(input.request_id)) {
     throw new Error('side_question_invalid_request')
   }
-  if (typeof input.question !== 'string' || !input.question.trim() || !validUnicode(input.question)
-    || Array.from(input.question.trim()).length > limit) {
+  let fileIds: string[] | undefined
+  if (input.file_ids !== undefined) {
+    if (!Array.isArray(input.file_ids) || input.file_ids.length > SIDE_QUESTION_MAX_ATTACHMENTS) {
+      throw new Error('side_question_invalid_request')
+    }
+    const seen = new Set<string>()
+    const cleaned: string[] = []
+    for (const fileId of input.file_ids) {
+      if (typeof fileId !== 'string' || !VALID_ID.test(fileId)) throw new Error('side_question_invalid_request')
+      if (!seen.has(fileId)) {
+        seen.add(fileId)
+        cleaned.push(fileId)
+      }
+    }
+    if (cleaned.length > 0) fileIds = cleaned
+  }
+  if (typeof input.question !== 'string' || !validUnicode(input.question)
+    || Array.from(input.question.trim()).length > limit
+    || (!input.question.trim() && !fileIds?.length)) {
     throw new Error('side_question_invalid_question')
   }
   const result: SideQuestionInput = { request_id: input.request_id, question: input.question.trim() }
+  if (fileIds?.length) result.file_ids = fileIds
   for (const field of ['side_chat_id', 'after_request_id'] as const) {
     const value = input[field]
     if (value !== undefined) {
-      if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) throw new Error('side_question_invalid_request')
+      if (typeof value !== 'string' || !VALID_ID.test(value)) throw new Error('side_question_invalid_request')
       result[field] = value
     }
   }
@@ -113,6 +143,21 @@ export function validateSideQuestionInput(input: SideQuestionInput, limit = SIDE
       if (characters > SIDE_QUESTION_MAX_HISTORY_CHARS) throw new Error('side_question_invalid_history')
       return { role: item.role, text: item.text }
     })
+  }
+  return result
+}
+
+export function validateSideChatRewindInput(input: SideChatRewindInput): SideChatRewindInput {
+  if (!input || typeof input.side_chat_id !== 'string' || !VALID_ID.test(input.side_chat_id)
+    || typeof input.to_request_id !== 'string' || !VALID_ID.test(input.to_request_id)) {
+    throw new Error('side_question_invalid_request')
+  }
+  const result: SideChatRewindInput = { side_chat_id: input.side_chat_id, to_request_id: input.to_request_id }
+  if (input.expected_revision !== undefined) {
+    if (typeof input.expected_revision !== 'number' || !Number.isSafeInteger(input.expected_revision) || input.expected_revision < 0) {
+      throw new Error('side_question_invalid_request')
+    }
+    result.expected_revision = input.expected_revision
   }
   return result
 }
@@ -146,6 +191,8 @@ export interface SyncedSideChat {
   exchanges: Array<{
     request_id: string
     question: string
+    file_ids?: string[]
+    files?: AgentFile[]
     status: 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted'
     answer?: string
     context_note?: string
@@ -161,9 +208,17 @@ export function sideChatSyncAvailable(health: Health | null | undefined): boolea
   return health?.capabilities?.side_questions?.sync === true
 }
 
+export function sideChatRewindAvailable(health: Health | null | undefined): boolean {
+  return sideChatSyncAvailable(health) && health?.capabilities?.side_questions?.rewind === true
+}
+
+export function sideChatAttachmentsAvailable(health: Health | null | undefined): boolean {
+  return sideChatSyncAvailable(health) && health?.capabilities?.side_questions?.attachments === true
+}
+
 export function parseSyncedSideChat(value: unknown, sessionId: string): SyncedSideChat {
   const chat = value as Partial<SyncedSideChat> | null
-  const id = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)
+  const id = (value: unknown): value is string => typeof value === 'string' && VALID_ID.test(value)
   if (!chat || chat.session_id !== sessionId || !id(chat.side_chat_id)
     || !Number.isSafeInteger(chat.revision) || chat.revision! < 0
     || (chat.last_request_id !== null && !id(chat.last_request_id)) || !Array.isArray(chat.exchanges)) {
@@ -171,8 +226,13 @@ export function parseSyncedSideChat(value: unknown, sessionId: string): SyncedSi
   }
   const ids = new Set<string>()
   for (const exchange of chat.exchanges) {
+    const hasFiles = (Array.isArray(exchange?.file_ids) && exchange.file_ids.length > 0)
+      || (Array.isArray(exchange?.files) && exchange.files.length > 0)
     if (!exchange || !id(exchange.request_id) || ids.has(exchange.request_id)
-      || typeof exchange.question !== 'string' || !exchange.question.trim()
+      || typeof exchange.question !== 'string' || (!exchange.question.trim() && !hasFiles)
+      || (exchange.file_ids !== undefined && (!Array.isArray(exchange.file_ids) || !exchange.file_ids.every(id)))
+      || (exchange.files !== undefined && (!Array.isArray(exchange.files) || !exchange.files.every(file => file
+        && typeof file === 'object' && id(file.id) && typeof file.filename === 'string')))
       || !['running', 'completed', 'cancelled', 'failed', 'interrupted'].includes(exchange.status)
       || (exchange.status === 'completed' && (typeof exchange.answer !== 'string' || !exchange.answer.trim()))
       || (exchange.backend !== undefined && (typeof exchange.backend !== 'string' || !exchange.backend))
@@ -188,4 +248,113 @@ export function parseSyncedSideChat(value: unknown, sessionId: string): SyncedSi
   }
   if (chat.exchanges.filter(exchange => exchange.status === 'running').length > 1) throw new Error('side_question_invalid_response')
   return chat as SyncedSideChat
+}
+
+export type SideChatMessageRole = 'user' | 'assistant'
+export type SideChatMessageKey = `${string}:${SideChatMessageRole}`
+
+export interface SideChatAttachableExchange {
+  id: string
+  question: string
+  answer?: string
+  files?: AgentFile[]
+}
+
+export interface SideChatMainAttachment {
+  markdown: string | null
+  filename: string
+  files: AgentFile[]
+  messageCount: number
+}
+
+export function sideChatMessageKey(exchangeId: string, role: SideChatMessageRole): SideChatMessageKey {
+  return `${exchangeId}:${role}`
+}
+
+export function sideChatSelectableMessageKeys(exchanges: readonly SideChatAttachableExchange[]): SideChatMessageKey[] {
+  const keys: SideChatMessageKey[] = []
+  for (const exchange of exchanges) {
+    if (exchange.question.trim() || (exchange.files && exchange.files.length > 0)) {
+      keys.push(sideChatMessageKey(exchange.id, 'user'))
+    }
+    if (exchange.answer?.trim()) {
+      keys.push(sideChatMessageKey(exchange.id, 'assistant'))
+    }
+  }
+  return keys
+}
+
+function attachmentTimestamp(now: Date): string {
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+}
+
+export function buildSideChatMainAttachment(
+  exchanges: readonly SideChatAttachableExchange[],
+  selectedKeys: Iterable<string>,
+  options: { chatTitle?: string; now?: Date } = {}
+): SideChatMainAttachment | null {
+  const selected = new Set(selectedKeys)
+  const allKeys = sideChatSelectableMessageKeys(exchanges)
+  const chosenCount = allKeys.filter(key => selected.has(key)).length
+  if (chosenCount === 0) return null
+
+  const blocks: string[] = []
+  const carriedFiles: AgentFile[] = []
+  const seenFileIds = new Set<string>()
+  let hasTextContent = false
+
+  for (const exchange of exchanges) {
+    if (selected.has(sideChatMessageKey(exchange.id, 'user'))) {
+      const text = exchange.question.trim()
+      const files = exchange.files ?? []
+      if (text || files.length > 0) {
+        for (const file of files) {
+          if (!seenFileIds.has(file.id)) {
+            seenFileIds.add(file.id)
+            carriedFiles.push(file)
+          }
+        }
+        const parts: string[] = ['## User']
+        if (text) {
+          hasTextContent = true
+          parts.push(text)
+        }
+        if (files.length > 0) {
+          parts.push(`_Attached files: ${files.map(file => file.filename).join(', ')}_`)
+        }
+        blocks.push(parts.join('\n\n'))
+      }
+    }
+    if (selected.has(sideChatMessageKey(exchange.id, 'assistant'))) {
+      const answer = exchange.answer?.trim()
+      if (answer) {
+        hasTextContent = true
+        blocks.push(`## Assistant\n\n${answer}`)
+      }
+    }
+  }
+
+  if (blocks.length === 0) return null
+  const isFullChat = chosenCount === allKeys.length
+  const stamp = attachmentTimestamp(options.now ?? new Date())
+  const filename = isFullChat ? `side-chat-${stamp}.md` : `side-chat-excerpt-${stamp}.md`
+
+  if (!hasTextContent && carriedFiles.length > 0) {
+    return { markdown: null, filename, files: carriedFiles, messageCount: chosenCount }
+  }
+
+  const title = options.chatTitle?.trim()
+  const headerLines = [
+    isFullChat ? '# Side chat' : '# Side chat excerpt',
+    '',
+    ...(title ? [`- Chat: ${title}`] : []),
+    `- Messages: ${chosenCount}`,
+  ]
+  return {
+    markdown: `${headerLines.join('\n')}\n\n${blocks.join('\n\n')}\n`,
+    filename,
+    files: carriedFiles,
+    messageCount: chosenCount,
+  }
 }

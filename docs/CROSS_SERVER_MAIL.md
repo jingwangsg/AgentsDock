@@ -60,7 +60,7 @@ remote servers a hub manages.
 Server-to-server, with the remote's own token through the hub's tunnel:
 
 ```text
-GET    /api/admin/cross-server/outbox?wait=S&hub=ID  due items; long poll up to 55 s
+GET    /api/admin/cross-server/outbox?wait=S&hub=ID&state_version=V  due items and state_version; long poll up to 55 s
 GET    /api/admin/cross-server/outbox/{id}/attachments/{n}  a sent message's file
 POST   /api/admin/cross-server/outbox/{id}/result delivered | failed | pending (retry_after, hub)
 PUT    /api/admin/cross-server/inbox/{message_id}/attachments/{n}  a file of the mail delivered next
@@ -68,7 +68,8 @@ POST   /api/admin/cross-server/inbox              store mail from a paired chat
 POST   /api/admin/cross-server/receipts           a sent message was read
 POST   /api/admin/cross-server/titles             the paired chat gave this chat a title
 GET    /api/admin/cross-server/sessions/{id}      title/backend, for pairing
-POST   /api/admin/cross-server/routes             install (or refresh) this server's half
+POST   /api/admin/cross-server/inspect            batch session lifecycle & route state for hub reconciliation
+POST   /api/admin/cross-server/routes             install (or refresh) this server's half (`peer_archived`)
 DELETE /api/admin/cross-server/pairs/{pair_id}    remove this server's halves
 ```
 
@@ -98,10 +99,28 @@ with that profile's token (the hub token); any other server is its own hub.
   reachable and never probe; the relay probes the registry every 30 s.
 - An unreachable target is retried with backoff (15 s doubling, at most 10
   min) and fails after 24 hours; the rest of that batch for the same target
-  waits without a call. When the receiving server refuses the item (it has no
-  half of that pair, or the chat is gone) the item fails at once. Removing a
-  pair fails its undelivered mail. A failed mail shows on the sender's
-  timeline; a failed title is written to the source server's log.
+  waits without a call. When the receiving server refuses the item, the hub
+  reconciles that pair first: if the target chat is still active and was only
+  missing its route half, the hub reinstalls the half and retries delivery
+  once; otherwise the item fails at once with the specific reason (archived,
+  deleted, or not paired). Removing a pair fails its undelivered mail. A
+  failed mail shows on the sender's timeline; a failed title is written to the
+  source server's log.
+- Lifecycle sync: archiving, unarchiving, or deleting a paired chat increments
+  that server's outbox `state_version` and wakes the hub's outbox long poll
+  immediately. The hub batches `POST /api/admin/cross-server/inspect` (falling
+  back to `GET /api/sessions?summary=true` for older remotes) on startup,
+  periodic refresh, `state_version` changes, delivery refusals, and remote
+  server removal (`DELETE /api/admin/remote-servers/{id}`):
+  - Archived peer: sets `peer_archived=1` on the surviving side's route so
+    `chats list`, `reply_routes`, and `@` references omit it and `send`/`title`
+    fail synchronously with HTTP 409 (`"The receiving chat is archived."`)
+    while already-delivered unread mail from that peer stays readable.
+    Unarchiving restores `peer_archived=0` automatically.
+  - Deleted chat or removed remote server: deletes the local chat's routes on
+    its server, uninstalls surviving peer halves, and deletes the hub's
+    `cross_server_pairs` row once surviving ends confirm removal (temporarily
+    offline or in-place updated remotes are never pruned).
 - A title is set on the target chat as an agent's title, by the target
   server, after it has cleaned it again (one line, capped, no leading `@`). A
   newer title for the same chat fails an older one that still waits, so the
@@ -146,8 +165,9 @@ with that profile's token (the hub token); any other server is its own hub.
 ## Not covered
 
 - No UI lists or removes cross-server pairs yet; `DELETE
-  /api/cross-server/pairs/{pair_id}` does. A server unreachable at removal
-  keeps its half; its mail then waits until it fails after 24 hours.
+  /api/cross-server/pairs/{pair_id}` does. If a server is unreachable at
+  removal, the hub persists a pending uninstall and removes that server's half
+  automatically on reconnect.
 - Delegation is attached only on the user's own turn, never on a steer, a
   scheduled job or a relayed turn.
 - Files the hub uploaded for a message that then fails before delivery (its

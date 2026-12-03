@@ -111,7 +111,7 @@ import { base64 } from '../lib/base64'
 import { normalizeServerURL } from '../lib/format'
 import { hubProxyBaseURL } from '../lib/server-profiles'
 import { parseProviderUsage, type ProviderUsageSnapshot, type UsageBackend } from '../lib/provider-usage'
-import { parseSyncedSideChat, type SyncedSideChat } from '../lib/side-chat'
+import { parseSyncedSideChat, type SideChatRewindInput, type SyncedSideChat } from '../lib/side-chat'
 import type { BackgroundActivityItem } from '../lib/background-activity'
 import { teamNetworkRequestPath } from '../lib/team-network'
 import { retriesStaleGitAction } from '../lib/workspace-changes'
@@ -492,7 +492,7 @@ export class AgentServerClient {
   readSideChat(sessionId: string): Promise<SyncedSideChat> {
     return this.sideChatRequest(sessionId, '')
   }
-  submitSideChat(sessionId: string, input: { request_id: string; question: string; side_chat_id: string; after_request_id?: string }): Promise<SyncedSideChat> {
+  submitSideChat(sessionId: string, input: { request_id: string; question: string; side_chat_id: string; after_request_id?: string; file_ids?: string[] }): Promise<SyncedSideChat> {
     return this.sideChatRequest(sessionId, '', { method: 'POST', body: JSON.stringify(input) })
   }
   stopSideChat(sessionId: string, requestId: string): Promise<SyncedSideChat> {
@@ -500,6 +500,9 @@ export class AgentServerClient {
   }
   clearSideChat(sessionId: string, sideChatId: string): Promise<SyncedSideChat> {
     return this.sideChatRequest(sessionId, `/${encodeURIComponent(sideChatId)}`, { method: 'DELETE' })
+  }
+  rewindSideChat(sessionId: string, input: SideChatRewindInput): Promise<SyncedSideChat> {
+    return this.sideChatRequest(sessionId, '/rewind', { method: 'POST', body: JSON.stringify(input) })
   }
   teamNetworkGet<T>(basePath: string, path: string): Promise<T> {
     return this.request(teamNetworkRequestPath(basePath, path), { redirect: 'error' }, 30_000, false, 'team-network')

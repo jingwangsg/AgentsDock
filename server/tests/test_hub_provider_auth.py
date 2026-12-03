@@ -3,6 +3,7 @@ import base64
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -390,3 +391,229 @@ class CursorHubTokenCacheTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.to_thread(server.cursor_hub_env, {})
             self.assertNotIsInstance(ctx.exception, auth.HubTransportError)
         self.assertEqual(server.CURSOR_HUB_TOKEN_CACHE, {})
+
+
+class HubAuthRuntimeDiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.install = Path(temp.name)
+        proof = self.install / ".hub-provider-proof"
+        proof.write_text("d" * 64)
+        proof.chmod(0o600)
+        self.path = auth.socket_path(self.install)
+        self.addCleanup(shutil.rmtree, self.path.parent, True)
+        self.addCleanup(server.CURSOR_HUB_TOKEN_CACHE.clear)
+        server.CURSOR_HUB_TOKEN_CACHE.clear()
+        with server.RUNTIME_DIAGNOSTICS_LOCK:
+            server.RUNTIME_DIAGNOSTICS.clear()
+            server.RUNTIME_DIAGNOSTIC_GENERATIONS.clear()
+        self.addCleanup(self._clear_diagnostics)
+
+    def _clear_diagnostics(self):
+        with server.RUNTIME_DIAGNOSTICS_LOCK:
+            server.RUNTIME_DIAGNOSTICS.clear()
+            server.RUNTIME_DIAGNOSTIC_GENERATIONS.clear()
+        task = server.HUB_AUTH_REFRESH_STATE.pop("task", None)
+        if isinstance(task, asyncio.Task) and not task.done():
+            task.cancel()
+
+    async def start_live_relay(self, issue):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", auth.__file__, str(self.install),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        forward = asyncio.create_task(auth.forward_requests(proc, "d" * 64, issue))
+
+        async def stop():
+            if proc.returncode is None:
+                proc.stdin.close()
+                await asyncio.wait_for(proc.wait(), 3)
+            if not forward.done():
+                forward.cancel()
+            await asyncio.gather(forward, return_exceptions=True)
+
+        self.addAsyncCleanup(stop)
+        await wait_until(lambda: self.path.is_socket(), 5)
+        return proc, forward, stop
+
+    async def test_cursor_hub_auth_probe_reports_hub_unavailable_not_local_cli_auth_error(self):
+        commands = []
+
+        def fake_cmd(cmd, *, env=None, **_kwargs):
+            commands.append((list(cmd), dict(env) if env else None))
+            if cmd[1:] == ["--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "2026.12.01\n", "")
+            if cmd[1:] == ["--list-models"]:
+                self.assertEqual(env["CURSOR_AUTH_TOKEN"], jwt)
+                return subprocess.CompletedProcess(cmd, list_models_rc, "auto - Auto\n", "sensitive-account@example.com")
+            raise AssertionError(cmd)
+
+        jwt = codex_token("cursor-user", expiry=time.time() + 3600)
+        list_models_rc = 0
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install), \
+                patch.object(server, "cursor_executable_resolution", return_value=("/bin/cursor-agent", "/bin/cursor-agent", (), None)), \
+                patch.object(server, "runtime_command", side_effect=fake_cmd), \
+                patch.object(server, "runner_env", return_value={}):
+            # 1. Relay socket absent: must report hub unavailability, never local CLI auth failure.
+            offline = await asyncio.to_thread(server.probe_runtime, server.BACKEND_CURSOR)
+            self.assertEqual(offline["status"], "error")
+            self.assertEqual(offline["message"], auth.FAILURE)
+            self.assertEqual(offline["action"], server.HUB_PROVIDER_AUTH_ACTION)
+            self.assertNotIn("output was omitted", offline["message"])
+            self.assertNotIn("cursor-agent status", offline["action"])
+            self.assertEqual([cmd for cmd, _ in commands], [["/bin/cursor-agent", "--version"]])
+
+            # 2. Relay online, CLI --list-models exits non-zero: must report CLI check failure without leaking stderr.
+            async def issue(_backend, _previous, _refresh):
+                return {"accessToken": jwt}
+
+            await self.start_live_relay(issue)
+            list_models_rc = 1
+            cli_err = await asyncio.to_thread(server.probe_runtime, server.BACKEND_CURSOR)
+            self.assertEqual(cli_err["status"], "error")
+            self.assertIn("authentication check failed; its output was omitted", cli_err["message"])
+            self.assertNotIn("sensitive-account", json.dumps(cli_err))
+
+            # 3. Relay online, CLI --list-models succeeds: ready via hub.
+            list_models_rc = 0
+            ready = await asyncio.to_thread(server.probe_runtime, server.BACKEND_CURSOR)
+            self.assertEqual(ready["status"], "ready")
+            self.assertTrue(ready["authenticated"])
+            self.assertEqual(ready["message"], "Signed in through the hub.")
+
+    async def test_stale_hub_auth_diagnostic_invalidates_immediately_when_relay_connects_or_rotates(self):
+        jwt = codex_token("hub-user", expiry=time.time() + 3600)
+        probe_calls = []
+
+        def fake_cmd(cmd, *, env=None, **_kwargs):
+            probe_calls.append(list(cmd))
+            if cmd[1:] == ["--version"]:
+                return subprocess.CompletedProcess(cmd, 0, "2026.12.01\n", "")
+            if cmd[1:] == ["--list-models"]:
+                self.assertEqual(env["CURSOR_AUTH_TOKEN"], jwt)
+                return subprocess.CompletedProcess(cmd, 0, "auto - Auto\n", "")
+            raise AssertionError(cmd)
+
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install), \
+                patch.object(server, "RUNTIME_DIAGNOSTIC_TTL_SECONDS", 300.0), \
+                patch.object(server, "cursor_executable_resolution", return_value=("/bin/cursor-agent", "/bin/cursor-agent", (), None)), \
+                patch.object(server.shutil, "which", return_value="/bin/codex"), \
+                patch.object(server, "runtime_command", side_effect=fake_cmd), \
+                patch.object(server, "runner_env", return_value={}):
+            # Startup probe ran BEFORE hub_provider_auth.py started -> cached error with _hub_auth_socket_sig=None.
+            first_cursor = await asyncio.to_thread(server.runtime_diagnostic, server.BACKEND_CURSOR, force=True)
+            first_codex = await asyncio.to_thread(server.runtime_diagnostic, server.BACKEND_CODEX, force=True)
+            self.assertEqual(first_cursor["status"], "error")
+            self.assertEqual(first_codex["status"], "error")
+            self.assertIsNone(first_cursor["_hub_auth_socket_sig"])
+            self.assertNotIn("_hub_auth_socket_sig", server.public_runtime_diagnostic(first_cursor))
+
+            # Still offline within TTL: uses cache without re-probing.
+            calls_before = len(probe_calls)
+            cached_again = await asyncio.to_thread(server.runtime_diagnostic, server.BACKEND_CURSOR)
+            self.assertEqual(cached_again["status"], "error")
+            self.assertEqual(len(probe_calls), calls_before)
+
+            # Now hub_provider_auth.py connects (still well inside the 300s TTL).
+            async def issue(backend, _previous, _refresh):
+                if backend == "codex":
+                    return {"accessToken": jwt, "chatgptAccountId": "workspace"}
+                return {"accessToken": jwt}
+
+            _, _, stop_first = await self.start_live_relay(issue)
+
+            # Turn admission (ensure_runtime_available) must immediately invalidate the stale error and succeed.
+            admitted = await server.ensure_runtime_available(server.BACKEND_CURSOR)
+            self.assertEqual(admitted["status"], "ready")
+            self.assertEqual(admitted["_executable"], "/bin/cursor-agent")
+
+            # Background health-driven refresh must self-heal remaining stale hub backends (codex) without manual Recheck.
+            server.schedule_stale_hub_auth_diagnostic_refresh()
+            await wait_until(
+                lambda: (server.RUNTIME_DIAGNOSTICS.get(server.BACKEND_CODEX) or {}).get("status") == "ready",
+                5,
+            )
+            self.assertEqual(server.runtime_diagnostics_snapshot()[server.BACKEND_CODEX]["status"], "ready")
+
+            # Relay rotation: a failure pinned to relay #1's socket inode immediately invalidates when relay #2 binds.
+            deny_codex = True
+
+            async def issue_two(backend, _previous, _refresh):
+                if backend == "codex" and deny_codex:
+                    raise RuntimeError("temporarily denied")
+                return {"accessToken": jwt, "chatgptAccountId": "workspace"}
+
+            await stop_first()
+            _, _, stop_second = await self.start_live_relay(issue_two)
+            failed = await asyncio.to_thread(server.runtime_diagnostic, server.BACKEND_CODEX, force=True)
+            self.assertEqual(failed["status"], "error")
+            self.assertIsNotNone(failed["_hub_auth_socket_sig"])
+
+            # Same socket still active -> stays cached (no probe storm).
+            calls_same_sock = len(probe_calls)
+            still_cached = await asyncio.to_thread(server.runtime_diagnostic, server.BACKEND_CODEX)
+            self.assertEqual(still_cached["status"], "error")
+            self.assertEqual(len(probe_calls), calls_same_sock)
+
+            # New relay binds fresh socket -> immediately invalidates and recovers!
+            deny_codex = False
+            await stop_second()
+            await self.start_live_relay(issue_two)
+            recovered = await server.ensure_runtime_available(server.BACKEND_CODEX)
+            self.assertEqual(recovered["status"], "ready")
+
+    async def test_startup_runtime_probe_waits_for_hub_auth_relay_before_probing_hub_backends(self):
+        jwt = codex_token("startup-user", expiry=time.time() + 3600)
+        probed_order = []
+
+        def fake_probe(backend):
+            probed_order.append((backend, server.hub_auth_socket_signature() is not None))
+            if backend in server.HUB_AUTH_BACKENDS and server.hub_auth_socket_signature() is None:
+                return server.runtime_diagnostic_payload(
+                    backend, "error", installed=True, authenticated=None,
+                    message=auth.FAILURE, action=server.HUB_PROVIDER_AUTH_ACTION,
+                )
+            return server.runtime_diagnostic_payload(
+                backend, "ready", installed=True, authenticated=True,
+                executable=f"/bin/{backend}",
+            )
+
+        async def issue(backend, _previous, _refresh):
+            return {"accessToken": jwt, "chatgptAccountId": "workspace"}
+
+        claude_models_release = asyncio.Event()
+
+        async def slow_claude_models():
+            await claude_models_release.wait()
+
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install), \
+                patch.object(server, "HUB_AUTH_STARTUP_WAIT_SECONDS", 5.0), \
+                patch.object(server, "HUB_AUTH_STARTUP_POLL_SECONDS", 0.05), \
+                patch.object(server, "probe_runtime", side_effect=fake_probe), \
+                patch.object(server, "discover_claude_native_models", return_value=([], "unavailable")), \
+                patch.object(server, "refresh_claude_native_models", side_effect=slow_claude_models):
+            startup_task = asyncio.create_task(server.startup_runtime_probe())
+            # Non-hub backends (claude, opencode) must probe right away without waiting for the relay.
+            await wait_until(lambda: any(b == server.BACKEND_CLAUDE for b, _ in probed_order), 3)
+            self.assertFalse(any(b in server.HUB_AUTH_BACKENDS for b, _ in probed_order))
+
+            # Hub finishes deploy and starts hub_provider_auth.py after server startup.
+            # Even while Claude native model discovery is still running, hub backends must become ready.
+            await self.start_live_relay(issue)
+            await wait_until(
+                lambda: all(
+                    (server.RUNTIME_DIAGNOSTICS.get(b) or {}).get("status") == "ready"
+                    for b in server.HUB_AUTH_BACKENDS
+                ),
+                5,
+            )
+            claude_models_release.set()
+            await asyncio.wait_for(startup_task, 5)
+
+        for backend in server.HUB_AUTH_BACKENDS:
+            self.assertEqual(server.RUNTIME_DIAGNOSTICS[backend]["status"], "ready")
+        hub_probes = [(b, sock_ready) for b, sock_ready in probed_order if b in server.HUB_AUTH_BACKENDS]
+        self.assertEqual(len(hub_probes), len(server.HUB_AUTH_BACKENDS))
+        self.assertTrue(all(sock_ready for _, sock_ready in hub_probes))
+

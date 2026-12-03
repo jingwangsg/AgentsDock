@@ -9752,6 +9752,32 @@ describe('server profile lifecycle', () => {
     expect(existsSync(staged.path)).toBe(false)
   })
 
+  it('stages markdown text attachments with a clean basename, private permissions, and upload cleanup', async () => {
+    const client = fakeClient()
+    const { service } = createProfileService({ 'http://a.test:7850': [client] })
+    service.addWindow({
+      isDestroyed: () => false,
+      on: vi.fn(),
+      webContents: { id: 41, send: vi.fn(), on: vi.fn() }
+    } as never)
+
+    const staged = service.stageTextAttachment(41, '# Side chat\n\n## Assistant\n\nAnswer\n', 'side-chat-excerpt.md')
+    expect(staged.name).toBe('side-chat-excerpt.md')
+    expect(staged.type).toBe('text/markdown')
+    expect(staged.path.endsWith('/side-chat-excerpt.md') || staged.path.endsWith('\\side-chat-excerpt.md')).toBe(true)
+    const stagedDir = join(staged.path, '..')
+    if (process.platform !== 'win32') {
+      expect(statSync(staged.path).mode & 0o777).toBe(0o600)
+      expect(statSync(stagedDir).mode & 0o777).toBe(0o700)
+    }
+    await service.uploadFiles(41, 'chat-a', [staged.path])
+    expect(existsSync(staged.path)).toBe(false)
+    expect(existsSync(stagedDir)).toBe(false)
+
+    expect(() => service.stageTextAttachment(41, '', 'empty.md')).toThrow(/between 1 byte/i)
+    expect(() => service.stageTextAttachment(41, 'hi', '../escape.md')).toThrow(/invalid/i)
+  })
+
   it('rejects oversized clipboard images before creating a staged file', () => {
     const { service } = createProfileService({ 'http://a.test:7850': [fakeClient()] })
     service.addWindow({

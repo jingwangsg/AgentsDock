@@ -377,5 +377,207 @@ class ManagedUpdateTests(unittest.IsolatedAsyncioTestCase):
         side_close.assert_awaited_once()
 
 
+class SideChatRewindAndAttachmentsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / "side.sqlite3"
+        self.calls = []
+        self.rewind_calls = []
+        self.closed = []
+        self.notices = []
+        self.rewind_error = None
+        self.turn_counter = 0
+        self.known_files = {
+            "file_img1": {"id": "file_img1", "session_id": "main", "kind": "upload", "filename": "shot.png",
+                          "size": 128, "content_type": "image/png", "created_at": "2026-12-04T00:00:00Z"},
+            "file_doc1": {"id": "file_doc1", "session_id": "main", "kind": "upload", "filename": "notes.txt",
+                          "size": 64, "content_type": "text/plain", "created_at": "2026-12-04T00:00:01Z"},
+        }
+        test = self
+
+        class Handle:
+            async def ask(self, question, *, history, on_step=None, file_ids=()):
+                test.turn_counter += 1
+                test.calls.append((question, deepcopy(history), tuple(file_ids)))
+                return {
+                    "answer": f"answer-{test.turn_counter}: {question or 'files'}",
+                    "backend": "codex",
+                    "context_note": "native",
+                    "_provider_turn_id": f"turn-{test.turn_counter}",
+                }
+
+            async def close(self):
+                test.closed.append(self)
+
+        async def factory(session, **options):
+            if options.get("persisted_state") is None:
+                await options["persist_state"]({"backend": "codex", "parent_id": "parent-1",
+                                                "codex": {"thread_id": "fork-1", "path": "/tmp/fork-1.jsonl"}})
+            return Handle()
+
+        async def native_rewind(session, *, persisted_state, surviving_completed):
+            test.rewind_calls.append((session, deepcopy(persisted_state), deepcopy(surviving_completed)))
+            if test.rewind_error is not None:
+                raise test.rewind_error
+            return {**persisted_state, "codex": {"thread_id": "fork-rewound", "path": "/tmp/fork-rewound.jsonl"}}
+
+        def validate_files(session, file_ids):
+            unknown = [fid for fid in file_ids if fid not in test.known_files]
+            if unknown:
+                raise side.SideQuestionError(404, f"unknown file: {unknown[0]}")
+            return list(file_ids)
+
+        def resolve_files(session, file_ids):
+            return [deepcopy(test.known_files[fid]) for fid in file_ids if fid in test.known_files]
+
+        self.runtime = side.SideQuestions(
+            native_factory=factory,
+            storage_path=self.path,
+            notify=lambda session, notice: self.notice(session, notice),
+            native_rewind=native_rewind,
+            validate_files=validate_files,
+            resolve_files=resolve_files,
+        )
+        self.addAsyncCleanup(self.runtime.close)
+        app = FastAPI()
+
+        def authorize(request):
+            if not request.headers.get("x-agentsdock-token"):
+                raise HTTPException(401, "unauthorized")
+
+        app.include_router(side.create_side_question_router(
+            authorize=authorize,
+            session_exists=lambda session: session == "main",
+            runtime=self.runtime,
+        ))
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"x-agentsdock-token": "owner-secret"},
+        )
+        self.addAsyncCleanup(self.client.aclose)
+        self.url = "/api/sessions/main/side-chat"
+
+    async def notice(self, session, notice):
+        self.notices.append((session, deepcopy(notice)))
+
+    async def send_and_wait(self, request_id, question, *, file_ids=None, snapshot=None):
+        snapshot = snapshot or (await self.client.get(self.url)).json()
+        body = {
+            "request_id": request_id,
+            "question": question,
+            "side_chat_id": snapshot["side_chat_id"],
+            "after_request_id": snapshot["last_request_id"],
+        }
+        if file_ids is not None:
+            body["file_ids"] = file_ids
+        response = await self.client.post(self.url, json=body)
+        if response.status_code == 202:
+            tasks = tuple(self.runtime.synced.tasks.values())
+            if tasks:
+                await asyncio.gather(*tasks)
+        return response
+
+    async def test_capability_advertises_rewind_and_attachments(self):
+        cap = side.capability(["codex", "claude", "cursor", "gemini"])
+        self.assertIs(cap["rewind"], True)
+        self.assertIs(cap["attachments"], True)
+
+    async def test_attachments_and_attachment_only_exchange_round_trip_and_history_format(self):
+        first = await self.send_and_wait("req-img", "", file_ids=["file_img1"])
+        self.assertEqual(first.status_code, 202, first.text)
+        snap = (await self.client.get(self.url)).json()
+        ex0 = snap["exchanges"][0]
+        self.assertEqual(ex0["question"], "")
+        self.assertEqual(ex0["file_ids"], ["file_img1"])
+        self.assertEqual([f["filename"] for f in ex0["files"]], ["shot.png"])
+        # Private provider turn id must never leak in public snapshot.
+        self.assertNotIn("_provider_turn_id", ex0)
+        self.assertEqual(self.calls[0][2], ("file_img1",))
+
+        # Idempotent retry with identical request_id + file_ids returns 202; mismatched file_ids returns 409.
+        retry = await self.client.post(self.url, json={
+            "request_id": "req-img", "question": "", "side_chat_id": snap["side_chat_id"],
+            "after_request_id": None, "file_ids": ["file_img1"],
+        })
+        self.assertEqual(retry.status_code, 202)
+        conflict = await self.client.post(self.url, json={
+            "request_id": "req-img", "question": "", "side_chat_id": snap["side_chat_id"],
+            "after_request_id": None, "file_ids": ["file_doc1"],
+        })
+        self.assertEqual(conflict.status_code, 409)
+
+        # Follow-up text turn sees non-empty formatted history entry for attachment-only first turn.
+        second = await self.send_and_wait("req-follow", "What did it show?", snapshot=snap)
+        self.assertEqual(second.status_code, 202)
+        self.assertEqual(self.calls[1][1], [{"question": "[Attached files: shot.png]", "response": "answer-1: files"}])
+
+        # Unowned / invalid file_ids rejected.
+        bad = await self.send_and_wait("req-bad", "hi", file_ids=["file_missing"])
+        self.assertEqual(bad.status_code, 404)
+        empty = await self.send_and_wait("req-empty", "   ", file_ids=[])
+        self.assertEqual(empty.status_code, 400)
+
+    async def test_rewind_middle_and_first_exchange_with_fail_closed_provider_error(self):
+        await self.send_and_wait("req-1", "First question", file_ids=["file_doc1"])
+        await self.send_and_wait("req-2", "Second question")
+        await self.send_and_wait("req-3", "Third question")
+        before = (await self.client.get(self.url)).json()
+        self.assertEqual([e["request_id"] for e in before["exchanges"]], ["req-1", "req-2", "req-3"])
+
+        # Provider rewind failure leaves SQLite state completely untouched (fail-closed).
+        self.rewind_error = side.SideQuestionError(409, "snapshot missing")
+        failed = await self.client.post(f"{self.url}/rewind", json={
+            "side_chat_id": before["side_chat_id"], "to_request_id": "req-2",
+            "expected_revision": before["revision"],
+        })
+        self.assertEqual(failed.status_code, 409)
+        unchanged = (await self.client.get(self.url)).json()
+        self.assertEqual(unchanged["revision"], before["revision"])
+        self.assertEqual([e["request_id"] for e in unchanged["exchanges"]], ["req-1", "req-2", "req-3"])
+
+        # Stale revision rejected with 409.
+        self.rewind_error = None
+        stale = await self.client.post(f"{self.url}/rewind", json={
+            "side_chat_id": before["side_chat_id"], "to_request_id": "req-2", "expected_revision": 0,
+        })
+        self.assertEqual(stale.status_code, 409)
+
+        # Successful rewind to req-2 keeps req-1, invokes native_rewind with _provider_turn_id, closes handle, notifies.
+        self.notices.clear()
+        rewound = await self.client.post(f"{self.url}/rewind", json={
+            "side_chat_id": before["side_chat_id"], "to_request_id": "req-2",
+            "expected_revision": before["revision"],
+        })
+        self.assertEqual(rewound.status_code, 200, rewound.text)
+        snap = rewound.json()
+        self.assertEqual([e["request_id"] for e in snap["exchanges"]], ["req-1"])
+        self.assertEqual(snap["last_request_id"], "req-1")
+        self.assertEqual(snap["revision"], before["revision"] + 1)
+        self.assertEqual(self.rewind_calls[-1][2][0]["_provider_turn_id"], "turn-1")
+        self.assertGreaterEqual(len(self.closed), 1)
+        self.assertEqual(self.notices[-1][1]["revision"], snap["revision"])
+
+        # Rewound Codex thread id is recorded in provider_threads so Import Chat excludes it.
+        self.assertIn("fork-rewound", self.runtime.provider_thread_ids())
+
+        # Rewind to first exchange clears _provider_state and leaves exchanges empty.
+        rewound_first = await self.client.post(f"{self.url}/rewind", json={
+            "side_chat_id": snap["side_chat_id"], "to_request_id": "req-1",
+            "expected_revision": snap["revision"],
+        })
+        self.assertEqual(rewound_first.status_code, 200, rewound_first.text)
+        empty_snap = rewound_first.json()
+        self.assertEqual(empty_snap["exchanges"], [])
+        self.assertIsNone(empty_snap["last_request_id"])
+
+        # Submitting a fresh replacement after rewind succeeds cleanly.
+        resent = await self.send_and_wait("req-1-edited", "Edited first", snapshot=empty_snap)
+        self.assertEqual(resent.status_code, 202, resent.text)
+        after = (await self.client.get(self.url)).json()
+        self.assertEqual([e["question"] for e in after["exchanges"]], ["Edited first"])
+
+
 if __name__ == "__main__":
     unittest.main()

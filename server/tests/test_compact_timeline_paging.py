@@ -2953,6 +2953,86 @@ class CompactTimelinePagingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(index["landmarks"][0]["key"], f"turn:{run_id}:start-2")
         self.assertEqual([event["seq"] for event in page["events"]], [2, 3])
 
+    def test_active_cursor_turn_drops_superseded_retry_notice_and_keeps_latest_reasoning(self) -> None:
+        events: list[dict[str, object]] = []
+        seq = 1
+        # Fill page budget with earlier turns so active turn relies on essential/anchor slots.
+        for turn_index in range(20):
+            rid = f"prior-{turn_index}"
+            events.append(self.event(seq, "turn_started", run_id=rid, backend="cursor", prompt=f"Q{turn_index}")); seq += 1
+            events.append(self.event(seq, "tool_started", run_id=rid, tool={"name": "read"})); seq += 1
+            events.append(self.event(seq, "tool_finished", run_id=rid, tool={"name": "read"}, exit_code=0)); seq += 1
+            events.append(self.event(seq, "assistant_text", run_id=rid, text=f"A{turn_index}")); seq += 1
+            events.append(self.event(seq, "turn_finished", run_id=rid, backend="cursor", exit_code=0)); seq += 1
+
+        run_id = "active-cursor-retry"
+        events.append(self.event(seq, "turn_started", run_id=run_id, backend="cursor", prompt="Run checks")); seq += 1
+        events.append(self.event(seq, "assistant_text", run_id=run_id, text="Intermediate milestone.")); seq += 1
+        notice_seq = seq
+        events.append(self.event(
+            seq, "reasoning_summary", run_id=run_id, phase="commentary", backend="cursor",
+            text="Cursor's service returned CANCELED. The turn is retried in 30 seconds, at 00:48:05 +0000. This is retry 1 of at most 8 in a row without progress.",
+        )); seq += 1
+        events.append(self.event(seq, "process_started", run_id=run_id, backend="cursor")); seq += 1
+        events.append(self.event(seq, "reasoning_summary", run_id=run_id, text="**Earlier post-retry thought**")); seq += 1
+        latest_thought_seq = seq
+        events.append(self.event(seq, "reasoning_summary", run_id=run_id, text="**Investigating cdylib Behavior**")); seq += 1
+        for _ in range(4):
+            events.append(self.event(seq, "tool_started", run_id=run_id, tool={"name": "exec"})); seq += 1
+            events.append(self.event(seq, "tool_finished", run_id=run_id, tool={"name": "exec"}, exit_code=0)); seq += 1
+        latest_tool_seq = seq
+        events.append(self.event(seq, "tool_started", run_id=run_id, tool={"name": "exec"})); seq += 1
+        self.write_events(events)
+
+        page = agent_server.read_semantic_timeline_page(self.session_id, limit=24, tail=True)
+        active_events = [e for e in page["events"] if e.get("run_id") == run_id]
+        active_seqs = [e["seq"] for e in active_events]
+        self.assertNotIn(notice_seq, active_seqs)
+        self.assertIn(latest_thought_seq, active_seqs)
+        self.assertIn(latest_tool_seq, active_seqs)
+
+        # Full run trace still preserves the historical retry notice for Show details.
+        trace = agent_server.read_indexed_run_trace(self.session_id, run_id, after_seq=0, limit=100)
+        self.assertIn(notice_seq, [e["seq"] for e in trace["events"]])
+
+    def test_waiting_cursor_retry_notice_stays_visible_until_progress_resumes(self) -> None:
+        run_id = "waiting-cursor-retry"
+        events = [
+            self.event(1, "turn_started", run_id=run_id, backend="cursor", prompt="Run checks"),
+            self.event(2, "tool_started", run_id=run_id, tool={"name": "read"}),
+            self.event(3, "tool_finished", run_id=run_id, tool={"name": "read"}, exit_code=0),
+            self.event(
+                4, "reasoning_summary", run_id=run_id, phase="commentary", backend="cursor",
+                text="Cursor's service returned CANCELED. The turn is retried in 30 seconds, at 00:48:05 +0000.",
+            ),
+            self.event(5, "process_started", run_id=run_id, backend="cursor"),
+        ]
+        self.write_events(events)
+
+        page = agent_server.read_semantic_timeline_page(self.session_id, limit=1, tail=True)
+        self.assertIn(4, [e["seq"] for e in page["events"]])
+
+        # A second retry notice supersedes the first, leaving only the latest active countdown.
+        events.append(self.event(
+            6, "reasoning_summary", run_id=run_id, phase="commentary", backend="cursor",
+            text="Cursor's service returned CANCELED. The turn is retried in 60 seconds, at 00:49:05 +0000.",
+        ))
+        self.write_events(events)
+        page2 = agent_server.read_semantic_timeline_page(self.session_id, limit=1, tail=True)
+        seqs2 = [e["seq"] for e in page2["events"]]
+        self.assertNotIn(4, seqs2)
+        self.assertIn(6, seqs2)
+
+        # Once a new tool runs after retry 2 (even before any new thought), retry 2 is superseded too.
+        events.append(self.event(7, "process_started", run_id=run_id, backend="cursor"))
+        events.append(self.event(8, "tool_started", run_id=run_id, tool={"name": "edit"}))
+        self.write_events(events)
+        page3 = agent_server.read_semantic_timeline_page(self.session_id, limit=1, tail=True)
+        seqs3 = [e["seq"] for e in page3["events"]]
+        self.assertNotIn(4, seqs3)
+        self.assertNotIn(6, seqs3)
+        self.assertIn(8, seqs3)
+
     def write_events(self, events: list[dict[str, object]]) -> None:
         agent_server.events_path(self.session_id).write_text(
             "".join(json.dumps(event) + "\n" for event in events),

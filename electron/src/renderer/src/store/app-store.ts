@@ -288,7 +288,8 @@ interface AppState {
   stopTurn(): Promise<void>
   stopTurnForSession(sessionId: string): Promise<void>
   attachPaths(files: NativeFileRef[]): Promise<void>
-  attachPathsForSession(sessionId: string, files: NativeFileRef[]): Promise<void>
+  attachPathsForSession(sessionId: string, files: NativeFileRef[]): Promise<boolean>
+  addExistingUploadsForSession(sessionId: string, files: AgentFile[]): boolean
   removeUploadForSession(sessionId: string, fileId: string): void
   refreshSessions(): Promise<void>
   rememberRemoteChatTitles(servers: readonly CrossServerChats[]): void
@@ -2220,12 +2221,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   async attachPaths(files) {
     const id = get().selectedSessionId
     if (!id) return
-    return get().attachPathsForSession(id, files)
+    await get().attachPathsForSession(id, files)
   },
 
   async attachPathsForSession(id, files) {
     const target = get().sessions.find(session => session.id === id)
-    if (get().switchingProfileId || !files.length || !target || target.archived || !visibleChatSessionIds(currentChatPaneLayout(get()).panes).includes(id)) return
+    if (get().switchingProfileId || !files.length || !target || target.archived || !visibleChatSessionIds(currentChatPaneLayout(get()).panes).includes(id)) return false
     const scope = captureProfileScope(get())
     set(state => ({ uploadPathsBySession: {
       ...state.uploadPathsBySession,
@@ -2233,7 +2234,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     } }))
     try {
       const uploaded = await window.agentsDock.files.upload(id, files.map(file => file.path))
-      if (!profileScopeMatches(scope, get())) return
+      if (!profileScopeMatches(scope, get())) return false
       set(state => {
         const snapshot = state.snapshots[id]
         const snapshotFiles = snapshot ? mergeFiles(snapshot.files, uploaded) : []
@@ -2253,8 +2254,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           }, visibleChatSessionIds(currentChatPaneLayout(state).panes)) : state.snapshots
         }
       })
+      return true
     } catch (error) {
-      if (!profileScopeMatches(scope, get())) return
+      if (!profileScopeMatches(scope, get())) return false
       set(state => ({
         uploadPathsBySession: {
           ...state.uploadPathsBySession,
@@ -2262,7 +2264,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         },
         error: errorMessage(error)
       }))
+      return false
     }
+  },
+
+  addExistingUploadsForSession(id, files) {
+    const target = get().sessions.find(session => session.id === id)
+    const owned = files.filter(file => !file.session_id || file.session_id === id)
+    if (get().switchingProfileId || !owned.length || !target || target.archived || !visibleChatSessionIds(currentChatPaneLayout(get()).panes).includes(id)) return false
+    set(state => ({
+      uploadsBySession: {
+        ...state.uploadsBySession,
+        [id]: mergeFiles(state.uploadsBySession[id] ?? [], owned)
+      }
+    }))
+    return true
   },
 
   removeUploadForSession(id, fileId) {

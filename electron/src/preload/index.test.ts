@@ -39,9 +39,14 @@ describe('preload session IPC bridge', () => {
     await electronHarness.exposed?.sideQuestions?.submit?.(scope, 'chat-a', input)
     await electronHarness.exposed?.sideQuestions?.stop?.(scope, 'chat-a', input.request_id)
     await electronHarness.exposed?.sideQuestions?.clear?.(scope, 'chat-a', input.side_chat_id)
+    const rewind = { side_chat_id: input.side_chat_id, to_request_id: input.request_id, expected_revision: 1 }
+    await electronHarness.exposed?.sideQuestions?.rewind?.(scope, 'chat-a', rewind)
+    await electronHarness.exposed?.files?.stageTextAttachment?.('# Excerpt\n', 'side-chat.md')
     expect(electronHarness.invoke.mock.calls).toEqual([
       ['side-chat:read', scope, 'chat-a'], ['side-chat:submit', scope, 'chat-a', input],
-      ['side-chat:stop', scope, 'chat-a', 'request-a'], ['side-chat:clear', scope, 'chat-a', 'side-a']
+      ['side-chat:stop', scope, 'chat-a', 'request-a'], ['side-chat:clear', scope, 'chat-a', 'side-a'],
+      ['side-chat:rewind', scope, 'chat-a', rewind],
+      ['files:stage-text', '# Excerpt\n', 'side-chat.md']
     ])
   })
 

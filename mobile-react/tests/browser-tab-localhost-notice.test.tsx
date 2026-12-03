@@ -4,7 +4,7 @@ import React from 'react'
 import { act, create } from 'react-test-renderer'
 import { Platform } from 'react-native'
 import { BrowserView } from '../src/components/BrowserView'
-import { injectedScripts, releaseCalls, resetBrowserTabMock, setRouteHandler, setRouteResult, suspendCalls } from './component-mocks/browser-tab'
+import { injectedScripts, releaseCalls, reloadCalls, resetBrowserTabMock, setRouteHandler, setRouteResult, suspendCalls } from './component-mocks/browser-tab'
 import { resetComponentStore, setTestClient, useAppStore } from './component-mocks/app-store'
 import type { Surface } from '../src/types'
 
@@ -128,4 +128,118 @@ test('navigating updates the localhost notice and re-submitting the initial URL 
   await act(async () => { input.props.onSubmitEditing() })
   assert.deepEqual(injectedScripts, [`window.location.href = ${JSON.stringify(initialUrl)}; true;`])
   assert.equal(hasNotice(), false, 'returning to example.com clears the notice')
+})
+
+test('suppresses default white WebView overlays, lifts initial loading on commit, and never blanks out on reload', async () => {
+  Platform.OS = 'android'
+  resetBrowserTabMock()
+  setRouteResult(true)
+  resetComponentStore({ updateSurface: async () => undefined } as never)
+  setTestClient({ url: (path: string) => `http://192.168.1.20:8787${path}`, authHeaders: () => ({}) } as never)
+
+  await act(async () => { tree = create(<BrowserView surface={{ id: 'browser_1', kind: 'browser', url: 'http://localhost:20001/' } as Surface} />) })
+  const webView = tree!.root.find(node => node.type === 'WebView')
+  // Default white overlays from react-native-webview are suppressed.
+  assert.equal(typeof webView.props.renderLoading, 'function')
+  assert.equal(typeof webView.props.renderError, 'function')
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-loading').length, 1)
+
+  // Initial about:blank does not dismiss the dark loading cover prematurely.
+  await act(async () => { webView.props.onLoadStart({ nativeEvent: { url: 'about:blank' } }) })
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-loading').length, 1)
+
+  // Once Android navigation commits (doUpdateVisitedHistory -> onLoadStart), the loading cover lifts
+  // and the thin top progress bar tracks the rest of the load.
+  await act(async () => { webView.props.onLoadStart({ nativeEvent: { url: 'http://localhost:20001/' } }) })
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-loading').length, 0)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-progress-track').length, 1)
+  await act(async () => { webView.props.onLoadEnd({ nativeEvent: { url: 'http://localhost:20001/' } }) })
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-progress-track').length, 0)
+
+  // Reloading a committed page calls webView.reload() and shows only the progress bar, never a full-screen overlay.
+  const reloadButton = tree!.root.find(node => node.props.testID === 'browser-reload')
+  await act(async () => { reloadButton.props.onPress() })
+  assert.equal(reloadCalls.length, 1)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-loading').length, 0)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-progress-track').length, 1)
+
+  // Re-submitting the exact same URL in the address bar also reloads.
+  const input = tree!.root.find(node => node.props.testID === 'browser-address')
+  await act(async () => { input.props.onSubmitEditing() })
+  assert.equal(reloadCalls.length, 2)
+})
+
+test('recreates the WebView after render process death, guards against crash loops, and recovers on reload', async () => {
+  Platform.OS = 'android'
+  resetBrowserTabMock()
+  setRouteResult(true)
+  resetComponentStore({ updateSurface: async () => undefined } as never)
+  setTestClient({ url: (path: string) => `http://192.168.1.20:8787${path}`, authHeaders: () => ({}) } as never)
+
+  await act(async () => { tree = create(<BrowserView surface={{ id: 'browser_1', kind: 'browser', url: 'http://localhost:20001/' } as Surface} />) })
+  const firstWebView = tree!.root.find(node => node.type === 'WebView')
+  await act(async () => {
+    firstWebView.props.onNavigationStateChange({ url: 'http://localhost:20001/detail', loading: false, canGoBack: true, canGoForward: false })
+    firstWebView.props.onLoadEnd({ nativeEvent: { url: 'http://localhost:20001/detail' } })
+  })
+
+  // First render process kill auto-recovers by mounting a fresh WebView on the navigated URL.
+  await act(async () => { firstWebView.props.onRenderProcessGone({ nativeEvent: { didCrash: false } }) })
+  const recoveredWebView = tree!.root.find(node => node.type === 'WebView')
+  assert.notEqual(recoveredWebView, firstWebView)
+  assert.deepEqual(recoveredWebView.props.source, { uri: 'http://localhost:20001/detail' })
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-error').length, 0)
+
+  // A second crash within the crash-loop window stops auto-restarting and shows a recovery view with Reload.
+  await act(async () => { recoveredWebView.props.onRenderProcessGone({ nativeEvent: { didCrash: true } }) })
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 0)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-error').length, 1)
+
+  const retryButton = tree!.root.find(node => node.props.testID === 'browser-retry')
+  await act(async () => { retryButton.props.onPress() })
+  assert.equal(tree!.root.findAll(node => node.type === 'WebView').length, 1)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-error').length, 0)
+})
+
+test('shows a themed error overlay on load failure, ignores ERR_ABORTED, and remounts when retrying a failed initial load', async () => {
+  Platform.OS = 'android'
+  resetBrowserTabMock()
+  setRouteResult(true)
+  resetComponentStore({ updateSurface: async () => undefined } as never)
+  setTestClient({ url: (path: string) => `http://192.168.1.20:8787${path}`, authHeaders: () => ({}) } as never)
+
+  await act(async () => { tree = create(<BrowserView surface={{ id: 'browser_1', kind: 'browser', url: 'http://localhost:20099/' } as Surface} />) })
+  const firstWebView = tree!.root.find(node => node.type === 'WebView')
+
+  // ERR_ABORTED (-3) is ignored and never flashes an error card.
+  let prevented = false
+  await act(async () => {
+    firstWebView.props.onError({ preventDefault() { prevented = true }, nativeEvent: { code: -3, description: 'net::ERR_ABORTED' } })
+  })
+  assert.equal(prevented, true)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-error').length, 0)
+
+  // A real connection error suppresses react-native-webview's default white error screen and shows our themed error card.
+  prevented = false
+  await act(async () => {
+    firstWebView.props.onLoadEnd({ nativeEvent: { url: 'http://localhost:20099/' } })
+    firstWebView.props.onError({ preventDefault() { prevented = true }, nativeEvent: { code: -15, description: 'net::ERR_SOCKET_NOT_CONNECTED' } })
+  })
+  assert.equal(prevented, true)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-error').length, 1)
+
+  // Android Chromium fires doUpdateVisitedHistory (-> onLoadStart) and progress=1 for its internal
+  // error document right after onReceivedError; those events must not clear our themed error overlay.
+  await act(async () => {
+    firstWebView.props.onLoadStart({ nativeEvent: { url: 'http://localhost:20099/', loading: false } })
+    firstWebView.props.onLoadProgress({ nativeEvent: { url: 'http://localhost:20099/', progress: 1 } })
+  })
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-error').length, 1)
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-progress-track').length, 0)
+
+  // Retrying an uncommitted initial load remounts the WebView cleanly instead of relying on webView.reload().
+  const retryButton = tree!.root.find(node => node.props.testID === 'browser-retry')
+  await act(async () => { retryButton.props.onPress() })
+  assert.equal(tree!.root.findAll(node => node.props.testID === 'browser-error').length, 0)
+  assert.notEqual(tree!.root.find(node => node.type === 'WebView'), firstWebView)
 })

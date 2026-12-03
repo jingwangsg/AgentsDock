@@ -1877,7 +1877,7 @@ export interface HealthCapabilities {
   working_directory_completion?: WorkingDirectoryCompletionCapability
   local_session_import_v1?: LocalSessionImportCapability
   remote_servers_v1?: RemoteServersCapability
-  side_questions?: { available: boolean; version: number; backends: string[]; max_question_chars?: number; native_context?: boolean; sync?: boolean }
+  side_questions?: { available: boolean; version: number; backends: string[]; max_question_chars?: number; native_context?: boolean; sync?: boolean; rewind?: boolean; attachments?: boolean }
   /** claude_tasks: a Claude chat lists its agents beside its shells, and each item can be stopped. */
   background_activity_v1?: { available: boolean; claude_tasks?: boolean }
   browser_tunnel_hosts_v1?: { available: boolean }

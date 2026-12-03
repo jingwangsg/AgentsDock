@@ -30,7 +30,19 @@ export function SideChatPopover({ session, scope, controller, open, focusVersion
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content ref={content} className="side-chat-popover" side="top" align="end" sideOffset={8} collisionPadding={12}
-          aria-labelledby={titleId} onOpenAutoFocus={event => {
+          aria-labelledby={titleId}
+          onInteractOutside={event => {
+            const target = event.target as HTMLElement | null
+            if (target?.closest('.dialog-overlay, .media-dialog, [role="dialog"][aria-modal="true"]')) event.preventDefault()
+          }}
+          onFocusOutside={event => {
+            const target = event.target as HTMLElement | null
+            if (target?.closest('.dialog-overlay, .media-dialog, [role="dialog"][aria-modal="true"]')) event.preventDefault()
+          }}
+          onEscapeKeyDown={event => {
+            if (document.querySelector('.dialog-overlay, .media-dialog, [role="dialog"][aria-modal="true"], .side-chat-selection-bar')) event.preventDefault()
+          }}
+          onOpenAutoFocus={event => {
             // The conversation input owns autofocus; do not focus Clear instead.
             const input = content.current?.querySelector<HTMLTextAreaElement>('textarea')
             if (input && !input.disabled) { event.preventDefault(); input.focus({ preventScroll: true }) }

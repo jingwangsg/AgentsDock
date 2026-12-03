@@ -46,6 +46,7 @@ const api: AgentsDockAPI = {
     submit: (scope, sessionId, input) => ipcRenderer.invoke('side-chat:submit', scope, sessionId, input),
     stop: (scope, sessionId, requestId) => ipcRenderer.invoke('side-chat:stop', scope, sessionId, requestId),
     clear: (scope, sessionId, sideChatId) => ipcRenderer.invoke('side-chat:clear', scope, sessionId, sideChatId),
+    rewind: (scope, sessionId, input) => ipcRenderer.invoke('side-chat:rewind', scope, sessionId, input),
     ask: (scope, sessionId, input) => ipcRenderer.invoke('side-questions:ask', scope, sessionId, input),
     cancel: (scope, sessionId, requestId) => ipcRenderer.invoke('side-questions:cancel', scope, sessionId, requestId),
     close: (scope, sessionId, sideChatId) => ipcRenderer.invoke('side-questions:close', scope, sessionId, sideChatId)
@@ -401,6 +402,7 @@ const api: AgentsDockAPI = {
     stageNativeFile: async file => (await stageNativeFiles([file]))[0],
     stageNativeFiles,
     stageClipboardImage: (data, name, type) => ipcRenderer.invoke('files:stage-clipboard', data, name, type),
+    stageTextAttachment: (content, name) => ipcRenderer.invoke('files:stage-text', content, name),
     upload: (sessionId, paths) => ipcRenderer.invoke('files:upload', sessionId, paths),
     list: (sessionId, offset, limit, contentPrefix) => ipcRenderer.invoke('files:list', sessionId, offset, limit, contentPrefix),
     findEvent: (sessionId, fileId) => ipcRenderer.invoke('files:event', sessionId, fileId),

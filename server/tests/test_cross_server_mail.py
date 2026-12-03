@@ -599,5 +599,551 @@ class TwoHubOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["id"] for item in await waiting_a], [MESSAGE])
 
 
+class PairLifecycleAndReconcileTests(unittest.IsolatedAsyncioTestCase):
+    """Archiving, deleting, or removing a server keeps cross-server routes aligned on both sides."""
+
+    def test_existing_routes_table_migrates_peer_archived_and_delete_session_routes_fails_pending(self) -> None:
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.execute("""CREATE TABLE cross_server_routes (
+            route_id TEXT PRIMARY KEY, pair_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            alias TEXT NOT NULL, peer_server_identity TEXT NOT NULL, peer_server_name TEXT NOT NULL,
+            peer_session_id TEXT NOT NULL, peer_title TEXT NOT NULL, created_at TEXT NOT NULL,
+            UNIQUE(pair_id, session_id))""")
+        db.execute("""INSERT INTO cross_server_routes (route_id, pair_id, session_id, alias,
+            peer_server_identity, peer_server_name, peer_session_id, peer_title, created_at)
+            VALUES (?, ?, 'sess_hub', 'remote1', 'srv-remote', 'eval', 'sess_remote', 'Eval', '2026-11-01T00:00:00Z')""",
+                   (HUB_ROUTE, PAIR))
+        xs.initialize(db)
+        [migrated] = xs.routes(db)
+        self.assertEqual(migrated["peer_archived"], 0)
+        updated = xs.install_route(db, {
+            "route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_hub",
+            "peer_server_identity": "srv-remote", "peer_server_name": "eval",
+            "peer_session_id": "sess_remote", "peer_title": "Eval", "peer_archived": True,
+        })
+        self.assertEqual(updated["peer_archived"], 1)
+        restored = xs.install_route(db, {
+            "route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_hub",
+            "peer_server_identity": "srv-remote", "peer_server_name": "eval",
+            "peer_session_id": "sess_remote", "peer_title": "Eval", "peer_archived": False,
+        })
+        self.assertEqual(restored["peer_archived"], 0)
+        other_pair = "pair_" + "2" * 32
+        other_route = "route_" + "2" * 32
+        xs.install_route(db, {
+            "route_id": other_route, "pair_id": other_pair, "session_id": "sess_other",
+            "peer_server_identity": "srv-remote", "peer_server_name": "eval",
+            "peer_session_id": "sess_remote_2", "peer_title": "Other",
+        })
+        xs.enqueue(db, mail())
+        removed, failed = xs.delete_session_routes(db, "sess_hub")
+        self.assertEqual([r["route_id"] for r in removed], [HUB_ROUTE])
+        self.assertEqual([r["id"] for r in failed], [MESSAGE])
+        self.assertEqual(failed[0]["error"], "The sending chat was deleted.")
+        self.assertEqual([r["route_id"] for r in xs.routes(db)], [other_route])
+        xs.put_pair(db, {
+            "pair_id": PAIR, "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+        self.assertEqual([p["pair_id"] for p in xs.list_pairs(db)], [PAIR])
+
+    def _stateful_end(self, identity: str, name: str, sessions: dict[str, dict], routes: dict[str, dict],
+                      *, uninstall_error: bool = False) -> xs.End:
+        class StatefulEnd(xs.End):
+            def __init__(self) -> None:
+                self.identity = identity
+                self.name = name
+                self.sessions = sessions
+                self.routes = routes
+                self.installed: list[dict] = []
+                self.uninstalled: list[str] = []
+                self.delivered: list[str] = []
+                self.uninstall_error = uninstall_error
+                self.results: list[tuple] = []
+
+            async def record_result(self, item_id: str, state: str, error: str = "", retry_after: float = 0.0,
+                                    hub: str = "") -> None:
+                self.results.append((item_id, state, error, retry_after))
+
+            async def deliver(self, item: dict, source_identity: str, source_name: str) -> None:
+                sess = self.sessions.get(item["target_session_id"])
+                if not sess:
+                    raise xs.Refused("The receiving chat no longer exists.")
+                if sess.get("archived"):
+                    raise xs.Refused("The receiving chat is archived.")
+                if not any(r.get("pair_id") == item["pair_id"] and r.get("session_id") == item["target_session_id"]
+                           for r in self.routes.values()):
+                    raise xs.Refused("The receiving chat is not paired with the sender.")
+                self.delivered.append(item["id"])
+
+            async def install(self, route: dict) -> None:
+                self.installed.append(dict(route))
+                self.routes[route["route_id"]] = {
+                    **self.routes.get(route["route_id"], {}),
+                    **route,
+                    "peer_archived": 1 if route.get("peer_archived") else 0,
+                }
+
+            async def uninstall(self, pair_id: str) -> None:
+                if self.uninstall_error:
+                    raise ConnectionError("tunnel dropped during uninstall")
+                self.uninstalled.append(pair_id)
+                for rid in [k for k, v in self.routes.items() if v.get("pair_id") == pair_id]:
+                    self.routes.pop(rid, None)
+
+            async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict]:
+                out: dict[str, dict] = {}
+                for entry in entries:
+                    sess = self.sessions.get(entry["session_id"])
+                    state = "missing" if not sess else ("archived" if sess.get("archived") else "active")
+                    route = self.routes.get(entry["route_id"])
+                    has_route = bool(route and route.get("pair_id") == entry["pair_id"]
+                                     and route.get("session_id") == entry["session_id"])
+                    out[entry["pair_id"]] = {
+                        "session_state": state, "has_route": has_route,
+                        "peer_archived": bool(route.get("peer_archived")) if has_route else False,
+                        "supports_peer_archived": True,
+                        "peer_title": str(route.get("peer_title") or "") if has_route else "",
+                        "peer_server_name": str(route.get("peer_server_name") or "") if has_route else "",
+                        "title": str((sess or {}).get("title") or "Untitled") if sess else "",
+                    }
+                return out
+
+        return StatefulEnd()
+
+    async def test_archiving_and_unarchiving_syncs_peer_archived_and_keeps_custom_label(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.put_pair(db, {
+            "pair_id": PAIR, "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+        hub_end = self._stateful_end(
+            "srv-hub", "", {"sess_hub": {"title": "Hub chat", "archived": False}},
+            {HUB_ROUTE: {"route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_hub",
+                         "peer_title": "New agent", "peer_server_name": "eval", "peer_archived": 0}},
+        )
+        remote_end = self._stateful_end(
+            "srv-remote", "eval", {"sess_remote": {"title": "TGen Eval", "archived": True}},
+            {REMOTE_ROUTE: {"route_id": REMOTE_ROUTE, "pair_id": PAIR, "session_id": "sess_remote",
+                            "peer_title": "Hub chat", "peer_server_name": "", "peer_archived": 0}},
+        )
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub_end, remotes=SimpleNamespace(servers={}), ledger=call_ledger)
+        relay.remote_ends = {"r1": remote_end}
+
+        await relay.reconcile_pairs()
+        self.assertEqual(len(hub_end.installed), 1)
+        self.assertTrue(hub_end.installed[0]["peer_archived"])
+        self.assertEqual(hub_end.installed[0]["peer_title"], "New agent")
+        self.assertEqual(remote_end.installed, [])
+        # Second reconcile is a no-op once converged.
+        await relay.reconcile_pairs()
+        self.assertEqual(len(hub_end.installed), 1)
+        # Unarchiving restores peer_archived=False automatically.
+        remote_end.sessions["sess_remote"]["archived"] = False
+        await relay.reconcile_pairs()
+        self.assertEqual(len(hub_end.installed), 2)
+        self.assertFalse(hub_end.installed[1]["peer_archived"])
+
+    async def test_deleting_peer_uninstalls_both_sides_only_after_confirmation(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.put_pair(db, {
+            "pair_id": PAIR, "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+        hub_end = self._stateful_end(
+            "srv-hub", "", {"sess_hub": {"title": "Hub chat", "archived": False}},
+            {HUB_ROUTE: {"route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_hub"}},
+            uninstall_error=True,
+        )
+        remote_end = self._stateful_end("srv-remote", "eval", {}, {})
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub_end, remotes=SimpleNamespace(servers={}), ledger=call_ledger)
+        relay.remote_ends = {"r1": remote_end}
+
+        # Transient uninstall failure keeps the pair so the next reconcile retries cleanly.
+        await relay.reconcile_pairs()
+        self.assertIsNotNone(xs.get_pair(db, PAIR))
+        hub_end.uninstall_error = False
+        await relay.reconcile_pairs()
+        self.assertIsNone(xs.get_pair(db, PAIR))
+        self.assertEqual(hub_end.uninstalled, [PAIR])
+        self.assertEqual(remote_end.uninstalled, [PAIR])
+        self.assertEqual(hub_end.routes, {})
+
+    async def test_removed_server_prunes_pairs_without_touching_offline_or_patched_remotes(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        pair_deleted_srv = "pair_" + "1" * 32
+        pair_offline_srv = "pair_" + "2" * 32
+        pair_patched_srv = "pair_" + "3" * 32
+        pair_legacy_gone = "pair_" + "4" * 32
+        for pid, ident, rid in (
+            (pair_deleted_srv, "srv-del", "route_" + "1" * 32),
+            (pair_offline_srv, "srv-off", "route_" + "2" * 32),
+            (pair_patched_srv, "srv-pat", "route_" + "3" * 32),
+            (pair_legacy_gone, "srv-old", "route_" + "4" * 32),
+        ):
+            xs.put_pair(db, {
+                "pair_id": pid, "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": rid,
+                "b_server_identity": ident, "b_session_id": "sess_r", "b_route_id": REMOTE_ROUTE,
+            })
+
+        srv_del = SimpleNamespace(id="r-del", name="del")
+        srv_off = SimpleNamespace(id="r-off", name="off")
+        srv_pat_v1 = SimpleNamespace(id="r-pat", name="pat")
+        srv_pat_v2 = SimpleNamespace(id="r-pat", name="pat-new")
+        hub_end = self._stateful_end("srv-hub", "", {"sess_hub": {"title": "Hub", "archived": False}}, {})
+        del_end = self._stateful_end("srv-del", "del", {}, {})
+        del_end.server = srv_del
+        pat_end = self._stateful_end("srv-pat", "pat", {}, {})
+        pat_end.server = srv_pat_v1
+
+        class Remotes:
+            http = None
+            servers = {"r-off": srv_off, "r-pat": srv_pat_v2}  # r-del removed; r-pat patched in place; r-off offline
+
+            async def probe_health(self, server):
+                return None  # both offline / redeploying right now
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub_end, remotes=Remotes(), ledger=call_ledger)
+        relay.remote_ends = {"r-del": del_end, "r-pat": pat_end}
+        await relay.refresh()
+        await relay.reconcile_pairs()
+        # Explicitly removed r-del was cleaned up immediately; offline, patched, and unknown legacy pairs stayed.
+        remaining = {p["pair_id"] for p in xs.list_pairs(db)}
+        self.assertEqual(remaining, {pair_offline_srv, pair_patched_srv, pair_legacy_gone})
+        self.assertEqual(hub_end.uninstalled, [pair_deleted_srv])
+
+        # Once all registered remotes are probed (r-off and r-pat answer), legacy unknown server pair is swept.
+        async def probe_all(server):
+            ident = "srv-off" if server.id == "r-off" else "srv-pat"
+            return {"server_identity": ident, "capabilities": {xs.CAPABILITY: {"available": True}}}
+
+        relay.remotes.probe_health = probe_all
+        await relay.refresh()
+        # Replace newly built RemoteEnds with stubs that skip inspect (None) so only removed-server sweep runs.
+        relay.remote_ends["r-off"] = FakeEnd("srv-off", "off")
+        relay.remote_ends["r-pat"] = FakeEnd("srv-pat", "pat")
+        await relay.reconcile_pairs()
+        self.assertEqual({p["pair_id"] for p in xs.list_pairs(db)}, {pair_offline_srv, pair_patched_srv})
+        self.assertIn(pair_legacy_gone, hub_end.uninstalled)
+
+    async def test_refusal_during_delivery_self_heals_peer_archived_immediately(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.put_pair(db, {
+            "pair_id": PAIR, "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+        hub_end = self._stateful_end(
+            "srv-hub", "", {"sess_hub": {"title": "Hub chat", "archived": False}},
+            {HUB_ROUTE: {"route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_hub",
+                         "peer_title": "Eval", "peer_server_name": "eval", "peer_archived": 0}},
+        )
+        remote_end = self._stateful_end(
+            "srv-remote", "eval", {"sess_remote": {"title": "Eval", "archived": True}},
+            {REMOTE_ROUTE: {"route_id": REMOTE_ROUTE, "pair_id": PAIR, "session_id": "sess_remote",
+                            "peer_title": "Hub chat", "peer_server_name": "", "peer_archived": 0}},
+        )
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub_end, remotes=SimpleNamespace(servers={}), ledger=call_ledger)
+        relay.remote_ends = {"r1": remote_end}
+        await relay._route(hub_end, {**mail(), "created_at": xs.now_iso(), "attempts": 0}, set())
+        self.assertEqual(hub_end.results, [(MESSAGE, "failed", "The receiving chat is archived.", 0.0)])
+        self.assertEqual(len(hub_end.installed), 1)
+        self.assertTrue(hub_end.installed[0]["peer_archived"])
+
+    async def test_missing_target_route_half_is_healed_and_delivered_without_failing(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.put_pair(db, {
+            "pair_id": PAIR, "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+        hub_end = self._stateful_end(
+            "srv-hub", "", {"sess_hub": {"title": "Hub chat", "archived": False}},
+            {HUB_ROUTE: {"route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_hub",
+                         "peer_title": "Eval", "peer_server_name": "eval", "peer_archived": 0}},
+        )
+        # Active target chat whose cross_server_routes row was lost: hub should heal & retry once before failing.
+        remote_end = self._stateful_end(
+            "srv-remote", "eval", {"sess_remote": {"title": "Eval", "archived": False}}, {},
+        )
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub_end, remotes=SimpleNamespace(servers={}), ledger=call_ledger)
+        relay.remote_ends = {"r1": remote_end}
+        await relay._route(hub_end, {**mail(), "created_at": xs.now_iso(), "attempts": 0}, set())
+        self.assertEqual(len(remote_end.installed), 1)
+        self.assertEqual(remote_end.delivered, [MESSAGE])
+        self.assertEqual(hub_end.results, [(MESSAGE, "delivered", "", 0.0)])
+
+    async def test_pending_uninstall_drains_when_offline_remote_reconnects(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.add_pending_uninstall(db, PAIR, "srv-remote")
+        hub_end = self._stateful_end("srv-hub", "", {}, {})
+        remote_end = self._stateful_end(
+            "srv-remote", "eval", {"sess_remote": {"title": "Eval", "archived": False}},
+            {REMOTE_ROUTE: {"route_id": REMOTE_ROUTE, "pair_id": PAIR, "session_id": "sess_remote"}},
+        )
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        # While the registered remote is offline, keep the pending uninstall queued.
+        relay = xs.Relay(local=hub_end, remotes=SimpleNamespace(servers={"r1": SimpleNamespace(id="r1")}),
+                         ledger=call_ledger)
+        await relay.reconcile_pairs()
+        self.assertEqual(len(xs.list_pending_uninstalls(db)), 1)
+        # Once the remote reconnects, reconcile_pairs uninstalls the stale half and clears the queue.
+        relay.remote_ends = {"r1": remote_end}
+        await relay.reconcile_pairs()
+        self.assertEqual(remote_end.uninstalled, [PAIR])
+        self.assertEqual(remote_end.routes, {})
+        self.assertEqual(xs.list_pending_uninstalls(db), [])
+
+    async def test_archived_and_deleted_delivery_messages_and_immediate_send_refusal(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        sessions = {
+            "sess_source": {"id": "sess_source", "title": "Source", "backend": "codex", "archived": False},
+            "sess_archived": {"id": "sess_archived", "title": "Archived Eval", "backend": "codex", "archived": True},
+        }
+        archived_route = {
+            "route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_source", "alias": "remote1",
+            "peer_server_identity": "srv-remote", "peer_server_name": "eval",
+            "peer_session_id": "sess_remote", "peer_title": "Eval", "peer_archived": 1,
+        }
+        active_route = {
+            "route_id": REMOTE_ROUTE, "pair_id": "pair_" + "2" * 32, "session_id": "sess_source", "alias": "remote2",
+            "peer_server_identity": "srv-remote", "peer_server_name": "eval",
+            "peer_session_id": "sess_active", "peer_title": "Active Eval", "peer_archived": 0,
+        }
+        target_route = {
+            "route_id": "route_" + "3" * 32, "pair_id": PAIR, "session_id": "sess_archived", "alias": "remote1",
+            "peer_server_identity": "srv-source", "peer_server_name": "src",
+            "peer_session_id": "sess_source", "peer_title": "Source", "peer_archived": 0,
+        }
+        routes_map = {r["route_id"]: r for r in (archived_route, active_route, target_route)}
+
+        class CrossChat:
+            async def cross_server_call(self, name: str, *args, **kwargs):
+                return getattr(xs, name)(db, *args, **kwargs)
+
+        with (
+            patch.object(agent_server, "STORE", SimpleNamespace(sessions=sessions)),
+            patch.object(agent_server, "CROSS_SERVER_ROUTES", routes_map),
+            patch.object(agent_server, "CROSS_CHAT", CrossChat()),
+            patch.object(agent_server, "DELETING_SESSIONS", set()),
+            patch.object(agent_server, "DELETED_SESSION_TOMBSTONES", set()),
+        ):
+            # 1. deliver_cross_server_mail distinguishes deleted vs archived vs unpaired.
+            with self.assertRaisesRegex(xs.Refused, "no longer exists"):
+                await agent_server.deliver_cross_server_mail(
+                    mail(target_session_id="sess_gone"), "srv-source", "src")
+            with self.assertRaisesRegex(xs.Refused, "is archived"):
+                await agent_server.deliver_cross_server_mail(
+                    mail(target_session_id="sess_archived", source_session_id="sess_source"), "srv-source", "src")
+            sessions["sess_archived"]["archived"] = False
+            with self.assertRaisesRegex(xs.Refused, "not paired"):
+                await agent_server.deliver_cross_server_mail(
+                    mail(target_session_id="sess_archived", source_session_id="sess_stranger"), "srv-source", "src")
+            sessions["sess_archived"]["archived"] = True
+
+            # 2. accept_cross_server_title distinguishes archived vs deleted vs unpaired.
+            with self.assertRaisesRegex(xs.Refused, "is archived"):
+                await agent_server.accept_cross_server_title({
+                    "pair_id": PAIR, "source_server_identity": "srv-source",
+                    "source_session_id": "sess_source", "target_session_id": "sess_archived", "title": "New",
+                })
+
+            # 3. Archived peer stays in chat_mailbox_pairs (unread mail stays readable) but is refused on send, title, and @ref.
+            self.assertIn(PAIR, agent_server.chat_mailbox_pairs("sess_source", {"async_route_v1": True}))
+            with patch.object(agent_server, "authorize_provider_action",
+                              return_value={"async_route_v1": True, "source_run_id": "run_1"}):
+                with self.assertRaises(agent_server.HTTPException) as send_err:
+                    await agent_server.send_cross_server_mail(
+                        SimpleNamespace(), "sess_source", HUB_ROUTE, "hi",
+                        SimpleNamespace(mode="async_route_v1", reply_to_message_id=None, idempotency_key="key-00001", attachments=[]),
+                    )
+            self.assertEqual((send_err.exception.status_code, send_err.exception.detail), (409, "The receiving chat is archived."))
+
+            with (
+                patch.object(agent_server, "provider_route_capability_source", return_value="sess_source"),
+                patch.object(agent_server, "authorize_provider_action", return_value={"async_route_v1": True}),
+            ):
+                with self.assertRaises(agent_server.HTTPException) as title_err:
+                    await agent_server.set_provider_chat_title(
+                        SimpleNamespace(route_id=HUB_ROUTE, title="Updated"), SimpleNamespace(),
+                    )
+            self.assertEqual((title_err.exception.status_code, title_err.exception.detail), (409, "The target chat is archived."))
+
+            with patch.object(agent_server, "AGENT_TOKEN", TOKEN):
+                with self.assertRaises(agent_server.HTTPException) as ref_err:
+                    agent_server.validate_chat_references("sess_source", "@Eval check", [
+                        agent_server.ChatReference(
+                            session_id="sess_remote", display_title_snapshot="Eval",
+                            source_text_start=0, source_text_end=5, action="route",
+                            target_kind="cross_server", target_server_identity="srv-remote",
+                        )
+                    ])
+            self.assertEqual(ref_err.exception.status_code, 409)
+            self.assertIn("archived", ref_err.exception.detail)
+
+            # 4. chats list hides peer_archived cross-server routes while showing active ones.
+            with (
+                patch.object(agent_server, "provider_route_capability_source", return_value="sess_source"),
+                patch.object(agent_server, "authorize_provider_action",
+                             return_value={"async_route_v1": True, "provider_route_grants": {}}),
+            ):
+                listed = await agent_server.list_provider_cross_chat_routes(SimpleNamespace(query_params={}))
+            self.assertEqual([r["route_id"] for r in listed["routes"]], [REMOTE_ROUTE])
+
+            # 5. Re-pairing an existing pair whose target is archived refuses rather than returning stale success.
+            xs.put_pair(db, {
+                "pair_id": PAIR, "a_server_identity": "srv-source", "a_session_id": "sess_source", "a_route_id": HUB_ROUTE,
+                "b_server_identity": "srv-remote", "b_session_id": "sess_archived", "b_route_id": target_route["route_id"],
+            })
+
+            class DescribeEnd(xs.End):
+                def __init__(self, identity: str, archived: bool) -> None:
+                    self.identity = identity
+                    self.name = identity
+                    self.archived = archived
+
+                async def describe(self, session_id: str) -> dict:
+                    if self.archived:
+                        raise xs.Refused("chat is archived")
+                    return {"id": session_id, "title": "Source"}
+
+            with patch.object(agent_server, "CROSS_SERVER_RELAY", SimpleNamespace(
+                ends=lambda: {"srv-source": DescribeEnd("srv-source", False), "srv-remote": DescribeEnd("srv-remote", True)}
+            )):
+                with self.assertRaises(agent_server.HTTPException) as pair_err:
+                    await agent_server.create_cross_server_pair(agent_server.CrossServerPairRequest(
+                        source_server_identity="srv-source", source_session_id="sess_source",
+                        target_server_identity="srv-remote", target_session_id="sess_archived",
+                    ))
+            self.assertEqual(pair_err.exception.status_code, 409)
+            self.assertIn("archived", pair_err.exception.detail)
+
+            # 6. inspect_cross_server_pairs reports active, archived, missing, and route presence accurately.
+            inspected = agent_server.inspect_cross_server_pairs([
+                {"pair_id": PAIR, "session_id": "sess_archived", "route_id": target_route["route_id"]},
+                {"pair_id": "pair_" + "9" * 32, "session_id": "sess_gone", "route_id": "route_" + "9" * 32},
+                {"pair_id": active_route["pair_id"], "session_id": "sess_source", "route_id": REMOTE_ROUTE},
+            ])
+            self.assertEqual(inspected[PAIR]["session_state"], "archived")
+            self.assertTrue(inspected[PAIR]["has_route"])
+            self.assertEqual(inspected["pair_" + "9" * 32]["session_state"], "missing")
+            self.assertEqual(inspected[active_route["pair_id"]]["session_state"], "active")
+            self.assertFalse(inspected[active_route["pair_id"]]["peer_archived"])
+
+    async def test_inspect_endpoint_404_fallback_and_outbox_state_version_wake(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        sessions = {
+            "sess_active": {"id": "sess_active", "title": "Active", "backend": "codex", "archived": False},
+            "sess_archived": {"id": "sess_archived", "title": "Archived", "backend": "codex", "archived": True},
+        }
+        routes_map = {
+            HUB_ROUTE: {"route_id": HUB_ROUTE, "pair_id": PAIR, "session_id": "sess_active",
+                        "peer_title": "Peer", "peer_server_name": "hub", "peer_archived": 0},
+        }
+
+        class CrossChat:
+            async def cross_server_call(self, name: str, *args, **kwargs):
+                return getattr(xs, name)(db, *args, **kwargs)
+
+        with (
+            patch.object(agent_server, "STORE", SimpleNamespace(sessions=sessions)),
+            patch.object(agent_server, "CROSS_SERVER_ROUTES", routes_map),
+            patch.object(agent_server, "CROSS_CHAT", CrossChat()),
+            patch.object(agent_server, "CROSS_SERVER_OUTBOX_CHANGED", asyncio.Event()),
+            patch.object(agent_server, "CROSS_SERVER_OUTBOX_SKIPPED", {}),
+            patch.object(agent_server, "CROSS_SERVER_STATE_VERSION", 0),
+            patch.object(agent_server, "AGENT_TOKEN", TOKEN),
+        ):
+            http = httpx.AsyncClient(transport=httpx.ASGITransport(app=agent_server.app))
+            self.addAsyncCleanup(http.aclose)
+            end = xs.RemoteEnd(http, SimpleNamespace(name="remote", local_port=1, token=TOKEN), "srv-remote")
+
+            # Live /api/admin/cross-server/inspect works over HTTP.
+            inspected = await end.inspect_pairs([
+                {"pair_id": PAIR, "session_id": "sess_active", "route_id": HUB_ROUTE},
+                {"pair_id": "pair_" + "2" * 32, "session_id": "sess_archived", "route_id": REMOTE_ROUTE},
+            ])
+            self.assertEqual(inspected[PAIR]["session_state"], "active")
+            self.assertTrue(inspected[PAIR]["has_route"])
+            self.assertEqual(inspected["pair_" + "2" * 32]["session_state"], "archived")
+            self.assertFalse(inspected["pair_" + "2" * 32]["has_route"])
+
+            # Cold-start long poll (state_version=-1) wakes at once when a chat state changes during the wait.
+            self.assertEqual(end.state_version, -1)
+            cold_poll = asyncio.create_task(end.outbox(5, "srv-hub"))
+            await asyncio.sleep(0.1)
+            started = time.monotonic()
+            agent_server.CROSS_SERVER_STATE_VERSION = 1
+            agent_server.CROSS_SERVER_OUTBOX_CHANGED.set()
+            self.assertEqual(await cold_poll, [])
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual(end.state_version, 1)
+
+            # Subsequent long poll with known state_version=1 wakes immediately when bumped to 2.
+            poll = asyncio.create_task(end.outbox(5, "srv-hub"))
+            await asyncio.sleep(0.1)
+            started = time.monotonic()
+            agent_server.CROSS_SERVER_STATE_VERSION = 2
+            agent_server.CROSS_SERVER_OUTBOX_CHANGED.set()
+            self.assertEqual(await poll, [])
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual(end.state_version, 2)
+
+        # Older remote returning 404 on /inspect falls back to /api/sessions?summary=true.
+        class OldRemoteHttp:
+            async def request(self, method, url, **kwargs):
+                if url.endswith("/api/admin/cross-server/inspect"):
+                    return SimpleNamespace(status_code=404, json=lambda: {"detail": "Not Found"})
+                return SimpleNamespace(
+                    status_code=200,
+                    raise_for_status=lambda: None,
+                    json=lambda: {"sessions": [
+                        {"id": "sess_active", "title": "Active", "archived": False},
+                        {"id": "sess_archived", "title": "Archived", "archived": True},
+                    ]},
+                )
+
+        old_end = xs.RemoteEnd(OldRemoteHttp(), SimpleNamespace(name="old", local_port=1, token=TOKEN), "srv-old")
+        fallback = await old_end.inspect_pairs([
+            {"pair_id": PAIR, "session_id": "sess_active", "route_id": HUB_ROUTE},
+            {"pair_id": "pair_" + "2" * 32, "session_id": "sess_archived", "route_id": REMOTE_ROUTE},
+            {"pair_id": "pair_" + "3" * 32, "session_id": "sess_deleted", "route_id": "route_" + "3" * 32},
+        ])
+        self.assertEqual(fallback[PAIR]["session_state"], "active")
+        self.assertEqual(fallback["pair_" + "2" * 32]["session_state"], "archived")
+        self.assertEqual(fallback["pair_" + "3" * 32]["session_state"], "missing")
+        self.assertIsNone(fallback[PAIR]["has_route"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19561,6 +19561,10 @@ def chat_reference_routes_block(
             route = cross_server_peer_route(
                 session_id, cross_server_mail.sender_key(str(chip.target_server_identity), chip.session_id),
             )
+            if route is not None and route.get("peer_archived"):
+                route = None
+            if route is not None and route.get("peer_archived"):
+                route = None
         else:
             route = next((route for route in routes if route.get("target_session_id") == chip.session_id), None)
         marker = f"@{chip.display_title_snapshot}"
@@ -20007,13 +20011,19 @@ def validate_chat_references(
                 detail="chat reference marker is not delimited from surrounding text",
             )
         if reference.target_kind == "cross_server":
-            if cross_server_peer_route(
+            route = cross_server_peer_route(
                 source_session_id,
                 cross_server_mail.sender_key(str(reference.target_server_identity), reference.session_id),
-            ) is None:
+            )
+            if route is None:
                 raise HTTPException(
                     status_code=409,
                     detail="the chat on another server is not paired with this chat; pair them through the hub first",
+                )
+            if route.get("peer_archived"):
+                raise HTTPException(
+                    status_code=409,
+                    detail="the chat on another server is archived",
                 )
             key = ("cross_server", str(reference.target_server_identity), reference.session_id)
             if key in seen:
@@ -31741,6 +31751,7 @@ async def host_monitor_loop() -> None:
     logger.info("host health monitor started path=%s", HOST_HEALTH_FILE)
     while True:
         try:
+            schedule_stale_hub_auth_diagnostic_refresh()
             record = await host_health_record()
             await asyncio.to_thread(write_bounded_jsonl, HOST_HEALTH_FILE, record, HOST_HEALTH_MAX_BYTES)
         except asyncio.CancelledError:
@@ -39064,6 +39075,7 @@ def semantic_timeline_ordinary_candidates(
     events: list[dict[str, Any]],
     *,
     preserve_completed_commentary: bool = False,
+    preserve_latest_reasoning: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -39107,6 +39119,38 @@ def semantic_timeline_ordinary_candidates(
         for event in reversed(ordered)
         if semantic_timeline_event_identity(event) not in core_ids
     ]
+    # Cursor's server-emitted retry/recovery notices carry backend="cursor" and phase="commentary".
+    # While the turn is waiting to retry they are durable live status; once newer tools, reasoning,
+    # or assistant output arrive, keep them in the full run trace only so a compacted semantic page
+    # does not surface an obsolete retry countdown as the turn's current preview.
+    latest_progress_seq = max(
+        (
+            int(event.get("seq") or 0)
+            for event in ordered
+            if str(event.get("type") or "") in {"tool_started", "tool_finished", "assistant_text"}
+            or (
+                str(event.get("type") or "") == "reasoning_summary"
+                and bool(str(event.get("text") or "").strip())
+            )
+        ),
+        default=0,
+    )
+    superseded_cursor_retry_ids = {
+        semantic_timeline_event_identity(event)
+        for event in ordered
+        if semantic_timeline_event_is_completed_commentary(event)
+        and str(event.get("backend") or "") == "cursor"
+        and event.get("imported") is not True
+        and latest_progress_seq > int(event.get("seq") or 0)
+    }
+    latest_superseded_retry_seq = max(
+        (
+            int(event.get("seq") or 0)
+            for event in ordered
+            if semantic_timeline_event_identity(event) in superseded_cursor_retry_ids
+        ),
+        default=0,
+    )
     detail_essential = [
         event
         for event in remaining
@@ -39117,16 +39161,46 @@ def semantic_timeline_ordinary_candidates(
         for event in remaining
         if preserve_completed_commentary
         and semantic_timeline_event_is_completed_commentary(event)
+        and semantic_timeline_event_identity(event) not in superseded_cursor_retry_ids
     ]
     essential = [*detail_essential, *commentary_essential]
     essential_ids = {
         semantic_timeline_event_identity(event)
         for event in essential
     }
+    if preserve_latest_reasoning:
+        latest_assistant_seq = max(
+            (
+                int(event.get("seq") or 0)
+                for event in ordered
+                if str(event.get("type") or "") == "assistant_text"
+                and str(event.get("phase") or "") != "commentary"
+                and bool(str(event.get("text") or "").strip())
+            ),
+            default=0,
+        )
+        min_reasoning_seq = max(latest_assistant_seq, latest_superseded_retry_seq)
+        latest_reasoning = next(
+            (
+                event
+                for event in remaining
+                if str(event.get("type") or "") == "reasoning_summary"
+                and bool(str(event.get("text") or "").strip())
+                and int(event.get("seq") or 0) > min_reasoning_seq
+                and semantic_timeline_event_identity(event) not in superseded_cursor_retry_ids
+            ),
+            None,
+        )
+        if latest_reasoning is not None:
+            latest_reasoning_id = semantic_timeline_event_identity(latest_reasoning)
+            if latest_reasoning_id not in essential_ids:
+                essential.append(latest_reasoning)
+                essential_ids.add(latest_reasoning_id)
     optional = [
         event
         for event in remaining
         if semantic_timeline_event_identity(event) not in essential_ids
+        and semantic_timeline_event_identity(event) not in superseded_cursor_retry_ids
     ]
     if trace_anchor is not None:
         trace_anchor_id = semantic_timeline_event_identity(trace_anchor)
@@ -39655,6 +39729,7 @@ def collect_semantic_timeline_events(
                     # optional trace sampling.
                     or key == active_turn_key
                 ),
+                preserve_latest_reasoning=(key == active_turn_key),
             ))
 
     deduplicated: dict[str, dict[str, Any]] = {}
@@ -63702,6 +63777,7 @@ def runtime_diagnostic_payload(
     authenticated: bool | None,
     version: str | None = None,
     message: str | None = None,
+    action: str | None = None,
     executable: str | None = None,
 ) -> dict[str, Any]:
     display = runtime_display_name(backend)
@@ -63720,10 +63796,14 @@ def runtime_diagnostic_payload(
         "authenticated": authenticated,
         "version": version,
         "message": message or default_messages.get(status, default_messages["unknown"]),
-        "action": runtime_action(
-            backend,
-            status,
-            executable=executable,
+        "action": (
+            runtime_action(
+                backend,
+                status,
+                executable=executable,
+            )
+            if action is None
+            else action
         ),
         **({"_executable": executable} if executable else {}),
         "checked_at": now_iso(),
@@ -63866,7 +63946,9 @@ def cursor_catalog_command(cmd: list[str]) -> str:
         return run_catalog_command(cmd)
     result = runtime_command(cmd, env=cursor_hub_env(runner_env()))
     if result.returncode:
-        raise hub_provider_auth.HubLoginError(hub_provider_auth.FAILURE)
+        # Omit stdout/stderr to avoid leaking account details; keep HubLoginError
+        # reserved for hub auth relay failures from cursor_hub_env().
+        raise subprocess.CalledProcessError(result.returncode, cmd)
     return result.stdout
 
 
@@ -63899,6 +63981,7 @@ def cursor_auth_probe_state(
     # The runtime diagnostic keeps its earlier result when the check gets no
     # answer; a turn that already failed reports "error".
     raise_timeout: bool = False,
+    raise_hub_error: bool = False,
 ) -> Literal["ready", "unauthenticated", "error"]:
     """Return Cursor authentication state from provider-owned output.
 
@@ -63917,6 +64000,8 @@ def cursor_auth_probe_state(
             return "ready"
         except (OSError, subprocess.SubprocessError, hub_provider_auth.HubLoginError) as exc:
             if raise_timeout and isinstance(exc, subprocess.TimeoutExpired):
+                raise
+            if raise_hub_error and isinstance(exc, hub_provider_auth.HubLoginError):
                 raise
             return "error"
     api_key_configured = cursor_api_key_configured()
@@ -64180,9 +64265,22 @@ def probe_runtime(backend: str) -> dict[str, Any]:
     if backend == BACKEND_CURSOR:
         _record_cursor_cli_version(version)
         try:
-            auth_state = cursor_auth_probe_state(resolved, raise_timeout=True)
+            auth_state = cursor_auth_probe_state(
+                resolved, raise_timeout=True, raise_hub_error=True,
+            )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeProbeUnanswered(cli_no_answer(resolved, exc)) from None
+        except hub_provider_auth.HubLoginError:
+            return runtime_diagnostic_payload(
+                backend,
+                "error",
+                installed=True,
+                authenticated=None,
+                version=version,
+                message=hub_provider_auth.FAILURE,
+                action=HUB_PROVIDER_AUTH_ACTION,
+                executable=resolved,
+            )
         return runtime_diagnostic_payload(
             backend,
             auth_state,
@@ -64196,10 +64294,14 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             ),
             version=version,
             message=(
-                f"{Path(resolved).name} authentication check failed; its "
-                "output was omitted because it may contain account details."
-                if auth_state == "error"
-                else None
+                "Signed in through the hub."
+                if HUB_PROVIDER_INSTALL and auth_state == "ready"
+                else (
+                    f"{Path(resolved).name} authentication check failed; its "
+                    "output was omitted because it may contain account details."
+                    if auth_state == "error"
+                    else None
+                )
             ),
             executable=resolved,
         )
@@ -64233,8 +64335,11 @@ def probe_runtime(backend: str) -> dict[str, Any]:
         try:
             hub_provider_auth.request(HUB_PROVIDER_INSTALL, "codex")
         except hub_provider_auth.HubLoginError:
-            return runtime_diagnostic_payload(backend, "error", installed=True, authenticated=None,
-                                              version=version, message=hub_provider_auth.FAILURE)
+            return runtime_diagnostic_payload(
+                backend, "error", installed=True, authenticated=None,
+                version=version, message=hub_provider_auth.FAILURE,
+                action=HUB_PROVIDER_AUTH_ACTION,
+            )
         return runtime_diagnostic_payload(backend, "ready", installed=True, authenticated=True,
                                           version=version, message="Signed in through the hub.")
     auth_cmd = [resolved, "login", "status"]
@@ -64297,13 +64402,55 @@ def expire_codex_login_diagnostic() -> None:
         store_runtime_diagnostic(current)
 
 
+HUB_AUTH_BACKENDS = (BACKEND_CODEX, BACKEND_CURSOR, BACKEND_GEMINI)
+HUB_PROVIDER_AUTH_ACTION = "Reconnect the hub or sign in on the hub, then click Recheck CLIs."
+HUB_AUTH_STARTUP_WAIT_SECONDS = 30.0
+HUB_AUTH_STARTUP_POLL_SECONDS = 0.5
+HUB_AUTH_REFRESH_STATE: dict[str, Any] = {"task": None}
+
+
+def hub_auth_socket_signature() -> tuple[int, int] | None:
+    if not isinstance(HUB_PROVIDER_INSTALL, (str, os.PathLike)):
+        return None
+    try:
+        info = hub_provider_auth.socket_path(HUB_PROVIDER_INSTALL).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISSOCK(info.st_mode):
+        return None
+    return (info.st_ino, info.st_mtime_ns)
+
+
+def hub_auth_diagnostic_stale(backend: str, cached: dict[str, Any]) -> bool:
+    if not HUB_PROVIDER_INSTALL or backend not in HUB_AUTH_BACKENDS:
+        return False
+    if not cached or cached.get("status") in {"ready", "missing"}:
+        return False
+    current_sig = hub_auth_socket_signature()
+    if current_sig is None:
+        return False
+    return cached.get("_hub_auth_socket_sig") != current_sig
+
+
 def runtime_diagnostic(backend: str, *, force: bool = False) -> dict[str, Any]:
     with RUNTIME_DIAGNOSTICS_LOCK:
         cached = dict(RUNTIME_DIAGNOSTICS.get(backend) or {})
         generation = RUNTIME_DIAGNOSTIC_GENERATIONS.get(backend, 0)
     checked_at = cached.get("_installation_checked_at_epoch", cached.get("checked_at_epoch"))
-    if not force and isinstance(checked_at, (int, float)) and time.time() - checked_at < RUNTIME_DIAGNOSTIC_TTL_SECONDS:
+    if (
+        not force
+        and isinstance(checked_at, (int, float))
+        and time.time() - checked_at < RUNTIME_DIAGNOSTIC_TTL_SECONDS
+        and not hub_auth_diagnostic_stale(backend, cached)
+    ):
         return cached
+    # Capture the relay socket identity before probing so a relay that binds
+    # mid-probe still invalidates a failed probe on the next check.
+    hub_socket_sig = (
+        hub_auth_socket_signature()
+        if HUB_PROVIDER_INSTALL and backend in HUB_AUTH_BACKENDS
+        else None
+    )
     try:
         if runtime_catalog_budget_expired():
             raise RuntimeCatalogBudgetExpired()
@@ -64331,6 +64478,8 @@ def runtime_diagnostic(backend: str, *, force: bool = False) -> dict[str, Any]:
                 "runtime refresh deadline. Try Re-check again."
             ),
         )
+    if HUB_PROVIDER_INSTALL and backend in HUB_AUTH_BACKENDS:
+        probed = {**probed, "_hub_auth_socket_sig": hub_socket_sig}
     with RUNTIME_DIAGNOSTICS_LOCK:
         if RUNTIME_DIAGNOSTIC_GENERATIONS.get(backend, 0) != generation:
             current = dict(RUNTIME_DIAGNOSTICS.get(backend) or {})
@@ -64354,8 +64503,77 @@ def runtime_diagnostic(backend: str, *, force: bool = False) -> dict[str, Any]:
         return store_runtime_diagnostic(probed)
 
 
-def refresh_runtime_diagnostics(*, force: bool = False) -> dict[str, dict[str, Any]]:
-    return {backend: runtime_diagnostic(backend, force=force) for backend in sorted(VALID_BACKENDS)}
+def refresh_runtime_diagnostics(
+    *, force: bool = False, backends: Iterable[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    targets = sorted(VALID_BACKENDS) if backends is None else list(backends)
+    return {backend: runtime_diagnostic(backend, force=force) for backend in targets}
+
+
+def schedule_stale_hub_auth_diagnostic_refresh() -> None:
+    if not HUB_PROVIDER_INSTALL or SERVER_SHUTTING_DOWN:
+        return
+    with RUNTIME_DIAGNOSTICS_LOCK:
+        stale = [
+            backend
+            for backend in HUB_AUTH_BACKENDS
+            if hub_auth_diagnostic_stale(backend, dict(RUNTIME_DIAGNOSTICS.get(backend) or {}))
+        ]
+    if not stale:
+        return
+    existing = HUB_AUTH_REFRESH_STATE.get("task")
+    if isinstance(existing, asyncio.Task) and not existing.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _refresh() -> None:
+        try:
+            await asyncio.to_thread(refresh_runtime_diagnostics, force=False, backends=stale)
+        except Exception as exc:
+            logger.debug("background hub-auth runtime refresh failed: %s", type(exc).__name__)
+
+    task = loop.create_task(_refresh(), name="hub-auth-runtime-refresh")
+    HUB_AUTH_REFRESH_STATE["task"] = task
+    task.add_done_callback(
+        lambda done: HUB_AUTH_REFRESH_STATE.pop("task", None)
+        if HUB_AUTH_REFRESH_STATE.get("task") is done
+        else None
+    )
+
+
+async def startup_runtime_probe() -> None:
+    async def _refresh_claude_models() -> None:
+        # A server nobody has chatted with Claude on has no native picker yet.
+        if (await asyncio.to_thread(discover_claude_native_models))[1] != "success":
+            await refresh_claude_native_models()
+
+    if HUB_PROVIDER_INSTALL:
+        # Probe non-hub runtimes immediately; wait briefly for the hub's
+        # post-deploy auth relay socket before probing hub-authenticated CLIs
+        # so startup after redeploy does not poison /api/health or turn checks.
+        non_hub_backends = [b for b in sorted(VALID_BACKENDS) if b not in HUB_AUTH_BACKENDS]
+        await asyncio.to_thread(refresh_runtime_diagnostics, force=True, backends=non_hub_backends)
+
+        async def _probe_hub_backends() -> None:
+            deadline = time.monotonic() + HUB_AUTH_STARTUP_WAIT_SECONDS
+            while (
+                not SERVER_SHUTTING_DOWN
+                and hub_auth_socket_signature() is None
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(HUB_AUTH_STARTUP_POLL_SECONDS)
+            if SERVER_SHUTTING_DOWN:
+                return
+            hub_backends = [b for b in sorted(VALID_BACKENDS) if b in HUB_AUTH_BACKENDS]
+            await asyncio.to_thread(refresh_runtime_diagnostics, force=True, backends=hub_backends)
+
+        await asyncio.gather(_probe_hub_backends(), _refresh_claude_models())
+        return
+    await asyncio.to_thread(refresh_runtime_diagnostics, force=True)
+    await _refresh_claude_models()
 
 
 def public_runtime_diagnostic(diagnostic: dict[str, Any]) -> dict[str, Any]:
@@ -64443,6 +64661,8 @@ def record_runtime_failure(
     failure = compact_memory_text(text, 700) if text else ""
     current["last_error"] = failure or "The latest provider run failed. Open the chat error for details, then retry or refresh runtime status."
     current["last_error_at"] = now_iso()
+    if HUB_PROVIDER_INSTALL and backend in HUB_AUTH_BACKENDS and current is not previous:
+        current["_hub_auth_socket_sig"] = hub_auth_socket_signature()
     store_runtime_diagnostic(current, preserve_last_error=False)
 
 
@@ -81260,10 +81480,16 @@ async def _start_turn_locked(
                 # a grant the agent could act on.
                 req.chat_references = [
                     reference for reference in req.chat_references
-                    if (reference.target_kind != "cross_server" or cross_server_peer_route(
-                        session_id,
-                        cross_server_mail.sender_key(str(reference.target_server_identity), reference.session_id),
-                    ) is not None)
+                    if (
+                        reference.target_kind != "cross_server"
+                        or (
+                            (cross_route := cross_server_peer_route(
+                                session_id,
+                                cross_server_mail.sender_key(str(reference.target_server_identity), reference.session_id),
+                            )) is not None
+                            and not cross_route.get("peer_archived")
+                        )
+                    )
                     and not (reference.target_kind is None
                              and reference.action in {"instruction", "request_reply"})
                 ]
@@ -86829,11 +87055,6 @@ async def lifespan(app: FastAPI):
     )
     host_monitor_task = asyncio.create_task(host_monitor_loop())
     history_search_task = asyncio.create_task(history_search_index_loop())
-    async def startup_runtime_probe() -> None:
-        await asyncio.to_thread(refresh_runtime_diagnostics, force=True)
-        # A server nobody has chatted with Claude on has no native picker yet.
-        if (await asyncio.to_thread(discover_claude_native_models))[1] != "success":
-            await refresh_claude_native_models()
     runtime_probe_task = asyncio.create_task(startup_runtime_probe())
     if CONFIG_ENV_APPLIED:
         # Names only - these can be provider credentials.
@@ -87001,6 +87222,9 @@ async def lifespan(app: FastAPI):
             "cross-chat-trailing",
             join_cancelled_tasks(*trailing_cross_chat_tasks),
         )
+        hub_auth_refresh_task = HUB_AUTH_REFRESH_STATE.get("task")
+        if isinstance(hub_auth_refresh_task, asyncio.Task):
+            hub_auth_refresh_task.cancel()
         abandoned_fork_cleanup_task.cancel()
         host_monitor_task.cancel()
         history_search_task.cancel()
@@ -87012,6 +87236,11 @@ async def lifespan(app: FastAPI):
                 host_monitor_task,
                 history_search_task,
                 runtime_probe_task,
+                *(
+                    (hub_auth_refresh_task,)
+                    if isinstance(hub_auth_refresh_task, asyncio.Task)
+                    else ()
+                ),
             ),
         )
         # Provider HTTP calls cannot survive this process. All background and
@@ -90375,6 +90604,7 @@ class RevalidatedGzipRoute(GzipWhenAcceptedRoute):
 
 async def health() -> dict[str, Any]:
     await reconcile_idle_queued_turns_from_health_poll()
+    schedule_stale_hub_auth_diagnostic_refresh()
     # Health must answer even when an admission lock is wedged; the reads
     # below are consistent without the lock on a single-threaded loop.
     async with bounded_lock(ACTIVE_LOCK, SERVER_RESTART_STATUS_LOCK_TIMEOUT_SECONDS):
@@ -92237,13 +92467,21 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
             self.carrier.check(current)
             return current
 
-        async def ask(self, question, *, history, edit=False, on_step=None):
+        async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
             self.current()
+            if file_ids:
+                question = build_user_provider_prompt(
+                    session_id,
+                    question or "See the attached files.",
+                    file_ids,
+                )
             if not comment:
                 # What the composer's Side chat writes in front of a question for a provider that needs it. A
                 # comment thread writes its own (create_canvas_comment_side_chat).
-                words = "" if self.carrier.side_aware else SIDE_QUESTION_INSTRUCTION
-                if self.carrier.lacks(history, edit=edit):
+                words = SIDE_QUESTION_INSTRUCTION if self.carrier.uses_side_instruction(edit=edit, file_ids=file_ids) else ""
+                lacks = (self.carrier.lacks(history, edit=edit, file_ids=file_ids)
+                         if file_ids else self.carrier.lacks(history, edit=edit))
+                if lacks:
                     # An earlier answer is cut where a comment thread cuts one: the question would otherwise grow
                     # with every answer until the provider refuses it, and only Clear would end that.
                     words += "".join(f"Earlier question in this side chat:\n{item['question']}\n\nYour answer:\n"
@@ -92251,7 +92489,10 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
                     history = []
                 if words:
                     question = f"{words}Question:\n{question}"
-            result = await self.carrier.ask(question, history=history, edit=edit, on_step=on_step)
+            ask_kwargs = {"history": history, "edit": edit, "on_step": on_step}
+            if file_ids:
+                ask_kwargs["file_ids"] = file_ids
+            result = await self.carrier.ask(question, **ask_kwargs)
             if not edit:
                 # Not after an edit request: the file is changed by now, so its reply is delivered whatever became
                 # of the chat meanwhile.
@@ -92262,6 +92503,81 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
             await self.carrier.close()
 
     return NativeSideChat()
+
+
+def side_chat_validate_files(session_id: str, file_ids: list[str]) -> list[str]:
+    if len(file_ids) > side_questions.MAX_ATTACHMENT_FILES:
+        raise side_questions.SideQuestionError(400, f"At most {side_questions.MAX_ATTACHMENT_FILES} files may be attached")
+    try:
+        return validate_session_file_ids(session_id, file_ids)
+    except HTTPException as exc:
+        raise side_questions.SideQuestionError(exc.status_code, str(exc.detail)) from None
+
+
+def side_chat_public_files(session_id: str, file_ids: list[str]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for file_id in validate_session_file_ids(session_id, file_ids, reject_invalid=False):
+        with suppress(Exception):
+            rec = dict(load_file_meta(file_id))
+            filename = str(rec.get("filename") or Path(str(rec.get("path") or "")).name)
+            rec["content_type"] = effective_content_type(filename, str(rec.get("content_type") or ""))
+            records.append(rec)
+    return records
+
+
+def side_chat_image_paths(session_id: str, file_ids: list[str] | tuple[str, ...]) -> list[str]:
+    paths: list[str] = []
+    for file_id in validate_session_file_ids(session_id, list(file_ids), reject_invalid=False):
+        with suppress(Exception):
+            rec = load_file_meta(file_id)
+            filename = str(rec.get("filename") or Path(str(rec.get("path") or "")).name)
+            content_type = effective_content_type(filename, str(rec.get("content_type") or ""))
+            if not content_type.startswith("image/"):
+                continue
+            source = fork_file_source_path(file_id, rec)
+            if source is not None and source.is_file():
+                paths.append(str(source))
+    return paths
+
+
+async def rewind_native_side_chat(
+    session_id: str,
+    *,
+    persisted_state: dict[str, Any],
+    surviving_completed: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if SERVER_SHUTTING_DOWN:
+        raise side_questions.SideQuestionError(503, "Server is shutting down")
+    if not public_chat_share_session_exists(session_id):
+        raise side_questions.SideQuestionError(404, "Chat not found")
+    current = dict(STORE.sessions[session_id])
+    backend = str(current.get("backend") or DEFAULT_BACKEND).lower()
+    carrier_type = SIDE_CHAT_CARRIERS.get(backend)
+    if carrier_type is None:
+        raise side_questions.SideQuestionError(503, "This backend does not support side questions")
+    parent_id = carrier_type.provider_id(current)
+    binding = {"backend": backend, "parent_id": parent_id, "provider_revision": carrier_type.provider_revision(current)}
+    if any(persisted_state.get(key) != value for key, value in binding.items()):
+        raise side_questions.SideQuestionError(410, "The main provider conversation changed; clear Side chat")
+    if backend != BACKEND_CODEX:
+        # Claude, Cursor and Antigravity replay surviving exchanges per question.
+        return persisted_state
+    if CODEX_GOALS_RECONFIGURING:
+        raise side_questions.SideQuestionError(409, "Wait for Codex configuration to finish before rewinding Side chat")
+    selected = CODEX_PROVIDER_STORE.for_session(current)
+    CODEX_PROVIDER_STORE.require_thread(parent_id, selected)
+    saved_codex = persisted_state.get(BACKEND_CODEX)
+    cutoff_turn_id = str(surviving_completed[-1].get("_provider_turn_id") or "").strip() if surviving_completed else ""
+    if not isinstance(saved_codex, dict) or not saved_codex.get("thread_id") or not cutoff_turn_id:
+        raise side_questions.SideQuestionError(
+            409,
+            "The last surviving Codex side turn has no native rewind snapshot; clear Side chat to start over",
+        )
+    helper = CodexSideChat.build_native(
+        parent_id, current, durable=True, resume_state=saved_codex, fork_last_turn_id=cutoff_turn_id,
+    )
+    rewound_codex = await helper.rewind_fork()
+    return {**persisted_state, BACKEND_CODEX: rewound_codex}
 
 
 class CodexSideChat(side_questions.SideChatCarrier):
@@ -92275,6 +92591,73 @@ class CodexSideChat(side_questions.SideChatCarrier):
 
     approvals = True
     codex = None
+
+    @staticmethod
+    def build_native(
+        parent_thread_id: str,
+        current: dict[str, Any],
+        *,
+        durable: bool,
+        resume_state: dict[str, Any] | None = None,
+        persist_state=None,
+        server_request_handler=None,
+        fork_last_turn_id: str | None = None,
+    ):
+        from codex_side_question import NativeCodexSideChat
+        cwd = existing_cwd(str(current.get("cwd") or DEFAULT_CWD))
+        model, effort, service_tier = codex_runtime_settings(current)
+        approval_policy = current.get("codex_approval_policy")
+        if approval_policy not in CODEX_APPROVAL_POLICIES:
+            approval_policy = CODEX_DEFAULT_APPROVAL_POLICY
+        reviewer = current.get("codex_approvals_reviewer")
+        if reviewer not in CODEX_APPROVAL_REVIEWERS:
+            reviewer = CODEX_DEFAULT_APPROVALS_REVIEWER
+        fork_overrides = {
+            "approvalPolicy": approval_policy,
+            "approvalsReviewer": reviewer,
+            "runtimeWorkspaceRoots": [cwd],
+        }
+        turn_overrides = dict(fork_overrides)
+        permission_profile = str(current.get("codex_permission_profile")
+                                 or CODEX_DEFAULT_PERMISSION_PROFILE or "").strip()
+        if permission_profile:
+            fork_overrides["permissions"] = permission_profile
+            turn_overrides["permissions"] = permission_profile
+        else:
+            sandbox = current.get("codex_sandbox_mode")
+            if sandbox not in CODEX_SANDBOX_MODES:
+                sandbox = CODEX_DEFAULT_SANDBOX_MODE
+            fork_overrides["sandbox"] = sandbox
+            turn_overrides["sandboxPolicy"] = {"type": CODEX_SANDBOX_POLICY_TYPES[sandbox]}
+        config = flatten_codex_config_overrides(codex_effective_thread_config(current))
+        reserved_prefix = f"mcp_servers.{CODEX_PROVIDER_MCP_NAME}"
+        config = {key: value for key, value in config.items()
+                  if key != reserved_prefix and not key.startswith(reserved_prefix + ".")}
+        fork_overrides["config"] = config
+        if effort:
+            turn_overrides["effort"] = effort
+        if service_tier:
+            fork_overrides["serviceTier"] = codex_app_server_service_tier(service_tier)
+            turn_overrides["serviceTier"] = codex_app_server_service_tier(service_tier)
+        provider_selection = CODEX_PROVIDER_STORE.for_session(current, include_key=True)
+        if provider_selection:
+            provider_selection["effort"] = codex_provider.runtime_effort(
+                provider_selection, CODEX_PROVIDER_STORE.cached_catalog(provider_selection), current.get("effort"),
+            )
+            provider_selection["reasoning_summary"] = codex_provider.runtime_summary(
+                provider_selection, CODEX_PROVIDER_STORE.cached_catalog(provider_selection))
+        extra = {"fork_last_turn_id": fork_last_turn_id} if fork_last_turn_id else {}
+        return NativeCodexSideChat(
+            parent_thread_id, executable=CODEX_BIN,
+            external_login=hub_codex_login if HUB_PROVIDER_INSTALL and not provider_selection else None,
+            model=model if isinstance(model, str) and model.strip() else None,
+            cwd=cwd, fork_overrides=fork_overrides, turn_overrides=turn_overrides,
+            server_request_handler=server_request_handler,
+            env=isolated_process.isolated_environment(runner_env()),
+            provider_selection=provider_selection, durable=durable,
+            resume_state=resume_state, persist_state=persist_state,
+            **extra,
+        )
 
     @staticmethod
     def provider_id(session):
@@ -92294,51 +92677,15 @@ class CodexSideChat(side_questions.SideChatCarrier):
             raise side_questions.SideQuestionError(410, "This chat's Codex endpoint changed; clear Side chat")
         CODEX_PROVIDER_STORE.require_thread(self.binding["parent_id"], selected)
 
-    def lacks(self, history, *, edit=False):
+    def lacks(self, history, *, edit=False, file_ids=()):
         # A fork made for one message, as for a Canvas comment, starts from the chat alone. A durable carrier
         # never asks for the exchanges, as before this interface: its fork holds them, except the fork of a
         # side chat that was carried over from another installation, which answers without them.
         return bool(history) and self.codex is None and not self.durable
 
-    async def ask(self, question, *, history, edit=False, on_step=None):
-        from codex_side_question import NativeCodexSideChat
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
         if self.codex is None:
             current = self.current()
-            cwd = existing_cwd(str(current.get("cwd") or DEFAULT_CWD))
-            model, effort, service_tier = codex_runtime_settings(current)
-            approval_policy = current.get("codex_approval_policy")
-            if approval_policy not in CODEX_APPROVAL_POLICIES:
-                approval_policy = CODEX_DEFAULT_APPROVAL_POLICY
-            reviewer = current.get("codex_approvals_reviewer")
-            if reviewer not in CODEX_APPROVAL_REVIEWERS:
-                reviewer = CODEX_DEFAULT_APPROVALS_REVIEWER
-            fork_overrides = {
-                "approvalPolicy": approval_policy,
-                "approvalsReviewer": reviewer,
-                "runtimeWorkspaceRoots": [cwd],
-            }
-            turn_overrides = dict(fork_overrides)
-            permission_profile = str(current.get("codex_permission_profile")
-                                     or CODEX_DEFAULT_PERMISSION_PROFILE or "").strip()
-            if permission_profile:
-                fork_overrides["permissions"] = permission_profile
-                turn_overrides["permissions"] = permission_profile
-            else:
-                sandbox = current.get("codex_sandbox_mode")
-                if sandbox not in CODEX_SANDBOX_MODES:
-                    sandbox = CODEX_DEFAULT_SANDBOX_MODE
-                fork_overrides["sandbox"] = sandbox
-                turn_overrides["sandboxPolicy"] = {"type": CODEX_SANDBOX_POLICY_TYPES[sandbox]}
-            config = flatten_codex_config_overrides(codex_effective_thread_config(current))
-            reserved_prefix = f"mcp_servers.{CODEX_PROVIDER_MCP_NAME}"
-            config = {key: value for key, value in config.items()
-                      if key != reserved_prefix and not key.startswith(reserved_prefix + ".")}
-            fork_overrides["config"] = config
-            if effort:
-                turn_overrides["effort"] = effort
-            if service_tier:
-                fork_overrides["serviceTier"] = codex_app_server_service_tier(service_tier)
-                turn_overrides["serviceTier"] = codex_app_server_service_tier(service_tier)
 
             async def side_server_request(request_id, method, params):
                 def is_current():
@@ -92352,23 +92699,20 @@ class CodexSideChat(side_questions.SideChatCarrier):
                 return await handle_codex_server_request(request_id, method, params,
                     side_session_id=self.session_id, side_owner_is_current=is_current)
 
-            provider_selection = CODEX_PROVIDER_STORE.for_session(current, include_key=True)
-            if provider_selection:
-                provider_selection["effort"] = codex_provider.runtime_effort(
-                    provider_selection, CODEX_PROVIDER_STORE.cached_catalog(provider_selection), current.get("effort"),
-                )
-                provider_selection["reasoning_summary"] = codex_provider.runtime_summary(
-                    provider_selection, CODEX_PROVIDER_STORE.cached_catalog(provider_selection))
-            self.codex = NativeCodexSideChat(self.binding["parent_id"], executable=CODEX_BIN,
-                external_login=hub_codex_login if HUB_PROVIDER_INSTALL and not provider_selection else None,
-                model=model if isinstance(model, str) and model.strip() else None,
-                cwd=cwd, fork_overrides=fork_overrides, turn_overrides=turn_overrides,
+            self.codex = self.build_native(
+                self.binding["parent_id"], current, durable=self.durable,
+                resume_state=self.persisted_state, persist_state=self.persist_state,
                 server_request_handler=side_server_request,
-                env=isolated_process.isolated_environment(runner_env()),
-                provider_selection=provider_selection, durable=self.durable,
-                resume_state=self.persisted_state, persist_state=self.persist_state)
-        return {"answer": await self.codex.ask(question, on_step=on_step),
-                "context_note": "Native Codex context from when Side chat started, including tool results. Clear Side chat to use the latest main context."}
+            )
+        image_paths = side_chat_image_paths(self.session_id, file_ids) if file_ids else ()
+        answer = (await self.codex.ask(question, on_step=on_step, image_paths=image_paths)
+                  if image_paths else await self.codex.ask(question, on_step=on_step))
+        result = {"answer": answer,
+                  "context_note": "Native Codex context from when Side chat started, including tool results. Clear Side chat to use the latest main context."}
+        turn_id = getattr(self.codex, "last_turn_id", None)
+        if turn_id:
+            result["_provider_turn_id"] = turn_id
+        return result
 
     async def close(self):
         if self.codex is not None:
@@ -92377,9 +92721,9 @@ class CodexSideChat(side_questions.SideChatCarrier):
 
 class ClaudeSideChat(side_questions.SideChatCarrier):
     """Claude: the native side question (/btw) on the chat's own SDK connection, which has no tools. An edit
-    request, which it therefore cannot carry out, runs in a fork of the session that the print CLI makes for
-    that one run (CopiedSessionSideChat). /btw is request-scoped: nothing is held, and the chat's SDK client
-    is never closed from here.
+    request or an attachment-bearing side question, which /btw cannot inspect, runs in an in-memory fork of the
+    session via the print CLI (CopiedSessionSideChat). /btw is request-scoped: nothing is held, and the chat's
+    SDK client is never closed from here.
     """
 
     @staticmethod
@@ -92398,13 +92742,22 @@ class ClaudeSideChat(side_questions.SideChatCarrier):
                      # Last: its first call in a process runs `claude --help`, 0.07 s when measured.
                      and claude_supports_no_session_persistence()))
 
-    def lacks(self, history, *, edit=False):
-        # /btw replays the exchanges it is given; the fork of an edit request does not.
-        return bool(history) and edit
+    def uses_side_instruction(self, *, edit=False, file_ids=()):
+        return bool(file_ids) and not edit
 
-    async def ask(self, question, *, history, edit=False, on_step=None):
+    def lacks(self, history, *, edit=False, file_ids=()):
+        # /btw replays the exchanges it is given; a forked print CLI run does not.
+        return bool(history) and (edit or bool(file_ids))
+
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
         if edit:
-            return await CopiedSessionSideChat(self.session_id).ask(question, history=history, edit=True)
+            return await CopiedSessionSideChat(self.session_id).ask(question, history=history, edit=True, on_step=on_step)
+        if file_ids:
+            if not claude_supports_no_session_persistence():
+                raise side_questions.SideQuestionError(503, "Update Claude CLI to attach files in Side chat")
+            return await CopiedSessionSideChat(self.session_id).ask(
+                question, history=history, edit=False, on_step=on_step, file_ids=file_ids,
+            )
         from claude_sdk_client import (ClaudeSDKGenerationChanged, ClaudeSDKConfigurationConflict,
             ClaudeSDKRunActive, ClaudeSDKSupervisorError)
         current = self.current()
@@ -92434,13 +92787,14 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
     Each message runs in a process of its own on the chat's native session as it stands then: Cursor resumes
     a copy of it, without write tools for a question and in the chat's permission mode for an edit request;
     Claude's print CLI resumes a fork of it. The chat's session is only read, and what
-    the process leaves is deleted once its answer returns. Nothing is kept between messages, and no steps
-    are reported. ``history`` is not used: the callers put it in the question (``lacks``).
+    the process leaves is deleted once its answer returns. Nothing is kept between messages; Cursor streams
+    its thinking, tool calls and interim messages as steps. ``history`` is not used: the callers put it in the
+    question (``lacks``).
     """
 
     side_aware = False
 
-    async def ask(self, question: str, *, history, edit: bool = False, on_step=None) -> dict[str, Any]:
+    async def ask(self, question: str, *, history, edit: bool = False, on_step=None, file_ids=()) -> dict[str, Any]:
         session = dict(STORE.sessions[self.session_id])
         backend = str(session.get("backend") or DEFAULT_BACKEND).lower()
         requested_cwd = str(session.get("cwd") or DEFAULT_CWD)
@@ -92476,12 +92830,27 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                         # Without the chat's transcript the CLI would answer from an empty conversation.
                         raise FileNotFoundError(requested_cwd)
                     secret = None
-                    # The flags of a print transport turn, which include --dangerously-skip-permissions: this process
-                    # has nobody to ask. ClaudeSideChat.available admits it only for a chat with that access.
-                    # --no-session-persistence keeps the fork in memory, so the CLI writes no transcript of it; it is
-                    # added here because build_claude_cmd leaves its own parameter for it out when a provider id is set.
-                    cmd = [*build_claude_cmd(self.session_id, session, codex_manifest_path(self.session_id), provider_id=provider_id),
-                           "--fork-session", "--session-id", copy_id, "--no-session-persistence"]
+                    base_cmd = build_claude_cmd(self.session_id, session, codex_manifest_path(self.session_id), provider_id=provider_id)
+                    if edit:
+                        # The flags of a print transport turn, which include --dangerously-skip-permissions: this process
+                        # has nobody to ask. ClaudeSideChat.available admits it only for a chat with that access.
+                        # --no-session-persistence keeps the fork in memory, so the CLI writes no transcript of it; it is
+                        # added here because build_claude_cmd leaves its own parameter for it out when a provider id is set.
+                        cmd = [*base_cmd, "--fork-session", "--session-id", copy_id, "--no-session-persistence"]
+                    else:
+                        # Read-only attachment side question: isolate env and restrict built-in tools strictly to Read
+                        # so images and files can be inspected regardless of the main chat's permission mode.
+                        base_env = runner_env()
+                        env = isolated_process.isolated_environment(base_env)
+                        if base_env.get("CLAUDE_CODE_OAUTH_TOKEN"):
+                            # load-bearing: isolated_environment strips CLAUDE_CODE_* session vars,
+                            # whereas Claude CLI requires CLAUDE_CODE_OAUTH_TOKEN to authenticate.
+                            env["CLAUDE_CODE_OAUTH_TOKEN"] = base_env["CLAUDE_CODE_OAUTH_TOKEN"]
+                        cmd = [arg for arg in base_cmd if arg != "--dangerously-skip-permissions"]
+                        cmd.extend([
+                            "--tools", "Read", "--allowedTools", "Read", "--permission-mode", "dontAsk",
+                            "--fork-session", "--session-id", copy_id, "--no-session-persistence",
+                        ])
                     # Nothing is copied: the CLI forks the session itself. --session-id is passed only to know the name of
                     # what the fork leaves, the directory the CLI creates for the environment files of the session's hooks.
                     leftovers = lambda: [CLAUDE_PROJECTS_ROOT.with_name("session-env") / copy_id]
@@ -92493,9 +92862,15 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                     if HUB_PROVIDER_INSTALL:
                         env = await asyncio.to_thread(cursor_hub_env, env)
                     secret = env.get("CURSOR_AUTH_TOKEN") if HUB_PROVIDER_INSTALL else None
-                    from cursor_agent_client import cursor_permission_flags, cursor_shell_environment
+                    from cursor_agent_client import (
+                        CURSOR_TOOL_SUCCESS_OUTCOMES,
+                        CursorEventParseError,
+                        cursor_permission_flags,
+                        cursor_shell_environment,
+                        normalize_cursor_stream_event,
+                    )
                     env.update(await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR))
-                    cmd = [await asyncio.to_thread(resolve_cursor_executable), "-p", "--output-format", "json", "--resume", copy_id,
+                    cmd = [await asyncio.to_thread(resolve_cursor_executable), "-p", "--output-format", "stream-json", "--resume", copy_id,
                            # An edit request gets the flags of the chat's turns; a question is read-only.
                            *(cursor_permission_flags(effective_cursor_permission_mode(session)) if edit else ["--trust", "--mode", "ask"]),
                            *(["--model", model] if (model := cursor_chat_model(session)) else [])]
@@ -92508,6 +92883,74 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                     # ended during it.
                     SIDE_QUESTIONS.synced.store.record_copy(BACKEND_CURSOR, copy_id, cwd)
                     recorded = True
+
+                def redact(text: str) -> str:
+                    return text.replace(secret, "[REDACTED]") if secret else text
+
+                def cursor_step_descriptor(tool_name: str, args: Any) -> tuple[str, str]:
+                    args_map = args if isinstance(args, dict) else {}
+                    leaf = str(tool_name or "tool").strip() or "tool"
+                    lower = leaf.lower()
+                    path = next((str(args_map[k]).strip() for k in ("path", "file_path", "target_file")
+                                 if isinstance(args_map.get(k), str) and args_map[k].strip()), "")
+                    if lower in {"shell", "bash", "exec", "terminal"}:
+                        command = str(args_map.get("command") or "").strip()
+                        description = str(args_map.get("description") or "").strip()
+                        title = (f"{description}\n$ {command}" if description and command and description != command
+                                 else (command or description or leaf))
+                        return "command", redact(title)[:1000]
+                    if lower in {"edit", "write", "delete", "strreplace", "applypatch", "notebookedit"}:
+                        return "file_change", redact(path or leaf)[:1000]
+                    if lower in {"websearch", "webfetch"}:
+                        target = next((str(args_map[k]).strip() for k in ("query", "searchTerm", "search_term", "url")
+                                       if isinstance(args_map.get(k), str) and args_map[k].strip()), "")
+                        return "web_search", redact(target or leaf)[:1000]
+                    if lower == "read":
+                        return "tool", redact(f"Read {path}" if path else "Read")[:1000]
+                    if lower in {"grep", "ripgrep", "semsearch"}:
+                        pattern = str(args_map.get("pattern") or args_map.get("query") or "").strip()
+                        detail = f"{pattern} in {path}" if pattern and path else (pattern or path)
+                        return "tool", redact(f"Search {detail}" if detail else "Search")[:1000]
+                    if lower in {"glob", "ls", "listdir"}:
+                        label = "Glob" if lower == "glob" else "List"
+                        target = str(args_map.get("globPattern") or args_map.get("glob_pattern") or path
+                                     or args_map.get("targetDirectory") or args_map.get("target_directory") or "").strip()
+                        return "tool", redact(f"{label} {target}" if target else label)[:1000]
+                    if lower == "mcp":
+                        server_name = str(args_map.get("providerIdentifier") or args_map.get("server") or "").strip()
+                        name = str(args_map.get("toolName") or args_map.get("name") or "").strip()
+                        title = f"{server_name}/{name}" if server_name and name else (name or server_name or "mcp")
+                        return "tool", redact(title)[:1000]
+                    if lower == "task":
+                        desc = str(args_map.get("description") or "").strip()
+                        return "tool", redact(f"Subagent: {desc}" if desc else "Subagent")[:1000]
+                    detail = next((str(args_map[k]).strip()
+                                   for k in ("description", "path", "file_path", "command", "query", "url", "pattern", "name")
+                                   if isinstance(args_map.get(k), str) and args_map[k].strip()), "")
+                    title = f"{leaf}: {detail}" if detail and detail != leaf else (detail or leaf)
+                    return "tool", redact(title)[:1000]
+
+                def cursor_step_output(step_kind: str, normalized: dict[str, Any], *, failed: bool) -> str:
+                    if normalized.get("kind") in ("tool_rejected", "tool_confirmation_required"):
+                        return redact(str(normalized.get("reason") or normalized.get("message") or "").strip())[-2000:]
+                    result_payload = normalized.get("result")
+                    if isinstance(result_payload, dict):
+                        if step_kind == "command":
+                            chunks = [str(result_payload[k]).strip()
+                                      for k in ("stdout", "stderr", "error", "message", "reason")
+                                      if isinstance(result_payload.get(k), str) and result_payload[k].strip()]
+                            if chunks:
+                                return redact("\n".join(chunks))[-2000:]
+                            if failed and result_payload.get("timeoutMs") is not None:
+                                return f"Timed out after {result_payload['timeoutMs']} ms"
+                        elif failed:
+                            chunks = [str(result_payload[k]).strip()
+                                      for k in ("error", "message", "reason", "stderr")
+                                      if isinstance(result_payload.get(k), str) and result_payload[k].strip()]
+                            if chunks:
+                                return redact("\n".join(chunks))[-2000:]
+                    return ""
+
                 copying = asyncio.ensure_future(asyncio.to_thread(leftovers))
                 # load-bearing: a worker thread cannot be cancelled, so a cancelled wait removes the copy when the thread is done.
                 resources.callback(remove_copy, copying)
@@ -92521,17 +92964,204 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                         proc.stdin.write(question.encode())
                         await proc.stdin.drain()
                         proc.stdin.close()
+                        stream_byte_limit = CURSOR_MAX_STREAM_BYTES if backend == BACKEND_CURSOR else 64 * 1024 * 1024
+                        if callable(getattr(proc.stdout, "read", None)):
+                            line_reader = BoundedStreamLineReader(proc.stdout, limit=PROCESS_STREAM_LIMIT)
+
+                            async def next_stdout_line(remaining: int) -> tuple[bytes | None, int, bytes, bytes, bool]:
+                                return await line_reader.readline(max_drain_bytes=remaining)
+                        else:
+                            stdout_iter = proc.stdout.__aiter__()
+
+                            async def next_stdout_line(_remaining: int) -> tuple[bytes | None, int, bytes, bytes, bool]:
+                                try:
+                                    chunk = await stdout_iter.__anext__()
+                                except StopAsyncIteration:
+                                    return b"", 0, b"", b"", False
+                                return chunk, len(chunk), b"", b"", chunk.endswith(b"\n")
+
                         size = 0
-                        async for line in proc.stdout:
-                            size += len(line)
-                            if size > 64 * 1024 * 1024:
+                        pending_assistant_parts: list[str] = []
+                        reported_text_count = 0
+                        open_tools: dict[str, tuple[str, str]] = {}
+                        thinking_index = 0
+                        thinking_parts: list[str] = []
+                        thinking_step_id: str | None = None
+                        thinking_last_emitted_at = 0.0
+                        thinking_last_emitted_title = ""
+                        thinking_last_paragraphs = 0
+
+                        async def finish_thinking() -> None:
+                            nonlocal thinking_step_id, thinking_last_emitted_at, thinking_last_emitted_title, thinking_last_paragraphs
+                            if thinking_step_id is None or on_step is None:
+                                thinking_parts.clear()
+                                thinking_step_id = None
+                                return
+                            full = "".join(thinking_parts).strip()
+                            paragraphs = [p.strip() for p in re.split(r"\n{2,}", full) if p.strip()]
+                            title = (paragraphs[-1] if paragraphs else full)[:1000]
+                            step = {"id": thinking_step_id, "kind": "message", "status": "completed", "title": title}
+                            if full and (len(paragraphs) > 1 or len(full) > len(title)):
+                                step["output"] = full[-2000:]
+                            thinking_parts.clear()
+                            thinking_step_id = None
+                            thinking_last_emitted_at = 0.0
+                            thinking_last_emitted_title = ""
+                            thinking_last_paragraphs = 0
+                            if title:
+                                await on_step(step)
+
+                        async def flush_interim_assistant() -> None:
+                            nonlocal reported_text_count
+                            if on_step is None or not pending_assistant_parts:
+                                return
+                            for part in pending_assistant_parts:
+                                reported_text_count += 1
+                                await on_step({"id": f"text-{reported_text_count}", "kind": "message",
+                                               "status": "completed", "title": part[:1000]})
+                            pending_assistant_parts.clear()
+
+                        while True:
+                            remaining = max(0, stream_byte_limit - size)
+                            raw, line_bytes, oversized_head, oversized_tail, _has_nl = await next_stdout_line(remaining)
+                            if raw is not None and not raw:
+                                break
+                            size += line_bytes
+                            if size > stream_byte_limit:
                                 raise ValueError("output limit")
-                            if line.startswith(b"{"):
-                                result = json.loads(line)
-                                if result.get("type") == "result":
-                                    if result["is_error"] is False:
-                                        answer = result["result"].replace(secret, "[REDACTED]") if secret else result["result"]
-                                    break
+                            if raw is None:
+                                if backend == BACKEND_CURSOR and on_step is not None:
+                                    meta = _parse_oversized_cursor_line_metadata(oversized_head, oversized_tail)
+                                    if (meta.get("is_json") and meta.get("event_type") == "tool_call"
+                                            and meta.get("subtype") == "completed"):
+                                        call_id = str(meta.get("call_id") or "").strip()
+                                        if call_id:
+                                            await finish_thinking()
+                                            await flush_interim_assistant()
+                                            step_kind, step_title = open_tools.pop(call_id, None) or cursor_step_descriptor(
+                                                str(meta.get("tool_name") or "tool"),
+                                                {"path": meta.get("path")} if meta.get("path") else {},
+                                            )
+                                            failed = meta.get("result_outcome") not in CURSOR_TOOL_SUCCESS_OUTCOMES
+                                            await on_step({
+                                                "id": call_id, "kind": step_kind,
+                                                "status": "failed" if failed else "completed",
+                                                "title": step_title,
+                                                "output": "(output omitted: exceeded line limit)",
+                                            })
+                                continue
+                            if not raw.startswith(b"{"):
+                                continue
+                            try:
+                                payload = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+                            if payload.get("type") == "result":
+                                await finish_thinking()
+                                if payload.get("is_error") is False:
+                                    if backend == BACKEND_CURSOR and pending_assistant_parts:
+                                        answer = "\n\n".join(pending_assistant_parts)
+                                    elif isinstance(payload.get("result"), str):
+                                        answer = redact(payload["result"])
+                                break
+                            if backend != BACKEND_CURSOR:
+                                if backend == BACKEND_CLAUDE and on_step is not None:
+                                    msg_type = payload.get("type")
+                                    blocks = ((payload.get("message") or {}).get("content") or []) if isinstance(payload.get("message"), dict) else []
+                                    if msg_type == "assistant" and isinstance(blocks, list):
+                                        for block in blocks:
+                                            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                                                continue
+                                            call_id = str(block.get("id") or "").strip()
+                                            if not call_id or call_id in open_tools:
+                                                continue
+                                            step_kind, step_title = cursor_step_descriptor(
+                                                str(block.get("name") or "tool"), block.get("input"))
+                                            open_tools[call_id] = (step_kind, step_title)
+                                            await on_step({"id": call_id, "kind": step_kind, "status": "running", "title": step_title})
+                                    elif msg_type == "user" and isinstance(blocks, list):
+                                        for block in blocks:
+                                            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                                                continue
+                                            call_id = str(block.get("tool_use_id") or "").strip()
+                                            if not call_id or call_id not in open_tools:
+                                                continue
+                                            step_kind, step_title = open_tools.pop(call_id)
+                                            failed = bool(block.get("is_error"))
+                                            await on_step({"id": call_id, "kind": step_kind,
+                                                           "status": "failed" if failed else "completed", "title": step_title})
+                                continue
+                            try:
+                                normalized = normalize_cursor_stream_event(raw.decode("utf-8", "replace"))
+                            except CursorEventParseError:
+                                continue
+                            if normalized is None:
+                                continue
+                            kind = normalized.get("kind")
+                            if kind == "reasoning_delta":
+                                if on_step is None:
+                                    continue
+                                delta = str(normalized.get("text") or "")
+                                if not delta:
+                                    continue
+                                thinking_parts.append(redact(delta))
+                                full = "".join(thinking_parts).strip()
+                                if not full:
+                                    continue
+                                paragraphs = [p.strip() for p in re.split(r"\n{2,}", full) if p.strip()]
+                                title = (paragraphs[-1] if paragraphs else full)[:1000]
+                                if thinking_step_id is None:
+                                    thinking_index += 1
+                                    thinking_step_id = f"thinking-{thinking_index}"
+                                now = time.monotonic()
+                                elapsed = now - thinking_last_emitted_at
+                                new_paragraph = len(paragraphs) > thinking_last_paragraphs
+                                if (thinking_last_emitted_at == 0.0
+                                        or (title != thinking_last_emitted_title
+                                            and (elapsed >= 1.5 or (new_paragraph and elapsed >= 0.5)))):
+                                    thinking_last_emitted_at = now
+                                    thinking_last_emitted_title = title
+                                    thinking_last_paragraphs = len(paragraphs)
+                                    await on_step({"id": thinking_step_id, "kind": "message",
+                                                   "status": "running", "title": title})
+                            elif kind == "reasoning_completed":
+                                await finish_thinking()
+                            elif kind == "assistant_text":
+                                await finish_thinking()
+                                text = redact(str(normalized.get("text") or "")).strip()
+                                if text:
+                                    pending_assistant_parts.append(text)
+                            elif kind == "tool_started":
+                                if on_step is None:
+                                    continue
+                                await finish_thinking()
+                                await flush_interim_assistant()
+                                call_id = str(normalized.get("call_id") or "").strip()
+                                if call_id and call_id not in open_tools:
+                                    step_kind, step_title = cursor_step_descriptor(
+                                        str(normalized.get("tool") or "tool"), normalized.get("args"))
+                                    open_tools[call_id] = (step_kind, step_title)
+                                    await on_step({"id": call_id, "kind": step_kind, "status": "running", "title": step_title})
+                            elif kind in ("tool_finished", "tool_rejected", "tool_confirmation_required"):
+                                if on_step is None:
+                                    continue
+                                await finish_thinking()
+                                await flush_interim_assistant()
+                                call_id = str(normalized.get("call_id") or "").strip()
+                                if not call_id:
+                                    continue
+                                step_kind, step_title = open_tools.pop(call_id, None) or cursor_step_descriptor(
+                                    str(normalized.get("tool") or "tool"), normalized.get("args"))
+                                failed = (kind in ("tool_rejected", "tool_confirmation_required")
+                                          or normalized.get("exit_code") not in (None, 0))
+                                step = {"id": call_id, "kind": step_kind,
+                                        "status": "failed" if failed else "completed", "title": step_title}
+                                output = cursor_step_output(step_kind, normalized, failed=failed)
+                                if output:
+                                    step["output"] = output
+                                await on_step(step)
                 finally:
                     # Not left to exit on its own: the Cursor CLI can stay up after its result.
                     if proc.returncode is None:
@@ -92674,7 +93304,7 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
             raise side_questions.SideQuestionError(
                 409, "This chat has no Antigravity conversation yet: it ran on Gemini CLI. Send a message in the chat first.")
 
-    async def ask(self, question, *, history, edit=False, on_step=None):
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
         session = dict(STORE.sessions[self.session_id])
         requested_cwd = str(session.get("cwd") or DEFAULT_CWD)
         cwd = existing_cwd(requested_cwd)
@@ -92867,6 +93497,9 @@ def require_side_question_admission():
 SIDE_QUESTIONS = side_questions.SideQuestions(native_factory=create_native_side_chat,
     storage_path=STATE_DIR / "side_chats.sqlite3", notify=lambda session_id, event: HUB.broadcast(session_id, event),
     admission_check=require_side_question_admission,
+    native_rewind=rewind_native_side_chat,
+    validate_files=side_chat_validate_files,
+    resolve_files=side_chat_public_files,
     comment_storage_path=STATE_DIR / "canvas_comment_side_chats.sqlite3", comment_factory=create_canvas_comment_side_chat,
     # Invalidation only, as for a client's side chat: the open Canvas reads its threads again.
     comment_notify=lambda session_id, event: HUB.broadcast(
@@ -97524,6 +98157,7 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
     patch = req.model_dump(exclude_unset=True)
     cancel_handover_and_archive = False
     revoked_handover = False
+    archived_changed = False
     owner_revoked_handover_targets: list[str] = []
     if SESSION_LIFECYCLE_UPDATE_FIELDS.intersection(patch):
         async with session_lifecycle_lock(session_id):
@@ -97597,6 +98231,7 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
                     ) from exc
             was_archived = bool(current.get("archived"))
             sess = await STORE.update(session_id, patch) if patch else current
+            archived_changed = bool(sess.get("archived")) != was_archived
             if cancel_handover_and_archive or req.archived is True or (req.archived is False and was_archived):
                 revoked_handover = await revoke_handover_and_archive_for_target(session_id)
             if req.archived is True:
@@ -97676,6 +98311,8 @@ async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str
             # Archiving is already durable at this point. Terminal cleanup is
             # best-effort and must not turn a successful archive into a 500.
             logger.warning("could not clean up terminal for archived session %s: %s", session_id, exc)
+    if archived_changed:
+        notify_cross_server_session_state_changed(session_id)
     # Settings edits can complete without a timeline event. Notify only an
     # already-open shared view; this performs no I/O or background refresh.
     live_shares = globals().get("INTERACTIVE_CHAT_LIVE")
@@ -101214,6 +101851,7 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                 reason="Session was deleted",
             )
             deleted_jobs = await JOBS.delete_for_session(session_id)
+            await cleanup_deleted_session_cross_server_routes(session_id)
             return {
                 "ok": True,
                 "deleted": False,
@@ -101631,6 +102269,7 @@ async def delete_session(session_id: str) -> dict[str, Any]:
                 committed_deleted_jobs = await JOBS.delete_for_session(
                     session_id
                 )
+                await cleanup_deleted_session_cross_server_routes(session_id)
                 return {
                     "ok": True,
                     "deleted": committed_deleted,
@@ -104615,7 +105254,7 @@ async def read_provider_chat_mailbox(req: ChatMailboxReadRequest, request: Reque
             for route in provider_run_route_ceiling(session_id, capability).values()
             if (live := live_provider_cross_chat_route(session_id, route)) is not None
             and live.get("target_session_id") == req.source_session_id and live.get("pair_id")]
-        if (route := cross_server_peer_route(session_id, req.source_session_id)) is not None:
+        if (route := cross_server_peer_route(session_id, req.source_session_id)) is not None and not route.get("peer_archived"):
             reply_routes.append(cross_server_route_projection(route))
         handover_route = next(
             (
@@ -104688,6 +105327,8 @@ async def set_provider_chat_title(req: ProviderChatTitleRequest, request: Reques
                 raise HTTPException(status_code=400, detail="invalid route id")
             route = CROSS_SERVER_ROUTES.get(req.route_id)
             if route is not None and route["session_id"] == source_session_id:
+                if route.get("peer_archived"):
+                    raise HTTPException(status_code=409, detail="The target chat is archived.")
                 # The target chat is on another server, which only the hub reaches: the title goes out as mail
                 # does, and the target server sets it (accept_cross_server_title) after this answer.
                 item_id = cross_server_mail.new_id("title")
@@ -105013,6 +105654,8 @@ async def list_provider_cross_chat_routes(request: Request) -> dict[str, Any]:
         if capability.get("async_route_v1") is True and (route_id or next_cursor is None):
             # Chats on other servers follow the local routes, on the last page.
             for route in cross_server_routes_for(source_session_id):
+                if route.get("peer_archived"):
+                    continue
                 if route_id and route["route_id"] != route_id:
                     continue
                 projection = cross_server_route_projection(route)
@@ -110245,6 +110888,7 @@ remote_servers.register_remote_server_routes(
     hub_restart_blockers=hub_update_all_restart_blockers,
     hub_update_cli=update_hub_cli, hub_restart=restart_hub_process,
     gzip_route=GzipWhenAcceptedRoute,
+    on_server_removed=lambda _remote_id: CROSS_SERVER_RELAY.schedule_reconcile(refresh_first=True),
 )
 
 
@@ -110254,11 +110898,37 @@ remote_servers.register_remote_server_routes(
 # mailbox scopes and chat labels read it synchronously.
 CROSS_SERVER_ROUTES: dict[str, dict[str, Any]] = {}
 CROSS_SERVER_OUTBOX_CHANGED = asyncio.Event()
+# Incremented whenever a local chat with cross-server routes is archived, unarchived, or deleted;
+# wakes long-polling hubs immediately to reconcile peer state.
+CROSS_SERVER_STATE_VERSION = 0
 # (hub identity, outbox item id) -> time.monotonic() until which that hub's outbox reads skip the item. A hub
 # that lists this server but has no pair for an item says so; another hub that lists it and created the pair
 # must still read the item at once. Kept in memory: after a restart a hub only skips an item once more.
 CROSS_SERVER_OUTBOX_SKIPPED: dict[tuple[str, str], float] = {}
 CROSS_SERVER_PAIR_LOCK = asyncio.Lock()
+
+
+def notify_cross_server_session_state_changed(session_id: str, *, force: bool = False) -> None:
+    global CROSS_SERVER_STATE_VERSION
+    if force or cross_server_routes_for(session_id):
+        CROSS_SERVER_STATE_VERSION += 1
+        CROSS_SERVER_OUTBOX_CHANGED.set()
+    relay = globals().get("CROSS_SERVER_RELAY")
+    if relay is not None:
+        relay.schedule_reconcile(server_identity=server_identity())
+
+
+async def cleanup_deleted_session_cross_server_routes(session_id: str) -> None:
+    try:
+        removed, failed = await CROSS_CHAT.cross_server_call("delete_session_routes", session_id)
+    except Exception as exc:
+        logger.warning("could not clean up cross-server routes for deleted session %s: %s", session_id, exc)
+        return
+    for route in removed:
+        CROSS_SERVER_ROUTES.pop(route["route_id"], None)
+    for row in failed:
+        shutil.rmtree(cross_server_attachment_dir("outbox", row["message_id"]), ignore_errors=True)
+    notify_cross_server_session_state_changed(session_id, force=bool(removed))
 
 
 def cross_server_routes_for(session_id: str) -> list[dict[str, Any]]:
@@ -110359,6 +111029,8 @@ async def send_cross_server_mail(request: Request, source_session_id: str, route
         route = CROSS_SERVER_ROUTES.get(route_id)
         if route is None or route["session_id"] != source_session_id:
             raise HTTPException(status_code=404, detail="agent handoff route was not found")
+        if route.get("peer_archived"):
+            raise HTTPException(status_code=409, detail="The receiving chat is archived.")
         if capability.get("async_route_v1") is not True or req.mode != "async_route_v1":
             raise HTTPException(status_code=409, detail="a chat on another server accepts only async_route_v1 mail")
         source_run_id = str(capability.get("source_run_id") or "")
@@ -110422,10 +111094,13 @@ async def send_cross_server_mail(request: Request, source_session_id: str, route
 
 
 async def cross_server_outbox_items(wait: float, *, paired_here: bool = False, with_attachments: bool = True,
-                                    hub: str = "") -> list[dict[str, Any]]:
+                                    hub: str = "", state_version: int = -1) -> list[dict[str, Any]]:
     """Due outbox items; with none due, wait up to `wait` seconds for one (the hub's long poll)."""
     global CROSS_SERVER_OUTBOX_CHANGED
     deadline = time.monotonic() + max(0.0, min(wait, 55.0))
+    # Cold-start polls arrive with state_version=-1; snapshotting here still wakes them on any
+    # archive/unarchive/delete that lands during the wait without returning immediately at rest.
+    observed_state = CROSS_SERVER_STATE_VERSION if state_version < 0 else state_version
     while True:
         # Replaced, not cleared: every hub long-polls this outbox, and a shared clear() would drop a change that
         # arrives while another hub's poll is between its queries and its wait.
@@ -110440,7 +111115,7 @@ async def cross_server_outbox_items(wait: float, *, paired_here: bool = False, w
         items = await CROSS_CHAT.cross_server_call("due_outbox", cross_server_mail.now_iso(), paired_here=paired_here,
                                                    with_attachments=with_attachments, skipped=skipped)
         remaining = deadline - time.monotonic()
-        if items or remaining <= 0:
+        if items or remaining <= 0 or CROSS_SERVER_STATE_VERSION != observed_state:
             return items
         due = await CROSS_CHAT.cross_server_call("next_due_at", paired_here=paired_here,
                                                  with_attachments=with_attachments, skipped=skipped)
@@ -110491,9 +111166,12 @@ async def deliver_cross_server_mail(item: dict[str, Any], source_identity: str, 
         route = cross_server_peer_route(target_session_id, peer)
         session = STORE.sessions.get(target_session_id)
         body = str(item.get("body") or "").strip()
-        if (route is None or route["pair_id"] != item.get("pair_id") or not session or session.get("archived")
-                or target_session_id in DELETING_SESSIONS):
-            raise cross_server_mail.Refused("The receiving chat is not paired with the sender or no longer exists.")
+        if not session or target_session_id in DELETING_SESSIONS:
+            raise cross_server_mail.Refused("The receiving chat no longer exists.")
+        if session.get("archived"):
+            raise cross_server_mail.Refused("The receiving chat is archived.")
+        if route is None or route["pair_id"] != item.get("pair_id"):
+            raise cross_server_mail.Refused("The receiving chat is not paired with the sender.")
         if (not cross_server_mail.MESSAGE_ID_RE.fullmatch(message_id) or not body
                 or provider_cross_chat_route_body_exceeds_limit(body)):
             raise cross_server_mail.Refused("The message is empty, too large or has an invalid id.")
@@ -110514,7 +111192,7 @@ async def deliver_cross_server_mail(item: dict[str, Any], source_identity: str, 
                 source_user_delegation_action=str(item.get("source_user_delegation_action") or ""),
                 attachments=staged,
             )
-        except (ValueError, HTTPException, sqlite3.Error) as exc:
+        except (ValueError, HTTPException, sqlite3.IntegrityError) as exc:
             await remove_artifact_records_async(staged)
             raise cross_server_mail.Refused(str(getattr(exc, "detail", exc))) from exc
         if created:
@@ -110578,9 +111256,12 @@ async def accept_cross_server_title(request: dict[str, Any]) -> None:
         str(request["source_server_identity"]), str(request["source_session_id"])))
     session = STORE.sessions.get(target_session_id)
     # The same chats mail reaches: an archived chat keeps its title.
-    if (route is None or route["pair_id"] != request["pair_id"] or not session or session.get("archived")
-            or target_session_id in DELETING_SESSIONS):
-        raise cross_server_mail.Refused("The target chat is not paired with the source chat or no longer exists.")
+    if not session or target_session_id in DELETING_SESSIONS:
+        raise cross_server_mail.Refused("The target chat no longer exists.")
+    if session.get("archived"):
+        raise cross_server_mail.Refused("The target chat is archived.")
+    if route is None or route["pair_id"] != request["pair_id"]:
+        raise cross_server_mail.Refused("The target chat is not paired with the source chat.")
     # Cleaned again: this server does not rely on the source server's cleaning.
     title = cleaned_agent_chat_title(str(request["title"]))
     if not title:
@@ -110595,12 +111276,13 @@ def describe_cross_server_session(session_id: str) -> dict[str, Any]:
     session = STORE.sessions.get(session_id)
     if (
         not session
-        or session.get("archived")
         or session.get("_fork_initializing")
         or session.get("_group_chat_internal")
         or session_id in DELETING_SESSIONS
     ):
         raise cross_server_mail.Refused("chat was not found")
+    if session.get("archived"):
+        raise cross_server_mail.Refused("chat is archived")
     backend = str(session.get("backend") or DEFAULT_BACKEND)
     if not cross_chat_target_backend_supported(backend):
         raise cross_server_mail.Refused("This chat's provider cannot exchange agent mail.")
@@ -110608,13 +111290,69 @@ def describe_cross_server_session(session_id: str) -> dict[str, Any]:
     return {"id": session_id, "title": str(session.get("title") or "Untitled"), "backend": backend}
 
 
+def inspect_cross_server_pairs(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Report each requested pair half's session lifecycle state and installed route state."""
+    result: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        pair_id = str(entry.get("pair_id") or "")
+        session_id = str(entry.get("session_id") or "")
+        route_id = str(entry.get("route_id") or "")
+        if not pair_id:
+            continue
+        session = STORE.sessions.get(session_id)
+        if (
+            not session
+            or session.get("_fork_initializing")
+            or session.get("_group_chat_internal")
+            or session_id in DELETING_SESSIONS
+            or session_id in DELETED_SESSION_TOMBSTONES
+        ):
+            session_state, title = "missing", ""
+        elif session.get("archived"):
+            session_state, title = "archived", str(session.get("title") or "Untitled")
+        else:
+            session_state, title = "active", str(session.get("title") or "Untitled")
+        route = CROSS_SERVER_ROUTES.get(route_id)
+        has_route = bool(
+            route is not None
+            and route["pair_id"] == pair_id
+            and route["session_id"] == session_id
+        )
+        result[pair_id] = {
+            "session_state": session_state,
+            "has_route": has_route,
+            "peer_archived": bool(route.get("peer_archived")) if has_route else False,
+            "supports_peer_archived": True,
+            "peer_title": str(route.get("peer_title") or "") if has_route else "",
+            "peer_server_name": str(route.get("peer_server_name") or "") if has_route else "",
+            "title": title,
+        }
+    return result
+
+
 async def install_cross_server_route(route: dict[str, Any]) -> None:
-    describe_cross_server_session(str(route.get("session_id") or ""))
-    row = await CROSS_CHAT.cross_server_call("install_route", {
+    session_id = str(route.get("session_id") or "")
+    route_id = str(route.get("route_id") or "")
+    existing = CROSS_SERVER_ROUTES.get(route_id)
+    # Refreshing an existing route (e.g. syncing peer_archived) stays allowed while this chat is archived,
+    # so archived chats stay synchronized and recover immediately when unarchived.
+    refreshing_existing = (
+        existing is not None
+        and existing["session_id"] == session_id
+        and existing["pair_id"] == str(route.get("pair_id") or "")
+        and session_id in STORE.sessions
+        and session_id not in DELETING_SESSIONS
+        and session_id not in DELETED_SESSION_TOMBSTONES
+    )
+    if not refreshing_existing:
+        describe_cross_server_session(session_id)
+    payload: dict[str, Any] = {
         key: str(route.get(key) or "") for key in (
             "route_id", "pair_id", "session_id", "peer_server_identity", "peer_server_name",
             "peer_session_id", "peer_title")
-    })
+    }
+    payload["peer_archived"] = bool(route.get("peer_archived"))
+    row = await CROSS_CHAT.cross_server_call("install_route", payload)
     CROSS_SERVER_ROUTES[row["route_id"]] = row
 
 
@@ -110643,7 +111381,9 @@ class LocalCrossServerEnd(cross_server_mail.End):
         return existing_cwd(DEFAULT_CWD)
 
     async def outbox(self, wait: float, hub: str) -> list[dict]:
-        return await cross_server_outbox_items(wait, paired_here=True, hub=hub)
+        items = await cross_server_outbox_items(wait, paired_here=True, hub=hub, state_version=self.state_version)
+        self.state_version = CROSS_SERVER_STATE_VERSION
+        return items
 
     async def record_result(self, item_id: str, state: str, error: str = "", retry_after: float = 0.0,
                             hub: str = "") -> None:
@@ -110683,6 +111423,9 @@ class LocalCrossServerEnd(cross_server_mail.End):
 
     async def uninstall(self, pair_id: str) -> None:
         await uninstall_cross_server_pair(pair_id)
+
+    async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict] | None:
+        return inspect_cross_server_pairs(entries)
 
     async def chats(self) -> list[dict]:
         return (await search_chats(q="", limit=cross_server_mail.SEARCH_LIMIT, exclude_session_id=None))["chats"]
@@ -110751,6 +111494,17 @@ class CrossServerRoute(BaseModel):
     peer_server_name: str = Field(default="", max_length=120)
     peer_session_id: str = Field(min_length=1, max_length=128)
     peer_title: str = Field(default="", max_length=640)
+    peer_archived: bool = False
+
+
+class CrossServerInspectEntry(BaseModel):
+    pair_id: str = Field(max_length=64)
+    session_id: str = Field(min_length=1, max_length=128)
+    route_id: str = Field(max_length=64)
+
+
+class CrossServerInspectRequest(BaseModel):
+    entries: list[CrossServerInspectEntry] = Field(default_factory=list, max_length=1000)
 
 
 class CrossServerPairRequest(BaseModel):
@@ -110768,12 +111522,13 @@ class CrossServerPairRequest(BaseModel):
 @app.get("/api/admin/cross-server/outbox")
 async def get_cross_server_outbox(
     request: Request, wait: float = Query(default=0.0, ge=0, le=55), attachments: bool = False,
-    hub: str = Query(default="", max_length=96),
+    hub: str = Query(default="", max_length=96), state_version: int = Query(default=-1, ge=-1),
 ) -> dict[str, Any]:
     require_native_admin_control(request)
     # A hub that does not ask for mail with attachments predates them; that mail waits for a newer hub.
     # A hub that sends no `hub` predates per-hub skipping and reads every due item.
-    return {"items": await cross_server_outbox_items(wait, with_attachments=attachments, hub=hub)}
+    items = await cross_server_outbox_items(wait, with_attachments=attachments, hub=hub, state_version=state_version)
+    return {"items": items, "state_version": CROSS_SERVER_STATE_VERSION}
 
 
 @app.get("/api/admin/cross-server/outbox/{item_id}/attachments/{index}")
@@ -110869,6 +111624,12 @@ async def post_cross_server_route(req: CrossServerRoute, request: Request) -> di
     except cross_server_mail.Refused as exc:
         raise refused_as_http(exc) from exc
     return {"ok": True}
+
+
+@app.post("/api/admin/cross-server/inspect")
+async def post_cross_server_inspect(req: CrossServerInspectRequest, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    return {"pairs": inspect_cross_server_pairs([entry.model_dump() for entry in req.entries])}
 
 
 @app.delete("/api/admin/cross-server/pairs/{pair_id}")
@@ -110970,7 +111731,7 @@ async def create_cross_server_pair(req: CrossServerPairRequest) -> dict[str, Any
                 raise HTTPException(status_code=409, detail="that server is unreachable or does not support cross-server mail")
             source_chat, target_chat = await asyncio.gather(source_end.describe(one[1]), target_end.describe(other[1]))
         except Exception as exc:
-            if existing is not None:
+            if existing is not None and not isinstance(exc, cross_server_mail.Refused):
                 return {"pair": existing, "created": False}
             if isinstance(exc, HTTPException):
                 raise
@@ -111001,12 +111762,13 @@ async def create_cross_server_pair(req: CrossServerPairRequest) -> dict[str, Any
                 "peer_session_id": other[1], "peer_title": req.target_label or target_chat["title"],
             })
         except Exception as exc:
-            if existing is not None:
+            if existing is not None and not isinstance(exc, cross_server_mail.Refused):
                 return {"pair": existing, "created": False}
-            await CROSS_CHAT.cross_server_call("delete_pair", pair["pair_id"])
-            for end in (target_end, source_end):
-                with suppress(Exception):
-                    await end.uninstall(pair["pair_id"])
+            if existing is None:
+                await CROSS_CHAT.cross_server_call("delete_pair", pair["pair_id"])
+                for end in (target_end, source_end):
+                    with suppress(Exception):
+                        await end.uninstall(pair["pair_id"])
             if isinstance(exc, cross_server_mail.Refused):
                 raise refused_as_http(exc) from exc
             raise HTTPException(status_code=502, detail=f"could not pair the chats: {concise_error_message(exc)}") from exc
@@ -111052,12 +111814,14 @@ async def delete_cross_server_pair(pair_id: str) -> dict[str, Any]:
                 await end.uninstall(pair_id)
             except Exception:
                 unreachable.append(identity)
+                await CROSS_CHAT.cross_server_call("add_pending_uninstall", pair_id, identity)
     return {"ok": True, "pair_id": pair_id, "unreachable_server_identities": unreachable}
 
 
 CROSS_SERVER_RELAY = cross_server_mail.Relay(
     local=LOCAL_CROSS_SERVER_END, remotes=REMOTE_SERVERS,
     ledger=CROSS_CHAT.cross_server_call,
+    pair_lock=CROSS_SERVER_PAIR_LOCK,
 )
 
 

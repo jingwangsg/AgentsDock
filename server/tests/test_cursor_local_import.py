@@ -667,7 +667,7 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
             is_own_chat, argv, question = json.loads(answer["answer"])
             self.assertTrue(is_own_chat)
             # Without the copy's id: read-only ask mode on the chat's model.
-            self.assertEqual(argv[:4] + argv[5:], ["-p", "--output-format", "json", "--resume", "--trust", "--mode", "ask", "--model", "auto"])
+            self.assertEqual(argv[:4] + argv[5:], ["-p", "--output-format", "stream-json", "--resume", "--trust", "--mode", "ask", "--model", "auto"])
             self.assertEqual(question, "Earlier question in this comment thread:\nQuestion: why?\n\nIts answer:\nBecause.\n\nQuestion: and then?")
             # Nothing of the copy is left, and the chat's store was only read.
             self.assertEqual([path.name for path in directory.iterdir()], ["native-cursor"])
@@ -721,7 +721,7 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
             is_own_chat, argv, question = json.loads(first)
             self.assertTrue(is_own_chat)
             # Read-only ask mode on the chat's model, as for a Canvas question.
-            self.assertEqual(argv[:4] + argv[5:], ["-p", "--output-format", "json", "--resume", "--trust", "--mode", "ask", "--model", "auto"])
+            self.assertEqual(argv[:4] + argv[5:], ["-p", "--output-format", "stream-json", "--resume", "--trust", "--mode", "ask", "--model", "auto"])
             self.assertEqual(question, server.SIDE_QUESTION_INSTRUCTION + "Question:\nwhich?")
             # A question can run shell commands: it gets none of the chat's own coordinates, nor the server's terminal.
             self.assertEqual(json.loads((self.config / "env").read_text()), [])
@@ -756,6 +756,125 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
         # The chat's native store, its settings and its running turn were not touched.
         self.assertEqual(((directory / "native-cursor" / "store.db").read_bytes(), json.dumps(session, sort_keys=True), json.dumps(turns)), before)
         self.assertEqual(server.read_events("chat"), [])
+
+    async def test_a_cursor_side_chat_streams_live_thinking_interim_text_and_tool_steps_with_redaction(self):
+        gate = self.root / "release"
+        script = self.root / "stream_agent"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys, time\n"
+            "sys.stdin.read()\n"
+            f"gate = pathlib.Path({str(gate)!r})\n"
+            "def emit(obj):\n"
+            "    print(json.dumps(obj), flush=True)\n"
+            "emit({'type': 'system', 'subtype': 'init', 'session_id': 'copy', 'model': 'gemini-4-neon-xhigh'})\n"
+            "emit({'type': 'thinking', 'subtype': 'delta', 'text': 'Checking secret-tok-123 metrics.'})\n"
+            "emit({'type': 'thinking', 'subtype': 'delta', 'text': '\\n\\nComparing YAM vs Tianji runs.'})\n"
+            "emit({'type': 'thinking', 'subtype': 'completed'})\n"
+            "emit({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Checking secret-tok-123 logs now.'}]}})\n"
+            "emit({'type': 'tool_call', 'subtype': 'started', 'call_id': 'c-read', 'tool_call': {'readToolCall': {'args': {'path': 'metrics.txt'}}}})\n"
+            "emit({'type': 'tool_call', 'subtype': 'completed', 'call_id': 'c-read', 'tool_call': {'readToolCall': {'args': {'path': 'metrics.txt'}, 'result': {'success': {'content': 'ok'}}}}})\n"
+            "emit({'type': 'tool_call', 'subtype': 'started', 'call_id': 'c-shell', 'tool_call': {'shellToolCall': {'args': {'command': 'echo secret-tok-123', 'description': 'Inspect run'}}}})\n"
+            "while not gate.exists():\n"
+            "    time.sleep(0.01)\n"
+            "emit({'type': 'tool_call', 'subtype': 'completed', 'call_id': 'c-shell', 'tool_call': {'shellToolCall': {'args': {'command': 'echo secret-tok-123'}, 'result': {'success': {'stdout': 'line secret-tok-123', 'exitCode': 0}}}}})\n"
+            "emit({'type': 'tool_call', 'subtype': 'started', 'call_id': 'c-fail', 'tool_call': {'shellToolCall': {'args': {'command': 'false'}}}})\n"
+            "emit({'type': 'tool_call', 'subtype': 'completed', 'call_id': 'c-fail', 'tool_call': {'shellToolCall': {'args': {'command': 'false'}, 'result': {'success': {'stderr': 'boom secret-tok-123', 'exitCode': 2}}}}})\n"
+            "emit({'type': 'tool_call', 'subtype': 'started', 'call_id': 'c-web', 'tool_call': {'webSearchToolCall': {'args': {'query': 'tianji benchmark'}}}})\n"
+            "emit({'type': 'tool_call', 'subtype': 'completed', 'call_id': 'c-web', 'tool_call': {'webSearchToolCall': {'args': {'query': 'tianji benchmark'}, 'result': {'rejected': {'reason': 'blocked secret-tok-123'}}}}})\n"
+            "emit({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Final answer with secret-tok-123.'}]}})\n"
+            "emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Checking secret-tok-123 logs now.Final answer with secret-tok-123.'})\n"
+        )
+        script.chmod(0o700)
+        self.store.sessions["chat"] = {"id": "chat", "backend": "cursor", "cwd": str(self.cwd), "cursor_session_id": "native-cursor", "model": "auto"}
+        key = ("owner", "chat")
+        notified: list[tuple[str, str]] = []
+
+        async def notify(owner: str, session_id: str) -> None:
+            notified.append((owner, session_id))
+
+        chats = server.side_questions.SyncedSideChats(
+            self.root / "side-stream.sqlite3",
+            native_factory=server.create_native_side_chat,
+            notify=notify,
+        )
+        self.addAsyncCleanup(chats.close)
+        side_chat = (await chats.snapshot(*key))["side_chat_id"]
+        with patch.object(server, "resolve_cursor_executable", return_value=str(script)), \
+                patch.object(server, "HUB_PROVIDER_INSTALL", True), \
+                patch.object(server, "cursor_hub_env", side_effect=lambda env: {**env, "CURSOR_AUTH_TOKEN": "secret-tok-123"}):
+            await chats.submit(*key, "req-1", "how did you calculate that?", side_chat)
+            # Wait until live steps appear BEFORE releasing the shell command.
+            live_exchange = None
+            for _ in range(500):
+                snap = await chats.snapshot(*key)
+                ex = snap["exchanges"][-1]
+                if any(step["id"] == "c-shell" and step["status"] == "running" for step in ex.get("steps", [])):
+                    live_exchange = ex
+                    break
+                await asyncio.sleep(0.01)
+            self.assertIsNotNone(live_exchange, "expected live steps while Cursor side chat is still running")
+            self.assertEqual(live_exchange["status"], "running")
+            self.assertGreaterEqual(len(notified), 4)
+            # Check live steps order and redaction before completion.
+            self.assertEqual([step["id"] for step in live_exchange["steps"]], ["thinking-1", "text-1", "c-read", "c-shell"])
+            self.assertEqual(live_exchange["steps"][0]["status"], "completed")
+            self.assertIn("Comparing YAM vs Tianji runs.", live_exchange["steps"][0]["title"])
+            self.assertIn("[REDACTED]", live_exchange["steps"][0]["output"])
+            self.assertNotIn("secret-tok-123", live_exchange["steps"][0]["output"])
+            self.assertEqual(live_exchange["steps"][1]["title"], "Checking [REDACTED] logs now.")
+            self.assertEqual(live_exchange["steps"][2], {"id": "c-read", "kind": "tool", "status": "completed", "title": "Read metrics.txt"})
+            self.assertEqual(live_exchange["steps"][3], {"id": "c-shell", "kind": "command", "status": "running", "title": "Inspect run\n$ echo [REDACTED]"})
+            # Let the CLI finish.
+            gate.touch()
+            await chats.tasks[key]
+            done = (await chats.snapshot(*key))["exchanges"][-1]
+
+        self.assertEqual(done["status"], "completed")
+        # Final answer excludes the interim assistant text already reported as a step (and redacts secrets).
+        self.assertEqual(done["answer"], "Final answer with [REDACTED].")
+        by_id = {step["id"]: step for step in done["steps"]}
+        self.assertEqual(by_id["c-shell"]["status"], "completed")
+        self.assertEqual(by_id["c-shell"]["output"], "line [REDACTED]")
+        self.assertEqual(by_id["c-fail"]["status"], "failed")
+        self.assertEqual(by_id["c-fail"]["output"], "boom [REDACTED]")
+        self.assertEqual(by_id["c-web"]["kind"], "web_search")
+        self.assertEqual(by_id["c-web"]["status"], "failed")
+        self.assertEqual(by_id["c-web"]["output"], "blocked [REDACTED]")
+        self.assertNotIn("secret-tok-123", json.dumps(done))
+
+    async def test_a_cursor_side_chat_survives_an_oversized_tool_result_line_and_fails_on_error_result(self):
+        script = self.root / "big_line_agent"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "prompt = sys.stdin.read()\n"
+            "print(json.dumps({'type': 'tool_call', 'subtype': 'started', 'call_id': 'c-big', 'tool_call': {'shellToolCall': {'args': {'command': 'cat huge.log'}}}}), flush=True)\n"
+            "if 'error-case' in prompt:\n"
+            "    print(json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Partial text'}]}}), flush=True)\n"
+            "    print(json.dumps({'type': 'result', 'subtype': 'error', 'is_error': True, 'result': 'boom'}), flush=True)\n"
+            "else:\n"
+            "    print(json.dumps({'type': 'tool_call', 'subtype': 'completed', 'call_id': 'c-big', 'tool_call': {'shellToolCall': {'args': {'command': 'cat huge.log'}, 'result': {'success': {'stdout': 'x' * 5000, 'exitCode': 0}}}}}), flush=True)\n"
+            "    print(json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Recovered cleanly.'}]}}), flush=True)\n"
+            "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'Recovered cleanly.'}), flush=True)\n"
+        )
+        script.chmod(0o700)
+        self.store.sessions["chat"] = {"id": "chat", "backend": "cursor", "cwd": str(self.cwd), "cursor_session_id": "native-cursor", "model": "auto"}
+        steps: list[dict[str, object]] = []
+
+        async def record_step(step: dict[str, object]) -> None:
+            steps.append(dict(step))
+
+        with patch.object(server, "resolve_cursor_executable", return_value=str(script)), \
+                patch.object(server, "PROCESS_STREAM_LIMIT", 1024):
+            reply = await server.CopiedSessionSideChat("chat").ask("check huge log", history=[], on_step=record_step)
+            self.assertEqual(reply["answer"], "Recovered cleanly.")
+            self.assertEqual([step["status"] for step in steps], ["running", "completed"])
+            self.assertEqual(steps[-1]["id"], "c-big")
+            self.assertEqual(steps[-1]["output"], "(output omitted: exceeded line limit)")
+            with self.assertRaises(server.side_questions.SideQuestionError) as failed:
+                await server.CopiedSessionSideChat("chat").ask("error-case", history=[], on_step=record_step)
+            self.assertEqual(failed.exception.status_code, 503)
 
     async def test_after_a_rewind_during_its_run_a_canvas_question_is_dropped_and_an_edit_request_gets_its_reply(self):
         script = self.root / "agent"
@@ -877,7 +996,7 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
                 self.store.sessions["chat"]["cursor_permission_mode"] = selected
                 is_own_chat, argv, question = json.loads((await handle.ask(prompt, history=[]))["answer"])
                 self.assertTrue(is_own_chat)
-                self.assertEqual(argv[:4] + argv[5:], ["-p", "--output-format", "json", "--resume", *flags, "--model", "auto"])
+                self.assertEqual(argv[:4] + argv[5:], ["-p", "--output-format", "stream-json", "--resume", *flags, "--model", "auto"])
                 self.assertEqual(question, prompt)
         # An edit request keeps the chat's coordinates, which a question does not get: it needs the Canvas directory.
         self.assertIn("AGENTSDOCK_CANVAS_DIR", json.loads((self.config / "env").read_text()))

@@ -148,6 +148,33 @@ describe('commentary that is not a Cursor thought', () => {
     expect(shown(container)).toEqual(['text:2'])
   })
 
+  it('uses the newer tool headline in collapsed trace preview after a Cursor retry notice resumes', () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Cursor', backend: 'cursor' }], snapshots: {} })
+    const notice = event(2, 'reasoning_summary', { ...run, backend: 'cursor', phase: 'commentary', text: "Cursor's service returned CANCELED. The turn is retried in 30 seconds." })
+    const tool = event(3, 'tool_started', { ...run, tool: { id: 'tool-1', name: 'Bash', input: { command: 'cargo test --release' } } })
+    const waiting = render(
+      <TimelineRowView
+        item={{ kind: 'trace', id: 'trace-wait', key: 'trace-wait', seq: 2, events: [notice], promotedCommentaryIds: [], active: false }}
+        sessionId="chat-1"
+        profileScope={null}
+        onFindFile={() => {}}
+        pinnedItemIds={new Set()}
+      />
+    )
+    expect(waiting.container.querySelector('.trace-summary-preview')?.textContent).toContain('CANCELED')
+    const resumed = render(
+      <TimelineRowView
+        item={{ kind: 'trace', id: 'trace-resumed', key: 'trace-resumed', seq: 2, events: [notice, tool], promotedCommentaryIds: [], active: false }}
+        sessionId="chat-1"
+        profileScope={null}
+        onFindFile={() => {}}
+        pinnedItemIds={new Set()}
+      />
+    )
+    expect(resumed.container.querySelector('.trace-summary-preview')?.textContent).toContain('cargo test --release')
+    expect(resumed.container.querySelector('.trace-summary-preview')?.textContent).not.toContain('CANCELED')
+  })
+
   it('keeps commentary of a Codex chat as text', () => {
     useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Codex', backend: 'codex' }], snapshots: {} })
     const update = event(2, 'reasoning_summary', { ...run, phase: 'commentary', text: 'Checking the build.' })

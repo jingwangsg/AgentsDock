@@ -23,7 +23,7 @@ import { TeamMailHintController } from './team-mail-hint-controller'
 import { ActivityHealthProjection, type ActivityHealthRequest } from './activity-health'
 import type { CoordinatedConnection, CoordinatedProfile } from './coordinated-updates'
 import { SideQuestionRequests } from './side-question-requests'
-import { sideChatSyncAvailable, type SyncedSideChat, sideQuestionLimit, sideQuestionsAvailable, validateSideQuestionInput, type SideQuestionAnswer, type SideQuestionCancellation, type SideQuestionInput, type SideQuestionScope } from '../shared/side-questions'
+import { sideChatAttachmentsAvailable, sideChatRewindAvailable, sideChatSyncAvailable, type SyncedSideChat, sideQuestionLimit, sideQuestionsAvailable, validateSideChatRewindInput, validateSideQuestionInput, type SideChatRewindInput, type SideQuestionAnswer, type SideQuestionCancellation, type SideQuestionInput, type SideQuestionScope } from '../shared/side-questions'
 import { parseBulletinHintRefresh } from '../shared/team-bulletin-hints'
 import {
   snapshotImportSupported,
@@ -326,6 +326,7 @@ const SEARCH_BACKFILL_BATCH_SIZE = 25
 const SEARCH_BACKFILL_BATCH_DELAY_MS = 350
 const JOB_REFRESH_EVENT_TYPES = new Set(['job_created', 'job_updated', 'job_deleted', 'turn_finished'])
 const MAX_CLIPBOARD_IMAGE_BYTES = 32 * 1024 * 1024
+const MAX_TEXT_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_CLIPBOARD_IMAGE_NAME_BYTES = 255
 const STALE_CLIPBOARD_DIRECTORY_AGE_MS = 24 * 60 * 60_000
 const CLIPBOARD_IMAGE_EXTENSIONS = new Map([
@@ -394,6 +395,7 @@ interface TimelineSubscription {
 
 interface StagedClipboardFile {
   readonly path: string
+  readonly cleanupDir?: string
   activeUses: number
   cleanupRequested: boolean
 }
@@ -4762,13 +4764,23 @@ export class AppService {
   submitSyncedSideChat(scope: SideQuestionScope, sessionId: string, input: SideQuestionInput): Promise<SyncedSideChat> {
     const question = validateSideQuestionInput(input, sideQuestionLimit(this.health))
     if (!question.side_chat_id || question.history !== undefined) return Promise.reject(new Error('side_question_invalid_request'))
-    return this.syncedSideChatOperation(scope, sessionId, client => client.submitSyncedSideChat(sessionId, question))
+    return this.syncedSideChatOperation(scope, sessionId, client => {
+      if (question.file_ids?.length && !sideChatAttachmentsAvailable(this.health)) throw new Error('side_question_unsupported')
+      return client.submitSyncedSideChat(sessionId, question)
+    })
   }
   stopSyncedSideChat(scope: SideQuestionScope, sessionId: string, requestId: string): Promise<SyncedSideChat> {
     return this.syncedSideChatOperation(scope, sessionId, client => client.stopSyncedSideChat(sessionId, requestId))
   }
   clearSyncedSideChat(scope: SideQuestionScope, sessionId: string, sideChatId: string): Promise<SyncedSideChat> {
     return this.syncedSideChatOperation(scope, sessionId, client => client.clearSyncedSideChat(sessionId, sideChatId))
+  }
+  rewindSyncedSideChat(scope: SideQuestionScope, sessionId: string, input: SideChatRewindInput): Promise<SyncedSideChat> {
+    const body = validateSideChatRewindInput(input)
+    return this.syncedSideChatOperation(scope, sessionId, client => {
+      if (!sideChatRewindAvailable(this.health)) throw new Error('side_question_unsupported')
+      return client.rewindSyncedSideChat(sessionId, body)
+    })
   }
 
   async askSideQuestion(expected: SideQuestionScope, sessionId: string, input: SideQuestionInput): Promise<SideQuestionAnswer> {
@@ -5558,6 +5570,40 @@ export class AppService {
     } catch (error) {
       this.stagedClipboardFiles.delete(path)
       rmSync(path, { force: true })
+      throw error
+    }
+  }
+
+  stageTextAttachment(rendererId: number, content: string, name: string): NativeFileRef {
+    const scope = this.captureScope()
+    const rendererEpoch = this.captureRendererGrantEpoch(rendererId)
+    if (typeof content !== 'string') {
+      throw new Error('The attachment content must be text.')
+    }
+    const bytes = Buffer.from(content, 'utf8')
+    if (bytes.byteLength <= 0 || bytes.byteLength > MAX_TEXT_ATTACHMENT_BYTES) {
+      throw new Error(`Text attachments must be between 1 byte and ${MAX_TEXT_ATTACHMENT_BYTES} bytes.`)
+    }
+    const safeName = safeClipboardImageName(name, 'md')
+    const directory = this.ensureClipboardStagingDirectory()
+    const cleanupDir = join(directory, randomUUID())
+    mkdirSync(cleanupDir, { mode: 0o700 })
+    const path = join(cleanupDir, safeName)
+    writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 })
+    chmodSync(path, 0o600)
+    try {
+      this.assertCurrentScope(scope)
+      this.assertRendererGrantEpoch(rendererId, rendererEpoch)
+      this.stagedClipboardFiles.set(path, { path, cleanupDir, activeUses: 0, cleanupRequested: false })
+      this.fileUploadGrants.registerManaged(
+        path,
+        uploadGrantScope(scope, rendererId),
+        () => this.requestStagedClipboardCleanup(path)
+      )
+      return { path, name: safeName, size: bytes.byteLength, type: 'text/markdown' }
+    } catch (error) {
+      this.stagedClipboardFiles.delete(path)
+      rmSync(cleanupDir, { recursive: true, force: true })
       throw error
     }
   }
@@ -8333,6 +8379,7 @@ export class AppService {
     if (this.stagedClipboardFiles.get(staged.path) !== staged) return
     this.stagedClipboardFiles.delete(staged.path)
     rmSync(staged.path, { force: true })
+    if (staged.cleanupDir) rmSync(staged.cleanupDir, { recursive: true, force: true })
   }
 
   private removeClipboardStagingDirectory(): void {

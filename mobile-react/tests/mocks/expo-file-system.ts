@@ -16,6 +16,14 @@ export class Directory {
 }
 
 export const Paths = { cache: new Directory(CACHE_ROOT) }
+export const cacheDirectory = `${CACHE_ROOT}/`
+export const EncodingType = { Base64: 'base64', UTF8: 'utf8' } as const
+export async function writeAsStringAsync(uri: string, contents: string): Promise<void> {
+  mockCacheFiles.set(uri, { text: contents, modified: Date.now() })
+}
+export async function deleteAsync(uri: string): Promise<void> {
+  mockCacheFiles.delete(uri)
+}
 
 export class File {
   readonly uri: string

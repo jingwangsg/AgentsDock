@@ -1,5 +1,6 @@
 """Exercise the SSH deploy's OS process identity, real health transport and on-disk admission fence."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -329,6 +331,61 @@ class RemoteDeployDrainTests(unittest.TestCase):
         self.assertNotEqual(child.returncode, 0)
         self.assertIsNone(self.server.poll())
         self.assertEqual(json.loads(self.status.read_bytes()), other)
+
+    def test_linux_without_pidfd_open_falls_back_to_verified_os_kill(self):
+        # Standalone Linux CPython builds (such as uv's) omit os.pidfd_open / signal.pidfd_send_signal.
+        (self.state / "ignore-stop").touch()
+        os_without_pidfd = SimpleNamespace(**{k: v for k, v in vars(os).items() if k != "pidfd_open"})
+        signal_without_pidfd = SimpleNamespace(**{k: v for k, v in vars(signal).items() if k != "pidfd_send_signal"})
+        with mock.patch.object(remote_deploy_drain.sys, "platform", "linux"), \
+                mock.patch.object(remote_deploy_drain, "state_owner", return_value=self.server.pid), \
+                mock.patch.object(remote_deploy_drain, "os", os_without_pidfd), \
+                mock.patch.object(remote_deploy_drain, "signal", signal_without_pidfd), \
+                mock.patch.object(remote_deploy_drain, "STOP_WAIT_SECONDS", 1):
+            output = self.stop_in_process()
+        self.assertTrue((self.state / "stopped").is_file())
+        self.assertEqual(self.server.wait(timeout=10), -signal.SIGKILL)
+        self.assertIn("did not stop within 1 s and was ended", output)
+        self.assertEqual(json.loads(self.status.read_bytes()), self.previous)
+
+    def test_linux_pidfd_enosys_falls_back_and_working_pidfd_is_used_and_closed(self):
+        # ENOSYS from older kernels or seccomp falls back cleanly to os.kill.
+        with mock.patch.object(remote_deploy_drain.sys, "platform", "linux"), \
+                mock.patch.object(remote_deploy_drain, "state_owner", return_value=self.server.pid), \
+                mock.patch.object(remote_deploy_drain.os, "pidfd_open", side_effect=OSError(errno.ENOSYS, "not implemented"), create=True), \
+                mock.patch.object(remote_deploy_drain.signal, "pidfd_send_signal", mock.Mock(), create=True):
+            self.stop_in_process()
+        self.assertEqual(self.server.wait(timeout=10), 0)
+
+    def test_linux_with_working_pidfd_signals_through_pidfd_and_closes_it(self):
+        opened, sent, closed = [], [], []
+        real_kill = os.kill
+        real_close = os.close
+
+        def fake_pidfd_open(pid):
+            opened.append(pid)
+            return 987654
+
+        def fake_pidfd_send(fd, signum):
+            sent.append((fd, signum))
+            real_kill(self.server.pid, signum)
+
+        def fake_close(fd):
+            if fd == 987654:
+                closed.append(fd)
+                return
+            real_close(fd)
+
+        with mock.patch.object(remote_deploy_drain.sys, "platform", "linux"), \
+                mock.patch.object(remote_deploy_drain, "state_owner", return_value=self.server.pid), \
+                mock.patch.object(remote_deploy_drain.os, "pidfd_open", side_effect=fake_pidfd_open, create=True), \
+                mock.patch.object(remote_deploy_drain.signal, "pidfd_send_signal", side_effect=fake_pidfd_send, create=True), \
+                mock.patch.object(remote_deploy_drain.os, "close", side_effect=fake_close):
+            self.stop_in_process()
+        self.assertEqual(self.server.wait(timeout=10), 0)
+        self.assertEqual(opened, [self.server.pid])
+        self.assertEqual(sent, [(987654, signal.SIGTERM)])
+        self.assertEqual(closed, [987654])
 
 
 if __name__ == "__main__":

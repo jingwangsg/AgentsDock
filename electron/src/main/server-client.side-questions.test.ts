@@ -53,18 +53,21 @@ describe('side-question native HTTP contract', () => {
       expect(browserHeaders(request)).toEqual([])
       expect(request.headers['x-agentsdock-token']).toBe(token)
       requests.push({ method: request.method, url: request.url, body: await body(request) })
-      json(response, snapshot, request.method === 'POST' ? 202 : 200)
+      json(response, snapshot, request.method === 'POST' && request.url?.endsWith('/side-chat') ? 202 : 200)
     }, async client => {
       await expect(client.readSyncedSideChat('chat-a')).resolves.toEqual(snapshot)
       await expect(client.submitSyncedSideChat('chat-a', input)).resolves.toEqual(snapshot)
       await expect(client.stopSyncedSideChat('chat-a', input.request_id)).resolves.toEqual(snapshot)
       await expect(client.clearSyncedSideChat('chat-a', input.side_chat_id)).resolves.toEqual(snapshot)
+      await expect(client.rewindSyncedSideChat('chat-a', { side_chat_id: input.side_chat_id, to_request_id: input.request_id, expected_revision: 0 })).resolves.toEqual(snapshot)
     })
     expect(requests.map(request => [request.method, request.url])).toEqual([
       ['GET', '/api/sessions/chat-a/side-chat'], ['POST', '/api/sessions/chat-a/side-chat'],
-      ['DELETE', '/api/sessions/chat-a/side-chat/requests/request-a'], ['DELETE', '/api/sessions/chat-a/side-chat/side-a']
+      ['DELETE', '/api/sessions/chat-a/side-chat/requests/request-a'], ['DELETE', '/api/sessions/chat-a/side-chat/side-a'],
+      ['POST', '/api/sessions/chat-a/side-chat/rewind']
     ])
     expect(JSON.parse(requests[1].body)).toEqual(input)
+    expect(JSON.parse(requests[4].body)).toEqual({ side_chat_id: 'side-a', to_request_id: 'request-a', expected_revision: 0 })
   })
 
   it('rejects foreign or malformed synced snapshots and invalid native paths', async () => {

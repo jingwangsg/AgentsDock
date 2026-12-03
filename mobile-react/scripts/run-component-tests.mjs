@@ -68,7 +68,7 @@ try {
             return { path: resolve(projectRoot, 'tests/component-mocks/app-store.ts') }
           }
           // FilePreview and Composer's Markdown, zoomable-image, side-chat and editor children draw through native modules and a web engine.
-          if (/\/(?:FilePreview|Composer)\.tsx$/.test(args.importer) && /\/(?:MarkdownContent|FullscreenImageViewer|MobileCodeEditor|SideChatSheet)$/.test(args.path)) {
+          if (/\/(?:FilePreview|Composer|SideChatSheet)\.tsx$/.test(args.importer) && /\/(?:MarkdownContent|FullscreenImageViewer|MobileCodeEditor|SideChatSheet)$/.test(args.path)) {
             return { path: resolve(projectRoot, 'tests/component-mocks/native-wrappers.ts') }
           }
           return undefined

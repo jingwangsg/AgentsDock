@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 
 
 MAX_QUESTION_CHARS = 8000
+MAX_ATTACHMENT_FILES = 20
 MAX_HISTORY_ITEMS = 32
 MAX_HISTORY_CHARS = 60000
 MAX_REQUEST_BYTES = 512 * 1024
@@ -35,6 +36,15 @@ RECEIPT_TTL_SECONDS = 600
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
 
+def receipt_digest(question: str, file_ids: list[str] | tuple[str, ...] = ()) -> str:
+    """Stable digest for duplicate request detection (backward compatible with text-only receipts)."""
+    if not file_ids:
+        return hashlib.sha256(question.encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps({"question": question, "file_ids": list(file_ids)}, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 class SideQuestionError(Exception):
     def __init__(self, status_code: int, message: str):
         super().__init__(message)
@@ -43,7 +53,8 @@ class SideQuestionError(Exception):
 
 def capability(backends):
     return {"available": True, "version": 2, "native_context": True, "backends": list(backends),
-            "max_question_chars": MAX_QUESTION_CHARS, "sync": True}
+            "max_question_chars": MAX_QUESTION_CHARS, "sync": True,
+            "rewind": True, "attachments": True}
 
 
 class SideChatCarrier:
@@ -110,7 +121,11 @@ class SideChatCarrier:
     def check(self, session) -> None:
         """Raise SideQuestionError when the carrier cannot go on for the chat as it is now. Called around every ``ask``."""
 
-    def lacks(self, history, *, edit=False) -> bool:
+    def uses_side_instruction(self, *, edit=False, file_ids=()) -> bool:
+        """Whether the composer's read-only side-chat instruction must be prepended for this call."""
+        return not self.side_aware
+
+    def lacks(self, history, *, edit=False, file_ids=()) -> bool:
         """Whether the provider would answer the next message without these earlier exchanges.
 
         Where it would, the caller writes them into the question and passes no history. A carrier whose provider
@@ -118,7 +133,7 @@ class SideChatCarrier:
         """
         return bool(history)
 
-    async def ask(self, question, *, history, edit=False, on_step=None) -> dict:
+    async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()) -> dict:
         """Answer one message: ``{"answer": str, "context_note": str}``.
 
         ``context_note`` is one line about the context the answer was given from; the desktop shows it under the
@@ -191,13 +206,16 @@ NATIVE_IDLE_SECONDS = 30 * 60
 
 class SideQuestions:
     def __init__(self, *, native_factory=None, storage_path=None, notify=None, admission_check=None,
+                 native_rewind=None, validate_files=None, resolve_files=None,
                  comment_storage_path=None, comment_factory=None, comment_notify=None):
         self.native_factory = native_factory
         self.admission_check = admission_check
         self.receipts: dict[tuple[str, str, str], _Receipt] = {}
         self.conversations: dict[tuple[str, str, str], _NativeConversation] = {}
         self.cleanup_tasks: set[asyncio.Task] = set()
-        self.synced = (SyncedSideChats(storage_path, native_factory=native_factory, notify=notify, admission_check=admission_check)
+        self.synced = (SyncedSideChats(storage_path, native_factory=native_factory, notify=notify,
+                                       admission_check=admission_check, native_rewind=native_rewind,
+                                       validate_files=validate_files, resolve_files=resolve_files)
                        if storage_path is not None else None)
         # One side chat per Canvas comment thread, keyed by the thread id where a client's side chat is keyed
         # by its owner, so the threads' questions run at the same time.
@@ -462,7 +480,7 @@ class SideChatStore:
             if receipt is not None:
                 database.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
                                  (owner, session, receipt["request_id"], document["side_chat_id"],
-                                  hashlib.sha256(receipt["question"].encode()).hexdigest()))
+                                  receipt_digest(receipt["question"], receipt.get("file_ids") or ())))
             provider_state = document.get("_provider_state") or {}
             thread_id = (provider_state.get("codex") or {}).get("thread_id")
             if isinstance(thread_id, str) and thread_id:
@@ -540,11 +558,15 @@ class SyncedSideChats:
     """
 
     def __init__(self, path, *, native_factory, notify=None, admission_check=None,
+                 native_rewind=None, validate_files=None, resolve_files=None,
                  idle_seconds=NATIVE_IDLE_SECONDS, record_steps=True):
         self.store = SideChatStore(path)
         self.native_factory = native_factory
         self.notify = notify
         self.admission_check = admission_check
+        self.native_rewind = native_rewind
+        self.validate_files = validate_files
+        self.resolve_files = resolve_files
         self.idle_seconds = idle_seconds
         self.record_steps = record_steps
         self.locks = {}
@@ -568,9 +590,20 @@ class SyncedSideChats:
             self.pending_writes.pop(key, None)
         return self.store.load(*key)
 
-    @staticmethod
-    def public(document):
-        return deepcopy({key: value for key, value in document.items() if not key.startswith("_")})
+    def public(self, document):
+        result = deepcopy({key: value for key, value in document.items() if not key.startswith("_")})
+        session_id = result.get("session_id")
+        public_exchanges = []
+        for exchange in result.get("exchanges", []):
+            item = {key: value for key, value in exchange.items() if not key.startswith("_")}
+            file_ids = item.get("file_ids")
+            if file_ids and self.resolve_files is not None and isinstance(session_id, str):
+                files = self.resolve_files(session_id, file_ids)
+                if files:
+                    item["files"] = files
+            public_exchanges.append(item)
+        result["exchanges"] = public_exchanges
+        return result
 
     async def _changed(self, document):
         if self.notify is not None:
@@ -586,17 +619,53 @@ class SyncedSideChats:
         async with self._lock((owner, session)):
             return self.public(self._load((owner, session)))
 
-    async def submit(self, owner, session, request_id, question, side_chat_id, after_request_id=None):
+    def _clean_file_ids(self, session, file_ids):
+        if not file_ids:
+            return []
+        if not isinstance(file_ids, list) or len(file_ids) > MAX_ATTACHMENT_FILES:
+            raise SideQuestionError(400, f"At most {MAX_ATTACHMENT_FILES} files may be attached")
+        cleaned = []
+        seen = set()
+        for value in file_ids:
+            if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+                raise SideQuestionError(400, "Invalid attachment file ID")
+            if value not in seen:
+                seen.add(value)
+                cleaned.append(value)
+        if self.validate_files is not None:
+            return list(self.validate_files(session, cleaned))
+        return cleaned
+
+    def _history_question_text(self, session, item):
+        text = str(item.get("question") or "").strip()
+        file_ids = item.get("file_ids") or []
+        if not file_ids:
+            return text
+        names = []
+        if self.resolve_files is not None:
+            names = [str(f.get("filename") or f.get("id") or "") for f in self.resolve_files(session, file_ids) if isinstance(f, dict)]
+            names = [name for name in names if name]
+        summary = f"[Attached files: {', '.join(names)}]" if names else "[Attached files]"
+        return f"{text}\n\n{summary}" if text else summary
+
+    async def submit(self, owner, session, request_id, question, side_chat_id, after_request_id=None, file_ids=None):
         key = (owner, session)
         async with self._lock(key):
             if self.stopping:
                 raise SideQuestionError(503, "Server is shutting down")
             if self.admission_check is not None:
                 self.admission_check()
+            clean_file_ids = self._clean_file_ids(session, file_ids)
+            normalized_question = question.strip() if isinstance(question, str) else ""
+            if not normalized_question and not clean_file_ids:
+                raise SideQuestionError(400, "Question must contain 1 to 8000 characters or attach files")
+            if len(question) > MAX_QUESTION_CHARS:
+                raise SideQuestionError(400, "Question must contain 1 to 8000 characters")
+            stored_question = question if normalized_question else ""
             document = self._load(key)
             previous = self.store.receipt(*key, request_id)
             if previous is not None:
-                if previous != (side_chat_id, hashlib.sha256(question.encode()).hexdigest()) or document["side_chat_id"] != side_chat_id:
+                if previous != (side_chat_id, receipt_digest(stored_question, clean_file_ids)) or document["side_chat_id"] != side_chat_id:
                     raise SideQuestionError(409, "Request ID belongs to a different or cleared side chat")
                 return self.public(document)
             if document["side_chat_id"] != side_chat_id:
@@ -608,15 +677,17 @@ class SyncedSideChats:
                 raise SideQuestionError(409, "The previous side question is stopping; retry after it stops")
             if document["last_request_id"] != after_request_id:
                 raise SideQuestionError(409, "Side chat changed; refresh before sending")
-            exchange = {"request_id": request_id, "question": question, "status": "running",
+            exchange = {"request_id": request_id, "question": stored_question, "status": "running",
                         "created_at": side_chat_timestamp(), "updated_at": side_chat_timestamp()}
+            if clean_file_ids:
+                exchange["file_ids"] = clean_file_ids
             document["exchanges"].append(exchange)
             document["revision"] += 1
             self.store.save(*key, document, receipt=exchange)
             timer = self.timers.pop(key, None)
             if timer is not None:
                 timer.cancel()
-            task = asyncio.create_task(self._answer(key, side_chat_id, request_id, question), name="synced-side-question")
+            task = asyncio.create_task(self._answer(key, side_chat_id, request_id, stored_question, clean_file_ids), name="synced-side-question")
             self.tasks[key] = task
             def done(completed):
                 if self.tasks.get(key) is completed:
@@ -636,7 +707,7 @@ class SyncedSideChats:
             document["_provider_state"] = value
             self.store.save(*key, document)
 
-    async def _answer(self, key, side_chat_id, request_id, question):
+    async def _answer(self, key, side_chat_id, request_id, question, file_ids=()):
         handle = None
         failed = False
         try:
@@ -648,10 +719,13 @@ class SyncedSideChats:
                 handle = await self.native_factory(key[1], persisted_state=document.get("_provider_state"),
                     persist_state=lambda value: self._provider_state(key, side_chat_id, value), durable=True)
                 self.handles[key] = handle
-            history = [{"question": item["question"], "response": item["answer"]}
+            history = [{"question": self._history_question_text(key[1], item), "response": item["answer"]}
                        for item in document["exchanges"] if item["status"] == "completed"][-20:]
-            result = await handle.ask(question, history=history,
-                                      on_step=(lambda step: self._step(key, side_chat_id, request_id, step)) if self.record_steps else None)
+            ask_kwargs = {"history": history,
+                          "on_step": (lambda step: self._step(key, side_chat_id, request_id, step)) if self.record_steps else None}
+            if file_ids:
+                ask_kwargs["file_ids"] = tuple(file_ids)
+            result = await handle.ask(question, **ask_kwargs)
             await self._finish(key, side_chat_id, request_id, "completed", **result)
         except asyncio.CancelledError:
             failed = True
@@ -760,6 +834,65 @@ class SyncedSideChats:
             await asyncio.shield(asyncio.gather(task, return_exceptions=True))
         await self._changed(document)
         return await self.snapshot(*key)
+
+    async def rewind(self, owner, session, side_chat_id, to_request_id, *, expected_revision=None):
+        """Truncate the side chat to the exchanges before ``to_request_id`` and rewind provider state.
+
+        Provider rewind runs before mutating SQLite so a provider failure leaves the stored
+        conversation completely unchanged.
+        """
+        key = (owner, session)
+        async with self._lock(key):
+            if self.stopping:
+                raise SideQuestionError(503, "Server is shutting down")
+            if self.admission_check is not None:
+                self.admission_check()
+            document = self._load(key)
+            if document["side_chat_id"] != side_chat_id:
+                raise SideQuestionError(409, "Side chat was cleared; refresh before rewinding")
+            if expected_revision is not None and document["revision"] != expected_revision:
+                raise SideQuestionError(409, "Side chat changed; refresh before rewinding")
+            if any(item["status"] == "running" for item in document["exchanges"]):
+                raise SideQuestionError(409, "Wait for the current side question to finish before rewinding")
+            active = self.tasks.get(key)
+            if active is not None and not active.done():
+                raise SideQuestionError(409, "The previous side question is stopping; retry after it stops")
+            target_index = next(
+                (index for index, item in enumerate(document["exchanges"]) if item["request_id"] == to_request_id),
+                None,
+            )
+            if target_index is None:
+                raise SideQuestionError(409, "That side message is no longer in this conversation")
+            surviving = document["exchanges"][:target_index]
+            surviving_completed = [item for item in surviving if item["status"] == "completed"]
+
+            timer = self.timers.pop(key, None)
+            if timer is not None:
+                timer.cancel()
+            handle = self.handles.pop(key, None)
+            if handle is not None:
+                await handle.close()
+
+            current_state = document.get("_provider_state")
+            if current_state is None or not surviving_completed:
+                next_state = None
+            elif self.native_rewind is not None:
+                next_state = await self.native_rewind(
+                    session,
+                    persisted_state=deepcopy(current_state),
+                    surviving_completed=deepcopy(surviving_completed),
+                )
+            else:
+                next_state = current_state
+
+            document["exchanges"] = surviving
+            document["last_request_id"] = surviving[-1]["request_id"] if surviving else None
+            document["_provider_state"] = next_state
+            document["revision"] += 1
+            self.store.save(*key, document)
+            snapshot = self.public(document)
+        await self._changed(document)
+        return snapshot
 
     async def clear(self, owner, session, side_chat_id):
         key = (owner, session)
@@ -973,22 +1106,60 @@ def create_side_question_router(*, authorize, session_exists, runtime: SideQuest
         except asyncio.TimeoutError:
             raise HTTPException(408, "Side question request was not received") from None
         if (not isinstance(value, dict) or not {"request_id", "question", "side_chat_id"} <= set(value)
-                or set(value) - {"request_id", "question", "side_chat_id", "after_request_id"}):
+                or set(value) - {"request_id", "question", "side_chat_id", "after_request_id", "file_ids"}):
             raise HTTPException(400, "Invalid side question fields")
         for field in ("request_id", "side_chat_id", "after_request_id"):
             if field == "after_request_id" and value.get(field) is None:
                 continue
             if not isinstance(value.get(field), str) or not IDENTIFIER.fullmatch(value[field]):
                 raise HTTPException(400, "Invalid side conversation ID")
+        raw_file_ids = value.get("file_ids")
+        file_ids = None
+        if raw_file_ids is not None:
+            if (not isinstance(raw_file_ids, list) or len(raw_file_ids) > MAX_ATTACHMENT_FILES
+                    or not all(isinstance(fid, str) and IDENTIFIER.fullmatch(fid) for fid in raw_file_ids)):
+                raise HTTPException(400, "Invalid attachment file IDs")
+            file_ids = raw_file_ids
         question = value["question"]
-        if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION_CHARS:
+        if not isinstance(question, str) or len(question) > MAX_QUESTION_CHARS:
+            raise HTTPException(400, "Question must contain 1 to 8000 characters")
+        if not question.strip() and not file_ids:
             raise HTTPException(400, "Question must contain 1 to 8000 characters")
         try:
             question.encode("utf-8")
         except UnicodeEncodeError:
             raise HTTPException(400, "Question must contain valid Unicode text") from None
         return await synced_response(synced_runtime().submit(owner, session_id, value["request_id"], question,
-            value["side_chat_id"], value.get("after_request_id")), status_code=202)
+            value["side_chat_id"], value.get("after_request_id"), file_ids=file_ids), status_code=202)
+
+    @router.post("/api/sessions/{session_id}/side-chat/rewind")
+    async def rewind_synced(session_id: str, request: Request):
+        owner = guard(request, session_id)
+        async def body():
+            data = bytearray()
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > MAX_REQUEST_BYTES:
+                    raise HTTPException(413, "Side rewind request is too large")
+                data.extend(chunk)
+            return json.loads(data)
+        try:
+            value = await asyncio.wait_for(body(), 10)
+        except (ValueError, UnicodeError, RecursionError):
+            raise HTTPException(400, "Invalid side rewind request") from None
+        except asyncio.TimeoutError:
+            raise HTTPException(408, "Side rewind request was not received") from None
+        if (not isinstance(value, dict) or not {"side_chat_id", "to_request_id"} <= set(value)
+                or set(value) - {"side_chat_id", "to_request_id", "expected_revision"}):
+            raise HTTPException(400, "Invalid side rewind fields")
+        for field in ("side_chat_id", "to_request_id"):
+            if not isinstance(value.get(field), str) or not IDENTIFIER.fullmatch(value[field]):
+                raise HTTPException(400, "Invalid side rewind ID")
+        expected_revision = value.get("expected_revision")
+        if expected_revision is not None and (isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0):
+            raise HTTPException(400, "Invalid side rewind revision")
+        return await synced_response(synced_runtime().rewind(
+            owner, session_id, value["side_chat_id"], value["to_request_id"], expected_revision=expected_revision,
+        ))
 
     @router.delete("/api/sessions/{session_id}/side-chat/requests/{request_id}")
     async def cancel_synced(session_id: str, request_id: str, request: Request):

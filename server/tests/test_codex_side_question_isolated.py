@@ -531,6 +531,47 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reaped, [True])
         self.client.close.assert_awaited_once()
 
+    async def test_ask_passes_local_image_inputs_and_records_last_turn_id(self):
+        self.turn.next_notification.side_effect = [
+            message("Image shows a red pixel"),
+            {"method": "turn/completed", "params": {"turn": {"id": "turn-42", "status": "completed"}}},
+        ]
+        self.client.read_thread.return_value = {"ephemeral": False, "path": "/tmp/side.jsonl"}
+        self.client.clear_thread_goal = AsyncMock()
+        chat = adapter.NativeCodexSideChat(
+            "parent-thread", executable="synthetic-codex", model=None, env={}, durable=True,
+        )
+        try:
+            answer = await chat.ask("Describe this", image_paths=("/tmp/dot.png",))
+        finally:
+            await chat.close()
+        self.assertEqual(answer, "Image shows a red pixel")
+        self.assertEqual(chat.last_turn_id, "turn-42")
+        turn_inputs = self.client.start_turn.call_args.args[1]
+        self.assertEqual(turn_inputs, [
+            {"type": "text", "text": "Describe this"},
+            {"type": "localImage", "path": "/tmp/dot.png"},
+        ])
+
+    async def test_rewind_fork_forks_saved_durable_thread_at_last_turn_id_and_closes(self):
+        self.client.fork_thread.return_value = "rewound-fork-thread"
+        self.client.read_thread.return_value = {"ephemeral": False, "path": "/tmp/rewound-fork.jsonl"}
+        self.client.clear_thread_goal = AsyncMock()
+        chat = adapter.NativeCodexSideChat(
+            "parent-thread", executable="synthetic-codex", model=None, env={}, durable=True,
+            resume_state={"thread_id": "saved-side-thread", "path": "/tmp/saved.jsonl"},
+            fork_last_turn_id="turn-1",
+        )
+        result = await chat.rewind_fork()
+        self.assertEqual(result, {"thread_id": "rewound-fork-thread", "path": "/tmp/rewound-fork.jsonl"})
+        fork_call = self.client.fork_thread.call_args
+        self.assertEqual(fork_call.args[0], "saved-side-thread")
+        self.assertEqual(fork_call.kwargs["last_turn_id"], "turn-1")
+        self.assertIs(fork_call.args[1]["ephemeral"], False)
+        self.assertIs(fork_call.args[1]["excludeTurns"], True)
+        self.client.clear_thread_goal.assert_awaited_once_with("rewound-fork-thread")
+        self.client.close.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()

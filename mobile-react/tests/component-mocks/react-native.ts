@@ -56,6 +56,9 @@ export const Keyboard = {
   metrics: () => undefined,
   addListener(_event: string, _callback: unknown) { return { remove() {} } },
 }
+export const BackHandler = {
+  addEventListener(_event: string, _callback: () => boolean) { return { remove() {} } },
+}
 // Animations finish at once; Animated.View is a host like View.
 class AnimatedValue { constructor(public value: number) {} }
 const finished = { start(callback?: (result: { finished: boolean }) => void) { callback?.({ finished: true }) } }

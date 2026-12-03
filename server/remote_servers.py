@@ -1260,10 +1260,15 @@ class Tunnel:
                 # child can outlive ssh.
                 while proc.returncode is None:
                     await asyncio.sleep(1)
-                # Let the ProxyCommand children exit by themselves first: a killed AWS SSM plugin leaves its
-                # session on the host for about 20 minutes, and the tunnel's remote port stays taken with it.
-                # The wait ends once all of them have closed stderr; Sky's websocket proxy may never exit.
-                await asyncio.wait({reader}, timeout=5)
+                if self.server.ssh_host.startswith("oci@"):
+                    # Sky's websocket proxy holds no remote SSM session and may never exit on its own;
+                    # kill the process group right away so stderr reaches EOF and the tunnel restarts quickly.
+                    kill_process_group(proc)
+                    await asyncio.wait({reader}, timeout=1)
+                else:
+                    # Let AWS SSM ProxyCommand children exit by themselves first: a killed SSM plugin leaves
+                    # its session on the host for about 20 minutes, and the tunnel's remote port stays taken.
+                    await asyncio.wait({reader}, timeout=5)
             finally:
                 # Also on stop(), whose terminate() reaches ssh but not its ProxyCommand children.
                 kill_process_group(proc)
@@ -1283,14 +1288,16 @@ class Tunnel:
             if self._stopped:
                 return
             self._mark_reconnecting(last_line(tail) or f"ssh exited ({code})")
-            # An expired Sky login ends an oci@ ssh with "Connection closed by UNKNOWN port 65535", and only after
-            # SETTLE_SECONDS, when the tunnel already counted as connected; so Sky is asked on every exit. The
-            # tunnel is marked down first: while Sky answers, no request may go to its free local port.
-            if self.server.ssh_host.startswith("oci@") and (sky_reason := await sky_login_reason(self.server.ssh_host)):
-                self.status = {**self.status, "last_error": sky_reason}
-            # Otherwise the same message means the entry still has a previous pod's address: the cluster was relaunched.
-            elif "port 65535" in self.status["last_error"]:
-                await refresh_sky_ssh_entry(self.server.ssh_host)
+            # An expired Sky login or a relaunched Sky pod ends ssh with "Connection closed by UNKNOWN
+            # port 65535", and only after SETTLE_SECONDS, when the tunnel already counted as connected.
+            # Exits on an already-authenticated tunnel (such as Broken pipe) skip the slow `sky api info`
+            # probe and restart immediately. The tunnel is marked down first: while Sky answers, no
+            # request may go to its free local port.
+            if "port 65535" in self.status["last_error"]:
+                if self.server.ssh_host.startswith("oci@") and (sky_reason := await sky_login_reason(self.server.ssh_host)):
+                    self.status = {**self.status, "last_error": sky_reason}
+                else:
+                    await refresh_sky_ssh_entry(self.server.ssh_host)
             logger.warning("ssh tunnel %s exited; restarting in %.0fs: %s", self.label, self._backoff, self.status["last_error"])
             await asyncio.sleep(self._backoff)
             self._backoff = next_backoff(self._backoff)
@@ -2101,7 +2108,13 @@ class RemoteServerManager:
     def bulk_port(self, server: RemoteServer) -> int:
         tunnel = self.bulk_tunnels.get(server.id)
         # Without a managed bulk tunnel (manage_tunnels=False, tests) the registered port serves everything.
-        return tunnel.server.local_port if tunnel is not None else server.local_port
+        if tunnel is None:
+            return server.local_port
+        # A down bulk tunnel falls back to main while main is up; when both are down, keep bulk so
+        # _refuse_down_tunnel reports the bulk tunnel's own failure rather than touching main's port.
+        if self.tunnel_down_on(tunnel.server.local_port) is not None and self.tunnel_down_on(server.local_port) is None:
+            return server.local_port
+        return tunnel.server.local_port
 
     def stream_port(self, server: RemoteServer) -> int:
         tunnel = self.stream_tunnels.get(server.id)
@@ -3064,6 +3077,7 @@ def register_remote_server_routes(
     gzip_route: type[APIRoute] = APIRoute,
     proxy_authorized: Callable[[Request], bool] | None = None,
     port_tunnel_websocket_authorized: Callable[[WebSocket], bool] | None = None,
+    on_server_removed: Callable[[str], None] | None = None,
 ) -> None:
     async def remote_servers_list(request: Request) -> dict[str, Any]:
         authorize_admin(request)
@@ -3165,6 +3179,8 @@ def register_remote_server_routes(
     async def remote_servers_remove(request: Request, remote_id: str) -> Response:
         authorize_admin(request)
         await manager.remove(remote_id)
+        if on_server_removed is not None:
+            on_server_removed(remote_id)
         return Response(status_code=204)
 
     # OPTIONS is deliberately absent: the hub middleware lets OPTIONS through unauthenticated.
@@ -3181,17 +3197,13 @@ def register_remote_server_routes(
         bulk = ((request.method == "POST" and UPLOAD_PATH_RE.fullmatch(encoded_path) is not None)
                 or (request.method == "GET" and DOWNLOAD_PATH_RE.fullmatch(encoded_path) is not None))
         port = manager.bulk_port(server) if bulk else server.local_port
-        url = f"http://127.0.0.1:{port}/{encoded_path}" + (f"?{query}" if query else "")
+        has_body = request.method not in ("GET", "HEAD") and (
+            request.headers.get("content-length") not in (None, "0") or "transfer-encoding" in request.headers
+        )
         body_sent = asyncio.Event()
-        content = None
-        if request.method not in ("GET", "HEAD") and (request.headers.get("content-length") not in (None, "0") or "transfer-encoding" in request.headers):
-            async def body() -> AsyncIterator[bytes]:
-                async for chunk in request.stream():
-                    yield chunk
-                body_sent.set()
-            content = body()
-        else:
+        if not has_body:
             body_sent.set()
+        body_started = False
 
         async def client_left() -> None:
             # The body owns the receive channel until it has gone upstream.
@@ -3201,14 +3213,49 @@ def register_remote_server_routes(
 
         read = request.method in ("GET", "HEAD")
         http = manager.read_http if read else manager.http
-        upstream_request = http.build_request(request.method, url, headers=headers, content=content)
+
+        def build_upstream_request(target_port: int) -> httpx.Request:
+            target_url = f"http://127.0.0.1:{target_port}/{encoded_path}" + (f"?{query}" if query else "")
+            content = None
+            if has_body:
+                async def body() -> AsyncIterator[bytes]:
+                    nonlocal body_started
+                    body_started = True
+                    async for chunk in request.stream():
+                        yield chunk
+                    body_sent.set()
+                content = body()
+            return http.build_request(request.method, target_url, headers=headers, content=content)
 
         async def send() -> httpx.Response:
+            nonlocal port
+            upstream_request = build_upstream_request(port)
             try:
                 return await http.send(upstream_request, stream=True)
-            except httpx.RemoteProtocolError as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # A freshly started bulk tunnel may not have bound its local port yet, or may have
+                # exited right after bulk_port() checked it. Before any body bytes are pulled from
+                # the client, fall back once to main when main itself is not down.
+                if port == server.local_port or body_started or manager.tunnel_down_on(server.local_port) is not None:
+                    raise
+                logger.info(
+                    "remote %s bulk tunnel unavailable for %s /%s (%s); falling back to main",
+                    remote_id, request.method, encoded_path, exc,
+                )
+                port = server.local_port
+                return await http.send(build_upstream_request(port), stream=True)
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:
                 if not read:
                     raise  # the remote may have acted on a write
+                if port != server.local_port and manager.tunnel_down_on(server.local_port) is None:
+                    logger.info(
+                        "remote %s bulk tunnel dropped %s /%s (%s); retrying on main",
+                        remote_id, request.method, encoded_path, exc or exc.__class__.__name__,
+                    )
+                    port = server.local_port
+                    return await http.send(build_upstream_request(port), stream=True)
+                if not isinstance(exc, httpx.RemoteProtocolError):
+                    raise
                 # The connection closed before any response arrived. On a kept connection the remote
                 # dropped it as the request went out: its server predates SERVER_KEEPALIVE_SECONDS
                 # (uvicorn's default 5 s), or the previous response spent more than
@@ -3240,7 +3287,7 @@ def register_remote_server_routes(
             return Response(status_code=499)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             return JSONResponse(
-                {"detail": {"code": "remote_unreachable", "remote_id": remote_id, "tunnel": manager.tunnel_status(remote_id, bulk=bulk), "message": str(exc) or "connection failed"}},
+                {"detail": {"code": "remote_unreachable", "remote_id": remote_id, "tunnel": manager.tunnel_status(remote_id, bulk=port != server.local_port), "message": str(exc) or "connection failed"}},
                 status_code=502,
             )
         except httpx.ReadTimeout as exc:

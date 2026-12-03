@@ -60,6 +60,29 @@ describe('main side-question service scope', () => {
     expect(read).not.toHaveBeenCalled()
   })
 
+  it('gates side-chat rewind and attachments on advertised capabilities', async () => {
+    const { service, mainClient } = fixture()
+    const snapshot = { session_id: 'chat-a', side_chat_id: 'side-a', revision: 2, exchanges: [], last_request_id: null }
+    const methods = {
+      submitSyncedSideChat: vi.fn().mockResolvedValue(snapshot),
+      rewindSyncedSideChat: vi.fn().mockResolvedValue(snapshot)
+    }
+    Object.assign(mainClient, methods)
+    ;(service as any).health.capabilities.side_questions.sync = true
+    await expect(service.rewindSyncedSideChat(expected, 'chat-a', { side_chat_id: 'side-a', to_request_id: 'req-1' }))
+      .rejects.toThrow('side_question_unsupported')
+    await expect(service.submitSyncedSideChat(expected, 'chat-a', { ...input, file_ids: ['f-1'] }))
+      .rejects.toThrow('side_question_unsupported')
+    ;(service as any).health.capabilities.side_questions.rewind = true
+    ;(service as any).health.capabilities.side_questions.attachments = true
+    await expect(service.rewindSyncedSideChat(expected, 'chat-a', { side_chat_id: 'side-a', to_request_id: 'req-1', expected_revision: 1 }))
+      .resolves.toEqual(snapshot)
+    await expect(service.submitSyncedSideChat(expected, 'chat-a', { ...input, question: '', file_ids: ['f-1'] }))
+      .resolves.toEqual(snapshot)
+    expect(methods.rewindSyncedSideChat).toHaveBeenCalledExactlyOnceWith('chat-a', { side_chat_id: 'side-a', to_request_id: 'req-1', expected_revision: 1 })
+    expect(methods.submitSyncedSideChat).toHaveBeenCalledExactlyOnceWith('chat-a', { ...input, question: '', file_ids: ['f-1'] })
+  })
+
   it('rejects a late sync read after its selected server changes', async () => {
     const { service, mainClient } = fixture()
     let resolve!: (value: unknown) => void

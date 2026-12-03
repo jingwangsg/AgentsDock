@@ -1,17 +1,40 @@
-import { sideChatSyncAvailable, type SideChatStep, type SyncedSideChat, sideQuestionLimit, sideQuestionsAvailable, sideQuestionOwnerKey,
-  SIDE_QUESTION_MAX_HISTORY_CHARS, SIDE_QUESTION_MAX_HISTORY_ITEMS,
-  type SideQuestionHistoryItem, type SideQuestionScope } from '@shared/side-questions'
-import type { PublicServerProfile, Session } from '@shared/types'
+import {
+  SIDE_QUESTION_MAX_ATTACHMENTS,
+  SIDE_QUESTION_MAX_HISTORY_CHARS,
+  SIDE_QUESTION_MAX_HISTORY_ITEMS,
+  sideChatAttachmentsAvailable,
+  sideChatRewindAvailable,
+  sideChatSyncAvailable,
+  sideQuestionLimit,
+  sideQuestionOwnerKey,
+  sideQuestionsAvailable,
+  type SideChatStep,
+  type SideQuestionHistoryItem,
+  type SideQuestionScope,
+  type SyncedSideChat
+} from '@shared/side-questions'
+import type { AgentFile, NativeFileRef, PublicServerProfile, Session } from '@shared/types'
 import { useAppStore } from '../store/app-store'
 
 export interface SideChatExchange {
   id: string
   question: string
+  fileIds?: string[]
+  files?: AgentFile[]
   answer?: string
   state: 'pending' | 'answered' | 'cancelled' | 'error'
   error?: string
   steps?: SideChatStep[]
 }
+
+export interface SideChatEditingTurn {
+  requestId: string
+  originalQuestion: string
+  originalFiles: AgentFile[]
+  previousDraft: string
+  previousUploads: AgentFile[]
+}
+
 export interface SideChatSnapshot {
   sideChatId: string
   synced?: boolean
@@ -20,8 +43,12 @@ export interface SideChatSnapshot {
   unverified?: boolean
   revision?: number
   loading?: boolean
+  rewinding?: boolean
   lastRequestId?: string
   draft: string
+  uploads: AgentFile[]
+  uploading: NativeFileRef[]
+  editing: SideChatEditingTurn | null
   exchanges: SideChatExchange[]
   pending: string | null
   contextNote: string
@@ -32,7 +59,18 @@ export interface SideChatScrollPosition {
   scrollTop: number
   atBottom: boolean
 }
-const emptySnapshot = (): SideChatSnapshot => ({ sideChatId: crypto.randomUUID(), draft: '', exchanges: [], pending: null, contextNote: '', historyOmitted: false, error: null })
+const emptySnapshot = (): SideChatSnapshot => ({
+  sideChatId: crypto.randomUUID(),
+  draft: '',
+  uploads: [],
+  uploading: [],
+  editing: null,
+  exchanges: [],
+  pending: null,
+  contextNote: '',
+  historyOmitted: false,
+  error: null
+})
 
 export function sideChatHistory(exchanges: SideChatExchange[], maxItems = SIDE_QUESTION_MAX_HISTORY_ITEMS,
   maxChars = SIDE_QUESTION_MAX_HISTORY_CHARS): { history: SideQuestionHistoryItem[]; omitted: boolean } {
@@ -59,6 +97,7 @@ export class SideChatController {
   private reads = new Map<string, { promise: Promise<void>; dirty: boolean; generation: number }>()
   private optimistic = new Map<string, { requestId: string; sideChatId: string; accepted?: Promise<SyncedSideChat> }>()
   private clearing = new Set<string>()
+  private rewindingKeys = new Set<string>()
   private epoch = 0
   private key(scope: SideQuestionScope, sessionId: string): string { return JSON.stringify([sideQuestionOwnerKey(scope), sessionId]) }
 
@@ -104,6 +143,122 @@ export class SideChatController {
     const state = useAppStore.getState()
     return state.activeProfileId === scope.profileId && state.profileGeneration === scope.profileGeneration && !state.switchingProfileId
       && (!scope.serverIdentity || state.profiles.find(profile => profile.id === scope.profileId)?.serverIdentity === scope.serverIdentity)
+  }
+
+  async attachFiles(scope: SideQuestionScope, sessionId: string, refs: NativeFileRef[]): Promise<void> {
+    if (!refs.length || !this.current(scope)) return
+    const app = useAppStore.getState()
+    if (!app.connected || !sideChatAttachmentsAvailable(app.health) || !window.agentsDock.files?.upload) return
+    const snapshot = this.snapshot(scope, sessionId)
+    const remaining = Math.max(0, SIDE_QUESTION_MAX_ATTACHMENTS - snapshot.uploads.length - snapshot.uploading.length)
+    const batch = refs.slice(0, remaining)
+    if (!batch.length) return
+    const epoch = this.epoch
+    this.update(scope, sessionId, state => ({ ...state, uploading: [...state.uploading, ...batch], error: null }))
+    try {
+      const uploaded = await window.agentsDock.files.upload(sessionId, batch.map(file => file.path))
+      if (this.epoch !== epoch || !this.current(scope)) return
+      this.update(scope, sessionId, state => {
+        const existing = new Set(state.uploads.map(file => file.id))
+        const nextUploads = [...state.uploads, ...uploaded.filter(file => !existing.has(file.id))]
+        return {
+          ...state,
+          uploads: nextUploads.slice(0, SIDE_QUESTION_MAX_ATTACHMENTS),
+          uploading: state.uploading.filter(pending => !batch.includes(pending))
+        }
+      })
+    } catch {
+      if (this.epoch !== epoch || !this.current(scope)) return
+      this.update(scope, sessionId, state => ({
+        ...state,
+        uploading: state.uploading.filter(pending => !batch.includes(pending)),
+        error: 'side_chat_upload_failed'
+      }))
+    }
+  }
+
+  removeUpload(scope: SideQuestionScope, sessionId: string, fileId: string): void {
+    this.update(scope, sessionId, state => ({ ...state, uploads: state.uploads.filter(file => file.id !== fileId) }))
+  }
+
+  beginEditing(scope: SideQuestionScope, sessionId: string, exchange: SideChatExchange): void {
+    const app = useAppStore.getState()
+    const snapshot = this.snapshot(scope, sessionId)
+    if (!sideChatRewindAvailable(app.health) || snapshot.pending || snapshot.rewinding) return
+    this.update(scope, sessionId, state => {
+      const previousDraft = state.editing ? state.editing.previousDraft : state.draft
+      const previousUploads = state.editing ? state.editing.previousUploads : state.uploads
+      const originalFiles = exchange.files ? [...exchange.files] : []
+      return {
+        ...state,
+        draft: exchange.question,
+        uploads: originalFiles,
+        error: null,
+        editing: {
+          requestId: exchange.id,
+          originalQuestion: exchange.question,
+          originalFiles,
+          previousDraft,
+          previousUploads
+        }
+      }
+    })
+  }
+
+  cancelEditing(scope: SideQuestionScope, sessionId: string): void {
+    this.update(scope, sessionId, state => {
+      if (!state.editing) return state
+      return {
+        ...state,
+        draft: state.editing.previousDraft,
+        uploads: state.editing.previousUploads,
+        editing: null,
+        error: null
+      }
+    })
+  }
+
+  async rewind(scope: SideQuestionScope, sessionId: string, toRequestId: string, options: { keepDraft?: boolean } = {}): Promise<boolean> {
+    const key = this.key(scope, sessionId)
+    const api = window.agentsDock.sideQuestions
+    const app = useAppStore.getState()
+    const before = this.snapshot(scope, sessionId)
+    if (!api?.rewind || !this.current(scope) || !app.connected || !sideChatRewindAvailable(app.health)
+      || before.revision === undefined || before.pending || this.clearing.has(key) || this.rewindingKeys.has(key)) {
+      return false
+    }
+    const epoch = this.epoch
+    this.rewindingKeys.add(key)
+    this.update(scope, sessionId, state => ({ ...state, rewinding: true, error: null }))
+    try {
+      const result = await api.rewind(scope, sessionId, {
+        side_chat_id: before.sideChatId,
+        to_request_id: toRequestId,
+        expected_revision: before.revision
+      })
+      if (this.epoch !== epoch || !this.current(scope)) return false
+      this.applySynced(scope, sessionId, result)
+      this.update(scope, sessionId, state => ({
+        ...state,
+        rewinding: false,
+        editing: null,
+        ...(options.keepDraft ? {} : { draft: '', uploads: [] })
+      }))
+      return true
+    } catch (cause) {
+      if (this.epoch !== epoch || !this.current(scope)) return false
+      const message = cause instanceof Error ? cause.message : String(cause)
+      await this.refresh(scope, sessionId)
+      if (this.epoch !== epoch || !this.current(scope)) return false
+      this.update(scope, sessionId, state => ({
+        ...state,
+        rewinding: false,
+        error: /side_question_http_/.test(message) ? message : 'side_chat_rewind_failed'
+      }))
+      return false
+    } finally {
+      this.rewindingKeys.delete(key)
+    }
   }
 
   /** Opening and reconnecting reconcile once; pushes invalidate without polling. */
@@ -171,10 +326,17 @@ export class SideChatController {
     // another owner's, with its own revision count.
     if (chat.session_id !== sessionId || (!before.unverified && chat.revision < (before.revision ?? -1))) return
     const optimistic = this.optimistic.get(key)
-    const exchanges: SideChatExchange[] = chat.exchanges.map(item => ({ id: item.request_id, question: item.question,
-      answer: item.answer, state: item.status === 'running' ? 'pending' : item.status === 'completed' ? 'answered'
+    const exchanges: SideChatExchange[] = chat.exchanges.map(item => ({
+      id: item.request_id,
+      question: item.question,
+      fileIds: item.file_ids,
+      files: item.files,
+      answer: item.answer,
+      state: item.status === 'running' ? 'pending' : item.status === 'completed' ? 'answered'
         : item.status === 'cancelled' ? 'cancelled' : 'error',
-      error: item.status === 'interrupted' ? 'side_question_interrupted' : item.error, steps: item.steps }))
+      error: item.status === 'interrupted' ? 'side_question_interrupted' : item.error,
+      steps: item.steps
+    }))
     // A read dispatched before POST acceptance may not contain our optimistic
     // question. A newer clear is authoritative and must not be resurrected.
     if (optimistic && chat.side_chat_id === optimistic.sideChatId && !exchanges.some(item => item.id === optimistic.requestId)) {
@@ -182,26 +344,66 @@ export class SideChatController {
       if (pending) exchanges.push(pending)
     }
     if (chat.side_chat_id !== before.sideChatId) this.historyPositions.delete(key)
-    this.update(scope, sessionId, state => ({ ...state, synced: true, loading: false, unverified: false, revision: chat.revision,
-      sideChatId: chat.side_chat_id, lastRequestId: chat.last_request_id ?? undefined, exchanges,
-      pending: exchanges.find(item => item.state === 'pending')?.id ?? null, error: null,
-      contextNote: chat.exchanges.findLast(item => item.context_note)?.context_note ?? '' }))
+    this.update(scope, sessionId, state => {
+      const keepEditing = state.editing
+        && !this.rewindingKeys.has(key)
+        && chat.side_chat_id === before.sideChatId
+        && exchanges.some(item => item.id === state.editing!.requestId)
+      return {
+        ...state,
+        synced: true,
+        loading: false,
+        unverified: false,
+        revision: chat.revision,
+        sideChatId: chat.side_chat_id,
+        lastRequestId: chat.last_request_id ?? undefined,
+        editing: keepEditing ? state.editing : (this.rewindingKeys.has(key) ? state.editing : null),
+        exchanges,
+        pending: exchanges.find(item => item.state === 'pending')?.id ?? null,
+        error: null,
+        contextNote: chat.exchanges.findLast(item => item.context_note)?.context_note ?? ''
+      }
+    })
   }
 
-  private async sendSynced(scope: SideQuestionScope, session: Session, question: string): Promise<void> {
+  private async sendSynced(scope: SideQuestionScope, session: Session, question: string, uploads: AgentFile[]): Promise<void> {
     const api = window.agentsDock.sideQuestions
     if (!api?.submit) return
-    const before = this.snapshot(scope, session.id)
     const key = this.key(scope, session.id)
+    const initial = this.snapshot(scope, session.id)
+    if (initial.revision === undefined || this.clearing.has(key) || this.rewindingKeys.has(key)) return
+    if (initial.editing) {
+      const rewound = await this.rewind(scope, session.id, initial.editing.requestId, { keepDraft: true })
+      if (!rewound || !this.current(scope)) return
+    }
+    const before = this.snapshot(scope, session.id)
     if (before.revision === undefined || this.clearing.has(key)) return
     const epoch = this.epoch
     const requestId = crypto.randomUUID()
+    const fileIds = uploads.map(file => file.id)
     this.optimistic.set(key, { requestId, sideChatId: before.sideChatId })
-    this.update(scope, session.id, state => ({ ...state, draft: '', pending: requestId, error: null,
-      exchanges: [...state.exchanges, { id: requestId, question, state: 'pending' }] }))
+    this.update(scope, session.id, state => ({
+      ...state,
+      draft: '',
+      uploads: [],
+      editing: null,
+      pending: requestId,
+      error: null,
+      exchanges: [...state.exchanges, {
+        id: requestId,
+        question,
+        ...(fileIds.length ? { fileIds, files: uploads } : {}),
+        state: 'pending'
+      }]
+    }))
     try {
-      const accepted = api.submit(scope, session.id, { request_id: requestId, question, side_chat_id: before.sideChatId,
-        ...(before.lastRequestId ? { after_request_id: before.lastRequestId } : {}) })
+      const accepted = api.submit(scope, session.id, {
+        request_id: requestId,
+        question,
+        side_chat_id: before.sideChatId,
+        ...(before.lastRequestId ? { after_request_id: before.lastRequestId } : {}),
+        ...(fileIds.length ? { file_ids: fileIds } : {})
+      })
       this.optimistic.get(key)!.accepted = accepted
       const result = await accepted
       if (this.epoch !== epoch || !this.current(scope)) return
@@ -221,10 +423,21 @@ export class SideChatController {
       if (after.error === 'side_chat_sync_failed') {
         // The read failed too, so the server's state is unknown: give the text
         // back rather than leave a question that may never have been sent pending.
-        this.update(scope, session.id, state => ({ ...state, pending: null, draft: state.draft || question, error,
-          exchanges: state.exchanges.filter(item => item.id !== requestId) }))
+        this.update(scope, session.id, state => ({
+          ...state,
+          pending: null,
+          draft: state.draft || question,
+          uploads: state.uploads.length ? state.uploads : uploads,
+          error,
+          exchanges: state.exchanges.filter(item => item.id !== requestId)
+        }))
       } else if (!after.exchanges.some(item => item.id === requestId)) {
-        this.update(scope, session.id, state => ({ ...state, draft: state.draft || question, error }))
+        this.update(scope, session.id, state => ({
+          ...state,
+          draft: state.draft || question,
+          uploads: state.uploads.length ? state.uploads : uploads,
+          error
+        }))
       }
     } finally {
       if (this.optimistic.get(key)?.requestId === requestId) this.optimistic.delete(key)
@@ -236,10 +449,15 @@ export class SideChatController {
     const app = useAppStore.getState()
     const snapshot = this.snapshot(scope, session.id)
     const question = snapshot.draft.trim()
+    const attachmentsAllowed = sideChatAttachmentsAvailable(app.health)
+    const uploads = attachmentsAllowed ? snapshot.uploads : []
     if (!api || window.agentsDock.sharedChat || !this.current(scope) || !app.connected
-      || !sideQuestionsAvailable(app.health, session.backend) || snapshot.pending
-      || !question || Array.from(question).length > sideQuestionLimit(app.health)) return
-    if (sideChatSyncAvailable(app.health)) { await this.sendSynced(scope, session, question); return }
+      || !sideQuestionsAvailable(app.health, session.backend) || snapshot.pending || snapshot.rewinding
+      || snapshot.uploading.length > 0
+      || (!question && uploads.length === 0)
+      || Array.from(question).length > sideQuestionLimit(app.health)) return
+    if (sideChatSyncAvailable(app.health)) { await this.sendSynced(scope, session, question, uploads); return }
+    if (!question) return
     const requestId = crypto.randomUUID()
     const key = this.key(scope, session.id)
     const epoch = this.epoch
@@ -315,7 +533,7 @@ export class SideChatController {
     this.clearing.add(key)
     // Clear the draft at the user's action boundary. Anything typed while the
     // server closes the previous conversation belongs to the next one.
-    this.update(scope, sessionId, state => ({ ...state, draft: '' }))
+    this.update(scope, sessionId, state => ({ ...state, draft: '', uploads: [], uploading: [], editing: null }))
     try {
       const result = await api.clear(scope, sessionId, snapshot.sideChatId)
       if (this.epoch !== epoch || !this.current(scope)) return
@@ -355,6 +573,7 @@ export class SideChatController {
     this.reads.clear()
     this.optimistic.clear()
     this.clearing.clear()
+    this.rewindingKeys.clear()
     this.scopes.clear()
     this.detailsOffsets.clear()
     this.historyPositions.clear()

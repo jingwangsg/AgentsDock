@@ -1802,6 +1802,53 @@ sys.exit(255)
         _, job = self.run_job(rs.RemoteDeployRequest(ssh_host="oci@sky-cluster"))
         assert job.error == "sky status failed"
 
+    def test_oci_tunnel_broken_pipe_restarts_without_sky_probe_or_proxy_grace_wait(self) -> None:
+        sky_login_reason = self.enterContext(mock.patch.object(rs, "sky_login_reason", mock.AsyncMock(return_value=None)))
+        refresh_entry = self.enterContext(mock.patch.object(rs, "refresh_sky_ssh_entry", mock.AsyncMock()))
+        self.enterContext(mock.patch.object(rs, "ssh_route", mock.AsyncMock(return_value=rs.SSHRoute([], "sky-cluster", {}))))
+        self.enterContext(mock.patch.object(rs, "MIN_BACKOFF", 0.2))
+        self.enterContext(mock.patch.object(rs, "SETTLE_SECONDS", 0.05))
+        script = self.tmp_path / "ssh"
+        children = self.tmp_path / "children"
+        script.write_text(f"""#!{sys.executable}
+import subprocess, sys, time
+child = subprocess.Popen(["sleep", "30"])
+with open({str(children)!r}, "a") as out:
+    out.write(f"{{child.pid}}\\n")
+if len(open({str(children)!r}).readlines()) == 1:
+    time.sleep(0.15)
+    print("client_loop: send disconnect: Broken pipe", file=sys.stderr, flush=True)
+    sys.exit(255)
+time.sleep(30)
+""")
+        script.chmod(0o700)
+        self.enterContext(mock.patch.object(rs, "ssh_binary", return_value=str(script)))
+        tunnel = rs.Tunnel(make_server(ssh_host="oci@sky-cluster", local_port=free_port()), None, role="bulk")
+
+        async def main() -> tuple[list[dict], float]:
+            started = time.monotonic()
+            tunnel.start()
+            seen: list[dict] = []
+            try:
+                for _ in range(300):
+                    if not seen or seen[-1] != tunnel.status:
+                        seen.append(dict(tunnel.status))
+                    if tunnel.status["state"] == "connected" and tunnel.status["restarts"] == 1:
+                        break
+                    await asyncio.sleep(0.02)
+                else:
+                    self.fail(f"the oci@ tunnel did not restart: {seen}")
+                assert await gone(int(children.read_text().split()[0])), "the ws-proxy child outlived ssh"
+                return seen, time.monotonic() - started
+            finally:
+                await tunnel.stop()
+
+        seen, elapsed = asyncio.run(main())
+        assert {"state": "reconnecting", "restarts": 1, "last_error": "client_loop: send disconnect: Broken pipe"} in seen
+        assert elapsed < 3.5, f"oci@ restart waited too long ({elapsed:.2f}s); expected no 5s ProxyCommand grace wait"
+        assert sky_login_reason.await_count == 0
+        assert refresh_entry.await_count == 0
+
     def test_a_missing_aws_ssh_entry_is_written_by_sky_status_before_giving_up(self) -> None:
         self.enterContext(mock.patch.object(rs, "AWS_SESSION_DIR", self.tmp_path))
         (self.tmp_path / "agentsdock-new-cluster.credentials").write_text("[agentsdock]\n")  # fresh: no relay
@@ -3794,6 +3841,93 @@ time.sleep(30)
             finally:
                 await close()
                 await stop(bulk_server, bulk_task)
+
+        asyncio.run(main())
+
+    def test_bulk_uploads_and_downloads_fall_back_to_main_when_bulk_tunnel_is_down_or_connecting(self) -> None:
+        async def main() -> None:
+            manager, remote, dead, hub_port, close = await hub_with_fake(self.tmp_path)
+            base = f"http://127.0.0.1:{hub_port}/api/remote/{remote.id}/api/sessions/sess_1"
+            dead_base = f"http://127.0.0.1:{hub_port}/api/remote/{dead.id}/api/sessions/sess_1"
+            headers = {"X-AgentsDock-Token": HUB_TOKEN}
+            payload = bytes(range(256)) * 40
+            rogue_hits = 0
+
+            drop_mode = "reset"
+
+            async def drop_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nonlocal rogue_hits
+                rogue_hits += 1
+                if drop_mode == "eof":
+                    await reader.read(4096)
+                writer.close()
+                await writer.wait_closed()
+
+            bulk_port = free_port()
+            dead_bulk_port = free_port()
+            rogue_bulk = await asyncio.start_server(drop_connection, "127.0.0.1", bulk_port)
+            rogue_dead_main = await asyncio.start_server(drop_connection, "127.0.0.1", dead.local_port)
+            rogue_dead_bulk = await asyncio.start_server(drop_connection, "127.0.0.1", dead_bulk_port)
+            try:
+                async with httpx.AsyncClient() as client:
+                    # 1. Bulk tunnel is down/reconnecting while main is healthy: route straight to main
+                    # without touching the process currently holding the bulk port.
+                    bulk = rs.Tunnel(remote.model_copy(update={"local_port": bulk_port}), None, role="bulk")
+                    bulk._mark_reconnecting("client_loop: send disconnect: Broken pipe")
+                    manager.bulk_tunnels[remote.id] = bulk
+
+                    upload = await client.post(f"{base}/files", headers=headers, files={"file": ("photo.jpg", payload, "image/jpeg")})
+                    assert upload.status_code == 200, upload.text
+                    posted = upload.json()
+                    assert posted["identity"] == "fake-remote" and posted["size"] == int(posted["content_length"]) > len(payload)
+
+                    download = await client.get(f"{base}/files/file_1", headers=headers)
+                    assert download.status_code == 200 and download.json()["identity"] == "fake-remote"
+                    assert rogue_hits == 0
+
+                    # 2. Bulk tunnel accepts then drops without a response (broken ssh pipe):
+                    # GET retries on main for both abrupt RST (ReadError) and clean EOF (RemoteProtocolError).
+                    bulk.status = {"state": "connected", "restarts": 1, "last_error": None}
+                    download_after_rst = await client.get(f"{base}/files/file_1", headers=headers)
+                    assert download_after_rst.status_code == 200 and download_after_rst.json()["identity"] == "fake-remote"
+                    drop_mode = "eof"
+                    download_after_eof = await client.get(f"{base}/files/file_1", headers=headers)
+                    assert download_after_eof.status_code == 200 and download_after_eof.json()["identity"] == "fake-remote"
+                    assert rogue_hits == 2
+
+                    # 3. Bulk tunnel restarted ssh but has not bound its local port yet (ConnectError):
+                    # upload and download fall back to main without losing request body bytes.
+                    rogue_bulk.close()
+                    await rogue_bulk.wait_closed()
+                    bulk.status = {"state": "starting", "restarts": 1, "last_error": None}
+
+                    upload_connecting = await client.post(f"{base}/files", headers=headers, files={"file": ("photo2.jpg", payload, "image/jpeg")})
+                    assert upload_connecting.status_code == 200, upload_connecting.text
+                    posted_connecting = upload_connecting.json()
+                    assert posted_connecting["identity"] == "fake-remote" and posted_connecting["size"] == int(posted_connecting["content_length"]) > len(payload)
+
+                    download_connecting = await client.get(f"{base}/files/file_1", headers=headers)
+                    assert download_connecting.status_code == 200 and download_connecting.json()["identity"] == "fake-remote"
+
+                    # 4. When both bulk and main are down, refuse with 502 and send no token to either port.
+                    dead_main = rs.Tunnel(dead, None, role="main")
+                    dead_main._mark_reconnecting("client_loop: send disconnect: Broken pipe")
+                    dead_bulk = rs.Tunnel(dead.model_copy(update={"local_port": dead_bulk_port}), None, role="bulk")
+                    dead_bulk._mark_reconnecting("client_loop: send disconnect: Broken pipe")
+                    manager.tunnels[dead.id] = dead_main
+                    manager.bulk_tunnels[dead.id] = dead_bulk
+
+                    both_down = await client.post(f"{dead_base}/files", headers=headers, files={"file": ("photo3.jpg", payload, "image/jpeg")})
+                    assert both_down.status_code == 502
+                    detail = both_down.json()["detail"]
+                    assert detail["code"] == "remote_unreachable"
+                    assert detail["tunnel"]["last_error"] == "client_loop: send disconnect: Broken pipe"
+                    assert rogue_hits == 2
+            finally:
+                rogue_bulk.close()
+                rogue_dead_main.close()
+                rogue_dead_bulk.close()
+                await close()
 
         asyncio.run(main())
 

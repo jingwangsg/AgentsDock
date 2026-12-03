@@ -1,6 +1,7 @@
 """Stop a bootstrap-managed SSH server before its source is replaced: once its work has finished, or while
 it runs when the user confirmed that."""
 from contextlib import ExitStack
+import errno
 import fcntl
 import json
 import os
@@ -26,7 +27,8 @@ IDLE_WAIT_SECONDS = 600
 # Past this wait the deploy ends the process with SIGKILL and goes on, as the server's own restart does after
 # that budget (force_kill_managed_server_after_deadline); a signal from outside does not arm that watchdog. A
 # deploy that failed here instead would leave the install with a server that is exiting and none started after it.
-# The process is the one verified before SIGTERM: the owner of the state lock, on Linux signaled through its pidfd.
+# The process is the one verified before SIGTERM: the owner of the state lock, on Linux signaled through its pidfd
+# when the Python runtime and kernel provide pidfd_open/pidfd_send_signal.
 # What a killed server leaves, the start that follows handles: turns without a terminal event are closed as
 # interrupted (recover_abandoned_turns_after_start), and a Codex app-server left running in its own session is
 # reaped (sweep_orphaned_provider_children). Session list writes its shutdown had not flushed yet are lost.
@@ -132,7 +134,19 @@ def stop_when_idle(port, state, token, new_port, force=False):
 
         from update_runner import atomic_json, server_update_status_lock, utc_now
 
-        pidfd = os.pidfd_open(pid) if sys.platform.startswith("linux") else None
+        # load-bearing: uv's standalone Linux CPython builds (python-build-standalone) are compiled
+        # without SYS_pidfd_open/SYS_pidfd_send_signal, and older kernels or seccomp policies can
+        # refuse pidfd_open with ENOSYS/EPERM. Use pidfd when available; otherwise fall back to the
+        # verified state_owner check + os.kill path used on macOS.
+        pidfd = None
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+        if sys.platform.startswith("linux") and pidfd_open is not None and pidfd_send_signal is not None:
+            try:
+                pidfd = pidfd_open(pid)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EPERM):
+                    raise
         if pidfd is not None:
             resources.callback(os.close, pidfd)
 
@@ -145,7 +159,12 @@ def stop_when_idle(port, state, token, new_port, force=False):
             if pidfd is None:
                 os.kill(pid, signum)
             else:
-                signal.pidfd_send_signal(pidfd, signum)
+                try:
+                    pidfd_send_signal(pidfd, signum)
+                except OSError as exc:
+                    if exc.errno != errno.ENOSYS:
+                        raise
+                    os.kill(pid, signum)
 
         def health():
             snapshot = request_json(f"http://127.0.0.1:{port}/api/health", token, expected_pid=pid,

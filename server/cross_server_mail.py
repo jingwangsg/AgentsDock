@@ -90,6 +90,7 @@ def initialize(connection: sqlite3.Connection) -> None:
             route_id TEXT PRIMARY KEY, pair_id TEXT NOT NULL, session_id TEXT NOT NULL,
             alias TEXT NOT NULL, peer_server_identity TEXT NOT NULL, peer_server_name TEXT NOT NULL,
             peer_session_id TEXT NOT NULL, peer_title TEXT NOT NULL, created_at TEXT NOT NULL,
+            peer_archived INTEGER NOT NULL DEFAULT 0,
             UNIQUE(pair_id, session_id))""",
         # Mail this server's chats sent to foreign chats, read receipts for foreign
         # mail its chats read, and titles its chats gave to foreign chats (the title
@@ -116,9 +117,15 @@ def initialize(connection: sqlite3.Connection) -> None:
             b_server_identity TEXT NOT NULL, b_session_id TEXT NOT NULL, b_route_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             UNIQUE(a_server_identity, a_session_id, b_server_identity, b_session_id))""",
+        """CREATE TABLE IF NOT EXISTS cross_server_pending_uninstalls (
+            pair_id TEXT NOT NULL, server_identity TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (pair_id, server_identity))""",
     )
     for statement in statements:
         connection.execute(statement)
+    route_columns = {row[1] for row in connection.execute("PRAGMA table_info(cross_server_routes)")}
+    if "peer_archived" not in route_columns:
+        connection.execute("ALTER TABLE cross_server_routes ADD COLUMN peer_archived INTEGER NOT NULL DEFAULT 0")
     if rebuild:
         # Columns are copied by name: a table from before attachments has one column fewer.
         columns = ", ".join(row[1] for row in connection.execute("PRAGMA table_info(cross_server_outbox_before_titles)"))
@@ -131,25 +138,29 @@ def routes(connection: sqlite3.Connection) -> list[dict]:
 
 
 def install_route(connection: sqlite3.Connection, route: dict) -> dict:
-    """Idempotent on the exact route (refreshing the peer's label); another route for the same pair and chat is a conflict."""
+    """Idempotent on the exact route (refreshing the peer's label/archive bit); another route for the same pair and chat is a conflict."""
     if not ROUTE_ID_RE.fullmatch(route["route_id"]) or not PAIR_ID_RE.fullmatch(route["pair_id"]):
         raise Refused("Invalid pair or route id")
+    peer_archived = 1 if route.get("peer_archived") else 0
     existing = connection.execute("SELECT * FROM cross_server_routes WHERE pair_id=? AND session_id=?",
                                   (route["pair_id"], route["session_id"])).fetchone()
     if existing is not None:
         if existing["route_id"] != route["route_id"]:
             raise Refused("This chat already has another route for the pair")
-        connection.execute("UPDATE cross_server_routes SET peer_title=?, peer_server_name=? WHERE route_id=?",
-                           (route["peer_title"], route["peer_server_name"], route["route_id"]))
-        return {**dict(existing), "peer_title": route["peer_title"], "peer_server_name": route["peer_server_name"]}
+        connection.execute(
+            "UPDATE cross_server_routes SET peer_title=?, peer_server_name=?, peer_archived=? WHERE route_id=?",
+            (route["peer_title"], route["peer_server_name"], peer_archived, route["route_id"]),
+        )
+        return {**dict(existing), "peer_title": route["peer_title"],
+                "peer_server_name": route["peer_server_name"], "peer_archived": peer_archived}
     used = {row["alias"] for row in connection.execute(
         "SELECT alias FROM cross_server_routes WHERE session_id=?", (route["session_id"],))}
     alias = next(f"remote{index}" for index in range(1, len(used) + 2) if f"remote{index}" not in used)
     connection.execute("""INSERT INTO cross_server_routes (route_id, pair_id, session_id, alias,
-        peer_server_identity, peer_server_name, peer_session_id, peer_title, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?)""", (route["route_id"], route["pair_id"], route["session_id"], alias,
-                                        route["peer_server_identity"], route["peer_server_name"],
-                                        route["peer_session_id"], route["peer_title"], now_iso()))
+        peer_server_identity, peer_server_name, peer_session_id, peer_title, created_at, peer_archived)
+        VALUES (?,?,?,?,?,?,?,?,?,?)""", (route["route_id"], route["pair_id"], route["session_id"], alias,
+                                          route["peer_server_identity"], route["peer_server_name"],
+                                          route["peer_session_id"], route["peer_title"], now_iso(), peer_archived))
     return dict(connection.execute("SELECT * FROM cross_server_routes WHERE route_id=?",
                                    (route["route_id"],)).fetchone())
 
@@ -164,6 +175,18 @@ def delete_pair_routes(connection: sqlite3.Connection, pair_id: str) -> tuple[li
     connection.execute("UPDATE cross_server_outbox SET state='failed', error=?, finished_at=? "
                        "WHERE pair_id=? AND state='pending'", ("This chat pair was removed.", now_iso(), pair_id))
     return removed, [{**row, "state": "failed", "error": "This chat pair was removed."} for row in failed]
+
+
+def delete_session_routes(connection: sqlite3.Connection, session_id: str) -> tuple[list[dict], list[dict]]:
+    """Remove every cross-server route of a deleted local chat and fail its pending outbox mail."""
+    removed = [dict(row) for row in connection.execute(
+        "SELECT * FROM cross_server_routes WHERE session_id=?", (session_id,))]
+    connection.execute("DELETE FROM cross_server_routes WHERE session_id=?", (session_id,))
+    failed = [dict(row) for row in connection.execute(
+        "SELECT * FROM cross_server_outbox WHERE source_session_id=? AND state='pending' AND kind='mail'", (session_id,))]
+    connection.execute("UPDATE cross_server_outbox SET state='failed', error=?, finished_at=? "
+                       "WHERE source_session_id=? AND state='pending'", ("The sending chat was deleted.", now_iso(), session_id))
+    return removed, [{**row, "state": "failed", "error": "The sending chat was deleted."} for row in failed]
 
 
 def rename_peer(connection: sqlite3.Connection, route_id: str, title: str, server_name: str) -> None:
@@ -290,6 +313,29 @@ def pairs_for(connection: sqlite3.Connection, server_identity: str, session_id: 
         ORDER BY created_at""", (server_identity, session_id, server_identity, session_id))]
 
 
+def list_pairs(connection: sqlite3.Connection) -> list[dict]:
+    return [dict(row) for row in connection.execute("SELECT * FROM cross_server_pairs ORDER BY created_at, pair_id")]
+
+
+def add_pending_uninstall(connection: sqlite3.Connection, pair_id: str, server_identity: str) -> None:
+    connection.execute(
+        "INSERT OR IGNORE INTO cross_server_pending_uninstalls (pair_id, server_identity, created_at) VALUES (?,?,?)",
+        (pair_id, server_identity, now_iso()),
+    )
+
+
+def delete_pending_uninstall(connection: sqlite3.Connection, pair_id: str, server_identity: str) -> None:
+    connection.execute(
+        "DELETE FROM cross_server_pending_uninstalls WHERE pair_id=? AND server_identity=?",
+        (pair_id, server_identity),
+    )
+
+
+def list_pending_uninstalls(connection: sqlite3.Connection) -> list[dict]:
+    return [dict(row) for row in connection.execute(
+        "SELECT pair_id, server_identity, created_at FROM cross_server_pending_uninstalls ORDER BY created_at, pair_id")]
+
+
 # -- hub relay -----------------------------------------------------------------
 
 class End:
@@ -302,6 +348,8 @@ class End:
     # Where a chat created here without a working directory starts; "" when not known. A remote's is read
     # once, when the relay first reaches it: it only names the placeholder, the chat starts in the current one.
     default_cwd = ""
+    # Monotonic counter reported by outbox polls; changes when any paired chat is archived, unarchived or deleted.
+    state_version = -1
 
     # `hub` is the reading hub's identity: a pending result that names it makes only that hub skip the item for `retry_after` seconds.
     async def outbox(self, wait: float, hub: str) -> list[dict]: raise NotImplementedError
@@ -319,6 +367,7 @@ class End:
     async def uninstall(self, pair_id: str) -> None: raise NotImplementedError
     async def chats(self) -> list[dict]: raise NotImplementedError
     async def create(self, chat: dict) -> dict: raise NotImplementedError
+    async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict] | None: return None
 
 
 def transfer_timeout(size: int) -> float:
@@ -358,9 +407,15 @@ class RemoteEnd(End):
         return response.json()
 
     async def outbox(self, wait: float, hub: str) -> list[dict]:
-        # A server that predates `hub` ignores it and returns every due item.
+        # A server that predates `hub` or `state_version` ignores them.
+        params: dict[str, Any] = {"wait": wait, "attachments": True, "hub": hub}
+        if self.state_version >= 0:
+            params["state_version"] = self.state_version
         data = await self._request("GET", "/api/admin/cross-server/outbox",
-                                   params={"wait": wait, "attachments": True, "hub": hub}, timeout=wait + 10)
+                                   params=params, timeout=wait + 10)
+        version = data.get("state_version")
+        if isinstance(version, int) and not isinstance(version, bool) and version >= 0:
+            self.state_version = version
         return list(data.get("items") or [])
 
     async def record_result(self, item_id: str, state: str, error: str = "", retry_after: float = 0.0,
@@ -431,6 +486,34 @@ class RemoteEnd(End):
     async def uninstall(self, pair_id: str) -> None:
         await self._request("DELETE", f"/api/admin/cross-server/pairs/{pair_id}")
 
+    async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict] | None:
+        response = await self.http.request(
+            "POST", f"http://127.0.0.1:{self.server.local_port}/api/admin/cross-server/inspect",
+            headers={"X-AgentsDock-Token": self.server.token},
+            json={"entries": entries},
+            timeout=REMOTE_REQUEST_TIMEOUT,
+        )
+        if response.status_code == 404:
+            # Older remote: fall back to session summaries so archived/deleted peers still reconcile.
+            summary = await self._request("GET", "/api/sessions", params={"summary": "true"})
+            by_id = {str(item.get("id") or ""): item for item in (summary.get("sessions") or []) if isinstance(item, dict)}
+            result: dict[str, dict] = {}
+            for entry in entries:
+                session = by_id.get(str(entry["session_id"]))
+                if session is None:
+                    state, title = "missing", ""
+                elif session.get("archived"):
+                    state, title = "archived", str(session.get("title") or "Untitled")
+                else:
+                    state, title = "active", str(session.get("title") or "Untitled")
+                result[str(entry["pair_id"])] = {
+                    "session_state": state, "has_route": None, "peer_archived": False,
+                    "supports_peer_archived": False, "peer_title": "", "peer_server_name": "", "title": title,
+                }
+            return result
+        response.raise_for_status()
+        return dict((response.json() or {}).get("pairs") or {})
+
     async def chats(self) -> list[dict]:
         data = await self._request("GET", "/api/chats/search", params={"limit": SEARCH_LIMIT}, timeout=SEARCH_TIMEOUT)
         return list(data.get("chats") or [])
@@ -474,25 +557,34 @@ class RemoteEnd(End):
 class Relay:
     """Move outbox items between the hub and its remotes; the hub's pair registry decides."""
 
-    def __init__(self, *, local: End, remotes: Any, ledger: Callable[..., Awaitable[Any]]) -> None:
+    def __init__(self, *, local: End, remotes: Any, ledger: Callable[..., Awaitable[Any]],
+                 pair_lock: asyncio.Lock | None = None) -> None:
         self.local = local
         self.remotes = remotes  # remote_servers.RemoteServerManager
         self.ledger = ledger    # CrossChatStore.cross_server_call
+        self.pair_lock = pair_lock
         self.remote_ends: dict[str, RemoteEnd] = {}  # remote id -> end, only remotes that advertise mail
         self.pumps: dict[str, asyncio.Task] = {}
         self.supervisor: asyncio.Task | None = None
+        # Remote ids whose health probe answered for the current RemoteServer object; only when every
+        # registered remote is here is `self.ends()` complete enough to sweep removed-server pairs.
+        self._probed_remote_ids: set[str] = set()
+        self._removed_identities: set[str] = set()
+        self._reconcile_lock = asyncio.Lock()
+        self._reconcile_tasks: set[asyncio.Task] = set()
 
     def start(self) -> None:
         self.supervisor = asyncio.create_task(self._supervise(), name="cross-server-mail-relay")
 
     async def stop(self) -> None:
-        tasks = [task for task in (self.supervisor, *self.pumps.values()) if task is not None]
+        tasks = [task for task in (self.supervisor, *self.pumps.values(), *self._reconcile_tasks) if task is not None]
         for task in tasks:
             task.cancel()
         for task in tasks:
             with suppress(asyncio.CancelledError, Exception):
                 await task
         self.pumps.clear()
+        self._reconcile_tasks.clear()
 
     def ends(self) -> dict[str, End]:
         """Every server the relay last found reachable and supporting mail, by identity; never probes."""
@@ -500,16 +592,42 @@ class Relay:
         # stand in for this server (refresh also refuses duplicate identities).
         return {**{end.identity: end for end in self.remote_ends.values()}, self.local.identity: self.local}
 
+    def _all_remotes_probed(self) -> bool:
+        servers = getattr(self.remotes, "servers", None)
+        return isinstance(servers, dict) and set(servers).issubset(self._probed_remote_ids)
+
+    def schedule_reconcile(self, *, server_identity: str | None = None, refresh_first: bool = False) -> None:
+        if self.supervisor is None or self.supervisor.done():
+            return
+
+        async def run() -> None:
+            with suppress(Exception):
+                if refresh_first:
+                    await self.refresh()
+                await self.reconcile_pairs(server_identity=server_identity)
+
+        task = asyncio.create_task(run(), name="cross-server-mail-reconcile")
+        self._reconcile_tasks.add(task)
+        task.add_done_callback(self._reconcile_tasks.discard)
+
     async def refresh(self) -> None:
         """Probe remotes not yet known to support mail; forget removed or re-registered ones."""
         current = dict(self.remotes.servers)
         for remote_id in [key for key, end in self.remote_ends.items() if current.get(key) is not end.server]:
-            self.remote_ends.pop(remote_id)
+            removed_end = self.remote_ends.pop(remote_id)
+            if remote_id not in current:
+                # Only explicit removal (not PATCH replacement under the same remote_id) retires pairs.
+                self._removed_identities.add(removed_end.identity)
+            self._probed_remote_ids.discard(remote_id)
             # Its pump holds the old port and token.
             if (pump := self.pumps.pop(remote_id, None)) is not None:
                 pump.cancel()
+        for remote_id in [key for key in self._probed_remote_ids if key not in current]:
+            self._probed_remote_ids.discard(remote_id)
         unknown = [server for remote_id, server in current.items() if remote_id not in self.remote_ends]
         for server, health in zip(unknown, await asyncio.gather(*(self.remotes.probe_health(server) for server in unknown))):
+            if health is not None and current.get(server.id) is server:
+                self._probed_remote_ids.add(server.id)
             identity = (health or {}).get("server_identity")
             if (server.id in self.remote_ends or not isinstance(identity, str)
                     or not (((health or {}).get("capabilities") or {}).get(CAPABILITY) or {}).get("available")):
@@ -517,16 +635,207 @@ class Relay:
             if identity in self.ends():
                 logger.warning("remote server %s reports another server's identity; cross-server mail skips it", server.name)
                 continue
+            self._removed_identities.discard(identity)
             self.remote_ends[server.id] = RemoteEnd(self.remotes.http, server, identity,
                                                     accepts_attachments=advertises_attachments(health),
                                                     group_chats_supported=advertises_group_chats(health),
                                                     default_cwd=str(health.get("default_cwd") or ""))
+
+    async def _delete_dead_pair(self, pair: dict, ends: dict[str, End], *, removed_servers: set[str]) -> bool:
+        """Uninstall surviving halves of a dead pair and delete its hub row once every surviving end confirmed."""
+        pair_id = str(pair["pair_id"])
+        surviving = [ident for ident in (pair["a_server_identity"], pair["b_server_identity"])
+                     if ident not in removed_servers]
+        if any(ident not in ends for ident in surviving):
+            return False
+
+        async def apply() -> bool:
+            if await self.ledger("get_pair", pair_id) is None:
+                return True
+            for ident in surviving:
+                try:
+                    await ends[ident].uninstall(pair_id)
+                except Exception as exc:
+                    logger.debug("could not uninstall pair %s on %s: %s", pair_id, ident, exc)
+                    return False
+            await self.ledger("delete_pair", pair_id)
+            return True
+
+        if self.pair_lock is not None:
+            async with self.pair_lock:
+                return await apply()
+        return await apply()
+
+    async def _apply_inspected_pair(self, pair: dict, ends: dict[str, End],
+                                    info_a: dict, info_b: dict) -> set[str]:
+        repaired: set[str] = set()
+        if info_a.get("session_state") == "missing" or info_b.get("session_state") == "missing":
+            await self._delete_dead_pair(pair, ends, removed_servers=set())
+            return repaired
+        sides = (
+            (pair["a_server_identity"], pair["a_session_id"], pair["a_route_id"], info_a,
+             pair["b_server_identity"], pair["b_session_id"], info_b),
+            (pair["b_server_identity"], pair["b_session_id"], pair["b_route_id"], info_b,
+             pair["a_server_identity"], pair["a_session_id"], info_a),
+        )
+        for local_id, local_sess, local_route, local_info, peer_id, peer_sess, peer_info in sides:
+            peer_end = ends[peer_id]
+            desired_archived = peer_info.get("session_state") == "archived"
+            has_route = local_info.get("has_route")
+            supports_archived = local_info.get("supports_peer_archived", True)
+            needs_install = has_route is False or (
+                has_route is True
+                and supports_archived
+                and bool(local_info.get("peer_archived")) != desired_archived
+            )
+            if not needs_install:
+                continue
+            # Keep the existing peer_title (e.g. a "New agent" chip label) when refreshing archive state.
+            peer_title = (str(local_info.get("peer_title") or "") if has_route else "") or str(peer_info.get("title") or "Untitled")
+            route_payload = {
+                "route_id": local_route, "pair_id": pair["pair_id"], "session_id": local_sess,
+                "peer_server_identity": peer_id, "peer_server_name": peer_end.name,
+                "peer_session_id": peer_sess, "peer_title": peer_title,
+                "peer_archived": desired_archived,
+            }
+
+            async def sync_half() -> bool:
+                if await self.ledger("get_pair", pair["pair_id"]) is None:
+                    return False
+                try:
+                    await ends[local_id].install(route_payload)
+                except Refused:
+                    return False
+                return True
+
+            try:
+                if self.pair_lock is not None:
+                    async with self.pair_lock:
+                        installed = await sync_half()
+                else:
+                    installed = await sync_half()
+                if installed and has_route is False and local_info.get("session_state") == "active":
+                    repaired.add(local_id)
+            except Exception as exc:
+                logger.debug("could not sync pair %s on %s: %s", pair["pair_id"], local_id, exc)
+        return repaired
+
+    async def _reconcile_pair(self, pair: dict, ends: dict[str, End]) -> set[str]:
+        a_id, b_id = pair["a_server_identity"], pair["b_server_identity"]
+        end_a, end_b = ends.get(a_id), ends.get(b_id)
+        if end_a is None or end_b is None:
+            return set()
+        async with self._reconcile_lock:
+            entry_a = [{"pair_id": pair["pair_id"], "session_id": pair["a_session_id"], "route_id": pair["a_route_id"]}]
+            entry_b = [{"pair_id": pair["pair_id"], "session_id": pair["b_session_id"], "route_id": pair["b_route_id"]}]
+            res_a, res_b = await asyncio.gather(
+                end_a.inspect_pairs(entry_a), end_b.inspect_pairs(entry_b), return_exceptions=True,
+            )
+            if not isinstance(res_a, dict) or not isinstance(res_b, dict):
+                return set()
+            info_a = res_a.get(pair["pair_id"])
+            info_b = res_b.get(pair["pair_id"])
+            if info_a is None or info_b is None:
+                return set()
+            return await self._apply_inspected_pair(pair, ends, info_a, info_b)
+
+    async def reconcile_pairs(self, *, server_identity: str | None = None) -> None:
+        """Align hub pairs and both servers' halves with archived, deleted, and removed-server state."""
+        async with self._reconcile_lock:
+            if self.pair_lock is not None:
+                async with self.pair_lock:
+                    pairs = await self.ledger("list_pairs")
+                    pending_uninstalls = await self.ledger("list_pending_uninstalls")
+            else:
+                pairs = await self.ledger("list_pairs")
+                pending_uninstalls = await self.ledger("list_pending_uninstalls")
+            if not pairs and not pending_uninstalls:
+                self._removed_identities.clear()
+                return
+            ends = self.ends()
+            removed = {ident for ident in self._removed_identities if ident not in ends}
+            if self._all_remotes_probed():
+                for pair in pairs:
+                    for ident in (pair["a_server_identity"], pair["b_server_identity"]):
+                        if ident not in ends:
+                            removed.add(ident)
+                for pending in pending_uninstalls:
+                    if pending["server_identity"] not in ends:
+                        removed.add(pending["server_identity"])
+            # 0. Drain uninstalls deferred when DELETE /api/cross-server/pairs ran while a server was offline.
+            for pending in pending_uninstalls:
+                ident = pending["server_identity"]
+                if server_identity is not None and ident != server_identity:
+                    continue
+                if ident in removed:
+                    await self.ledger("delete_pending_uninstall", pending["pair_id"], ident)
+                    continue
+                end = ends.get(ident)
+                if end is None:
+                    continue
+                try:
+                    await end.uninstall(pending["pair_id"])
+                except Exception as exc:
+                    logger.debug("could not drain pending uninstall %s on %s: %s", pending["pair_id"], ident, exc)
+                    continue
+                await self.ledger("delete_pending_uninstall", pending["pair_id"], ident)
+            if not pairs:
+                if server_identity is None:
+                    self._removed_identities.clear()
+                return
+            filtered = [
+                pair for pair in pairs
+                if server_identity is None or server_identity in (pair["a_server_identity"], pair["b_server_identity"])
+            ]
+            # 1. Retire pairs pointing at removed servers once surviving sides confirm uninstall.
+            still_referenced_removed: set[str] = set()
+            live_pairs: list[dict] = []
+            for pair in filtered:
+                a_id, b_id = pair["a_server_identity"], pair["b_server_identity"]
+                if a_id in removed or b_id in removed:
+                    deleted = await self._delete_dead_pair(pair, ends, removed_servers=removed)
+                    if not deleted:
+                        for ident in (a_id, b_id):
+                            if ident in removed:
+                                still_referenced_removed.add(ident)
+                elif a_id in ends and b_id in ends:
+                    live_pairs.append(pair)
+            if server_identity is None:
+                self._removed_identities.intersection_update(still_referenced_removed)
+            if not live_pairs:
+                return
+            # 2. Inspect paired chats in one batch per involved server.
+            by_server: dict[str, list[dict]] = {}
+            for pair in live_pairs:
+                by_server.setdefault(pair["a_server_identity"], []).append(
+                    {"pair_id": pair["pair_id"], "session_id": pair["a_session_id"], "route_id": pair["a_route_id"]})
+                by_server.setdefault(pair["b_server_identity"], []).append(
+                    {"pair_id": pair["pair_id"], "session_id": pair["b_session_id"], "route_id": pair["b_route_id"]})
+            server_ids = list(by_server)
+            results = await asyncio.gather(
+                *(ends[ident].inspect_pairs(by_server[ident]) for ident in server_ids),
+                return_exceptions=True,
+            )
+            inspected = {
+                ident: res for ident, res in zip(server_ids, results) if isinstance(res, dict)
+            }
+            for pair in live_pairs:
+                map_a = inspected.get(pair["a_server_identity"])
+                map_b = inspected.get(pair["b_server_identity"])
+                if map_a is None or map_b is None:
+                    continue
+                info_a = map_a.get(pair["pair_id"])
+                info_b = map_b.get(pair["pair_id"])
+                if info_a is None or info_b is None:
+                    continue
+                await self._apply_inspected_pair(pair, ends, info_a, info_b)
 
     async def _supervise(self) -> None:
         self.pumps["local"] = asyncio.create_task(self._pump(self.local), name="cross-server-mail:local")
         while True:
             with suppress(Exception):
                 await self.refresh()
+                await self.reconcile_pairs()
             for remote_id, end in self.remote_ends.items():
                 task = self.pumps.get(remote_id)
                 if task is None or task.done():
@@ -539,6 +848,7 @@ class Relay:
     async def _pump(self, end: End) -> None:
         backoff = 1.0
         while True:
+            prev_version = end.state_version
             try:
                 items = await end.outbox(OUTBOX_WAIT_SECONDS, self.local.identity)
                 backoff = 1.0
@@ -549,6 +859,9 @@ class Relay:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60.0)
                 continue
+            if end.state_version >= 0 and end.state_version != prev_version and (prev_version >= 0 or end.state_version > 0):
+                with suppress(Exception):
+                    await self.reconcile_pairs(server_identity=end.identity)
             # A target that failed in this batch is not called again for the rest of it.
             unreachable: set[str] = set()
             for item in items:
@@ -584,39 +897,48 @@ class Relay:
             return
         target_identity = item["target_server_identity"]
         target = self.ends().get(target_identity)
-        try:
-            if target_identity in unreachable:
-                raise ConnectionError("target server did not answer earlier in this batch")
-            if target is None:
-                # A remote that came up after the relay last probed the registry.
-                await self.refresh()
-                target = self.ends().get(target_identity)
-            if target is None:
-                raise ConnectionError("target server is not reachable from the hub")
-            if item["kind"] == "mail":
-                if item.get("attachments") and not target.accepts_attachments:
-                    # The relay probes a remote once; it may have been updated since.
-                    target.accepts_attachments = advertises_attachments(await self.remotes.probe_health(target.server))
-                    if not target.accepts_attachments:
-                        raise Refused("The other chat's server does not accept attachments yet; update it.")
-                # The target stores the message only once every file has arrived.
-                with tempfile.TemporaryDirectory(prefix="agentsdock-mail-") as folder:
-                    for index in range(len(item.get("attachments") or [])):
-                        await target.put_attachment(item, index, await source.attachment(item, index, Path(folder)))
-                await target.deliver(item, source.identity, source.name)
-            elif item["kind"] == "title":
-                await target.set_title(item, source.identity)
-            else:
-                await target.receipt(item)
-        except Refused as exc:
-            await source.record_result(item["id"], "failed", str(exc))
-            return
-        except Exception as exc:
-            unreachable.add(target_identity)
-            if expired:
-                await source.record_result(item["id"], "failed", "The other chat's server was unreachable for 24 hours.")
-            else:
-                await source.record_result(item["id"], "pending", str(exc)[:300],
-                                    retry_after=min(15.0 * 2 ** int(item.get("attempts") or 0), 600.0))
-            return
+        for attempt in (0, 1):
+            try:
+                if target_identity in unreachable:
+                    raise ConnectionError("target server did not answer earlier in this batch")
+                if target is None:
+                    # A remote that came up after the relay last probed the registry.
+                    await self.refresh()
+                    target = self.ends().get(target_identity)
+                if target is None:
+                    raise ConnectionError("target server is not reachable from the hub")
+                if item["kind"] == "mail":
+                    if item.get("attachments") and not target.accepts_attachments:
+                        # The relay probes a remote once; it may have been updated since.
+                        target.accepts_attachments = advertises_attachments(await self.remotes.probe_health(target.server))
+                        if not target.accepts_attachments:
+                            raise Refused("The other chat's server does not accept attachments yet; update it.")
+                    # The target stores the message only once every file has arrived.
+                    with tempfile.TemporaryDirectory(prefix="agentsdock-mail-") as folder:
+                        for index in range(len(item.get("attachments") or [])):
+                            await target.put_attachment(item, index, await source.attachment(item, index, Path(folder)))
+                    await target.deliver(item, source.identity, source.name)
+                elif item["kind"] == "title":
+                    await target.set_title(item, source.identity)
+                else:
+                    await target.receipt(item)
+                break
+            except Refused as exc:
+                repaired: set[str] = set()
+                if attempt == 0 and pair is not None and item["kind"] in ("mail", "title"):
+                    with suppress(Exception):
+                        repaired = await self._reconcile_pair(pair, self.ends())
+                # If target was missing its route half while still active, heal and retry delivery once before failing.
+                if target_identity in repaired:
+                    continue
+                await source.record_result(item["id"], "failed", str(exc))
+                return
+            except Exception as exc:
+                unreachable.add(target_identity)
+                if expired:
+                    await source.record_result(item["id"], "failed", "The other chat's server was unreachable for 24 hours.")
+                else:
+                    await source.record_result(item["id"], "pending", str(exc)[:300],
+                                        retry_after=min(15.0 * 2 ** int(item.get("attempts") or 0), 600.0))
+                return
         await source.record_result(item["id"], "delivered")

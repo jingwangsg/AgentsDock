@@ -19,7 +19,7 @@ test('each browser tab keeps its own web storage, keyed by server profile and ta
   // and let the app's incognito web views delete tab logins.
   assert.match(view, /const webViewProfile = `agentsdock-browser-\$\{encodeURIComponent\(activeProfileId \?\? 'none'\)\}-\$\{surface\.id\}`/)
   // A web view takes a profile only once, so another profile name needs a new web view.
-  assert.match(view, /key=\{webViewProfile\}\s+webViewProfile=\{webViewProfile\}/)
+  assert.match(view, /key=\{`\$\{webViewProfile\}:\$\{webViewInstance\}`\}\s+webViewProfile=\{webViewProfile\}/)
   assert.match(workspace, /react-native-webview@13\.16\.1: patches\/react-native-webview@13\.16\.1\.patch/)
   assert.match(webViewPatch, /\+  webViewProfile\?: string;/)
   assert.match(webViewPatch, /@ReactProp\(name = "webViewProfile"\)/)
@@ -66,4 +66,11 @@ test('browser tabs validate URLs, restrict WebView schemes, handle Android back,
   assert.match(androidModule, /OnActivityEntersForeground/)
   assert.match(androidModule, /proxy\.shutdown\(\)/)
   assert.match(nativeTerminal, /if \(visibleRef\.current && typeof message\.text === 'string'\)/)
+})
+
+test('browser tabs suppress default white reload overlays and recover from render process termination', () => {
+  assert.match(view, /renderLoading=\{renderNoNativeOverlay\}/)
+  assert.match(view, /renderError=\{renderNoNativeOverlay\}/)
+  assert.match(view, /onRenderProcessGone=\{handleRendererGone\}/)
+  assert.match(view, /onContentProcessDidTerminate=\{handleRendererGone\}/)
 })

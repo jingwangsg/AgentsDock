@@ -48,8 +48,9 @@ import is created by a side question.
   mode does not allow it and makes no tool call. The mode's restriction is
   therefore the CLI's, not one this server enforces. Whether a command that
   only reads is run is the agent's decision too: one run declined
-  `sleep 12; wc -c notes.txt`. A side question raises no approval request, and
-  its steps are not reported.
+  `sleep 12; wc -c notes.txt`. A side question raises no approval request; it
+  runs with `--output-format stream-json` and reports thinking, tool calls and
+  interim messages as live steps.
 
   A question's run can execute shell commands, so its environment holds none
   of the chat's own coordinates: no chat id, no helper commands, no terminal
@@ -341,7 +342,7 @@ raises.
 | `composer` | yes | yes | yes | yes |
 | `side_aware` | yes | yes | no | no |
 | Keeps the conversation | yes, the fork | no, replays `history` | no | no |
-| Steps | yes | no | no | yes, from ACP's tool calls |
+| Steps | yes | no | yes, from `stream-json` (thinking, tool calls, interim messages) | yes, from ACP's tool calls |
 | `approvals` | yes | no | no | no |
 | Edit request | the chat's sandbox and approval policy | full-access chats only | the chat's permission mode | chats that edit without asking only (Full access, Accept edits) |
 | Environment of a question's process | without the chat's coordinates | none: `/btw` runs on the chat's connection | without the chat's coordinates | without the chat's coordinates |
@@ -513,3 +514,59 @@ A comment starts a turn in the chat when the client does not send
 OpenCode, Claude cannot take the comment as a side question (print transport,
 or a comment above the side question limit), or, for an edit request, the
 Claude conditions above are not met.
+
+## Attachments, rewind, and attaching side messages to main chat
+
+Synced side chats advertise `side_questions.attachments: true` and
+`side_questions.rewind: true` in `/api/health`.
+
+### Attachments (`file_ids`)
+
+- `POST /api/sessions/{session}/side-chat` accepts an optional `file_ids` list
+  (up to `20` uploaded session file IDs owned by the same chat). Either
+  `question` or `file_ids` must be non-empty.
+- Stored side exchanges persist `file_ids` and expose resolved public `files`
+  metadata on `GET /api/sessions/{session}/side-chat` snapshots.
+- Per-provider delivery:
+  - **Codex:** image attachments are passed natively to the forked thread's
+    `turn/start` input as `{ "type": "localImage", "path": ... }` items, while
+    non-image files are referenced by their session-owned path in the prompt.
+  - **Claude:** plain-text exchanges use native `/btw` (`side_question` control
+    without tools). Exchanges that carry `file_ids` run a one-shot read-only
+    fork of the parent Claude session (`--resume <parent> --fork-session
+    --no-session-persistence --tools Read`) with the chat's isolated runner
+    environment (preserving `CLAUDE_CODE_OAUTH_TOKEN` while keeping
+    `AGENTSDOCK_*`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, and `TMUX`
+    stripped), streaming `Read` tool steps and leaving the parent transcript
+    untouched.
+  - **Cursor and Antigravity (Gemini):** attached files are referenced via
+    their session-owned paths in the prompt on the read-only session copy.
+
+### Rewind (`POST /api/sessions/{session}/side-chat/rewind`)
+
+- Accepts `{ side_chat_id, to_request_id, expected_revision? }` and truncates
+  the side conversation to the exchanges before `to_request_id`.
+- Provider rewind runs before mutating SQLite so a failure leaves stored state
+  unchanged:
+  - **Codex:** each completed turn stores its private `_codex_turn_id`
+    (stripped from public snapshots). Rewinding to a non-empty prefix forks the
+    saved durable side thread at the last surviving turn (`thread/fork` with
+    `lastTurnId`), updates the stored durable side thread pointer, and clears
+    any inherited goal. Rewinding before the first turn resets provider state so
+    the next question forks fresh from the parent thread.
+  - **Claude, Cursor, and Antigravity:** these carriers replay the stored
+    surviving exchanges directly, so truncating the stored exchange list
+    rewinds the side context for subsequent follow-ups.
+
+### Attaching side chat messages to the main chat
+
+- Clients (Desktop and Mobile) support attaching either the full side chat, a
+  single user/assistant message, or a user-selected subset of messages to the
+  parent chat's composer attachment shelf without mutating the side chat.
+- Text selections are formatted chronologically as Markdown
+  (`side-chat-YYYYMMDD-HHMMSS.md` or `side-chat-excerpt-YYYYMMDD-HHMMSS.md`)
+  and uploaded to the session's existing `/api/sessions/{session}/files`
+  endpoint; any existing session files attached to selected user messages are
+  carried directly by file ID (skipping empty Markdown upload when only
+  attachment-only user messages are selected).
+

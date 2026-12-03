@@ -323,6 +323,112 @@ class ActiveTurnOneSideChatTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(server.AntigravitySideChat.provider_id(chat), "")
                 self.assertFalse(server.AntigravitySideChat.stored(chat))
 
+    async def test_claude_attachment_side_question_uses_read_only_fork_and_streams_read_steps(self):
+        captured_cmd = []
+        captured_stdin = []
+        captured_env = {}
+        steps = []
+
+        class FakeStdin:
+            def write(self, data):
+                captured_stdin.append(data.decode())
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        lines = [
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"file_path": "/tmp/shot.png"}},
+            ]}}).encode() + b"\n",
+            json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok", "is_error": False},
+            ]}}).encode() + b"\n",
+            json.dumps({"type": "result", "is_error": False, "result": "It is a red pixel."}).encode() + b"\n",
+        ]
+
+        class FakeStdout:
+            def __init__(self):
+                self._it = iter(lines)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        class FakeProc:
+            returncode = 0
+            stdin = FakeStdin()
+            stdout = FakeStdout()
+
+        async def fake_exec(*args, **kwargs):
+            captured_cmd.extend(args)
+            captured_env.update(kwargs.get("env") or {})
+            return FakeProc()
+
+        async def record_step(step):
+            steps.append(step)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = str(Path(tmp).resolve())
+            claude_chat = {"id": "claude-chat-1", "backend": server.BACKEND_CLAUDE,
+                           "claude_session_id": "claude-parent-1", "cwd": cwd}
+            file_meta = {"id": "file_shot", "session_id": "claude-chat-1", "kind": "upload",
+                         "filename": "shot.png", "path": "/tmp/shot.png", "size": 100, "content_type": "image/png"}
+            fake_env = {
+                "PATH": "/usr/bin",
+                "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test-token",
+                "CLAUDE_CODE_ENTRYPOINT": "parent-cli",
+                "CLAUDECODE": "1",
+                "AGENTSDOCK_SESSION_ID": "claude-chat-1",
+                "TMUX": "/tmp/tmux-1",
+            }
+            with (
+                patch.dict(server.STORE.sessions, {"claude-chat-1": claude_chat}),
+                patch.object(server, "runner_env", return_value=fake_env),
+                patch.object(server, "require_claude_oauth_token", return_value=None),
+                patch.object(server, "claude_supports_no_session_persistence", return_value=True),
+                patch.object(server, "resolve_claude_resume_provider", return_value=("claude-parent-1", None)),
+                patch.object(server, "validate_session_file_ids", return_value=["file_shot"]),
+                patch.object(server, "load_file_meta", return_value=file_meta),
+                patch.object(server.asyncio, "create_subprocess_exec", side_effect=fake_exec),
+            ):
+                native = await server.create_native_side_chat("claude-chat-1")
+                result = await native.ask(
+                    "What color?",
+                    history=[{"question": "Earlier?", "response": "Earlier answer"}],
+                    on_step=record_step,
+                    file_ids=("file_shot",),
+                )
+        self.assertEqual(result["answer"], "It is a red pixel.")
+        self.assertEqual(captured_env.get("CLAUDE_CODE_OAUTH_TOKEN"), "sk-ant-oat-test-token")
+        self.assertNotIn("CLAUDE_CODE_ENTRYPOINT", captured_env)
+        self.assertNotIn("CLAUDECODE", captured_env)
+        self.assertNotIn("AGENTSDOCK_SESSION_ID", captured_env)
+        self.assertNotIn("TMUX", captured_env)
+        self.assertNotIn("--dangerously-skip-permissions", captured_cmd)
+        self.assertIn("--tools", captured_cmd)
+        self.assertIn("Read", captured_cmd)
+        self.assertIn("--allowedTools", captured_cmd)
+        self.assertIn("--permission-mode", captured_cmd)
+        self.assertIn("dontAsk", captured_cmd)
+        self.assertIn("--fork-session", captured_cmd)
+        self.assertIn("--no-session-persistence", captured_cmd)
+        prompt_text = "".join(captured_stdin)
+        self.assertIn("Earlier question in this side chat:", prompt_text)
+        self.assertIn("[Attached files]", prompt_text)
+        self.assertIn("/tmp/shot.png", prompt_text)
+        self.assertEqual([(s["id"], s["status"], s["title"]) for s in steps], [
+            ("tu-1", "running", "Read /tmp/shot.png"),
+            ("tu-1", "completed", "Read /tmp/shot.png"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

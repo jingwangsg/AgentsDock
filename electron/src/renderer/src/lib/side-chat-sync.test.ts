@@ -13,16 +13,17 @@ function chat(revision = 0, exchange?: Partial<SyncedSideChat['exchanges'][numbe
 }
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done }); return { promise, resolve } }
 function fixture() {
-  const api = { read: vi.fn().mockResolvedValue(chat()), submit: vi.fn(), stop: vi.fn(), clear: vi.fn(), ask: vi.fn(), cancel: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined) }
+  const api = { read: vi.fn().mockResolvedValue(chat()), submit: vi.fn(), stop: vi.fn(), clear: vi.fn(), rewind: vi.fn(), ask: vi.fn(), cancel: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined) }
+  const upload = vi.fn()
   const listeners = new Map<string, Set<(event: any) => void>>()
-  Object.defineProperty(window, 'agentsDock', { configurable: true, value: { sideQuestions: api, events: {
+  Object.defineProperty(window, 'agentsDock', { configurable: true, value: { sideQuestions: api, files: { upload }, events: {
     on: (name: string, listener: (event: any) => void) => {
       const set = listeners.get(name) ?? new Set(); set.add(listener); listeners.set(name, set)
       return () => set.delete(listener)
     }
   } } })
   const emit = <K extends keyof AppEventMap>(name: K, event: AppEventMap[K]) => { for (const listener of listeners.get(name) ?? []) listener(event) }
-  return { api, emit, controller: new SideChatController() }
+  return { api, upload, emit, controller: new SideChatController() }
 }
 beforeEach(() => useAppStore.setState({ activeProfileId: 'a', profileGeneration: 7, switchingProfileId: null, connected: true,
   syncBySession: {}, syncSessionId: null, syncStatus: 'idle',
@@ -347,5 +348,89 @@ describe('server-owned side chat', () => {
     await controller.send(scope, session)
     expect(api.submit).toHaveBeenCalledOnce()
     expect(controller.snapshot(scope, session.id).exchanges).toMatchObject([{ state: 'pending' }])
+  })
+
+  it('edits an earlier turn by rewinding before submitting and restores drafts on cancel', async () => {
+    useAppStore.setState({ health: { ok: true, capabilities: { side_questions: {
+      available: true, version: 2, native_context: true, sync: true, rewind: true, attachments: true, backends: ['codex'], max_question_chars: 8000
+    } } } })
+    const { api, controller } = fixture()
+    const file = { id: 'f-1', filename: 'diagram.png', content_type: 'image/png', size: 120, created_at: 'now' }
+    const twoTurns: SyncedSideChat = {
+      session_id: session.id,
+      side_chat_id: 'side-a',
+      revision: 4,
+      last_request_id: 'req-2',
+      exchanges: [
+        { request_id: 'req-1', question: 'First?', file_ids: ['f-1'], files: [file], status: 'completed', answer: 'A1', created_at: 'now', updated_at: 'now' },
+        { request_id: 'req-2', question: 'Second?', status: 'completed', answer: 'A2', created_at: 'now', updated_at: 'now' }
+      ]
+    }
+    api.read.mockResolvedValue(twoTurns)
+    await controller.refresh(scope, session.id)
+    controller.setDraft(scope, session.id, 'Unsent draft')
+
+    controller.beginEditing(scope, session.id, controller.snapshot(scope, session.id).exchanges[0])
+    expect(controller.snapshot(scope, session.id)).toMatchObject({
+      draft: 'First?',
+      uploads: [file],
+      editing: { requestId: 'req-1', previousDraft: 'Unsent draft' }
+    })
+
+    controller.cancelEditing(scope, session.id)
+    expect(controller.snapshot(scope, session.id)).toMatchObject({ draft: 'Unsent draft', uploads: [], editing: null })
+
+    controller.beginEditing(scope, session.id, controller.snapshot(scope, session.id).exchanges[1])
+    controller.setDraft(scope, session.id, 'Revised second?')
+    const rewound: SyncedSideChat = {
+      session_id: session.id,
+      side_chat_id: 'side-a',
+      revision: 5,
+      last_request_id: 'req-1',
+      exchanges: [twoTurns.exchanges[0]]
+    }
+    api.rewind.mockResolvedValue(rewound)
+    api.submit.mockImplementation(async (_scope, _id, payload) => ({
+      ...rewound,
+      revision: 6,
+      last_request_id: 'req-1',
+      exchanges: [...rewound.exchanges, { request_id: payload.request_id, question: payload.question, status: 'running', created_at: 'now', updated_at: 'now' }]
+    }))
+
+    await controller.send(scope, session)
+    expect(api.rewind).toHaveBeenCalledExactlyOnceWith(scope, session.id, { side_chat_id: 'side-a', to_request_id: 'req-2', expected_revision: 4 })
+    expect(api.submit).toHaveBeenCalledOnce()
+    expect(api.submit.mock.calls[0][2]).toMatchObject({ side_chat_id: 'side-a', after_request_id: 'req-1', question: 'Revised second?' })
+    expect(controller.snapshot(scope, session.id).editing).toBeNull()
+  })
+
+  it('uploads attachments, supports attachment-only sends, and restores uploads on failure', async () => {
+    useAppStore.setState({ health: { ok: true, capabilities: { side_questions: {
+      available: true, version: 2, native_context: true, sync: true, rewind: true, attachments: true, backends: ['codex'], max_question_chars: 8000
+    } } } })
+    const { api, upload, controller } = fixture()
+    const file = { id: 'f-9', filename: 'shot.png', content_type: 'image/png', size: 256, created_at: 'now' }
+    await controller.refresh(scope, session.id)
+    upload.mockResolvedValueOnce([file])
+    await controller.attachFiles(scope, session.id, [{ path: '/tmp/shot.png', name: 'shot.png' }])
+    expect(upload).toHaveBeenCalledExactlyOnceWith(session.id, ['/tmp/shot.png'])
+    expect(controller.snapshot(scope, session.id).uploads).toEqual([file])
+
+    api.submit.mockRejectedValueOnce(new Error('Connection failed'))
+    await controller.send(scope, session)
+    expect(api.submit.mock.calls[0][2]).toMatchObject({ question: '', file_ids: ['f-9'] })
+    expect(controller.snapshot(scope, session.id).uploads).toEqual([file])
+    expect(controller.snapshot(scope, session.id).error).toBe('Connection failed')
+
+    api.submit.mockImplementationOnce(async (_scope, _id, payload) => ({
+      session_id: session.id,
+      side_chat_id: 'side-a',
+      revision: 1,
+      last_request_id: null,
+      exchanges: [{ request_id: payload.request_id, question: '', file_ids: ['f-9'], files: [file], status: 'running', created_at: 'now', updated_at: 'now' }]
+    }))
+    await controller.send(scope, session)
+    expect(controller.snapshot(scope, session.id).uploads).toEqual([])
+    expect(controller.snapshot(scope, session.id).exchanges[0].files).toEqual([file])
   })
 })
