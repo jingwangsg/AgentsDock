@@ -1,5 +1,13 @@
 # Public development log
 
+## 2026-12-04 — Local Desktop 172 `.pkg` & Android 112 sideload `.apk`
+
+- Built local install packages from consolidated `main` (including Side chat parity & attach-to-main-chat, Android Browser tab white-screen/reload recovery, remote `bulk` SSH tunnel failover, Cursor side-chat live steps, cross-server mail lifecycle sync, hub-auth Cursor/Codex startup wait & stale 503 recovery, Linux `pidfd_open` fallback, and active Cursor semantic paging fixes):
+  - **Desktop (`electron/`):** synced icon/build and packaged `AgentsDock-0.2.0-172-mac-arm64.pkg` (`CFBundleVersion=172`, verified with `pkgutil --expand-full` and `codesign --verify --deep --strict`, ad-hoc signed, not notarized).
+  - **Android (`mobile-react/`):** verified `agentsdock-browser-loopback` source parity with `node_modules`, verified Android contract tests (`android-platform-contract` and `android-updater-contract`, `11/11` passed for `versionCode=112`), and packaged `AgentsDock-0.1.1-112-sideload.apk` (`aapt2 dump badging` confirmed `versionCode='112' versionName='0.1.1'`, `apksigner verify` confirmed valid APK Signature Scheme v2).
+- **Untested boundaries:** Interactive installation/launch of the packaged macOS `.pkg` (build 172) and Android `.apk` (build 112) on target devices.
+- Availability: local Desktop `.pkg` (build 172) and local Android sideload `.apk` (build 112) built and attached to chat (not a public GitHub Release).
+
 ## 2026-12-04 — Android Browser tab white screen & reload recovery
 
 - **Mobile (`mobile-react/src/components/BrowserView.tsx`, `mobile-react/tests/browser-tab-contract.test.mjs`, `mobile-react/tests/browser-tab-localhost-notice.test.tsx`, `mobile-react/tests/component-mocks/{browser-tab.ts,react-native.ts}`):**
