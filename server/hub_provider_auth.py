@@ -106,8 +106,15 @@ def request(install, backend, previous="", refresh=False, *, timeout=18):
         port = result.get("port")
         if type(port) is not int or not 1 <= port <= 65535:
             raise HubLoginError(FAILURE)
-        return {"accessToken": result["accessToken"], "port": port,
-                "supportsAntigravity": result.get("supportsAntigravity") is True}
+        grant = {
+            "accessToken": result["accessToken"],
+            "port": port,
+            "supportsAntigravity": result.get("supportsAntigravity") is True,
+        }
+        direct_key = result.get("directKey")
+        if isinstance(direct_key, str) and direct_key:
+            grant["directKey"] = direct_key
+        return grant
     if backend == "codex":
         if not isinstance(result.get("chatgptAccountId"), str) or not result["chatgptAccountId"]:
             raise HubLoginError(FAILURE)

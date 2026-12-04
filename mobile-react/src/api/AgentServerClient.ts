@@ -69,6 +69,8 @@ import type {
   ProviderRuntimeChanged,
   QueuedRunNowResponse,
   QueuedTurn,
+  DelegatedHubStatus,
+  DelegatedHubSyncAuthResult,
   RemoteServer,
   ServerRunningChats,
   RemoteServerDeployJob,
@@ -147,6 +149,10 @@ const STREAM_CONNECT_TIMEOUT_MS = 10_000
 const STREAM_RETRY_INITIAL_MS = 500
 const STREAM_RETRY_MAX_MS = 30_000
 const STREAM_STABLE_CONNECTION_MS = 10_000
+// Cap how long low-priority background reads yield while the active chat's
+// timeline page is in flight so a stalled sync can never starve them.
+const SYNC_PRIORITY_MAX_WAIT_MS = 4_500
+const DEFERRED_DURING_SYNC_PATH_RE = /^(?:\/api\/jobs|\/api\/admin\/remote-servers|\/api\/surfaces|\/api\/group-chats|\/api\/folders\/order|\/api\/sessions\/[^/?#]+\/(?:files|agent-handoff-routes|cursor\/runtime|claude\/runtime|codex\/runtime|background-activity))(?:\?.*)?$/
 // A size-based upload deadline assumed 1 MiB/s; measured through a slow relay, 27 KiB/s, so
 // an 84 MB file needed about an hour and was cut off at five minutes. Like the desktop, an
 // upload is given up only when it stalls: no byte taken for UPLOAD_STALL_TIMEOUT_MS, no
@@ -261,6 +267,9 @@ export class AgentServerClient {
   private configuration: ClientConfiguration
   private scopeController = new AbortController()
   private readonly transportStops = new Set<() => void>()
+  private readonly streamNudges = new Set<() => void>()
+  private syncPriorityCount = 0
+  private readonly syncPriorityWaiters = new Set<() => void>()
   private readonly validationRequired: boolean
   private readonly onAuthorizationFailure?: (error: ServerError | WebSocketConnectionError) => void
   private readonly onServerError?: (error: ServerError) => void
@@ -329,6 +338,29 @@ export class AgentServerClient {
     this.disposed = true
     this.validationRevisionValue += 1
     this.stopCurrentScope()
+  }
+
+  /**
+   * Hold priority for the active chat's timeline sync so non-critical background reads
+   * (runtime catalog, jobs, surfaces, per-chat enhancers, warming) yield OkHttp's
+   * 5-connection-per-host pool until the active timeline arrives.
+   */
+  enterSyncPriority(): () => void {
+    this.syncPriorityCount += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.syncPriorityCount = Math.max(0, this.syncPriorityCount - 1)
+      if (this.syncPriorityCount === 0) this.flushSyncPriorityWaiters()
+    }
+  }
+
+  /** Immediately wake streams sleeping in exponential retry backoff after HTTP proved the server reachable. */
+  nudgeStreams(): void {
+    for (const nudge of [...this.streamNudges]) {
+      try { nudge() } catch { /* continue nudging remaining streams */ }
+    }
   }
 
   url(path: string): string {
@@ -412,8 +444,25 @@ export class AgentServerClient {
   // reaches by SSH. Never returns a remote's own token; the client keeps
   // using the hub's own token for the `/api/remote/{id}` profile it saves.
   /** `running_job_id`: the deploy or update-all job the hub runs now; a hub from before the field sends none. */
-  remoteServers(): Promise<{ servers: RemoteServer[]; running_job_id?: string | null }> {
+  remoteServers(): Promise<{ servers: RemoteServer[]; running_job_id?: string | null; delegated_hub?: DelegatedHubStatus }> {
     return this.request('/api/admin/remote-servers', {}, 30_000, false, 'native-control')
+  }
+  delegatedHub(): Promise<{ delegated_hub: DelegatedHubStatus }> {
+    return this.request('/api/admin/remote-servers/delegated-hub', {}, 30_000, false, 'native-control')
+  }
+  setDelegatedHub(input: { remote_id: string; sync_auth?: boolean; reverse_port?: number; proxy_remotes?: boolean; register_self?: boolean }): Promise<{ delegated_hub: DelegatedHubStatus; auth_sync?: DelegatedHubSyncAuthResult | null }> {
+    return this.request('/api/admin/remote-servers/delegated-hub', {
+      method: 'PUT', body: JSON.stringify(input),
+    }, 30_000, false, 'native-control')
+  }
+  clearDelegatedHub(): Promise<{ delegated_hub: DelegatedHubStatus }> {
+    return this.request('/api/admin/remote-servers/delegated-hub', { method: 'DELETE' }, 30_000, false, 'native-control')
+  }
+  syncDelegatedHubAuth(remoteId?: string): Promise<DelegatedHubSyncAuthResult> {
+    return this.request('/api/admin/remote-servers/delegated-hub/sync-auth', {
+      method: 'POST',
+      body: JSON.stringify(remoteId ? { remote_id: remoteId, promote_standalone_hub: true } : { promote_standalone_hub: true }),
+    }, 30_000, false, 'native-control')
   }
   startRemoteDeploy(input: { ssh_host: string; install_dir?: string; name?: string; password?: string }): Promise<{ job_id: string }> {
     return this.request('/api/admin/remote-servers/deploy', {
@@ -1344,7 +1393,17 @@ export class AgentServerClient {
       if (stableConnectionTimer) clearTimeout(stableConnectionTimer)
       stableConnectionTimer = null
     }
-    const unregister = () => { this.transportStops.delete(stop) }
+    const unregister = () => {
+      this.transportStops.delete(stop)
+      this.streamNudges.delete(nudge)
+    }
+    const nudge = () => {
+      if (stopped || !retry) return
+      clearTimeout(retry)
+      retry = null
+      retryDelay = STREAM_RETRY_INITIAL_MS
+      connect()
+    }
     const scheduleRetry = () => {
       if (stopped || retry) return
       const delay = retryDelay
@@ -1462,6 +1521,7 @@ export class AgentServerClient {
       activeSocket?.close()
     }
     this.transportStops.add(stop)
+    this.streamNudges.add(nudge)
     connect()
     return stop
   }
@@ -1501,7 +1561,17 @@ export class AgentServerClient {
       if (stableConnectionTimer) clearTimeout(stableConnectionTimer)
       stableConnectionTimer = null
     }
-    const unregister = () => { this.transportStops.delete(stop) }
+    const unregister = () => {
+      this.transportStops.delete(stop)
+      this.streamNudges.delete(nudge)
+    }
+    const nudge = () => {
+      if (stopped || !retry) return
+      clearTimeout(retry)
+      retry = null
+      retryDelay = STREAM_RETRY_INITIAL_MS
+      connect()
+    }
     const scheduleRetry = () => {
       if (stopped || retry) return
       const delay = retryDelay
@@ -1584,6 +1654,7 @@ export class AgentServerClient {
       activeSocket?.close()
     }
     this.transportStops.add(stop)
+    this.streamNudges.add(nudge)
     connect()
     return stop
   }
@@ -1612,7 +1683,17 @@ export class AgentServerClient {
       connectTimeout = null
       stableConnectionTimer = null
     }
-    const unregister = () => { this.transportStops.delete(stop) }
+    const unregister = () => {
+      this.transportStops.delete(stop)
+      this.streamNudges.delete(nudge)
+    }
+    const nudge = () => {
+      if (stopped || !retry) return
+      clearTimeout(retry)
+      retry = null
+      retryDelay = STREAM_RETRY_INITIAL_MS
+      connect()
+    }
     const scheduleRetry = () => {
       if (stopped || retry) return
       const delay = retryDelay
@@ -1686,6 +1767,7 @@ export class AgentServerClient {
       activeSocket?.close()
     }
     this.transportStops.add(stop)
+    this.streamNudges.add(nudge)
     connect()
     return stop
   }
@@ -1704,6 +1786,10 @@ export class AgentServerClient {
    */
   private async getRevalidated<T>(path: string, parse: (body: any) => T = body => body): Promise<T> {
     const scope = this.captureScope()
+    if (isDeferredDuringSync(path, {})) {
+      await this.waitForSyncPriority(scope.signal)
+      this.assertScopeActive(scope)
+    }
     // Keyed by path: a client has one base URL.
     const held = this.revalidated.get(path)
     const headers = new Headers(authHeaders(scope.configuration.token))
@@ -1790,6 +1876,10 @@ export class AgentServerClient {
     address: 'server' | 'hub' = 'server',
   ): Promise<T> {
     const scope = this.captureScope(allowUnvalidated)
+    if (isDeferredDuringSync(path, init)) {
+      await this.waitForSyncPriority(scope.signal, init.signal)
+      this.assertScopeActive(scope)
+    }
     // A hub-proxied profile (`{hub}/api/remote/{id}`) carries the hub's own token,
     // so it reaches the hub directly; any other server is its own hub.
     const baseURL = address === 'hub'
@@ -1917,13 +2007,50 @@ export class AgentServerClient {
     throw error
   }
 
+  private flushSyncPriorityWaiters(): void {
+    if (!this.syncPriorityWaiters.size) return
+    const waiters = [...this.syncPriorityWaiters]
+    this.syncPriorityWaiters.clear()
+    for (const wake of waiters) wake()
+  }
+
+  private waitForSyncPriority(scopeSignal: AbortSignal, requestSignal?: AbortSignal | null): Promise<void> {
+    if (this.syncPriorityCount === 0 || scopeSignal.aborted || requestSignal?.aborted) return Promise.resolve()
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer)
+        this.syncPriorityWaiters.delete(done)
+        scopeSignal.removeEventListener('abort', done)
+        requestSignal?.removeEventListener('abort', done)
+        resolve()
+      }
+      const timer = setTimeout(done, SYNC_PRIORITY_MAX_WAIT_MS)
+      ;(timer as { unref?: () => void }).unref?.()
+      this.syncPriorityWaiters.add(done)
+      scopeSignal.addEventListener('abort', done, { once: true })
+      requestSignal?.addEventListener('abort', done, { once: true })
+    })
+  }
+
   private stopCurrentScope(reason?: unknown): void {
+    this.syncPriorityCount = 0
+    this.flushSyncPriorityWaiters()
     try { this.scopeController.abort(reason) } catch { this.scopeController.abort() }
     for (const stop of [...this.transportStops]) {
       try { stop() } catch { /* continue closing the remaining transports */ }
     }
     this.transportStops.clear()
+    this.streamNudges.clear()
   }
+}
+
+function isDeferredDuringSync(path: string, init: RequestInit): boolean {
+  const method = (init.method ?? 'GET').toUpperCase()
+  if (method !== 'GET') return false
+  if (path === '/api/runtime/catalog') return true
+  if (DEFERRED_DURING_SYNC_PATH_RE.test(path)) return true
+  if (path.startsWith('/api/sessions/') && /[?&]prefetch=true(?:&|$)/.test(path)) return true
+  return false
 }
 
 function createConfiguration(baseURL: string, token: string): ClientConfiguration {

@@ -91,6 +91,7 @@ import agentsdock_canvas
 import remote_servers
 import claude_model_catalog
 import codex_auth
+import hub_antigravity_skills
 import hub_provider_auth
 import gemini_agent_client
 import gemini_gateway
@@ -39160,7 +39161,13 @@ def semantic_timeline_ordinary_candidates(
         event
         for event in remaining
         if preserve_completed_commentary
-        and semantic_timeline_event_is_completed_commentary(event)
+        and (
+            semantic_timeline_event_is_completed_commentary(event)
+            or (
+                str(event.get("type") or "") == "assistant_text"
+                and bool(str(event.get("text") or "").strip())
+            )
+        )
         and semantic_timeline_event_identity(event) not in superseded_cursor_retry_ids
     ]
     essential = [*detail_essential, *commentary_essential]
@@ -39704,7 +39711,7 @@ def collect_semantic_timeline_events(
                 delivery_essential,
                 delivery_optional,
             ) = semantic_timeline_ordinary_candidates(
-                delivery_events,
+                list(merge_streamed_text(delivery_events)),
                 preserve_completed_commentary=True,
             )
             bundles.append((
@@ -39719,7 +39726,7 @@ def collect_semantic_timeline_events(
             ))
         else:
             bundles.append(semantic_timeline_ordinary_candidates(
-                events_by_key.get(key, []),
+                list(merge_streamed_text(events_by_key.get(key, []))),
                 preserve_completed_commentary=(
                     key in native_steer_retired_keys
                     or key in stopped_turn_keys
@@ -56041,6 +56048,9 @@ def merge_streamed_text(events: Iterable[dict[str, Any]]) -> Iterator[dict[str, 
         if (merged is not None and event.get("type") == "assistant_text" and event.get("delta") is True
                 and (event.get("run_id"), event.get("item_id")) == (merged.get("run_id"), merged.get("item_id"))):
             merged["text"] += str(event.get("text") or "")
+            event_seq = int(event.get("seq") or 0)
+            if event_seq > int(merged.get("merged_through_seq") or merged.get("seq") or 0):
+                merged["merged_through_seq"] = event_seq
             continue
         if merged is not None:
             yield merged
@@ -63952,6 +63962,70 @@ def cursor_catalog_command(cmd: list[str]) -> str:
     return result.stdout
 
 
+GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS = 4
+GEMINI_HUB_DIRECT_KEY_CACHE_LOCK = threading.Lock()
+# In-memory fallback for HUB_PROVIDER_INSTALL Gemini Inference Hub keys when the hub SSH auth relay
+# is unreachable. Never persisted to disk; cleared immediately if a reachable hub denies the grant
+# or omits directKey.
+GEMINI_HUB_DIRECT_KEY_CACHE: dict[str, str] = {}
+
+
+def resolve_hub_gemini_route(*, require_antigravity: bool = False) -> dict[str, Any]:
+    cache_key = str(Path(HUB_PROVIDER_INSTALL).resolve()) if HUB_PROVIDER_INSTALL else None
+    cached_key = ""
+    if cache_key is not None:
+        with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
+            cached_key = GEMINI_HUB_DIRECT_KEY_CACHE.get(cache_key, "")
+    can_use_cached = bool(cached_key) and not gemini_gateway.direct_in_cooldown()
+    timeout = GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS if can_use_cached else 18
+    try:
+        grant = hub_provider_auth.request(HUB_PROVIDER_INSTALL, BACKEND_GEMINI, timeout=timeout)
+    except hub_provider_auth.HubTransportError:
+        if not can_use_cached:
+            raise
+        logger.info("Using cached in-memory Gemini direct key while hub auth relay is unavailable")
+        return {"direct_key": cached_key, "relay": None, "relay_port": None, "relay_token": ""}
+    except hub_provider_auth.HubLoginError:
+        # Reachable hub explicitly denied the grant: drop any cached direct key.
+        if cache_key is not None:
+            with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
+                GEMINI_HUB_DIRECT_KEY_CACHE.pop(cache_key, None)
+        raise
+    if require_antigravity and grant.get("supportsAntigravity") is not True:
+        if cache_key is not None:
+            with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
+                GEMINI_HUB_DIRECT_KEY_CACHE.pop(cache_key, None)
+        raise gemini_agent_client.GeminiConfigurationError(
+            "Update the hub: its Gemini gateway predates the Antigravity CLI.")
+    direct_key = grant.get("directKey") or ""
+    if direct_key and not gemini_gateway.CREDENTIAL_RE.fullmatch(direct_key):
+        direct_key = ""
+    if cache_key is not None:
+        with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
+            if direct_key:
+                GEMINI_HUB_DIRECT_KEY_CACHE[cache_key] = direct_key
+            else:
+                GEMINI_HUB_DIRECT_KEY_CACHE.pop(cache_key, None)
+    return {
+        "direct_key": direct_key,
+        "relay": (f"http://127.0.0.1:{grant['port']}", grant["accessToken"]),
+        "relay_port": grant["port"],
+        "relay_token": grant["accessToken"],
+    }
+
+
+async def open_gemini_turn_access(resources: ExitStack) -> dict[str, Any]:
+    if not HUB_PROVIDER_INSTALL:
+        return resources.enter_context(gemini_gateway.open_gateway(CONFIG_ENV_FILE.parent))
+    route = await asyncio.to_thread(resolve_hub_gemini_route)
+    if route["direct_key"]:
+        return resources.enter_context(gemini_gateway.open_gateway(
+            direct_key=route["direct_key"],
+            relay=route["relay"],
+        ))
+    return {"accessToken": route["relay_token"], "port": route["relay_port"], "supportsAntigravity": True}
+
+
 def cursor_api_key_configured() -> bool:
     """Return whether the Cursor subprocess environment contains an API key."""
 
@@ -64067,16 +64141,16 @@ def probe_runtime(backend: str) -> dict[str, Any]:
                 # Not the Hub's answer (below): the CLI listed nothing it offers.
                 raise RuntimeError("The Antigravity CLI listed no models")
             if HUB_PROVIDER_INSTALL:
-                access = hub_provider_auth.request(HUB_PROVIDER_INSTALL, "gemini")
-                if access.get("supportsAntigravity") is not True:
-                    raise gemini_agent_client.GeminiConfigurationError(
-                        "Update the hub: its Gemini gateway predates the Antigravity CLI.")
-                base, key = f"http://127.0.0.1:{access['port']}", access["accessToken"]
+                route = resolve_hub_gemini_route(require_antigravity=True)
+                offered = set(gemini_gateway.models_with_fallback(
+                    direct_key=route["direct_key"],
+                    relay=route["relay"],
+                ))
             else:
-                base, key = gemini_gateway.HUB, gemini_gateway.credential(CONFIG_ENV_FILE.parent)
-            if not key:
-                raise gemini_gateway.GatewayError(401)
-            offered = set(gemini_gateway.models(base, key))
+                key = gemini_gateway.credential(CONFIG_ENV_FILE.parent)
+                if not key:
+                    raise gemini_gateway.GatewayError(401)
+                offered = set(gemini_gateway.models(gemini_gateway.HUB, key))
             # The models the Hub serves, under the name the CLI requests (gemini-3.1-pro requests the -preview model).
             available = {family: listed for family, listed in families.items()
                          if {f"gcp/google/{family}", f"gcp/google/{family}-preview"} & offered}
@@ -65523,9 +65597,11 @@ def discover_runtime_backend_catalog(backend: str, *, force_runtime_probe: bool 
     if backend == BACKEND_GEMINI:
         families = diagnostic.get("_gemini_families", {})
         default = gemini_default_family(families)
+        default_effort = gemini_default_effort(families, default)
         catalog = {"models": unique_runtime_options([runtime_option(family, name) for family, (name, _) in families.items()],
                                                     f"Server default ({families[default][0]})" if default else None),
-                   "default_model": default, "efforts": [], "model_source": "NVIDIA Inference Hub",
+                   "default_model": default, "default_effort": default_effort,
+                   "efforts": [], "model_source": "NVIDIA Inference Hub",
                    # Lowest level first, as the other backends list theirs.
                    "model_efforts": {family: [runtime_option(level, label) for level, label in sorted(
                        levels, key=lambda pair: CODEX_EFFORT_ORDER.index(pair[0]) if pair[0] in CODEX_EFFORT_ORDER else len(CODEX_EFFORT_ORDER))]
@@ -76427,14 +76503,35 @@ async def copy_gemini_conversation(source_id: str) -> str:
 
 
 def gemini_default_family(families: dict[str, Any]) -> str | None:
-    """The model of a Gemini chat without its own: Gemini 4 Argon, or else the first the Hub serves."""
-    return gemini_agent_client.DEFAULT_MODEL if gemini_agent_client.DEFAULT_MODEL in families else next(iter(families), None)
+    """The model of a Gemini chat without its own: Gemini 4 Neon, Argon fallback, or else the first the Hub serves."""
+    for candidate in (gemini_agent_client.DEFAULT_MODEL, "gemini-4-argon"):
+        if candidate in families:
+            return candidate
+    return next(iter(families), None)
+
+
+def gemini_default_effort(families: dict[str, Any], model: str | None) -> str | None:
+    """The reasoning level of a Gemini chat without its own: XHigh when the resolved model offers it."""
+    if not model or model not in families:
+        return None
+    _name, levels = families[model]
+    return gemini_agent_client.DEFAULT_EFFORT if any(level == gemini_agent_client.DEFAULT_EFFORT for level, _label in levels) else None
 
 
 def gemini_canvas_directories(session_id: str) -> list[str]:
     """The chat's Canvas directory, which the CLI's workspace includes for its native file tools."""
     canvas_dir = agentsdock_canvas.session_dir(STATE_DIR, session_id).resolve()
     return [str(canvas_dir)] if canvas_dir.is_dir() else []
+
+
+def gemini_additional_directories(session_id: str) -> list[str]:
+    """Directories passed via ACP additionalDirectories: the chat's Canvas plus all Hub Antigravity skills."""
+    skill_dirs = hub_antigravity_skills.runtime_skill_directories(
+        Path.home(),
+        STATE_DIR,
+        is_remote=bool(HUB_PROVIDER_INSTALL),
+    )
+    return [*gemini_canvas_directories(session_id), *skill_dirs]
 
 
 async def gemini_reasoning_event(
@@ -76537,10 +76634,7 @@ async def run_gemini(
             await STORE.save()
         # As for Cursor: a new conversation gets the memory seed, and a resumed one until a turn with it completed.
         memory = sess.get("memory_seed") if not sess.get("memory_seed_used") or not resume else None
-        if HUB_PROVIDER_INSTALL:
-            access = await asyncio.to_thread(hub_provider_auth.request, HUB_PROVIDER_INSTALL, BACKEND_GEMINI)
-        else:
-            access = resources.enter_context(gemini_gateway.open_gateway(CONFIG_ENV_FILE.parent))
+        access = await open_gemini_turn_access(resources)
         async with CROSS_CHAT_CAPABILITY_LOCK:
             granted = any(c.get("source_session_id") == session_id and c.get("source_run_id") == run_id
                           for c in CROSS_CHAT_CAPABILITIES.values())
@@ -76617,10 +76711,11 @@ async def run_gemini(
         watcher = asyncio.create_task(watch_manifest_artifacts(session_id, run_id, manifest, seen_artifacts))
         connection = gemini_agent_client.AcpConnection(proc, on_update=on_update, on_request=gemini_agent_client.decline)
         await asyncio.wait_for(connection.start(), 60)
+        additional_dirs = await asyncio.to_thread(gemini_additional_directories, session_id)
         native_id = await asyncio.wait_for(connection.open(
             resume, cwd=cwd, model=gemini_agent_client.model_family(sess.get("model") or sess["_gemini_default_model"]),
-            effort=sess.get("effort"), permission=permission, mcp_servers=mcp_servers,
-            directories=gemini_canvas_directories(session_id)), 60)
+            effort=sess.get("effort") or sess.get("_gemini_default_effort"), permission=permission, mcp_servers=mcp_servers,
+            directories=additional_dirs), 60)
         await mark_provider_turn_ready(session_id, run_id, native_id)
         ready.set()
         if resume and sess.get("gemini_goal_cancel_pending") and not standalone_provider_context:
@@ -81940,7 +82035,9 @@ async def _start_turn_locked(
             if not families or (model and model not in families):
                 raise HTTPException(409, "The selected Gemini model is not available from NVIDIA Inference Hub.")
             default = gemini_default_family(families)
-            _name, levels = families[model or default]
+            effective_model = model or default
+            _name, levels = families[effective_model]
+            default_effort = gemini_default_effort(families, effective_model)
             if sess.get("effort") and sess["effort"] not in [level for level, _label in levels]:
                 raise HTTPException(409, "This Gemini model does not offer the selected reasoning level. Select Server default.")
         if provider_context_mode == "chat":
@@ -81950,6 +82047,7 @@ async def _start_turn_locked(
                 **sess,
                 "_gemini_executable": runtime_status["_executable"],
                 "_gemini_default_model": default,
+                "_gemini_default_effort": default_effort,
                 "_gemini_isolated_app_data": bool(runtime_status.get("_gemini_isolated_app_data")),
             }
         if backend in (BACKEND_CURSOR, BACKEND_OPENCODE):
@@ -83547,21 +83645,49 @@ def macos_launchd_owns_current_process(label: str | None = None) -> bool | None:
     return launchd_pids == [str(os.getpid())]
 
 
-# The launchd label proven to own this process (restart_hub_process). The pid does not change, so the proof stands.
+# The launchd label or systemd user unit proven to own this process (restart_hub_process). The pid does not change, so the proof stands.
 HUB_LAUNCHD_LABEL: str | None = None
+HUB_SYSTEMD_UNIT: str | None = None
+
+
+def linux_systemd_user_unit_for_current_process() -> str | None:
+    """Return the systemd-user .service unit owning this process on Linux, if any."""
+    if not sys.platform.startswith("linux"):
+        return None
+    if agents_server_systemd_cgroup() is not None:
+        return AGENTS_SERVER_SYSTEMD_UNIT
+    # Support custom systemd user unit names (e.g. a dedicated always-on VM hub unit).
+    for path in process_cgroup_paths(os.getpid()):
+        parts = [part for part in path.strip("/").split("/") if part]
+        if any(part.startswith("user@") and part.endswith(".service") for part in parts):
+            for part in reversed(parts):
+                if part.endswith(".service") and not part.startswith("user@"):
+                    return part
+    return None
 
 
 async def restart_hub_process(*, kick: bool = True) -> str | None:
-    """Ask launchd to restart this process now (Update & redeploy all's restart, and the hub's own Restart); returns why it cannot.
+    """Ask launchd (macOS) or systemd --user (Linux) to restart this process now; returns why it cannot.
 
-    `kick=False` only answers whether it can. The launchd job that owns this process may have any label, the
-    official service's or a user's own LaunchAgent: launchd puts it in the job's environment as
-    XPC_SERVICE_NAME, and a pid match proves it is this process. Raises remote_servers.HubRestartUnknown when
-    launchctl does not say whether it is. Once proven, launchctl is not asked again: the caller asks first,
-    answers its client, and restarts 5 s later, when a second question could fail where the first did not.
-    Only a proven label is ever restarted (a child process inherits XPC_SERVICE_NAME from a launchd job).
+    `kick=False` only answers whether it can. On macOS, launchd puts the job label in XPC_SERVICE_NAME and
+    a pid match proves ownership. On Linux, cgroup inspection proves this process is owned by a systemd-user
+    service unit. Raises remote_servers.HubRestartUnknown when launchctl does not say whether it is.
     """
-    global HUB_LAUNCHD_LABEL
+    global HUB_LAUNCHD_LABEL, HUB_SYSTEMD_UNIT
+    if sys.platform.startswith("linux"):
+        if HUB_SYSTEMD_UNIT is None:
+            unit = linux_systemd_user_unit_for_current_process()
+            if not unit:
+                return "This server is not run by systemd --user, so it cannot restart itself; restart it by hand."
+            if not shutil.which("systemctl"):
+                return "systemctl is not available on this host, so this server cannot restart itself."
+            HUB_SYSTEMD_UNIT = unit
+        if kick:
+            subprocess.Popen(
+                ["systemctl", "--user", "restart", "--no-block", HUB_SYSTEMD_UNIT],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        return None
     if HUB_LAUNCHD_LABEL is None:
         label = os.environ.get("XPC_SERVICE_NAME", "").strip()
         owned: bool | None = False
@@ -90673,7 +90799,7 @@ async def health() -> dict[str, Any]:
         "server_update": server_update_health_projection(),
         "surfaces_revision": SURFACES_REVISION,
         "folder_order_revision": FOLDER_ORDER_REVISION,
-        "group_chats_revision": GROUP_CHATS.revision,
+        "group_chats_revision": REMOTE_SERVERS.effective_group_chats_revision(GROUP_CHATS.revision),
         "state_dir": str(STATE_DIR),
         "default_backend": DEFAULT_BACKEND,
         "default_cwd": existing_cwd(DEFAULT_CWD),
@@ -92190,6 +92316,241 @@ async def put_claude_oauth_token(req: ClaudeTokenAdminRequest, request: Request)
     return JSONResponse({"oauth_token_configured": True}, headers={"Cache-Control": "no-store"})
 
 
+HUB_PROVIDER_AUTH_LINE_RE = re.compile(rb"^[ \t]*(?:export[ \t]+)?AGENTSDOCK_HUB_PROVIDER_AUTH[ \t]*=")
+
+
+class ProviderAuthImportRequest(BaseModel):
+    claude_oauth_token: str | None = None
+    gemini_inference_key: str | None = None
+    cursor_auth: dict[str, Any] | None = None
+    codex_auth: dict[str, Any] | None = None
+    promote_standalone_hub: bool = True
+
+
+def _write_private_atomic_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with suppress(OSError):
+        os.chmod(path.parent, 0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _update_config_env_lines(updates: list[tuple[re.Pattern[bytes], bytes]]) -> None:
+    if CONFIG_ENV_FILE.exists():
+        previous = _private_config_env_snapshot(CONFIG_ENV_FILE)
+        lines = list(previous["content"].splitlines(keepends=True))
+        for pattern, replacement in updates:
+            lines = [line for line in lines if not pattern.match(line)]
+            if lines and not lines[-1].endswith(b"\n"):
+                lines.append(b"\n")
+            lines.append(replacement)
+        _atomic_replace_config_env(
+            CONFIG_ENV_FILE, b"".join(lines), expected=previous, mode=previous["mode"],
+        )
+    else:
+        content = b"".join(replacement for _, replacement in updates)
+        _write_private_atomic_bytes(CONFIG_ENV_FILE, content)
+
+
+def _collect_local_provider_auth_bundle_sync() -> dict[str, Any]:
+    """Read locally configured provider credentials so a Mac can seed an always-on Delegated Hub."""
+    env = runner_env()
+    home = Path(env.get("HOME") or str(Path.home())).expanduser()
+    bundle: dict[str, Any] = {}
+
+    # 1. Claude (CLAUDE_CODE_OAUTH_TOKEN)
+    claude_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+    if claude_token and CLAUDE_OAUTH_TOKEN_RE.fullmatch(claude_token):
+        bundle["claude_oauth_token"] = claude_token
+
+    # 2. Gemini / Antigravity (gemini-inference-key or AGENTSDOCK_GEMINI_INFERENCE_KEY)
+    with suppress(Exception):
+        gemini_key = gemini_gateway.credential(CONFIG_ENV_FILE.parent)
+        if gemini_key:
+            bundle["gemini_inference_key"] = gemini_key
+
+    # 3. Cursor (macOS Keychain first when active, else native auth.json)
+    cursor_auth: dict[str, Any] | None = None
+    if sys.platform == "darwin" and env.get("AGENT_CLI_CREDENTIAL_STORE") != "file":
+        with suppress(Exception):
+            access = subprocess.run(
+                ["/usr/bin/security", "find-generic-password", "-a", "cursor-user", "-s", "cursor-access-token", "-w"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
+            ).stdout.strip()
+            refresh = subprocess.run(
+                ["/usr/bin/security", "find-generic-password", "-a", "cursor-user", "-s", "cursor-refresh-token", "-w"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=5,
+            ).stdout.strip()
+            if access and refresh:
+                cursor_auth = {"accessToken": access, "refreshToken": refresh}
+    if cursor_auth is None:
+        with suppress(Exception):
+            auth_path = title_generation._cursor_auth_file(home, env)
+            data = title_generation._private_json(auth_path)
+            if isinstance(data, dict) and (data.get("accessToken") or data.get("apiKey")):
+                cursor_auth = data
+    if cursor_auth is not None:
+        bundle["cursor_auth"] = cursor_auth
+
+    # 4. Codex ($CODEX_HOME/auth.json or ~/.codex/auth.json)
+    with suppress(Exception):
+        codex_home = Path(env.get("CODEX_HOME") or str(home / ".codex")).expanduser()
+        codex_auth_path = codex_home / "auth.json"
+        if codex_auth_path.is_file():
+            raw = codex_auth._bounded_file(codex_auth_path)
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and (parsed.get("tokens") or parsed.get("OPENAI_API_KEY")):
+                bundle["codex_auth"] = parsed
+
+    return bundle
+
+
+async def collect_local_provider_auth_bundle() -> dict[str, Any]:
+    return await asyncio.to_thread(_collect_local_provider_auth_bundle_sync)
+
+
+def _apply_provider_auth_import_sync(req: ProviderAuthImportRequest) -> tuple[list[str], list[str], bool]:
+    env = runner_env()
+    home = Path(env.get("HOME") or str(Path.home())).expanduser()
+    synced: list[str] = []
+    skipped: list[str] = []
+    env_updates: list[tuple[re.Pattern[bytes], bytes]] = []
+
+    if req.claude_oauth_token is not None:
+        token = req.claude_oauth_token.strip()
+        if not token or not CLAUDE_OAUTH_TOKEN_RE.fullmatch(token):
+            raise HTTPException(400, "Invalid claude_oauth_token format.")
+        env_updates.append((CLAUDE_OAUTH_TOKEN_LINE_RE, f"export CLAUDE_CODE_OAUTH_TOKEN={token}\n".encode()))
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        synced.append("claude")
+    else:
+        skipped.append("claude")
+
+    if req.gemini_inference_key is not None:
+        key = req.gemini_inference_key.strip()
+        if not key or not re.fullmatch(r"[!-~]{1,16384}", key):
+            raise HTTPException(400, "Invalid gemini_inference_key format.")
+        _write_private_atomic_bytes(CONFIG_ENV_FILE.parent / "gemini-inference-key", (key + "\n").encode("ascii"))
+        gemini_gateway.hub_key = key
+        synced.append("gemini")
+    else:
+        skipped.append("gemini")
+
+    if req.cursor_auth is not None:
+        if not isinstance(req.cursor_auth, dict) or not (req.cursor_auth.get("accessToken") or req.cursor_auth.get("apiKey")):
+            raise HTTPException(400, "Invalid cursor_auth payload.")
+        raw_cursor = json.dumps(req.cursor_auth, indent=2).encode("utf-8") + b"\n"
+        if len(raw_cursor) > 65536:
+            raise HTTPException(400, "cursor_auth payload exceeds size limit.")
+        cursor_path = title_generation._cursor_auth_file(home, env)
+        _write_private_atomic_bytes(cursor_path, raw_cursor)
+        synced.append("cursor")
+    else:
+        skipped.append("cursor")
+
+    if req.codex_auth is not None:
+        if not isinstance(req.codex_auth, dict) or not (req.codex_auth.get("tokens") or req.codex_auth.get("OPENAI_API_KEY")):
+            raise HTTPException(400, "Invalid codex_auth payload.")
+        raw_codex = json.dumps(req.codex_auth, indent=2).encode("utf-8") + b"\n"
+        if len(raw_codex) > 128 * 1024:
+            raise HTTPException(400, "codex_auth payload exceeds size limit.")
+        codex_home = Path(env.get("CODEX_HOME") or str(home / ".codex")).expanduser()
+        _write_private_atomic_bytes(codex_home / "auth.json", raw_codex)
+        synced.append("codex")
+    else:
+        skipped.append("codex")
+
+    promoted = False
+    if req.promote_standalone_hub:
+        env_updates.append((HUB_PROVIDER_AUTH_LINE_RE, b"export AGENTSDOCK_HUB_PROVIDER_AUTH=0\n"))
+        os.environ["AGENTSDOCK_HUB_PROVIDER_AUTH"] = "0"
+        promoted = True
+
+    if env_updates:
+        _update_config_env_lines(env_updates)
+
+    return synced, skipped, promoted
+
+
+@app.get("/api/admin/antigravity-skills/status")
+async def get_antigravity_skills_status(request: Request) -> JSONResponse:
+    """Return the digest and skill list currently synced from the Hub for Antigravity."""
+    require_native_admin_control(request)
+    status = await asyncio.to_thread(hub_antigravity_skills.synced_skills_status, STATE_DIR)
+    return JSONResponse(status, headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/admin/antigravity-skills")
+async def put_antigravity_skills(request: Request) -> JSONResponse:
+    """Install a Hub-synced Antigravity skills bundle and relay it to downstream remotes if acting as a hub."""
+    require_native_admin_control(request)
+    expected_digest = request.headers.get("x-agentsdock-skills-digest", "").strip() or None
+    chunks: list[bytes] = []
+    total = 0
+    limit = hub_antigravity_skills.MAX_COMPRESSED_BYTES
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(413, f"Antigravity skills payload exceeds {limit} bytes.")
+        chunks.append(chunk)
+    payload = b"".join(chunks)
+    try:
+        manifest = await asyncio.to_thread(
+            hub_antigravity_skills.install_skills_bundle,
+            STATE_DIR,
+            payload,
+            expected_digest=expected_digest,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except OSError as exc:
+        raise HTTPException(500, f"Could not install Antigravity skills: {exc}") from None
+    if REMOTE_SERVERS.servers:
+        REMOTE_SERVERS.schedule_antigravity_skills_sync_all()
+    return JSONResponse(manifest, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/admin/provider-auth/import")
+async def import_provider_auth_bundle(req: ProviderAuthImportRequest, request: Request) -> JSONResponse:
+    """Import provider auth from a paired Mac so this server can act as a standalone 24x7 Hub."""
+    global HUB_PROVIDER_INSTALL
+    require_native_admin_control(request)
+    try:
+        synced, skipped, promoted = await asyncio.to_thread(_apply_provider_auth_import_sync, req)
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(500, f"Could not save imported provider auth: {exc}") from None
+    if promoted:
+        HUB_PROVIDER_INSTALL = None
+        with GEMINI_HUB_DIRECT_KEY_CACHE_LOCK:
+            GEMINI_HUB_DIRECT_KEY_CACHE.clear()
+        gemini_gateway.mark_direct_reachable()
+        REMOTE_SERVERS.set_provider_auth_source(issue_hub_provider_grant)
+    # Invalidate cached runtime diagnostics so the UI sees newly imported credentials right away.
+    for backend in (BACKEND_CLAUDE, BACKEND_CODEX, BACKEND_CURSOR, BACKEND_GEMINI):
+        RUNTIME_DIAGNOSTICS.pop(backend, None)
+    return JSONResponse(
+        {
+            "synced": synced,
+            "skipped": skipped,
+            "promoted_standalone_hub": promoted,
+            "provider_auth_mode": "standalone" if not HUB_PROVIDER_INSTALL else "remote",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 RUNTIME_CLI_UPDATE_LOCK = asyncio.Lock()
 RUNTIME_CLI_UPDATE_TIMEOUT_SECONDS = 600
 # Each product's unattended installer puts a launcher in ~/.local/bin, which
@@ -93354,8 +93715,7 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                 cwd = str(Path(cwd).resolve())
                 runtime = await ensure_runtime_available(BACKEND_GEMINI, session=session)
                 executable = runtime["_executable"]
-                access = (await asyncio.to_thread(hub_provider_auth.request, HUB_PROVIDER_INSTALL, BACKEND_GEMINI) if HUB_PROVIDER_INSTALL
-                          else resources.enter_context(gemini_gateway.open_gateway(CONFIG_ENV_FILE.parent)))
+                access = await open_gemini_turn_access(resources)
                 # As for Cursor: a question can run commands, so it gets none of the chat's own coordinates. An edit
                 # request keeps them: it needs the Canvas directory.
                 env = gemini_agent_client.environment(
@@ -93414,11 +93774,16 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                 try:
                     async with asyncio.timeout(CANVAS_COMMENT_SIDE_CHAT_SECONDS):
                         await connection.start()
+                        side_model = (
+                            gemini_agent_client.model_family(session.get("model"))
+                            or gemini_default_family(runtime["_gemini_families"])
+                        )
+                        side_dirs = await asyncio.to_thread(gemini_additional_directories, self.session_id)
                         await connection.open(
-                            copy_id, cwd=cwd, model=gemini_agent_client.model_family(session.get("model"))
-                            or gemini_default_family(runtime["_gemini_families"]),
-                            effort=session.get("effort"), permission=permission,
-                            directories=gemini_canvas_directories(self.session_id))
+                            copy_id, cwd=cwd, model=side_model,
+                            effort=session.get("effort") or gemini_default_effort(runtime["_gemini_families"], side_model),
+                            permission=permission,
+                            directories=side_dirs)
                         if (((session.get("gemini_goal") or {}).get("status") == "active" or session.get("gemini_goal_cancel_pending"))
                                 and not await gemini_agent_client.clear_goal(connection, copy_id, turn.secrets)):
                             # The CLI's changelog says it cancels the goal at its own /btw: the copy answers the question.
@@ -96558,7 +96923,75 @@ async def host_diagnostics(limit: int = 40) -> dict[str, Any]:
     }
 
 
+RUNTIME_CATALOG_CACHE_TTL_SECONDS = float(agentsdock_setting("RUNTIME_CATALOG_CACHE_TTL_SECONDS", "300"))
+RUNTIME_CATALOG_CACHE: dict[str, Any] = {}
+RUNTIME_CATALOG_INFLIGHT: tuple[Any, asyncio.Task[dict[str, Any]]] | None = None
+
+
+def _file_stat_signature(path: Path | None) -> tuple[Any, ...]:
+    if path is None:
+        return ()
+    try:
+        st = path.stat()
+        return (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (str(path), None)
+
+
+def _runtime_catalog_cache_signature() -> tuple[Any, ...]:
+    with RUNTIME_DIAGNOSTICS_LOCK:
+        diag_sig = tuple(
+            (
+                backend,
+                RUNTIME_DIAGNOSTIC_GENERATIONS.get(backend, 0),
+                (RUNTIME_DIAGNOSTICS.get(backend) or {}).get("status"),
+                (RUNTIME_DIAGNOSTICS.get(backend) or {}).get("checked_at_epoch"),
+                (RUNTIME_DIAGNOSTICS.get(backend) or {}).get("_executable"),
+            )
+            for backend in sorted(VALID_BACKENDS)
+        )
+    with codex_model_catalog._STORE._lock:
+        codex_store_sig = (
+            _file_stat_signature(codex_model_catalog._STORE.path),
+            tuple(codex_model_catalog._STORE.cache.keys()),
+        )
+    with claude_model_catalog._STORE._lock:
+        claude_store_sig = (
+            _file_stat_signature(claude_model_catalog._STORE.path),
+            tuple(claude_model_catalog._STORE.cache.keys()),
+        )
+    return (
+        diag_sig,
+        CODEX_NATIVE_MODELS_FETCHED,
+        CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC,
+        CODEX_PROVIDER_STORE.revision(),
+        _file_stat_signature(codex_user_config_path()),
+        codex_store_sig,
+        claude_store_sig,
+        os.environ.get("CLAUDE_MODEL"),
+        os.environ.get("ANTHROPIC_MODEL"),
+        os.environ.get("CLAUDE_EFFORT"),
+        os.environ.get("CODEX_HOME"),
+    )
+
+
+def _runtime_catalog_is_cacheable(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    backends = payload.get("backends")
+    if not isinstance(backends, dict) or not backends:
+        return False
+    for entry in backends.values():
+        if not isinstance(entry, dict):
+            return False
+        source = str(entry.get("model_source") or "")
+        if "failed" in source or source == "Runtime refresh deadline":
+            return False
+    return True
+
+
 async def runtime_catalog(refresh: bool = False, handoff: bool = False) -> dict[str, Any]:
+    global RUNTIME_CATALOG_INFLIGHT
     if refresh:
         await refresh_codex_app_server_binary(force=True)
         # Clients refresh on every reconnect and model-picker open. Only an
@@ -96568,7 +97001,50 @@ async def runtime_catalog(refresh: bool = False, handoff: bool = False) -> dict[
     await refresh_codex_native_models(force=refresh)
     if refresh:
         await refresh_claude_native_models(explicit=handoff)
-    return await asyncio.to_thread(discover_runtime_catalog, force_runtime_probe=refresh)
+        payload = await asyncio.to_thread(discover_runtime_catalog, force_runtime_probe=True)
+        if _runtime_catalog_is_cacheable(payload):
+            RUNTIME_CATALOG_CACHE.clear()
+            RUNTIME_CATALOG_CACHE.update({
+                "signature": _runtime_catalog_cache_signature(),
+                "expires_at": time.monotonic() + RUNTIME_CATALOG_CACHE_TTL_SECONDS,
+                "payload": copy.deepcopy(payload),
+            })
+        else:
+            RUNTIME_CATALOG_CACHE.clear()
+        return payload
+
+    sig = _runtime_catalog_cache_signature()
+    if (
+        RUNTIME_CATALOG_CACHE.get("signature") == sig
+        and time.monotonic() < float(RUNTIME_CATALOG_CACHE.get("expires_at") or 0.0)
+    ):
+        return copy.deepcopy(RUNTIME_CATALOG_CACHE["payload"])
+
+    inflight = RUNTIME_CATALOG_INFLIGHT
+    if inflight is not None and inflight[0] == sig and not inflight[1].done():
+        return copy.deepcopy(await asyncio.shield(inflight[1]))
+
+    task = asyncio.create_task(asyncio.to_thread(discover_runtime_catalog, force_runtime_probe=False))
+    RUNTIME_CATALOG_INFLIGHT = (sig, task)
+
+    def _clear_inflight(finished: asyncio.Task[dict[str, Any]]) -> None:
+        global RUNTIME_CATALOG_INFLIGHT
+        if RUNTIME_CATALOG_INFLIGHT is not None and RUNTIME_CATALOG_INFLIGHT[1] is finished:
+            RUNTIME_CATALOG_INFLIGHT = None
+        if not finished.cancelled():
+            with suppress(Exception):
+                finished.exception()
+
+    task.add_done_callback(_clear_inflight)
+    payload = await asyncio.shield(task)
+    if _runtime_catalog_is_cacheable(payload):
+        RUNTIME_CATALOG_CACHE.clear()
+        RUNTIME_CATALOG_CACHE.update({
+            "signature": _runtime_catalog_cache_signature(),
+            "expires_at": time.monotonic() + RUNTIME_CATALOG_CACHE_TTL_SECONDS,
+            "payload": copy.deepcopy(payload),
+        })
+    return copy.deepcopy(payload)
 
 
 # 399 requests in a day on a running hub, 11 KB of JSON each, 1.6 KB gzipped (2026-11-13).
@@ -110921,11 +111397,24 @@ async def hub_update_all_restart_blockers() -> dict[str, Any]:
     }
 
 
+async def relay_delegated_group_event(event: dict[str, Any]) -> None:
+    await HUB.broadcast(SESSION_SUMMARY_V3_HUB_KEY, {
+        **event,
+        "server_identity": server_identity(),
+    })
+
+
 REMOTE_SERVERS = remote_servers.RemoteServerManager(STATE_DIR, source_dir=SERVER_ROOT,
     ssh_aliases=STATE_DIR == Path.home() / ".agentsdock",
     provider_auth_source=None if HUB_PROVIDER_INSTALL else issue_hub_provider_grant,
     # Its start() goes on with an Update & redeploy all that restarted this hub before the remotes' redeploys.
-    hub_update_cli=update_hub_cli)
+    hub_update_cli=update_hub_cli,
+    local_server_identity=server_identity,
+    local_server_port=lambda: SERVER_PORT,
+    local_agent_token=lambda: AGENT_TOKEN,
+    local_server_name=lambda: AGENTSDOCK_SERVER_DISPLAY_NAME,
+    export_provider_auth=collect_local_provider_auth_bundle,
+    on_delegated_group_event=relay_delegated_group_event)
 remote_servers.register_remote_server_routes(
     app,
     manager=REMOTE_SERVERS,
@@ -110938,6 +111427,7 @@ remote_servers.register_remote_server_routes(
     hub_restart_blockers=hub_update_all_restart_blockers,
     hub_update_cli=update_hub_cli, hub_restart=restart_hub_process,
     gzip_route=GzipWhenAcceptedRoute,
+    on_server_added=lambda _remote_id: CROSS_SERVER_RELAY.schedule_reconcile(refresh_first=True, recover_mail=True),
     on_server_removed=lambda _remote_id: CROSS_SERVER_RELAY.schedule_reconcile(refresh_first=True),
 )
 
@@ -111755,8 +112245,41 @@ async def delete_cross_server_routes(pair_id: str, request: Request) -> dict[str
 
 # Client-facing, on the hub.
 @app.get("/api/cross-server/chats")
-async def list_cross_server_chats() -> dict[str, Any]:
+async def list_cross_server_chats(request: Request = None) -> Any:
     """Chats on the hub and on every reachable remote that supports cross-server mail."""
+    vm = REMOTE_SERVERS.delegated_hub_server()
+    if vm is not None:
+        resp = await REMOTE_SERVERS.forward_delegated_http(request, "/api/cross-server/chats")
+        if resp.status_code == 200:
+            with suppress(ValueError):
+                payload = json.loads(resp.body)
+                if isinstance(payload, dict) and isinstance(payload.get("servers"), list):
+                    vm_identity = REMOTE_SERVERS.delegated_hub_identity()
+                    for entry in payload["servers"]:
+                        if (
+                            isinstance(entry, dict)
+                            and not entry.get("name")
+                            and (vm_identity is None or entry.get("server_identity") == vm_identity)
+                        ):
+                            entry["name"] = vm.name
+                    return payload
+            return resp
+        if resp.status_code in (502, 504):
+            # Delegated hub offline: keep local Mac chats fully usable with @ mentions.
+            local_chats = await LOCAL_CROSS_SERVER_END.chats()
+            return {
+                "servers": [{
+                    "server_identity": LOCAL_CROSS_SERVER_END.identity,
+                    "name": LOCAL_CROSS_SERVER_END.name,
+                    "chats": local_chats,
+                    "hidden": False,
+                    "group_chats_supported": True,
+                    "default_cwd": LOCAL_CROSS_SERVER_END.default_cwd,
+                }],
+                "create_chats": True,
+                "delegated_hub_offline": True,
+            }
+        return resp
     ends = list(CROSS_SERVER_RELAY.ends().values())
     results = await asyncio.gather(*(end.chats() for end in ends), return_exceptions=True)
     # A remote that took the chat search but did not answer in time (a 4.8 s stall on 2026-11-04)
@@ -111792,8 +112315,12 @@ class CrossServerChatRequest(BaseModel):
 
 
 @app.post("/api/cross-server/chats")
-async def create_cross_server_chat(req: CrossServerChatRequest) -> dict[str, Any]:
+async def create_cross_server_chat(req: CrossServerChatRequest, request: Request = None) -> Any:
     """Create a chat on a server under this hub; supports optional client_request_id idempotency."""
+    if REMOTE_SERVERS.delegated_hub_server() is not None and req.server_identity != server_identity():
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, "/api/cross-server/chats", method="POST", json_body=req.model_dump(exclude_none=True),
+        )
     clean_req_id = str(req.client_request_id or "").strip() or None
     payload = req.model_dump(exclude={"server_identity", "client_request_id"}, exclude_none=True)
     payload_hash = group_chats.canonical_hash(payload) if clean_req_id else ""
@@ -111830,8 +112357,12 @@ async def create_cross_server_chat(req: CrossServerChatRequest) -> dict[str, Any
 
 
 @app.post("/api/cross-server/pairs")
-async def create_cross_server_pair(req: CrossServerPairRequest) -> dict[str, Any]:
+async def create_cross_server_pair(req: CrossServerPairRequest, request: Request = None) -> Any:
     """Pair a chat with a chat on another server; the user picked it in the composer."""
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, "/api/cross-server/pairs", method="POST", json_body=req.model_dump(exclude_none=True),
+        )
     one = (req.source_server_identity, req.source_session_id)
     other = (req.target_server_identity, req.target_session_id)
     if one[0] == other[0]:
@@ -111906,14 +112437,30 @@ async def create_cross_server_pair(req: CrossServerPairRequest) -> dict[str, Any
 
 
 @app.get("/api/cross-server/pairs")
-async def list_cross_server_pairs(server_identity: str = Query(max_length=96),
-                                  session_id: str = Query(max_length=128)) -> dict[str, Any]:
+async def list_cross_server_pairs(
+    server_identity: str = Query(max_length=96),
+    session_id: str = Query(max_length=128),
+    request: Request = None,
+) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        resp = await REMOTE_SERVERS.forward_delegated_http(
+            request,
+            "/api/cross-server/pairs",
+            query=f"server_identity={quote(server_identity, safe='')}&session_id={quote(session_id, safe='')}",
+        )
+        if resp.status_code in (502, 504):
+            return {"pairs": [], "delegated_hub_offline": True}
+        return resp
     return {"pairs": await CROSS_CHAT.cross_server_call("pairs_for", server_identity, session_id)}
 
 
 @app.delete("/api/cross-server/pairs/{pair_id}")
-async def delete_cross_server_pair(pair_id: str) -> dict[str, Any]:
+async def delete_cross_server_pair(pair_id: str, request: Request = None) -> Any:
     """Remove a pair; the hub stops relaying at once, each server drops its half when reachable."""
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/cross-server/pairs/{quote(pair_id, safe='')}", method="DELETE",
+        )
     async with CROSS_SERVER_PAIR_LOCK:
         pair = await CROSS_CHAT.cross_server_call("delete_pair", pair_id)
         if pair is None:
@@ -112337,7 +112884,25 @@ def _group_error_as_http(exc: group_chats.GroupChatError) -> HTTPException:
 
 
 @app.get("/api/group-chats")
-async def list_group_chats_endpoint() -> dict[str, Any]:
+async def list_group_chats_endpoint(request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        resp = await REMOTE_SERVERS.forward_delegated_http(request, "/api/group-chats", method="GET")
+        if resp.status_code == 200:
+            with suppress(ValueError):
+                payload = json.loads(resp.body)
+                if isinstance(payload, dict):
+                    payload["server_identity"] = server_identity()
+                    return payload
+            return resp
+        if resp.status_code in (502, 504):
+            # Delegated hub offline: keep Mac local UI boot and sidebar healthy.
+            return {
+                "groups": [],
+                "server_identity": server_identity(),
+                "revision": REMOTE_SERVERS.effective_group_chats_revision(GROUP_CHATS.revision),
+                "delegated_hub_offline": True,
+            }
+        return resp
     groups = await GROUP_CHATS.list_groups()
     return {
         "groups": groups,
@@ -112347,7 +112912,11 @@ async def list_group_chats_endpoint() -> dict[str, Any]:
 
 
 @app.post("/api/group-chats")
-async def create_group_chat_endpoint(req: CreateGroupChatRequest) -> dict[str, Any]:
+async def create_group_chat_endpoint(req: CreateGroupChatRequest, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, "/api/group-chats", method="POST", json_body=req.model_dump(exclude_none=True),
+        )
     try:
         group = await GROUP_CHATS.create_group(
             title=req.title,
@@ -112367,7 +112936,12 @@ async def get_group_chat_endpoint(
     after: int | None = Query(default=None, ge=0),
     before: int | None = Query(default=None, ge=0),
     limit: int = Query(default=100, ge=1, le=group_chats.MAX_EVENTS_PAGE_LIMIT),
-) -> dict[str, Any]:
+    request: Request = None,
+) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}", method="GET",
+        )
     try:
         return await GROUP_CHATS.get_group(group_id, after=after, before=before, limit=limit)
     except group_chats.GroupChatError as exc:
@@ -112375,7 +112949,11 @@ async def get_group_chat_endpoint(
 
 
 @app.patch("/api/group-chats/{group_id}")
-async def update_group_chat_endpoint(group_id: str, req: UpdateGroupChatRequest) -> dict[str, Any]:
+async def update_group_chat_endpoint(group_id: str, req: UpdateGroupChatRequest, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}", method="PATCH", json_body=req.model_dump(exclude_none=True),
+        )
     try:
         group = await GROUP_CHATS.update_group(
             group_id,
@@ -112389,7 +112967,11 @@ async def update_group_chat_endpoint(group_id: str, req: UpdateGroupChatRequest)
 
 
 @app.delete("/api/group-chats/{group_id}")
-async def delete_group_chat_endpoint(group_id: str) -> dict[str, Any]:
+async def delete_group_chat_endpoint(group_id: str, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}", method="DELETE",
+        )
     try:
         await GROUP_CHATS.delete_group(group_id)
     except group_chats.GroupChatError as exc:
@@ -112398,7 +112980,11 @@ async def delete_group_chat_endpoint(group_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/group-chats/{group_id}/members")
-async def add_group_chat_members_endpoint(group_id: str, req: AddGroupMembersRequest) -> dict[str, Any]:
+async def add_group_chat_members_endpoint(group_id: str, req: AddGroupMembersRequest, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}/members", method="POST", json_body=req.model_dump(exclude_none=True),
+        )
     try:
         return await GROUP_CHATS.add_members(group_id, [m.model_dump() for m in req.members])
     except group_chats.GroupChatError as exc:
@@ -112406,7 +112992,11 @@ async def add_group_chat_members_endpoint(group_id: str, req: AddGroupMembersReq
 
 
 @app.post("/api/group-chats/{group_id}/members/remove")
-async def remove_group_chat_member_endpoint(group_id: str, req: RemoveGroupMemberRequest) -> dict[str, Any]:
+async def remove_group_chat_member_endpoint(group_id: str, req: RemoveGroupMemberRequest, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}/members/remove", method="POST", json_body=req.model_dump(exclude_none=True),
+        )
     try:
         return await GROUP_CHATS.remove_member(
             group_id,
@@ -112418,7 +113008,11 @@ async def remove_group_chat_member_endpoint(group_id: str, req: RemoveGroupMembe
 
 
 @app.post("/api/group-chats/{group_id}/messages")
-async def send_group_chat_message_endpoint(group_id: str, req: SendGroupMessageRequest) -> dict[str, Any]:
+async def send_group_chat_message_endpoint(group_id: str, req: SendGroupMessageRequest, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}/messages", method="POST", json_body=req.model_dump(exclude_none=True),
+        )
     try:
         return await GROUP_CHATS.send_user_message(
             group_id,
@@ -112431,7 +113025,11 @@ async def send_group_chat_message_endpoint(group_id: str, req: SendGroupMessageR
 
 
 @app.post("/api/group-chats/{group_id}/stop")
-async def stop_group_chat_endpoint(group_id: str) -> dict[str, Any]:
+async def stop_group_chat_endpoint(group_id: str, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}/stop", method="POST", json_body={},
+        )
     try:
         return await GROUP_CHATS.stop_group(group_id)
     except group_chats.GroupChatError as exc:
@@ -112439,7 +113037,11 @@ async def stop_group_chat_endpoint(group_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/group-chats/{group_id}/read")
-async def read_group_chat_endpoint(group_id: str, req: ReadGroupChatRequest) -> dict[str, Any]:
+async def read_group_chat_endpoint(group_id: str, req: ReadGroupChatRequest, request: Request = None) -> Any:
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        return await REMOTE_SERVERS.forward_delegated_http(
+            request, f"/api/group-chats/{quote(group_id, safe='')}/read", method="POST", json_body=req.model_dump(exclude_none=True),
+        )
     try:
         group = await GROUP_CHATS.mark_read(group_id, seq=req.seq)
     except group_chats.GroupChatError as exc:
@@ -112453,6 +113055,9 @@ async def group_chat_events_ws(ws: WebSocket, group_id: str) -> None:
     if not websocket_authorized(ws):
         await ws.accept(subprotocol=selected_subprotocol)
         await ws.close(code=4401)
+        return
+    if REMOTE_SERVERS.delegated_hub_server() is not None:
+        await REMOTE_SERVERS.bridge_delegated_ws(ws, f"/api/group-chats/{quote(group_id, safe='')}/events")
         return
     try:
         after_param = ws.query_params.get("after")

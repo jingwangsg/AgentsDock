@@ -401,6 +401,19 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
                 options = {row["params"]["configId"]: row["params"]["value"] for row in self.calls("session/set_config_option")[-2:]}
                 self.assertEqual(options, {"model": "gemini-4-argon", "thought_level": "high"})
 
+    async def test_default_neon_xhigh_effort_and_hub_skills_directories_reach_the_cli(self):
+        self.session.update(model=None, effort=None, _gemini_default_model="gemini-4-neon", _gemini_default_effort="xhigh")
+        skills_root = server.STATE_DIR / "hub-antigravity-skills"
+        (skills_root / ".agents" / "skills" / "hub-skill").mkdir(parents=True)
+        (skills_root / ".agents" / "skills" / "hub-skill" / "SKILL.md").write_text("---\nname: hub-skill\n---\nhi\n")
+        (skills_root / "manifest.json").write_text(json.dumps({"digest": "a" * 64, "count": 1, "skills": ["hub-skill"]}))
+        run, task = self.run_turn("ok")
+        await task
+        options = {row["params"]["configId"]: row["params"]["value"] for row in self.calls("session/set_config_option")[-2:]}
+        self.assertEqual(options, {"model": "gemini-4-neon", "thought_level": "xhigh"})
+        new_params = self.calls("session/new")[-1]["params"]
+        self.assertIn(str(skills_root.resolve()), new_params.get("additionalDirectories") or [])
+
     async def test_an_action_that_asks_is_declined_outside_full_access(self):
         self.session["gemini_permission_mode"] = "default"
         run, task = self.run_turn("permission:execute")

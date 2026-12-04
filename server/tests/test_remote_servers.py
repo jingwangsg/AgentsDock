@@ -523,6 +523,64 @@ class RemoteServerTests(unittest.TestCase):
 
         assert {"ServerAliveInterval=10", "ServerAliveCountMax=3"} <= set(asyncio.run(main()))
 
+    def test_provider_auth_gemini_grant_includes_rotates_and_disables_direct_key(self) -> None:
+        config_dir = self.tmp_path / "hub-config"
+        config_dir.mkdir(mode=0o700)
+        key_file = config_dir / "gemini-inference-key"
+        key_file.write_text("nvapi-key-v1\n", encoding="utf-8")
+        key_file.chmod(0o600)
+
+        async def main() -> list[dict]:
+            observed: list[dict] = []
+
+            class FakeProc:
+                def __init__(self, stdout: bytes = b""):
+                    self.pid = 424242
+                    self.returncode = 0
+                    self._stdout = stdout
+
+                async def communicate(self):
+                    return (self._stdout, b"")
+
+                def kill(self):
+                    pass
+
+                async def wait(self):
+                    return 0
+
+            async def fake_exec(*args, **kwargs):
+                if "-O" in args and "forward" in args:
+                    return FakeProc(b"54321\n")
+                return FakeProc()
+
+            async def fake_forward(_proc, _key, issue):
+                observed.append(await issue("gemini", "", False))
+                key_file.write_text("nvapi-key-v2\n", encoding="utf-8")
+                observed.append(await issue("gemini", "", False))
+                with mock.patch.dict(os.environ, {"AGENTSDOCK_HUB_GEMINI_DIRECT_AUTH": "0"}):
+                    observed.append(await issue("gemini", "", False))
+                key_file.unlink()
+                observed.append(await issue("gemini", "", False))
+                raise asyncio.CancelledError()
+
+            with mock.patch.dict(os.environ, {"AGENTS_SERVER_CONFIG_DIR": str(config_dir)}), \
+                    mock.patch.object(rs.gemini_gateway, "hub_key", ""), \
+                    mock.patch.object(rs.asyncio, "create_subprocess_exec", fake_exec), \
+                    mock.patch.object(rs, "tell_group_killer", lambda *_a, **_kw: None), \
+                    mock.patch.object(rs, "kill_process_group", lambda *_a, **_kw: None), \
+                    mock.patch.object(rs.hub_provider_auth, "forward_requests", fake_forward):
+                with self.assertRaises(asyncio.CancelledError):
+                    await rs.Tunnel(make_server(), None)._serve_provider_auth(rs.SSHRoute([], "lab", {}))
+            return observed
+
+        grants = asyncio.run(main())
+        assert len(grants) == 4
+        assert all(g["port"] == 54321 and g["supportsAntigravity"] is True and g["accessToken"] for g in grants)
+        assert grants[0]["directKey"] == "nvapi-key-v1"
+        assert grants[1]["directKey"] == "nvapi-key-v2"
+        assert "directKey" not in grants[2]
+        assert "directKey" not in grants[3]
+
     def test_plain_ssh_forward_persists_and_preserves_its_mapping(self) -> None:
         profile = rs.SSHForward(
             id="123456abcdef", name="herorun dashboard", ssh_host="herorun-288g-recovery-e0b3",
@@ -3954,6 +4012,61 @@ time.sleep(30)
             finally:
                 await close()
                 await stop(stream_server, stream_task)
+
+        asyncio.run(main())
+
+    def test_chat_event_streams_fall_back_to_main_when_stream_tunnel_fails(self) -> None:
+        async def main() -> None:
+            manager, remote, dead, hub_port, close = await hub_with_fake(self.tmp_path)
+            base = f"ws://127.0.0.1:{hub_port}/api/remote/{remote.id}/api"
+            dead_base = f"ws://127.0.0.1:{hub_port}/api/remote/{dead.id}/api"
+            headers = {"X-AgentsDock-Token": HUB_TOKEN}
+            rogue_hits = 0
+
+            async def drop_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                nonlocal rogue_hits
+                rogue_hits += 1
+                writer.close()
+                await writer.wait_closed()
+
+            stream_port = free_port()
+            dead_stream_port = free_port()
+            rogue_stream = await asyncio.start_server(drop_connection, "127.0.0.1", stream_port)
+            rogue_dead_main = await asyncio.start_server(drop_connection, "127.0.0.1", dead.local_port)
+            rogue_dead_stream = await asyncio.start_server(drop_connection, "127.0.0.1", dead_stream_port)
+
+            async def identity_of(url: str) -> str:
+                async with websocket_connect(url, additional_headers=headers) as ws:
+                    return json.loads(await ws.recv())["identity"]
+
+            try:
+                # 1. Down/reconnecting stream tunnel routes directly to main without touching the stream port.
+                stream = rs.Tunnel(remote.model_copy(update={"local_port": stream_port}), None, role="stream")
+                stream._mark_reconnecting("client_loop: send disconnect: Broken pipe")
+                manager.stream_tunnels[remote.id] = stream
+                assert await identity_of(f"{base}/sessions/sess_1/events?after=0&visible=true") == "fake-remote"
+                assert rogue_hits == 0
+
+                # 2. Stream tunnel marked up whose socket drops during handshake falls back once to main.
+                stream.status = {"state": "connected", "restarts": 1, "last_error": None}
+                assert await identity_of(f"{base}/sessions/sess_1/events?after=0&visible=true") == "fake-remote"
+                assert rogue_hits == 1
+
+                # 3. When both stream and main are down, refuse before connecting to either port.
+                dead_main = rs.Tunnel(dead, None, role="main")
+                dead_main._mark_reconnecting("client_loop: send disconnect: Broken pipe")
+                dead_stream = rs.Tunnel(dead.model_copy(update={"local_port": dead_stream_port}), None, role="stream")
+                dead_stream._mark_reconnecting("client_loop: send disconnect: Broken pipe")
+                manager.tunnels[dead.id] = dead_main
+                manager.stream_tunnels[dead.id] = dead_stream
+                with self.assertRaises(websockets.exceptions.InvalidStatus):
+                    await identity_of(f"{dead_base}/sessions/sess_1/events?after=0&visible=true")
+                assert rogue_hits == 1
+            finally:
+                rogue_stream.close()
+                rogue_dead_main.close()
+                rogue_dead_stream.close()
+                await close()
 
         asyncio.run(main())
 

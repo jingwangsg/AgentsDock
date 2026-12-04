@@ -10,7 +10,7 @@ import { Alert, IOS_ONLY_CANCEL } from '../lib/alert'
 import { Switch } from './material/Switch'
 import { MenuView, type MenuAction } from './material/MenuView'
 import { NestableDraggableFlatList, NestableScrollContainer, ScaleDecorator } from 'react-native-draggable-flatlist'
-import { Check, ChevronDown, Download, Eye, EyeOff, GripVertical, MoreHorizontal, Pencil, Plus, RotateCw, Server, UploadCloud, Wifi, X } from 'lucide-react-native'
+import { Check, ChevronDown, Cloud, Download, Eye, EyeOff, GripVertical, KeyRound, MoreHorizontal, Pencil, Plus, RotateCw, Server, UploadCloud, Wifi, X } from 'lucide-react-native'
 import {
   buildUpdateServerProfileInput,
   connectionStateLabel,
@@ -36,7 +36,7 @@ import {
 } from '../lib/server-profile-ui'
 import { hubProxyBaseURL, hubProxyRemoteId } from '../lib/server-profiles'
 import { errorMessage, normalizeServerURL } from '../lib/format'
-import type { Backend, ServerRunningChats } from '../types'
+import type { Backend, DelegatedHubInfo, DelegatedHubStatus, DelegatedHubSyncAuthResult, ServerRunningChats } from '../types'
 import { usePalette } from '../theme'
 import { Text, TextInput } from './AppText'
 import { ModalSafeArea } from './ModalSafeArea'
@@ -95,6 +95,11 @@ export interface ServerProfilesManagerProps extends CommonServerProfileProps {
   onUpdateAll?: (force: boolean, onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<{ running: Array<ServerRunningChats & { name: string }>; failures: string | null; hubFirst: boolean }>
   /** Follows the deploy or Update & redeploy all the hub already runs when this list opens; resolves to null when it runs none. */
   onFollowRunningJob?: (onProgress: (entry: RemoteDeployProgressEntry) => void) => Promise<{ failures: string | null; restarted: boolean } | null>
+  /** Always-on Delegated Hub status and actions on the hub. */
+  onGetDelegatedHub?: () => Promise<DelegatedHubInfo | null>
+  onSetDelegatedHub?: (profileId: string, options?: { syncAuth?: boolean }) => Promise<{ delegated_hub: DelegatedHubStatus; auth_sync?: DelegatedHubSyncAuthResult | null }>
+  onClearDelegatedHub?: () => Promise<DelegatedHubStatus>
+  onSyncDelegatedHubAuth?: (profileId?: string) => Promise<DelegatedHubSyncAuthResult>
 }
 
 export interface ServerProfilesSheetProps extends ServerProfilesManagerProps {
@@ -213,6 +218,10 @@ export function ServerProfilesManager({
   onUpdateCli,
   onUpdateAll,
   onFollowRunningJob,
+  onGetDelegatedHub,
+  onSetDelegatedHub,
+  onClearDelegatedHub,
+  onSyncDelegatedHubAuth,
 }: ServerProfilesManagerProps) {
   const colors = usePalette()
   const [draft, setDraft] = useState<ServerProfileDraftValues | null>(() => initialServerProfileDraft(initialMode, profiles, activeProfileId))
@@ -533,6 +542,121 @@ export function ServerProfilesManager({
   }
 
   const [cliProfile, setCliProfile] = useState<string | null>(null)
+  const [delegatedHubInfo, setDelegatedHubInfo] = useState<DelegatedHubInfo | null>(null)
+
+  const refreshDelegatedHub = async () => {
+    if (!hubAvailable || !onGetDelegatedHub) {
+      setDelegatedHubInfo(null)
+      return
+    }
+    try {
+      setDelegatedHubInfo(await onGetDelegatedHub())
+    } catch {
+      setDelegatedHubInfo(null)
+    }
+  }
+  useEffect(() => {
+    if (!hubAvailable || !onGetDelegatedHub) {
+      setDelegatedHubInfo(null)
+      return
+    }
+    let open = true
+    void onGetDelegatedHub().then(info => { if (open) setDelegatedHubInfo(info) }, () => { if (open) setDelegatedHubInfo(null) })
+    return () => { open = false }
+  }, [hubAvailable, profiles.length])
+
+  const delegatedStatus = delegatedHubInfo?.status ?? null
+  const directRemoteIdSet = useMemo(() => new Set(delegatedHubInfo?.directRemoteIds ?? []), [delegatedHubInfo])
+  const delegatedRemoteIdSet = useMemo(() => new Set(delegatedHubInfo?.delegatedRemoteIds ?? []), [delegatedHubInfo])
+
+  const setAsDelegatedHub = async (profile: ServerProfileListItem, syncAuth: boolean) => {
+    if (!onSetDelegatedHub) return
+    setFeedback(null)
+    noteRow(profile.id, { kind: 'delegated-hub', working: true, text: 'Setting up Always-On Hub…' })
+    setBusy(`delegate:${profile.id}`)
+    try {
+      const result = await onSetDelegatedHub(profile.id, { syncAuth })
+      await refreshDelegatedHub()
+      noteRow(profile.id, null)
+      if (result.auth_sync) {
+        setFeedback({
+          tone: 'success',
+          message: result.auth_sync.synced.length
+            ? `Always-On Hub enabled. Copied auth to ${result.auth_sync.remote_name}: ${result.auth_sync.synced.join(', ')}.`
+            : `Always-On Hub enabled. No local provider auth found to copy to ${result.auth_sync.remote_name}.`,
+        })
+      } else {
+        setFeedback({ tone: 'success', message: `${profile.name} is now the Always-On Hub.` })
+      }
+    } catch (error) {
+      noteRow(profile.id, { kind: 'delegated-hub', failed: true, text: errorMessage(error) })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const promptSetDelegatedHub = (profile: ServerProfileListItem) => {
+    if (busy || !onSetDelegatedHub) return
+    Alert.alert(
+      `Set “${profile.name}” as Always-On Hub?`,
+      'Cross-server DMs, group chats, and other remotes stay online 24×7 when Mac sleeps. Local Mac chats stay usable even when offline.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Set only', onPress: () => { void setAsDelegatedHub(profile, false) } },
+        { text: 'Set & copy all auth', onPress: () => { void setAsDelegatedHub(profile, true) } },
+      ],
+    )
+  }
+
+  const syncDelegatedHubAuth = async () => {
+    if (busy || !onSyncDelegatedHubAuth) return
+    setFeedback(null)
+    setBusy('delegate-sync-auth')
+    try {
+      const result = await onSyncDelegatedHubAuth()
+      await refreshDelegatedHub()
+      setFeedback({
+        tone: 'success',
+        message: result.synced.length
+          ? `Copied auth to ${result.remote_name}: ${result.synced.join(', ')}.`
+          : `No local provider auth found to copy to ${result.remote_name}.`,
+      })
+    } catch (error) {
+      setFeedback({ tone: 'error', message: errorMessage(error) })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const confirmDisableDelegatedHub = () => {
+    if (busy || !onClearDelegatedHub) return
+    Alert.alert(
+      'Disable Always-On Hub?',
+      'Your Mac will return to standalone Hub mode immediately (even if the remote hub is offline). Existing chats and pairs on the remote hub are kept untouched.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Disable',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setFeedback(null)
+              setBusy('delegate-clear')
+              try {
+                await onClearDelegatedHub()
+                await refreshDelegatedHub()
+                setFeedback({ tone: 'neutral', message: 'Always-On Hub disabled.' })
+              } catch (error) {
+                setFeedback({ tone: 'error', message: errorMessage(error) })
+              } finally {
+                setBusy(null)
+              }
+            })()
+          },
+        },
+      ],
+    )
+  }
 
   const confirmRemove = (profile: ServerProfileListItem) => {
     if (busy) return
@@ -570,21 +694,28 @@ export function ServerProfilesManager({
   const row = (profile: ServerProfileListItem, drag?: () => void) => {
     const active = profile.id === activeProfileId
     const switching = profile.id === switchingProfileId || busy === `switch:${profile.id}`
+    const remoteId = hubProxyRemoteId(profile.serverUrl)
+    const isActiveDelegatedHub = Boolean(delegatedStatus?.active && remoteId && delegatedStatus.remote_id === remoteId)
+    const isDelegatedSubRemote = Boolean(remoteId && delegatedRemoteIdSet.has(remoteId))
+    const canSetDelegatedHub = Boolean(hubAvailable && remoteId && onSetDelegatedHub && !isActiveDelegatedHub && !isDelegatedSubRemote && (directRemoteIdSet.size === 0 || directRemoteIdSet.has(remoteId)))
     return <ServerManagementRow
       key={profile.id}
       profile={profile}
       active={active}
       switching={switching}
       disabled={Boolean(busy) || Boolean(switchingProfileId)}
-      removable={hubProxyRemoteId(profile.serverUrl) !== null || (nonProxiedCount > 1 && !active)}
+      removable={remoteId !== null || (nonProxiedCount > 1 && !active)}
+      delegatedHubBadge={isActiveDelegatedHub ? 'Always-On Hub' : isDelegatedSubRemote ? `via ${delegatedStatus?.remote_name || 'Hub'}` : null}
+      isDelegatedHub={isActiveDelegatedHub}
       onSwitch={() => { void switchProfile(profile.id) }}
       onEdit={() => openEdit(profile)}
       onDrag={drag}
       onRemove={() => confirmRemove(profile)}
       work={rowWork[profile.id] ?? null}
       redeployDisabled={redeploying || Boolean(updateAll?.working)}
-      onRedeploy={hubProxyRemoteId(profile.serverUrl) !== null ? () => { void redeploy(profile, false) } : undefined}
-      onToggleHidden={hubProxyRemoteId(profile.serverUrl) !== null ? () => { void setHidden(profile, !profile.hidden) } : undefined}
+      onRedeploy={remoteId !== null ? () => { void redeploy(profile, false) } : undefined}
+      onToggleHidden={remoteId !== null ? () => { void setHidden(profile, !profile.hidden) } : undefined}
+      onSetDelegatedHub={canSetDelegatedHub ? () => promptSetDelegatedHub(profile) : undefined}
       onUpdateCli={() => setCliProfile(cliProfile === profile.id ? null : profile.id)}
       cliChoices={cliProfile === profile.id}
       onChooseCli={backend => { setCliProfile(null); void updateCli(profile, backend) }}
@@ -610,6 +741,21 @@ export function ServerProfilesManager({
       {updateAllLog.length ? <View style={styles.deployLog}>
         {updateAllLog.map((entry, index) => <Text key={`${entry.phase}-${index}`} style={[styles.deployLogLine, { color: entry.phase === 'failed' ? colors.red : colors.muted }]} numberOfLines={2}>{entry.message}</Text>)}
       </View> : null}
+    </View> : null}
+
+    {delegatedStatus?.active ? <View style={[styles.delegatedHubCard, { backgroundColor: colors.raised, borderColor: colors.border }]}>
+      <View style={styles.delegatedHubCopy}>
+        <Text style={[styles.delegatedHubTitle, { color: colors.text }]}>{`Always-On Hub: ${delegatedStatus.remote_name || delegatedStatus.remote_id || 'Hub'}`}</Text>
+        <Text style={[styles.help, { color: delegatedStatus.reachable ? colors.muted : colors.orange }]}>
+          {delegatedStatus.reachable
+            ? `Online · reverse :${delegatedStatus.reverse_port ?? 17850}`
+            : 'Offline · local Mac chats remain usable'}
+        </Text>
+      </View>
+      <View style={styles.rowTools}>
+        {onSyncDelegatedHubAuth ? <RowTool icon={KeyRound} label={busy === 'delegate-sync-auth' ? 'Copying auth…' : 'Copy all auth'} accessibilityLabel="Copy all provider auth to Always-On Hub" busy={busy === 'delegate-sync-auth'} disabled={Boolean(busy)} onPress={() => { void syncDelegatedHubAuth() }} /> : null}
+        {onClearDelegatedHub ? <RowTool icon={X} label={busy === 'delegate-clear' ? 'Disabling…' : 'Disable'} accessibilityLabel="Disable Always-On Hub" busy={busy === 'delegate-clear'} disabled={Boolean(busy)} onPress={confirmDisableDelegatedHub} /> : null}
+      </View>
     </View> : null}
 
     <View style={[styles.profileList, { borderColor: colors.border }]}>
@@ -911,14 +1057,16 @@ export function ServerProfilesManager({
   </NestableScrollContainer>
 }
 
-interface RowWork { kind: 'redeploy' | 'cli' | 'hidden'; text: string; working?: boolean; failed?: boolean }
+interface RowWork { kind: 'redeploy' | 'cli' | 'hidden' | 'delegated-hub'; text: string; working?: boolean; failed?: boolean }
 
-function ServerManagementRow({ profile, active, switching, disabled, removable, work, redeployDisabled, onSwitch, onEdit, onDrag, onRemove, onRedeploy, onToggleHidden, cliChoices, onChooseCli, onUpdateCli }: {
+function ServerManagementRow({ profile, active, switching, disabled, removable, delegatedHubBadge, isDelegatedHub, work, redeployDisabled, onSwitch, onEdit, onDrag, onRemove, onRedeploy, onToggleHidden, onSetDelegatedHub, cliChoices, onChooseCli, onUpdateCli }: {
   profile: ServerProfileListItem
   active: boolean
   switching: boolean
   disabled: boolean
   removable: boolean
+  delegatedHubBadge?: string | null
+  isDelegatedHub?: boolean
   work: RowWork | null
   redeployDisabled: boolean
   onSwitch: () => void
@@ -928,6 +1076,7 @@ function ServerManagementRow({ profile, active, switching, disabled, removable, 
   onRemove: () => void
   onRedeploy?: () => void
   onToggleHidden?: () => void
+  onSetDelegatedHub?: () => void
   onUpdateCli: () => void
   cliChoices: boolean
   onChooseCli: (backend: Backend) => void
@@ -951,6 +1100,7 @@ function ServerManagementRow({ profile, active, switching, disabled, removable, 
       <View style={styles.profileTitleRow}>
         <Text style={[styles.profileName, { color: colors.text }]} numberOfLines={1}>{profile.name}</Text>
         {active ? <View style={[styles.activeBadge, { backgroundColor: `${colors.blue}20` }]}><Text style={[styles.activeBadgeText, { color: colors.blue }]}>Active</Text></View> : null}
+        {delegatedHubBadge ? <View style={[styles.activeBadge, { backgroundColor: isDelegatedHub ? `${colors.blue}20` : colors.raised }]}><Text style={[styles.activeBadgeText, { color: isDelegatedHub ? colors.blue : colors.muted }]}>{delegatedHubBadge}</Text></View> : null}
         {profile.hidden ? <View style={[styles.activeBadge, { backgroundColor: colors.raised }]}><Text style={[styles.activeBadgeText, { color: colors.muted }]}>Hidden</Text></View> : null}
         {profile.cachedUnreadCount > 0 ? <ServerUnreadBadge count={profile.cachedUnreadCount} /> : null}
       </View>
@@ -965,6 +1115,7 @@ function ServerManagementRow({ profile, active, switching, disabled, removable, 
         {cliChoices && (Object.keys(cliNames) as Backend[]).map(backend => <RowTool key={backend} icon={Download}
           label={cliNames[backend]} accessibilityLabel={`Update ${cliNames[backend]} on ${profile.name}`}
           busy={false} disabled={disabled} onPress={() => onChooseCli(backend)} />)}
+        {onSetDelegatedHub ? <RowTool icon={Cloud} label="Always-On Hub" accessibilityLabel={`Set ${profile.name} as Always-On Hub`} busy={work?.kind === 'delegated-hub' && Boolean(work.working)} disabled={disabled || Boolean(work?.working)} onPress={onSetDelegatedHub} /> : null}
         {onRedeploy ? <RowTool icon={RotateCw} label="Redeploy" accessibilityLabel={`Redeploy ${profile.name}`} busy={work?.kind === 'redeploy' && Boolean(work.working)} disabled={disabled || redeployDisabled || Boolean(work?.working)} onPress={onRedeploy} /> : null}
         {onToggleHidden ? <RowTool icon={profile.hidden ? Eye : EyeOff} label={profile.hidden ? 'Show' : 'Hide'} accessibilityLabel={profile.hidden ? `Show ${profile.name} in the server switcher` : `Hide ${profile.name} from the server switcher`} busy={work?.kind === 'hidden' && Boolean(work.working)} disabled={disabled || Boolean(work?.working)} onPress={onToggleHidden} /> : null}
       </View>
@@ -1062,6 +1213,9 @@ const styles = StyleSheet.create({
   managementHeading: { minHeight: 50, flexDirection: 'row', alignItems: 'center', gap: 10 },
   managementHeadingCopy: { flex: 1, minWidth: 0, gap: 3 },
   updateAll: { gap: 6, paddingBottom: 10 },
+  delegatedHubCard: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, padding: 11, gap: 8 },
+  delegatedHubCopy: { gap: 2 },
+  delegatedHubTitle: { fontSize: 13, fontWeight: '800' },
   sectionTitle: { fontSize: 14, fontWeight: '800' },
   help: { fontSize: 11, lineHeight: 16 },
   profileList: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, overflow: 'hidden' },

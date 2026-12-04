@@ -617,3 +617,129 @@ class HubAuthRuntimeDiagnosticTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(hub_probes), len(server.HUB_AUTH_BACKENDS))
         self.assertTrue(all(sock_ready for _, sock_ready in hub_probes))
 
+
+class GeminiHubDirectKeyCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.install = Path(temp.name)
+        proof = self.install / ".hub-provider-proof"
+        proof.write_text("d" * 64)
+        proof.chmod(0o600)
+        self.path = auth.socket_path(self.install)
+        self.addCleanup(shutil.rmtree, self.path.parent, True)
+        self.addCleanup(server.GEMINI_HUB_DIRECT_KEY_CACHE.clear)
+        self.addCleanup(server.gemini_gateway.mark_direct_reachable)
+        server.GEMINI_HUB_DIRECT_KEY_CACHE.clear()
+        server.gemini_gateway.mark_direct_reachable()
+
+    async def start_relay(self, answer_seconds=None):
+        program = ["import sys", "sys.path.insert(0, sys.argv[2])", "import hub_provider_auth as auth"]
+        if answer_seconds is not None:
+            program.append(f"auth.ANSWER_SECONDS = {answer_seconds}")
+        program.append("auth.remote_relay(sys.argv[1])")
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", "\n".join(program), str(self.install), str(Path(auth.__file__).parent),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        self.addAsyncCleanup(self.end_relay, proc)
+        return proc
+
+    async def end_relay(self, proc):
+        if proc.returncode is None:
+            proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), 3)
+
+    async def test_falls_back_to_in_memory_direct_key_when_hub_disconnects_unless_direct_in_cooldown(self):
+        relay = await self.start_relay()
+        issue = AsyncMock(return_value={
+            "accessToken": "relay-token-1",
+            "port": 44123,
+            "supportsAntigravity": True,
+            "directKey": "nvapi-cached-direct-key",
+        })
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                online = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+            self.assertEqual(online["direct_key"], "nvapi-cached-direct-key")
+            self.assertEqual(online["relay"], ("http://127.0.0.1:44123", "relay-token-1"))
+        finally:
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
+        self.assertFalse(self.path.exists())
+        # Clean disconnect while direct is reachable: in-memory key keeps Antigravity working offline.
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            offline = await asyncio.to_thread(server.resolve_hub_gemini_route, require_antigravity=True)
+        self.assertEqual(offline["direct_key"], "nvapi-cached-direct-key")
+        self.assertIsNone(offline["relay"])
+
+        # Silent hang on hub auth relay: short timeout triggers in-memory direct-key fallback promptly.
+        hanging = await self.start_relay(answer_seconds=30)
+        hanging.stdin.write(b"c" * 64 + b"\n")
+        await hanging.stdin.drain()
+        self.assertEqual(len(await asyncio.wait_for(hanging.stdout.readline(), 5)), 65)
+        await wait_until(lambda: self.path.is_socket(), 5)
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install), \
+                patch.object(server, "GEMINI_HUB_CACHED_REQUEST_TIMEOUT_SECONDS", 0.25):
+            started = time.monotonic()
+            stalled = await asyncio.to_thread(server.resolve_hub_gemini_route)
+            elapsed = time.monotonic() - started
+        self.assertEqual(stalled["direct_key"], "nvapi-cached-direct-key")
+        self.assertIsNone(stalled["relay"])
+        self.assertLess(elapsed, 2.0)
+
+        # When direct is already known unreachable (cooldown), offline hub must fail closed with HubTransportError.
+        await self.end_relay(hanging)
+        server.gemini_gateway.mark_direct_unreachable()
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubTransportError):
+                await asyncio.to_thread(server.resolve_hub_gemini_route)
+
+        # No credential file is written to disk.
+        self.assertEqual(sorted(p.name for p in self.install.iterdir()), [".hub-provider-proof"])
+
+    async def test_evicts_cached_direct_key_when_hub_omits_it_or_denies_grant(self):
+        responses = iter([
+            {"accessToken": "relay-1", "port": 44123, "supportsAntigravity": True, "directKey": "nvapi-key-1"},
+            {"accessToken": "relay-2", "port": 44123, "supportsAntigravity": True},
+            {"accessToken": "relay-3", "port": 44123, "supportsAntigravity": True, "directKey": "nvapi-key-2"},
+            RuntimeError("revoked"),
+        ])
+
+        async def issue(_backend, _previous, _refresh):
+            item = next(responses)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        relay = await self.start_relay()
+        forward = asyncio.create_task(auth.forward_requests(relay, "d" * 64, issue))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+                r1 = await asyncio.to_thread(server.resolve_hub_gemini_route)
+                self.assertEqual(r1["direct_key"], "nvapi-key-1")
+                # Hub omits directKey (e.g. AGENTSDOCK_HUB_GEMINI_DIRECT_AUTH=0 or key removed): cache evicted.
+                r2 = await asyncio.to_thread(server.resolve_hub_gemini_route)
+                self.assertEqual(r2["direct_key"], "")
+                self.assertEqual(r2["relay"], ("http://127.0.0.1:44123", "relay-2"))
+                self.assertEqual(server.GEMINI_HUB_DIRECT_KEY_CACHE, {})
+
+                r3 = await asyncio.to_thread(server.resolve_hub_gemini_route)
+                self.assertEqual(r3["direct_key"], "nvapi-key-2")
+                # Hub denies grant: cache evicted.
+                with self.assertRaises(auth.HubLoginError) as ctx:
+                    await asyncio.to_thread(server.resolve_hub_gemini_route)
+                self.assertNotIsInstance(ctx.exception, auth.HubTransportError)
+                self.assertEqual(server.GEMINI_HUB_DIRECT_KEY_CACHE, {})
+        finally:
+            await self.end_relay(relay)
+            await asyncio.wait_for(forward, 3)
+
+        # After eviction, subsequent offline disconnect fails closed.
+        with patch.object(server, "HUB_PROVIDER_INSTALL", self.install):
+            with self.assertRaises(auth.HubTransportError):
+                await asyncio.to_thread(server.resolve_hub_gemini_route)
+

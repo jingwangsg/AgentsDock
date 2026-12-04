@@ -88,6 +88,8 @@ import type {
   QueuedCrossChatDeliveryIdentity,
   QueuedRunNowResponse,
   ClaudeSendNowResponse,
+  DelegatedHubStatus,
+  DelegatedHubSyncAuthResult,
   QueuedTurn,
   RemoteServer,
   RemoteServerDeployInput,
@@ -979,8 +981,32 @@ export class AgentServerClient {
   // server can deploy and proxy other AgentsServer installs it reaches by
   // SSH. Never returns a remote's own token; the client keeps using the hub's.
   /** `running_job_id`: the deploy or update-all job the hub runs now; a hub from before the field sends none. */
-  listRemoteServers(): Promise<{ servers: RemoteServer[]; running_job_id?: string | null }> {
+  listRemoteServers(): Promise<{ servers: RemoteServer[]; running_job_id?: string | null; delegated_hub?: DelegatedHubStatus }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers')
+  }
+  getDelegatedHub(): Promise<{ delegated_hub: DelegatedHubStatus }> {
+    return this.privilegedNativeRequest('/api/admin/remote-servers/delegated-hub')
+  }
+  setDelegatedHub(input: { remoteId: string; syncAuth?: boolean; reversePort?: number; proxyRemotes?: boolean; registerSelf?: boolean }): Promise<{ delegated_hub: DelegatedHubStatus; auth_sync?: DelegatedHubSyncAuthResult | null }> {
+    return this.privilegedNativeRequest('/api/admin/remote-servers/delegated-hub', {
+      method: 'PUT',
+      body: JSON.stringify({
+        remote_id: input.remoteId,
+        sync_auth: input.syncAuth === true,
+        ...(input.reversePort !== undefined ? { reverse_port: input.reversePort } : {}),
+        ...(input.proxyRemotes !== undefined ? { proxy_remotes: input.proxyRemotes } : {}),
+        ...(input.registerSelf !== undefined ? { register_self: input.registerSelf } : {})
+      })
+    })
+  }
+  clearDelegatedHub(): Promise<{ delegated_hub: DelegatedHubStatus }> {
+    return this.privilegedNativeRequest('/api/admin/remote-servers/delegated-hub', { method: 'DELETE' })
+  }
+  syncDelegatedHubAuth(remoteId?: string): Promise<DelegatedHubSyncAuthResult> {
+    return this.privilegedNativeRequest('/api/admin/remote-servers/delegated-hub/sync-auth', {
+      method: 'POST',
+      body: JSON.stringify(remoteId ? { remote_id: remoteId, promote_standalone_hub: true } : { promote_standalone_hub: true })
+    })
   }
   startRemoteDeploy(input: RemoteServerDeployInput): Promise<{ job_id: string }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers/deploy', {
@@ -3831,6 +3857,10 @@ function isPrivilegedNativeControlTarget(
   if (path === '/api/admin/remote-servers/deploy') return !target.search && method === 'POST'
   if (path === '/api/admin/remote-servers/hub/restart') return !target.search && method === 'POST'
   if (path === '/api/admin/remote-servers/update-all') return !target.search && method === 'POST'
+  if (path === '/api/admin/remote-servers/delegated-hub') {
+    return !target.search && (method === 'GET' || method === 'PUT' || method === 'DELETE')
+  }
+  if (path === '/api/admin/remote-servers/delegated-hub/sync-auth') return !target.search && method === 'POST'
   if (path === '/api/admin/remote-servers/order') return !target.search && method === 'PUT'
   if (/^\/api\/admin\/remote-servers\/[A-Za-z0-9_-]{1,128}$/.test(path)) return !target.search && (method === 'DELETE' || method === 'PATCH')
   if (/^\/api\/admin\/remote-servers\/[A-Za-z0-9_-]{1,128}\/redeploy$/.test(path)) return !target.search && method === 'POST'

@@ -17,7 +17,8 @@ from gemini_gateway import GatewayError, HUB_MODEL_PREFIX
 import gemini_history
 from gemini_history import session_id
 
-DEFAULT_MODEL = "gemini-4-argon"
+DEFAULT_MODEL = "gemini-4-neon"
+DEFAULT_EFFORT = "xhigh"
 DEFAULT_PERMISSION_MODE = "full_access"
 # AgentsDock's permission modes and the Antigravity session mode each runs in. Full access adds the CLI's own
 # --dangerously-skip-permissions, which approves every tool without asking.

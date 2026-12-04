@@ -40,6 +40,9 @@ import type {
   QueuedRunStatus,
   QueuedTurn,
   RemoteServer,
+  DelegatedHubInfo,
+  DelegatedHubStatus,
+  DelegatedHubSyncAuthResult,
   RemoteServerDeployJob,
   ServerRunningChats,
   RemoteServerDeployLogEntry,
@@ -152,7 +155,7 @@ import {
 const MIN_API_CONTRACT = 8
 const SEMANTIC_PAGING_API_CONTRACT = 9
 const TAIL_LIMIT = 240
-const SEMANTIC_TAIL_LIMIT = 48
+const SEMANTIC_TAIL_LIMIT = 20
 const SEMANTIC_OLDER_LIMIT = 96
 const LEGACY_OLDER_LIMIT = 240
 const OLDER_TARGET_EVENTS = 96
@@ -182,6 +185,7 @@ let healthFailureCount = 0
 let syncInFlight: { sessionId: string; epoch: number; promise: Promise<void> } | null = null
 let syncRecovery: { key: string; attempt: number; timer: ReturnType<typeof setTimeout> | null } | null = null
 let refreshSessionsInFlight: { scope: ConnectionScope; promise: Promise<void> } | null = null
+let reconnectSessionsInFlight: Promise<unknown> | null = null
 let refreshJobsInFlight: { scope: ConnectionScope; promise: Promise<void>; dirty: boolean } | null = null
 // Live events arrive in bursts (turn_finished plus its codex_* trailers, several
 // artifacts per tool call); the follow-up fetch runs once per quiet burst.
@@ -926,6 +930,10 @@ interface AppState {
    * `restarted`: the job ended with the hub's restart.
    */
   followRunningHubJob(onProgress: (entry: RemoteServerDeployLogEntry) => void): Promise<{ failures: string | null; restarted: boolean } | null>
+  getDelegatedHub(): Promise<DelegatedHubInfo | null>
+  setDelegatedHub(profileId: string, options?: { syncAuth?: boolean }): Promise<{ delegated_hub: DelegatedHubStatus; auth_sync?: DelegatedHubSyncAuthResult | null }>
+  clearDelegatedHub(): Promise<DelegatedHubStatus>
+  syncDelegatedHubAuth(profileId?: string): Promise<DelegatedHubSyncAuthResult>
   /** Server list "Update CLI" on any saved server; resolves with the CLI's last output line. */
   updateServerCli(profileId: string, backend: Backend): Promise<string>
   updateServerProfile(profileId: string, patch: UpdateServerProfileInput): Promise<void>
@@ -1220,9 +1228,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async probeInactiveProfiles() {
     const inactive = get().profiles.filter(profile => profile.id !== get().activeProfileId && profile.serverConfigured)
-    // Two at a time, like the desktop: a hub proxies every remote through one connection.
-    for (let index = 0; index < inactive.length; index += 2) {
-      await Promise.all(inactive.slice(index, index + 2).map(async profile => {
+    // Hub-proxied remotes share one host (and OkHttp's 5-connection-per-host cap) with the active chat;
+    // probe one at a time when a hub proxy is involved and yield while active chat sync/reconnect is in flight.
+    const activeHub = hubProxyBaseURL(get().serverURL) ?? normalizeServerURL(get().serverURL)
+    const sharesActiveHost = inactive.some(profile => (hubProxyBaseURL(profile.serverURL) ?? normalizeServerURL(profile.serverURL)) === activeHub)
+    const batchSize = sharesActiveHost ? 1 : 2
+    for (let index = 0; index < inactive.length; index += batchSize) {
+      const blocking = reconnectInFlight?.promise ?? syncInFlight?.promise
+      if (blocking) await blocking.catch(() => undefined)
+      if (NativeAppState.currentState !== 'active') return
+      await Promise.all(inactive.slice(index, index + batchSize).map(async profile => {
         let patch: Parameters<typeof updateProfileRuntime>[2]
         let remotesKey: string | null = null
         let token = ''
@@ -1390,6 +1405,75 @@ export const useAppStore = create<AppState>((set, get) => ({
       // A registry list fetched before the rename would put the old name back.
       hubRegistryEdits += 1
       await reconcileHubRegistry({ profileId: hub.id, serverURL: hubURL, client }, () => true, set, get)
+    } finally {
+      client.dispose()
+    }
+  },
+
+  async getDelegatedHub() {
+    const hub = hubProfile(get())
+    if (!hub) return null
+    const hubURL = normalizeServerURL(hub.serverURL)
+    const client = new AgentServerClient(hubURL, await loadProfileToken(hub.id, hub.credentialVersion))
+    try {
+      const listing = await client.remoteServers()
+      const status = listing.delegated_hub ?? (await client.delegatedHub().catch(() => null))?.delegated_hub
+      if (!status) return null
+      const directRemoteIds: string[] = []
+      const delegatedRemoteIds: string[] = []
+      for (const server of listing.servers) {
+        if (server.delegated_via) delegatedRemoteIds.push(server.id)
+        else if (server.transport !== 'loopback') directRemoteIds.push(server.id)
+      }
+      return { status, directRemoteIds, delegatedRemoteIds }
+    } catch {
+      return null
+    } finally {
+      client.dispose()
+    }
+  },
+
+  async setDelegatedHub(profileId, options) {
+    const profile = get().profiles.find(value => value.id === profileId)
+    const remoteId = profile ? hubProxyRemoteId(profile.serverURL) : null
+    const hubURL = profile ? hubProxyBaseURL(profile.serverURL) : null
+    const hub = hubURL ? get().profiles.find(value => normalizeServerURL(value.serverURL) === hubURL) : undefined
+    if (!remoteId || !hubURL || !hub) throw new Error('Only direct remote servers of the hub can be set as the Always-On Hub.')
+    const client = new AgentServerClient(hubURL, await loadProfileToken(hub.id, hub.credentialVersion))
+    try {
+      const result = await client.setDelegatedHub({ remote_id: remoteId, sync_auth: options?.syncAuth === true })
+      hubRegistryEdits += 1
+      await reconcileHubRegistry({ profileId: hub.id, serverURL: hubURL, client }, () => true, set, get)
+      return result
+    } finally {
+      client.dispose()
+    }
+  },
+
+  async clearDelegatedHub() {
+    const hub = hubProfile(get())
+    if (!hub) throw new Error('No hub profile is configured.')
+    const hubURL = normalizeServerURL(hub.serverURL)
+    const client = new AgentServerClient(hubURL, await loadProfileToken(hub.id, hub.credentialVersion))
+    try {
+      const { delegated_hub } = await client.clearDelegatedHub()
+      hubRegistryEdits += 1
+      await reconcileHubRegistry({ profileId: hub.id, serverURL: hubURL, client }, () => true, set, get)
+      return delegated_hub
+    } finally {
+      client.dispose()
+    }
+  },
+
+  async syncDelegatedHubAuth(profileId) {
+    const hub = hubProfile(get())
+    if (!hub) throw new Error('No hub profile is configured.')
+    const profile = profileId ? get().profiles.find(value => value.id === profileId) : undefined
+    const remoteId = profile ? hubProxyRemoteId(profile.serverURL) ?? undefined : undefined
+    const hubURL = normalizeServerURL(hub.serverURL)
+    const client = new AgentServerClient(hubURL, await loadProfileToken(hub.id, hub.credentialVersion))
+    try {
+      return await client.syncDelegatedHubAuth(remoteId)
     } finally {
       client.dispose()
     }
@@ -1665,90 +1749,91 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (pauseReconnectForInactiveApp(scope, set)) return
     if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
     healthFailureCount = 0
+    scope.client.nudgeStreams()
     if (!usesSecondAddress(scope) && hubProxyRemoteId(get().serverURL) === null) learnConnectProof(scope.profileId, health)
-    set(state => ({
-      connected: true,
-      // Identity and credentials are authoritative once health validation
-      // succeeds. Do not keep the composer disabled while the independent
-      // session-list refresh finishes (it may be slow on a busy server).
-      connecting: false,
-      serverConfigured: true,
-      health,
-      activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
-      profiles: updateProfileRuntime(state.profiles, scope.profileId, {
-        connectionState: 'online',
-        lastConnectionError: null,
-        lastConnectionCheckedAt: Date.now(),
-        serverVersion: healthVersion(health),
-      }),
-    }))
-    requestNotificationPermissionOnce()
-    void reconcileHubRemoteServers(scope, set, get)
-    const sessionRead = sessionMutations.captureRead()
-    const sessionsRequest = Promise.allSettled([scope.client.sessions()] as const)
-    // The catalog takes the server seconds to build (it probes the CLIs) and changes only with them: kept across
-    // reconnects to the same server process, read again after a restart. RuntimeHealth's Refresh rechecks the CLIs.
-    const cachedRuntime = get().runtime
-    const heldRuntime = health.server_instance_id && runtimeServerInstance === health.server_instance_id
-      && !(health.runtimes?.gemini?.status === 'ready' && !cachedRuntime?.backends.gemini?.available) ? cachedRuntime : null
-    const optionalRequests = Promise.allSettled([heldRuntime ?? scope.client.runtimeCatalog(), scope.client.jobs()] as const)
-    void optionalRequests.then(([runtimeResult, jobsResult]) => {
-      if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope)) return
-      if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
-      if (runtimeResult.status === 'fulfilled') runtimeServerInstance = health.server_instance_id
+    const releaseSyncPriority = scope.client.enterSyncPriority()
+    try {
       set(state => ({
-        runtime: runtimeResult.status === 'fulfilled' ? runtimeResult.value : state.runtime,
-        jobs: jobsResult.status === 'fulfilled' ? jobsResult.value : state.jobs,
-      }))
-    })
-
-    const [sessionsResult] = await sessionsRequest
-    if (pauseReconnectForInactiveApp(scope, set)) return
-    if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
-    if (
-      sessionsResult.status === 'rejected'
-      && isDefinitiveValidationFailure(sessionsResult.reason, errorMessage(sessionsResult.reason))
-    ) {
-      forceValidationOffline(scope, errorMessage(sessionsResult.reason), set)
-      return
-    }
-    const incomingSessions = sessionsResult.status === 'fulfilled' ? sessionsResult.value : get().sessions
-    let selected = get().selectedSessionId
-    if (sessionsResult.status === 'fulfilled' && (!selected || !incomingSessions.some(value => value.id === selected))) {
-      selected = firstListedSession(incomingSessions)?.id ?? null
-    }
-    let sessions = incomingSessions
-    set(state => {
-      sessions = sessionsResult.status === 'fulfilled'
-        ? mergeSessionState(incomingSessions, state.sessions, sessionRead)
-        : state.sessions
-      return {
         connected: true,
+        // Identity and credentials are authoritative once health validation
+        // succeeds. Do not keep the composer disabled while the independent
+        // session-list refresh finishes (it may be slow on a busy server).
         connecting: false,
+        serverConfigured: true,
         health,
-        sessions,
+        activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
         profiles: updateProfileRuntime(state.profiles, scope.profileId, {
-          connectionState: sessionsResult.status === 'fulfilled' ? 'online' : 'degraded',
-          cachedUnreadCount: unreadCount(sessions),
-          lastConnectionError: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
+          connectionState: 'online',
+          lastConnectionError: null,
           lastConnectionCheckedAt: Date.now(),
           serverVersion: healthVersion(health),
         }),
-        activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
-        selectedSessionId: selected,
-        error: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
+      }))
+      requestNotificationPermissionOnce()
+      void reconcileHubRemoteServers(scope, set, get)
+      const sessionRead = sessionMutations.captureRead()
+      const sessionsRequest = Promise.allSettled([scope.client.sessions()] as const)
+      reconnectSessionsInFlight = sessionsRequest
+      void sessionsRequest.finally(() => { if (reconnectSessionsInFlight === sessionsRequest) reconnectSessionsInFlight = null })
+      // When a chat is already selected, start its timeline sync in parallel with the chat list
+      // instead of paying two serial round trips over Tailscale before the open chat begins syncing.
+      const initialSelected = get().selectedSessionId
+      let initialSelectionError: unknown = null
+      const initialSelectionPromise = initialSelected
+        ? get().selectSession(initialSelected, scope.generation, { preserveSurface: true }).catch(error => {
+          initialSelectionError = error
+        })
+        : null
+
+      const [sessionsResult] = await sessionsRequest
+      if (pauseReconnectForInactiveApp(scope, set)) return
+      if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
+      if (
+        sessionsResult.status === 'rejected'
+        && isDefinitiveValidationFailure(sessionsResult.reason, errorMessage(sessionsResult.reason))
+      ) {
+        forceValidationOffline(scope, errorMessage(sessionsResult.reason), set)
+        return
       }
-    })
-    void updateBadge(get())
-    // Read tabs now rather than at the next chat-list poll, a minute away.
-    if (health.surfaces_revision !== undefined) void get().refreshSurfaces(scope.generation)
-    if (health.capabilities?.group_chats_v1?.available === true) void get().refreshGroupChats(scope.generation)
-    // Only with the chat list loaded: a server without a shared folder order takes this device's, built from the chats' folders.
-    if (sessionsResult.status === 'fulfilled') void syncFolderOrder(scope, health)
-    const saves: Promise<void>[] = [saveCurrentWorkspace(get)]
-    if (sessionsResult.status === 'fulfilled') saves.push(saveCachedSessions(scope.namespace, sessions))
-    void Promise.all(saves).catch(error => { if (connectionIsCurrent(scope)) set({ error: errorMessage(error) }) })
-      if (selected) {
+      const incomingSessions = sessionsResult.status === 'fulfilled' ? sessionsResult.value : get().sessions
+      let selected = get().selectedSessionId
+      if (sessionsResult.status === 'fulfilled' && (!selected || !incomingSessions.some(value => value.id === selected))) {
+        selected = firstListedSession(incomingSessions)?.id ?? null
+      }
+      let sessions = incomingSessions
+      set(state => {
+        sessions = sessionsResult.status === 'fulfilled'
+          ? mergeSessionState(incomingSessions, state.sessions, sessionRead)
+          : state.sessions
+        return {
+          connected: true,
+          connecting: false,
+          health,
+          sessions,
+          profiles: updateProfileRuntime(state.profiles, scope.profileId, {
+            connectionState: sessionsResult.status === 'fulfilled' ? 'online' : 'degraded',
+            cachedUnreadCount: unreadCount(sessions),
+            lastConnectionError: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
+            lastConnectionCheckedAt: Date.now(),
+            serverVersion: healthVersion(health),
+          }),
+          activeSessionIds: reconcileHealthActiveSessions(health, state.activeSessionIds, activeRevisionAtRequest, activeSessionRevision),
+          selectedSessionId: selected,
+          error: sessionsResult.status === 'rejected' ? errorMessage(sessionsResult.reason) : null,
+        }
+      })
+      void updateBadge(get())
+      const saves: Promise<void>[] = [saveCurrentWorkspace(get)]
+      if (sessionsResult.status === 'fulfilled') saves.push(saveCachedSessions(scope.namespace, sessions))
+      void Promise.all(saves).catch(error => { if (connectionIsCurrent(scope)) set({ error: errorMessage(error) }) })
+
+      if (selected && selected === initialSelected && initialSelectionPromise) {
+        await initialSelectionPromise
+        if (initialSelectionError && !isStaleConnectionError(initialSelectionError, scope) && get().selectedSessionId === selected) {
+          const message = errorMessage(initialSelectionError)
+          set({ error: message, loadingSessionId: null, liveConnected: false, syncSessionId: selected, syncStatus: 'error', syncError: message })
+        }
+      } else if (selected) {
         try {
           await get().selectSession(selected, undefined, { preserveSurface: true })
         } catch (error) {
@@ -1760,6 +1845,38 @@ export const useAppStore = create<AppState>((set, get) => ({
         stopSelectedStream()
         set({ syncSessionId: null, syncStatus: 'idle', syncError: null, lastTimelineSyncAt: null })
       }
+      // Critical chat list + open chat timeline are done: release background reads now.
+      releaseSyncPriority()
+      // The catalog takes the server seconds to build (it probes the CLIs) and changes only with them: kept across
+      // reconnects to the same server process, read again after a restart. RuntimeHealth's Refresh rechecks the CLIs.
+      const cachedRuntime = get().runtime
+      const heldRuntime = health.server_instance_id && runtimeServerInstance === health.server_instance_id
+        && !(health.runtimes?.gemini?.status === 'ready' && !cachedRuntime?.backends.gemini?.available) ? cachedRuntime : null
+      const optionalRequests = Promise.allSettled([heldRuntime ?? scope.client.runtimeCatalog(), scope.client.jobs()] as const)
+      void optionalRequests.then(([runtimeResult, jobsResult]) => {
+        if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope)) return
+        if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
+        if (runtimeResult.status === 'fulfilled') runtimeServerInstance = health.server_instance_id
+        set(state => ({
+          runtime: runtimeResult.status === 'fulfilled' ? runtimeResult.value : state.runtime,
+          jobs: jobsResult.status === 'fulfilled' ? jobsResult.value : state.jobs,
+        }))
+      })
+      // Read tabs now rather than at the next chat-list poll, a minute away; skip unchanged revisions.
+      if (health.surfaces_revision !== undefined && health.surfaces_revision !== get().surfacesRevision) {
+        void get().refreshSurfaces(scope.generation)
+      }
+      if (
+        health.capabilities?.group_chats_v1?.available === true
+        && (hubProxyRemoteId(get().serverURL) !== null || health.group_chats_revision === undefined || health.group_chats_revision !== get().groupChatsRevision)
+      ) {
+        void get().refreshGroupChats(scope.generation)
+      }
+      // Only with the chat list loaded: a server without a shared folder order takes this device's, built from the chats' folders.
+      if (sessionsResult.status === 'fulfilled') void syncFolderOrder(scope, health)
+    } finally {
+      releaseSyncPriority()
+    }
     })()
     reconnectInFlight = { scope: requestedScope, promise: operation }
     try {
@@ -1943,6 +2060,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const acceptedValidationRevision = scope.client.validationRevision
       if (!validatedRevisionIsCurrent(scope, acceptedValidationRevision)) return
       healthFailureCount = 0
+      if (!get().liveConnected) scope.client.nudgeStreams()
       let sessions: Session[]
       const sessionRead = sessionMutations.captureRead()
       try {
@@ -2503,17 +2621,31 @@ export const useAppStore = create<AppState>((set, get) => ({
       const sessionRead = sessionMutations.captureRead()
       const existingAtStart = get().snapshots[sessionId]
       const eventIdsAtStart = new Set(existingAtStart?.events.map(event => event.id) ?? [])
+      const after = snapshotLatestSeq(existingAtStart)
+      const knownSession = get().sessions.find(value => value.id === sessionId)
+      const knownRewind = Boolean(
+        existingAtStart?.events.length
+        && knownSession?.history_revision != null
+        && knownSession.history_revision > 0
+        && (existingAtStart.historyRevision ?? 0) < knownSession.history_revision,
+      )
+      const knownOverflow = Boolean(
+        existingAtStart
+        && knownSession?.latest_event_seq != null
+        && knownSession.latest_event_seq - after > TAIL_LIMIT,
+      )
       // Trusted cached snapshots can reconcile through the server's fast
-      // append-only delta path. Full tails are reserved for cold/manual loads.
-      const fullTail = reason === 'manual' || !existingAtStart
+      // append-only delta path. Full tails are reserved for cold/manual loads
+      // or gaps already known from session summaries to exceed a delta page.
+      const fullTail = reason === 'manual' || !existingAtStart || knownRewind || knownOverflow
       const shouldRefreshSubagents = reason === 'selection' || reason === 'manual' || reason === 'foreground'
       const supportsSemanticPaging = (get().health?.api_contract_version ?? 0) >= SEMANTIC_PAGING_API_CONTRACT
       const streamIsLive = get().liveConnected && hasSelectedStream(sessionId)
       const exposeProgress = !streamIsLive && (fullTail || get().syncStatus !== 'live')
       if (exposeProgress) set({ syncSessionId: sessionId, syncStatus: 'syncing', syncError: null })
+      const releaseSyncPriority = scope.client.enterSyncPriority()
       try {
         let fullTailSemanticPaging: boolean | null = existingAtStart?.semanticPaging ?? null
-        const after = snapshotLatestSeq(existingAtStart)
         const subagentsPromise = fullTail && shouldRefreshSubagents && !get().workspaceAdopting
           ? scope.client.subagents(sessionId).catch(() => null)
           : null
@@ -2569,17 +2701,20 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         })
         cancelSyncRecovery(set)
+        // Open or wake the live stream BEFORE snapshot JSON serialization and secondary fetches
+        // so the WebSocket handshake never queues behind files/subagents or AsyncStorage work.
+        if (!hasSelectedStream(sessionId)) startSelectedStream(sessionId, next.latestSeq ?? snapshotLatestSeq(next), epoch, set, get)
+        else if (get().liveConnected) set({ syncStatus: 'live' })
+        else scope.client.nudgeStreams()
+        releaseSyncPriority()
         scheduleLiveSnapshotSave(scope, next, true)
         if (shouldRefreshSubagents) {
           void get().refreshFiles(sessionId)
           if (!subagentsPromise) void get().refreshSubagents(sessionId)
         }
-
-        if (!hasSelectedStream(sessionId)) startSelectedStream(sessionId, next.latestSeq ?? snapshotLatestSeq(next), epoch, set, get)
-        else if (get().liveConnected) set({ syncStatus: 'live' })
         // A chat list read that is on its way was computed before this receipt and would bring the old read marker
         // back, so the receipt waits for it. On return to the app this catch-up finishes before that read.
-        const chatListRead = refreshSessionsInFlight?.promise
+        const chatListRead = refreshSessionsInFlight?.promise ?? reconnectSessionsInFlight
         if (chatListRead) {
           void chatListRead.catch(() => undefined).then(() => {
             // Not on a connection that this read took offline or that was replaced in the meantime.
@@ -2614,6 +2749,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...(reason === 'manual' ? { error: message } : {}),
         })
         if (transient) scheduleSyncRecovery(scope, sessionId, epoch, get, set)
+      } finally {
+        releaseSyncPriority()
       }
     })()
     const inFlight = { sessionId, epoch, promise }
@@ -6129,7 +6266,8 @@ function startForegroundRefreshTimer(get: () => AppState, set: (value: Partial<A
   refreshTimer = setInterval(() => {
     if (NativeAppState.currentState !== 'active' || !shouldAutoConnectServer(get())) return
     // Separate flags: a slow inactive server must not hold back the active server's refresh.
-    if (!inactiveProbeInFlight) {
+    // Skip inactive host probes while the active chat is still reconnecting or syncing.
+    if (!inactiveProbeInFlight && !reconnectInFlight && !syncInFlight && get().syncStatus !== 'syncing') {
       inactiveProbeInFlight = true
       void get().probeInactiveProfiles().finally(() => { inactiveProbeInFlight = false })
     }
@@ -6292,11 +6430,10 @@ function installAppLifecycle(
       if (NativeAppState.currentState !== 'active') return
       const reconnecting = !get().connected
       if (!reconnecting) {
-        // refreshSessions reads the server's health, then the chat list. The open chat's catch-up needs neither, so
-        // it starts first: on a remote behind the hub each of those reads is a round trip of its own (0.5 s to an
-        // OCI remote, measured 2026-11-13). It is the sync refreshSessions used to start once the chat list had
-        // arrived. A server whose identity changed while the app was away answers it with "chat not found" at
-        // most; the health read then takes the connection offline as before, and no receipt is written to it.
+        // refreshSessions reads the server's health, then the chat list. The open chat's catch-up starts first and
+        // holds sync priority so background reads (surfaces, group chats, runtime catalog, files, composer hooks)
+        // yield OkHttp's 5-connection host pool until the open chat's timeline page lands and its stream opens.
+        // refreshSessions still launches beside it so markRead waits for the list and identity changes still fence.
         void get().syncSelectedSession('recovery')
         await get().refreshSessions()
         reloadRuntimeIfUnchanged(get, set)

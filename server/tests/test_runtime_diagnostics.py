@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import subprocess
@@ -1706,6 +1707,54 @@ class CodexNativeModelRefreshTests(unittest.IsolatedAsyncioTestCase):
             ("mirror", {"force": False}), ("discover", {"force_runtime_probe": False}),
             ("mirror", {"force": True}), ("discover", {"force_runtime_probe": True}),
         ])
+
+    async def test_catalog_route_caches_and_coalesces_non_refresh_reads(self) -> None:
+        agent_server.RUNTIME_CATALOG_CACHE.clear()
+        calls: list[dict] = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def discover(**kwargs):
+            calls.append(kwargs)
+            started.set()
+            release.wait(timeout=5)
+            return {
+                "generated_at": "2026-12-04T00:00:00Z",
+                "backends": {
+                    "cursor": {
+                        "models": [{"value": "auto", "label": "Auto"}],
+                        "model_source": "agent --list-models",
+                        "available": True,
+                    },
+                },
+            }
+
+        with patch.object(agent_server, "refresh_codex_app_server_binary", AsyncMock()), \
+                patch.object(agent_server, "refresh_codex_app_server_login", AsyncMock()), \
+                patch.object(agent_server, "refresh_codex_native_models", AsyncMock()), \
+                patch.object(agent_server, "refresh_claude_native_models", AsyncMock()), \
+                patch.object(agent_server, "discover_runtime_catalog", side_effect=discover):
+            first = asyncio.create_task(agent_server.runtime_catalog())
+            await asyncio.to_thread(started.wait, 5)
+            second = asyncio.create_task(agent_server.runtime_catalog())
+            await asyncio.sleep(0.02)
+            release.set()
+            r1, r2 = await asyncio.gather(first, second)
+            r3 = await agent_server.runtime_catalog()
+            self.assertEqual(len(calls), 1, "concurrent and cached non-refresh catalog reads must share one probe")
+            self.assertEqual(r1, r2)
+            self.assertEqual(r1, r3)
+
+            # A diagnostic mutation bumps the generation and invalidates the cached catalog.
+            agent_server.record_runtime_success("cursor")
+            await agent_server.runtime_catalog()
+            self.assertEqual(len(calls), 2)
+
+            # Explicit refresh always bypasses cache.
+            await agent_server.runtime_catalog(refresh=True)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[-1], {"force_runtime_probe": True})
+        agent_server.RUNTIME_CATALOG_CACHE.clear()
 
 if __name__ == "__main__":
     unittest.main()

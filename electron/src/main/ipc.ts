@@ -271,6 +271,13 @@ export function registerIpc(
   handleWithEvent('remote-servers:follow-running-job', event => service.followRunningHubJob(progress => {
     if (!event.sender.isDestroyed()) event.sender.send('remote-servers:running-job-progress', progress)
   }))
+  handle('remote-servers:delegated-hub:get', () => service.getDelegatedHub())
+  handle('remote-servers:delegated-hub:set', (profileId, options) => service.setDelegatedHub(
+    typeof profileId === 'string' ? profileId : '',
+    options && typeof options === 'object' ? { syncAuth: (options as { syncAuth?: unknown }).syncAuth === true } : undefined
+  ))
+  handle('remote-servers:delegated-hub:clear', () => service.clearDelegatedHub())
+  handle('remote-servers:delegated-hub:sync-auth', profileId => service.syncDelegatedHubAuth(typeof profileId === 'string' ? profileId : undefined))
   handle('servers:update-cli', (profileId, backend) => service.updateServerRuntimeCli(profileId, backend))
   handle('hub:adopt-local-token', token => service.retryLocalHubToken(typeof token === 'string' ? token : undefined))
   handle('hub:local-token-files', () => localHubConfigDirs().map(dir => join(dir, 'env')))

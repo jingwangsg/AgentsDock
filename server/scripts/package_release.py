@@ -78,6 +78,7 @@ FILES = (
     "remote_deploy_drain.py",
     "gemini_gateway.py",
     "gemini_agent_client.py",
+    "hub_antigravity_skills.py",
     "hub_provider_auth.py",
     "cursor_provider_mcp.py",
     "opencode_agent_client.py",

@@ -112,6 +112,9 @@ import type {
   QueuedCrossChatDeliveryIdentity,
   QueuedRunNowResponse,
   ClaudeSendNowResponse,
+  DelegatedHubInfo,
+  DelegatedHubStatus,
+  DelegatedHubSyncAuthResult,
   RemoteServerDeployInput,
   RemoteServerDeployJob,
   RemoteServerMoveInput,
@@ -1990,6 +1993,75 @@ export class AppService {
       // A reconcile already in flight may have listed the hub before the PATCH; joining it would keep the old name.
       await this.hubReconcile?.catch(() => undefined)
       await this.reconcileHubRemotes({ profileId: hub.id, serverUrl: hub.serverUrl, client }, () => true)
+    } finally {
+      client.dispose()
+    }
+  }
+
+  /** Always-on Delegated Hub status + which remote profiles are direct vs hosted behind the delegated hub. */
+  async getDelegatedHub(): Promise<DelegatedHubInfo | null> {
+    const hub = this.hubProfile()
+    if (!hub) return null
+    const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
+    try {
+      const listing = await client.listRemoteServers()
+      const status = listing.delegated_hub ?? (await client.getDelegatedHub().catch(() => null))?.delegated_hub
+      if (!status) return null
+      const directRemoteIds: string[] = []
+      const delegatedRemoteIds: string[] = []
+      for (const server of listing.servers) {
+        if (server.delegated_via) delegatedRemoteIds.push(server.id)
+        else if (server.transport !== 'loopback') directRemoteIds.push(server.id)
+      }
+      return { status, directRemoteIds, delegatedRemoteIds }
+    } catch {
+      return null
+    } finally {
+      client.dispose()
+    }
+  }
+
+  async setDelegatedHub(
+    profileId: string,
+    options?: { syncAuth?: boolean }
+  ): Promise<{ delegated_hub: DelegatedHubStatus; auth_sync?: DelegatedHubSyncAuthResult | null }> {
+    const hub = this.hubProfile()
+    const serverUrl = this.settings.getProfileMetadata(profileId)?.serverUrl ?? ''
+    const remoteId = hub ? hubRemoteId(hub.serverUrl, serverUrl) : null
+    if (!hub || !remoteId) throw new Error('Only direct remote servers of the hub can be set as the Always-On Hub.')
+    const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
+    try {
+      const result = await client.setDelegatedHub({ remoteId, syncAuth: options?.syncAuth === true })
+      await this.hubReconcile?.catch(() => undefined)
+      await this.reconcileHubRemotes({ profileId: hub.id, serverUrl: hub.serverUrl, client }, () => true)
+      return result
+    } finally {
+      client.dispose()
+    }
+  }
+
+  async clearDelegatedHub(): Promise<DelegatedHubStatus> {
+    const hub = this.hubProfile()
+    if (!hub) throw new Error('No hub profile is configured.')
+    const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
+    try {
+      const { delegated_hub } = await client.clearDelegatedHub()
+      await this.hubReconcile?.catch(() => undefined)
+      await this.reconcileHubRemotes({ profileId: hub.id, serverUrl: hub.serverUrl, client }, () => true)
+      return delegated_hub
+    } finally {
+      client.dispose()
+    }
+  }
+
+  async syncDelegatedHubAuth(profileId?: string): Promise<DelegatedHubSyncAuthResult> {
+    const hub = this.hubProfile()
+    if (!hub) throw new Error('No hub profile is configured.')
+    const serverUrl = profileId ? (this.settings.getProfileMetadata(profileId)?.serverUrl ?? '') : ''
+    const remoteId = profileId ? hubRemoteId(hub.serverUrl, serverUrl) ?? undefined : undefined
+    const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
+    try {
+      return await client.syncDelegatedHubAuth(remoteId)
     } finally {
       client.dispose()
     }

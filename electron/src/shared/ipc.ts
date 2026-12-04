@@ -85,6 +85,9 @@ import type {
   QueuedTurn,
   RemoteServerDeployInput,
   RemoteServerMoveInput,
+  DelegatedHubInfo,
+  DelegatedHubStatus,
+  DelegatedHubSyncAuthResult,
   ResumeSessionInput,
   RuntimeCatalog,
   SendTurnInput,
@@ -407,6 +410,10 @@ export interface AgentsDockAPI {
      * that failed, or to null when the hub runs no job.
      */
     followRunningJob(): Promise<{ failures: string | null } | null>
+    getDelegatedHub(): Promise<DelegatedHubInfo | null>
+    setDelegatedHub(profileId: string, options?: { syncAuth?: boolean }): Promise<{ delegated_hub: DelegatedHubStatus; auth_sync?: DelegatedHubSyncAuthResult | null }>
+    clearDelegatedHub(): Promise<DelegatedHubStatus>
+    syncDelegatedHubAuth(profileId?: string): Promise<DelegatedHubSyncAuthResult>
   }
   /** The hub every client connects to: this Mac's AgentsServer on 127.0.0.1:7850, or in mirror mode another Mac's. */
   hub: {

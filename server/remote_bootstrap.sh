@@ -135,7 +135,7 @@ if [ -f upload.tgz ]; then
   rm -f tar.err
   DRAIN_SOURCE=server.new
 elif [ -f env ]; then
-  if ! grep -qxF 'export AGENTSDOCK_HUB_PROVIDER_AUTH=1' env ||
+  if { ! grep -qxF 'export AGENTSDOCK_HUB_PROVIDER_AUTH=1' env && ! grep -qxF 'export AGENTSDOCK_HUB_PROVIDER_AUTH=0' env; } ||
       { [ -n "${AGENTSDOCK_CLAUDE_TOKEN:-}" ] && ! grep -qxF "export CLAUDE_CODE_OAUTH_TOKEN=$AGENTSDOCK_CLAUDE_TOKEN" env; }; then
     DRAIN_SOURCE=server
   fi
@@ -385,7 +385,8 @@ for path in glob.glob(os.path.join(legacy, "*.sqlite")):
 PY
 fi
 # Only bootstrap-enrolled installs request provider access over their hub's SSH channel.
-if ! grep -qxF 'export AGENTSDOCK_HUB_PROVIDER_AUTH=1' env; then
+# Installs promoted to a standalone Always-On Hub keep AGENTSDOCK_HUB_PROVIDER_AUTH=0 across redeploys.
+if ! grep -qxF 'export AGENTSDOCK_HUB_PROVIDER_AUTH=1' env && ! grep -qxF 'export AGENTSDOCK_HUB_PROVIDER_AUTH=0' env; then
   printf '%s\n' 'export AGENTSDOCK_HUB_PROVIDER_AUTH=1' >> env
 fi
 # The hub's Claude token (RemoteServerManager._deploy); the server uses no other Claude auth.

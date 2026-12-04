@@ -1615,6 +1615,35 @@ export interface RemoteServer {
   tunnel: RemoteServerTunnelStatus | null
   /** Left out of the lists clients offer for choosing a server. Older hubs omit it: visible. */
   hidden?: boolean
+  transport?: 'ssh' | 'loopback'
+  /** Present when this server is hosted behind the hub's always-on delegated hub. */
+  delegated_via?: string
+}
+
+export interface DelegatedHubStatus {
+  active: boolean
+  remote_id: string | null
+  remote_name: string | null
+  reverse_port: number | null
+  proxy_remotes: boolean
+  reachable: boolean
+  hub_identity: string | null
+  provider_auth_mode: 'standalone' | 'remote' | null
+  delegated_remote_count: number
+}
+
+export interface DelegatedHubInfo {
+  status: DelegatedHubStatus
+  directRemoteIds: string[]
+  delegatedRemoteIds: string[]
+}
+
+export interface DelegatedHubSyncAuthResult {
+  remote_id: string
+  remote_name: string
+  synced: string[]
+  skipped: string[]
+  promoted_standalone_hub: boolean
 }
 
 export interface RemoteServerDeployLogEntry {
@@ -1666,6 +1695,8 @@ export interface RemoteServersCapability {
    * under the same job id. Absent from a hub whose job restarts it last.
    */
   update_all_hub_first?: boolean
+  provider_auth_mode?: 'standalone' | 'remote'
+  delegated_hub?: DelegatedHubStatus
 }
 
 export interface SessionRewindCapability {

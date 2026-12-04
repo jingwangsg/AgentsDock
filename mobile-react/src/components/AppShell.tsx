@@ -110,6 +110,10 @@ function AppShellContent() {
   const updateServerCli = useAppStore(state => state.updateServerCli)
   const updateAndRedeployAll = useAppStore(state => state.updateAndRedeployAll)
   const followRunningHubJob = useAppStore(state => state.followRunningHubJob)
+  const getDelegatedHub = useAppStore(state => state.getDelegatedHub)
+  const setDelegatedHub = useAppStore(state => state.setDelegatedHub)
+  const clearDelegatedHub = useAppStore(state => state.clearDelegatedHub)
+  const syncDelegatedHubAuth = useAppStore(state => state.syncDelegatedHubAuth)
   const [mobileChatOpen, setMobileChatOpen] = useState(false)
   const [inspectorVisible, setInspectorVisible] = useState(true)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -546,6 +550,10 @@ function AppShellContent() {
       onUpdateCli={updateServerCli}
       onUpdateAll={updateAndRedeployAll}
       onFollowRunningJob={followRunningHubJob}
+      onGetDelegatedHub={getDelegatedHub}
+      onSetDelegatedHub={setDelegatedHub}
+      onClearDelegatedHub={clearDelegatedHub}
+      onSyncDelegatedHubAuth={syncDelegatedHubAuth}
     />
     <SettingsDialog key={`settings:${connectionKey}`} visible={modalScopeCurrent && settings} onClose={() => setSettings(false)} />
     {TEAM_NETWORK_UI_ENABLED ? <TeamNetwork key={`team-network:${connectionKey}`} visible={modalScopeCurrent && teamNetwork} onClose={() => setTeamNetwork(false)} /> : null}

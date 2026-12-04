@@ -11,11 +11,13 @@ import gemini_agent_client as gemini
 import gemini_gateway
 import hub_provider_auth as auth
 
-MODELS = "Fetching available models...\ngemini-4-argon-high\tGemini 4 Argon (High)\ngemini-4-argon-medium\tGemini 4 Argon (Medium)\n" \
-         "gemini-4-argon-low\tGemini 4 Argon (Low)\ngemini-4-neon-high\tGemini 4 Neon (High)\n" \
+MODELS = "Fetching available models...\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\ngemini-4-neon-high\tGemini 4 Neon (High)\n" \
+         "gemini-4-neon-medium\tGemini 4 Neon (Medium)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n" \
+         "gemini-4-argon-high\tGemini 4 Argon (High)\ngemini-4-argon-medium\tGemini 4 Argon (Medium)\n" \
+         "gemini-4-argon-low\tGemini 4 Argon (Low)\ngemini-4-unserved-high\tGemini 4 Unserved (High)\n" \
          "gemini-3.1-pro-high\tGemini 3.1 Pro (High)\ngemini-3.1-pro-low\tGemini 3.1 Pro (Low)\n"
-# The Hub serves Argon and the 3.1 Pro preview, not Neon.
-HUB_MODELS = ["gcp/google/gemini-4-argon", "gcp/google/gemini-3.1-pro-preview", "gcp/google/gemini-fixture"]
+# The Hub serves Neon, Argon and the 3.1 Pro preview, not Unserved.
+HUB_MODELS = ["gcp/google/gemini-4-neon", "gcp/google/gemini-4-argon", "gcp/google/gemini-3.1-pro-preview", "gcp/google/gemini-fixture"]
 
 
 def cli_output(cmd, env=None, **_):
@@ -86,9 +88,14 @@ class GeminiRuntimeTests(unittest.IsolatedAsyncioTestCase):
                         continue
                     self.assertEqual(catalog["default_permission_mode"], "full_access")
                     self.assertEqual(catalog["default_model"], gemini.DEFAULT_MODEL)
-                    self.assertEqual([row["value"] for row in catalog["models"] if row["value"]], [gemini.DEFAULT_MODEL, "gemini-3.1-pro"])
+                    self.assertEqual(catalog["default_effort"], gemini.DEFAULT_EFFORT)
+                    self.assertEqual([row["value"] for row in catalog["models"] if row["value"]], [gemini.DEFAULT_MODEL, "gemini-4-argon", "gemini-3.1-pro"])
                     choices = {model: [row["value"] for row in rows] for model, rows in catalog["model_efforts"].items()}
-                    self.assertEqual(choices, {gemini.DEFAULT_MODEL: ["low", "medium", "high"], "gemini-3.1-pro": ["low", "high"]})
+                    self.assertEqual(choices, {
+                        gemini.DEFAULT_MODEL: ["low", "medium", "high", "xhigh"],
+                        "gemini-4-argon": ["low", "medium", "high"],
+                        "gemini-3.1-pro": ["low", "high"],
+                    })
                     access = await asyncio.to_thread(auth.request, root, "gemini")
                     child = gemini.environment({"HOME": str(root)}, access)
                     self.assertEqual((child["GEMINI_API_KEY"], child["GOOGLE_GEMINI_BASE_URL"]), ("fixture", "http://127.0.0.1:12345"))
@@ -123,6 +130,23 @@ class GeminiRuntimeTests(unittest.IsolatedAsyncioTestCase):
             diagnostic = server.probe_runtime("gemini")
         self.assertEqual((diagnostic["status"], diagnostic["installed"]), ("error", True))
         self.assertIn("incompatible", diagnostic["message"])
+
+    def test_default_falls_back_to_argon_without_xhigh_when_neon_not_offered(self):
+        families = {
+            "gemini-4-argon": ("Gemini 4 Argon", [("high", "High"), ("low", "Low")]),
+            "gemini-3.1-pro": ("Gemini 3.1 Pro", [("high", "High")]),
+        }
+        default_model = server.gemini_default_family(families)
+        self.assertEqual(default_model, "gemini-4-argon")
+        self.assertIsNone(server.gemini_default_effort(families, default_model))
+
+        neon_families = {
+            "gemini-4-neon": ("Gemini 4 Neon", [("xhigh", "XHigh"), ("high", "High")]),
+            **families,
+        }
+        self.assertEqual(server.gemini_default_family(neon_families), "gemini-4-neon")
+        self.assertEqual(server.gemini_default_effort(neon_families, "gemini-4-neon"), "xhigh")
+        self.assertIsNone(server.gemini_default_effort(neon_families, "gemini-4-argon"))
 
     def test_a_cli_that_lists_no_models_is_reported_as_the_clis_failure_not_the_hubs(self):
         empty = lambda cmd, env=None, **kwargs: SimpleNamespace(stdout="", stderr="") if cmd[1:] == ["models"] else cli_output(cmd, env, **kwargs)

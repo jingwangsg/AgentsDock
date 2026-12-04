@@ -244,6 +244,100 @@ try {
   await useAppStore.getState().syncSelectedSession('foreground')
   assert.equal(useAppStore.getState().syncStatus, 'live', 'an explicit foreground refresh may recover after terminal state changes')
 
+  // Fast-path sync checks: known overflow and known rewind skip the wasted after= delta RTT,
+  // and reconnect() starts the open chat's timeline page in parallel with sessions().
+  const recordedOptions: Array<{ sessionId: string; options: Record<string, unknown> }> = []
+  const wrappedSessionPage = client.sessionPage.bind(client)
+  client.sessionPage = async (sessionId, options) => {
+    recordedOptions.push({ sessionId, options: { ...(options ?? {}) } })
+    const result = await wrappedSessionPage(sessionId, options)
+    if (options?.pageMode === 'semantic') {
+      return { ...result, semantic_paging: true }
+    }
+    return result
+  }
+  const overflowSession: Session = { ...sessionA, latest_event_seq: 600, latest_agent_event_seq: 600 }
+  useAppStore.setState({
+    health: { ...health, api_contract_version: 9 },
+    selectedSessionId: sessionA.id,
+    sessions: [overflowSession, sessionB],
+    snapshots: { [sessionA.id]: { ...snapshot(sessionA), latestSeq: 5 } },
+  })
+  recordedOptions.length = 0
+  await useAppStore.getState().syncSelectedSession('recovery')
+  assert.equal(recordedOptions.length, 1, 'known overflow must jump straight to a single tail request without a wasted delta RTT')
+  assert.equal(recordedOptions[0]?.options.pageMode, 'semantic')
+  assert.equal(recordedOptions[0]?.options.limit, 20)
+  assert.equal(recordedOptions[0]?.options.after, undefined)
+
+  const rewoundSession: Session = { ...sessionA, history_revision: 3 }
+  useAppStore.setState({
+    selectedSessionId: sessionA.id,
+    sessions: [rewoundSession, sessionB],
+    snapshots: {
+      [sessionA.id]: {
+        ...snapshot(sessionA),
+        historyRevision: 1,
+        events: [{ id: 'ev-1', seq: 1, type: 'user_message', session_id: sessionA.id, created_at: timestamp, text: 'hi' }],
+      },
+    },
+  })
+  recordedOptions.length = 0
+  await useAppStore.getState().syncSelectedSession('recovery')
+  assert.equal(recordedOptions.length, 1, 'known history rewind must jump straight to a single tail request without a wasted delta RTT')
+  assert.equal(recordedOptions[0]?.options.pageMode, 'semantic')
+
+  // Reconnect with an already-selected chat starts sessionPage before sessions() resolves.
+  const originalHealth = client.health.bind(client)
+  const originalSessions = client.sessions.bind(client)
+  const originalCatalog = client.runtimeCatalog.bind(client)
+  const originalJobs = client.jobs.bind(client)
+  try {
+    let releaseSessionsList: ((value: Session[]) => void) | null = null
+    let pageStartedBeforeSessionsResolved = false
+    client.health = async () => health
+    client.sessions = () => new Promise<Session[]>(resolve => { releaseSessionsList = resolve })
+    client.runtimeCatalog = async () => ({ backends: {} } as never)
+    client.jobs = async () => []
+    client.sessionPage = async (sessionId, options) => {
+      if (releaseSessionsList) pageStartedBeforeSessionsResolved = true
+      return wrappedSessionPage(sessionId, options)
+    }
+    useAppStore.setState({
+      connected: false,
+      liveConnected: false,
+      selectedSessionId: sessionA.id,
+      sessions: [sessionA, sessionB],
+      snapshots: { [sessionA.id]: snapshot(sessionA) },
+      profiles: [{
+        id: 'uninitialized',
+        name: 'Test Server',
+        serverURL: 'http://127.0.0.1:7850',
+        serverIdentity: 'uninitialized',
+        serverConfigured: true,
+        credentialVersion: 1,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        hasAccessToken: true,
+        connectionState: 'offline',
+        lastConnectionError: null,
+        lastConnectionCheckedAt: null,
+        cachedUnreadCount: 0,
+        serverVersion: null,
+      }],
+    })
+    const reconnectPromise = useAppStore.getState().reconnect()
+    for (let tick = 0; tick < 20 && !pageStartedBeforeSessionsResolved; tick += 1) await Promise.resolve()
+    assert.equal(pageStartedBeforeSessionsResolved, true, 'reconnect must start open-chat timeline sync in parallel with sessions()')
+    releaseSessionsList?.([sessionA, sessionB])
+    await reconnectPromise
+  } finally {
+    client.health = originalHealth
+    client.sessions = originalSessions
+    client.runtimeCatalog = originalCatalog
+    client.jobs = originalJobs
+  }
+
   console.log('selected timeline bounded recovery regressions passed')
 } finally {
   appState.__emitAppState('background')

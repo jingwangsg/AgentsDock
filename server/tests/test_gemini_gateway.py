@@ -229,3 +229,145 @@ class GeminiGatewayTests(unittest.TestCase):
         self.key.symlink_to(self.config / "target")
         with self.assertRaises(gateway.GatewayError):
             gateway.credential(self.config)
+
+
+class DualTestUpstream(Upstream):
+    def do_GET(self):
+        if getattr(self.server, "get_status", 0):
+            self.server.calls.append((self.path, self.headers, b""))
+            self.send_response(self.server.get_status)
+            self.end_headers()
+            self.wfile.write(self.server.error)
+            return
+        super().do_GET()
+
+
+class GeminiGatewayDirectFirstFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(gateway.mark_direct_reachable)
+        gateway.mark_direct_reachable()
+        self.direct_upstream = self._start_upstream()
+        self.relay_upstream = self._start_upstream()
+        self.relay_token = "hub-relay-secret-token"
+        self.direct_key = "nvapi-direct-secret-key"
+
+    def _start_upstream(self):
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), DualTestUpstream))
+        server.status = 0
+        server.get_status = 0
+        server.finish = Event()
+        server.finish.set()
+        server.truncate = False
+        server.calls = []
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.finish.set)
+        return server
+
+    def _closed_port(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def _request(self, port, token, method="POST", path="/v1beta/models/gemini-fixture:streamGenerateContent?alt=sse", body=b"{}"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+        self.addCleanup(conn.close)
+        headers = {"X-Goog-Api-Key": token}
+        if method == "POST":
+            headers["Content-Length"] = str(len(body))
+        conn.request(method, path, body if method == "POST" else None, headers)
+        return conn.getresponse()
+
+    def test_direct_first_uses_direct_without_touching_relay_and_hides_direct_key(self):
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"):
+            relay = (f"http://127.0.0.1:{self.relay_upstream.server_port}", self.relay_token)
+            with gateway.open_gateway(direct_key=self.direct_key, relay=relay) as access:
+                self.assertNotEqual(access["accessToken"], self.direct_key)
+                self.assertNotEqual(access["accessToken"], self.relay_token)
+                with self._request(access["port"], access["accessToken"], "GET", "/v1/models") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.load(resp), {"data": [{"id": MODEL}]})
+                with self._request(access["port"], access["accessToken"], "POST") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), PART + b"data: {}\n\n")
+        self.assertEqual(len(self.relay_upstream.calls), 0)
+        self.assertEqual(self.direct_upstream.calls[-1][0], PATH)
+        self.assertEqual(self.direct_upstream.calls[-1][1]["Authorization"], "Bearer " + self.direct_key)
+        self.assertFalse(gateway.direct_in_cooldown())
+
+    def test_unreachable_direct_falls_back_to_relay_sets_cooldown_and_ignores_proxy_for_loopback_relay(self):
+        closed_direct = self._closed_port()
+        closed_proxy = self._closed_port()
+        relay = (f"http://127.0.0.1:{self.relay_upstream.server_port}", self.relay_token)
+        # Set HTTP_PROXY to a dead local proxy and clear NO_PROXY: direct fails, relay must still work (trust_env=False).
+        with patch.dict(os.environ, {"HTTP_PROXY": f"http://127.0.0.1:{closed_proxy}", "NO_PROXY": ""}, clear=False), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{closed_direct}"):
+            with gateway.open_gateway(direct_key=self.direct_key, relay=relay) as access:
+                with self._request(access["port"], access["accessToken"], "POST") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), PART + b"data: {}\n\n")
+                self.assertTrue(gateway.direct_in_cooldown())
+                # Unprefixed CLI model path is forwarded as-is to Hub's gateway.
+                self.assertEqual(self.relay_upstream.calls[-1][0], "/v1beta/models/gemini-fixture:streamGenerateContent?alt=sse")
+                self.assertEqual(self.relay_upstream.calls[-1][1]["Authorization"], "Bearer " + self.relay_token)
+
+                # During cooldown, requests go straight to relay without re-probing direct.
+                with patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"):
+                    with self._request(access["port"], access["accessToken"], "GET", "/v1/models") as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(json.load(resp), {"data": [{"id": MODEL}]})
+                    with self._request(access["port"], access["accessToken"], "POST") as resp:
+                        self.assertEqual(resp.status, 200)
+                        resp.read()
+                self.assertEqual(len(self.direct_upstream.calls), 0)
+                self.assertEqual(len(self.relay_upstream.calls), 3)
+
+                # If Hub relay subsequently drops while direct is now reachable, fall back to direct and clear cooldown.
+                self.relay_upstream.shutdown()
+                self.relay_upstream.server_close()
+                with patch.dict(os.environ, {"HTTP_PROXY": "", "NO_PROXY": "127.0.0.1"}), \
+                        patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"):
+                    with self._request(access["port"], access["accessToken"], "POST") as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.read(), PART + b"data: {}\n\n")
+                self.assertFalse(gateway.direct_in_cooldown())
+                self.assertEqual(self.direct_upstream.calls[-1][1]["Authorization"], "Bearer " + self.direct_key)
+
+    def test_direct_http_business_errors_do_not_fall_back_or_enter_cooldown(self):
+        relay = (f"http://127.0.0.1:{self.relay_upstream.server_port}", self.relay_token)
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"):
+            with gateway.open_gateway(direct_key=self.direct_key, relay=relay) as access:
+                for status, kind in ((401, "gateway_error"), (403, "gateway_error"), (422, "budget_exceeded"), (429, "gateway_error")):
+                    self.direct_upstream.status = status
+                    self.direct_upstream.get_status = 0
+                    self.direct_upstream.error = json.dumps({"error": {"type": kind, "message": "upstream"}}).encode()
+                    with self.subTest(status=status, kind=kind):
+                        with self._request(access["port"], access["accessToken"], "POST") as resp:
+                            self.assertEqual(resp.status, status)
+                            self.assertEqual(json.load(resp)["error"]["type"], kind)
+                        self.direct_upstream.get_status = status
+                        with self.assertRaises(gateway.GatewayError) as exc:
+                            gateway.models_with_fallback(direct_key=self.direct_key, relay=relay)
+                        self.assertEqual(exc.exception.status, status)
+                        self.assertEqual(exc.exception.kind, kind)
+                        self.assertFalse(gateway.direct_in_cooldown())
+        self.assertEqual(len(self.relay_upstream.calls), 0)
+
+    def test_models_with_fallback_recovers_from_unreachable_direct_and_caches_cooldown(self):
+        closed_direct = self._closed_port()
+        relay = (f"http://127.0.0.1:{self.relay_upstream.server_port}", self.relay_token)
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{closed_direct}"):
+            self.assertEqual(gateway.models_with_fallback(direct_key=self.direct_key, relay=relay), [MODEL])
+            self.assertTrue(gateway.direct_in_cooldown())
+            self.assertEqual(len(self.relay_upstream.calls), 1)
+        # During cooldown, even when direct is patched to a live upstream, relay is used directly.
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"):
+            self.assertEqual(gateway.models_with_fallback(direct_key=self.direct_key, relay=relay), [MODEL])
+            self.assertEqual(len(self.direct_upstream.calls), 0)
+            self.assertEqual(len(self.relay_upstream.calls), 2)

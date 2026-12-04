@@ -67,6 +67,10 @@ let hubIgnoresHidden = false
 const remoteNames: Record<string, string> = {}
 const renameRequests: unknown[] = []
 let failNextRename = false
+let delegatedHubRemoteId: string | null = null
+const delegatedSetRequests: unknown[] = []
+const delegatedSyncRequests: unknown[] = []
+let delegatedClearCount = 0
 
 function mockServer(route: (path: string) => { key: string; path: string } | null): Server {
   return createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -89,7 +93,19 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
       return reply(200, { ok: true, server_identity: identities[target.key], server_instance_id: instance, server_version: 'hub-identity-test', api_contract_version: 8, active_sessions: [], active: running[target.key] ?? [], ...capabilities })
     }
     if (request.method === 'GET' && target.path === '/api/admin/remote-servers') {
-      const listed = (hubRemotes ?? []).map(id => ({ id, name: remoteNames[id] ?? id, ssh_host: sshHosts[id] ?? id, install_dir: '', remote_port: 0, local_port: 0, created_at: '2026-09-30T10:00:00Z', proxy_path: `/api/remote/${id}`, tunnel: null, hidden: hiddenRemotes.has(id) }))
+      const listed = (hubRemotes ?? []).map(id => ({
+        id,
+        name: remoteNames[id] ?? id,
+        ssh_host: sshHosts[id] ?? id,
+        install_dir: '',
+        remote_port: 0,
+        local_port: 0,
+        created_at: '2026-09-30T10:00:00Z',
+        proxy_path: `/api/remote/${id}`,
+        tunnel: null,
+        hidden: hiddenRemotes.has(id),
+        ...(delegatedHubRemoteId && id !== delegatedHubRemoteId ? { delegated_via: delegatedHubRemoteId } : {}),
+      }))
       listings += 1
       if (dropNextListing) {
         dropNextListing = false
@@ -101,7 +117,84 @@ function mockServer(route: (path: string) => { key: string; path: string } | nul
       }
       const hold = holdListing
       holdListing = null
-      return void (hold ?? Promise.resolve()).then(() => reply(200, { servers: listed, ...(runningJobId ? { running_job_id: runningJobId } : {}) }))
+      const delegatedHubStatus = {
+        active: Boolean(delegatedHubRemoteId),
+        remote_id: delegatedHubRemoteId,
+        remote_name: delegatedHubRemoteId ? (remoteNames[delegatedHubRemoteId] ?? delegatedHubRemoteId) : null,
+        reverse_port: delegatedHubRemoteId ? 17850 : null,
+        proxy_remotes: Boolean(delegatedHubRemoteId),
+        reachable: Boolean(delegatedHubRemoteId),
+        hub_identity: delegatedHubRemoteId ? 'server-vm' : null,
+        provider_auth_mode: delegatedHubRemoteId ? 'standalone' : null,
+        delegated_remote_count: delegatedHubRemoteId ? listed.filter(item => item.id !== delegatedHubRemoteId).length : 0,
+      }
+      return void (hold ?? Promise.resolve()).then(() => reply(200, { servers: listed, delegated_hub: delegatedHubStatus, ...(runningJobId ? { running_job_id: runningJobId } : {}) }))
+    }
+    if (request.method === 'PUT' && target.path === '/api/admin/remote-servers/delegated-hub') {
+      let body = ''
+      request.on('data', chunk => { body += chunk })
+      request.on('end', () => {
+        const parsed = JSON.parse(body || '{}') as { remote_id: string; sync_auth?: boolean }
+        delegatedSetRequests.push(parsed)
+        delegatedHubRemoteId = parsed.remote_id
+        hubRemotes = [parsed.remote_id, 'r2']
+        reply(200, {
+          delegated_hub: {
+            active: true,
+            remote_id: parsed.remote_id,
+            remote_name: remoteNames[parsed.remote_id] ?? parsed.remote_id,
+            reverse_port: 17850,
+            proxy_remotes: true,
+            reachable: true,
+            hub_identity: 'server-vm',
+            provider_auth_mode: 'standalone',
+            delegated_remote_count: 1,
+          },
+          auth_sync: parsed.sync_auth ? {
+            remote_id: parsed.remote_id,
+            remote_name: remoteNames[parsed.remote_id] ?? parsed.remote_id,
+            synced: ['claude', 'gemini', 'cursor', 'codex'],
+            skipped: [],
+            promoted_standalone_hub: true,
+            provider_auth_mode: 'standalone',
+          } : null,
+        })
+      })
+      return
+    }
+    if (request.method === 'POST' && target.path === '/api/admin/remote-servers/delegated-hub/sync-auth') {
+      let body = ''
+      request.on('data', chunk => { body += chunk })
+      request.on('end', () => {
+        delegatedSyncRequests.push(JSON.parse(body || '{}'))
+        reply(200, {
+          remote_id: delegatedHubRemoteId ?? 'r1',
+          remote_name: remoteNames[delegatedHubRemoteId ?? 'r1'] ?? (delegatedHubRemoteId ?? 'r1'),
+          synced: ['claude', 'codex'],
+          skipped: ['gemini', 'cursor'],
+          promoted_standalone_hub: true,
+          provider_auth_mode: 'standalone',
+        })
+      })
+      return
+    }
+    if (request.method === 'DELETE' && target.path === '/api/admin/remote-servers/delegated-hub') {
+      delegatedClearCount += 1
+      delegatedHubRemoteId = null
+      hubRemotes = ['r1']
+      return reply(200, {
+        delegated_hub: {
+          active: false,
+          remote_id: null,
+          remote_name: null,
+          reverse_port: null,
+          proxy_remotes: false,
+          reachable: false,
+          hub_identity: null,
+          provider_auth_mode: null,
+          delegated_remote_count: 0,
+        },
+      })
     }
     if (request.method === 'DELETE' && target.path === '/api/admin/remote-servers/r1') {
       removeRequests.push(target.key)
@@ -634,6 +727,30 @@ try {
   await new Promise(resolve => setTimeout(resolve, 100))
   assert.equal(listedRemote(), undefined, 'a listing from before the DELETE recreated the removed remote')
   assert.deepEqual(removeRequests, ['hub', 'hub'])
+
+  // Always-On Delegated Hub store actions: configure with syncAuth, classify direct vs delegated sub-remotes,
+  // copy auth on demand, and disable cleanly while reconciling hub profiles.
+  hubRemotes = ['r1']
+  await useAppStore.getState().refreshSessions()
+  await useAppStore.getState().refreshSessions()
+  const r1BeforeDelegate = () => useAppStore.getState().profiles.find(value => value.serverURL === `${hubURL}/api/remote/r1`)
+  await waitFor(() => Boolean(r1BeforeDelegate()), 'r1 profile not reconciled before delegated hub test')
+  const setRes = await useAppStore.getState().setDelegatedHub(r1BeforeDelegate()!.id, { syncAuth: true })
+  assert.equal(setRes.delegated_hub.active, true)
+  assert.deepEqual(setRes.auth_sync?.synced, ['claude', 'gemini', 'cursor', 'codex'])
+  assert.deepEqual(delegatedSetRequests, [{ remote_id: 'r1', sync_auth: true }])
+  const info = await useAppStore.getState().getDelegatedHub()
+  assert.equal(info?.status.active, true)
+  assert.deepEqual(info?.directRemoteIds, ['r1'])
+  assert.deepEqual(info?.delegatedRemoteIds, ['r2'])
+  assert.ok(useAppStore.getState().profiles.some(value => value.serverURL === `${hubURL}/api/remote/r2`), 'delegated sub-remote r2 should reconcile into profiles')
+  const synced = await useAppStore.getState().syncDelegatedHubAuth()
+  assert.deepEqual(synced.synced, ['claude', 'codex'])
+  assert.equal(delegatedSyncRequests.length, 1)
+  const cleared = await useAppStore.getState().clearDelegatedHub()
+  assert.equal(cleared.active, false)
+  assert.equal(delegatedClearCount, 1)
+  assert.ok(!useAppStore.getState().profiles.some(value => value.serverURL === `${hubURL}/api/remote/r2`), 'disabling delegated hub should remove delegated sub-remote r2')
 
   // A remote whose hub is not saved here is removed from this device without a hub request.
   await useAppStore.getState().removeServerProfile('orphan')

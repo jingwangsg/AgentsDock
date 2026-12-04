@@ -1,5 +1,24 @@
 # Public development log
 
+## 2026-12-04 — Always-On Delegated Hub, Antigravity direct-first auth fallback, and slow-network sync optimization
+
+- **Always-On Delegated Hub (`server/remote_servers.py`, `server/agent_server.py`, `server/cross_server_mail.py`, `server/remote_bootstrap.sh`, `server/tests/test_delegated_hub.py`, `electron/`, `mobile-react/`):**
+  - Added Delegated Hub mode so a local Mac `AgentsServer` can keep hosting local chats directly (0 extra hops, remaining usable with fast local fallbacks whenever the always-on Hub is unreachable) while delegating `/api/cross-server/*`, `/api/group-chats/*` (including v3 summary WebSocket relay), `/api/admin/remote-servers*`, and secondary `/api/remote/{id}/...` proxying to a 24×7 Linux Hub via a reverse `-R` tunnel on the main SSH channel.
+  - Added one-click provider auth copy (`POST /api/admin/provider-auth/import`, `POST /api/admin/remote-servers/delegated-hub/sync-auth`) to copy Claude, Gemini, Cursor, and Codex credentials (`0600`) and promote the delegated Linux Hub live from `remote` to `standalone`, plus Linux `systemd-user` self-restart in `restart_hub_process()`.
+  - Added Always-On Hub management UI and client allowlist entries across Desktop (`ServerManagement.tsx`, `server-client.ts`) and Mobile (`ServerProfiles.tsx`, `AgentServerClient.ts`, `useAppStore.ts`), plus Hub Antigravity skills bundle sync (`server/hub_antigravity_skills.py`).
+- **Antigravity (`agy`) direct-first Inference Hub routing with Hub-relay fallback (`server/gemini_gateway.py`, `server/hub_provider_auth.py`, `server/remote_servers.py`, `server/agent_server.py`):**
+  - Extended Hub `"gemini"` grants to include `directKey` dynamically (can be disabled via `AGENTSDOCK_HUB_GEMINI_DIRECT_AUTH=0`), stored only in memory on managed remotes (`GEMINI_HUB_DIRECT_KEY_CACHE`, never written to disk, evicted immediately on denial or omission).
+  - Updated `gemini_gateway` (`open_gateway`, `models_with_fallback`) so managed remotes try direct NVIDIA Inference Hub requests first (`4s` connect timeout, isolating the raw key behind the remote's loopback gateway) and automatically fall back to the Hub SSH `-R` relay (`trust_env=False`) with a `300s` unreachable cooldown on transport-level failures (DNS / connect / proxy errors), while propagating HTTP `401`/`403`/`422`/`429` truthfully without misrouting.
+- **Slow-network mobile sync optimization & `stream → main` tunnel failover (`server/agent_server.py`, `server/remote_servers.py`, `mobile-react/`):**
+  - Added a `300s` dependency-signatured cache and single-flight coalescing for `GET /api/runtime/catalog` (`refresh=false`), plus automatic `stream → main` SSH tunnel failover on offline/timeout handshakes.
+  - Added mobile sync priority gating (`enterSyncPriority` / `nudgeStreams`), parallel `sessions()` + `selectSession()` reconnect, pre-flight overflow/rewind tail fetches, and a reduced initial semantic tail (`48 → 20`).
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; targeted unittest suites passed (`test_gemini_gateway` 15/15, `test_gemini_runtime` 8/8, `test_hub_provider_auth` 20/20, `test_remote_servers` 123/123, `test_delegated_hub` 7/7 including live 3-process E2E, `test_runtime_diagnostics` 77/77, `test_hub_antigravity_skills` + `test_release_file_manifest_isolated` 12/12); verified live multi-process direct-first + Hub-offline survival + unreachable-direct Hub-relay fallback E2E and live HTTPS `https://inference-api.nvidia.com` direct/fallback checks.
+  - Desktop (`electron/`): `tsc --noEmit` (0 errors), Vitest suites (`643/643` passed across 11 files), and `electron-vite build` passed.
+  - Mobile (`mobile-react/`): `tsc --noEmit` (0 errors), interaction reliability (`42/42`), and client/store regression suites passed; verified 400 ms RTT isolated E2E reconnect (`1,268 ms`) and foreground resume (`838 ms`).
+- **Untested boundaries:** Live production Hub/remote deployment or restart, live OpenSSH/Tailscale cross-host delegation, and physical device `.pkg`/`.apk` installation (not pushed, packaged, or deployed).
+- Availability: committed locally to `main` (not pushed, packaged, or deployed).
+
 ## 2026-12-04 — Cross-server chat mail recovery across outages, reconnects, and backup restores
 
 - **Server (`server/cross_server_mail.py`, `server/agent_server.py`, `server/tests/test_cross_server_mail.py`, `docs/CROSS_SERVER_MAIL.md`):**

@@ -7,8 +7,8 @@ import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, us
 import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { create } from 'zustand'
-import { Cable, Check, Clock3, Download, Eye, EyeOff, GripVertical, LoaderCircle, Pencil, Plus, RefreshCw, RotateCw, Server, Trash2, Wifi } from 'lucide-react'
-import type { PublicServerProfile, ServerRunningChats, ServerSetupProgress } from '@shared/types'
+import { Cable, Check, Clock3, Cloud, Download, Eye, EyeOff, GripVertical, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, RotateCw, Server, Trash2, Wifi } from 'lucide-react'
+import type { DelegatedHubInfo, PublicServerProfile, ServerRunningChats, ServerSetupProgress } from '@shared/types'
 import { DEFAULT_SERVER_URL } from '@shared/server-url'
 import { SSH_HOST_ALIAS_PATTERN } from '@shared/ssh-host-alias'
 import { trackEvent } from '../lib/analytics'
@@ -37,7 +37,7 @@ const emptyDraft = (): ServerDraft => ({
   resetServerIdentity: false
 })
 
-interface RowWork { kind: 'redeploy' | 'cli' | 'ssh' | 'visibility'; text: string; working?: boolean; failed?: boolean; confirm?: boolean }
+interface RowWork { kind: 'redeploy' | 'cli' | 'ssh' | 'visibility' | 'delegated-hub'; text: string; working?: boolean; failed?: boolean; confirm?: boolean }
 // What a move's CLI step could not do, per profile. Outside the list's state because a move of the server in use
 // remounts the list (the new install has another identity), before or after the deploy ends; the row's next note drops it.
 // Exported for the tests, which empty it between cases.
@@ -93,6 +93,7 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
   const hub = profiles.find(profile => profile.serverUrl === hubUrl) ?? null
   /** Remote profiles are proxied through the hub as `${hubUrl}/api/remote/<id>`; that path on another host is a plain saved server. */
   const isHubRemote = (url: string) => url.startsWith(`${hubUrl}/api/remote/`)
+  const remoteIdOf = (url: string) => isHubRemote(url) ? url.slice(`${hubUrl}/api/remote/`.length) : null
   const ordered = hub ? [hub, ...profiles.filter(profile => profile.id !== hub.id)] : profiles
 
   const openEditor = (next: ServerDraft) => {
@@ -491,6 +492,89 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
 
   const [mirrorDraft, setMirrorDraft] = useState<{ hubUrl: string; accessToken: string } | null>(null)
   const [mirrorError, setMirrorError] = useState<string | null>(null)
+  const [delegatedHubInfo, setDelegatedHubInfo] = useState<DelegatedHubInfo | null>(null)
+  const [delegatedHubNote, setDelegatedHubNote] = useState<{ text: string; failed?: boolean } | null>(null)
+  const refreshDelegatedHub = async () => {
+    const loader = window.agentsDock.remoteServers?.getDelegatedHub
+    if (!hub || !loader) {
+      setDelegatedHubInfo(null)
+      return
+    }
+    try {
+      setDelegatedHubInfo(await loader())
+    } catch {
+      setDelegatedHubInfo(null)
+    }
+  }
+  useEffect(() => {
+    if (!hub?.id) {
+      setDelegatedHubInfo(null)
+      return
+    }
+    let active = true
+    const loader = window.agentsDock.remoteServers?.getDelegatedHub
+    if (!loader) return
+    void loader().then(info => { if (active) setDelegatedHubInfo(info) }, () => { if (active) setDelegatedHubInfo(null) })
+    return () => { active = false }
+  }, [hub?.id, profiles.length])
+
+  const setAsDelegatedHub = async (profile: PublicServerProfile, syncAuth: boolean) => {
+    setDelegatedHubNote(null)
+    noteRow(profile.id, { kind: 'delegated-hub', working: true, text: t('delegatedHub.setting') })
+    setBusy(`delegate:${profile.id}`)
+    try {
+      const result = await window.agentsDock.remoteServers.setDelegatedHub(profile.id, { syncAuth })
+      await refreshProfiles()
+      await refreshDelegatedHub()
+      noteRow(profile.id, null)
+      if (result.auth_sync) {
+        setDelegatedHubNote({
+          text: result.auth_sync.synced.length
+            ? t('delegatedHub.syncedAuth', { server: result.auth_sync.remote_name, providers: result.auth_sync.synced.join(', ') })
+            : t('delegatedHub.syncedAuthNone', { server: result.auth_sync.remote_name })
+        })
+      }
+    } catch (error) {
+      noteRow(profile.id, { kind: 'delegated-hub', failed: true, text: cleanIPCError(errorMessage(error)) })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const syncDelegatedHubAuth = async () => {
+    setDelegatedHubNote(null)
+    setBusy('delegate-sync-auth')
+    try {
+      const result = await window.agentsDock.remoteServers.syncDelegatedHubAuth()
+      await refreshDelegatedHub()
+      setDelegatedHubNote({
+        text: result.synced.length
+          ? t('delegatedHub.syncedAuth', { server: result.remote_name, providers: result.synced.join(', ') })
+          : t('delegatedHub.syncedAuthNone', { server: result.remote_name })
+      })
+    } catch (error) {
+      setDelegatedHubNote({ failed: true, text: cleanIPCError(errorMessage(error)) })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const disableDelegatedHub = async () => {
+    setDelegatedHubNote(null)
+    setBusy('delegate-clear')
+    try {
+      await window.agentsDock.remoteServers.clearDelegatedHub()
+      await refreshProfiles()
+      await refreshDelegatedHub()
+    } catch (error) {
+      setDelegatedHubNote({ failed: true, text: cleanIPCError(errorMessage(error)) })
+    } finally {
+      setBusy(null)
+    }
+  }
+  const delegatedStatus = delegatedHubInfo?.status ?? null
+  const directRemoteIdSet = useMemo(() => new Set(delegatedHubInfo?.directRemoteIds ?? []), [delegatedHubInfo])
+  const delegatedRemoteIdSet = useMemo(() => new Set(delegatedHubInfo?.delegatedRemoteIds ?? []), [delegatedHubInfo])
   // On success AgentsDock quits before either call returns, so `busy` stays set; they settle only when they fail.
   const startMirror = async () => {
     if (!mirrorDraft || busy) return
@@ -551,10 +635,20 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
         const restarting = busy === `restart:${profile.id}`
         const hubDown = profile.id === hub?.id && (profile.connectionState === 'offline' || profile.connectionState === 'retrying')
         const work = movedCliFailures[profile.id] ?? rowWork[profile.id]
+        const remoteId = remoteIdOf(profile.serverUrl)
+        const isActiveDelegatedHub = Boolean(delegatedStatus?.active && remoteId && delegatedStatus.remote_id === remoteId)
+        const isDelegatedSubRemote = Boolean(remoteId && delegatedRemoteIdSet.has(remoteId))
+        const canSetDelegatedHub = Boolean(hub && !mirrorHubUrl && remoteId && !isActiveDelegatedHub && !isDelegatedSubRemote && (directRemoteIdSet.size === 0 || directRemoteIdSet.has(remoteId)) && window.agentsDock.remoteServers?.setDelegatedHub)
         return <SortableServerRow key={profile.id} profile={profile} pinned={profile.id === hub?.id} disabled={Boolean(busy)} className={`server-management-row${current ? ' active' : ''}`}>
           <span className={`server-connection-dot ${profile.connectionState}`} title={connectionLabel(profile)} role="img" aria-label={connectionLabel(profile)} />
           <div className="server-management-copy">
-            <strong>{profile.name}{current && <span>{t("ui.ServerManagement.active_9234069")}</span>}{profile.hidden && <span className="server-hidden-badge">{t('serverVisibility.hidden')}</span>}</strong>
+            <strong>
+              {profile.name}
+              {current && <span>{t("ui.ServerManagement.active_9234069")}</span>}
+              {isActiveDelegatedHub && <span className="server-delegated-hub-badge">{t('delegatedHub.badge')}</span>}
+              {isDelegatedSubRemote && <span className="server-hidden-badge">{t('delegatedHub.viaBadge', { server: delegatedStatus?.remote_name || 'Hub' })}</span>}
+              {profile.hidden && <span className="server-hidden-badge">{t('serverVisibility.hidden')}</span>}
+            </strong>
             <small>{profile.sshHost || profile.serverUrl}</small>
             {(details || profile.lastConnectionError || rowActivationError) && <small className={rowActivationError || profile.lastConnectionError ? profile.connectionState === 'degraded' && !rowActivationError ? 'server-management-warning' : 'server-management-error' : ''}>
               {rowActivationError || profile.lastConnectionError || details}
@@ -563,9 +657,14 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
               <small className={work.failed ? 'server-management-error' : ''} role={work.failed ? 'alert' : 'status'}>{work.text}</small>
               {/* Apart from the Redeploy and Restart icons, so a double click there cannot confirm. */}
               {work.confirm && <>
-                {profile.id === hub?.id
-                  ? <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void restartHub(profile, true)}>{t('hub.restartAnyway')}</button>
-                  : <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void redeploy(profile, true)}>{t('hub.redeployAnyway')}</button>}
+                {work.kind === 'delegated-hub'
+                  ? <>
+                    <button type="button" className="primary-button compact" disabled={Boolean(busy)} onClick={() => void setAsDelegatedHub(profile, true)}>{t('delegatedHub.setAndSync')}</button>
+                    <button type="button" className="quiet-button" disabled={Boolean(busy)} onClick={() => void setAsDelegatedHub(profile, false)}>{t('delegatedHub.setOnly')}</button>
+                  </>
+                  : profile.id === hub?.id
+                    ? <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void restartHub(profile, true)}>{t('hub.restartAnyway')}</button>
+                    : <button type="button" className="danger-button compact" disabled={updateAllBlocked} onClick={() => void redeploy(profile, true)}>{t('hub.redeployAnyway')}</button>}
                 <button type="button" className="quiet-button" onClick={() => noteRow(profile.id, null)}>{t('editor.cancel')}</button>
               </>}
             </div>}
@@ -587,6 +686,14 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
+            {canSetDelegatedHub && <button
+              type="button"
+              className="icon-button"
+              aria-label={t('delegatedHub.setLabel', { server: profile.name })}
+              title={t('delegatedHub.setTitle')}
+              disabled={Boolean(busy) || work?.working}
+              onClick={() => noteRow(profile.id, { kind: 'delegated-hub', confirm: true, text: t('delegatedHub.confirm', { server: profile.name }) })}
+            >{work?.kind === 'delegated-hub' && work.working ? <LoaderCircle className="spin" size={12} /> : <Cloud size={13} />}</button>}
             {hub && isHubRemote(profile.serverUrl) && <button
               type="button"
               className="icon-button"
@@ -634,6 +741,21 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
       </SortableContext>
       </DndContext>
     </div>
+    {delegatedStatus?.active && <div className="server-management-mirror">
+      <small>
+        {delegatedStatus.reachable
+          ? t('delegatedHub.activeOnline', { server: delegatedStatus.remote_name || delegatedStatus.remote_id || 'Hub', port: delegatedStatus.reverse_port ?? 17850 })
+          : t('delegatedHub.activeOffline', { server: delegatedStatus.remote_name || delegatedStatus.remote_id || 'Hub' })}
+        {delegatedHubNote && <> · <span className={delegatedHubNote.failed ? 'server-management-error' : ''}>{delegatedHubNote.text}</span></>}
+      </small>
+      <button type="button" className="quiet-button" disabled={Boolean(busy)} onClick={() => void syncDelegatedHubAuth()}>
+        {busy === 'delegate-sync-auth' ? <LoaderCircle className="spin" size={12} /> : <KeyRound size={12} />}{' '}
+        {busy === 'delegate-sync-auth' ? t('delegatedHub.syncingAuth') : t('delegatedHub.syncAuth')}
+      </button>
+      <button type="button" className="quiet-button" disabled={Boolean(busy)} onClick={() => void disableDelegatedHub()}>
+        {busy === 'delegate-clear' ? t('delegatedHub.disabling') : t('delegatedHub.disable')}
+      </button>
+    </div>}
     {hubHasToken && <div className="server-management-pairing">
       <small>{t('hub.pairing.title')}</small>
       <code>{pairingUrl ?? t('hub.pairing.unavailable')}</code>

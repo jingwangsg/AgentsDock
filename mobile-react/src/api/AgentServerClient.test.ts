@@ -1844,4 +1844,160 @@ try {
   }
 }
 
+{
+  // Sync priority defers secondary reads so OkHttp's per-host pool stays free for health,
+  // chat list, active timeline sync, explicit refreshes, and user mutations.
+  const fetchBefore = globalThis.fetch
+  const requested: string[] = []
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input))
+    requested.push(`${(init?.method ?? 'GET').toUpperCase()} ${url.pathname}${url.search}`)
+    const payload = url.pathname === '/api/health'
+      ? { ok: true, api_contract_version: 8, server_identity: 'prio-srv' }
+      : url.pathname === '/api/sessions'
+        ? { sessions: [] }
+        : url.pathname === '/api/runtime/catalog'
+          ? { backends: {} }
+          : url.pathname === '/api/jobs'
+            ? { jobs: [] }
+            : url.pathname === '/api/surfaces'
+              ? { surfaces: [] }
+              : url.pathname === '/api/sessions/chat-1/files'
+                ? { files: [], total: 0, has_more: false, next_offset: null }
+                : {
+                    session: { id: 'chat-1', title: 'Chat', backend: 'codex', archived: false, created_at: '', updated_at: '' },
+                    events: [],
+                    queued_turns: [],
+                    has_more: false,
+                    before: null,
+                    next_before: null,
+                    total: 0,
+                    latest_seq: 1,
+                  }
+    return Promise.resolve(new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+  }) as typeof fetch
+  try {
+    const client = new AgentServerClient('https://sync-priority.example', 'prio-token', { requireValidation: false })
+    const release = client.enterSyncPriority()
+    const deferredCatalog = client.runtimeCatalog()
+    const deferredJobs = client.jobs()
+    const deferredSurfaces = client.listSurfaces()
+    const deferredFiles = client.files('chat-1')
+    const deferredPrefetch = client.sessionPage('chat-2', { tail: true, limit: 20, visible: true, prefetch: true })
+    await delay(20)
+    assert(requested.length === 0, `Deferred reads must wait during sync priority, got ${JSON.stringify(requested)}`)
+
+    // Critical reads and explicit refresh=true bypass sync priority immediately.
+    await client.health()
+    await client.sessions()
+    await client.sessionPage('chat-1', { after: 0, limit: 240, tail: false, visible: true })
+    await client.runtimeCatalog(true)
+    assert(
+      requested.every(entry =>
+        entry.startsWith('GET /api/health')
+        || entry.startsWith('GET /api/sessions?')
+        || entry.startsWith('GET /api/sessions/chat-1?')
+        || entry === 'GET /api/runtime/catalog?refresh=true',
+      ),
+      `Only critical reads should run before release, got ${JSON.stringify(requested)}`,
+    )
+    assert(requested.length === 4, `Expected 4 critical reads, got ${requested.length}`)
+
+    release()
+    await Promise.all([deferredCatalog, deferredJobs, deferredSurfaces, deferredFiles, deferredPrefetch])
+    assert(requested.length === 9, `Expected all 5 deferred reads to flush on release, got ${JSON.stringify(requested)}`)
+    client.dispose()
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+}
+
+{
+  // nudgeStreams wakes a stream sleeping in exponential backoff as soon as HTTP proves reachability.
+  const wsBefore = globalThis.WebSocket
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
+  try {
+    FakeWebSocket.instances = []
+    const nudged = new AgentServerClient('https://nudge.example', 'nudge-token', { requireValidation: false })
+    nudged.stream('session-nudge', 12, { onEvent: () => undefined, onState: () => undefined })
+    assert(FakeWebSocket.instances.length === 1, 'initial timeline socket should open immediately')
+    // Close repeatedly to climb exponential backoff past 2s (500ms -> 1s -> 2s -> 4s).
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      FakeWebSocket.instances.at(-1)!.emitClose(1006)
+      nudged.nudgeStreams()
+    }
+    const countBeforeBackoff = FakeWebSocket.instances.length
+    FakeWebSocket.instances.at(-1)!.emitClose(1006)
+    await delay(25)
+    assert(FakeWebSocket.instances.length === countBeforeBackoff, 'backoff timer should hold reconnect before nudge')
+    nudged.nudgeStreams()
+    assert(FakeWebSocket.instances.length === countBeforeBackoff + 1, 'nudgeStreams must immediately open a new socket without waiting for backoff')
+    nudged.dispose()
+  } finally {
+    globalThis.WebSocket = wsBefore
+  }
+}
+
+{
+  // Always-On Delegated Hub admin endpoints use native-control token headers (X-AgentsDock-Token, never Authorization).
+  const fetchBefore = globalThis.fetch
+  const calls: Array<{ url: string; method: string; token: string | null; auth: string | null; body: unknown }> = []
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers)
+    calls.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      token: headers.get('X-AgentsDock-Token') ?? headers.get('X-ZenithDock-Token'),
+      auth: headers.get('Authorization'),
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+    })
+    const url = String(input)
+    if (url.endsWith('/sync-auth')) {
+      return Promise.resolve(new Response(JSON.stringify({
+        remote_id: 'vm-1',
+        remote_name: 'VM',
+        synced: ['claude', 'gemini', 'cursor', 'codex'],
+        skipped: [],
+        promoted_standalone_hub: true,
+        provider_auth_mode: 'standalone',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    }
+    return Promise.resolve(new Response(JSON.stringify({
+      delegated_hub: {
+        active: init?.method !== 'DELETE',
+        remote_id: init?.method !== 'DELETE' ? 'vm-1' : null,
+        remote_name: init?.method !== 'DELETE' ? 'VM' : null,
+        reverse_port: 17850,
+        proxy_remotes: true,
+        reachable: true,
+        hub_identity: 'srv-vm',
+        provider_auth_mode: 'standalone',
+        delegated_remote_count: 2,
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+  }) as typeof fetch
+  try {
+    const hub = new AgentServerClient('http://mac.example:7850', 'mac-secret', { requireValidation: false })
+    const status = await hub.delegatedHub()
+    assert(status.delegated_hub.active === true, 'expected active delegated hub status')
+    await hub.setDelegatedHub({ remote_id: 'vm-1', sync_auth: true })
+    const synced = await hub.syncDelegatedHubAuth('vm-1')
+    assert(synced.synced.length === 4, 'expected 4 synced providers')
+    const cleared = await hub.clearDelegatedHub()
+    assert(cleared.delegated_hub.active === false, 'expected cleared delegated hub status')
+    assert(
+      JSON.stringify(calls) === JSON.stringify([
+        { url: 'http://mac.example:7850/api/admin/remote-servers/delegated-hub', method: 'GET', token: 'mac-secret', auth: null, body: null },
+        { url: 'http://mac.example:7850/api/admin/remote-servers/delegated-hub', method: 'PUT', token: 'mac-secret', auth: null, body: { remote_id: 'vm-1', sync_auth: true } },
+        { url: 'http://mac.example:7850/api/admin/remote-servers/delegated-hub/sync-auth', method: 'POST', token: 'mac-secret', auth: null, body: { remote_id: 'vm-1', promote_standalone_hub: true } },
+        { url: 'http://mac.example:7850/api/admin/remote-servers/delegated-hub', method: 'DELETE', token: 'mac-secret', auth: null, body: null },
+      ]),
+      `Unexpected delegated hub calls: ${JSON.stringify(calls)}`,
+    )
+    hub.dispose()
+  } finally {
+    globalThis.fetch = fetchBefore
+  }
+}
+
 console.log('agent server client scope regressions passed')

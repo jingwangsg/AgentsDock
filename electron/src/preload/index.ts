@@ -201,7 +201,11 @@ const api: AgentsDockAPI = {
     move: (profileId, input) => ipcRenderer.invoke('remote-servers:move', profileId, input),
     redeploy: (profileId, force) => ipcRenderer.invoke('remote-servers:redeploy', profileId, force),
     updateAll: force => ipcRenderer.invoke('remote-servers:update-all', force),
-    followRunningJob: () => ipcRenderer.invoke('remote-servers:follow-running-job')
+    followRunningJob: () => ipcRenderer.invoke('remote-servers:follow-running-job'),
+    getDelegatedHub: () => ipcRenderer.invoke('remote-servers:delegated-hub:get'),
+    setDelegatedHub: (profileId, options) => ipcRenderer.invoke('remote-servers:delegated-hub:set', profileId, options),
+    clearDelegatedHub: () => ipcRenderer.invoke('remote-servers:delegated-hub:clear'),
+    syncDelegatedHubAuth: profileId => ipcRenderer.invoke('remote-servers:delegated-hub:sync-auth', profileId)
   },
   hub: {
     adoptLocalToken: pastedToken => ipcRenderer.invoke('hub:adopt-local-token', pastedToken),

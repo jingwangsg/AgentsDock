@@ -41,6 +41,7 @@ import websockets
 import websockets.protocol
 
 import gemini_gateway
+import hub_antigravity_skills
 import hub_provider_auth
 import remote_deploy_drain
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -269,6 +270,19 @@ class RemoteServer(BaseModel):
     # Left out of the lists clients offer for choosing a server; Settings still lists it, and its tunnels,
     # chats and ssh alias stay as they are.
     hidden: bool = False
+    # "ssh": hub maintains ssh -L tunnels to ssh_host. "loopback": remote connects inward to hub's 127.0.0.1:local_port
+    # (for example a laptop's ssh -R reverse forward into an always-on VM hub); hub spawns no SSH tunnels for it.
+    transport: Literal["ssh", "loopback"] = "ssh"
+    # Optional known server_identity of a loopback spoke so a delegating gateway can exclude itself deterministically.
+    peer_server_identity: str | None = None
+
+    @field_validator("peer_server_identity")
+    @classmethod
+    def _peer_server_identity(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned[:128] if cleaned else None
 
     @field_validator("remote_home")
     @classmethod
@@ -309,11 +323,88 @@ class RemoteServerCreate(BaseModel):
     remote_port: int
     token: str
     name: str | None = None
+    transport: Literal["ssh", "loopback"] = "ssh"
+    local_port: int | None = None
+    peer_server_identity: str | None = None
 
     _host = field_validator("ssh_host")(classmethod(lambda cls, value: validate_ssh_host(value)))
     _dir = field_validator("install_dir")(classmethod(lambda cls, value: validate_remote_dir(value)))
     _port = field_validator("remote_port")(classmethod(lambda cls, value: validate_port(value)))
     _token = field_validator("token")(classmethod(lambda cls, value: validate_token(value)))
+
+    @field_validator("local_port")
+    @classmethod
+    def _local_port(cls, value: int | None) -> int | None:
+        return None if value is None else validate_port(value)
+
+    @field_validator("peer_server_identity")
+    @classmethod
+    def _peer_server_identity(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned[:128] if cleaned else None
+
+
+DEFAULT_DELEGATED_REVERSE_PORT = 17850
+DELEGATED_HUB_SYNC_INTERVAL = 15.0
+DELEGATED_HUB_REQUEST_TIMEOUT = 15.0
+
+
+class DelegatedHubConfig(BaseModel):
+    """Control-plane delegation: this server keeps its own local chats & gateway entry while an
+    always-on remote server acts as the authoritative Hub for cross-server DM, group chats, and remotes."""
+
+    remote_id: str
+    reverse_port: int | None = None
+    proxy_remotes: bool = True
+
+    @field_validator("remote_id")
+    @classmethod
+    def _remote_id(cls, value: str) -> str:
+        if not REMOTE_ID_RE.fullmatch(value):
+            raise ValueError("Invalid remote server id.")
+        return value
+
+    @field_validator("reverse_port")
+    @classmethod
+    def _reverse_port(cls, value: int | None) -> int | None:
+        return None if value is None else validate_port(value)
+
+
+class DelegatedHubUpdateRequest(BaseModel):
+    remote_id: str
+    reverse_port: int | None = None
+    proxy_remotes: bool = True
+    register_self: bool = True
+    self_name: str | None = None
+    sync_auth: bool = False
+
+    @field_validator("remote_id")
+    @classmethod
+    def _remote_id(cls, value: str) -> str:
+        if not REMOTE_ID_RE.fullmatch(value):
+            raise ValueError("Invalid remote server id.")
+        return value
+
+    @field_validator("reverse_port")
+    @classmethod
+    def _reverse_port(cls, value: int | None) -> int | None:
+        return None if value is None else validate_port(value)
+
+
+class DelegatedHubSyncAuthRequest(BaseModel):
+    remote_id: str | None = None
+    promote_standalone_hub: bool = True
+
+    @field_validator("remote_id")
+    @classmethod
+    def _remote_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not REMOTE_ID_RE.fullmatch(value):
+            raise ValueError("Invalid remote server id.")
+        return value
 
 
 class SSHForward(BaseModel):
@@ -448,8 +539,41 @@ def _save_private_registry(path: Path, key: str, entries: list[dict[str, Any]]) 
         raise
 
 
+def load_delegated_hub(path: Path) -> DelegatedHubConfig | None:
+    if not path.exists():
+        return None
+    raw = json.loads(path.read_text("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid delegated hub configuration.")
+    data = raw.get("delegated_hub") if "delegated_hub" in raw else raw
+    if data is None:
+        return None
+    return DelegatedHubConfig.model_validate(data)
+
+
+def save_delegated_hub(path: Path, config: DelegatedHubConfig | None) -> None:
+    if config is None:
+        with suppress(FileNotFoundError):
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "delegated_hub": config.model_dump()}, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def public_view(server: RemoteServer, tunnel: dict[str, Any] | None) -> dict[str, Any]:
-    return {
+    view: dict[str, Any] = {
         "id": server.id,
         "name": server.name,
         "ssh_host": server.ssh_host,
@@ -458,9 +582,13 @@ def public_view(server: RemoteServer, tunnel: dict[str, Any] | None) -> dict[str
         "local_port": server.local_port,
         "created_at": server.created_at,
         "hidden": server.hidden,
+        "transport": server.transport,
         "proxy_path": f"{PROXY_PREFIX}/{server.id}",
         "tunnel": tunnel,
     }
+    if server.peer_server_identity is not None:
+        view["peer_server_identity"] = server.peer_server_identity
+    return view
 
 
 # --- ssh ------------------------------------------------------------------
@@ -486,6 +614,7 @@ def tunnel_args(
     connect_timeout: int = 10,
     verbose: bool = False,
     compress: bool = False,
+    reverse_forward: tuple[int, int] | None = None,
 ) -> list[str]:
     args = [
         "-N",
@@ -510,7 +639,11 @@ def tunnel_args(
     if channel_timeout is not None:
         args.extend(["-o", f"ChannelTimeout={channel_timeout}"])
     local_binding = f"127.0.0.1:{validate_port(local_port)}" if bind_mode == "ipv4" else str(validate_port(local_port))
-    return [*args, "-L", f"{local_binding}:127.0.0.1:{validate_remote_port(remote_port)}", validate_ssh_host(ssh_host)]
+    forwards = ["-L", f"{local_binding}:127.0.0.1:{validate_remote_port(remote_port)}"]
+    if reverse_forward is not None:
+        rev_remote_port, rev_local_port = reverse_forward
+        forwards.extend(["-R", f"127.0.0.1:{validate_port(rev_remote_port)}:127.0.0.1:{validate_port(rev_local_port)}"])
+    return [*args, *forwards, validate_ssh_host(ssh_host)]
 
 
 async def resolved_proxy_command(ssh_host: str) -> str:
@@ -1142,13 +1275,19 @@ class Tunnel:
         self, server: RemoteServer | SSHForward, revive: Callable[[RemoteServer], Awaitable[None]] | None,
         *, role: Literal["main", "bulk", "stream", "surface"] = "main",
         on_route: Callable[[SSHRoute], Awaitable[None]] | None = None,
+        on_connected: Callable[[], None] | None = None,
+        on_gemini_grant: Callable[[], Awaitable[Any]] | None = None,
         provider_auth_source=None,
+        reverse_forward: tuple[int, int] | None = None,
     ):
         self.server = server
         self.role = role
+        self.reverse_forward = reverse_forward if role == "main" else None
         # Awaited with each route resolved before ssh starts; it must not raise.
         self._issue_provider_grant = provider_auth_source
         self._on_route = on_route
+        self._on_connected = on_connected
+        self._on_gemini_grant = on_gemini_grant
         self.label = server.id if role == "main" else f"{server.id} ({role})"
         # The route of the running ssh; the forward probe logs in with its destination and options.
         self._route: SSHRoute | None = None
@@ -1158,6 +1297,7 @@ class Tunnel:
         self._revive_task: asyncio.Task[None] | None = None
         self._monitor_task: asyncio.Task[None] | None = None
         self._git_task: asyncio.Task[None] | None = None
+        self._auth_channel: asyncio.Task[None] | None = None
         self._site_args: list[str] = []
         self._master_proc: asyncio.subprocess.Process | None = None
         self._proc: asyncio.subprocess.Process | None = None
@@ -1203,6 +1343,7 @@ class Tunnel:
                     args = tunnel_args(
                         route.destination, self.server.local_port, self.server.remote_port,
                         compress=self.role in ("main", "stream", "surface"),
+                        reverse_forward=self.reverse_forward if self.role == "main" else None,
                     )
                     # Site forwards the cluster's chats need, e.g. a git server that only this
                     # Mac can reach, ride on this long-lived tunnel; never on the short deploy
@@ -1250,9 +1391,9 @@ class Tunnel:
                         self._schedule_revive()
 
             reader = asyncio.create_task(read_stderr(), name=f"ssh-tunnel-stderr:{self.label}")
-            auth_channel = None
+            self._auth_channel = None
             if self._issue_provider_grant and isinstance(self.server, RemoteServer) and self.role == "main" and self.server.provider_auth_key:
-                auth_channel = asyncio.create_task(self._serve_provider_auth(route))
+                self._auth_channel = asyncio.create_task(self._serve_provider_auth(route))
 
             try:
                 # Poll the exit status, which is set as soon as ssh exits. stderr's EOF, which proc.wait()
@@ -1274,9 +1415,10 @@ class Tunnel:
                 kill_process_group(proc)
                 tell_group_killer(f"-{proc.pid}")
                 reader.cancel()
-                if auth_channel is not None:
-                    auth_channel.cancel()
-                    await asyncio.gather(auth_channel, return_exceptions=True)
+                if self._auth_channel is not None:
+                    self._auth_channel.cancel()
+                    await asyncio.gather(self._auth_channel, return_exceptions=True)
+                    self._auth_channel = None
             code = proc.returncode
             if settle is not None:
                 settle.cancel()
@@ -1319,6 +1461,9 @@ class Tunnel:
                 nonlocal gemini_access
                 if backend != "gemini":
                     return await self._issue_provider_grant(backend, previous, refresh)
+                if self._on_gemini_grant is not None:
+                    with suppress(Exception):
+                        await self._on_gemini_grant()
                 if gemini_access is None:
                     with contextlib.ExitStack() as opening:
                         gateway = opening.enter_context(gemini_gateway.open_gateway(config_dir))
@@ -1337,7 +1482,12 @@ class Tunnel:
                             raise OSError("Gemini SSH forward unavailable")
                         gemini_access = {**gateway, "port": int(output)}
                         resources.enter_context(opening.pop_all())
-                return gemini_access
+                grant = dict(gemini_access)
+                if os.environ.get("AGENTSDOCK_HUB_GEMINI_DIRECT_AUTH", "1").strip().lower() not in {"0", "false", "no", "off"}:
+                    with suppress(gemini_gateway.GatewayError):
+                        if direct_key := gemini_gateway.credential(config_dir):
+                            grant["directKey"] = direct_key
+                return grant
 
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -1369,6 +1519,8 @@ class Tunnel:
         if self._proc is proc and proc.returncode is None:
             self.status = {**self.status, "state": "connected", "last_error": None}
             self._backoff = MIN_BACKOFF
+            if self._on_connected is not None:
+                self._on_connected()
             if self._site_args and (self._git_task is None or self._git_task.done()):
                 self._git_task = asyncio.create_task(self._point_git_at_forwards(self._route), name=f"ssh-tunnel-git:{self.server.id}")
             if isinstance(self.server, SSHForward) and self.server.remote_port == 22 and self._monitor_task is None:
@@ -1833,12 +1985,35 @@ class RemoteServerManager:
         ssh_aliases: bool = False,
         provider_auth_source=None,
         hub_update_cli: Callable[[str], Awaitable[tuple[str, bool]]] | None = None,
+        local_server_identity: Callable[[], str] | None = None,
+        local_server_port: Callable[[], int] | None = None,
+        local_agent_token: Callable[[], str] | None = None,
+        local_server_name: Callable[[], str] | None = None,
+        export_provider_auth: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        on_delegated_group_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
         self.provider_auth_source = provider_auth_source
         # Only the hub passes it (the SSH forward service is a manager too): start() then reads the record of
         # an Update & redeploy all and may continue it, updating the hub's CLIs through this.
         self.hub_update_cli = hub_update_cli
+        self._local_server_identity = local_server_identity
+        self._local_server_port = local_server_port
+        self._local_agent_token = local_agent_token
+        self._local_server_name = local_server_name
+        self._export_provider_auth = export_provider_auth
+        self._on_delegated_group_event = on_delegated_group_event
         self.update_all_path = state_dir / "update-all.json"
+        self.delegated_hub_path = state_dir / "delegated-hub.json"
+        self.delegated_hub: DelegatedHubConfig | None = None
+        self._delegated_remotes: list[dict[str, Any]] = []
+        self._delegated_hub_identity: str | None = None
+        self._delegated_hub_provider_auth_mode: str | None = None
+        self._delegated_group_chats_revision: int = 0
+        self._delegated_running_job_id: str | None = None
+        self._delegated_hub_reachable: bool = False
+        self._delegated_synced_once: bool = False
+        self._delegated_sync_task: asyncio.Task[None] | None = None
+        self._delegated_events_task: asyncio.Task[None] | None = None
         self._stopping = False
         # A restart of the hub outside a hub-first update: the task that waits out HUB_RESTART_DELAY_SECONDS.
         self._hub_restart: asyncio.Task[str | None] | None = None
@@ -1867,6 +2042,9 @@ class RemoteServerManager:
         self.forward_tunnels: dict[str, Tunnel] = {}
         self.jobs: dict[str, DeployJob] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._antigravity_skills_digests: dict[str, str] = {}
+        self._antigravity_skills_unsupported: set[str] = set()
+        self._antigravity_skills_locks: dict[str, asyncio.Lock] = {}
         # remote_id -> (rejected_token, monotonic deadline); invalidated immediately if the token changes.
         self._auth_mismatch: dict[str, tuple[str, float]] = {}
         http_options: dict[str, Any] = {
@@ -1894,8 +2072,33 @@ class RemoteServerManager:
         # Load every server before moving any: a replacement port must avoid the
         # ports of servers later in the registry too.
         self.servers = {server.id: server for server in load_registry(self.path)}
+        try:
+            loaded_delegated = load_delegated_hub(self.delegated_hub_path)
+        except Exception as exc:  # noqa: BLE001 - unreadable config must not block server boot
+            logger.warning("ignoring delegated hub config %s: %r", self.delegated_hub_path, exc)
+            loaded_delegated = None
+        if loaded_delegated is not None and loaded_delegated.remote_id in self.servers:
+            self.delegated_hub = loaded_delegated
+        elif loaded_delegated is not None:
+            logger.warning("ignoring delegated hub config pointing to unknown remote %s", loaded_delegated.remote_id)
+        else:
+            env_delegated = os.environ.get("AGENTSDOCK_DELEGATED_HUB", "").strip()
+            if env_delegated:
+                matched = self.servers.get(env_delegated) or next(
+                    (item for item in self.servers.values() if item.name == env_delegated and item.transport == "ssh"),
+                    None,
+                )
+                if matched is not None and matched.transport == "ssh":
+                    self.delegated_hub = DelegatedHubConfig(
+                        remote_id=matched.id,
+                        reverse_port=DEFAULT_DELEGATED_REVERSE_PORT,
+                        proxy_remotes=True,
+                    )
         changed = False
         for server in self.servers.values():
+            if server.transport == "loopback":
+                # Loopback spokes bind on the peer's reverse forward port; never reassign it.
+                continue
             if self.manage_tunnels and not local_port_free(server.local_port):
                 # Another process took the port while we were down; keep the
                 # registry truthful before the tunnel binds.
@@ -1906,8 +2109,12 @@ class RemoteServerManager:
         if self.manage_tunnels:
             for server in self.servers.values():
                 self._ensure_tunnel(server)
+                if server.transport == "loopback":
+                    self.schedule_antigravity_skills_sync(server, force_probe=True)
             for forward in self.forwards.values():
                 self._ensure_forward(forward)
+        if self.delegated_hub is not None:
+            self._start_delegated_hub_tasks()
         if self.hub_update_cli is not None:
             # An Update & redeploy all restarted the hub before it redeployed the remotes (see _update_all), and
             # this is the only place where its job goes on. A hub start must not redeploy remotes nobody asked
@@ -1975,6 +2182,7 @@ class RemoteServerManager:
     async def stop(self) -> None:
         # Read by an update-all this cancels: its record stays as it is for the next process (see _update_all).
         self._stopping = True
+        await self._stop_delegated_hub_tasks()
         if self._hub_restart is not None:
             self._hub_restart.cancel()
         for job in list(self.jobs.values()):
@@ -1997,11 +2205,33 @@ class RemoteServerManager:
                                                            *self.surface_tunnels.values()]}
                 | {forward.local_port for forward in self.forwards.values()})
 
+    def _desired_reverse_forward(self, server: RemoteServer) -> tuple[int, int] | None:
+        if (
+            self.delegated_hub is None
+            or self.delegated_hub.remote_id != server.id
+            or self.delegated_hub.reverse_port is None
+            or self._local_server_port is None
+        ):
+            return None
+        local_port = self._local_server_port()
+        if not isinstance(local_port, int) or not (1 <= local_port <= 65535):
+            return None
+        return (self.delegated_hub.reverse_port, local_port)
+
     def _ensure_tunnel(self, server: RemoteServer) -> None:
+        if server.transport == "loopback":
+            for stale in (self.tunnels.pop(server.id, None), self.bulk_tunnels.pop(server.id, None),
+                          self.stream_tunnels.pop(server.id, None), self.surface_tunnels.pop(server.id, None)):
+                if stale is not None:
+                    task = asyncio.create_task(stale.stop())
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+            return
         if not self.manage_tunnels:
             return
+        desired_reverse = self._desired_reverse_forward(server)
         current = self.tunnels.get(server.id)
-        if current is not None and current.server == server:
+        if current is not None and current.server == server and current.reverse_forward == desired_reverse:
             return
         for stale in (current, self.bulk_tunnels.pop(server.id, None), self.stream_tunnels.pop(server.id, None),
                       self.surface_tunnels.pop(server.id, None)):
@@ -2010,9 +2240,22 @@ class RemoteServerManager:
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
         on_route = (lambda route, remote_id=server.id: self._keep_ssh_alias(remote_id, route)) if self.ssh_aliases else None
-        tunnel = Tunnel(server, self._revive_unless_bootstrapping, on_route=on_route, provider_auth_source=self.provider_auth_source)
+        on_connected = lambda remote_id=server.id: self._on_main_tunnel_connected(remote_id)
+        on_gemini_grant = lambda remote_id=server.id: self._sync_antigravity_skills_for_id(remote_id, timeout=15.0)
+        tunnel = Tunnel(
+            server, self._revive_unless_bootstrapping,
+            on_route=on_route, on_connected=on_connected, on_gemini_grant=on_gemini_grant,
+            provider_auth_source=self.provider_auth_source,
+            reverse_forward=desired_reverse,
+        )
         self.tunnels[server.id] = tunnel
-        logger.info("ssh tunnel starting for %s (%s, local %d -> remote %d)", server.id, server.ssh_host, server.local_port, server.remote_port)
+        if desired_reverse is not None:
+            logger.info(
+                "ssh tunnel starting for %s (%s, local %d -> remote %d, reverse %d -> local %d)",
+                server.id, server.ssh_host, server.local_port, server.remote_port, desired_reverse[0], desired_reverse[1],
+            )
+        else:
+            logger.info("ssh tunnel starting for %s (%s, local %d -> remote %d)", server.id, server.ssh_host, server.local_port, server.remote_port)
         tunnel.start()
         # The bulk tunnel's port is private to this hub process (only the proxy routes to
         # it), so it is not in the registry. The main tunnel already revives the remote.
@@ -2083,6 +2326,18 @@ class RemoteServerManager:
                 for forward in self.forwards.values()]
 
     def tunnel_status(self, remote_id: str, *, bulk: bool = False) -> dict[str, Any] | None:
+        server = self.servers.get(remote_id)
+        if server is not None and server.transport == "loopback":
+            online = False
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.05)
+                online = probe.connect_ex(("127.0.0.1", server.local_port)) == 0
+            return {
+                "state": "connected" if online else "reconnecting",
+                "restarts": 0,
+                "last_error": None if online else "reverse tunnel offline",
+                "transport": "loopback",
+            }
         tunnel = (self.bulk_tunnels if bulk else self.tunnels).get(remote_id)
         return dict(tunnel.status) if tunnel else None
 
@@ -2118,7 +2373,13 @@ class RemoteServerManager:
 
     def stream_port(self, server: RemoteServer) -> int:
         tunnel = self.stream_tunnels.get(server.id)
-        return tunnel.server.local_port if tunnel is not None else server.local_port
+        if tunnel is None:
+            return server.local_port
+        # A down stream tunnel falls back to main while main is up; when both are down, keep stream so
+        # tunnel_down_on reports the stream tunnel's failure without touching main's port.
+        if self.tunnel_down_on(tunnel.server.local_port) is not None and self.tunnel_down_on(server.local_port) is None:
+            return server.local_port
+        return tunnel.server.local_port
 
     def surface_port(self, server: RemoteServer) -> int:
         tunnel = self.surface_tunnels.get(server.id)
@@ -2146,6 +2407,70 @@ class RemoteServerManager:
             remove_ssh_alias(ssh_host.split("@")[-1])
 
     async def add(self, request: RemoteServerCreate) -> RemoteServer:
+        if request.transport == "loopback":
+            existing = (
+                next(
+                    (
+                        item
+                        for item in self.servers.values()
+                        if item.transport == "loopback"
+                        and request.peer_server_identity is not None
+                        and item.peer_server_identity == request.peer_server_identity
+                    ),
+                    None,
+                )
+                if request.peer_server_identity is not None
+                else None
+            )
+            if request.local_port is not None:
+                taken_by = next(
+                    (
+                        other
+                        for other in self.servers.values()
+                        if other.local_port == request.local_port and (existing is None or other.id != existing.id)
+                    ),
+                    None,
+                )
+                if taken_by is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Local port {request.local_port} is already assigned to remote server {taken_by.name}.",
+                    )
+                local_port = request.local_port
+            elif existing is not None:
+                local_port = existing.local_port
+            else:
+                local_port = find_free_local_port(self._reserved_ports())
+            if existing is not None:
+                server = existing.model_copy(
+                    update={
+                        "name": request.name or existing.name,
+                        "ssh_host": request.ssh_host,
+                        "install_dir": request.install_dir,
+                        "remote_port": request.remote_port,
+                        "local_port": local_port,
+                        "token": request.token,
+                    }
+                )
+            else:
+                server = RemoteServer(
+                    id=secrets.token_hex(6),
+                    name=request.name or request.ssh_host,
+                    ssh_host=request.ssh_host,
+                    install_dir=request.install_dir,
+                    remote_port=request.remote_port,
+                    local_port=local_port,
+                    token=request.token,
+                    created_at=now_iso(),
+                    transport="loopback",
+                    peer_server_identity=request.peer_server_identity,
+                )
+            self._auth_mismatch.pop(server.id, None)
+            self.servers[server.id] = server
+            self._save()
+            self._ensure_tunnel(server)
+            self.schedule_antigravity_skills_sync(server, force_probe=True)
+            return server
         self._unshadow(request.ssh_host)
         server = RemoteServer(
             id=secrets.token_hex(6),
@@ -2156,6 +2481,7 @@ class RemoteServerManager:
             local_port=find_free_local_port(self._reserved_ports()),
             token=request.token,
             created_at=now_iso(),
+            peer_server_identity=request.peer_server_identity,
         )
         self.servers[server.id] = server
         self._save()
@@ -2163,10 +2489,18 @@ class RemoteServerManager:
         return server
 
     async def remove(self, remote_id: str) -> None:
+        if self.delegated_hub is not None and self.delegated_hub.remote_id == remote_id:
+            raise HTTPException(
+                status_code=409,
+                detail="This remote server is configured as the delegated hub. Disable delegated hub first.",
+            )
         server = self.servers.pop(remote_id, None)
         if server is None:
             raise HTTPException(status_code=404, detail="Unknown remote server.")
         self._auth_mismatch.pop(remote_id, None)
+        self._antigravity_skills_digests.pop(remote_id, None)
+        self._antigravity_skills_unsupported.discard(remote_id)
+        self._antigravity_skills_locks.pop(remote_id, None)
         for tunnel in (self.tunnels.pop(remote_id, None), self.bulk_tunnels.pop(remote_id, None), self.stream_tunnels.pop(remote_id, None),
                        self.surface_tunnels.pop(remote_id, None)):
             if tunnel is not None:
@@ -2207,6 +2541,8 @@ class RemoteServerManager:
             changes["install_dir"] = DEFAULT_INSTALL_DIR
         previous_name = server.name
         moved = "ssh_host" in changes or "install_dir" in changes
+        if moved and server.transport == "loopback":
+            raise HTTPException(status_code=400, detail="Loopback reverse-tunnel servers cannot be redeployed over SSH.")
         if moved:
             # Enroll the new SSH destination only after its own bootstrap succeeds.
             changes["provider_auth_key"] = None
@@ -2244,7 +2580,21 @@ class RemoteServerManager:
         self.clear_auth_mismatch(server.id)
         with suppress(ValueError):
             data = response.json()
-            return data if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                return None
+            # Loopback reverse-tunnel ports are bound dynamically by an inward peer; verify the answering
+            # server's identity matches the registered spoke so an unrelated local listener is rejected.
+            if (
+                server.peer_server_identity is not None
+                and isinstance(data.get("server_identity"), str)
+                and data["server_identity"] != server.peer_server_identity
+            ):
+                logger.warning(
+                    "remote %s health server_identity mismatch on loopback port %d: expected %s, got %s",
+                    server.id, server.local_port, server.peer_server_identity, data.get("server_identity"),
+                )
+                return None
+            return data
         return None
 
     def mark_auth_mismatch(self, server: RemoteServer) -> None:
@@ -2290,6 +2640,8 @@ class RemoteServerManager:
             raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
         if redeploy_id is not None and redeploy_id not in self.servers:
             raise HTTPException(status_code=404, detail="Unknown remote server.")
+        if redeploy_id is not None and self.servers[redeploy_id].transport == "loopback":
+            raise HTTPException(status_code=400, detail="Loopback reverse-tunnel servers cannot be redeployed over SSH.")
         if redeploy_id is None and isinstance(request, RemoteDeployRequest):
             # A deploy naming a host and directory that already hold a registered server
             # is that server's update: keep its id (clients address it as /api/remote/<id>)
@@ -2414,7 +2766,7 @@ class RemoteServerManager:
             if hub_blockers is not None:
                 hub_entry["blockers"] = hub_blockers
             running.append(hub_entry)
-        redeployed = list(self.servers.values())
+        redeployed = [server for server in self.servers.values() if server.transport != "loopback"]
         for server, health in zip(redeployed, await asyncio.gather(*(self.probe_health(server) for server in redeployed))):
             count = len(health.get("active") or []) if health is not None else None
             if count != 0 or deploy_waits(health):
@@ -2441,7 +2793,7 @@ class RemoteServerManager:
         # Pin the exact target identities confirmed at job start so a remote added or retargeted before
         # post-restart resume does not inherit force=True (or join an already-confirmed batch).
         targets = [{"id": server.id, "ssh_host": server.ssh_host, "install_dir": server.install_dir}
-                   for server in self.servers.values()]
+                   for server in self.servers.values() if server.transport != "loopback"]
         job = DeployJob(job_id=secrets.token_hex(8), log_limit=5000)
         self.jobs[job.job_id] = job
         job.task = asyncio.create_task(
@@ -2526,11 +2878,11 @@ class RemoteServerManager:
                           targets: list[dict[str, str]] | None = None) -> None:
         """`restart_requested_at`: from start(), in the process that goes on with a hub-first job after the restart."""
         if targets is None:
-            servers = list(self.servers.values())
+            servers = [server for server in self.servers.values() if server.transport != "loopback"]
         else:
             confirmed = {(item["id"], item["ssh_host"], item["install_dir"]) for item in targets}
             servers = [server for server in self.servers.values()
-                       if (server.id, server.ssh_host, server.install_dir) in confirmed]
+                       if server.transport != "loopback" and (server.id, server.ssh_host, server.install_dir) in confirmed]
         hub = ChildDeployJob(job_id=f"{job.job_id}:hub", parent=job, label="hub", server_id="hub")
         # What kept the hub from restarting, if anything: part of the hub's result.
         hub_failures: list[str] = []
@@ -2840,6 +3192,9 @@ class RemoteServerManager:
             job.progress("health", "Waiting for the server behind the tunnel…")
             health = await self._wait_health(server)
             job.server = server
+            self._antigravity_skills_digests.pop(server.id, None)
+            self._antigravity_skills_unsupported.discard(server.id)
+            await self.sync_antigravity_skills(server, force_probe=True, timeout=30.0)
             if cli_step:
                 # The server is up: from here a CLI that fails, or a cancel, leaves the deploy successful. The last
                 # line and the job's view state it, as a client keeps only the latest line.
@@ -3039,8 +3394,719 @@ class RemoteServerManager:
         raise RuntimeError(f"The remote server did not answer through the tunnel: {last_error}")
 
 
+    # -- Antigravity Hub skills sync ------------------------------------------
+
+    def _on_main_tunnel_connected(self, remote_id: str) -> None:
+        self._antigravity_skills_digests.pop(remote_id, None)
+        self._antigravity_skills_unsupported.discard(remote_id)
+        if (server := self.servers.get(remote_id)) is not None:
+            self.schedule_antigravity_skills_sync(server, force_probe=True)
+
+    async def _sync_antigravity_skills_for_id(self, remote_id: str, *, timeout: float = 15.0) -> bool:
+        server = self.servers.get(remote_id)
+        if server is None:
+            return False
+        return await self.sync_antigravity_skills(server, timeout=timeout)
+
+    def schedule_antigravity_skills_sync(self, server: RemoteServer, *, force_probe: bool = False) -> None:
+        if self._stopping:
+            return
+        task = asyncio.create_task(
+            self.sync_antigravity_skills(server, force_probe=force_probe),
+            name=f"antigravity-skills-sync:{server.id}",
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    def schedule_antigravity_skills_sync_all(self, *, force_probe: bool = False) -> None:
+        for server in list(self.servers.values()):
+            self.schedule_antigravity_skills_sync(server, force_probe=force_probe)
+
+    async def sync_antigravity_skills(
+        self,
+        server: RemoteServer,
+        *,
+        force_probe: bool = False,
+        timeout: float = 30.0,
+    ) -> bool:
+        """Push the Hub's Antigravity skills bundle to ``server`` when its digest differs."""
+        if self._stopping:
+            return False
+        try:
+            bundle = await asyncio.to_thread(
+                hub_antigravity_skills.build_skills_bundle,
+                Path.home(),
+                self.path.parent,
+            )
+        except Exception as exc:  # noqa: BLE001 - skill sync must never fail a tunnel or turn
+            logger.warning("could not build Antigravity Hub skills bundle: %s", exc)
+            return False
+        # Avoid wiping a remote's skills from an unpopulated hub that has no local skills and
+        # has never synced a bundle to this remote; deletions after a prior sync still propagate.
+        if (
+            bundle.file_count == 0
+            and server.id not in self._antigravity_skills_digests
+            and hub_antigravity_skills.synced_skills_status(self.path.parent)["digest"] is None
+        ):
+            return False
+        if not force_probe and self._antigravity_skills_digests.get(server.id) == bundle.digest:
+            return True
+        if not force_probe and server.id in self._antigravity_skills_unsupported:
+            return False
+
+        lock = self._antigravity_skills_locks.setdefault(server.id, asyncio.Lock())
+        async with lock:
+            if self._stopping:
+                return False
+            current = self.servers.get(server.id, server)
+            if not force_probe and self._antigravity_skills_digests.get(current.id) == bundle.digest:
+                return True
+            if not force_probe and current.id in self._antigravity_skills_unsupported:
+                return False
+            if self.tunnel_down_on(current.local_port) is not None:
+                return False
+            headers = {"X-AgentsDock-Token": current.token}
+            try:
+                status_resp = await self.read_http.get(
+                    f"http://127.0.0.1:{current.local_port}/api/admin/antigravity-skills/status",
+                    headers=headers,
+                    timeout=min(timeout, 8.0),
+                )
+            except httpx.HTTPError:
+                return False
+            if status_resp.status_code == 404:
+                self._antigravity_skills_unsupported.add(current.id)
+                logger.info("remote %s does not support Antigravity Hub skills sync yet", current.name)
+                return False
+            if status_resp.status_code == 200:
+                with suppress(ValueError):
+                    remote_status = status_resp.json()
+                    if isinstance(remote_status, dict) and remote_status.get("digest") == bundle.digest:
+                        self._antigravity_skills_digests[current.id] = bundle.digest
+                        self._antigravity_skills_unsupported.discard(current.id)
+                        return True
+            elif status_resp.status_code in (401, 403):
+                return False
+
+            put_headers = {
+                **headers,
+                "Content-Type": "application/gzip",
+                "X-AgentsDock-Skills-Digest": bundle.digest,
+            }
+            upload_port = self.bulk_port(current)
+            try:
+                put_resp = await self.http.put(
+                    f"http://127.0.0.1:{upload_port}/api/admin/antigravity-skills",
+                    headers=put_headers,
+                    content=bundle.tarball,
+                    timeout=timeout,
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if upload_port == current.local_port or self.tunnel_down_on(current.local_port) is not None:
+                    return False
+                try:
+                    put_resp = await self.http.put(
+                        f"http://127.0.0.1:{current.local_port}/api/admin/antigravity-skills",
+                        headers=put_headers,
+                        content=bundle.tarball,
+                        timeout=timeout,
+                    )
+                except httpx.HTTPError:
+                    return False
+            except httpx.HTTPError:
+                return False
+            if put_resp.status_code == 404:
+                self._antigravity_skills_unsupported.add(current.id)
+                return False
+            if put_resp.status_code != 200:
+                logger.warning(
+                    "Antigravity Hub skills sync to %s returned HTTP %d",
+                    current.name, put_resp.status_code,
+                )
+                return False
+            self._antigravity_skills_digests[current.id] = bundle.digest
+            self._antigravity_skills_unsupported.discard(current.id)
+            logger.info(
+                "synced %d Antigravity Hub skills to %s",
+                len(bundle.skill_names), current.name,
+            )
+            return True
+
+    # -- delegated hub --------------------------------------------------------
+
+    def set_provider_auth_source(self, source: Any) -> None:
+        """Enable or replace the hub provider-auth issuer live (e.g. after promoting a VM to standalone hub)."""
+        self.provider_auth_source = source
+        for tunnel in self.tunnels.values():
+            tunnel._issue_provider_grant = source
+            if (
+                source is not None
+                and isinstance(tunnel.server, RemoteServer)
+                and tunnel.role == "main"
+                and tunnel.server.provider_auth_key
+                and tunnel._route is not None
+                and (tunnel._auth_channel is None or tunnel._auth_channel.done())
+            ):
+                tunnel._auth_channel = asyncio.create_task(tunnel._serve_provider_auth(tunnel._route))
+
+    def delegated_hub_server(self) -> RemoteServer | None:
+        if self.delegated_hub is None:
+            return None
+        return self.servers.get(self.delegated_hub.remote_id)
+
+    def delegated_hub_identity(self) -> str | None:
+        return self._delegated_hub_identity if self.delegated_hub is not None else None
+
+    def delegated_hub_status(self) -> dict[str, Any]:
+        vm = self.delegated_hub_server()
+        if self.delegated_hub is None or vm is None:
+            return {
+                "active": False,
+                "remote_id": None,
+                "remote_name": None,
+                "reverse_port": None,
+                "proxy_remotes": False,
+                "reachable": False,
+                "hub_identity": None,
+                "provider_auth_mode": None,
+                "delegated_remote_count": 0,
+            }
+        return {
+            "active": True,
+            "remote_id": vm.id,
+            "remote_name": vm.name,
+            "reverse_port": self.delegated_hub.reverse_port,
+            "proxy_remotes": self.delegated_hub.proxy_remotes,
+            "reachable": self._delegated_hub_reachable,
+            "hub_identity": self._delegated_hub_identity,
+            "provider_auth_mode": self._delegated_hub_provider_auth_mode,
+            "delegated_remote_count": len(self._delegated_remotes),
+        }
+
+    def effective_list(self) -> list[dict[str, Any]]:
+        """Local servers plus non-self remotes hosted by the delegated hub when proxy_remotes is enabled."""
+        local_views = self.list()
+        if self.delegated_hub is None or not self.delegated_hub.proxy_remotes or self.delegated_hub_server() is None:
+            return local_views
+        seen = set(self.servers)
+        merged = list(local_views)
+        for item in self._delegated_remotes:
+            remote_id = item.get("id")
+            if isinstance(remote_id, str) and remote_id not in seen:
+                seen.add(remote_id)
+                merged.append(dict(item))
+        return merged
+
+    def effective_group_chats_revision(self, local_revision: int) -> int:
+        if self.delegated_hub_server() is not None:
+            return self._delegated_group_chats_revision
+        return local_revision
+
+    def resolve_proxy_target(self, remote_id: str) -> tuple[RemoteServer, str] | None:
+        """Resolve where `/api/remote/{remote_id}/...` goes: local direct remote first, else 2-hop via delegated hub."""
+        local = self.servers.get(remote_id)
+        if local is not None:
+            return local, ""
+        vm = self.delegated_hub_server()
+        if vm is not None and self.delegated_hub is not None and self.delegated_hub.proxy_remotes:
+            if any(item.get("id") == remote_id for item in self._delegated_remotes):
+                return vm, f"api/remote/{remote_id}/"
+        return None
+
+    def _start_delegated_hub_tasks(self) -> None:
+        if self._delegated_sync_task is None or self._delegated_sync_task.done():
+            self._delegated_sync_task = asyncio.create_task(
+                self._sync_delegated_hub_loop(), name="delegated-hub-sync",
+            )
+        if self._on_delegated_group_event is not None and (
+            self._delegated_events_task is None or self._delegated_events_task.done()
+        ):
+            self._delegated_events_task = asyncio.create_task(
+                self._relay_delegated_group_events_loop(), name="delegated-hub-events",
+            )
+
+    async def _stop_delegated_hub_tasks(self) -> None:
+        tasks = [task for task in (self._delegated_sync_task, self._delegated_events_task) if task is not None]
+        self._delegated_sync_task = None
+        self._delegated_events_task = None
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _sync_delegated_hub_loop(self) -> None:
+        while not self._stopping and self.delegated_hub is not None:
+            with suppress(Exception):
+                await self.refresh_delegated_hub(timeout=HEALTH_REQUEST_TIMEOUT)
+            await asyncio.sleep(DELEGATED_HUB_SYNC_INTERVAL)
+
+    async def _relay_delegated_group_events_loop(self) -> None:
+        backoff = MIN_BACKOFF
+        while not self._stopping and self.delegated_hub is not None:
+            vm = self.delegated_hub_server()
+            if vm is None:
+                await asyncio.sleep(2.0)
+                continue
+            port = self.stream_port(vm)
+            if self.tunnel_down_on(port) is not None:
+                await asyncio.sleep(backoff)
+                backoff = next_backoff(backoff)
+                continue
+            url = f"ws://127.0.0.1:{port}/api/session-summaries/events"
+            try:
+                async with websocket_connect(
+                    url,
+                    additional_headers=[("x-agentsdock-token", vm.token)],
+                    subprotocols=["agentsdock-session-summaries-v3"],
+                    open_timeout=5,
+                    max_size=None,
+                ) as upstream:
+                    backoff = MIN_BACKOFF
+                    async for raw in upstream:
+                        if not isinstance(raw, str):
+                            continue
+                        with suppress(ValueError):
+                            event = json.loads(raw)
+                            if not isinstance(event, dict):
+                                continue
+                            event_type = event.get("type")
+                            if event_type in ("group_chat_summary", "group_chat_deleted"):
+                                rev = event.get("group_chats_revision")
+                                if isinstance(rev, int) and rev > self._delegated_group_chats_revision:
+                                    self._delegated_group_chats_revision = rev
+                                if self._on_delegated_group_event is not None:
+                                    result = self._on_delegated_group_event(event)
+                                    if asyncio.iscoroutine(result):
+                                        await result
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(backoff)
+                backoff = next_backoff(backoff)
+
+    async def refresh_delegated_hub(self, *, timeout: float = 4.0, wake_self: bool = True) -> bool:
+        vm = self.delegated_hub_server()
+        if vm is None or self.delegated_hub is None:
+            self._delegated_hub_reachable = False
+            self._delegated_remotes = []
+            self._delegated_running_job_id = None
+            return False
+        if self.tunnel_down_on(vm.local_port) is not None:
+            self._delegated_hub_reachable = False
+            return False
+        was_reachable = self._delegated_hub_reachable
+        headers = {"X-AgentsDock-Token": vm.token}
+        try:
+            health_resp, list_resp = await asyncio.gather(
+                self.read_http.get(f"http://127.0.0.1:{vm.local_port}/api/health", headers=headers, timeout=timeout),
+                self.read_http.get(f"http://127.0.0.1:{vm.local_port}{ADMIN_PATH}", headers=headers, timeout=timeout),
+            )
+            if health_resp.status_code != 200 or list_resp.status_code != 200:
+                self._delegated_hub_reachable = False
+                return False
+            health = health_resp.json()
+            listing = list_resp.json()
+        except (httpx.HTTPError, ValueError):
+            self._delegated_hub_reachable = False
+            return False
+
+        if isinstance(health, dict):
+            identity = health.get("server_identity")
+            if isinstance(identity, str) and identity:
+                self._delegated_hub_identity = identity
+            rev = health.get("group_chats_revision")
+            if isinstance(rev, int):
+                self._delegated_group_chats_revision = max(self._delegated_group_chats_revision, rev)
+            caps = health.get("capabilities")
+            rs_cap = caps.get("remote_servers_v1") if isinstance(caps, dict) else None
+            mode = (rs_cap.get("provider_auth_mode") if isinstance(rs_cap, dict) else None) or health.get("provider_auth_mode")
+            if isinstance(mode, str):
+                self._delegated_hub_provider_auth_mode = mode
+
+        local_identity = self._local_server_identity() if self._local_server_identity is not None else None
+        reverse_port = self.delegated_hub.reverse_port
+        raw_servers = listing.get("servers") if isinstance(listing, dict) else None
+        filtered: list[dict[str, Any]] = []
+        self_entry: dict[str, Any] | None = None
+        if isinstance(raw_servers, list):
+            for entry in raw_servers:
+                if not isinstance(entry, dict):
+                    continue
+                entry_id = entry.get("id")
+                if not isinstance(entry_id, str) or entry_id == vm.id:
+                    continue
+                # Never re-expose this gateway machine as a remote of itself.
+                if local_identity and entry.get("peer_server_identity") == local_identity:
+                    self_entry = entry
+                    continue
+                if entry.get("transport") == "loopback" and reverse_port is not None and entry.get("local_port") == reverse_port:
+                    self_entry = self_entry or entry
+                    continue
+                copy = dict(entry)
+                copy["proxy_path"] = f"{PROXY_PREFIX}/{entry_id}"
+                copy["delegated_via"] = vm.id
+                filtered.append(copy)
+        self._delegated_remotes = filtered
+        self._delegated_running_job_id = listing.get("running_job_id") if isinstance(listing, dict) else None
+        self._delegated_hub_reachable = True
+        self._delegated_synced_once = True
+        if wake_self and not was_reachable and self_entry is not None and reverse_port is not None:
+            # Notify VM after wake/reconnect so its mail relay resets backoff and drains queued DMs immediately.
+            local_token = self._local_agent_token() if self._local_agent_token is not None else ""
+            local_port = self._local_server_port() if self._local_server_port is not None else 0
+            if local_token and local_port and local_identity:
+                with suppress(Exception):
+                    await self.http.post(
+                        f"http://127.0.0.1:{vm.local_port}{ADMIN_PATH}",
+                        headers={"X-AgentsDock-Token": vm.token, "Content-Type": "application/json"},
+                        json={
+                            "name": str(self_entry.get("name") or ""),
+                            "ssh_host": str(self_entry.get("ssh_host") or "reverse-gateway"),
+                            "install_dir": str(self_entry.get("install_dir") or self.path.parent),
+                            "remote_port": local_port,
+                            "local_port": reverse_port,
+                            "token": local_token,
+                            "transport": "loopback",
+                            "peer_server_identity": local_identity,
+                        },
+                        timeout=timeout,
+                    )
+        self.schedule_antigravity_skills_sync(vm, force_probe=not was_reachable)
+        return True
+
+    async def sync_provider_auth_to_delegated_hub(
+        self,
+        *,
+        remote_id: str | None = None,
+        promote_standalone_hub: bool = True,
+    ) -> dict[str, Any]:
+        target_id = remote_id or (self.delegated_hub.remote_id if self.delegated_hub is not None else None)
+        if not target_id:
+            raise HTTPException(status_code=400, detail="No delegated hub is configured.")
+        vm = self.servers.get(target_id)
+        if vm is None:
+            raise HTTPException(status_code=404, detail="Unknown remote server.")
+        if vm.transport == "loopback":
+            raise HTTPException(status_code=400, detail="Cannot sync hub credentials to a loopback reverse-tunnel spoke.")
+        if self._export_provider_auth is None:
+            raise HTTPException(status_code=501, detail="Provider auth export is not enabled on this server.")
+        bundle = await self._export_provider_auth()
+        payload = {**bundle, "promote_standalone_hub": promote_standalone_hub}
+        try:
+            response = await self.http.post(
+                f"http://127.0.0.1:{vm.local_port}/api/admin/provider-auth/import",
+                headers={"X-AgentsDock-Token": vm.token, "Content-Type": "application/json"},
+                json=payload,
+                timeout=DELEGATED_HUB_REQUEST_TIMEOUT,
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Could not reach {vm.name} to sync provider auth: {exc}") from None
+        if response.status_code != 200:
+            detail = response.text[:300]
+            with suppress(ValueError):
+                parsed = response.json()
+                if isinstance(parsed, dict) and parsed.get("detail"):
+                    detail = str(parsed["detail"])
+            raise HTTPException(
+                status_code=502 if response.status_code >= 500 else response.status_code,
+                detail=f"{vm.name} rejected provider auth sync: {detail}",
+            )
+        data = response.json() if response.content else {}
+        await self.sync_antigravity_skills(vm, force_probe=True, timeout=30.0)
+        if self.delegated_hub is not None and self.delegated_hub.remote_id == vm.id:
+            await self.refresh_delegated_hub(timeout=4.0)
+        return {
+            "remote_id": vm.id,
+            "remote_name": vm.name,
+            "synced": data.get("synced", []),
+            "skipped": data.get("skipped", []),
+            "promoted_standalone_hub": bool(data.get("promoted_standalone_hub", False)),
+        }
+
+    async def _restart_tunnels_for(self, server: RemoteServer) -> None:
+        """Stop any running tunnels for ``server`` before starting replacements so local_port is released first."""
+        if server.transport == "loopback" or not self.manage_tunnels:
+            self._ensure_tunnel(server)
+            return
+        desired_reverse = self._desired_reverse_forward(server)
+        current = self.tunnels.get(server.id)
+        if current is not None and current.server == server and current.reverse_forward == desired_reverse:
+            return
+        stale = [
+            tunnel for tunnel in (
+                self.tunnels.pop(server.id, None),
+                self.bulk_tunnels.pop(server.id, None),
+                self.stream_tunnels.pop(server.id, None),
+                self.surface_tunnels.pop(server.id, None),
+            )
+            if tunnel is not None
+        ]
+        if stale:
+            await asyncio.gather(*(tunnel.stop() for tunnel in stale), return_exceptions=True)
+        self._ensure_tunnel(server)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not self._stopping:
+            try:
+                _reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", server.local_port),
+                    timeout=0.5,
+                )
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+                break
+            except (OSError, asyncio.TimeoutError):
+                await asyncio.sleep(0.05)
+
+    async def configure_delegated_hub(self, request: DelegatedHubUpdateRequest) -> dict[str, Any]:
+        vm = self.servers.get(request.remote_id)
+        if vm is None:
+            raise HTTPException(status_code=404, detail="Unknown remote server.")
+        if vm.transport == "loopback":
+            raise HTTPException(status_code=400, detail="Cannot delegate the hub to a loopback spoke.")
+
+        health = await self.probe_health(vm)
+        if health is None:
+            raise HTTPException(status_code=502, detail=f"Remote server {vm.name} is unreachable.")
+        capabilities = health.get("capabilities") if isinstance(health, dict) else None
+        if isinstance(capabilities, dict) and not capabilities.get("remote_servers_v1"):
+            raise HTTPException(status_code=400, detail=f"{vm.name} does not support Hub remote-server management.")
+
+        auth_sync_result: dict[str, Any] | None = None
+        if request.sync_auth:
+            auth_sync_result = await self.sync_provider_auth_to_delegated_hub(
+                remote_id=vm.id,
+                promote_standalone_hub=True,
+            )
+
+        reverse_port = request.reverse_port if request.reverse_port is not None else (
+            self.delegated_hub.reverse_port
+            if self.delegated_hub is not None and self.delegated_hub.remote_id == vm.id and self.delegated_hub.reverse_port is not None
+            else DEFAULT_DELEGATED_REVERSE_PORT
+        )
+
+        previous_config = self.delegated_hub
+        previous_vm = self.delegated_hub_server()
+        new_config = DelegatedHubConfig(
+            remote_id=vm.id,
+            reverse_port=reverse_port,
+            proxy_remotes=request.proxy_remotes,
+        )
+        # Bring up the reverse tunnel before self-registration so VM's immediate relay probe reaches us at once.
+        self.delegated_hub = new_config
+        await self._restart_tunnels_for(vm)
+
+        registered_self: dict[str, Any] | None = None
+        if request.register_self:
+            local_token = self._local_agent_token() if self._local_agent_token is not None else ""
+            local_port = self._local_server_port() if self._local_server_port is not None else 0
+            local_identity = self._local_server_identity() if self._local_server_identity is not None else None
+            if not local_token or not local_port:
+                self.delegated_hub = previous_config
+                await self._restart_tunnels_for(vm)
+                raise HTTPException(status_code=500, detail="Local server token or port is unavailable for self-registration.")
+            host_label = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname() or "gateway")[:48] or "gateway"
+            self_name = (request.self_name or (self._local_server_name() if self._local_server_name else "") or host_label).strip()
+            body = {
+                "name": self_name,
+                "ssh_host": f"reverse-{host_label}",
+                "install_dir": str(self.path.parent),
+                "remote_port": local_port,
+                "local_port": reverse_port,
+                "token": local_token,
+                "transport": "loopback",
+                "peer_server_identity": local_identity,
+            }
+            try:
+                reg = await self.http.post(
+                    f"http://127.0.0.1:{vm.local_port}{ADMIN_PATH}",
+                    headers={"X-AgentsDock-Token": vm.token, "Content-Type": "application/json"},
+                    json=body,
+                    timeout=DELEGATED_HUB_REQUEST_TIMEOUT,
+                )
+            except httpx.HTTPError as exc:
+                self.delegated_hub = previous_config
+                await self._restart_tunnels_for(vm)
+                raise HTTPException(status_code=502, detail=f"Could not register this server on {vm.name}: {exc}") from None
+            if reg.status_code not in (200, 201):
+                self.delegated_hub = previous_config
+                await self._restart_tunnels_for(vm)
+                detail = reg.text[:300]
+                with suppress(ValueError):
+                    parsed = reg.json()
+                    if isinstance(parsed, dict) and parsed.get("detail"):
+                        detail = str(parsed["detail"])
+                raise HTTPException(status_code=502, detail=f"{vm.name} rejected reverse-spoke registration: {detail}")
+            with suppress(ValueError):
+                registered_self = reg.json()
+
+        save_delegated_hub(self.delegated_hub_path, self.delegated_hub)
+        if previous_vm is not None and previous_vm.id != vm.id:
+            await self._restart_tunnels_for(previous_vm)
+        self._start_delegated_hub_tasks()
+        await self.refresh_delegated_hub(timeout=4.0, wake_self=False)
+        return {
+            "delegated_hub": self.delegated_hub_status(),
+            "registered_self": registered_self,
+            "auth_sync": auth_sync_result,
+        }
+
+    async def clear_delegated_hub(self) -> dict[str, Any]:
+        previous_vm = self.delegated_hub_server()
+        self.delegated_hub = None
+        self._delegated_remotes = []
+        self._delegated_hub_identity = None
+        self._delegated_hub_provider_auth_mode = None
+        self._delegated_group_chats_revision = 0
+        self._delegated_running_job_id = None
+        self._delegated_hub_reachable = False
+        self._delegated_synced_once = False
+        save_delegated_hub(self.delegated_hub_path, None)
+        await self._stop_delegated_hub_tasks()
+        if previous_vm is not None:
+            await self._restart_tunnels_for(previous_vm)
+        return {"delegated_hub": self.delegated_hub_status()}
+
+    async def forward_delegated_http(
+        self,
+        request: Request | None,
+        path: str,
+        *,
+        method: str | None = None,
+        query: str | None = None,
+        json_body: Any = None,
+        timeout: float | None = None,
+    ) -> Response:
+        vm = self.delegated_hub_server()
+        if vm is None:
+            return JSONResponse({"detail": "Delegated hub is not configured."}, status_code=503)
+        req_method = (method or (request.method if request is not None else "GET")).upper()
+        req_query = (request.url.query if request is not None else "") if query is None else query
+        # Strip any client query token before forwarding server-to-server with vm.token.
+        if req_query:
+            req_query = "&".join(
+                part for part in req_query.split("&") if part and part.partition("=")[0].lower() != "token"
+            )
+        target_url = f"http://127.0.0.1:{vm.local_port}/{path.lstrip('/')}" + (f"?{req_query}" if req_query else "")
+        # Native server-to-server headers only: never pass browser Origin/Sec-Fetch/Cookie or client token.
+        headers: dict[str, str] = {"X-AgentsDock-Token": vm.token}
+        if request is not None:
+            for passthrough in ("accept", "accept-encoding", "content-type"):
+                val = request.headers.get(passthrough)
+                if val:
+                    headers[passthrough] = val
+        http = self.read_http if req_method in ("GET", "HEAD") else self.http
+        kwargs: dict[str, Any] = {"headers": headers, "timeout": timeout or DELEGATED_HUB_REQUEST_TIMEOUT}
+        if json_body is not None:
+            headers["content-type"] = "application/json"
+            kwargs["json"] = json_body
+        elif request is not None and req_method not in ("GET", "HEAD"):
+            body = await request.body()
+            if body:
+                kwargs["content"] = body
+        try:
+            upstream = await http.request(req_method, target_url, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return JSONResponse({"detail": f"Delegated hub {vm.name} is unreachable."}, status_code=502)
+        except httpx.TimeoutException:
+            return JSONResponse({"detail": f"Delegated hub {vm.name} timed out."}, status_code=504)
+        except httpx.HTTPError as exc:
+            return JSONResponse({"detail": f"Delegated hub error: {exc}"}, status_code=502)
+        response = Response(content=upstream.content, status_code=upstream.status_code)
+        response.raw_headers = [
+            (name.encode("latin-1"), value.encode("latin-1"))
+            for name, value in downstream_headers(upstream.headers)
+        ]
+        return response
+
+    async def bridge_delegated_ws(self, ws: WebSocket, path: str) -> None:
+        vm = self.delegated_hub_server()
+        if vm is None:
+            await ws.close(code=1011, reason="delegated hub unavailable")
+            return
+        query = raw_query_string(ws.scope, ws.url.query)
+        if query:
+            query = "&".join(
+                part for part in query.split("&") if part and part.partition("=")[0].lower() != "token"
+            )
+        protocols, echo = upstream_ws_protocols(offered_protocols(ws), vm.token)
+        headers = [("x-agentsdock-token", vm.token)]
+        port = self.stream_port(vm)
+        if self.tunnel_down_on(port) is not None:
+            await ws.close(code=1011, reason="delegated hub unreachable")
+            return
+
+        async def connect_upstream(target_port: int):
+            target_url = f"ws://127.0.0.1:{target_port}/{path.lstrip('/')}" + (f"?{query}" if query else "")
+            has_main_fallback = target_port != vm.local_port and self.tunnel_down_on(vm.local_port) is None
+            return await websocket_connect(
+                target_url,
+                additional_headers=headers,
+                subprotocols=protocols or None,
+                max_size=None,
+                open_timeout=5 if has_main_fallback else 10,
+            )
+
+        try:
+            upstream = await connect_upstream(port)
+        except websockets.exceptions.InvalidStatus as exc:
+            await ws.close(code=1008 if exc.response.status_code in (401, 403) else 1011, reason=f"delegated hub returned {exc.response.status_code}")
+            return
+        except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException):
+            if port != vm.local_port and self.tunnel_down_on(vm.local_port) is None:
+                try:
+                    upstream = await connect_upstream(vm.local_port)
+                except Exception:
+                    await ws.close(code=1011, reason="delegated hub unreachable")
+                    return
+            else:
+                await ws.close(code=1011, reason="delegated hub unreachable")
+                return
+        selected = upstream.subprotocol
+        try:
+            await ws.accept(subprotocol=echo if (echo and selected and selected.startswith(TOKEN_SUBPROTOCOL_PREFIX)) else selected)
+        except (RuntimeError, WebSocketDisconnect):
+            with suppress(Exception):
+                await upstream.close()
+            return
+
+        async def pump_down() -> None:
+            async for message in upstream:
+                if isinstance(message, bytes):
+                    await ws.send_bytes(message)
+                else:
+                    await ws.send_text(message)
+
+        async def pump_up() -> None:
+            while True:
+                frame = await ws.receive()
+                if frame["type"] == "websocket.disconnect":
+                    return
+                if frame.get("bytes") is not None:
+                    await upstream.send(frame["bytes"])
+                elif frame.get("text") is not None:
+                    await upstream.send(frame["text"])
+
+        down = asyncio.create_task(pump_down())
+        up = asyncio.create_task(pump_up())
+        try:
+            done, pending = await asyncio.wait({down, up}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                with suppress(WebSocketDisconnect, websockets.exceptions.ConnectionClosed, RuntimeError):
+                    task.result()
+        finally:
+            with suppress(Exception):
+                await upstream.close()
+            with suppress(Exception):
+                await ws.close()
+
+
 def capability(manager: RemoteServerManager) -> dict[str, Any]:
-    return {
+    listed = manager.effective_list()
+    result: dict[str, Any] = {
         "available": True,
         "required": False,
         "version": 1,
@@ -3048,15 +4114,19 @@ def capability(manager: RemoteServerManager) -> dict[str, Any]:
         "admin_path": ADMIN_PATH,
         "ssh_available": shutil.which("ssh") is not None or Path("/usr/bin/ssh").exists(),
         # Registry order: a client reconciles when this changes, which a reorder elsewhere does without changing the count.
-        "ids": list(manager.servers),
+        "ids": [item["id"] for item in listed],
         # Likewise for a remote hidden or shown from another client.
-        "hidden": [remote_id for remote_id, server in manager.servers.items() if server.hidden],
+        "hidden": [item["id"] for item in listed if item.get("hidden")],
         # And for a remote renamed from another client: every client shows the hub's name.
-        "names": [server.name for server in manager.servers.values()],
+        "names": [item["name"] for item in listed],
         # POST update-all takes hub_first (see UpdateAllRequest): an app words its question by it, and the
         # desktop app, which restarts the hub itself for a hub without it, leaves the whole job to this one.
         "update_all_hub_first": True,
+        "provider_auth_mode": "standalone" if manager.provider_auth_source is not None else "remote",
     }
+    if manager.delegated_hub_server() is not None:
+        result["delegated_hub"] = manager.delegated_hub_status()
+    return result
 
 
 # --- routes ---------------------------------------------------------------------
@@ -3077,14 +4147,24 @@ def register_remote_server_routes(
     gzip_route: type[APIRoute] = APIRoute,
     proxy_authorized: Callable[[Request], bool] | None = None,
     port_tunnel_websocket_authorized: Callable[[WebSocket], bool] | None = None,
+    on_server_added: Callable[[str], None] | None = None,
     on_server_removed: Callable[[str], None] | None = None,
 ) -> None:
     async def remote_servers_list(request: Request) -> dict[str, Any]:
         authorize_admin(request)
+        if manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+            # Never stall local Manage Servers when the delegated hub is offline.
+            await manager.refresh_delegated_hub(timeout=1.5 if manager._delegated_synced_once else 2.5)
         # running_job_id: a client that opens its server list while a deploy or an update-all runs (started on
         # another device, or before the app restarted) follows it through the deploy status route.
         running = next((job.job_id for job in manager.jobs.values() if job.task is not None and not job.task.done()), None)
-        return {"servers": manager.list(), "running_job_id": running}
+        if running is None and manager.delegated_hub_server() is not None:
+            running = manager._delegated_running_job_id
+        return {
+            "servers": manager.effective_list(),
+            "running_job_id": running,
+            "delegated_hub": manager.delegated_hub_status(),
+        }
 
     # 377 requests in a day on a running hub, 2.5 KB of JSON each with seven servers, 0.7 KB gzipped (2026-11-13).
     app.router.add_api_route(ADMIN_PATH, remote_servers_list, methods=["GET"], route_class_override=gzip_route)
@@ -3093,18 +4173,55 @@ def register_remote_server_routes(
     async def remote_servers_add(request: Request, body: RemoteServerCreate) -> dict[str, Any]:
         authorize_admin(request)
         server = await manager.add(body)
+        if on_server_added is not None:
+            on_server_added(server.id)
         return public_view(server, manager.tunnel_status(server.id))
+
+    @app.get(f"{ADMIN_PATH}/delegated-hub")
+    async def remote_servers_delegated_hub_get(request: Request) -> dict[str, Any]:
+        authorize_admin(request)
+        if manager.delegated_hub_server() is not None:
+            await manager.refresh_delegated_hub(timeout=3.0)
+        return {"delegated_hub": manager.delegated_hub_status()}
+
+    @app.put(f"{ADMIN_PATH}/delegated-hub")
+    async def remote_servers_delegated_hub_set(request: Request, body: DelegatedHubUpdateRequest) -> dict[str, Any]:
+        authorize_admin(request)
+        return await manager.configure_delegated_hub(body)
+
+    @app.delete(f"{ADMIN_PATH}/delegated-hub")
+    async def remote_servers_delegated_hub_clear(request: Request) -> dict[str, Any]:
+        authorize_admin(request)
+        return await manager.clear_delegated_hub()
+
+    @app.post(f"{ADMIN_PATH}/delegated-hub/sync-auth")
+    async def remote_servers_delegated_hub_sync_auth(
+        request: Request,
+        body: DelegatedHubSyncAuthRequest | None = None,
+    ) -> dict[str, Any]:
+        authorize_admin(request)
+        return await manager.sync_provider_auth_to_delegated_hub(
+            remote_id=body.remote_id if body is not None else None,
+            promote_standalone_hub=body.promote_standalone_hub if body is not None else True,
+        )
 
     @app.put(f"{ADMIN_PATH}/order", status_code=204)
     async def remote_servers_reorder(request: Request, body: RemoteServerOrder) -> Response:
         authorize_admin(request)
         manager.reorder(body.ids)
+        if manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+            delegated_resp = await manager.forward_delegated_http(request, f"{ADMIN_PATH}/order", json_body={"ids": body.ids})
+            if delegated_resp.status_code >= 400:
+                return delegated_resp
+            await manager.refresh_delegated_hub(timeout=3.0)
         return Response(status_code=204)
 
     @app.post(f"{ADMIN_PATH}/deploy", status_code=202)
-    async def remote_servers_deploy(request: Request, body: RemoteDeployRequest) -> dict[str, Any]:
+    async def remote_servers_deploy(request: Request, body: RemoteDeployRequest) -> Response:
         authorize_admin(request)
-        return {"job_id": manager.start_deploy(body).job_id}
+        if manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+            return await manager.forward_delegated_http(request, f"{ADMIN_PATH}/deploy", json_body=body.model_dump())
+        return JSONResponse({"job_id": manager.start_deploy(body).job_id}, status_code=202)
 
     @app.post(f"{ADMIN_PATH}/attach")
     async def remote_servers_attach(request: Request) -> None:
@@ -3113,10 +4230,18 @@ def register_remote_server_routes(
         authorize_admin(request)
         raise HTTPException(status_code=410, detail="Attaching an existing server was removed. Deploy the server from this hub instead.")
 
-    async def remote_servers_deploy_status(request: Request, job_id: str) -> dict[str, Any]:
+    async def remote_servers_deploy_status(request: Request, job_id: str) -> Any:
         authorize_admin(request)
         job = manager.job(job_id)
         if job is None:
+            if manager.delegated_hub_server() is not None:
+                resp = await manager.forward_delegated_http(request, f"{ADMIN_PATH}/deploy/{quote(job_id, safe='')}")
+                if resp.status_code == 200:
+                    with suppress(ValueError):
+                        payload = json.loads(resp.body)
+                        if isinstance(payload, dict) and payload.get("done"):
+                            await manager.refresh_delegated_hub(timeout=3.0)
+                return resp
             raise HTTPException(status_code=404, detail="Unknown deployment job.")
         return job.view(manager.tunnel_status(job.server.id) if job.server else None)
 
@@ -3126,16 +4251,25 @@ def register_remote_server_routes(
                              route_class_override=gzip_route)
 
     @app.post(f"{ADMIN_PATH}/deploy/{{job_id}}/cancel")
-    async def remote_servers_deploy_cancel(request: Request, job_id: str) -> dict[str, Any]:
+    async def remote_servers_deploy_cancel(request: Request, job_id: str) -> Any:
         authorize_admin(request)
         if manager.job(job_id) is None:
+            if manager.delegated_hub_server() is not None:
+                return await manager.forward_delegated_http(request, f"{ADMIN_PATH}/deploy/{quote(job_id, safe='')}/cancel")
             raise HTTPException(status_code=404, detail="Unknown deployment job.")
         return {"cancelled": manager.cancel_job(job_id)}
 
     @app.post(f"{ADMIN_PATH}/update-all")
-    async def remote_servers_update_all(request: Request, body: UpdateAllRequest) -> JSONResponse:
+    async def remote_servers_update_all(request: Request, body: UpdateAllRequest) -> Response:
         """Restart the hub, redeploy every remote, update the CLIs everywhere. Without force, the servers it would interrupt stop it."""
         authorize_admin(request)
+        if manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+            return await manager.forward_delegated_http(
+                request,
+                f"{ADMIN_PATH}/update-all",
+                json_body=body.model_dump(),
+                timeout=max(DELEGATED_HUB_REQUEST_TIMEOUT, HEALTH_REQUEST_TIMEOUT + 15.0),
+            )
         if not body.force:
             hub_blockers = await hub_restart_blockers() if hub_restart_blockers is not None else None
             running = await manager.servers_with_running_chats(hub_running_chat_count(), hub_blockers=hub_blockers)
@@ -3153,22 +4287,43 @@ def register_remote_server_routes(
         return {"restarting": True}
 
     @app.post(f"{ADMIN_PATH}/{{remote_id}}/redeploy", status_code=202)
-    async def remote_servers_redeploy(request: Request, remote_id: str, body: RedeployRequest | None = None) -> dict[str, Any]:
+    async def remote_servers_redeploy(request: Request, remote_id: str, body: RedeployRequest | None = None) -> Any:
         authorize_admin(request)
+        if manager.get(remote_id) is None and manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+            return await manager.forward_delegated_http(
+                request,
+                f"{ADMIN_PATH}/{quote(remote_id, safe='')}/redeploy",
+                json_body=body.model_dump() if body is not None else {},
+            )
         # No body: a client from before the field, which gets the wait for running chats as before.
         return {"job_id": manager.start_deploy(None, redeploy_id=remote_id, force=body is not None and body.force).job_id}
 
     @app.patch(f"{ADMIN_PATH}/{{remote_id}}")
-    async def remote_servers_update(request: Request, remote_id: str, body: RemoteServerUpdate) -> dict[str, Any]:
+    async def remote_servers_update(request: Request, remote_id: str, body: RemoteServerUpdate) -> Any:
         authorize_admin(request)
+        if manager.get(remote_id) is None and manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+            resp = await manager.forward_delegated_http(
+                request,
+                f"{ADMIN_PATH}/{quote(remote_id, safe='')}",
+                json_body=body.model_dump(exclude_none=True),
+            )
+            if resp.status_code < 400:
+                await manager.refresh_delegated_hub(timeout=3.0)
+            return resp
         server, job = manager.update(remote_id, body)
         return {"server": public_view(server, manager.tunnel_status(remote_id)), "job_id": job.job_id if job else None}
 
     @app.get(f"{ADMIN_PATH}/{{remote_id}}/status")
-    async def remote_servers_status(request: Request, remote_id: str) -> dict[str, Any]:
+    async def remote_servers_status(request: Request, remote_id: str) -> Any:
         authorize_admin(request)
         server = manager.get(remote_id)
         if server is None:
+            if manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+                return await manager.forward_delegated_http(
+                    request,
+                    f"{ADMIN_PATH}/{quote(remote_id, safe='')}/status",
+                    timeout=max(DELEGATED_HUB_REQUEST_TIMEOUT, HEALTH_REQUEST_TIMEOUT + 5.0),
+                )
             raise HTTPException(status_code=404, detail="Unknown remote server.")
         health = await manager.probe_health(server)
         # deploy_waits: what a client asks the user about before a Redeploy (None: the server did not answer).
@@ -3178,6 +4333,13 @@ def register_remote_server_routes(
     @app.delete(f"{ADMIN_PATH}/{{remote_id}}", status_code=204)
     async def remote_servers_remove(request: Request, remote_id: str) -> Response:
         authorize_admin(request)
+        if manager.get(remote_id) is None and manager.delegated_hub_server() is not None and manager.delegated_hub is not None and manager.delegated_hub.proxy_remotes:
+            resp = await manager.forward_delegated_http(request, f"{ADMIN_PATH}/{quote(remote_id, safe='')}")
+            if resp.status_code < 400:
+                await manager.refresh_delegated_hub(timeout=3.0)
+                if on_server_removed is not None:
+                    on_server_removed(remote_id)
+            return resp
         await manager.remove(remote_id)
         if on_server_removed is not None:
             on_server_removed(remote_id)
@@ -3188,10 +4350,23 @@ def register_remote_server_routes(
     async def remote_servers_proxy_http(request: Request, remote_id: str, path: str) -> Response:
         if proxy_authorized is not None and not proxy_authorized(request):
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
-        server = manager.get(remote_id)
-        if server is None:
+        resolved = manager.resolve_proxy_target(remote_id)
+        if (
+            resolved is None
+            and manager.delegated_hub_server() is not None
+            and manager.delegated_hub is not None
+            and manager.delegated_hub.proxy_remotes
+            and not manager._delegated_synced_once
+        ):
+            await manager.refresh_delegated_hub(timeout=3.0)
+            resolved = manager.resolve_proxy_target(remote_id)
+        if resolved is None:
             return JSONResponse({"detail": {"code": "remote_not_found", "remote_id": remote_id}}, status_code=404)
+        server, upstream_prefix = resolved
         encoded_path = raw_proxy_path(request.scope, remote_id, path)
+        upstream_path = f"{upstream_prefix}{encoded_path}"
+        if request.method == "POST" and re.fullmatch(r"api/sessions/[^/]+/(?:turns|side-questions)", encoded_path):
+            await manager.sync_antigravity_skills(server, timeout=10.0)
         headers = upstream_headers(request.scope.get("headers", []), server.token)
         query = swap_token_query(raw_query_string(request.scope, request.url.query), server.token)
         bulk = ((request.method == "POST" and UPLOAD_PATH_RE.fullmatch(encoded_path) is not None)
@@ -3215,7 +4390,7 @@ def register_remote_server_routes(
         http = manager.read_http if read else manager.http
 
         def build_upstream_request(target_port: int) -> httpx.Request:
-            target_url = f"http://127.0.0.1:{target_port}/{encoded_path}" + (f"?{query}" if query else "")
+            target_url = f"http://127.0.0.1:{target_port}/{upstream_path}" + (f"?{query}" if query else "")
             content = None
             if has_body:
                 async def body() -> AsyncIterator[bytes]:
@@ -3287,7 +4462,7 @@ def register_remote_server_routes(
             return Response(status_code=499)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             return JSONResponse(
-                {"detail": {"code": "remote_unreachable", "remote_id": remote_id, "tunnel": manager.tunnel_status(remote_id, bulk=port != server.local_port), "message": str(exc) or "connection failed"}},
+                {"detail": {"code": "remote_unreachable", "remote_id": remote_id, "tunnel": manager.tunnel_status(server.id, bulk=port != server.local_port), "message": str(exc) or "connection failed"}},
                 status_code=502,
             )
         except httpx.ReadTimeout as exc:
@@ -3299,7 +4474,7 @@ def register_remote_server_routes(
             # When /api/health also rejects server.token, return 502 so clients do not treat a
             # hub-to-remote credential mismatch as an invalid hub token; route-specific 401s
             # still pass through.
-            health_route = request.method == "GET" and encoded_path == "api/health"
+            health_route = not upstream_prefix and request.method == "GET" and encoded_path == "api/health"
             try:
                 mismatch = health_route or await manager.remote_token_rejected(server, port=port)
             except BaseException:
@@ -3313,8 +4488,8 @@ def register_remote_server_routes(
                     {"detail": {"code": "remote_auth_mismatch", "remote_id": remote_id, "message": REMOTE_AUTH_MISMATCH_MESSAGE}},
                     status_code=502,
                 )
-        elif upstream.status_code == 200 and request.method == "GET" and encoded_path == "api/health":
-            manager.clear_auth_mismatch(remote_id)
+        elif upstream.status_code == 200 and not upstream_prefix and request.method == "GET" and encoded_path == "api/health":
+            manager.clear_auth_mismatch(server.id)
         response = StreamingResponse(upstream.aiter_raw(), status_code=upstream.status_code, background=BackgroundTask(upstream.aclose))
         response.raw_headers = [(name.encode("latin-1"), value.encode("latin-1")) for name, value in downstream_headers(upstream.headers)]
         return response
@@ -3334,10 +4509,21 @@ def register_remote_server_routes(
         elif not websocket_authorized(ws):
             await ws.close(code=1008)
             return
-        server = manager.get(remote_id)
-        if server is None:
+        resolved = manager.resolve_proxy_target(remote_id)
+        if (
+            resolved is None
+            and manager.delegated_hub_server() is not None
+            and manager.delegated_hub is not None
+            and manager.delegated_hub.proxy_remotes
+            and not manager._delegated_synced_once
+        ):
+            await manager.refresh_delegated_hub(timeout=3.0)
+            resolved = manager.resolve_proxy_target(remote_id)
+        if resolved is None:
             await ws.close(code=1008, reason="unknown remote server")
             return
+        server, upstream_prefix = resolved
+        upstream_path = f"{upstream_prefix}{encoded_path}"
         protocols, echo = upstream_ws_protocols(offered_protocols(ws), server.token)
         headers = upstream_headers(ws.scope.get("headers", []), server.token, drop=WS_HANDSHAKE_HEADERS)
         query = swap_token_query(raw_query_string(ws.scope, ws.url.query), server.token)
@@ -3356,15 +4542,38 @@ def register_remote_server_routes(
         if manager.tunnel_down_on(port) is not None:
             await ws.close(code=1011, reason="remote server unreachable")
             return
-        url = f"ws://127.0.0.1:{port}/{encoded_path}" + (f"?{query}" if query else "")
+        async def connect_upstream(target_port: int):
+            target_url = f"ws://127.0.0.1:{target_port}/{upstream_path}" + (f"?{query}" if query else "")
+            has_main_fallback = target_port != server.local_port and manager.tunnel_down_on(server.local_port) is None
+            return await websocket_connect(
+                target_url,
+                additional_headers=headers,
+                subprotocols=protocols or None,
+                max_size=None,
+                open_timeout=5 if has_main_fallback else 10,
+            )
+
         try:
-            upstream = await websocket_connect(url, additional_headers=headers, subprotocols=protocols or None, max_size=None, open_timeout=10)
+            upstream = await connect_upstream(port)
         except websockets.exceptions.InvalidStatus as exc:
             await ws.close(code=1008 if exc.response.status_code in (401, 403) else 1011, reason=f"remote returned {exc.response.status_code}")
             return
-        except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException):
-            await ws.close(code=1011, reason="remote server unreachable")
-            return
+        except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException) as exc:
+            # A flapping secondary tunnel (stream/surface) whose connect just failed can still use
+            # main while main is up, avoiding client-side exponential WebSocket retry stalls.
+            if port != server.local_port and manager.tunnel_down_on(server.local_port) is None:
+                logger.info("remote %s websocket tunnel on %d failed for /%s (%s); falling back to main", remote_id, port, encoded_path, exc)
+                try:
+                    upstream = await connect_upstream(server.local_port)
+                except websockets.exceptions.InvalidStatus as fallback_exc:
+                    await ws.close(code=1008 if fallback_exc.response.status_code in (401, 403) else 1011, reason=f"remote returned {fallback_exc.response.status_code}")
+                    return
+                except (OSError, asyncio.TimeoutError, websockets.exceptions.WebSocketException):
+                    await ws.close(code=1011, reason="remote server unreachable")
+                    return
+            else:
+                await ws.close(code=1011, reason="remote server unreachable")
+                return
         selected = upstream.subprotocol
         try:
             await ws.accept(subprotocol=echo if (echo and selected and selected.startswith(TOKEN_SUBPROTOCOL_PREFIX)) else selected)

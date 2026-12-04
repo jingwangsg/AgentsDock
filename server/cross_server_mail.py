@@ -728,14 +728,20 @@ class Relay:
 
     def schedule_reconcile(self, *, server_identity: str | None = None, refresh_first: bool = False,
                            recover_mail: bool = False) -> None:
-        if self.supervisor is None or self.supervisor.done():
+        if self.supervisor is None or self.supervisor.done() or self._is_delegated():
             return
 
         async def run() -> None:
+            if self._is_delegated():
+                return
             with suppress(Exception):
                 added: list[str] = []
                 if refresh_first:
                     added = await self.refresh()
+                for remote_id, end in self.remote_ends.items():
+                    task = self.pumps.get(remote_id)
+                    if task is None or task.done():
+                        self.pumps[remote_id] = asyncio.create_task(self._pump(end), name=f"cross-server-mail:{remote_id}")
                 await self.reconcile_pairs(server_identity=server_identity,
                                            recover_mail=recover_mail or bool(added))
 
@@ -1058,10 +1064,24 @@ class Relay:
             if recover_mail and (active_edges or wake_edges):
                 await self._recover_mail_edges(ends, active_edges, wake_edges)
 
+    def _is_delegated(self) -> bool:
+        fn = getattr(self.remotes, "delegated_hub_server", None)
+        return callable(fn) and fn() is not None
+
     async def _supervise(self) -> None:
-        self.pumps["local"] = asyncio.create_task(self._pump(self.local), name="cross-server-mail:local")
         first_pass = True
         while True:
+            if self._is_delegated():
+                for key in list(self.pumps):
+                    self.pumps.pop(key).cancel()
+                self.remote_ends.clear()
+                self._probed_remote_ids.clear()
+                first_pass = True
+                await asyncio.sleep(5)
+                continue
+            local_pump = self.pumps.get("local")
+            if local_pump is None or local_pump.done():
+                self.pumps["local"] = asyncio.create_task(self._pump(self.local), name="cross-server-mail:local")
             with suppress(Exception):
                 added = await self.refresh()
                 await self.reconcile_pairs(recover_mail=first_pass or bool(added))

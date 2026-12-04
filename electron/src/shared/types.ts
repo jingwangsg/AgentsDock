@@ -673,6 +673,7 @@ export interface AgentTextFile {
 export interface ToolCall {
   id?: string
   name: string
+  title?: string | null
   input?: JsonValue
 }
 
@@ -1538,6 +1539,7 @@ export interface Event extends SharedChatAttribution {
   /** Exact native provider turn that accepted an in-flight user message. */
   provider_turn_id?: string | null
   delta?: boolean
+  merged_through_seq?: number | null
   item_id?: string | null
   status?: JsonValue
   native_steer?: boolean | null
@@ -2517,8 +2519,37 @@ export interface RemoteServer {
   created_at: string
   /** Absent from a hub older than the field: shown. */
   hidden?: boolean
+  transport?: 'ssh' | 'loopback'
+  /** Present when this server is hosted behind the hub's always-on delegated hub. */
+  delegated_via?: string
   proxy_path: string
   tunnel: RemoteServerTunnelStatus | null
+}
+
+export interface DelegatedHubStatus {
+  active: boolean
+  remote_id: string | null
+  remote_name: string | null
+  reverse_port: number | null
+  proxy_remotes: boolean
+  reachable: boolean
+  hub_identity: string | null
+  provider_auth_mode: 'standalone' | 'remote' | null
+  delegated_remote_count: number
+}
+
+export interface DelegatedHubInfo {
+  status: DelegatedHubStatus
+  directRemoteIds: string[]
+  delegatedRemoteIds: string[]
+}
+
+export interface DelegatedHubSyncAuthResult {
+  remote_id: string
+  remote_name: string
+  synced: string[]
+  skipped: string[]
+  promoted_standalone_hub: boolean
 }
 
 export interface RemoteServerDeployInput {
@@ -2577,6 +2608,8 @@ export interface RemoteServersCapability {
    * every remote at once, under the same job id. Absent from a hub that restarts last in its job.
    */
   update_all_hub_first?: boolean
+  provider_auth_mode?: 'standalone' | 'remote'
+  delegated_hub?: DelegatedHubStatus
 }
 
 export interface ServerSetupDiagnostics {

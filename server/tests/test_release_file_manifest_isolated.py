@@ -33,7 +33,7 @@ NEW_MODULES = {
     "agentsdock_canvas.py", "remote_servers.py",
     "agentsdock_cli_common.py",
     "claude_goals.py", "cursor_goals.py",
-    "opencode_agent_client.py", "gemini_agent_client.py", "gemini_gateway.py",
+    "opencode_agent_client.py", "gemini_agent_client.py", "gemini_gateway.py", "hub_antigravity_skills.py",
     "team_mail_runtime.py", "team_mail_websocket.py",
     "team_mail_grants.py",
     "claude_history_repair.py", "claude_history_provenance.py", "codex_history_repair.py", "public_chat_shares.py",

@@ -86,6 +86,10 @@ describe('ServerManagement', () => {
   const remoteFollowRunningJob = vi.fn()
   const remoteSetHidden = vi.fn()
   const remoteRename = vi.fn()
+  const remoteGetDelegatedHub = vi.fn()
+  const remoteSetDelegatedHub = vi.fn()
+  const remoteClearDelegatedHub = vi.fn()
+  const remoteSyncDelegatedHubAuth = vi.fn()
   const progressListeners = new Set<(value: ServerUpdateAllProgress) => void>()
   const runningJobListeners = new Set<(value: ServerSetupProgress) => void>()
   const pairingUrl = vi.fn()
@@ -113,6 +117,10 @@ describe('ServerManagement', () => {
     remoteFollowRunningJob.mockReset().mockResolvedValue(null)
     remoteSetHidden.mockReset().mockResolvedValue(undefined)
     remoteRename.mockReset().mockResolvedValue(undefined)
+    remoteGetDelegatedHub.mockReset().mockResolvedValue(null)
+    remoteSetDelegatedHub.mockReset()
+    remoteClearDelegatedHub.mockReset()
+    remoteSyncDelegatedHubAuth.mockReset()
     progressListeners.clear()
     runningJobListeners.clear()
     pairingUrl.mockReset().mockResolvedValue('http://nvmac.tail46daa8.ts.net:7850')
@@ -129,7 +137,7 @@ describe('ServerManagement', () => {
       configurable: true,
       value: {
         servers: { list, update, remove, reorder },
-        remoteServers: { deploy: remoteDeploy, cancel: remoteCancel, remove: remoteRemove, move: remoteMove, redeploy: remoteRedeploy, updateAll: remoteUpdateAll, followRunningJob: remoteFollowRunningJob, setHidden: remoteSetHidden, rename: remoteRename },
+        remoteServers: { deploy: remoteDeploy, cancel: remoteCancel, remove: remoteRemove, move: remoteMove, redeploy: remoteRedeploy, updateAll: remoteUpdateAll, followRunningJob: remoteFollowRunningJob, setHidden: remoteSetHidden, rename: remoteRename, getDelegatedHub: remoteGetDelegatedHub, setDelegatedHub: remoteSetDelegatedHub, clearDelegatedHub: remoteClearDelegatedHub, syncDelegatedHubAuth: remoteSyncDelegatedHubAuth },
         hub: { pairingUrl, copyToken, startLocalServer, restartLocalServer, startMirror, stopMirror },
         events: { on: (name: string, listener: (value: never) => void) => {
           const listeners: Set<(value: never) => void> | null = name === 'remote-servers:update-all-progress' ? progressListeners
@@ -950,5 +958,115 @@ describe('ServerManagement', () => {
     await user.click(screen.getByRole('button', { name: 'Use Beta' }))
 
     await waitFor(() => expect(trackEvent).toHaveBeenCalledWith('server_switched', { success: false }))
+  })
+
+  it('configures an Always-On Hub with one-click auth copy, badges delegated sub-remotes, and supports sync/disable', async () => {
+    const inactiveInfo = {
+      status: {
+        active: false,
+        remote_id: null,
+        remote_name: null,
+        reverse_port: null,
+        proxy_remotes: false,
+        reachable: false,
+        hub_identity: null,
+        provider_auth_mode: null,
+        delegated_remote_count: 0
+      },
+      directRemoteIds: ['abc123def456'],
+      delegatedRemoteIds: []
+    }
+    const activeOnlineInfo = {
+      status: {
+        active: true,
+        remote_id: 'abc123def456',
+        remote_name: 'OSMO',
+        reverse_port: 17850,
+        proxy_remotes: true,
+        reachable: true,
+        hub_identity: 'server-osmo',
+        provider_auth_mode: 'standalone',
+        delegated_remote_count: 1
+      },
+      directRemoteIds: ['abc123def456'],
+      delegatedRemoteIds: ['fedcba654321']
+    }
+    remoteGetDelegatedHub
+      .mockResolvedValueOnce(inactiveInfo)
+      .mockResolvedValueOnce(activeOnlineInfo)
+      .mockResolvedValueOnce(activeOnlineInfo)
+      .mockResolvedValueOnce(inactiveInfo)
+    remoteSetDelegatedHub.mockResolvedValueOnce({
+      delegated_hub: activeOnlineInfo.status,
+      auth_sync: {
+        remote_id: 'abc123def456',
+        remote_name: 'OSMO',
+        synced: ['claude', 'gemini', 'cursor', 'codex'],
+        skipped: [],
+        promoted_standalone_hub: true,
+        provider_auth_mode: 'standalone'
+      }
+    })
+    remoteSyncDelegatedHubAuth.mockResolvedValueOnce({
+      remote_id: 'abc123def456',
+      remote_name: 'OSMO',
+      synced: ['claude', 'codex'],
+      skipped: ['gemini', 'cursor'],
+      promoted_standalone_hub: true,
+      provider_auth_mode: 'standalone'
+    })
+    remoteClearDelegatedHub.mockResolvedValueOnce(inactiveInfo.status)
+    list.mockResolvedValue([hub, osmo, gb300])
+    useAppStore.setState({ profiles: [hub, osmo, gb300], activeProfileId: hub.id })
+
+    const user = userEvent.setup()
+    render(<ServerManagement />)
+
+    // Direct remote OSMO offers "Set OSMO as Always-On Hub", while delegated sub-remote GB300 will not once active.
+    const setBtn = await screen.findByRole('button', { name: 'Set OSMO as Always-On Hub' })
+    await user.click(setBtn)
+
+    expect(screen.getByRole('button', { name: 'Set & copy all auth' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Set without copying auth' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Set & copy all auth' }))
+
+    await waitFor(() => expect(remoteSetDelegatedHub).toHaveBeenCalledWith('osmo', { syncAuth: true }))
+    expect(await screen.findByText('Always-On Hub')).toBeInTheDocument()
+    expect(screen.getByText('via OSMO')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Set GB300 as Always-On Hub' })).not.toBeInTheDocument()
+    expect(screen.getByText(/Always-On Hub: OSMO · Online \(reverse :17850\)/)).toBeInTheDocument()
+    expect(screen.getByText(/Copied auth to OSMO: claude, gemini, cursor, codex/)).toBeInTheDocument()
+
+    // One-click "Copy all auth to hub" on the active status bar.
+    await user.click(screen.getByRole('button', { name: 'Copy all auth to hub' }))
+    await waitFor(() => expect(remoteSyncDelegatedHubAuth).toHaveBeenCalledOnce())
+    expect(await screen.findByText(/Copied auth to OSMO: claude, codex/)).toBeInTheDocument()
+
+    // Disabling clears the Always-On Hub bar.
+    await user.click(screen.getByRole('button', { name: 'Disable' }))
+    await waitFor(() => expect(remoteClearDelegatedHub).toHaveBeenCalledOnce())
+    await waitFor(() => expect(screen.queryByText(/Always-On Hub: OSMO/)).not.toBeInTheDocument())
+  })
+
+  it('shows offline status in the Always-On Hub bar when the hub is unreachable', async () => {
+    remoteGetDelegatedHub.mockResolvedValue({
+      status: {
+        active: true,
+        remote_id: 'abc123def456',
+        remote_name: 'OSMO',
+        reverse_port: 17850,
+        proxy_remotes: true,
+        reachable: false,
+        hub_identity: 'server-osmo',
+        provider_auth_mode: 'standalone',
+        delegated_remote_count: 1
+      },
+      directRemoteIds: ['abc123def456'],
+      delegatedRemoteIds: ['fedcba654321']
+    })
+    useAppStore.setState({ profiles: [hub, osmo], activeProfileId: hub.id })
+    render(<ServerManagement />)
+
+    expect(await screen.findByText(/Always-On Hub: OSMO · Offline \(local Mac chats remain usable\)/)).toBeInTheDocument()
   })
 })

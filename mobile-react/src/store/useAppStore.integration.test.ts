@@ -551,12 +551,17 @@ try {
   assert.equal(storeModule.client.isValidated, false, 'Authenticated sessions rejection should leave the store client unvalidated')
   assert.match(state.error ?? '', /authentication|token|validat/i)
 
+  const catalogReadsBeforeReconnect = serverB.requests.filter(request => request.path === '/api/runtime/catalog').length
   await useAppStore.getState().reconnect()
   assert.equal(useAppStore.getState().connected, true)
   assert.equal(storeModule.client.isValidated, true)
 
   // The catalog costs the server seconds of CLI probes: a reconnect never asks for refresh=true (that is RuntimeHealth's
-  // Refresh). This server reports no process id, so each reconnect reads it again.
+  // Refresh). This server reports no process id, so each reconnect reads it again (deferred until after active chat sync).
+  await waitFor(
+    () => serverB.requests.filter(request => request.path === '/api/runtime/catalog').length > catalogReadsBeforeReconnect,
+    'reconnect should read the runtime catalog after critical chat sync',
+  )
   const catalogReadsB = serverB.requests.filter(request => request.path === '/api/runtime/catalog')
   assert.ok(catalogReadsB.length > 1 && catalogReadsB.every(request => request.query === ''), 'reconnects read the catalog without refresh=true')
 

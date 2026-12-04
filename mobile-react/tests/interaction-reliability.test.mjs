@@ -62,6 +62,7 @@ const composerToolbarLayout = fs.readFileSync(path.resolve('src/lib/composer-too
 const timelineProjection = fs.readFileSync(path.resolve('src/lib/timeline.ts'), 'utf8')
 const timelineRows = fs.readFileSync(path.resolve('src/components/TimelineRows.tsx'), 'utf8')
 const serverSearch = fs.readFileSync(path.resolve('src/lib/server-search.ts'), 'utf8')
+const serverProfiles = fs.readFileSync(path.resolve('src/components/ServerProfiles.tsx'), 'utf8')
 
 test('send, steer, and queued run-now controls retain touch-safe targets and durable busy gates', () => {
   assert.match(composer, /testID="chat-stop"/)
@@ -329,7 +330,7 @@ test('Codex lifecycle rows collapse repeated automatic compaction within one pro
 
 test('timeline sync uses bounded semantic pages with validated legacy fallback', () => {
   assert.match(store, /const TAIL_LIMIT = 240/)
-  assert.match(store, /const SEMANTIC_TAIL_LIMIT = 48/)
+  assert.match(store, /const SEMANTIC_TAIL_LIMIT = 20/)
   assert.match(store, /const SEMANTIC_OLDER_LIMIT = 96/)
   assert.match(store, /const OLDER_MAX_REQUESTS = 6/)
   assert.match(store, /const fullTail = reason === 'manual' \|\| !existingAtStart/)
@@ -1201,4 +1202,21 @@ test('iOS menus and dialogs take the first tap while the keyboard is up', () => 
     assert.ok(scrollViews.length > 0, file)
     for (const tag of scrollViews) assert.match(tag, /keyboardShouldPersistTaps="always"/, file)
   }
+})
+
+test('Manage Servers exposes Always-On Delegated Hub badges, one-click auth copy, and disable controls on mobile', () => {
+  assert.match(serverProfiles, /Always-On Hub/)
+  assert.match(serverProfiles, /via \$\{delegatedStatus\?\.remote_name \|\| 'Hub'\}/)
+  assert.match(serverProfiles, /Set & copy all auth/)
+  assert.match(serverProfiles, /Set only/)
+  assert.match(serverProfiles, /Copy all auth/)
+  assert.match(serverProfiles, /Disable Always-On Hub\?/)
+  assert.match(serverProfiles, /onGetDelegatedHub/)
+  assert.match(serverProfiles, /onSetDelegatedHub/)
+  assert.match(serverProfiles, /onClearDelegatedHub/)
+  assert.match(serverProfiles, /onSyncDelegatedHubAuth/)
+  assert.match(appShell, /onGetDelegatedHub=\{getDelegatedHub\}/)
+  assert.match(appShell, /onSetDelegatedHub=\{setDelegatedHub\}/)
+  assert.match(appShell, /onClearDelegatedHub=\{clearDelegatedHub\}/)
+  assert.match(appShell, /onSyncDelegatedHubAuth=\{syncDelegatedHubAuth\}/)
 })

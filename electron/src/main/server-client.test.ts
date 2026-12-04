@@ -4639,3 +4639,73 @@ describe('AgentServerClient emergency contact bridge', () => {
     expect(states).toEqual([{ connected: false, error }])
   })
 })
+
+describe('AgentServerClient delegated hub admin controls', () => {
+  it('calls delegated hub GET/PUT/DELETE/sync-auth with native token header and expected payloads', async () => {
+    const requests: Array<{ method: string; path: string; token: string | null; auth: string | null; body: unknown }> = []
+    await withLocalHTTPServer(async (request, response) => {
+      const bodyText = await incomingBody(request)
+      requests.push({
+        method: request.method ?? 'GET',
+        path: request.url ?? '/',
+        token: typeof request.headers['x-agentsdock-token'] === 'string' ? request.headers['x-agentsdock-token'] : null,
+        auth: typeof request.headers.authorization === 'string' ? request.headers.authorization : null,
+        body: bodyText ? JSON.parse(bodyText) : null
+      })
+      response.setHeader('Content-Type', 'application/json')
+      if (request.url === '/api/admin/remote-servers/delegated-hub/sync-auth') {
+        response.end(JSON.stringify({
+          remote_id: 'abc123def456',
+          remote_name: 'VM',
+          synced: ['claude', 'codex'],
+          skipped: ['gemini', 'cursor'],
+          promoted_standalone_hub: true,
+          provider_auth_mode: 'standalone'
+        }))
+        return
+      }
+      response.end(JSON.stringify({
+        delegated_hub: {
+          active: request.method !== 'DELETE',
+          remote_id: request.method !== 'DELETE' ? 'abc123def456' : null,
+          remote_name: request.method !== 'DELETE' ? 'VM' : null,
+          reverse_port: 17850,
+          proxy_remotes: true,
+          reachable: true,
+          hub_identity: 'srv-vm',
+          provider_auth_mode: 'standalone',
+          delegated_remote_count: 1
+        }
+      }))
+    }, async baseURL => {
+      const client = new AgentServerClient(baseURL, 'native-secret')
+      const got = await client.getDelegatedHub()
+      expect(got.delegated_hub.active).toBe(true)
+      const set = await client.setDelegatedHub({ remoteId: 'abc123def456', syncAuth: true, reversePort: 18850 })
+      expect(set.delegated_hub.remote_id).toBe('abc123def456')
+      const synced = await client.syncDelegatedHubAuth('abc123def456')
+      expect(synced.synced).toEqual(['claude', 'codex'])
+      const cleared = await client.clearDelegatedHub()
+      expect(cleared.delegated_hub.active).toBe(false)
+    })
+
+    expect(requests).toEqual([
+      { method: 'GET', path: '/api/admin/remote-servers/delegated-hub', token: 'native-secret', auth: null, body: null },
+      {
+        method: 'PUT',
+        path: '/api/admin/remote-servers/delegated-hub',
+        token: 'native-secret',
+        auth: null,
+        body: { remote_id: 'abc123def456', sync_auth: true, reverse_port: 18850 }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/remote-servers/delegated-hub/sync-auth',
+        token: 'native-secret',
+        auth: null,
+        body: { remote_id: 'abc123def456', promote_standalone_hub: true }
+      },
+      { method: 'DELETE', path: '/api/admin/remote-servers/delegated-hub', token: 'native-secret', auth: null, body: null }
+    ])
+  })
+})
