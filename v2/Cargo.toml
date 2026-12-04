@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agentsdock-proto",
+    "crates/agentsdock-core",
+    "crates/agentsdock-android-jni",
+    "crates/agentsdock-server-rs",
+    "crates/agentsdock-bench",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bytes = "1.7"
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+flate2 = "1.0"
+futures-util = "0.3"
+hex = "0.4"
+parking_lot = "0.12"
+prost = "0.13"
+pulldown-cmark = "0.12"
+quinn = "0.11"
+rand = "0.8"
+rcgen = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+vt100 = "0.15"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zstd = "0.13"
+axum = { version = "0.7", features = ["ws", "multipart"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd", "cors"] }
+portable-pty = "0.8"
+jni = "0.21"
+cron = "0.12"
+tempfile = "3.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

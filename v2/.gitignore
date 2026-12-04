@@ -1,0 +1,10 @@
+target/
+dist/
+macos/.build/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

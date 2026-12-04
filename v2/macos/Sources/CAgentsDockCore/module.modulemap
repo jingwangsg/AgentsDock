@@ -1,0 +1,4 @@
+module CAgentsDockCore {
+    header "../../../crates/agentsdock-core/include/agentsdock_core.h"
+    export *
+}

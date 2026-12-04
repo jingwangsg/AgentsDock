@@ -1,0 +1,101 @@
+pub mod http_compat;
+pub mod pty;
+pub mod quic_api;
+pub mod store;
+
+use agentsdock_proto::{QuicServer, QuicServerConfig};
+use anyhow::Result;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub bind_http: SocketAddr,
+    pub bind_quic: SocketAddr,
+    pub state_dir: PathBuf,
+    pub auth_token: String,
+    pub server_name: String,
+}
+
+pub struct RunningServer {
+    pub http_addr: SocketAddr,
+    pub quic_addr: SocketAddr,
+    pub quic_cert_fingerprint: String,
+    pub server_identity: String,
+    pub store: Arc<store::ServerStore>,
+    shutdown_tx: broadcast::Sender<()>,
+}
+
+impl RunningServer {
+    pub async fn start(opts: ServerOptions) -> Result<Self> {
+        std::fs::create_dir_all(&opts.state_dir)?;
+        let db_path = opts.state_dir.join("agentsdock_v2.sqlite3");
+        let store = Arc::new(store::ServerStore::open(
+            db_path.to_str().unwrap(),
+            opts.server_name.clone(),
+            opts.auth_token.clone(),
+        )?);
+
+        // Auto-import legacy sessions.json / events/*.jsonl on first boot if present
+        if opts.state_dir.join("sessions.json").exists() && store.session_count()? == 0 {
+            let _ = store.import_legacy_state_dir(&opts.state_dir);
+        }
+
+        let quic_server = Arc::new(QuicServer::bind(QuicServerConfig {
+            bind_addr: opts.bind_quic,
+            server_name: "agentsdock.local".into(),
+        })?);
+        let quic_addr = quic_server.local_addr()?;
+        let quic_cert_fingerprint = quic_server.cert_fingerprint_sha256().to_string();
+        store.set_quic_port(quic_addr.port());
+
+        let (shutdown_tx, _) = broadcast::channel::<()>(4);
+
+        // Spawn QUIC ADK2 server loop
+        let quic_store = store.clone();
+        let mut quic_rx = shutdown_tx.subscribe();
+        let quic_srv_clone = quic_server.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = quic_api::serve_quic(quic_srv_clone.clone(), quic_store) => {}
+                _ = quic_rx.recv() => {
+                    quic_srv_clone.close();
+                }
+            }
+        });
+
+        // Spawn Axum HTTP/1.1 + WS Legacy Compatibility server
+        let listener = tokio::net::TcpListener::bind(opts.bind_http).await?;
+        let http_addr = listener.local_addr()?;
+        let app = http_compat::build_router(store.clone());
+        let mut http_rx = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = http_rx.recv().await;
+                })
+                .await;
+        });
+
+        Ok(Self {
+            http_addr,
+            quic_addr,
+            quic_cert_fingerprint,
+            server_identity: store.server_identity().to_string(),
+            store,
+            shutdown_tx,
+        })
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
