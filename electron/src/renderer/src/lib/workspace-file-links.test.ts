@@ -91,6 +91,18 @@ describe('workspace code references', () => {
     expect(parseWorkspaceCodeReference('main.py:4:0')).toBeNull()
   })
 
+  it('parses GitHub-style #L start-end line ranges such as Antigravity file links', () => {
+    expect(parseWorkspaceCodeReference('/Users/dev/repo/src/app.ts#L10-L20')).toEqual({
+      path: '/Users/dev/repo/src/app.ts',
+      line: 10
+    })
+    expect(parseWorkspaceCodeReference('src/app.ts#L12C3-L18C9')).toEqual({
+      path: 'src/app.ts',
+      line: 12,
+      column: 3
+    })
+  })
+
   it('dispatches a resolvable workspace reference with its location', () => {
     const open = vi.fn()
     window.addEventListener('agentsdock:open-workspace-path', open)

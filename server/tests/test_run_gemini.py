@@ -1299,6 +1299,8 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(gemini_history.conversation_path(self.home, native_id))) as db:
             (prompt,) = db.execute("SELECT payload FROM steps WHERE step_type = 14").fetchone()
         self.assertIn(str(directory / "AUTHORING.md"), prompt)
+        self.assertIn("helper=publish", prompt)
+        self.assertIn("do not use `file://`", prompt)
         _, items, _ = await asyncio.to_thread(server.gemini_initial_history, native_id, str(self.root))
         self.assertEqual(items[0], {"kind": "user", "text": "Create a Canvas"})
 
@@ -1318,6 +1320,51 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_id[self.sid]["cwd"], str(self.root))
         self.assertIsNone(by_id[other["id"]]["cwd"])
 
+    async def test_gemini_instructions_inject_once_and_publish_helper_attaches_artifact(self):
+        # Turn 1 injects the static AgentsDock prelude, file-link rule, publish guidance, and Canvas section.
+        _, task1 = self.run_turn("First turn")
+        await task1
+        native_id = self.session["gemini_session_id"]
+        self.assertTrue(self.session.get("gemini_instruction_hash"))
+        with closing(sqlite3.connect(gemini_history.conversation_path(self.home, native_id))) as db:
+            prompts_after_first = [row[0] for row in db.execute("SELECT payload FROM steps WHERE step_type = 14 ORDER BY idx")]
+        self.assertEqual(len(prompts_after_first), 1)
+        self.assertIn("You are operating through AgentsDock, backed by AgentsServer.", prompts_after_first[0])
+        self.assertIn("helper=publish", prompts_after_first[0])
+        self.assertIn("AUTHORING.md", prompts_after_first[0])
+
+        # Turn 2 resumes the same conversation with the same hash: static prelude is not replayed.
+        _, task2 = self.run_turn("Second turn")
+        await task2
+        with closing(sqlite3.connect(gemini_history.conversation_path(self.home, native_id))) as db:
+            prompts_after_second = [row[0] for row in db.execute("SELECT payload FROM steps WHERE step_type = 14 ORDER BY idx")]
+        self.assertEqual(len(prompts_after_second), 2)
+        self.assertNotIn("You are operating through AgentsDock, backed by AgentsServer.", prompts_after_second[1])
+
+        # Verify publish capability end-to-end during an active Gemini turn (mocking only the loopback HTTP transport).
+        artifact_file = self.root / "report.txt"
+        artifact_file.write_text("published from agy", encoding="utf-8")
+        run = "run_" + uuid4().hex
+        grant = await server.issue_cross_chat_capability(self.sid, run, [], actions={"publish"})
+        self.assertTrue(grant)
+        _, task3 = self.run_turn("wait", run_id=run)
+        try:
+            await self.wait_for_tool(run, task3)
+            active_run, _meta = await server.active_artifact_publication_run(self.sid)
+            self.assertEqual(active_run, run)
+            published = await server.publish_artifact_entries(
+                self.sid,
+                run,
+                [{"path": str(artifact_file), "title": "AGY Report"}],
+                publication_id="pub_gemini_test",
+                publication_digest="digest_gemini_test",
+            )
+            self.assertEqual(len(published), 1)
+            self.assertEqual(published[0]["type"], "artifact_created")
+            self.assertEqual(published[0]["artifact"]["title"], "AGY Report")
+        finally:
+            task3.cancel()
+            await asyncio.gather(task3, return_exceptions=True)
 
 class GeminiRewindTests(unittest.TestCase):
     def setUp(self):

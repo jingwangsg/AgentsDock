@@ -1,4 +1,4 @@
-import type { Event } from '../types'
+import type { Event, TraceCounts } from '../types'
 import { foldMarkdownSource } from './math'
 import { readableToolInput, readableValue } from './tool-input'
 
@@ -156,10 +156,245 @@ export function reasoningTracePreview(value?: string | null): string {
 export function toolTraceHeadline(event?: Pick<Event, 'tool'>): string {
   if (!event) return ''
   const input = event.tool?.input
-  const command = input && typeof input === 'object' && !Array.isArray(input) && 'command' in input
-    ? String(input.command || '').trim()
-    : ''
-  return boundedHeadline(command || event.tool?.name || '')
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const fields = input as Record<string, unknown>
+    for (const key of ['command', 'CommandLine', 'toolSummary', 'file_path', 'Path'] as const) {
+      const candidate = fields[key]
+      if (typeof candidate === 'string' && candidate.trim()) return boundedHeadline(candidate.trim())
+    }
+  }
+  return boundedHeadline(event.tool?.name || '')
+}
+
+export interface MobileTraceCountsSummary {
+  toolCount: number
+  thoughtCount: number
+  summaryCount: number
+  reasoningCount: number
+  commentaryCount: number
+  openToolIds: string[]
+}
+
+const TRACE_COUNT_EVENT_TYPES = new Set([
+  'tool_started',
+  'tool_finished',
+  'reasoning_summary',
+  'reasoning_text',
+  'code_diff',
+])
+
+function validTraceCounts(value: TraceCounts | null | undefined): TraceCounts | null {
+  if (!value || !Number.isFinite(value.from_seq) || !Number.isFinite(value.through_seq)) return null
+  if (value.from_seq <= 0 || value.through_seq < value.from_seq) return null
+  if (!Number.isFinite(value.tool_count) || value.tool_count < 0) return null
+  if (!Number.isFinite(value.summary_count) || value.summary_count < 0) return null
+  return value
+}
+
+function selectDisjointTraceCounts(events: readonly Event[]): TraceCounts[] {
+  const candidates: TraceCounts[] = []
+  for (const event of events) {
+    const counts = validTraceCounts(event.trace_counts)
+    if (counts) candidates.push(counts)
+  }
+  if (!candidates.length) return []
+  candidates.sort((left, right) => (
+    left.from_seq - right.from_seq
+    || (right.through_seq - right.from_seq) - (left.through_seq - left.from_seq)
+    || right.tool_count - left.tool_count
+  ))
+  const selected: TraceCounts[] = []
+  for (const candidate of candidates) {
+    const previous = selected.at(-1)
+    if (previous && candidate.from_seq <= previous.through_seq) continue
+    selected.push(candidate)
+  }
+  return selected
+}
+
+/**
+ * Compute authoritative trace counts by combining disjoint server/eviction
+ * `trace_counts` baselines with any uncovered events outside those intervals.
+ */
+export function summarizeTraceCounts(
+  allEvents: readonly Event[],
+  displayEvents: readonly Event[],
+  options: { includeReasoning?: boolean; includeCommentary?: boolean } = {},
+): MobileTraceCountsSummary {
+  const includeReasoning = options.includeReasoning ?? true
+  const includeCommentary = options.includeCommentary ?? true
+  const baselines = selectDisjointTraceCounts(allEvents)
+  let toolCount = 0
+  let summaryCount = 0
+  let reasoningCount = 0
+  let commentaryCount = 0
+  const seenToolIds = new Set<string>()
+  const openToolIds: string[] = []
+  const openToolSet = new Set<string>()
+  for (const baseline of baselines) {
+    toolCount += baseline.tool_count
+    summaryCount += baseline.summary_count
+    reasoningCount += baseline.reasoning_count ?? 0
+    commentaryCount += baseline.commentary_count ?? 0
+    for (const id of baseline.open_tool_ids ?? []) {
+      const clean = id.trim()
+      if (!clean || seenToolIds.has(clean)) continue
+      seenToolIds.add(clean)
+      openToolIds.push(clean)
+      openToolSet.add(clean)
+    }
+  }
+  const covered = (seq: number) => baselines.some(interval => seq >= interval.from_seq && seq <= interval.through_seq)
+  let pendingLegacy: { runId: string; name: string } | null = null
+  const seenReasoningItems = new Set<string>()
+  const ordered = [...displayEvents].sort((left, right) => left.seq - right.seq)
+  for (const event of ordered) {
+    if (covered(event.seq)) continue
+    if (event.type === 'tool_started') {
+      const id = toolCallId(event)
+      if (id) {
+        if (!seenToolIds.has(id)) {
+          seenToolIds.add(id)
+          toolCount += 1
+          openToolIds.push(id)
+          openToolSet.add(id)
+        }
+      } else {
+        toolCount += 1
+        pendingLegacy = { runId: event.run_id?.trim() || '', name: event.tool?.name?.trim() || '' }
+      }
+    } else if (event.type === 'tool_finished') {
+      const id = toolCallId(event)
+      if (id) {
+        if (openToolSet.has(id)) {
+          openToolSet.delete(id)
+          const index = openToolIds.indexOf(id)
+          if (index >= 0) openToolIds.splice(index, 1)
+        } else if (!seenToolIds.has(id)) {
+          seenToolIds.add(id)
+          toolCount += 1
+        }
+      } else {
+        const runId = event.run_id?.trim() || ''
+        const name = event.tool?.name?.trim() || ''
+        if (pendingLegacy && pendingLegacy.name && pendingLegacy.name === name && pendingLegacy.runId === runId) {
+          pendingLegacy = null
+        } else {
+          toolCount += 1
+          pendingLegacy = null
+        }
+      }
+    } else if (event.type === 'reasoning_summary' || event.type === 'reasoning_text') {
+      if (!event.text?.trim()) continue
+      if (event.phase === 'commentary') {
+        commentaryCount += 1
+        continue
+      }
+      const itemId = event.item_id?.trim()
+      if (itemId) {
+        const key = `${event.run_id?.trim() || ''}:${itemId}`
+        if (seenReasoningItems.has(key)) continue
+        seenReasoningItems.add(key)
+      }
+      if (event.phase === 'reasoning') reasoningCount += 1
+      else summaryCount += 1
+    }
+  }
+  const thoughtCount = summaryCount
+    + (includeReasoning ? reasoningCount : 0)
+    + (includeCommentary ? commentaryCount : 0)
+  return { toolCount, thoughtCount, summaryCount, reasoningCount, commentaryCount, openToolIds }
+}
+
+export function mergeTraceEventsPreservingCounts(first: readonly Event[], second: readonly Event[]): Event[] {
+  const byId = new Map<string, Event>()
+  for (const event of first) byId.set(event.id, event)
+  for (const event of second) {
+    const existing = byId.get(event.id)
+    byId.set(
+      event.id,
+      existing?.trace_counts && !event.trace_counts
+        ? { ...event, trace_counts: existing.trace_counts }
+        : event,
+    )
+  }
+  return [...byId.values()].sort((left, right) => left.seq - right.seq)
+}
+
+/**
+ * When a live event budget trims older events from the front of a snapshot,
+ * fold any evicted trace events of still-visible runs into `trace_counts` on
+ * the earliest surviving trace event of each affected run so counts never drop.
+ */
+export function rollupDroppedTraceCounts(dropped: readonly Event[], kept: readonly Event[]): Event[] {
+  if (!dropped.length || !kept.length) return kept as Event[]
+  const droppedByRun = new Map<string, Event[]>()
+  for (const event of dropped) {
+    const runId = event.run_id?.trim()
+    if (!runId) continue
+    if (event.type === 'assistant_text' && event.phase !== 'commentary' && event.text?.trim()) {
+      droppedByRun.delete(runId)
+      continue
+    }
+    if (!TRACE_COUNT_EVENT_TYPES.has(event.type) && !validTraceCounts(event.trace_counts)) continue
+    const list = droppedByRun.get(runId)
+    if (list) list.push(event)
+    else droppedByRun.set(runId, [event])
+  }
+  if (!droppedByRun.size) return kept as Event[]
+
+  const carrierIndexByRun = new Map<string, number>()
+  const endedRuns = new Set<string>()
+  for (let index = 0; index < kept.length; index += 1) {
+    const event = kept[index]
+    const runId = event.run_id?.trim()
+    if (!runId || !droppedByRun.has(runId) || endedRuns.has(runId) || carrierIndexByRun.has(runId)) continue
+    if (event.type === 'assistant_text' && event.phase !== 'commentary' && event.text?.trim()) {
+      endedRuns.add(runId)
+      continue
+    }
+    if (TRACE_COUNT_EVENT_TYPES.has(event.type)) carrierIndexByRun.set(runId, index)
+  }
+  if (!carrierIndexByRun.size) return kept as Event[]
+
+  const next = [...kept]
+  for (const [runId, carrierIndex] of carrierIndexByRun) {
+    const droppedEvents = droppedByRun.get(runId)!
+    const carrier = next[carrierIndex]
+    const carrierBaseline = validTraceCounts(carrier.trace_counts)
+    const combinedSource = carrierBaseline ? [...droppedEvents, carrier] : droppedEvents
+    const combinedDisplay = droppedEvents
+    const totals = summarizeTraceCounts(combinedSource, combinedDisplay, { includeReasoning: true, includeCommentary: true })
+    let fromSeq = Infinity
+    let throughSeq = -Infinity
+    for (const event of droppedEvents) {
+      if (Number.isFinite(event.seq)) {
+        fromSeq = Math.min(fromSeq, event.seq)
+        throughSeq = Math.max(throughSeq, event.seq)
+      }
+      const existing = validTraceCounts(event.trace_counts)
+      if (existing) {
+        fromSeq = Math.min(fromSeq, existing.from_seq)
+        throughSeq = Math.max(throughSeq, existing.through_seq)
+      }
+    }
+    if (carrierBaseline) {
+      fromSeq = Math.min(fromSeq, carrierBaseline.from_seq)
+      throughSeq = Math.max(throughSeq, carrierBaseline.through_seq)
+    }
+    if (!Number.isFinite(fromSeq) || !Number.isFinite(throughSeq)) continue
+    const rolled: TraceCounts = {
+      from_seq: fromSeq,
+      through_seq: throughSeq,
+      tool_count: totals.toolCount,
+      summary_count: totals.summaryCount,
+      reasoning_count: totals.reasoningCount,
+      commentary_count: totals.commentaryCount,
+      ...(totals.openToolIds.length ? { open_tool_ids: totals.openToolIds.slice(-64) } : {}),
+    }
+    next[carrierIndex] = { ...carrier, trace_counts: rolled }
+  }
+  return next
 }
 
 /**

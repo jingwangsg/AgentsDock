@@ -9,6 +9,7 @@ import {
   MARKDOWN_TABLE_MAX_COLUMN_WIDTH,
   MARKDOWN_TABLE_MIN_COLUMN_WIDTH,
   createMarkdownStyle,
+  installChatMarkdownLinks,
   installMarkdownTableSource,
   markdownTableColumnWidths,
   markdownTableSource,
@@ -122,5 +123,28 @@ const nestedSource = markdownTableSource(tablesIn('1. Results:\n\n    | a | b |\
 assert(nestedSource === '| a | b |\n|---|---|\n| 1 | 2 |', 'a table nested in a list is dedented')
 assert(markdownTableSource(tablesIn('> | a | b |\n> |---|---|\n> | 1 | 2 |\n>\n> After')[0]!) === nestedSource, 'a quoted table drops its quote markers')
 assert(tablesIn(nestedSource).length === 1 && tablesIn('    | a | b |\n    |---|---|\n    | 1 | 2 |').length === 0, 'dedenting is what lets the nested source re-parse as a table rather than a code block')
+
+// Antigravity emits `[file.ts](file:///abs/path#L6-L8)`; installChatMarkdownLinks permits
+// `file://` links through markdown-it while continuing to block `javascript:` / `vbscript:`.
+const linkMarkdown = installChatMarkdownLinks(new MarkdownIt({ typographer: true, linkify: true }))
+const linksIn = (source: string): Array<{ href: string; text: string }> => {
+  type LinkNode = { type: string; attributes?: { href?: string }; content?: string; children?: LinkNode[] }
+  const collectText = (nodes: LinkNode[] = []): string => nodes.map(n => (n.content ?? '') + collectText(n.children)).join('')
+  const find = (nodes: LinkNode[]): Array<{ href: string; text: string }> => nodes.flatMap(node =>
+    node.type === 'link'
+      ? [{ href: String(node.attributes?.href ?? ''), text: collectText(node.children) }]
+      : find(node.children ?? []),
+  )
+  return find(parser(source, (ast: LinkNode[]) => ast, linkMarkdown))
+}
+const fileLinks = linksIn('See [timeline-memory.ts](file:///Users/dev/project/mobile-react/src/lib/timeline-memory.ts#L6-L8).')
+assert(
+  fileLinks.length === 1
+  && fileLinks[0].text === 'timeline-memory.ts'
+  && fileLinks[0].href === 'file:///Users/dev/project/mobile-react/src/lib/timeline-memory.ts#L6-L8',
+  'file:// Markdown links parse as real links instead of raw text',
+)
+assert(linksIn('[xss](javascript:alert(1))').length === 0, 'javascript: links stay blocked')
+assert(linksIn('[vb](vbscript:msgbox(1))').length === 0, 'vbscript: links stay blocked')
 
 console.log('Markdown theme and typography regressions passed')

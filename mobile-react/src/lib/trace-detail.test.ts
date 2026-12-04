@@ -8,9 +8,11 @@ import {
   boundLoadedTraceEvents,
   boundedTraceText,
   buildMobileTraceItems,
+  mergeTraceEventsPreservingCounts,
   reasoningTraceHeadline,
   reasoningTracePreview,
   selectTraceDetailRenderEvents,
+  summarizeTraceCounts,
   toolTraceHeadline,
   traceToolHasDetails,
   traceToolInputText,
@@ -197,5 +199,48 @@ assert(
   'finish-only tool retains input and output when expanded',
 )
 assert(pairedTraceItems[5].kind === 'event' && pairedTraceItems[5].seq === 507, 'trailing thought stays in place')
+
+// Authoritative trace_counts baseline + live delta without double-counting open tools or loaded pages.
+const sampledCarrier: Event = {
+  id: 'sampled-805',
+  session_id: 'chat',
+  run_id: 'run-2',
+  seq: 805,
+  type: 'tool_started',
+  ts: '2026-07-08T00:00:05Z',
+  tool_id: 'call-open',
+  tool: { id: 'call-open', name: 'run_command', input: { CommandLine: 'pytest -q' } },
+  trace_counts: {
+    from_seq: 238,
+    through_seq: 805,
+    tool_count: 247,
+    summary_count: 76,
+    reasoning_count: 0,
+    commentary_count: 0,
+    open_tool_ids: ['call-open'],
+  },
+}
+const liveDelta: Event[] = [
+  { id: 'live-806', session_id: 'chat', run_id: 'run-2', seq: 806, type: 'reasoning_summary', ts: '2026-07-08T00:00:06Z', phase: 'summary', text: 'Next thought' },
+  { id: 'live-807', session_id: 'chat', run_id: 'run-2', seq: 807, type: 'tool_started', ts: '2026-07-08T00:00:07Z', tool_id: 'call-new', tool: { id: 'call-new', name: 'read_file', input: { Path: '/repo/a.ts' } } },
+  { id: 'live-808', session_id: 'chat', run_id: 'run-2', seq: 808, type: 'tool_finished', ts: '2026-07-08T00:00:08Z', tool_id: 'call-new', tool: { id: 'call-new', name: 'read_file' } },
+  // Finishing a tool that was already open at through_seq must NOT double-count it.
+  { id: 'live-810', session_id: 'chat', run_id: 'run-2', seq: 810, type: 'tool_finished', ts: '2026-07-08T00:00:10Z', tool_id: 'call-open', tool: { id: 'call-open', name: 'run_command' } },
+]
+const afterDelta = summarizeTraceCounts([sampledCarrier, ...liveDelta], [sampledCarrier, ...liveDelta], { includeCommentary: false })
+assert(afterDelta.toolCount === 248, `expected 248 tools after delta + open tool finish, got ${afterDelta.toolCount}`)
+assert(afterDelta.thoughtCount === 77, `expected 77 thoughts after delta, got ${afterDelta.thoughtCount}`)
+
+// Merging lazy-loaded trace pages preserves trace_counts on the carrier and does not double-count events inside [from_seq, through_seq].
+const loadedPage: Event[] = [
+  { id: 'old-300', session_id: 'chat', run_id: 'run-2', seq: 300, type: 'tool_started', ts: '2026-07-08T00:00:00Z', tool_id: 'call-old', tool: { id: 'call-old', name: 'read_file' } },
+  { id: 'sampled-805', session_id: 'chat', run_id: 'run-2', seq: 805, type: 'tool_started', ts: '2026-07-08T00:00:05Z', tool_id: 'call-open', tool: { id: 'call-open', name: 'run_command' } },
+]
+const merged = mergeTraceEventsPreservingCounts([sampledCarrier, ...liveDelta], loadedPage)
+const afterLoad = summarizeTraceCounts(merged, merged, { includeCommentary: false })
+assert(afterLoad.toolCount === 248 && afterLoad.thoughtCount === 77, `expected stable 248/77 after loading page, got ${afterLoad.toolCount}/${afterLoad.thoughtCount}`)
+
+assert(toolTraceHeadline(sampledCarrier) === 'pytest -q', 'AGY CommandLine surfaces as toolTraceHeadline')
+assert(toolTraceHeadline(liveDelta[1]) === '/repo/a.ts', 'AGY Path surfaces as toolTraceHeadline')
 
 console.log('trace detail bounds passed')

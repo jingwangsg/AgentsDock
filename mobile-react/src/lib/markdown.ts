@@ -89,6 +89,17 @@ export function installMarkdownTableSource<T extends MarkdownItCoreLike>(markdow
   return markdown
 }
 
+/**
+ * Agents such as Antigravity emit `[file.ts](file:///abs/path#L10-L20)`.
+ * markdown-it blocks `file:` by default; allow `file://` so openCanvasLink /
+ * openWorkspacePathLink can handle them while keeping javascript:/vbscript:/data: blocked.
+ */
+export function installChatMarkdownLinks<T extends { validateLink: (url: string) => boolean }>(markdown: T): T {
+  const defaultValidateLink = markdown.validateLink
+  markdown.validateLink = (url: string) => /^file:\/\//i.test(url.trim()) || defaultValidateLink(url)
+  return markdown
+}
+
 export function markdownTableSource(table: { type?: unknown; sourceMeta?: unknown }): string {
   return (table.sourceMeta as { source: string }).source
 }

@@ -1139,6 +1139,16 @@ export interface ProviderHistoryOrigin {
   cause?: never
 }
 
+export interface TraceCounts {
+  from_seq: number
+  through_seq: number
+  tool_count: number
+  summary_count: number
+  reasoning_count?: number
+  commentary_count?: number
+  open_tool_ids?: string[]
+}
+
 export interface Event {
   seq: number
   id: string
@@ -1146,6 +1156,8 @@ export interface Event {
   type: string
   ts: string
   run_id?: string | null
+  /** Authoritative trace segment totals attached by semantic paging or live-window eviction. */
+  trace_counts?: TraceCounts | null
   /** True when AgentsServer replayed this event from a provider transcript. */
   imported?: boolean | null
   /** The provider-import source already removed generated-only prompt wrappers. */

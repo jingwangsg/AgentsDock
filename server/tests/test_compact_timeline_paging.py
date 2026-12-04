@@ -3033,6 +3033,69 @@ class CompactTimelinePagingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(6, seqs3)
         self.assertIn(8, seqs3)
 
+    def test_semantic_paging_attaches_authoritative_trace_counts_when_sampled(self) -> None:
+        # Turn 1: settled with 12 completed tools and 4 thinking summaries (sampled down to a few events).
+        events: list[dict[str, object]] = [
+            self.event(1, "turn_started", run_id="run-1", backend="gemini", prompt="First"),
+        ]
+        seq = 2
+        for index in range(12):
+            if index % 3 == 0:
+                events.append(self.event(seq, "reasoning_summary", run_id="run-1", backend="gemini", phase="summary", text=f"Thought {index}"))
+                seq += 1
+            events.append(self.event(seq, "tool_started", run_id="run-1", backend="gemini", tool_id=f"t1-{index}", tool={"id": f"t1-{index}", "name": "run_command"}))
+            seq += 1
+            events.append(self.event(seq, "tool_finished", run_id="run-1", backend="gemini", tool_id=f"t1-{index}", tool={"id": f"t1-{index}", "name": "run_command"}))
+            seq += 1
+        events.append(self.event(seq, "turn_finished", run_id="run-1", backend="gemini", stopped=True, result_text=""))
+        seq += 1
+
+        # Turn 2: active turn with 15 tools (2 still open at seq boundary!) and 5 thinking summaries.
+        t2_start_seq = seq
+        events.append(self.event(seq, "turn_started", run_id="run-2", backend="gemini", prompt="Second"))
+        seq += 1
+        t2_first_trace_seq = seq
+        for index in range(13):
+            if index % 3 == 0:
+                events.append(self.event(seq, "reasoning_summary", run_id="run-2", backend="gemini", phase="summary", text=f"Step {index}"))
+                seq += 1
+            events.append(self.event(seq, "tool_started", run_id="run-2", backend="gemini", tool_id=f"t2-{index}", tool={"id": f"t2-{index}", "name": "run_command"}))
+            seq += 1
+            events.append(self.event(seq, "tool_finished", run_id="run-2", backend="gemini", tool_id=f"t2-{index}", tool={"id": f"t2-{index}", "name": "run_command"}))
+            seq += 1
+        events.append(self.event(seq, "tool_started", run_id="run-2", backend="gemini", tool_id="t2-open-1", tool={"id": "t2-open-1", "name": "run_command"}))
+        seq += 1
+        events.append(self.event(seq, "tool_started", run_id="run-2", backend="gemini", tool_id="t2-open-2", tool={"id": "t2-open-2", "name": "run_command"}))
+        t2_last_trace_seq = seq
+        self.write_events(events)
+
+        page = agent_server.read_semantic_timeline_page(self.session_id, limit=20, tail=True)
+        run1_carriers = [e for e in page["events"] if e.get("run_id") == "run-1" and e.get("trace_counts")]
+        run2_carriers = [e for e in page["events"] if e.get("run_id") == "run-2" and e.get("trace_counts")]
+        self.assertEqual(len(run1_carriers), 1)
+        self.assertEqual(len(run2_carriers), 1)
+        self.assertEqual(run1_carriers[0]["trace_counts"]["tool_count"], 12)
+        self.assertEqual(run1_carriers[0]["trace_counts"]["summary_count"], 4)
+        self.assertNotIn("open_tool_ids", run1_carriers[0]["trace_counts"])
+
+        c2 = run2_carriers[0]["trace_counts"]
+        self.assertEqual(c2["from_seq"], t2_first_trace_seq)
+        self.assertEqual(c2["through_seq"], t2_last_trace_seq)
+        self.assertEqual(c2["tool_count"], 15)
+        self.assertEqual(c2["summary_count"], 5)
+        self.assertEqual(c2["open_tool_ids"], ["t2-open-1", "t2-open-2"])
+        self.assertGreater(t2_start_seq, 0)
+
+    def test_semantic_paging_omits_trace_counts_for_unsampled_small_turns(self) -> None:
+        self.write_events([
+            self.event(1, "turn_started", run_id="small-1", prompt="Hi"),
+            self.event(2, "tool_started", run_id="small-1", tool_id="c1", tool={"id": "c1", "name": "read_file"}),
+            self.event(3, "tool_finished", run_id="small-1", tool_id="c1", tool={"id": "c1", "name": "read_file"}),
+            self.event(4, "turn_finished", run_id="small-1", result_text="Done"),
+        ])
+        page = agent_server.read_semantic_timeline_page(self.session_id, limit=10, tail=True)
+        self.assertFalse(any("trace_counts" in e for e in page["events"]))
+
     def write_events(self, events: list[dict[str, object]]) -> None:
         agent_server.events_path(self.session_id).write_text(
             "".join(json.dumps(event) + "\n" for event in events),

@@ -7,6 +7,7 @@ import {
   mobileFileViewerLayout,
   mobileFileViewerPaneVisibility,
   mobileTextPreviewLimit,
+  normalizeChatPathLink,
   parentWorkspacePath,
   sortFileViewerEntries,
   workspacePathSegments,
@@ -69,7 +70,12 @@ for (const [href, cwd, expected, message] of [
   ['~/notes', '/home/dev', { kind: 'absolute', path: '~/notes' }, 'server-home paths cannot be compared with cwd on the phone'],
   ['/srv/data/file.bin', null, { kind: 'absolute', path: '/srv/data/file.bin' }, 'a chat without cwd has no workspace'],
   ['../other/notes.pdf', null, { kind: 'outside', path: '../other/notes.pdf' }, 'a climb out of a chat without cwd names no file'],
+  ['file:///Users/dev/project/src/lib/timeline-memory.ts#L6-L8', '/Users/dev/project', { kind: 'workspace', path: 'src/lib/timeline-memory.ts' }, 'file:// links with #L ranges inside cwd resolve to workspace paths'],
+  ['file://localhost/Users/dev/other/notes.md#L10C2-L20C5', '/Users/dev/project', { kind: 'absolute', path: '/Users/dev/other/notes.md' }, 'file://localhost links with line/column ranges resolve to clean absolute paths'],
+  ['src/app.ts#L42', '/Users/dev/project', { kind: 'workspace', path: 'src/app.ts' }, 'relative links with #L line numbers resolve cleanly'],
 ] as const) assertEqual(JSON.stringify(workspacePathLinkTarget(href, cwd)), JSON.stringify(expected), message)
+
+assertEqual(normalizeChatPathLink('file:///Users/dev/a%20b.ts#L10-L20'), '/Users/dev/a b.ts', 'normalizeChatPathLink strips file://, decodes, and removes line ranges')
 
 const sorted = sortFileViewerEntries([
   { name: 'z.txt', path: 'z.txt', kind: 'file' },

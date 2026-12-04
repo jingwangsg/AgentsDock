@@ -1316,6 +1316,16 @@ export interface ProviderHistoryOrigin {
   cause?: never
 }
 
+export interface TraceCounts {
+  from_seq: number
+  through_seq: number
+  tool_count: number
+  summary_count: number
+  reasoning_count?: number
+  commentary_count?: number
+  open_tool_ids?: string[]
+}
+
 export interface Event extends SharedChatAttribution {
   seq: number
   id: string
@@ -1323,6 +1333,8 @@ export interface Event extends SharedChatAttribution {
   type: string
   ts: string
   run_id?: string | null
+  /** Authoritative trace segment totals attached by semantic paging when trace events are sampled. */
+  trace_counts?: TraceCounts | null
   queued_id?: string | null
   queued_ids?: string[] | null
   promoted?: boolean | null

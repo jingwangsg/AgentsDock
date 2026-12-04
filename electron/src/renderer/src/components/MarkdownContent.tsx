@@ -833,7 +833,8 @@ function textFromNode(node: ReactNode): string {
 }
 
 export function decodeLinkTarget(href: string): string {
-  const withoutScheme = href.replace(/^file:\/\//, '')
+  let withoutScheme = href.replace(/^file:\/\/(?:localhost)?/i, '')
+  if (/^\/[a-z]:\//i.test(withoutScheme)) withoutScheme = withoutScheme.slice(1)
   try {
     return decodeURIComponent(withoutScheme)
   } catch {
