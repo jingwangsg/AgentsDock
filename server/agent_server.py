@@ -92838,10 +92838,18 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
     if not parent_id:
         raise side_questions.SideQuestionError(409, "The native conversation has not started yet")
     binding = {"backend": backend, "parent_id": parent_id, "provider_revision": carrier_type.provider_revision(session)}
-    if persisted_state is not None and any(persisted_state.get(key) != value for key, value in binding.items()):
+    required_keys = ("backend", "provider_revision") if durable else ("backend", "parent_id", "provider_revision")
+    if persisted_state is not None and any(persisted_state.get(key) != binding[key] for key in required_keys):
         raise side_questions.SideQuestionError(410, "The main provider conversation changed; clear Side chat")
-    if durable and persist_state is not None and persisted_state is None:
-        await persist_state(binding)
+    if durable and persist_state is not None:
+        if persisted_state is None:
+            await persist_state(binding)
+        elif persisted_state.get("parent_id") != parent_id:
+            # Main-chat rewinds, Cursor cwd migration, and provider session rotation replace
+            # the chat's provider ID without changing its backend or endpoint. Rebind durable
+            # side chats to the current parent ID while preserving any carrier-owned state.
+            persisted_state = {**persisted_state, **binding}
+            await persist_state(persisted_state)
 
     class NativeSideChat:
         def __init__(self):
@@ -92853,13 +92861,23 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
             self.carrier = carrier_type(session_id, binding, current=self.current, durable=durable,
                                         persisted_state=(persisted_state or {}).get(backend), persist_state=persist)
 
+        def needs_rebind(self) -> bool:
+            if not durable or SERVER_SHUTTING_DOWN or not public_chat_share_session_exists(session_id):
+                return False
+            current = STORE.sessions[session_id]
+            if str(current.get("backend") or DEFAULT_BACKEND).lower() != backend:
+                return False
+            return carrier_type.provider_id(current) != parent_id
+
         def current(self):
             if SERVER_SHUTTING_DOWN:
                 raise side_questions.SideQuestionError(503, "Server is shutting down")
             if not public_chat_share_session_exists(session_id):
                 raise side_questions.SideQuestionError(404, "Chat not found")
             current = STORE.sessions[session_id]
-            if str(current.get("backend") or DEFAULT_BACKEND).lower() != backend or carrier_type.provider_id(current) != parent_id:
+            if str(current.get("backend") or DEFAULT_BACKEND).lower() != backend or (
+                not durable and carrier_type.provider_id(current) != parent_id
+            ):
                 raise side_questions.SideQuestionError(410, "The main provider conversation changed; clear Side chat")
             self.carrier.check(current)
             return current
@@ -92954,11 +92972,13 @@ async def rewind_native_side_chat(
         raise side_questions.SideQuestionError(503, "This backend does not support side questions")
     parent_id = carrier_type.provider_id(current)
     binding = {"backend": backend, "parent_id": parent_id, "provider_revision": carrier_type.provider_revision(current)}
-    if any(persisted_state.get(key) != value for key, value in binding.items()):
+    if any(persisted_state.get(key) != binding[key] for key in ("backend", "provider_revision")):
         raise side_questions.SideQuestionError(410, "The main provider conversation changed; clear Side chat")
     if backend != BACKEND_CODEX:
         # Claude, Cursor and Antigravity replay surviving exchanges per question.
-        return persisted_state
+        return {**persisted_state, **binding} if parent_id else persisted_state
+    if not parent_id:
+        raise side_questions.SideQuestionError(409, "The native conversation has not started yet")
     if CODEX_GOALS_RECONFIGURING:
         raise side_questions.SideQuestionError(409, "Wait for Codex configuration to finish before rewinding Side chat")
     selected = CODEX_PROVIDER_STORE.for_session(current)
@@ -92974,7 +92994,7 @@ async def rewind_native_side_chat(
         parent_id, current, durable=True, resume_state=saved_codex, fork_last_turn_id=cutoff_turn_id,
     )
     rewound_codex = await helper.rewind_fork()
-    return {**persisted_state, BACKEND_CODEX: rewound_codex}
+    return {**persisted_state, **binding, BACKEND_CODEX: rewound_codex}
 
 
 class CodexSideChat(side_questions.SideChatCarrier):

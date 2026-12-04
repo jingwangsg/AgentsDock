@@ -90,7 +90,7 @@ class SideChatCarrier:
 
     @staticmethod
     def provider_id(session) -> str:
-        """The id of the chat's provider conversation, empty before it exists. A side conversation ends when it changes."""
+        """The id of the chat's provider conversation, empty before it exists."""
         raise NotImplementedError
 
     @staticmethod
@@ -707,6 +707,25 @@ class SyncedSideChats:
             document["_provider_state"] = value
             self.store.save(*key, document)
 
+    async def _close_handle(self, handle):
+        cleanup = asyncio.create_task(handle.close(), name="synced-side-chat-close")
+        self.cleanup_tasks.add(cleanup)
+        cancelled = False
+        try:
+            # Stop, Clear and shutdown can race. Once a native process
+            # is ours, repeated cancellation must still join its close.
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    continue
+            cleanup.result()
+        finally:
+            self.cleanup_tasks.discard(cleanup)
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def _answer(self, key, side_chat_id, request_id, question, file_ids=()):
         handle = None
         failed = False
@@ -715,6 +734,14 @@ class SyncedSideChats:
             if document["side_chat_id"] != side_chat_id:
                 return
             handle = self.handles.get(key)
+            if handle is not None and callable(getattr(handle, "needs_rebind", None)) and handle.needs_rebind():
+                if self.handles.get(key) is handle:
+                    self.handles.pop(key, None)
+                stale_handle, handle = handle, None
+                await self._close_handle(stale_handle)
+                document = self._load(key)
+                if document["side_chat_id"] != side_chat_id:
+                    return
             if handle is None:
                 handle = await self.native_factory(key[1], persisted_state=document.get("_provider_state"),
                     persist_state=lambda value: self._provider_state(key, side_chat_id, value), durable=True)
@@ -738,26 +765,16 @@ class SyncedSideChats:
             await self._finish(key, side_chat_id, request_id, "failed",
                                error=f"side_question_http_{exc.status_code}" if isinstance(exc, SideQuestionError) else "side_question_failed")
         finally:
-            if failed and handle is not None:
-                if self.handles.get(key) is handle:
-                    self.handles.pop(key, None)
-                cleanup = asyncio.create_task(handle.close(), name="synced-side-chat-close")
-                self.cleanup_tasks.add(cleanup)
-                try:
-                    # Stop, Clear and shutdown can race. Once a native process
-                    # is ours, repeated cancellation must still join its close.
-                    while not cleanup.done():
-                        try:
-                            await asyncio.shield(cleanup)
-                        except asyncio.CancelledError:
-                            continue
-                    cleanup.result()
-                finally:
-                    self.cleanup_tasks.discard(cleanup)
-            if self.tasks.get(key) is asyncio.current_task():
-                self.tasks.pop(key, None)
-                if not self.stopping:
-                    self.timers[key] = asyncio.get_running_loop().call_later(self.idle_seconds, self._expire, key)
+            try:
+                if failed and handle is not None:
+                    if self.handles.get(key) is handle:
+                        self.handles.pop(key, None)
+                    await self._close_handle(handle)
+            finally:
+                if self.tasks.get(key) is asyncio.current_task():
+                    self.tasks.pop(key, None)
+                    if not self.stopping:
+                        self.timers[key] = asyncio.get_running_loop().call_later(self.idle_seconds, self._expire, key)
 
     async def _step(self, key, side_chat_id, request_id, step):
         async with self._lock(key):
