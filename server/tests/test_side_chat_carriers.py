@@ -13,7 +13,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 import agent_server as server
@@ -29,6 +29,10 @@ class Carrier(SideChatCarrier):
     @staticmethod
     def provider_id(session):
         return str(session.get("fake_session_id") or "")
+
+    @staticmethod
+    def provider_revision(session):
+        return session.get("fake_revision")
 
     @classmethod
     def available(cls, session, question, *, edit):
@@ -116,10 +120,200 @@ class SideChatCarrierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Carrier.made[1].closed, 1)
         await answered("five", "again?", None)
         self.assertEqual((len(Carrier.made), Carrier.made[2].persisted_state), (3, None))
-        # The chat's provider conversation is another one now: the side conversation ends instead of answering.
+        # The chat's provider conversation ID rotates (for example after main-chat rewind or cwd
+        # migration) on the same backend and provider_revision: the idle carrier is closed, the
+        # durable side chat rebinds to the new parent ID while keeping its carrier state, and answers.
         self.chat["fake_session_id"] = "parent-2"
-        refused = await answered("six", "stale?", "five")
-        self.assertEqual((refused["status"], refused["error"], len(Carrier.made[2].asked)), ("failed", "side_question_http_410", 1))
+        rebound = await answered("six", "still works?", "five")
+        self.assertEqual((rebound["status"], Carrier.made[2].closed, len(Carrier.made)), ("completed", 1, 4))
+        self.assertEqual(Carrier.made[3].binding["parent_id"], "parent-2")
+        self.assertEqual(Carrier.made[3].persisted_state, {"side": "conversation of parent-1"})
+        self.assertEqual(chats.store.load(*key)["_provider_state"]["parent_id"], "parent-2")
+        # Cold rebind (after idle expiry / server restart) also rebinds cleanly from SQLite state.
+        chats._expire(key)
+        await asyncio.gather(*tuple(chats.cleanup_tasks))
+        self.chat["fake_session_id"] = "parent-3"
+        cold_rebound = await answered("seven", "after restart?", "six")
+        self.assertEqual((cold_rebound["status"], len(Carrier.made)), ("completed", 5))
+        self.assertEqual(Carrier.made[4].binding["parent_id"], "parent-3")
+        self.assertEqual(Carrier.made[4].persisted_state, {"side": "conversation of parent-1"})
+        # A genuine provider_revision or backend change still ends the side conversation with 410.
+        chats._expire(key)
+        await asyncio.gather(*tuple(chats.cleanup_tasks))
+        self.chat["fake_revision"] = "rev-2"
+        refused = await answered("eight", "wrong revision?", "seven")
+        self.assertEqual((refused["status"], refused["error"], len(Carrier.made)), ("failed", "side_question_http_410", 5))
+        self.chat["fake_revision"] = None
+        self.chat["backend"] = "other"
+        wrong_backend = await answered("nine", "wrong backend?", "eight")
+        self.assertEqual((wrong_backend["status"], wrong_backend["error"]), ("failed", "side_question_http_503"))
+
+    async def test_durable_side_chat_rebinds_across_all_backends_and_supports_rewind(self):
+        async def submit_and_wait(chats, key, side_chat, req_id, question, after):
+            await chats.submit(*key, req_id, question, side_chat, after)
+            await asyncio.gather(chats.tasks[key], return_exceptions=True)
+            return (await chats.snapshot(*key))["exchanges"][-1]
+
+        # 1. Cursor: cached idle handle, cold restart rebind, reset->409->recovery, and side-chat rewind.
+        cursor_seen: list[str] = []
+
+        async def fake_cursor_ask(carrier_self, question, *, history, edit=False, on_step=None, file_ids=()):
+            cursor_seen.append(server.CursorSideChat.provider_id(server.STORE.sessions[carrier_self.session_id]))
+            return {"answer": f"cursor:{cursor_seen[-1]}:{question}", "context_note": "cursor"}
+
+        cursor_chat = {"id": "c1", "backend": server.BACKEND_CURSOR, "cursor_session_id": "cur-1", "cwd": str(self.root)}
+        chats = SyncedSideChats(
+            self.root / "cursor-side.sqlite3",
+            native_factory=server.create_native_side_chat,
+            native_rewind=server.rewind_native_side_chat,
+        )
+        self.addAsyncCleanup(chats.close)
+        with patch.dict(server.STORE.sessions, {"c1": cursor_chat}), patch.object(server.CursorSideChat, "ask", fake_cursor_ask):
+            key = ("owner", "c1")
+            side_chat = (await chats.snapshot(*key))["side_chat_id"]
+            first = await submit_and_wait(chats, key, side_chat, "r1", "first?", None)
+            self.assertEqual(first["status"], "completed")
+            # Rotate main cursor_session_id (as on main-chat rewind / cwd migration) while handle is cached.
+            cursor_chat["cursor_session_id"] = "cur-2"
+            second = await submit_and_wait(chats, key, side_chat, "r2", "second?", "r1")
+            self.assertEqual(second["status"], "completed")
+            # Rotate again after idle eviction (simulating >30min idle or server restart).
+            chats._expire(key)
+            await asyncio.gather(*tuple(chats.cleanup_tasks))
+            cursor_chat["cursor_session_id"] = "cur-3"
+            third = await submit_and_wait(chats, key, side_chat, "r3", "third?", "r2")
+            self.assertEqual(third["status"], "completed")
+            self.assertEqual(cursor_seen, ["cur-1", "cur-2", "cur-3"])
+            self.assertEqual(chats.store.load(*key)["_provider_state"]["parent_id"], "cur-3")
+            # Side-chat rewind works even after another main-chat rewind rotated cursor_session_id.
+            cursor_chat["cursor_session_id"] = "cur-4"
+            rewound = await chats.rewind(*key, side_chat, "r3")
+            self.assertEqual([ex["request_id"] for ex in rewound["exchanges"]], ["r1", "r2"])
+            self.assertEqual(chats.store.load(*key)["_provider_state"]["parent_id"], "cur-4")
+            # Reset to empty provider_id returns 409 (not permanent 410), and recovers once a new session exists.
+            cursor_chat["cursor_session_id"] = None
+            waiting = await submit_and_wait(chats, key, side_chat, "r4", "during reset?", "r2")
+            self.assertEqual((waiting["status"], waiting["error"]), ("failed", "side_question_http_409"))
+            cursor_chat["cursor_session_id"] = "cur-5"
+            recovered = await submit_and_wait(chats, key, side_chat, "r5", "after reset?", "r4")
+            self.assertEqual(recovered["status"], "completed")
+            self.assertEqual(cursor_seen[-1], "cur-5")
+
+        # 2. Antigravity (Gemini): rebind after gemini_fork rewind and support side-chat rewind.
+        gemini_seen: list[str] = []
+
+        async def fake_gemini_ask(carrier_self, question, *, history, edit=False, on_step=None, file_ids=()):
+            gemini_seen.append(server.AntigravitySideChat.provider_id(server.STORE.sessions[carrier_self.session_id]))
+            return {"answer": f"gemini:{gemini_seen[-1]}", "context_note": "gemini"}
+
+        g1, g2 = str(uuid.uuid4()), str(uuid.uuid4())
+        gemini_chat = {"id": "g1", "backend": server.BACKEND_GEMINI, "gemini_session_id": g1, "cwd": str(self.root)}
+        for gid in (g1, g2):
+            conv = server.gemini_history.conversation_path(self.root, gid)
+            conv.parent.mkdir(parents=True, exist_ok=True)
+            conv.write_bytes(b"")
+        with (
+            patch.object(server.Path, "home", return_value=self.root),
+            patch.dict(server.STORE.sessions, {"g1": gemini_chat}),
+            patch.object(server.AntigravitySideChat, "ask", fake_gemini_ask),
+        ):
+            key = ("owner", "g1")
+            side_chat = (await chats.snapshot(*key))["side_chat_id"]
+            self.assertEqual((await submit_and_wait(chats, key, side_chat, "gr1", "one?", None))["status"], "completed")
+            gemini_chat["gemini_session_id"] = g2
+            self.assertEqual((await submit_and_wait(chats, key, side_chat, "gr2", "two?", "gr1"))["status"], "completed")
+            self.assertEqual(gemini_seen, [g1, g2])
+            rewound_g = await chats.rewind(*key, side_chat, "gr2")
+            self.assertEqual([ex["request_id"] for ex in rewound_g["exchanges"]], ["gr1"])
+
+        # 3. Claude: rebind after claude_fork materializes a new claude_session_id and pass new expected_provider_id.
+        claude_expected_ids: list[str] = []
+        fake_manager = Mock()
+
+        async def fake_claude_side(session_id, question, *, history, options, configuration_key, expected_provider_id):
+            claude_expected_ids.append(expected_provider_id)
+            return {"answer": f"claude:{expected_provider_id}", "context_note": "claude"}
+
+        fake_manager.ask_side_question = AsyncMock(side_effect=fake_claude_side)
+        claude_chat = {"id": "l1", "backend": server.BACKEND_CLAUDE, "claude_session_id": "cl-1", "cwd": str(self.root)}
+        with (
+            patch.dict(server.STORE.sessions, {"l1": claude_chat}),
+            patch.object(server, "build_claude_sdk_options", return_value=({}, "cfg", "/usr/bin/claude")),
+            patch.object(server, "claude_sdk_manager", AsyncMock(return_value=fake_manager)),
+        ):
+            key = ("owner", "l1")
+            side_chat = (await chats.snapshot(*key))["side_chat_id"]
+            self.assertEqual((await submit_and_wait(chats, key, side_chat, "lr1", "one?", None))["status"], "completed")
+            claude_chat["claude_session_id"] = "cl-2"
+            self.assertEqual((await submit_and_wait(chats, key, side_chat, "lr2", "two?", "lr1"))["status"], "completed")
+            self.assertEqual(claude_expected_ids, ["cl-1", "cl-2"])
+            rewound_l = await chats.rewind(*key, side_chat, "lr2")
+            self.assertEqual([ex["request_id"] for ex in rewound_l["exchanges"]], ["lr1"])
+
+        # 4. Codex: rebind parent_id after codex_fork rewind while preserving saved side fork, and keep 410 on endpoint change.
+        codex_calls: list[dict] = []
+        fake_provider_store = Mock(for_session=Mock(return_value=None), require_thread=Mock())
+
+        def fake_build_native(parent_thread_id, current, *, durable, resume_state=None, persist_state=None,
+                              server_request_handler=None, fork_last_turn_id=None):
+            codex_calls.append({
+                "parent_thread_id": parent_thread_id,
+                "resume_state": resume_state,
+                "fork_last_turn_id": fork_last_turn_id,
+            })
+
+            class FakeNative:
+                closed = False
+                thread_id = (resume_state or {}).get("thread_id") or "side-fork-1"
+                last_turn_id = f"turn-{len(codex_calls)}"
+
+                async def ask(self, question, *, on_step=None, image_paths=()):
+                    if persist_state is not None and resume_state is None:
+                        await persist_state({"thread_id": "side-fork-1", "path": "/tmp/side-fork-1.jsonl"})
+                    return f"codex:{parent_thread_id}:{self.thread_id}"
+
+                async def rewind_fork(self):
+                    return {"thread_id": "side-fork-rewound", "path": "/tmp/side-fork-rewound.jsonl"}
+
+                async def close(self):
+                    self.closed = True
+
+            return FakeNative()
+
+        codex_chat = {"id": "x1", "backend": server.BACKEND_CODEX, "codex_thread_id": "th-1", "cwd": str(self.root)}
+        with (
+            patch.dict(server.STORE.sessions, {"x1": codex_chat}),
+            patch.object(server, "CODEX_PROVIDER_STORE", fake_provider_store),
+            patch.object(server.CodexSideChat, "build_native", staticmethod(fake_build_native)),
+        ):
+            key = ("owner", "x1")
+            side_chat = (await chats.snapshot(*key))["side_chat_id"]
+            self.assertEqual((await submit_and_wait(chats, key, side_chat, "xr1", "one?", None))["status"], "completed")
+            # Main chat rewinds (codex_fork -> th-2): side chat rebinds parent_id while keeping side-fork-1!
+            codex_chat["codex_thread_id"] = "th-2"
+            second_x = await submit_and_wait(chats, key, side_chat, "xr2", "two?", "xr1")
+            self.assertEqual(second_x["status"], "completed")
+            self.assertEqual(codex_calls[1]["parent_thread_id"], "th-2")
+            self.assertEqual(codex_calls[1]["resume_state"], {"thread_id": "side-fork-1", "path": "/tmp/side-fork-1.jsonl"})
+            self.assertEqual(chats.store.load(*key)["_provider_state"], {
+                "backend": "codex",
+                "parent_id": "th-2",
+                "provider_revision": None,
+                "codex": {"thread_id": "side-fork-1", "path": "/tmp/side-fork-1.jsonl"},
+            })
+            # Side-chat rewind works after another main-chat rewind (th-2 -> th-3) and updates parent_id.
+            codex_chat["codex_thread_id"] = "th-3"
+            rewound_x = await chats.rewind(*key, side_chat, "xr2")
+            self.assertEqual([ex["request_id"] for ex in rewound_x["exchanges"]], ["xr1"])
+            self.assertEqual(codex_calls[2]["parent_thread_id"], "th-3")
+            self.assertEqual(codex_calls[2]["fork_last_turn_id"], "turn-1")
+            self.assertEqual(chats.store.load(*key)["_provider_state"]["parent_id"], "th-3")
+            self.assertEqual(chats.store.load(*key)["_provider_state"]["codex"]["thread_id"], "side-fork-rewound")
+            # Switching to a custom endpoint credential still fails with 410.
+            codex_chat["codex_provider"] = "custom"
+            fake_provider_store.for_session.return_value = {"credential_id": "cred-new"}
+            rejected_x = await submit_and_wait(chats, key, side_chat, "xr3", "wrong endpoint?", "xr1")
+            self.assertEqual((rejected_x["status"], rejected_x["error"]), ("failed", "side_question_http_410"))
 
     async def test_a_canvas_comment_asks_the_carrier_whether_and_how_it_can_answer(self):
         history = [{"question": "Question: why?", "response": "Because."}]

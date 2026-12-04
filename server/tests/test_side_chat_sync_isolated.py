@@ -578,6 +578,63 @@ class SideChatRewindAndAttachmentsTests(unittest.IsolatedAsyncioTestCase):
         after = (await self.client.get(self.url)).json()
         self.assertEqual([e["question"] for e in after["exchanges"]], ["Edited first"])
 
+    async def test_stale_cached_handle_rebinds_and_respects_clear_during_close(self):
+        close_started = asyncio.Event()
+        release_close = asyncio.Event()
+        stale_flag = {"stale": False}
+        made = []
+
+        class RebindHandle:
+            def __init__(self, index):
+                self.index = index
+                self.closed = False
+
+            def needs_rebind(self):
+                return stale_flag["stale"]
+
+            async def ask(self, question, *, history, on_step=None, file_ids=()):
+                return {"answer": f"handle-{self.index}:{question}", "backend": "cursor", "context_note": "native"}
+
+            async def close(self):
+                close_started.set()
+                await release_close.wait()
+                self.closed = True
+
+        async def factory(session, **options):
+            h = RebindHandle(len(made) + 1)
+            made.append(h)
+            return h
+
+        self.runtime.synced.native_factory = factory
+        await self.send_and_wait("rebind-1", "first")
+        self.assertEqual(len(made), 1)
+        # Mark cached handle stale and release close immediately -> handle 1 closes and handle 2 answers.
+        stale_flag["stale"] = True
+        release_close.set()
+        await self.send_and_wait("rebind-2", "second")
+        self.assertTrue(made[0].closed)
+        self.assertEqual(len(made), 2)
+        snap = (await self.client.get(self.url)).json()
+        self.assertEqual(snap["exchanges"][-1]["answer"], "handle-2:second")
+
+        # If Clear arrives while a stale handle's close is awaiting, close still finishes and no new handle is created.
+        close_started.clear()
+        release_close.clear()
+        resp = await self.client.post(self.url, json={
+            "request_id": "rebind-3", "question": "raced with clear",
+            "side_chat_id": snap["side_chat_id"], "after_request_id": snap["last_request_id"],
+        })
+        self.assertEqual(resp.status_code, 202)
+        await close_started.wait()
+        clear_task = asyncio.create_task(self.client.delete(f"{self.url}/{snap['side_chat_id']}"))
+        await asyncio.sleep(0.02)
+        release_close.set()
+        cleared = await clear_task
+        self.assertEqual(cleared.status_code, 200)
+        self.assertTrue(made[1].closed)
+        self.assertEqual(len(made), 2)
+        self.assertEqual((await self.client.get(self.url)).json()["exchanges"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

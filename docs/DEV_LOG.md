@@ -1,5 +1,16 @@
 # Public development log
 
+## 2026-12-04 — Rebind durable Side chats when main provider session IDs rotate
+
+- **Server (`server/agent_server.py`, `server/side_questions.py`, `server/docs/NATIVE_SIDE_CHAT.md`, `server/tests/test_side_chat_carriers.py`, `server/tests/test_side_chat_sync_isolated.py`):**
+  - Fixed durable synced Side chats (`SyncedSideChats`) failing permanently with `side_question_http_410` after main-chat operations that rotate the chat's provider conversation ID on the same backend and provider revision (main-chat rewind via `cursor_fork` / `gemini_fork` / `claude_fork` / `codex_fork`, Cursor `cwd` migration, Claude fork materialization, or Codex thread rollover).
+  - Updated `create_native_side_chat`, `NativeSideChat.needs_rebind`, `SyncedSideChats._answer`, and `rewind_native_side_chat` to close stale cached idle handles, rebind persisted `_provider_state.parent_id` to the chat's current provider ID while preserving carrier-owned state (such as a saved Codex durable fork), and keep `410` for genuine incompatibilities (backend mismatch, Codex custom endpoint `provider_revision` change, missing saved Codex fork, and mid-flight replacement of non-durable Canvas comment questions).
+- **Verification:**
+  - Server (`server/`): `py_compile` passed (`agent_server.py`, `side_questions.py`); targeted unittest suites passed (`test_side_chat_carriers` `8/8`, `test_side_chat_sync_isolated` `25/25`, `test_claude_side_question_isolated` `12/12`, `test_claude_sdk_side_question_isolated` `12/12`, `test_codex_side_question_isolated` `30/30`, `test_cursor_local_import` `63/63`, `test_session_rewind` `101/101`, `test_side_questions_isolated` `39/39` excluding pre-existing unrelated `ShutdownBudgetTests` count mismatch `20 != 21`, and `test_run_gemini` `62/63` excluding pre-existing unrelated `on_step=None` kwarg assertion in `test_only_an_edit_request_goes_to_a_side_chat_that_can_write`).
+  - Real isolated HTTP server E2E (authenticated `agent_server.py` on an ephemeral loopback port + isolated temp state dir + compatible fake `cursor-agent` binary): verified native-only guard (`Sec-Fetch-Mode: cors` → `403`), Q1 on initial Cursor session (`202` → `completed`), real `POST /api/sessions/{id}/rewind` (`cursor_fork` rotating `cursor_session_id`), warm-handle Q2 on the rotated session with earlier side exchange replayed (`completed`, zero `410`), server restart with a pre-fix stale SQLite `_provider_state.parent_id` auto-healing on Q3 (`completed`, zero `410`), and `POST /api/sessions/{id}/side-chat/rewind` (`200`).
+- **Untested boundaries:** Live provider CLI runs (Cursor, Claude, Codex, Antigravity) against external endpoints; desktop/mobile UI click-through (no client code changed); server update/deployment to live local or remote hosts.
+- **Availability:** committed locally on `main` (not pushed, packaged, or deployed; requires server update/restart on running servers).
+
 ## 2026-12-04 — Bound git network stalls during Cursor CLI startup plugin sync
 
 - **Server (`server/cursor_agent_client.py`, `server/agent_server.py`, `server/title_generation.py`, `server/CURSOR_BACKEND_INTEGRATION.md`, `server/tests/test_cursor_agent_client.py`, `server/tests/test_run_cursor.py`, `server/tests/test_cursor_local_import.py`, `server/tests/test_title_generation.py`):**

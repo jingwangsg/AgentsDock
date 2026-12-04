@@ -110,8 +110,11 @@ Clear, profile shutdown and server shutdown release owned resources. Idle side
 contexts expire after thirty minutes without polling; stale follow-ups receive
 410 rather than silently starting with different context. Cancellation/error
 also closes the side conversation; the user can Clear to start again.
-A Cursor side chat ends with 410 once the chat's native session is another one
-than at its first question.
+Durable synced side chats rebind to the chat's current provider session ID when
+that ID rotates on the same backend and provider revision (for example after a
+main-chat rewind, Cursor `cwd` migration, or Claude fork materialization),
+preserving stored exchanges and any saved Codex side fork rather than failing
+with 410.
 
 Tests must cover real tool-result context, successive questions, cancellation
 with a running parent, unchanged parent goals/transcripts, native cold resume,
@@ -222,11 +225,17 @@ carrier is closed as on every other path and is not told that the cause was
 Clear. What a resumable carrier left at the provider therefore stays there
 unused: after Clear, a saved Codex fork remains a thread in Codex's storage.
 
-The server ends a side conversation with 410 by itself when the chat's backend
-or `provider_id` is no longer what the binding holds, and when a stored side
-conversation's binding, `provider_revision` included, differs at its next
-carrier. A carrier's `check` adds its own reasons (Codex: another endpoint
-credential, a configuration change in progress).
+The server ends a durable side conversation with 410 when the chat's backend or
+`provider_revision` differs from its binding (such as switching a Codex chat to
+another custom endpoint credential), or when a saved Codex side fork is no
+longer usable. When only the chat's `provider_id` rotates on the same backend
+and `provider_revision` (main-chat rewind, Cursor `cwd` migration, Claude fork
+materialization, or Codex thread rollover), a durable side chat replaces any
+cached idle handle, updates `parent_id` in its persisted binding, and keeps any
+carrier-owned continuation state. Non-durable handles (such as a Canvas comment
+question) still drop an in-flight answer with 410 if the chat's `provider_id`
+is replaced during its run. A carrier's `check` adds its own reasons (Codex:
+another endpoint credential, a configuration change in progress).
 
 A Canvas comment thread uses the same carriers differently: every comment gets
 a new carrier, not durable and without saved state, which is closed when the
