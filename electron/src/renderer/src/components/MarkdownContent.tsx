@@ -153,8 +153,9 @@ export const MarkdownContent = memo(function MarkdownContent({
       return
     }
     // decodeLinkTarget already dropped file://; any other scheme is not a path.
-    // One-letter "schemes" are Windows drive letters.
-    const path = decoded.trim()
+    // One-letter "schemes" are Windows drive letters. Also strip trailing #L10(-L20)
+    // line anchors from non-code files so openLocalPath / open-workspace-path resolves the file.
+    const path = decoded.trim().replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, '')
     if (sessionId && path && !window.agentsDock.sharedChat && !/^[a-z][a-z0-9+.-]+:/i.test(path)) {
       const ipcMessage = (error: unknown) => cleanIPCError(error instanceof Error ? error.message : String(error))
       const openByPath = () => {
@@ -333,7 +334,7 @@ function PathLinkMenu({ sessionId, target, children }: { sessionId: string; targ
   const uiLocale = useContext(MarkdownLocaleContext)
   // A code reference's `#L42` or `:42` places Zed's cursor; the copied path leaves it out.
   const reference = parseWorkspaceCodeReference(target)
-  const path = reference?.path ?? target
+  const path = reference?.path ?? target.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, '')
   const showError = (error: unknown) => useAppStore.getState().setError(error instanceof Error ? error.message : String(error))
   const openInZed = () => {
     const state = useAppStore.getState()
@@ -361,7 +362,7 @@ function canonicalSecurePeerInvite(value: string): boolean {
 function secureMarkdownURL(value: string, key: string): string {
   // A file:// link renders with the internal workspace URL and opens through onLink as a path;
   // an image must never load a local file.
-  if (key === 'href' && value.startsWith('file://')) return value
+  if (key === 'href' && /^file:\/\//i.test(value)) return value
   return parseTeamMessageLink(value) || canonicalSecurePeerInvite(value) || (key === 'href' && codexFollowupPrompt(value) !== null) ? value : defaultUrlTransform(value)
 }
 

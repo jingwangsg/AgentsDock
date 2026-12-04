@@ -242,5 +242,9 @@ assert(afterLoad.toolCount === 248 && afterLoad.thoughtCount === 77, `expected s
 
 assert(toolTraceHeadline(sampledCarrier) === 'pytest -q', 'AGY CommandLine surfaces as toolTraceHeadline')
 assert(toolTraceHeadline(liveDelta[1]) === '/repo/a.ts', 'AGY Path surfaces as toolTraceHeadline')
+assert(
+  toolTraceHeadline({ tool: { name: 'write_file', title: 'File server/hub.py', input: { Content: 'pass' } } }) === 'File server/hub.py',
+  'AGY tool.title surfaces when Path is omitted from input',
+)
 
 console.log('trace detail bounds passed')

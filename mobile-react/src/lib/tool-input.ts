@@ -34,15 +34,17 @@ export function readableToolInput(name: string | undefined, input: unknown): str
               : limit != null ? ` (first ${limit} lines)` : ''
     return [`${filePath}${range}`, ...fieldLines(fields, [pathKey, 'offset', 'limit', 'StartLine', 'EndLine', 'start_line', 'end_line'])].join('\n')
   }
-  if ((leaf === 'edit' || leaf === 'edit_file') && filePath !== null) {
+  if (leaf === 'edit' || leaf === 'edit_file') {
     const pathKey = typeof fields.file_path === 'string' ? 'file_path' : 'Path'
     const oldText = typeof fields.old_string === 'string' ? fields.old_string : typeof fields.Target === 'string' ? fields.Target : null
     const newText = typeof fields.new_string === 'string' ? fields.new_string : typeof fields.Replacement === 'string' ? fields.Replacement : null
-    if (oldText !== null && newText !== null) {
-      const header = fields.replace_all === true ? `${filePath} (replace all)` : filePath
+    if (oldText !== null && newText !== null && (filePath !== null || leaf === 'edit_file')) {
+      const header = filePath !== null
+        ? [fields.replace_all === true ? `${filePath} (replace all)` : filePath]
+        : []
       const removed = oldText ? oldText.split('\n').map(line => `- ${line}`) : []
       const added = newText ? newText.split('\n').map(line => `+ ${line}`) : []
-      return [header, ...removed, ...added, ...fieldLines(fields, [pathKey, 'old_string', 'new_string', 'Target', 'Replacement', 'replace_all'])].join('\n')
+      return [...header, ...removed, ...added, ...fieldLines(fields, [pathKey, 'old_string', 'new_string', 'Target', 'Replacement', 'replace_all'])].join('\n')
     }
     if (Array.isArray(fields.Edits)) {
       const edits = fields.Edits.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
@@ -52,15 +54,15 @@ export function readableToolInput(name: string | undefined, input: unknown): str
           ...(item.Target ? String(item.Target).split('\n').map(line => `- ${line}`) : []),
           ...(item.Replacement ? String(item.Replacement).split('\n').map(line => `+ ${line}`) : []),
         ])
-        return [filePath, ...blocks, ...fieldLines(fields, [pathKey, 'Edits'])].join('\n')
+        return [...(filePath !== null ? [filePath] : []), ...blocks, ...fieldLines(fields, [pathKey, 'Edits'])].join('\n')
       }
     }
   }
   const writeContent = typeof fields.content === 'string' ? fields.content : typeof fields.Content === 'string' ? fields.Content : null
-  if ((leaf === 'write' || leaf === 'write_file') && filePath !== null && writeContent !== null) {
+  if ((leaf === 'write' || leaf === 'write_file') && writeContent !== null && (filePath !== null || leaf === 'write_file')) {
     const pathKey = typeof fields.file_path === 'string' ? 'file_path' : 'Path'
     const contentKey = typeof fields.content === 'string' ? 'content' : 'Content'
-    return [filePath, '', writeContent, ...fieldLines(fields, [pathKey, contentKey])].join('\n')
+    return [...(filePath !== null ? [filePath, ''] : []), writeContent, ...fieldLines(fields, [pathKey, contentKey])].join('\n')
   }
   if (leaf === 'apply_patch' && Array.isArray(fields.changes)) {
     const changes = fields.changes.filter((change): change is Record<string, unknown> => Boolean(change) && typeof change === 'object' && !Array.isArray(change))

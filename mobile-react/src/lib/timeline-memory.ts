@@ -96,6 +96,7 @@ export function historicalTimelineEvents(events: Event[], contextEvents: readonl
     // Preserve them independently of the single lazy-trace anchor so a later
     // tool packet cannot remove the Review entry point on mobile.
     if (event.type === 'code_diff' && runId && completedRunIds.has(runId)) return true
+    if (event.trace_counts && runId && completedRunIds.has(runId)) return true
     if (traceAnchorIds.has(event.id)) return true
     if (
       event.type !== 'reasoning_summary'
@@ -191,12 +192,16 @@ export function liveTimelineEventsWereTrimmed(source: Event[], bounded: Event[])
 }
 
 export function boundHistoricalTimelineEvents(events: Event[]): Event[] {
-  return takeWithinBudget(
-    dropRewoundEvents(events),
+  const source = dropRewoundEvents(events)
+  const selected = takeWithinBudget(
+    source,
     'newest',
     HISTORY_WINDOW_EVENT_LIMIT,
     HISTORY_TIMELINE_CHARACTER_BUDGET,
   )
+  if (selected.length >= source.length) return selected
+  const dropped = source.slice(0, source.length - selected.length)
+  return rollupDroppedTraceCounts(dropped, selected)
 }
 
 /**

@@ -582,5 +582,18 @@ console.log('rewound row dropping passed')
   const { summarizeTraceCounts } = require('./trace-detail') as typeof import('./trace-detail')
   const totals = summarizeTraceCounts(nextBounded, nextBounded, { includeCommentary: false })
   assert.equal(totals.toolCount, 401, `expected exact 401 tools across repeated live evictions, got ${totals.toolCount}`)
+
+  // historicalTimelineEvents keeps trace_counts carriers even when a later reasoning_summary exists.
+  const carrier: Event = {
+    id: 'hist-carrier', session_id: 'chat', run_id: 'hist-run', seq: 10, type: 'tool_finished', ts: '2026-07-08T00:00:05Z',
+    trace_counts: { from_seq: 2, through_seq: 10, tool_count: 50, summary_count: 12 },
+  }
+  const historical = historicalTimelineEvents([
+    { id: 'hist-start', session_id: 'chat', run_id: 'hist-run', seq: 1, type: 'turn_started', ts: '2026-07-08T00:00:00Z', prompt: 'Go' },
+    carrier,
+    { id: 'hist-commentary', session_id: 'chat', run_id: 'hist-run', seq: 11, type: 'reasoning_summary', phase: 'commentary', text: 'Done', ts: '2026-07-08T00:00:06Z' },
+    { id: 'hist-done', session_id: 'chat', run_id: 'hist-run', seq: 12, type: 'turn_finished', ts: '2026-07-08T00:00:07Z' },
+  ])
+  assert(historical.some(item => item.id === 'hist-carrier' && item.trace_counts?.tool_count === 50), 'historicalTimelineEvents preserves trace_counts carriers')
 }
 console.log('timeline merge semantics passed')

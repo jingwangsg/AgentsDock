@@ -62,7 +62,7 @@ const SCRIPTS_PLACEHOLDER = '<!--CANVAS_SCRIPTS-->'
 /** "…/report.canvas.tsx" (path, URL or file: link) -> "report"; null when it is not a Canvas path. */
 export function canvasNameFromPath(value: string | null | undefined): string | null {
   if (!value) return null
-  const clean = value.replace(/^file:\/\//, '').split(/[?#]/)[0]
+  const clean = value.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^\/(?=[A-Za-z]:\/)/, '').split(/[?#]/)[0]
   if (!clean.endsWith(CANVAS_SUFFIX)) return null
   let name: string
   try { name = decodeURIComponent(clean.slice(clean.lastIndexOf('/') + 1, -CANVAS_SUFFIX.length)) } catch { return null }

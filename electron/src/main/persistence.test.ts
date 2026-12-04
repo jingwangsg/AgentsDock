@@ -1002,4 +1002,29 @@ describe('history rewind cache surgery', () => {
     value.removeEventRange('server-a', 'chat', 3, 5)
     expect(() => value.putEvents('server-a', 'chat', [event('chat', 5, 'later')])).not.toThrow()
   })
+
+  it('preserves existing trace_counts on putEvents conflict when replay lacks trace_counts', () => {
+    const value = cache()
+    value.putSession('server-a', session('chat'))
+    const carrier: Event = {
+      ...event('chat', 10, ''),
+      id: 'carrier-10',
+      type: 'tool_finished',
+      run_id: 'run-1',
+      trace_counts: { from_seq: 2, through_seq: 11, tool_count: 98, summary_count: 24, open_tool_ids: ['call-1'] }
+    }
+    value.putEvents('server-a', 'chat', [carrier])
+
+    // Duplicate replay without trace_counts must not erase the semantic baseline.
+    const { trace_counts: _omitted, ...replay } = carrier
+    value.putEvents('server-a', 'chat', [{ ...replay, output: 'updated output' }])
+    const kept = value.events('server-a', 'chat').find(item => item.id === 'carrier-10')
+    expect(kept?.trace_counts).toEqual(carrier.trace_counts)
+    expect(kept?.output).toBe('updated output')
+
+    // Explicit newer trace_counts replaces the older baseline.
+    const updatedCounts = { from_seq: 2, through_seq: 11, tool_count: 99, summary_count: 25 }
+    value.putEvents('server-a', 'chat', [{ ...replay, trace_counts: updatedCounts }])
+    expect(value.events('server-a', 'chat').find(item => item.id === 'carrier-10')?.trace_counts).toEqual(updatedCounts)
+  })
 })

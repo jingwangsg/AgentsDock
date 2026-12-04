@@ -909,8 +909,20 @@ export class LocalCache {
     if (gap && (reconciledAfter === undefined || reconciledAfter > gap.after)) throw gap.error
     const put = this.statement(`
       INSERT INTO events(server_id, session_id, seq, event_id, json) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(server_id, session_id, event_id) DO UPDATE SET seq = excluded.seq, json = excluded.json
-      WHERE events.seq <> excluded.seq OR events.json <> excluded.json
+      ON CONFLICT(server_id, session_id, event_id) DO UPDATE SET
+        seq = excluded.seq,
+        json = CASE
+          WHEN json_extract(excluded.json, '$.trace_counts') IS NULL
+            AND json_extract(events.json, '$.trace_counts') IS NOT NULL
+          THEN json_set(excluded.json, '$.trace_counts', json(json_extract(events.json, '$.trace_counts')))
+          ELSE excluded.json
+        END
+      WHERE events.seq <> excluded.seq OR events.json <> CASE
+        WHEN json_extract(excluded.json, '$.trace_counts') IS NULL
+          AND json_extract(events.json, '$.trace_counts') IS NOT NULL
+        THEN json_set(excluded.json, '$.trace_counts', json(json_extract(events.json, '$.trace_counts')))
+        ELSE excluded.json
+      END
     `)
     try {
       this.db.exec('BEGIN')

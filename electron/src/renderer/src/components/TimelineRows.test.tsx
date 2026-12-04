@@ -5158,6 +5158,52 @@ describe('timeline pin state', () => {
       'Reasoning trace. 248 tools · 77 thinking summaries. Show details.'
     )
   })
+
+  it('preserves authoritative tool call counts in RunActivitySupportGroup across sampled baselines and live deltas', () => {
+    const carrier: Event = {
+      id: 'sampled-805',
+      session_id: 'chat-1',
+      run_id: 'run-agy',
+      seq: 805,
+      type: 'tool_started',
+      ts: '2026-07-10T14:30:00Z',
+      backend: 'gemini',
+      tool_id: 'call-open',
+      tool: { id: 'call-open', name: 'run_command', input: { CommandLine: 'pytest -q' } },
+      trace_counts: {
+        from_seq: 238,
+        through_seq: 805,
+        tool_count: 247,
+        summary_count: 76,
+        reasoning_count: 0,
+        commentary_count: 0,
+        open_tool_ids: ['call-open']
+      }
+    }
+    const delta: Event[] = [
+      { id: 'live-807', session_id: 'chat-1', run_id: 'run-agy', seq: 807, type: 'tool_started', ts: '2026-07-10T14:30:02Z', backend: 'gemini', tool_id: 'call-new', tool: { id: 'call-new', name: 'edit_file', title: 'File server/agent_server.py', input: { Edits: [{ Target: 'a', Replacement: 'b' }] } } },
+      { id: 'live-808', session_id: 'chat-1', run_id: 'run-agy', seq: 808, type: 'tool_finished', ts: '2026-07-10T14:30:03Z', backend: 'gemini', tool_id: 'call-new', tool: { id: 'call-new', name: 'edit_file', title: 'File server/agent_server.py' } },
+      { id: 'live-810', session_id: 'chat-1', run_id: 'run-agy', seq: 810, type: 'tool_finished', ts: '2026-07-10T14:30:04Z', backend: 'gemini', tool_id: 'call-open', tool: { id: 'call-open', name: 'run_command' } }
+    ]
+    const progressItem: ProgressItem = {
+      kind: 'progress',
+      id: 'turn:run-agy:activity',
+      key: 'turn:run-agy:activity',
+      seq: 238,
+      backend: 'gemini',
+      startedAt: '2026-07-10T14:25:00Z',
+      active: true,
+      events: [carrier, ...delta],
+      sourceEvents: [carrier, ...delta],
+      runningTool: { id: 'live-811', session_id: 'chat-1', run_id: 'run-agy', seq: 811, type: 'tool_started', ts: '2026-07-10T14:30:05Z', backend: 'gemini', tool_id: 'call-running', tool: { id: 'call-running', name: 'run_command', input: { CommandLine: 'npm test', toolSummary: 'Run test suite' } } }
+    }
+
+    const { container } = render(
+      <TimelineRowView item={progressItem} sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()} />
+    )
+
+    expect(within(container).getByRole('button', { name: '248 tool calls' })).toBeInTheDocument()
+  })
 })
 
 function exchangeFixture(): CrossChatExchange {

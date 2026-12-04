@@ -680,7 +680,7 @@ export interface WorkspaceRemoveResult {
   removed: boolean
 }
 
-export interface ToolCall { id?: string; name: string; input?: JsonValue }
+export interface ToolCall { id?: string; name: string; title?: string; input?: JsonValue }
 export interface QueuePosition { queued_id: string; position: number }
 
 export type ChatReferenceAction = 'direct_message' | 'route' | 'request_reply' | 'instruction' | 'final_result'

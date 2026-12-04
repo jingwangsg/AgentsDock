@@ -43,7 +43,15 @@ assert(
   'Antigravity edit_file formats batch Edits',
 )
 assert(
+  readableToolInput('edit_file', { Edits: [{ Target: 'a', Replacement: 'b' }, { Target: 'c', Replacement: 'd' }] }) === '- a\n+ b\n\n- c\n+ d',
+  'Antigravity edit_file formats batch Edits even when Path is omitted',
+)
+assert(
   readableToolInput('write_file', { Path: '/repo/new.ts', Content: 'export const x = 1' }) === '/repo/new.ts\n\nexport const x = 1',
   'Antigravity write_file formats Path and Content',
+)
+assert(
+  readableToolInput('write_file', { Content: 'export const y = 2' }) === 'export const y = 2',
+  'Antigravity write_file formats Content even when Path is omitted',
 )
 console.log('tool input rendering passed')

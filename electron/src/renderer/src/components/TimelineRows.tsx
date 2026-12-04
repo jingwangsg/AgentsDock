@@ -194,7 +194,7 @@ function claudeHeldStateShown(health: Health | null): boolean {
 function toolCallLabel(call: Event): string {
   const line = readableToolInput(call.tool?.name, call.tool?.input).split('\n')[0].trim()
   // load-bearing: the activity header does not ellipsize.
-  return boundedTracePreview(line || call.tool?.name || '', RUNNING_TOOL_LABEL_CHARS)
+  return boundedTracePreview(line || call.tool?.title?.trim() || call.tool?.name || '', RUNNING_TOOL_LABEL_CHARS)
 }
 
 function inlineTimelineChatReferences(event: Event): ChatReference[] {
@@ -657,6 +657,41 @@ function TraceDisclosure({
     )) : [],
     [activityLive, activityParts, expandedReasoning, latestReasoning, nativeCodex, reasoningHistoryOpen, runActivityMode]
   )
+  const supportExtraTools = useMemo(() => {
+    const extras = new Map<string, number>()
+    if (!runActivityMode) return extras
+    const supportSegments = runActivitySegments.filter((segment): segment is RunSupportSegment => segment.kind === 'support')
+    if (!supportSegments.length) return extras
+    const allSourceEvents = loadedEvents
+      ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents)
+      : (runActivity?.sourceEvents ?? events)
+    const baselines = selectDisjointTraceCounts(allSourceEvents)
+    if (!baselines.length) return extras
+    for (const baseline of baselines) {
+      const openIds = new Set((baseline.open_tool_ids ?? []).map(id => id.trim()).filter(Boolean))
+      let visibleCovered = 0
+      let target: RunSupportSegment | null = null
+      for (const segment of supportSegments) {
+        let coveredInSegment = 0
+        for (const part of segment.parts) {
+          if (part.kind !== 'activity' || part.entry.kind !== 'tool') continue
+          const { started, finished } = part.entry
+          const id = traceToolIdentity(started ?? finished!)
+          const inInterval = (started != null && started.seq >= baseline.from_seq && started.seq <= baseline.through_seq)
+            || (finished != null && finished.seq >= baseline.from_seq && finished.seq <= baseline.through_seq)
+            || (id !== '' && openIds.has(id))
+          if (inInterval) coveredInSegment += 1
+        }
+        visibleCovered += coveredInSegment
+        if (coveredInSegment > 0) target = segment
+      }
+      const missing = Math.max(0, baseline.tool_count - visibleCovered)
+      if (!missing) continue
+      target ??= [...supportSegments].reverse().find(segment => segment.seq <= baseline.through_seq) ?? supportSegments[0]
+      extras.set(target.key, (extras.get(target.key) ?? 0) + missing)
+    }
+    return extras
+  }, [events, loadedEvents, runActivity?.sourceEvents, runActivityMode, runActivitySegments])
   const keepTerminalCommentaryVisible = Boolean(
     runActivity
     && !activityLive
@@ -854,7 +889,7 @@ function TraceDisclosure({
                     ? nativeCodex
                       ? (expandedReasoning || reasoningHistoryOpen) && <CodexReasoningEvent key={segment.key} entry={{ ...segment.entry, events: segment.entry.events.filter(event => expandedReasoning || !activityLive || (event !== latestReasoning && event.phase !== 'reasoning')) }} sessionId={sessionId} expanded activeKey={expandedReasoning ? activeReasoningKey : null} labeled />
                       : <TraceReasoningEvent key={segment.key} entry={segment.entry} sessionId={sessionId} expanded={thinkingDisclosure ? expandedReasoning : true} />
-                    : <RunActivitySupportGroup key={segment.key} parts={segment.parts} sessionId={sessionId} profileScope={profileScope} nativeCodex={nativeCodex} activeToolKey={activeToolKey} runLive={activityLive} />
+                    : <RunActivitySupportGroup key={segment.key} parts={segment.parts} extraToolCount={supportExtraTools.get(segment.key) ?? 0} sessionId={sessionId} profileScope={profileScope} nativeCodex={nativeCodex} activeToolKey={activeToolKey} runLive={activityLive} />
                   : null)
             : activityParts.map(part => <TracePartView key={tracePartKey(part)} part={part} sessionId={sessionId} profileScope={profileScope} nativeCodex={nativeCodex} showPlaintext />)}
           {open && runActivity && nativeCodex && activityLive && latestReasoning && !expandedReasoning && <CodexReasoningEvent entry={{ kind: 'reasoning', key: reasoningItemKey(latestReasoning), seq: progressEventSequence(latestReasoning), events: [latestReasoning] }} sessionId={sessionId} activeKey={activeReasoningKey} />}
@@ -1204,8 +1239,8 @@ function TracePartView({ part, sessionId, profileScope, nativeCodex = false, sho
   return <ToolEvent entry={part.entry} nativeCodex={nativeCodex} />
 }
 
-function runActivitySupportSummary(parts: TracePart[]): string {
-  let toolCount = 0
+function runActivitySupportSummary(parts: TracePart[], extraToolCount = 0): string {
+  let toolCount = extraToolCount
   let thinkingCount = 0
   let statusCount = 0
   for (const part of parts) {
@@ -1224,7 +1259,7 @@ function runActivitySupportSummary(parts: TracePart[]): string {
   ].filter(Boolean).join(' · ') || t('timeline.activity.supportingActivity')
 }
 
-function RunActivitySupportGroup({ parts, sessionId, profileScope, nativeCodex = false, activeToolKey = null, runLive = false }: { parts: TracePart[]; sessionId: string; profileScope: WorkspaceProfileScope | null; nativeCodex?: boolean; activeToolKey?: string | null; runLive?: boolean }) {
+function RunActivitySupportGroup({ parts, extraToolCount = 0, sessionId, profileScope, nativeCodex = false, activeToolKey = null, runLive = false }: { parts: TracePart[]; extraToolCount?: number; sessionId: string; profileScope: WorkspaceProfileScope | null; nativeCodex?: boolean; activeToolKey?: string | null; runLive?: boolean }) {
   useLocale()
   const [open, setOpen] = useState(false)
   const detailsId = useId()
@@ -1233,14 +1268,14 @@ function RunActivitySupportGroup({ parts, sessionId, profileScope, nativeCodex =
   const activeTool = activePart?.kind === 'activity' && activePart.entry.kind === 'tool' ? activePart.entry : null
   const toolsOnly = nativeCodex && parts.every(part => part.kind === 'activity' && part.entry.kind === 'tool')
   if (!parts.length) return null
-  if (toolsOnly && parts.length === 1 && parts[0].kind === 'activity' && parts[0].entry.kind === 'tool') {
+  if (toolsOnly && extraToolCount === 0 && parts.length === 1 && parts[0].kind === 'activity' && parts[0].entry.kind === 'tool') {
     return <ToolEvent entry={parts[0].entry} nativeCodex active={Boolean(activeTool)} runLive={runLive} />
   }
   const completedTools = toolsOnly && parts.every(part => part.kind === 'activity' && part.entry.kind === 'tool' && part.entry.finished)
   // One chronological group owns the current status and its command history;
   // the running tool must not create a second row beside the finished calls.
   const summary = activeTool ? `${t('timeline.ui.running')} ${toolHeadline(activeTool.started ?? activeTool.finished!)}`
-    : completedTools ? t('timeline.activity.ranCommands') : runActivitySupportSummary(parts)
+    : completedTools ? t('timeline.activity.ranCommands') : runActivitySupportSummary(parts, extraToolCount)
   return <li className={`run-activity-support${open ? ' open' : ''}`}>
     <button
       type="button"
@@ -3039,7 +3074,12 @@ async function toggleSystemPin(event: Event, sessionId: string, profileScope: Wo
 function toolHeadline(event?: Event): string {
   if (!event) return ''
   const input = event.tool?.input
-  const command = input && typeof input === 'object' && !Array.isArray(input)
-    ? String(input.command ?? input.cmd ?? '') : ''
-  return command || event.tool?.name || ''
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const fields = input as Record<string, unknown>
+    for (const key of ['command', 'cmd', 'CommandLine', 'toolSummary', 'file_path', 'Path'] as const) {
+      const candidate = fields[key]
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+    }
+  }
+  return event.tool?.title?.trim() || event.tool?.name || ''
 }

@@ -828,4 +828,15 @@ v_{\text{OBJ}}$$`
     })
     expect(writeClipboard).toHaveBeenCalledWith(text)
   })
+
+  it('opens case-insensitive FILE:// links and strips line-range fragments on non-code files', async () => {
+    activateProfile(DEFAULT_SERVER_URL)
+    openLinked.mockRejectedValue(new Error("Error invoking remote method 'files:open-linked': Error: Linked file failed: 404"))
+    render(<MarkdownContent
+      text="[trace log](FILE:///tmp/run%20output.log#L10-L20)"
+      sessionId="chat-7"
+    />)
+    fireEvent.click(screen.getByRole('link', { name: 'trace log' }))
+    await waitFor(() => expect(openLocalPath).toHaveBeenCalledWith('chat-7', '/tmp/run output.log'))
+  })
 })

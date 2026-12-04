@@ -163,7 +163,7 @@ export function toolTraceHeadline(event?: Pick<Event, 'tool'>): string {
       if (typeof candidate === 'string' && candidate.trim()) return boundedHeadline(candidate.trim())
     }
   }
-  return boundedHeadline(event.tool?.name || '')
+  return boundedHeadline(event.tool?.title?.trim() || event.tool?.name || '')
 }
 
 export interface MobileTraceCountsSummary {

@@ -64,9 +64,10 @@ const CANVAS_TOC_KEY = 'agentsdock:canvas-toc'
 /** "…/report.canvas.tsx" (path, URL or file: link) -> "report"; null when it is not a Canvas path. */
 export function canvasNameFromPath(value: string | null | undefined): string | null {
   if (!value) return null
-  const clean = value.replace(/^file:\/\//, '').split(/[?#]/)[0]
+  const clean = value.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^\/(?=[A-Za-z]:\/)/, '').split(/[?#]/)[0]
   if (!clean.endsWith(CANVAS_SUFFIX)) return null
-  const name = decodeURIComponent(clean.slice(clean.lastIndexOf('/') + 1, -CANVAS_SUFFIX.length))
+  let name: string
+  try { name = decodeURIComponent(clean.slice(clean.lastIndexOf('/') + 1, -CANVAS_SUFFIX.length)) } catch { return null }
   return CANVAS_NAME_PATTERN.test(name) ? name : null
 }
 
