@@ -73872,6 +73872,7 @@ async def _run_cursor_process_impl(
         build_cursor_cmd,
         canonical_cursor_session_id,
         cursor_approval_request_text,
+        cursor_plugin_git_environment,
         cursor_shell_environment,
         normalize_cursor_stream_event,
     )
@@ -74079,7 +74080,9 @@ async def _run_cursor_process_impl(
         try:
             if HUB_PROVIDER_INSTALL:
                 env = await asyncio.to_thread(cursor_hub_env, env)
-            env.update(await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR))
+            shell_env = await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR)
+            env.update(shell_env)
+            env.update(cursor_plugin_git_environment(env, restore_in_shell=bool(shell_env)))
             proc = await asyncio.create_subprocess_exec(
                 *guard_cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -93260,10 +93263,13 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                         CURSOR_TOOL_SUCCESS_OUTCOMES,
                         CursorEventParseError,
                         cursor_permission_flags,
+                        cursor_plugin_git_environment,
                         cursor_shell_environment,
                         normalize_cursor_stream_event,
                     )
-                    env.update(await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR))
+                    shell_env = await asyncio.to_thread(cursor_shell_environment, env, STATE_DIR)
+                    env.update(shell_env)
+                    env.update(cursor_plugin_git_environment(env, restore_in_shell=bool(shell_env)))
                     cmd = [await asyncio.to_thread(resolve_cursor_executable), "-p", "--output-format", "stream-json", "--resume", copy_id,
                            # An edit request gets the flags of the chat's turns; a question is read-only.
                            *(cursor_permission_flags(effective_cursor_permission_mode(session)) if edit else ["--trust", "--mode", "ask"]),

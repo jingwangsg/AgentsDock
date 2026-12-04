@@ -16,6 +16,7 @@ import unicodedata
 
 from codex_app_server import CodexAppServerClient
 from codex_side_question import isolated_config
+from cursor_agent_client import cursor_plugin_git_environment
 from isolated_process import isolated_environment, run_isolated_command
 
 
@@ -273,6 +274,7 @@ def cursor_profile(root: Path, original_env: dict) -> tuple[Path, dict]:
     project.mkdir()
     (project / 'hooks.json').write_text(json.dumps(hooks))
     (workspace / '.cursorignore').write_text('*\n')
+    env.update(cursor_plugin_git_environment(env))
     return workspace, env
 
 

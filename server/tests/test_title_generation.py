@@ -93,6 +93,9 @@ class FormattingTests(unittest.TestCase):
             for key in ('AGENTSDOCK_TOKEN', 'OPENAI_API_KEY', 'NODE_OPTIONS'):
                 self.assertNotIn(key, env)
             self.assertEqual(env['CURSOR_API_KEY'], 'cursor-key')
+            self.assertIn('ConnectTimeout=8', env['GIT_SSH_COMMAND'])
+            self.assertIn("'http.lowSpeedTime=20'", env['GIT_CONFIG_PARAMETERS'])
+            self.assertFalse(any(k.startswith('__AGENTSDOCK_CURSOR_') for k in env))
             config = Path(env['CURSOR_CONFIG_DIR'])
             self.assertEqual(json.loads((config / 'mcp.json').read_text()), {'mcpServers': {}})
             hooks = json.loads((config / 'hooks.json').read_text())['hooks']

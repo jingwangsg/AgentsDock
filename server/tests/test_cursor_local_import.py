@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import agent_server as server
 import cursor_history
-from cursor_agent_client import build_cursor_cmd
+from cursor_agent_client import CURSOR_PLUGIN_GIT_SSH_COMMAND, build_cursor_cmd
 from tests.test_cursor_agent_client import FAKE_CLI_COMMAND_ENVIRONMENT, IMAGE_START_UP_FILES
 
 
@@ -1026,6 +1026,34 @@ class CursorImportTests(CursorFixture, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(seen["HOME"], str(self.root))
                     self.assertIn(f"{self.root}/.local/bin", seen["PATH"].split(":"))
                     self.assertEqual(seen["SHELL"], shutil.which("bash"))
+
+    async def test_a_copys_plugin_git_env_is_bounded_without_leaking_to_tool_shells(self):
+        if "zsh" in str(self.root) or "bash" in str(self.root):
+            self.skipTest("the temporary directory's random name spells a shell, where no stand-in is used")
+        script = self.root / "agent_git_env"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess\n"
+            "shell = os.environ['SHELL']\n"
+            "out = subprocess.run([shell, '-O', 'extglob', '-ilc',\n"
+            "    'printf \"%s|%s|%s\" \"${GIT_SSH_COMMAND-__UNSET__}\" \"${GIT_CONFIG_PARAMETERS-__UNSET__}\" \"$(env | grep ^__AGENTSDOCK_CURSOR_ || true)\"'],\n"
+            "    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout\n"
+            "payload = {'cli_ssh': os.environ.get('GIT_SSH_COMMAND'), 'cli_cfg': os.environ.get('GIT_CONFIG_PARAMETERS'), 'shell': out}\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': json.dumps(payload)}))\n"
+        )
+        script.chmod(0o700)
+        self.store.sessions["chat"] = {"id": "chat", "backend": "cursor", "cwd": str(self.cwd), "cursor_session_id": "native-cursor", "model": "auto"}
+        with patch.object(server, "resolve_cursor_executable", return_value=str(script)), \
+                patch.dict(os.environ, {"HOME": str(self.root), "SHELL": shutil.which("bash")}, clear=False):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            os.environ.pop("GIT_CONFIG_PARAMETERS", None)
+            for edit in (False, True):
+                with self.subTest(edit=edit):
+                    seen = json.loads((await server.CopiedSessionSideChat("chat").ask("Question: why?", history=[], edit=edit))["answer"])
+                    self.assertEqual(seen["cli_ssh"], CURSOR_PLUGIN_GIT_SSH_COMMAND)
+                    self.assertIn("http.lowSpeedLimit=1000", seen["cli_cfg"])
+                    self.assertIn("http.lowSpeedTime=20", seen["cli_cfg"])
+                    self.assertEqual(seen["shell"], "__UNSET__|__UNSET__|")
 
     async def test_legacy_and_opt_in_picker(self):
         self.assertEqual((await server.get_local_sessions(limit=100))["sessions"], [])

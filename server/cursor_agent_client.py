@@ -667,8 +667,84 @@ $argument" ;;
   esac
   set -- "$@" "$argument"
 done
+case ${__AGENTSDOCK_CURSOR_GIT_SSH_ACTION-} in
+unset) unset GIT_SSH_COMMAND ;;
+restore) GIT_SSH_COMMAND=${__AGENTSDOCK_CURSOR_ORIG_GIT_SSH_COMMAND-}; export GIT_SSH_COMMAND ;;
+esac
+case ${__AGENTSDOCK_CURSOR_GIT_CONFIG_ACTION-} in
+unset) unset GIT_CONFIG_PARAMETERS ;;
+restore) GIT_CONFIG_PARAMETERS=${__AGENTSDOCK_CURSOR_ORIG_GIT_CONFIG_PARAMETERS-}; export GIT_CONFIG_PARAMETERS ;;
+esac
+unset __AGENTSDOCK_CURSOR_GIT_SSH_ACTION __AGENTSDOCK_CURSOR_ORIG_GIT_SSH_COMMAND __AGENTSDOCK_CURSOR_GIT_CONFIG_ACTION __AGENTSDOCK_CURSOR_ORIG_GIT_CONFIG_PARAMETERS
 exec "$real" "$@"
 """
+
+
+CURSOR_PLUGIN_GIT_SSH_COMMAND = "ssh -o ConnectTimeout=8 -o ConnectionAttempts=1"
+CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_LIMIT = 1000
+CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_TIME_SECONDS = 20
+_CURSOR_GIT_LOW_SPEED_LIMIT_RE = re.compile(
+    r"(?:^|[\s'\"])http\.lowspeedlimit\s*=",
+    re.IGNORECASE,
+)
+_CURSOR_GIT_LOW_SPEED_TIME_RE = re.compile(
+    r"(?:^|[\s'\"])http\.lowspeedtime\s*=",
+    re.IGNORECASE,
+)
+
+
+def cursor_plugin_git_environment(
+    env: dict[str, str],
+    *,
+    restore_in_shell: bool = False,
+) -> dict[str, str]:
+    """Return environment entries that bound git network stalls during Cursor CLI startup plugin sync.
+
+    # load-bearing: Cursor CLI (observed on 2026.12.02-8b70b6c) syncs enabled marketplace
+    # plugins before emitting its first stream-json init line, with marketplace plugins
+    # unconditionally enabled and no wait budget on plugin skill loading. Its git helper
+    # tries SSH first (appending ``-oBatchMode=yes`` to ``GIT_SSH_COMMAND`` without a
+    # ``ConnectTimeout``) and merges ``GIT_CONFIG_PARAMETERS`` without ``http.lowSpeed*``
+    # (using a 30-minute remote timeout on fetches). When its 30 s ``ls-remote`` timeout
+    # kills a hung SSH process, it treats the killed error as budget-exhausted and skips
+    # the HTTPS fallback. Bounding SSH connect to 8 s forces a clean non-killed exit well
+    # under 30 s so HTTPS fallback runs; bounding HTTP low-speed stalls to 20 s lets Cursor
+    # fall back from its Origin mirror to GitHub, cached plugin revisions, or skipping the
+    # failed plugin instead of hitting AgentsDock's startup timeout.
+    #
+    # When ``restore_in_shell`` is True, ``CURSOR_SHELL_STAND_IN`` restores the caller's
+    # original ``GIT_SSH_COMMAND`` and ``GIT_CONFIG_PARAMETERS`` before running tool shells
+    # or hooks so user git commands are unaffected.
+    """
+    updates: dict[str, str] = {}
+    if not (env.get("GIT_SSH_COMMAND") or "").strip():
+        updates["GIT_SSH_COMMAND"] = CURSOR_PLUGIN_GIT_SSH_COMMAND
+        if restore_in_shell:
+            if "GIT_SSH_COMMAND" in env:
+                updates["__AGENTSDOCK_CURSOR_GIT_SSH_ACTION"] = "restore"
+                updates["__AGENTSDOCK_CURSOR_ORIG_GIT_SSH_COMMAND"] = env["GIT_SSH_COMMAND"]
+            else:
+                updates["__AGENTSDOCK_CURSOR_GIT_SSH_ACTION"] = "unset"
+
+    existing_params = (env.get("GIT_CONFIG_PARAMETERS") or "").strip()
+    added_params: list[str] = []
+    if not _CURSOR_GIT_LOW_SPEED_LIMIT_RE.search(existing_params):
+        added_params.append(f"'http.lowSpeedLimit={CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_LIMIT}'")
+    if not _CURSOR_GIT_LOW_SPEED_TIME_RE.search(existing_params):
+        added_params.append(f"'http.lowSpeedTime={CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_TIME_SECONDS}'")
+    if added_params:
+        updates["GIT_CONFIG_PARAMETERS"] = (
+            f"{existing_params} {' '.join(added_params)}"
+            if existing_params
+            else " ".join(added_params)
+        )
+        if restore_in_shell:
+            if "GIT_CONFIG_PARAMETERS" in env:
+                updates["__AGENTSDOCK_CURSOR_GIT_CONFIG_ACTION"] = "restore"
+                updates["__AGENTSDOCK_CURSOR_ORIG_GIT_CONFIG_PARAMETERS"] = env["GIT_CONFIG_PARAMETERS"]
+            else:
+                updates["__AGENTSDOCK_CURSOR_GIT_CONFIG_ACTION"] = "unset"
+    return updates
 
 
 def cursor_shell_environment(env: dict[str, str], state_dir: Path) -> dict[str, str]:

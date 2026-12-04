@@ -11,19 +11,23 @@ import errno
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from cursor_agent_client import (
     CURSOR_PERMISSION_MODES,
+    CURSOR_PLUGIN_GIT_SSH_COMMAND,
     CursorEventParseError,
     build_cursor_cmd,
     cursor_account_is_free_tier,
     cursor_permission_flags,
+    cursor_plugin_git_environment,
     cursor_shell_environment,
     normalize_cursor_stream_event,
     parse_cursor_account_tier,
@@ -1021,6 +1025,117 @@ class CursorShellEnvironmentTests(unittest.TestCase):
             stand_in.chmod(0o600)
             self.assertEqual(cursor_shell_environment(env, self.root), {"SHELL": str(stand_in)})
             self.assertEqual(stand_in.stat().st_mode & 0o777, 0o700)
+
+    def test_plugin_git_environment_bounds_cli_and_restores_tool_shells(self) -> None:
+        # 1. Pure env helper behavior: defaults, preservation, and no-restore mode.
+        bare = cursor_plugin_git_environment({}, restore_in_shell=False)
+        self.assertEqual(bare["GIT_SSH_COMMAND"], CURSOR_PLUGIN_GIT_SSH_COMMAND)
+        self.assertIn("'http.lowSpeedLimit=1000'", bare["GIT_CONFIG_PARAMETERS"])
+        self.assertIn("'http.lowSpeedTime=20'", bare["GIT_CONFIG_PARAMETERS"])
+        self.assertFalse(any(k.startswith("__AGENTSDOCK_CURSOR_") for k in bare))
+
+        custom_env = {
+            "GIT_SSH_COMMAND": "ssh -i /custom/id",
+            "GIT_CONFIG_PARAMETERS": "'core.autocrlf=false' 'http.lowSpeedTime=45'",
+        }
+        preserved = cursor_plugin_git_environment(custom_env, restore_in_shell=True)
+        self.assertNotIn("GIT_SSH_COMMAND", preserved)
+        self.assertNotIn("__AGENTSDOCK_CURSOR_GIT_SSH_ACTION", preserved)
+        self.assertEqual(
+            preserved["GIT_CONFIG_PARAMETERS"],
+            "'core.autocrlf=false' 'http.lowSpeedTime=45' 'http.lowSpeedLimit=1000'",
+        )
+        self.assertEqual(preserved["__AGENTSDOCK_CURSOR_GIT_CONFIG_ACTION"], "restore")
+        self.assertEqual(
+            preserved["__AGENTSDOCK_CURSOR_ORIG_GIT_CONFIG_PARAMETERS"],
+            custom_env["GIT_CONFIG_PARAMETERS"],
+        )
+
+        already_bounded = {
+            "GIT_SSH_COMMAND": "ssh -o ConnectTimeout=3",
+            "GIT_CONFIG_PARAMETERS": "'http.lowspeedlimit=500' 'HTTP.LOWSPEEDTIME=10'",
+        }
+        self.assertEqual(cursor_plugin_git_environment(already_bounded, restore_in_shell=True), {})
+
+        # 2. Shell stand-in restores original GIT_SSH_COMMAND and GIT_CONFIG_PARAMETERS across zsh and bash
+        #    and strips internal restore markers before running startup files or tool commands.
+        probe_cmd = (
+            'python3 -c \'import json, os; print(json.dumps({'
+            '"GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND"), '
+            '"GIT_CONFIG_PARAMETERS": os.environ.get("GIT_CONFIG_PARAMETERS"), '
+            '"leaked": sorted(k for k in os.environ if k.startswith("__AGENTSDOCK_CURSOR_"))'
+            '}))\' '
+        )
+        for shell in self.shells:
+            for case, extra_env, startup_text, expected_ssh, expected_cfg in (
+                ("unset originals", {}, "", None, None),
+                ("preset originals", {"GIT_CONFIG_PARAMETERS": "'core.quotePath=false'"}, "", None, "'core.quotePath=false'"),
+                ("startup file sets GIT_SSH_COMMAND", {}, "export GIT_SSH_COMMAND='ssh -i ~/.ssh/user_key'\n", "ssh -i ~/.ssh/user_key", None),
+            ):
+                with self.subTest(shell=shell, case=case):
+                    self.start_up(startup_text)
+                    base_env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "SHELL": shell, **extra_env}
+                    shell_change = cursor_shell_environment(base_env, self.root)
+                    cli_env = {**base_env, **shell_change}
+                    cli_env.update(cursor_plugin_git_environment(cli_env, restore_in_shell=bool(shell_change)))
+                    # Direct child of CLI (e.g. plugin git fetch) sees bounded git env.
+                    self.assertEqual(cli_env["GIT_SSH_COMMAND"], CURSOR_PLUGIN_GIT_SSH_COMMAND)
+                    self.assertIn("'http.lowSpeedTime=20'", cli_env["GIT_CONFIG_PARAMETERS"])
+                    # Login shell (-ilc) and non-login shell (-c) see restored user env and zero markers.
+                    for flag in ("-ilc", "-c"):
+                        result = subprocess.run(
+                            [cli_env["SHELL"], flag, probe_cmd],
+                            env=cli_env,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
+                        observed = json.loads(result.stdout.strip().splitlines()[-1])
+                        expected_for_flag = expected_ssh if flag == "-ilc" else None
+                        self.assertEqual(observed["GIT_SSH_COMMAND"], expected_for_flag)
+                        self.assertEqual(observed["GIT_CONFIG_PARAMETERS"], expected_cfg)
+                        self.assertEqual(observed["leaked"], [])
+
+    def test_plugin_git_parameters_abort_stalled_http_ls_remote(self) -> None:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("git is not installed")
+        # Real local TCP server that accepts connections and never sends a byte.
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        server.listen(4)
+        accepted: list[socket.socket] = []
+
+        def accept_loop() -> None:
+            while True:
+                try:
+                    conn, _ = server.accept()
+                    accepted.append(conn)
+                except OSError:
+                    break
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        try:
+            with patch("cursor_agent_client.CURSOR_PLUGIN_GIT_HTTP_LOW_SPEED_TIME_SECONDS", 2):
+                git_env = cursor_plugin_git_environment({}, restore_in_shell=False)
+            # Match Cursor CLI's git-subprocess-env.js, which appends extraGitConfig to GIT_CONFIG_PARAMETERS.
+            merged_params = f"{git_env['GIT_CONFIG_PARAMETERS']} 'safe.directory=/tmp'"
+            result = subprocess.run(
+                [git_bin, "-c", "credential.interactive=false", "ls-remote", f"http://127.0.0.1:{port}/repo.git", "HEAD"],
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_PARAMETERS": merged_params},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("too slow", result.stderr.lower())
+        finally:
+            for conn in accepted:
+                conn.close()
+            server.close()
 
 
 class CursorGoalToolCallAndVersionTests(unittest.TestCase):

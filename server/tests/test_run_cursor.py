@@ -1249,6 +1249,40 @@ sys.exit(7)
                         self.assertIn(f"{home}/.local/bin", start["PATH"].split(":"))
                         self.assertEqual(start["SHELL"], shutil.which("bash"))
 
+    async def test_cursor_turn_bounds_plugin_git_env_without_leaking_to_tool_shells(self) -> None:
+        if "zsh" in self.tempdir.name or "bash" in self.tempdir.name:
+            self.skipTest("the temporary directory's random name spells a shell, where no stand-in is used")
+        from cursor_agent_client import CURSOR_PLUGIN_GIT_SSH_COMMAND
+
+        home = Path(self.tempdir.name) / "home"
+        home.mkdir()
+        seen = Path(self.tempdir.name) / "git_env_seen.json"
+        probe_script = _event_script([_init_event(), _result_event()]).replace(
+            "\n",
+            "\n"
+            "import json, os, subprocess\n"
+            "shell_probe = subprocess.run(\n"
+            "    [os.environ['SHELL'], '-ilc', 'python3 -c \"import json, os; print(json.dumps({\\'GIT_SSH_COMMAND\\': os.environ.get(\\'GIT_SSH_COMMAND\\'), \\'GIT_CONFIG_PARAMETERS\\': os.environ.get(\\'GIT_CONFIG_PARAMETERS\\'), \\'leaked\\': sorted(k for k in os.environ if k.startswith(\\'__AGENTSDOCK_CURSOR_\\'))}))\"'],\n"
+            "    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,\n"
+            ").stdout.strip().splitlines()[-1]\n"
+            f"with open({str(seen)!r}, 'w') as out:\n"
+            "    json.dump({'cli': {'GIT_SSH_COMMAND': os.environ.get('GIT_SSH_COMMAND'), 'GIT_CONFIG_PARAMETERS': os.environ.get('GIT_CONFIG_PARAMETERS')}, 'shell': json.loads(shell_probe)}, out)\n",
+            1,
+        )
+        base_env = {"HOME": str(home), "SHELL": shutil.which("bash"), "GIT_CONFIG_PARAMETERS": "'core.quotePath=false'"}
+        with patch.dict(os.environ, base_env):
+            os.environ.pop("GIT_SSH_COMMAND", None)
+            events = await self._run_script(probe_script, run_id="run-plugin-git-env")
+        self.assertEqual([e["is_error"] for e in events if e["type"] == "turn_finished"], [False])
+        recorded = json.loads(seen.read_text())
+        self.assertEqual(recorded["cli"]["GIT_SSH_COMMAND"], CURSOR_PLUGIN_GIT_SSH_COMMAND)
+        self.assertIn("'core.quotePath=false'", recorded["cli"]["GIT_CONFIG_PARAMETERS"])
+        self.assertIn("'http.lowSpeedLimit=1000'", recorded["cli"]["GIT_CONFIG_PARAMETERS"])
+        self.assertIn("'http.lowSpeedTime=20'", recorded["cli"]["GIT_CONFIG_PARAMETERS"])
+        self.assertIsNone(recorded["shell"]["GIT_SSH_COMMAND"])
+        self.assertEqual(recorded["shell"]["GIT_CONFIG_PARAMETERS"], "'core.quotePath=false'")
+        self.assertEqual(recorded["shell"]["leaked"], [])
+
     async def test_a_retry_gives_the_cli_the_prompt_again_unless_the_conversation_holds_it(self) -> None:
         bound = {"cursor_session_id": "cursor-sess-test", "session_id": "cursor-sess-test"}
         done = {"events": [_result_event("Done.")]}

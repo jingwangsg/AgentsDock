@@ -161,6 +161,22 @@ names a shell that is no executable file here or is the stand-in itself, when
 the state directory's path contains the other shell's name, or when the file
 cannot be written or executed.
 
+Every Cursor execution launch (main turns, side questions, Canvas edit requests,
+and title generation) also applies
+`cursor_agent_client.cursor_plugin_git_environment`: if the caller did not set
+`GIT_SSH_COMMAND`, it passes `ssh -o ConnectTimeout=8 -o ConnectionAttempts=1`,
+and it appends `'http.lowSpeedLimit=1000' 'http.lowSpeedTime=20'` to
+`GIT_CONFIG_PARAMETERS` unless those keys are already present. Cursor CLI syncs
+marketplace plugins before emitting `system/init`, tries SSH first without a
+connect timeout (and skips HTTPS fallback if its 30 s `ls-remote` timeout kills
+a hung SSH process), and runs remote git fetches with a 30-minute timeout. These
+bounds let stalled SSH or HTTP plugin fetches fail cleanly so the CLI falls back
+to HTTPS, mirror/GitHub, cached plugin revisions, or skipping the failed plugin
+within AgentsDock's startup budget. When the shell stand-in is active, it
+restores the caller's original `GIT_SSH_COMMAND` and `GIT_CONFIG_PARAMETERS` and
+unsets its internal marker variables before invoking the real shell, so user
+tool commands and hooks are unaffected.
+
 The provider session identifier is bounded/validated before persistence or
 resume. A chat is bound to it when a turn succeeds. A first turn that ends in
 another way (an error, a timeout, a CLI crash, Stop) binds the chat as well,
