@@ -5,10 +5,11 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -250,6 +251,8 @@ class FakeEnd(xs.End):
         self.calls.append(f"put {index} {path.read_text()}")
 
     async def receipt(self, item: dict) -> None:
+        if self.down:
+            raise ConnectionError("tunnel down")
         self.receipts.append(item)
 
     async def set_title(self, item: dict, source_identity: str) -> None:
@@ -1143,6 +1146,411 @@ class PairLifecycleAndReconcileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback["pair_" + "2" * 32]["session_state"], "archived")
         self.assertEqual(fallback["pair_" + "3" * 32]["session_state"], "missing")
         self.assertIsNone(fallback[PAIR]["has_route"])
+
+
+class ReconnectAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_valid_pair_mail_and_receipt_survive_outage_beyond_delivery_ttl_without_overflow(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.put_pair(db, {
+            "pair_id": PAIR,
+            "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+        hub = FakeEnd("srv-hub")
+        remote = FakeEnd("srv-remote", down=True)
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub, remotes=SimpleNamespace(servers={}, probe_health=lambda s: None), ledger=call_ledger)
+        relay.remote_ends = {"r1": remote}
+
+        old_created = (datetime.now(timezone.utc) - timedelta(hours=36)).isoformat().replace("+00:00", "Z")
+        mail_item = {**mail(), "created_at": old_created, "attempts": 1500}
+        receipt_id = "handoff_" + "d" * 32
+        receipt_item = {
+            **mail(id=receipt_id, kind="read", idempotency_key="read-key-1", message_id=MESSAGE, body=""),
+            "created_at": old_created, "attempts": 1500,
+        }
+        title_id = "handoff_" + "e" * 32
+        title_item = {
+            **mail(id=title_id, kind="title", idempotency_key="title-key-1", message_id=title_id, body="Renamed"),
+            "created_at": old_created, "attempts": 10,
+        }
+
+        await relay._route(hub, mail_item, set())
+        await relay._route(hub, receipt_item, set())
+        await relay._route(hub, title_item, set())
+
+        # Valid-pair mail and read receipts stay pending with capped backoff (no OverflowError, no 24h failure);
+        # stale titles still expire after 24h.
+        self.assertEqual(hub.results[0][0:2], (MESSAGE, "pending"))
+        self.assertEqual(hub.results[0][3], 600.0)
+        self.assertEqual(hub.results[1][0:2], (receipt_id, "pending"))
+        self.assertEqual(hub.results[1][3], 600.0)
+        self.assertEqual(hub.results[2], (title_id, "failed", "No hub delivered this title within 24 hours.", 0.0))
+
+        # Once the same remote reconnects after >24h, both mail and read receipt deliver cleanly.
+        remote.down = False
+        hub.results.clear()
+        await relay._route(hub, mail_item, set())
+        await relay._route(hub, receipt_item, set())
+        self.assertEqual(hub.results, [(MESSAGE, "delivered", "", 0.0), (receipt_id, "delivered", "", 0.0)])
+        self.assertEqual([mid for mid, _, _ in remote.delivered], [MESSAGE])
+        self.assertEqual([item["message_id"] for item in remote.receipts], [MESSAGE])
+
+    def test_storage_wake_unconfirmed_delivered_and_inspect_inbox(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        m1 = "handoff_" + "1" * 32
+        m2 = "handoff_" + "2" * 32
+        m3 = "handoff_" + "3" * 32
+        m4 = "handoff_" + "4" * 32
+        xs.enqueue(db, mail(id=m1, message_id=m1, idempotency_key="key-00001", body="first"))
+        xs.enqueue(db, mail(id=m2, message_id=m2, idempotency_key="key-00002", body="second"))
+        xs.enqueue(db, mail(id=m3, message_id=m3, idempotency_key="key-00003", body="pending"))
+        xs.enqueue(db, mail(id=m4, message_id=m4, idempotency_key="key-00004", target_server_identity="srv-other", body="other"))
+
+        xs.record_result(db, m1, "delivered")
+        xs.record_result(db, m2, "delivered")
+        xs.mark_read(db, m1, "2026-12-04T10:00:00Z")
+        xs.record_result(db, m3, "pending", error="down", retry_after=600.0)
+        xs.record_result(db, m4, "pending", error="down", retry_after=600.0)
+
+        # Only delivered-and-unread mail for srv-remote is returned.
+        self.assertEqual([row["id"] for row in xs.unconfirmed_delivered_mail(db, "srv-remote", pair_ids=[PAIR])], [m2])
+        self.assertEqual(xs.unconfirmed_delivered_mail(db, "srv-remote", pair_ids=[]), [])
+
+        # wake_target_outbox wakes only srv-remote's pending row, leaving srv-other backed off.
+        self.assertEqual(xs.due_outbox(db, xs.now_iso()), [])
+        self.assertEqual(xs.wake_target_outbox(db, "srv-remote"), 1)
+        self.assertEqual([row["id"] for row in xs.due_outbox(db, xs.now_iso())], [m3])
+
+        # inspect_inbox distinguishes missing, unread, read, and cancelled/excluded envelopes.
+        for mid, status in ((m1, "stored"), (m2, "stored"), (m3, "cancelled")):
+            db.execute(
+                "INSERT INTO cross_chat_envelopes (id, kind, source_session_id, source_run_id, target_session_id, action, idempotency_key, authorization_pair_id, status) VALUES (?,?,?,?,?,?,?,?,?)",
+                (mid, "instruction", "srv-hub/sess_hub", "run_1", "sess_remote", "instruction", f"key-{mid}", PAIR, status),
+            )
+        db.execute(
+            "INSERT INTO chat_mailbox_messages (message_id, source_session_id, target_session_id, pair_id, stored_at, read_at) VALUES (?,?,?,?,?,?)",
+            (m1, "srv-hub/sess_hub", "sess_remote", PAIR, xs.now_iso(), "2026-12-04T10:05:00Z"),
+        )
+        db.execute(
+            "INSERT INTO chat_mailbox_messages (message_id, source_session_id, target_session_id, pair_id, stored_at, read_at) VALUES (?,?,?,?,?,?)",
+            (m2, "srv-hub/sess_hub", "sess_remote", PAIR, xs.now_iso(), None),
+        )
+        inspected = xs.inspect_inbox(db, [m1, m2, m3, m4])
+        self.assertEqual(inspected[m1], {"present": True, "read_at": "2026-12-04T10:05:00Z", "excluded": False})
+        self.assertEqual(inspected[m2], {"present": True, "read_at": None, "excluded": False})
+        self.assertEqual(inspected[m3], {"present": True, "read_at": None, "excluded": True})
+        self.assertEqual(inspected[m4], {"present": False, "read_at": None, "excluded": False})
+
+    async def test_backup_restore_redelivers_missing_unread_mail_heals_lost_receipt_and_never_redelivers_read(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.put_pair(db, {
+            "pair_id": PAIR,
+            "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+        m_read_acked = "handoff_" + "1" * 32
+        m_read_lost_receipt = "handoff_" + "2" * 32
+        m_present_unread = "handoff_" + "3" * 32
+        m_backup_lost = "handoff_" + "4" * 32
+        events: list[str] = []
+
+        class RecoveryEnd(FakeEnd):
+            def __init__(self, identity: str, *, unconfirmed=None, inbox_map=None) -> None:
+                super().__init__(identity)
+                self._unconfirmed = list(unconfirmed or [])
+                self._inbox_map = inbox_map
+                self.woken: list[str] = []
+                self.delivered_items: list[dict] = []
+
+            async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict] | None:
+                return {
+                    e["pair_id"]: {
+                        "session_state": "active", "has_route": True, "peer_archived": False,
+                        "supports_peer_archived": True, "peer_title": "Peer", "peer_server_name": "", "title": "Chat",
+                    }
+                    for e in entries
+                }
+
+            async def unconfirmed_delivered_mail(self, target_server_identity: str, pair_ids=None) -> list[dict]:
+                return [item for item in self._unconfirmed if item["target_server_identity"] == target_server_identity
+                        and (pair_ids is None or item["pair_id"] in pair_ids)]
+
+            async def inspect_inbox(self, message_ids: list[str]) -> dict[str, dict] | None:
+                if self._inbox_map is None:
+                    return None
+                return {mid: self._inbox_map.get(mid, {"present": False, "read_at": None, "excluded": False}) for mid in message_ids}
+
+            async def deliver(self, item: dict, source_identity: str, source_name: str) -> None:
+                events.append(f"deliver:{item['message_id']}")
+                self.delivered_items.append(item)
+                await super().deliver(item, source_identity, source_name)
+
+            async def wake_target(self, target_server_identity: str) -> None:
+                events.append(f"wake:{self.identity}->{target_server_identity}")
+                self.woken.append(target_server_identity)
+
+        attachment = {"filename": "report.txt", "size": 10, "sha256": "a" * 64, "content_type": "text/plain"}
+        hub = RecoveryEnd(
+            "srv-hub",
+            unconfirmed=[
+                mail(id=m_read_lost_receipt, message_id=m_read_lost_receipt, idempotency_key="key-00002", body="already read"),
+                mail(id=m_present_unread, message_id=m_present_unread, idempotency_key="key-00003", body="still unread"),
+                mail(id=m_backup_lost, message_id=m_backup_lost, idempotency_key="key-00004", body="lost on rollback", attachments=[attachment]),
+            ],
+        )
+        remote = RecoveryEnd(
+            "srv-remote",
+            inbox_map={
+                m_read_acked: {"present": True, "read_at": "2026-12-04T09:00:00Z", "excluded": False},
+                m_read_lost_receipt: {"present": True, "read_at": "2026-12-04T09:30:00Z", "excluded": False},
+                m_present_unread: {"present": True, "read_at": None, "excluded": False},
+                m_backup_lost: {"present": False, "read_at": None, "excluded": False},
+            },
+        )
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub, remotes=SimpleNamespace(servers={}), ledger=call_ledger)
+        relay.remote_ends = {"r1": remote}
+
+        await relay.reconcile_pairs(server_identity="srv-remote", recover_mail=True)
+
+        # Only the message missing from the target backup was redelivered (with its attachment),
+        # and redelivery ran before waking newer pending outbox items.
+        self.assertEqual([item["message_id"] for item in remote.delivered_items], [m_backup_lost])
+        self.assertEqual(remote.delivered_items[0]["idempotency_key"], "key-00004")
+        self.assertIn("put 0 report.txt", remote.calls)
+        self.assertEqual(hub.receipts, [{"message_id": m_read_lost_receipt, "created_at": "2026-12-04T09:30:00Z"}])
+        self.assertIn("srv-remote", hub.woken)
+        self.assertLess(events.index(f"deliver:{m_backup_lost}"), events.index("wake:srv-hub->srv-remote"))
+
+    async def test_recovery_respects_revoked_archived_deleted_and_older_remote_404(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        archived_pair = "pair_" + "a" * 32
+        deleted_pair = "pair_" + "b" * 32
+        revoked_pair = "pair_" + "c" * 32
+        xs.put_pair(db, {
+            "pair_id": archived_pair,
+            "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_archived", "b_route_id": REMOTE_ROUTE,
+        })
+        xs.put_pair(db, {
+            "pair_id": deleted_pair,
+            "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": "route_" + "3" * 32,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_deleted", "b_route_id": "route_" + "4" * 32,
+        })
+
+        class GuardEnd(FakeEnd):
+            def __init__(self, identity: str, states: dict[str, str], unconfirmed=None, inbox_supported: bool = True) -> None:
+                super().__init__(identity)
+                self._states = states
+                self._unconfirmed = list(unconfirmed or [])
+                self._inbox_supported = inbox_supported
+                self.uninstalled: list[str] = []
+
+            async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict] | None:
+                return {
+                    e["pair_id"]: {
+                        "session_state": self._states[e["pair_id"]], "has_route": True, "peer_archived": False,
+                        "supports_peer_archived": True, "peer_title": "Peer", "peer_server_name": "", "title": "Chat",
+                    }
+                    for e in entries
+                }
+
+            async def uninstall(self, pair_id: str) -> None:
+                self.uninstalled.append(pair_id)
+
+            async def unconfirmed_delivered_mail(self, target_server_identity: str, pair_ids=None) -> list[dict]:
+                return list(self._unconfirmed)
+
+            async def inspect_inbox(self, message_ids: list[str]) -> dict[str, dict] | None:
+                if not self._inbox_supported:
+                    return None
+                return {mid: {"present": False, "read_at": None, "excluded": False} for mid in message_ids}
+
+        hub = GuardEnd(
+            "srv-hub",
+            {archived_pair: "active", deleted_pair: "active"},
+            unconfirmed=[
+                mail(id="handoff_" + "1" * 32, message_id="handoff_" + "1" * 32, pair_id=archived_pair, target_session_id="sess_archived"),
+                mail(id="handoff_" + "2" * 32, message_id="handoff_" + "2" * 32, pair_id=deleted_pair, target_session_id="sess_deleted"),
+                mail(id="handoff_" + "3" * 32, message_id="handoff_" + "3" * 32, pair_id=revoked_pair, target_session_id="sess_remote"),
+            ],
+        )
+        remote = GuardEnd("srv-remote", {archived_pair: "archived", deleted_pair: "missing"})
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub, remotes=SimpleNamespace(servers={}), ledger=call_ledger)
+        relay.remote_ends = {"r1": remote}
+        await relay.reconcile_pairs(server_identity="srv-remote", recover_mail=True)
+
+        # Neither archived, deleted, nor revoked pair mail is redelivered; deleted pair is uninstalled.
+        self.assertEqual(remote.delivered, [])
+        self.assertIn(deleted_pair, hub.uninstalled)
+        self.assertIsNone(xs.get_pair(db, deleted_pair))
+
+        # Older remote that returns 404 for /inbox/inspect, /outbox/delivered, /outbox/wake degrades cleanly.
+        class Old404Http:
+            async def request(self, method, url, **kwargs):
+                return SimpleNamespace(status_code=404, json=lambda: {"detail": "Not Found"})
+
+        old_remote = xs.RemoteEnd(Old404Http(), SimpleNamespace(name="old", local_port=1, token=TOKEN), "srv-old")
+        await old_remote.wake_target("srv-hub")
+        self.assertEqual(await old_remote.unconfirmed_delivered_mail("srv-hub", [PAIR]), [])
+        self.assertIsNone(await old_remote.inspect_inbox([MESSAGE]))
+
+    async def test_pump_reconnect_recovers_immediately_and_drops_changed_server_identity(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        xs.put_pair(db, {
+            "pair_id": PAIR,
+            "a_server_identity": "srv-hub", "a_session_id": "sess_hub", "a_route_id": HUB_ROUTE,
+            "b_server_identity": "srv-remote", "b_session_id": "sess_remote", "b_route_id": REMOTE_ROUTE,
+        })
+
+        # 1. Reconnect with same server_identity polls with wait=0.0 and triggers recover_mail=True.
+        waits: list[float] = []
+        recovered = asyncio.Event()
+        hold = asyncio.Event()
+
+        class FlakyEnd(FakeEnd):
+            def __init__(self) -> None:
+                super().__init__("srv-remote")
+                self.polls = 0
+
+            async def outbox(self, wait: float, hub: str) -> list[dict]:
+                waits.append(wait)
+                self.polls += 1
+                if self.polls == 1:
+                    raise ConnectionError("tunnel dropped")
+                if self.polls == 2:
+                    return []
+                await hold.wait()
+                return []
+
+        hub = FakeEnd("srv-hub")
+        flaky = FlakyEnd()
+
+        async def call_ledger(name: str, *args, **kwargs):
+            return getattr(xs, name)(db, *args, **kwargs)
+
+        relay = xs.Relay(local=hub, remotes=SimpleNamespace(servers={}), ledger=call_ledger)
+        relay.remote_ends = {"r1": flaky}
+        reconcile_calls: list[tuple[str | None, bool]] = []
+
+        async def record_reconcile(*, server_identity=None, recover_mail=False):
+            reconcile_calls.append((server_identity, recover_mail))
+            if recover_mail:
+                recovered.set()
+
+        relay.reconcile_pairs = record_reconcile  # type: ignore[method-assign]
+        with patch.object(xs.asyncio, "sleep", new=AsyncMock(return_value=None)):
+            task = asyncio.create_task(relay._pump(flaky))
+            await asyncio.wait_for(recovered.wait(), timeout=2.0)
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(waits[:2], [xs.OUTBOX_WAIT_SECONDS, 0.0])
+        self.assertEqual(reconcile_calls, [("srv-remote", True)])
+
+        # 2. If a registered remote answers with a different server_identity, Relay drops it and never delivers.
+        class ImpostorHttp:
+            async def request(self, method, url, **kwargs):
+                return SimpleNamespace(
+                    status_code=200,
+                    raise_for_status=lambda: None,
+                    json=lambda: {"items": [], "state_version": 0, "server_identity": "srv-impostor"},
+                )
+
+        impostor_server = SimpleNamespace(id="r-same-name", name="gb300", local_port=1, token=TOKEN)
+        impostor_end = xs.RemoteEnd(ImpostorHttp(), impostor_server, "srv-remote", verify_identity=True)
+        relay2 = xs.Relay(local=hub, remotes=SimpleNamespace(servers={"r-same-name": impostor_server}), ledger=call_ledger)
+        relay2.remote_ends = {"r-same-name": impostor_end}
+        await relay2._pump(impostor_end)
+        self.assertNotIn("r-same-name", relay2.remote_ends)
+        self.assertNotIn("srv-remote", relay2.ends())
+
+    async def test_http_recovery_endpoints_and_attachment_snapshot_kept_until_read(self) -> None:
+        db = ledger()
+        self.addCleanup(db.close)
+        attachments_root = tempfile.TemporaryDirectory()
+        self.addCleanup(attachments_root.cleanup)
+        attachment = {"filename": "evidence.txt", "size": 5, "sha256": "a" * 64, "content_type": "text/plain"}
+        m_pending = "handoff_" + "5" * 32
+        m_delivered = "handoff_" + "6" * 32
+        xs.enqueue(db, mail(id=m_pending, message_id=m_pending, idempotency_key="key-pend-1", body="pending"))
+        xs.record_result(db, m_pending, "pending", error="offline", retry_after=600.0)
+        xs.enqueue(db, mail(id=m_delivered, message_id=m_delivered, idempotency_key="key-deliv-1", body="delivered", attachments=[attachment]))
+
+        class CrossChat:
+            async def cross_server_call(self, name: str, *args, **kwargs):
+                return getattr(xs, name)(db, *args, **kwargs)
+
+        with (
+            patch.object(agent_server, "STORE", SimpleNamespace(sessions={})),
+            patch.object(agent_server, "CROSS_CHAT", CrossChat()),
+            patch.object(agent_server, "CROSS_SERVER_ROUTES", {}),
+            patch.object(agent_server, "CROSS_SERVER_OUTBOX_CHANGED", asyncio.Event()),
+            patch.object(agent_server, "CROSS_SERVER_OUTBOX_SKIPPED", {}),
+            patch.object(agent_server, "CROSS_SERVER_STATE_VERSION", 0),
+            patch.object(agent_server, "CROSS_SERVER_ATTACHMENTS_ROOT", Path(attachments_root.name)),
+            patch.object(agent_server, "AGENT_TOKEN", TOKEN),
+            patch.object(agent_server, "server_identity", lambda: "srv-this"),
+        ):
+            # Create an outbox attachment snapshot, mark delivered -> snapshot MUST remain until read.
+            snap = agent_server.cross_server_snapshot({"message_id": m_delivered, "attachments": [attachment]}, 0)
+            snap.parent.mkdir(parents=True, exist_ok=True)
+            snap.write_bytes(b"hello")
+            await agent_server.record_cross_server_result(m_delivered, "delivered")
+            self.assertTrue(snap.is_file())
+
+            http = httpx.AsyncClient(transport=httpx.ASGITransport(app=agent_server.app))
+            self.addAsyncCleanup(http.aclose)
+            end = xs.RemoteEnd(http, SimpleNamespace(name="this", local_port=1, token=TOKEN), "srv-this", verify_identity=True)
+
+            # /outbox/delivered lists the delivered-but-unread item.
+            delivered_items = await end.unconfirmed_delivered_mail("srv-remote", [PAIR])
+            self.assertEqual([item["id"] for item in delivered_items], [m_delivered])
+
+            # /outbox/wake immediately wakes a waiting long poll for backed-off pending mail.
+            waiting = asyncio.create_task(end.outbox(5, "srv-hub"))
+            await asyncio.sleep(0.1)
+            started = time.monotonic()
+            await end.wake_target("srv-remote")
+            woken_items = await waiting
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertEqual([item["id"] for item in woken_items], [m_pending])
+
+            # /inbox/inspect reports missing vs present envelopes over HTTP.
+            db.execute(
+                "INSERT INTO cross_chat_envelopes (id, kind, source_session_id, source_run_id, target_session_id, action, idempotency_key, authorization_pair_id, status) VALUES (?,?,?,?,?,?,?,?,?)",
+                (m_delivered, "instruction", "srv-other/sess_other", "run_1", "sess_this", "instruction", "key-deliv-1", PAIR, "stored"),
+            )
+            inspected = await end.inspect_inbox([m_delivered, m_pending])
+            self.assertTrue(inspected[m_delivered]["present"])
+            self.assertFalse(inspected[m_pending]["present"])
+
+            # /outbox with verify_identity=True raises IdentityChanged if server_identity disagrees.
+            wrong_end = xs.RemoteEnd(http, SimpleNamespace(name="this", local_port=1, token=TOKEN), "srv-other", verify_identity=True)
+            with self.assertRaises(xs.IdentityChanged):
+                await wrong_end.outbox(0, "srv-hub")
+
+            # Once the read receipt arrives, the outbox attachment snapshot is removed.
+            await agent_server.accept_cross_server_receipt(m_delivered, "2026-12-04T11:00:00Z")
+            self.assertFalse(snap.exists())
+            self.assertEqual(await end.unconfirmed_delivered_mail("srv-remote", [PAIR]), [])
 
 
 if __name__ == "__main__":

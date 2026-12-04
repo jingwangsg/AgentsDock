@@ -48,6 +48,10 @@ class Refused(RuntimeError):
     """A server refused the request (unknown chat, pair or message); retrying cannot succeed."""
 
 
+class IdentityChanged(RuntimeError):
+    """A registered remote answered with a different server_identity than expected."""
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -251,6 +255,84 @@ def outbox_item(connection: sqlite3.Connection, item_id: str) -> dict | None:
     return {**dict(row), "attachments": json.loads(row["attachments_json"] or "[]")} if row is not None else None
 
 
+def wake_target_outbox(connection: sqlite3.Connection, target_server_identity: str, *, now: str | None = None) -> int:
+    """Bring forward pending outbox rows for a server that just became reachable again."""
+    timestamp = now or now_iso()
+    cursor = connection.execute(
+        "UPDATE cross_server_outbox SET next_attempt_at=? "
+        "WHERE state='pending' AND target_server_identity=? AND next_attempt_at>?",
+        (timestamp, target_server_identity, timestamp),
+    )
+    return int(cursor.rowcount or 0)
+
+
+def unconfirmed_delivered_mail(
+    connection: sqlite3.Connection, target_server_identity: str, *,
+    pair_ids: list[str] | None = None, limit: int = 500,
+) -> list[dict]:
+    """Delivered-but-unread mail for a target, ordered oldest-first for backup-restore recovery."""
+    if pair_ids is not None:
+        if not pair_ids:
+            return []
+        rows = connection.execute(
+            "SELECT * FROM cross_server_outbox "
+            "WHERE kind='mail' AND state='delivered' AND read_at IS NULL "
+            "AND target_server_identity=? AND pair_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY created_at, id LIMIT ?",
+            (target_server_identity, json.dumps(pair_ids), limit),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT * FROM cross_server_outbox "
+            "WHERE kind='mail' AND state='delivered' AND read_at IS NULL "
+            "AND target_server_identity=? ORDER BY created_at, id LIMIT ?",
+            (target_server_identity, limit),
+        ).fetchall()
+    return [{**dict(row), "attachments": json.loads(row["attachments_json"] or "[]")} for row in rows]
+
+
+def inspect_inbox(connection: sqlite3.Connection, message_ids: list[str]) -> dict[str, dict]:
+    """Report which cross-server messages exist in this server's inbox and whether they were read."""
+    wanted = [str(mid) for mid in message_ids if mid]
+    if not wanted:
+        return {}
+    result = {mid: {"present": False, "read_at": None, "excluded": False} for mid in wanted}
+    rows = connection.execute(
+        "SELECT e.id AS message_id, e.status, m.read_at, m.excluded_at "
+        "FROM cross_chat_envelopes e "
+        "LEFT JOIN chat_mailbox_messages m ON m.message_id = e.id "
+        "WHERE e.id IN (SELECT value FROM json_each(?))",
+        (json.dumps(wanted),),
+    ).fetchall()
+    for row in rows:
+        excluded = bool(row["excluded_at"] is not None or row["status"] == "cancelled")
+        result[str(row["message_id"])] = {
+            "present": True,
+            "read_at": None if excluded else (str(row["read_at"]) if row["read_at"] else None),
+            "excluded": excluded,
+        }
+    return result
+
+
+def outbox_attachment_message_ids(
+    connection: sqlite3.Connection, *, pair_id: str | None = None, source_session_id: str | None = None,
+) -> list[str]:
+    """Message ids whose outbox attachment snapshots belong to a pair or source chat."""
+    if pair_id is not None:
+        rows = connection.execute(
+            "SELECT message_id FROM cross_server_outbox WHERE pair_id=? AND kind='mail' AND attachments_json IS NOT NULL",
+            (pair_id,),
+        ).fetchall()
+    elif source_session_id is not None:
+        rows = connection.execute(
+            "SELECT message_id FROM cross_server_outbox WHERE source_session_id=? AND kind='mail' AND attachments_json IS NOT NULL",
+            (source_session_id,),
+        ).fetchall()
+    else:
+        return []
+    return [str(row["message_id"]) for row in rows]
+
+
 def record_result(connection: sqlite3.Connection, item_id: str, state: str, *, error: str = "",
                   retry_after: float = 0.0) -> dict | None:
     """Record the hub's result: `pending` reschedules the item (any number of times), a final state is kept once."""
@@ -368,6 +450,10 @@ class End:
     async def chats(self) -> list[dict]: raise NotImplementedError
     async def create(self, chat: dict) -> dict: raise NotImplementedError
     async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict] | None: return None
+    async def wake_target(self, target_server_identity: str) -> None: return None
+    async def unconfirmed_delivered_mail(self, target_server_identity: str,
+                                         pair_ids: list[str] | None = None) -> list[dict]: return []
+    async def inspect_inbox(self, message_ids: list[str]) -> dict[str, dict] | None: return None
 
 
 def transfer_timeout(size: int) -> float:
@@ -384,7 +470,7 @@ def advertises_group_chats(health: dict | None) -> bool:
 
 class RemoteEnd(End):
     def __init__(self, http: httpx.AsyncClient, server: Any, identity: str, *, accepts_attachments: bool = False,
-                 group_chats_supported: bool = False, default_cwd: str = "") -> None:
+                 group_chats_supported: bool = False, default_cwd: str = "", verify_identity: bool = False) -> None:
         self.http = http
         self.server = server
         self.identity = identity
@@ -392,6 +478,7 @@ class RemoteEnd(End):
         self.accepts_attachments = accepts_attachments
         self.group_chats_supported = group_chats_supported
         self.default_cwd = default_cwd
+        self.verify_identity = verify_identity
 
     async def _request(self, method: str, path: str, *, timeout: float = REMOTE_REQUEST_TIMEOUT, **kwargs: Any) -> Any:
         response = await self.http.request(
@@ -413,6 +500,11 @@ class RemoteEnd(End):
             params["state_version"] = self.state_version
         data = await self._request("GET", "/api/admin/cross-server/outbox",
                                    params=params, timeout=wait + 10)
+        reported_identity = data.get("server_identity")
+        if self.verify_identity and isinstance(reported_identity, str) and reported_identity and reported_identity != self.identity:
+            raise IdentityChanged(
+                f"remote server {self.name} reported identity {reported_identity}, expected {self.identity}"
+            )
         version = data.get("state_version")
         if isinstance(version, int) and not isinstance(version, bool) and version >= 0:
             self.state_version = version
@@ -514,6 +606,44 @@ class RemoteEnd(End):
         response.raise_for_status()
         return dict((response.json() or {}).get("pairs") or {})
 
+    async def wake_target(self, target_server_identity: str) -> None:
+        response = await self.http.request(
+            "POST", f"http://127.0.0.1:{self.server.local_port}/api/admin/cross-server/outbox/wake",
+            headers={"X-AgentsDock-Token": self.server.token},
+            json={"target_server_identity": target_server_identity},
+            timeout=REMOTE_REQUEST_TIMEOUT,
+        )
+        if response.status_code == 404:
+            return
+        response.raise_for_status()
+
+    async def unconfirmed_delivered_mail(self, target_server_identity: str,
+                                         pair_ids: list[str] | None = None) -> list[dict]:
+        response = await self.http.request(
+            "POST", f"http://127.0.0.1:{self.server.local_port}/api/admin/cross-server/outbox/delivered",
+            headers={"X-AgentsDock-Token": self.server.token},
+            json={"target_server_identity": target_server_identity, "pair_ids": pair_ids},
+            timeout=REMOTE_REQUEST_TIMEOUT,
+        )
+        if response.status_code == 404:
+            return []
+        response.raise_for_status()
+        return list((response.json() or {}).get("items") or [])
+
+    async def inspect_inbox(self, message_ids: list[str]) -> dict[str, dict] | None:
+        if not message_ids:
+            return {}
+        response = await self.http.request(
+            "POST", f"http://127.0.0.1:{self.server.local_port}/api/admin/cross-server/inbox/inspect",
+            headers={"X-AgentsDock-Token": self.server.token},
+            json={"message_ids": message_ids},
+            timeout=REMOTE_REQUEST_TIMEOUT,
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return dict((response.json() or {}).get("messages") or {})
+
     async def chats(self) -> list[dict]:
         data = await self._request("GET", "/api/chats/search", params={"limit": SEARCH_LIMIT}, timeout=SEARCH_TIMEOUT)
         return list(data.get("chats") or [])
@@ -596,21 +726,32 @@ class Relay:
         servers = getattr(self.remotes, "servers", None)
         return isinstance(servers, dict) and set(servers).issubset(self._probed_remote_ids)
 
-    def schedule_reconcile(self, *, server_identity: str | None = None, refresh_first: bool = False) -> None:
+    def schedule_reconcile(self, *, server_identity: str | None = None, refresh_first: bool = False,
+                           recover_mail: bool = False) -> None:
         if self.supervisor is None or self.supervisor.done():
             return
 
         async def run() -> None:
             with suppress(Exception):
+                added: list[str] = []
                 if refresh_first:
-                    await self.refresh()
-                await self.reconcile_pairs(server_identity=server_identity)
+                    added = await self.refresh()
+                await self.reconcile_pairs(server_identity=server_identity,
+                                           recover_mail=recover_mail or bool(added))
 
         task = asyncio.create_task(run(), name="cross-server-mail-reconcile")
         self._reconcile_tasks.add(task)
         task.add_done_callback(self._reconcile_tasks.discard)
 
-    async def refresh(self) -> None:
+    def _drop_remote_end(self, end: End) -> None:
+        for remote_id, current in list(self.remote_ends.items()):
+            if current is end:
+                self.remote_ends.pop(remote_id, None)
+                self._probed_remote_ids.discard(remote_id)
+                self.pumps.pop(remote_id, None)
+                break
+
+    async def refresh(self) -> list[str]:
         """Probe remotes not yet known to support mail; forget removed or re-registered ones."""
         current = dict(self.remotes.servers)
         for remote_id in [key for key, end in self.remote_ends.items() if current.get(key) is not end.server]:
@@ -625,6 +766,7 @@ class Relay:
         for remote_id in [key for key in self._probed_remote_ids if key not in current]:
             self._probed_remote_ids.discard(remote_id)
         unknown = [server for remote_id, server in current.items() if remote_id not in self.remote_ends]
+        added: list[str] = []
         for server, health in zip(unknown, await asyncio.gather(*(self.remotes.probe_health(server) for server in unknown))):
             if health is not None and current.get(server.id) is server:
                 self._probed_remote_ids.add(server.id)
@@ -639,7 +781,10 @@ class Relay:
             self.remote_ends[server.id] = RemoteEnd(self.remotes.http, server, identity,
                                                     accepts_attachments=advertises_attachments(health),
                                                     group_chats_supported=advertises_group_chats(health),
-                                                    default_cwd=str(health.get("default_cwd") or ""))
+                                                    default_cwd=str(health.get("default_cwd") or ""),
+                                                    verify_identity=True)
+            added.append(identity)
+        return added
 
     async def _delete_dead_pair(self, pair: dict, ends: dict[str, End], *, removed_servers: set[str]) -> bool:
         """Uninstall surviving halves of a dead pair and delete its hub row once every surviving end confirmed."""
@@ -739,7 +884,77 @@ class Relay:
                 return set()
             return await self._apply_inspected_pair(pair, ends, info_a, info_b)
 
-    async def reconcile_pairs(self, *, server_identity: str | None = None) -> None:
+    async def _deliver_mail_item(self, source: End, target: End, item: dict) -> None:
+        if item.get("attachments") and not target.accepts_attachments:
+            # The relay probes a remote once; it may have been updated since.
+            target.accepts_attachments = advertises_attachments(await self.remotes.probe_health(target.server))
+            if not target.accepts_attachments:
+                raise Refused("The other chat's server does not accept attachments yet; update it.")
+        # The target stores the message only once every file has arrived.
+        with tempfile.TemporaryDirectory(prefix="agentsdock-mail-") as folder:
+            for index in range(len(item.get("attachments") or [])):
+                await target.put_attachment(item, index, await source.attachment(item, index, Path(folder)))
+        await target.deliver(item, source.identity, source.name)
+
+    async def _recover_mail_edges(
+        self,
+        ends: dict[str, End],
+        active_edges: dict[tuple[str, str], dict[str, tuple[str, str]]],
+        wake_edges: set[tuple[str, str]],
+    ) -> None:
+        # Redeliver delivered-but-unread mail missing on a target restored from an older backup
+        # before waking newer pending outbox items so chronological/reply order is preserved.
+        for (src_id, dst_id), pair_sessions in active_edges.items():
+            source, target = ends.get(src_id), ends.get(dst_id)
+            if source is None or target is None:
+                continue
+            try:
+                candidates = await source.unconfirmed_delivered_mail(dst_id, pair_ids=list(pair_sessions))
+            except Exception as exc:
+                logger.debug("could not list delivered mail from %s to %s: %s", src_id, dst_id, exc)
+                continue
+            if not candidates:
+                continue
+            try:
+                inbox_status = await target.inspect_inbox([str(item["message_id"]) for item in candidates])
+            except Exception as exc:
+                logger.debug("could not inspect inbox on %s for recovery from %s: %s", dst_id, src_id, exc)
+                continue
+            if inbox_status is None:
+                continue
+            for item in candidates:
+                pair_id = str(item.get("pair_id") or "")
+                expected = pair_sessions.get(pair_id)
+                if expected != (item.get("source_session_id"), item.get("target_session_id")):
+                    continue
+                message_id = str(item.get("message_id") or "")
+                status = inbox_status.get(message_id)
+                if status and status.get("present"):
+                    if status.get("read_at") and not status.get("excluded"):
+                        with suppress(Exception):
+                            await source.receipt({"message_id": message_id, "created_at": status["read_at"]})
+                    continue
+                pair = await self.ledger("get_pair", pair_id)
+                sides = {(pair["a_server_identity"], pair["a_session_id"]),
+                         (pair["b_server_identity"], pair["b_session_id"])} if pair else set()
+                if sides != {(src_id, item.get("source_session_id")), (dst_id, item.get("target_session_id"))}:
+                    continue
+                try:
+                    await self._deliver_mail_item(source, target, item)
+                except Refused as exc:
+                    logger.debug("skipped backup-restore redelivery of %s to %s: %s", message_id, dst_id, exc)
+                except Exception as exc:
+                    logger.debug("could not redeliver %s to %s: %s", message_id, dst_id, exc)
+                    break
+        # Wake pending outbox rows whose retry backoff would otherwise stall after reconnect.
+        for src_id, dst_id in wake_edges:
+            source = ends.get(src_id)
+            if source is None:
+                continue
+            with suppress(Exception):
+                await source.wake_target(dst_id)
+
+    async def reconcile_pairs(self, *, server_identity: str | None = None, recover_mail: bool = False) -> None:
         """Align hub pairs and both servers' halves with archived, deleted, and removed-server state."""
         async with self._reconcile_lock:
             if self.pair_lock is not None:
@@ -819,6 +1034,8 @@ class Relay:
             inspected = {
                 ident: res for ident, res in zip(server_ids, results) if isinstance(res, dict)
             }
+            active_edges: dict[tuple[str, str], dict[str, tuple[str, str]]] = {}
+            wake_edges: set[tuple[str, str]] = set()
             for pair in live_pairs:
                 map_a = inspected.get(pair["a_server_identity"])
                 map_b = inspected.get(pair["b_server_identity"])
@@ -829,13 +1046,26 @@ class Relay:
                 if info_a is None or info_b is None:
                     continue
                 await self._apply_inspected_pair(pair, ends, info_a, info_b)
+                if not recover_mail or info_a.get("session_state") == "missing" or info_b.get("session_state") == "missing":
+                    continue
+                a_id, b_id = pair["a_server_identity"], pair["b_server_identity"]
+                wake_edges.add((a_id, b_id))
+                wake_edges.add((b_id, a_id))
+                if info_b.get("session_state") == "active":
+                    active_edges.setdefault((a_id, b_id), {})[pair["pair_id"]] = (pair["a_session_id"], pair["b_session_id"])
+                if info_a.get("session_state") == "active":
+                    active_edges.setdefault((b_id, a_id), {})[pair["pair_id"]] = (pair["b_session_id"], pair["a_session_id"])
+            if recover_mail and (active_edges or wake_edges):
+                await self._recover_mail_edges(ends, active_edges, wake_edges)
 
     async def _supervise(self) -> None:
         self.pumps["local"] = asyncio.create_task(self._pump(self.local), name="cross-server-mail:local")
+        first_pass = True
         while True:
             with suppress(Exception):
-                await self.refresh()
-                await self.reconcile_pairs()
+                added = await self.refresh()
+                await self.reconcile_pairs(recover_mail=first_pass or bool(added))
+                first_pass = False
             for remote_id, end in self.remote_ends.items():
                 task = self.pumps.get(remote_id)
                 if task is None or task.done():
@@ -849,17 +1079,47 @@ class Relay:
         backoff = 1.0
         while True:
             prev_version = end.state_version
+            was_offline = backoff > 1.0
             try:
-                items = await end.outbox(OUTBOX_WAIT_SECONDS, self.local.identity)
+                # Poll immediately after an outage so recovery runs without waiting a full long-poll cycle.
+                items = await end.outbox(0.0 if was_offline else OUTBOX_WAIT_SECONDS, self.local.identity)
                 backoff = 1.0
             except asyncio.CancelledError:
                 raise
+            except IdentityChanged as exc:
+                logger.warning("cross-server remote identity changed: %s", exc)
+                self._drop_remote_end(end)
+                self.schedule_reconcile(refresh_first=True)
+                return
             except Exception as exc:
+                if isinstance(end, RemoteEnd):
+                    servers = getattr(self.remotes, "servers", None)
+                    if isinstance(servers, dict) and end.server.id in servers and servers[end.server.id] is not end.server:
+                        self._drop_remote_end(end)
+                        self.schedule_reconcile(refresh_first=True)
+                        return
                 logger.debug("cross-server outbox of %s unavailable: %s", end.name or "this server", exc)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60.0)
                 continue
-            if end.state_version >= 0 and end.state_version != prev_version and (prev_version >= 0 or end.state_version > 0):
+            if was_offline and isinstance(end, RemoteEnd):
+                # Re-verify identity via /api/health too so older remotes without server_identity in /outbox are covered.
+                health = None
+                with suppress(Exception):
+                    health = await self.remotes.probe_health(end.server)
+                reported = (health or {}).get("server_identity")
+                if isinstance(reported, str) and reported and reported != end.identity:
+                    logger.warning("cross-server remote %s changed identity from %s to %s; dropping stale end",
+                                   end.name, end.identity, reported)
+                    self._drop_remote_end(end)
+                    self.schedule_reconcile(refresh_first=True)
+                    return
+            version_changed = end.state_version >= 0 and end.state_version != prev_version and (prev_version >= 0 or end.state_version > 0)
+            version_reset = prev_version > 0 and 0 <= end.state_version < prev_version
+            if was_offline or version_reset:
+                with suppress(Exception):
+                    await self.reconcile_pairs(server_identity=end.identity, recover_mail=True)
+            elif version_changed:
                 with suppress(Exception):
                     await self.reconcile_pairs(server_identity=end.identity)
             # A target that failed in this batch is not called again for the rest of it.
@@ -903,21 +1163,15 @@ class Relay:
                     raise ConnectionError("target server did not answer earlier in this batch")
                 if target is None:
                     # A remote that came up after the relay last probed the registry.
-                    await self.refresh()
+                    added = await self.refresh()
                     target = self.ends().get(target_identity)
+                    if target is not None and target_identity in added:
+                        with suppress(Exception):
+                            await self.reconcile_pairs(server_identity=target_identity, recover_mail=True)
                 if target is None:
                     raise ConnectionError("target server is not reachable from the hub")
                 if item["kind"] == "mail":
-                    if item.get("attachments") and not target.accepts_attachments:
-                        # The relay probes a remote once; it may have been updated since.
-                        target.accepts_attachments = advertises_attachments(await self.remotes.probe_health(target.server))
-                        if not target.accepts_attachments:
-                            raise Refused("The other chat's server does not accept attachments yet; update it.")
-                    # The target stores the message only once every file has arrived.
-                    with tempfile.TemporaryDirectory(prefix="agentsdock-mail-") as folder:
-                        for index in range(len(item.get("attachments") or [])):
-                            await target.put_attachment(item, index, await source.attachment(item, index, Path(folder)))
-                    await target.deliver(item, source.identity, source.name)
+                    await self._deliver_mail_item(source, target, item)
                 elif item["kind"] == "title":
                     await target.set_title(item, source.identity)
                 else:
@@ -935,10 +1189,13 @@ class Relay:
                 return
             except Exception as exc:
                 unreachable.add(target_identity)
-                if expired:
+                if expired and item["kind"] == "title":
                     await source.record_result(item["id"], "failed", "The other chat's server was unreachable for 24 hours.")
                 else:
+                    # Valid-pair mail and read receipts stay pending across outages >24h until target reconnects
+                    # or the pair/chat is explicitly removed, archived, or deleted.
+                    attempts = min(int(item.get("attempts") or 0), 10)
                     await source.record_result(item["id"], "pending", str(exc)[:300],
-                                        retry_after=min(15.0 * 2 ** int(item.get("attempts") or 0), 600.0))
+                                               retry_after=min(15.0 * 2 ** attempts, 600.0))
                 return
         await source.record_result(item["id"], "delivered")

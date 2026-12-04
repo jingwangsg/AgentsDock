@@ -110920,14 +110920,16 @@ def notify_cross_server_session_state_changed(session_id: str, *, force: bool = 
 
 async def cleanup_deleted_session_cross_server_routes(session_id: str) -> None:
     try:
+        attachment_ids = await CROSS_CHAT.cross_server_call("outbox_attachment_message_ids", source_session_id=session_id)
         removed, failed = await CROSS_CHAT.cross_server_call("delete_session_routes", session_id)
     except Exception as exc:
         logger.warning("could not clean up cross-server routes for deleted session %s: %s", session_id, exc)
         return
     for route in removed:
         CROSS_SERVER_ROUTES.pop(route["route_id"], None)
-    for row in failed:
-        shutil.rmtree(cross_server_attachment_dir("outbox", row["message_id"]), ignore_errors=True)
+    for message_id in set(attachment_ids) | {row["message_id"] for row in failed}:
+        if cross_server_mail.MESSAGE_ID_RE.fullmatch(message_id):
+            shutil.rmtree(cross_server_attachment_dir("outbox", message_id), ignore_errors=True)
     notify_cross_server_session_state_changed(session_id, force=bool(removed))
 
 
@@ -111133,10 +111135,11 @@ async def record_cross_server_result(item_id: str, state: str, error: str = "", 
         CROSS_SERVER_OUTBOX_SKIPPED[(hub, item_id)] = time.monotonic() + retry_after
         return
     row = await CROSS_CHAT.cross_server_call("record_result", item_id, state, error=error, retry_after=retry_after)
-    # record_result returns a row only once an item is delivered or failed: its snapshot is no longer needed.
+    # Keep outbox attachment snapshots until read (or failed / pair or session deleted) so backup-restore
+    # recovery can redeliver unread mail with its files intact.
     if row is not None and row["kind"] == "mail":
-        shutil.rmtree(cross_server_attachment_dir("outbox", row["message_id"]), ignore_errors=True)
         if row["state"] == "failed":
+            shutil.rmtree(cross_server_attachment_dir("outbox", row["message_id"]), ignore_errors=True)
             await notify_cross_server_mail_failed(row)
     elif row is not None and row["kind"] == "title":
         if row["state"] == "failed":
@@ -111242,11 +111245,14 @@ async def receive_cross_server_attachments(item: dict[str, Any], target_session_
 
 async def accept_cross_server_receipt(message_id: str, read_at: str) -> None:
     row = await CROSS_CHAT.cross_server_call("mark_read", message_id, read_at)
-    if row is not None and row["source_session_id"] in STORE.sessions:
-        await append_cross_chat_event_once(
-            row["source_session_id"], cross_server_message_record(row), "chat_conversation_message_read",
-            "read", "The receiving agent read this message.",
-        )
+    if row is not None:
+        if cross_server_mail.MESSAGE_ID_RE.fullmatch(str(row["message_id"])):
+            shutil.rmtree(cross_server_attachment_dir("outbox", str(row["message_id"])), ignore_errors=True)
+        if row["source_session_id"] in STORE.sessions:
+            await append_cross_chat_event_once(
+                row["source_session_id"], cross_server_message_record(row), "chat_conversation_message_read",
+                "read", "The receiving agent read this message.",
+            )
 
 
 async def accept_cross_server_title(request: dict[str, Any]) -> None:
@@ -111356,14 +111362,24 @@ async def install_cross_server_route(route: dict[str, Any]) -> None:
     CROSS_SERVER_ROUTES[row["route_id"]] = row
 
 
+async def wake_cross_server_outbox(target_server_identity: str) -> int:
+    woken = await CROSS_CHAT.cross_server_call("wake_target_outbox", target_server_identity)
+    if woken:
+        CROSS_SERVER_OUTBOX_CHANGED.set()
+    return woken
+
+
 async def uninstall_cross_server_pair(pair_id: str) -> None:
+    attachment_ids = await CROSS_CHAT.cross_server_call("outbox_attachment_message_ids", pair_id=pair_id)
     removed, failed = await CROSS_CHAT.cross_server_call("delete_pair_routes", pair_id)
     for route in removed:
         CROSS_SERVER_ROUTES.pop(route["route_id"], None)
         if route["session_id"] in STORE.sessions:
             await refresh_chat_mailbox_pending(route["session_id"])
+    for message_id in set(attachment_ids) | {row["message_id"] for row in failed}:
+        if cross_server_mail.MESSAGE_ID_RE.fullmatch(message_id):
+            shutil.rmtree(cross_server_attachment_dir("outbox", message_id), ignore_errors=True)
     for row in failed:
-        shutil.rmtree(cross_server_attachment_dir("outbox", row["message_id"]), ignore_errors=True)
         await notify_cross_server_mail_failed(row)
 
 
@@ -111426,6 +111442,18 @@ class LocalCrossServerEnd(cross_server_mail.End):
 
     async def inspect_pairs(self, entries: list[dict]) -> dict[str, dict] | None:
         return inspect_cross_server_pairs(entries)
+
+    async def wake_target(self, target_server_identity: str) -> None:
+        await wake_cross_server_outbox(target_server_identity)
+
+    async def unconfirmed_delivered_mail(self, target_server_identity: str,
+                                         pair_ids: list[str] | None = None) -> list[dict]:
+        return await CROSS_CHAT.cross_server_call(
+            "unconfirmed_delivered_mail", target_server_identity, pair_ids=pair_ids,
+        )
+
+    async def inspect_inbox(self, message_ids: list[str]) -> dict[str, dict] | None:
+        return await CROSS_CHAT.cross_server_call("inspect_inbox", message_ids)
 
     async def chats(self) -> list[dict]:
         return (await search_chats(q="", limit=cross_server_mail.SEARCH_LIMIT, exclude_session_id=None))["chats"]
@@ -111507,6 +111535,19 @@ class CrossServerInspectRequest(BaseModel):
     entries: list[CrossServerInspectEntry] = Field(default_factory=list, max_length=1000)
 
 
+class CrossServerWakeRequest(BaseModel):
+    target_server_identity: str = Field(min_length=1, max_length=96)
+
+
+class CrossServerDeliveredMailRequest(BaseModel):
+    target_server_identity: str = Field(min_length=1, max_length=96)
+    pair_ids: list[str] | None = Field(default=None, max_length=1000)
+
+
+class CrossServerInboxInspectRequest(BaseModel):
+    message_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
 class CrossServerPairRequest(BaseModel):
     source_server_identity: str = Field(min_length=1, max_length=96)
     source_session_id: str = Field(min_length=1, max_length=128)
@@ -111528,7 +111569,30 @@ async def get_cross_server_outbox(
     # A hub that does not ask for mail with attachments predates them; that mail waits for a newer hub.
     # A hub that sends no `hub` predates per-hub skipping and reads every due item.
     items = await cross_server_outbox_items(wait, with_attachments=attachments, hub=hub, state_version=state_version)
-    return {"items": items, "state_version": CROSS_SERVER_STATE_VERSION}
+    return {"items": items, "state_version": CROSS_SERVER_STATE_VERSION, "server_identity": server_identity()}
+
+
+@app.post("/api/admin/cross-server/outbox/wake")
+async def post_cross_server_outbox_wake(req: CrossServerWakeRequest, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    woken = await wake_cross_server_outbox(req.target_server_identity)
+    return {"ok": True, "woken": woken}
+
+
+@app.post("/api/admin/cross-server/outbox/delivered")
+async def post_cross_server_outbox_delivered(req: CrossServerDeliveredMailRequest, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    items = await CROSS_CHAT.cross_server_call(
+        "unconfirmed_delivered_mail", req.target_server_identity, pair_ids=req.pair_ids,
+    )
+    return {"items": items}
+
+
+@app.post("/api/admin/cross-server/inbox/inspect")
+async def post_cross_server_inbox_inspect(req: CrossServerInboxInspectRequest, request: Request) -> dict[str, Any]:
+    require_native_admin_control(request)
+    messages = await CROSS_CHAT.cross_server_call("inspect_inbox", req.message_ids)
+    return {"messages": messages}
 
 
 @app.get("/api/admin/cross-server/outbox/{item_id}/attachments/{index}")
