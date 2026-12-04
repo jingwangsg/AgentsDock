@@ -1,5 +1,17 @@
 # Public development log
 
+## 2026-12-04 — Cross-server chat mail recovery across outages, reconnects, and backup restores
+
+- **Server (`server/cross_server_mail.py`, `server/agent_server.py`, `server/tests/test_cross_server_mail.py`, `docs/CROSS_SERVER_MAIL.md`):**
+  - Kept valid-pair `mail` and read-receipt outbox items `pending` across outages longer than `DELIVERY_TTL` (24 h) and capped the exponential retry exponent (`<= 600 s`) to prevent float overflow after extended downtime, while preserving 24 h expiry for stale `title` items and unknown pairs.
+  - Added immediate reconnect recovery (`POST /api/admin/cross-server/outbox/wake`, non-blocking post-outage polling with `wait=0`, and `server_identity` verification on `/api/admin/cross-server/outbox` and reconnect health probes) so backed-off pending mail delivers promptly when a server reconnects or is rebuilt under the same `server_identity`, while identity changes drop the stale remote end rather than delivering by display name.
+  - Added delivered-but-unread reconciliation on reconnect (`POST /api/admin/cross-server/outbox/delivered` and `POST /api/admin/cross-server/inbox/inspect`, 404-tolerant for older remotes) and retained outbox attachment snapshots until read (or failed, pair removed, or sending chat deleted) so unread mail missing after restoring an older backup is redelivered once with original IDs, deduplication keys, and attachments, while already-read mail heals missing receipts without redelivery or recipient wake.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; targeted unittest suites (`test_cross_server_mail.py` including 6 new recovery regressions, `test_chat_mail_attachments_isolated.py`, `test_release_file_manifest_isolated.py`, `test_provider_pair_revoke_cleanup_isolated.py`, `test_agent_cross_chat_routes.py`, `test_chat_mailbox.py`, `test_remote_servers.py`) passed.
+  - Isolated multi-process HTTP E2E (isolated temp state directories and loopback ports, hub + sender + receiver): verified >24 h aged pending mail recovery without overflow, immediate wake after 600 s backoff, older-backup redelivery with attachments preserving chronological order and original message IDs, zero redelivery or wake for already-read mail, and zero delivery when a host changes `server_identity` under the same display name.
+- **Untested boundaries:** Live production server deployment or restart (not deployed, packaged, or released).
+- Availability: committed locally to `main` (not pushed, packaged, or deployed).
+
 ## 2026-12-04 — Local Desktop 172 `.pkg` & Android 112 sideload `.apk`
 
 - Built local install packages from consolidated `main` (including Side chat parity & attach-to-main-chat, Android Browser tab white-screen/reload recovery, remote `bulk` SSH tunnel failover, Cursor side-chat live steps, cross-server mail lifecycle sync, hub-auth Cursor/Codex startup wait & stale 503 recovery, Linux `pidfd_open` fallback, and active Cursor semantic paging fixes):

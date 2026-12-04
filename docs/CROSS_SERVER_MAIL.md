@@ -40,7 +40,10 @@ remote servers a hub manages.
   item's source and target. The source server is the end the hub read the
   item from, never a field of the item, so a remote cannot send to a chat it
   was not paired with. A remote that reports the hub's or another server's
-  identity is not relayed to or from.
+  identity is not relayed to or from, and the hub re-verifies `server_identity`
+  on remote outbox polls and reconnect health probes so an identity change on a
+  registered host drops the stale remote end rather than delivering by display
+  name.
 - The receiving server checks its own half of the pair before storing.
 - User delegation: a pair exists only because a user picked one of its two
   chats in the composer, so when the sender's turn is the user's own, the
@@ -60,11 +63,14 @@ remote servers a hub manages.
 Server-to-server, with the remote's own token through the hub's tunnel:
 
 ```text
-GET    /api/admin/cross-server/outbox?wait=S&hub=ID&state_version=V  due items and state_version; long poll up to 55 s
+GET    /api/admin/cross-server/outbox?wait=S&hub=ID&state_version=V  due items, state_version, and server_identity; long poll up to 55 s
+POST   /api/admin/cross-server/outbox/wake        bring forward backed-off pending items for a reconnected target (404-tolerant)
+POST   /api/admin/cross-server/outbox/delivered   list delivered-but-unread mail for backup-restore recovery (404-tolerant)
 GET    /api/admin/cross-server/outbox/{id}/attachments/{n}  a sent message's file
 POST   /api/admin/cross-server/outbox/{id}/result delivered | failed | pending (retry_after, hub)
 PUT    /api/admin/cross-server/inbox/{message_id}/attachments/{n}  a file of the mail delivered next
 POST   /api/admin/cross-server/inbox              store mail from a paired chat
+POST   /api/admin/cross-server/inbox/inspect      batch presence and read status for cross-server message ids (404-tolerant)
 POST   /api/admin/cross-server/receipts           a sent message was read
 POST   /api/admin/cross-server/titles             the paired chat gave this chat a title
 GET    /api/admin/cross-server/sessions/{id}      title/backend, for pairing
@@ -97,15 +103,38 @@ with that profile's token (the hub token); any other server is its own hub.
   pump takes only mail of pairs it created; the rest waits for its hub.
 - Request paths (the chat list, pairing) use the remotes the relay last found
   reachable and never probe; the relay probes the registry every 30 s.
-- An unreachable target is retried with backoff (15 s doubling, at most 10
-  min) and fails after 24 hours; the rest of that batch for the same target
-  waits without a call. When the receiving server refuses the item, the hub
+- For a valid pair, an unreachable target's `mail` and read-receipt items are
+  retried with bounded exponential backoff (15 s doubling, capped at 10 min)
+  and stay `pending` across outages longer than 24 hours until the target
+  reconnects or the pair or chat is explicitly removed, archived, or deleted;
+  the rest of that batch for the same target waits without a call. Stale
+  `title` items and items whose pair is not in the hub's registry still expire
+  after 24 hours. When the receiving server refuses the item, the hub
   reconciles that pair first: if the target chat is still active and was only
   missing its route half, the hub reinstalls the half and retries delivery
   once; otherwise the item fails at once with the specific reason (archived,
   deleted, or not paired). Removing a pair fails its undelivered mail. A
   failed mail shows on the sender's timeline; a failed title is written to the
   source server's log.
+- Reconnect and backup-restore recovery: on startup, newly discovered remotes,
+  remote reconnects after an outage (polled immediately with `wait=0` after
+  re-verifying `server_identity`), or `state_version` resets, the hub runs pair
+  reconciliation first and then recovers mail on active pairs:
+  - Delivered-but-unread reconciliation: the hub queries the source's
+    `delivered` mail with `read_at IS NULL` (`POST /api/admin/cross-server/outbox/delivered`)
+    and checks presence/read status on the target (`POST /api/admin/cross-server/inbox/inspect`).
+    Messages missing from the target (for example after restoring an older
+    backup with the same `server_identity` and `session_id`) are redelivered in
+    original order with their original `message_id`, `idempotency_key`, and
+    attachments; messages already present and read heal any missing read
+    receipt on the source without redelivering or waking the recipient;
+    messages already present and unread (or cancelled/excluded) are left alone.
+    Older remotes returning 404 skip redelivery rather than guessing.
+  - Immediate pending wake: after checking delivered-but-unread mail (so older
+    recovered messages stay ahead of newer pending ones), the hub wakes
+    backed-off `pending` outbox rows (`POST /api/admin/cross-server/outbox/wake`)
+    so queued mail and read receipts deliver without waiting out a 10 min
+    backoff.
 - Lifecycle sync: archiving, unarchiving, or deleting a paired chat increments
   that server's outbox `state_version` and wakes the hub's outbox long poll
   immediately. The hub batches `POST /api/admin/cross-server/inspect` (falling
@@ -144,8 +173,10 @@ with that profile's token (the hub token); any other server is its own hub.
   ([CROSS_CHAT_HANDOFFS_PLAN.md](CROSS_CHAT_HANDOFFS_PLAN.md#attachments)), with
   at most 64 MiB in one message: hub-to-remote links measured 100-400 KiB/s.
 - The sending server keeps a snapshot of each file in its state until the
-  message is delivered or failed; its outbox item lists each file's name,
-  size, SHA-256 and type.
+  receiving server confirms the message was read, or until the message fails,
+  the pair is removed, or the sending chat is deleted (so backup-restore
+  recovery can redeliver unread mail with its files intact); its outbox item
+  lists each file's name, size, SHA-256 and type.
 - For each file the hub downloads the snapshot from the sending server and
   uploads it to the receiving server, then delivers the message. A transfer
   fails when it stalls for 15 s or runs longer than 15 s plus one second per
@@ -170,5 +201,6 @@ with that profile's token (the hub token); any other server is its own hub.
   automatically on reconnect.
 - Delegation is attached only on the user's own turn, never on a steer, a
   scheduled job or a relayed turn.
-- Files the hub uploaded for a message that then fails before delivery (its
-  pair removed, or 24 hours passed) stay in the receiving server's state.
+- Files the hub uploaded for a message that then fails before delivery (for
+  example, its pair is removed or an unknown-pair message expires after 24
+  hours) stay in the receiving server's state.
