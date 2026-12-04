@@ -15,7 +15,9 @@ export function WorkingDirectoryInput({
   onCommit,
   defaultCwd,
   available,
-  showBrowseButton = false
+  showBrowseButton = false,
+  className,
+  hideUnavailableHint = false
 }: {
   value: string
   onChange: (value: string) => void
@@ -24,6 +26,8 @@ export function WorkingDirectoryInput({
   /** null: no Health yet, so support is unknown; show the connection notice, not the update notice. */
   available: boolean | null
   showBrowseButton?: boolean
+  className?: string
+  hideUnavailableHint?: boolean
 }) {
   useLocale()
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -88,6 +92,7 @@ export function WorkingDirectoryInput({
     if (!browseOpen || !completionEnabled) {
       browseRequestRef.current += 1
       setBrowseLoading(false)
+      if (!completionEnabled && browseOpen) setBrowseOpen(false)
       return
     }
     const request = ++browseRequestRef.current
@@ -207,7 +212,7 @@ export function WorkingDirectoryInput({
   const parentBrowsePath = parentDirectory(currentBrowsePath)
   const canBrowseUp = Boolean(currentBrowsePath && parentBrowsePath && parentBrowsePath !== currentBrowsePath)
 
-  return <div className={`working-directory-field${completionEnabled ? ' completion-enabled' : ''}${browseOpen ? ' picker-open' : ''}`}>
+  return <div className={`working-directory-field${completionEnabled ? ' completion-enabled' : ''}${browseOpen ? ' picker-open' : ''}${className ? ` ${className}` : ''}`}>
     <label className="working-directory-label" htmlFor={inputId}>{t("ui.WorkingDirectoryInput.WorkingDirectoryInput.working_directory_865e85c")}</label>
     <div className="working-directory-input-row">
       <div className="working-directory-combobox">
@@ -303,7 +308,7 @@ export function WorkingDirectoryInput({
         <button type="button" className="primary-button" disabled={browseLoading || !browseCompletion?.exists} onClick={useBrowseFolder}>{t("ui.WorkingDirectoryInput.WorkingDirectoryInput.use_this_folder_30cbaec")}</button>
       </footer>
     </section>}
-    {focused && !completionEnabled && <small className="working-directory-hint" role="status">{available
+    {focused && !completionEnabled && !hideUnavailableHint && <small className="working-directory-hint" role="status">{available
       ? t("ui.WorkingDirectoryInput.WorkingDirectoryInput.update_agentsdock_to_browse_folders_here_y_64f1f83")
       : available === null
         ? t('serverConnection.availableOnceConnected')

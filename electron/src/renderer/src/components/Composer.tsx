@@ -3308,6 +3308,7 @@ export function NewAgentDialog({
   useLocale()
   const catalog = useAppStore(state => state.runtimeCatalog)
   const defaultCwd = useAppStore(state => state.health?.default_cwd?.trim() || '')
+  const directoryCompletionAvailable = useAppStore(state => state.health ? state.health.capabilities?.working_directory_completion?.available === true : null)
   const handoverArchiveSupported = useAppStore(state => state.health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true)
   const folderListId = `new-agent-folders-${useId().replace(/:/g, '')}`
   const open = trigger !== null
@@ -3387,7 +3388,15 @@ export function NewAgentDialog({
         {servers.map(server => <option value={server.server_identity} key={server.server_identity}>{server.name || t('ui.composer.newAgent.hub')}</option>)}
       </select></label>}
       <label className={servers.length > 0 ? 'span-two' : undefined}><span>{t('ui.composer.newAgent.folder')}</span><input value={folder} onChange={event => setFolder(event.target.value)} list={folderListId} /><datalist id={folderListId}>{folders.map(item => <option key={item}>{item}</option>)}</datalist></label>
-      <label className="span-two"><span>{t('ui.composer.newAgent.workingDirectory')}</span><input value={cwd} onChange={event => setCwd(event.target.value)} placeholder={chosenDefaultCwd || t('ui.composer.newAgent.serverDefault')} spellCheck={false} /></label>
+      <WorkingDirectoryInput
+        className="span-two"
+        value={cwd}
+        onChange={setCwd}
+        defaultCwd={chosenDefaultCwd}
+        available={serverIdentity === null ? directoryCompletionAvailable : false}
+        hideUnavailableHint={serverIdentity !== null}
+        showBrowseButton
+      />
       <label className={hasReasoning ? undefined : 'span-two'}><span>{t('ui.composer.newAgent.model')}</span><select value={model} onChange={event => selectModel(event.target.value)}>{models.map(option => <option value={option.value} key={option.value || 'default'} disabled={option.locked}>{option.label}</option>)}</select></label>
       {hasReasoning && <label><span>{t('ui.composer.newAgent.reasoning')}</span><select value={effort} onChange={event => setEffort(event.target.value)}>{efforts.map(option => <option value={option.value} key={option.value || 'default'}>{option.label}</option>)}</select></label>}
       {handoverArchiveSupported && (

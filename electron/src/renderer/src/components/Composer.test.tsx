@@ -6082,6 +6082,69 @@ describe('Composer', () => {
     })))
   })
 
+  it('autocompletes working directories in the @New agent dialog on the local server only', async () => {
+    const complete = vi.fn().mockResolvedValue({
+      input: '/srv/',
+      resolved_path: '/srv',
+      exists: true,
+      base_path: '/srv',
+      suggestions: [{ name: 'api', path: '/srv/api' }],
+      truncated: false,
+      message: null
+    })
+    const chats = vi.fn().mockResolvedValue({
+      servers: [
+        { server_identity: 'server-a', name: '', chats: [] },
+        { server_identity: 'srv-l40', name: 'gpu-box', default_cwd: '/home/gpu', chats: [{ id: 'remote-1', title: 'Trainer', backend: 'codex', folder: 'Lab', cross_chat_handoff_supported: true }] }
+      ],
+      create_chats: true
+    } satisfies CrossServerChatsSnapshot)
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        agentRoutes: { list: vi.fn().mockResolvedValue({ routes: [], max_routes: 16 }) },
+        crossServer: { chats },
+        workingDirectories: { complete }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      activeProfileId: 'profile-a', profileGeneration: 7, connected: true,
+      profiles: [{ id: 'profile-a', name: 'Server', serverIdentity: 'server-a' } as PublicServerProfile],
+      sessions: [{ id: 'chat-1', title: 'Chat', backend: 'codex', folder: 'Research', cwd: '/srv/app' }],
+      health: {
+        ok: true,
+        default_cwd: '/srv',
+        capabilities: {
+          cross_chat_handoffs_v1: durableComposerCapability(),
+          cross_server_mail_v1: { available: true, required: false, message: '', action: null },
+          working_directory_completion: { available: true, required: false, message: '', action: null }
+        }
+      }
+    })
+    const user = userEvent.setup()
+    render(<Composer />)
+    const editor = screen.getByPlaceholderText('Message')
+
+    await user.type(editor, '@')
+    await user.click(await screen.findByRole('option', { name: /Create new agent/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'New agent' })
+    const workingDirectory = within(dialog).getByRole('combobox', { name: 'Working directory' })
+    await user.click(workingDirectory)
+    await user.type(workingDirectory, '/srv/')
+
+    await waitFor(() => expect(complete).toHaveBeenCalledWith('/srv/', 24))
+    await user.click(await within(dialog).findByRole('option', { name: /api/ }))
+    expect(workingDirectory).toHaveValue('/srv/api')
+
+    complete.mockClear()
+    await user.selectOptions(await within(dialog).findByRole('combobox', { name: 'Server' }), 'srv-l40')
+    const remoteWorkingDirectory = within(dialog).getByRole('textbox', { name: 'Working directory' })
+    await user.click(remoteWorkingDirectory)
+    expect(complete).not.toHaveBeenCalled()
+    expect(within(dialog).queryByText(/newer AgentsServer/i)).not.toBeInTheDocument()
+  })
+
   it('blocks a seventeenth chat reference with an explicit picker limit', async () => {
     const targetSessions = Array.from({ length: 16 }, (_, index) => ({
       id: `target-${index}`, title: `Target${index}`, backend: 'codex' as const
