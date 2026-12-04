@@ -58,11 +58,18 @@ def environment(env, access):
     return {**env, "GEMINI_API_KEY": access["accessToken"], "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{access['port']}"}
 
 
-def command(executable, permission):
+def supports_isolated_app_data(help_text):
+    return "--gemini-dir" in help_text and "--app-data-dir" in help_text
+
+
+def command(executable, permission, *, gemini_dir=None, app_data_dir=None):
     if permission not in PERMISSIONS:
         raise ValueError("Invalid Gemini permission mode.")
-    return [executable, "acp", "--disable-telemetry",
+    args = [executable, "acp", "--disable-telemetry",
             *(["--dangerously-skip-permissions"] if permission == "full_access" else [])]
+    if gemini_dir is not None and app_data_dir is not None:
+        args.extend(["--gemini-dir", str(gemini_dir), "--app-data-dir", str(app_data_dir)])
+    return args
 
 
 class AcpConnection:
@@ -352,22 +359,48 @@ def history_environment(env):
     return {**env, "GEMINI_API_KEY": "history", "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:9"}
 
 
-def read_store(executable, env, cwd, operation):
+def read_store(executable, env, cwd, operation, *, isolate=None):
     """Run ``operation(connection)`` with a CLI started for it, from a worker thread."""
     async def kill(proc):
         proc.kill()
         await proc.wait()
 
-    async def run():
-        proc = await asyncio.create_subprocess_exec(
-            *command(executable, "default"), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, cwd=cwd, env=env, limit=64 * 1024 * 1024)
-        connection = AcpConnection(proc)
+    if isolate is None:
         try:
-            await asyncio.wait_for(connection.start(), 60)
-            return await asyncio.wait_for(operation(connection), 120)
+            probe = subprocess.run(
+                [executable, "acp", "--help"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False, env=env,
+            )
+            isolate = supports_isolated_app_data((probe.stderr or "") + "\n" + (probe.stdout or ""))
+        except (OSError, subprocess.SubprocessError):
+            isolate = False
+
+    async def run():
+        app_dir = None
+        gemini_dir = None
+        rel_app_data = None
+        if isolate:
+            import shutil
+            import uuid
+            home = Path(env.get("HOME") or Path.home())
+            gemini_dir = home / ".gemini"
+            rel_app_data = f"antigravity-cli/.agentsdock-runs/read-{uuid.uuid4().hex}"
+            app_dir = gemini_history.prepare_isolated_app_data(home, rel_app_data, link_conversations=True)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *command(executable, "default", gemini_dir=gemini_dir, app_data_dir=rel_app_data),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, cwd=cwd, env=env, limit=64 * 1024 * 1024)
+            connection = AcpConnection(proc)
+            try:
+                await asyncio.wait_for(connection.start(), 60)
+                return await asyncio.wait_for(operation(connection), 120)
+            finally:
+                await connection.close(kill)
         finally:
-            await connection.close(kill)
+            if app_dir is not None:
+                import shutil
+                shutil.rmtree(app_dir, ignore_errors=True)
     return asyncio.run(run())
 
 

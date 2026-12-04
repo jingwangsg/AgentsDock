@@ -1,3 +1,27 @@
+diff --git a/src/components/KeyboardAvoidingView/hooks.ts b/src/components/KeyboardAvoidingView/hooks.ts
+--- a/src/components/KeyboardAvoidingView/hooks.ts
++++ b/src/components/KeyboardAvoidingView/hooks.ts
+@@ -41,6 +41,10 @@ export const useKeyboardAnimation = () => {
+ 
+         progress.value = e.progress;
+         height.value = e.height;
++        if (e.height > 0 && e.progress === 1) {
++          isClosed.value = false;
++          heightWhenOpened.value = e.height;
++        }
+       },
+       onInteractive: (e) => {
+         "worklet";
+@@ -52,6 +56,9 @@ export const useKeyboardAnimation = () => {
+         "worklet";
+ 
+         isClosed.value = e.height === 0;
++        if (e.height > 0) {
++          heightWhenOpened.value = e.height;
++        }
+ 
+         height.value = e.height;
+         progress.value = e.progress;
 diff --git a/src/components/KeyboardAvoidingView/index.tsx b/src/components/KeyboardAvoidingView/index.tsx
 index ec2ee2961c89f815bcd2a2b710df52ef898c8fe9..fe6763f19f78b5b05b188d491562d9c6f2ebace9 100644
 --- a/src/components/KeyboardAvoidingView/index.tsx

@@ -23,6 +23,7 @@ const updaterNative = read('modules/agentsdock-android-updater/android/src/main/
 const updaterUi = read('src/components/AndroidUpdater.tsx')
 const updaterStore = read('src/store/useAndroidUpdaterStore.ts')
 const chatScreen = read('src/components/ChatScreen.tsx')
+const keyboardControllerPatch = read('patches/react-native-keyboard-controller@1.21.9.patch')
 
 test('Android release identity, LAN access, keyboard resize, icon, and notification metadata are explicit', () => {
   assert.equal(config.android.package, 'com.zhengyiluo.agentsdock')
@@ -65,9 +66,11 @@ test('Android AsyncStorage holds the chat snapshot cache instead of its 6 MB def
 
 test('Android chat body consumes edge-to-edge IME insets instead of sitting under the keyboard', () => {
   assert.equal(config.android.softwareKeyboardLayoutMode, 'resize')
-  assert.match(chatScreen, /behavior=\{Platform\.OS === 'ios' \? 'padding' : Platform\.OS === 'android' \? 'height' : undefined\}/)
-  assert.match(chatScreen, /automaticOffset=\{Platform\.OS === 'android'\}/)
-  assert.match(chatScreen, /paddingBottom: Platform\.OS === 'ios'[\s\S]*?: keyboardVisible \? 0 : insets\.bottom/)
+  assert.match(chatScreen, /function AndroidKeyboardBody\(\{ bottomInset, children \}: \{ bottomInset: number; children: ReactNode \}\) \{[\s\S]*?useReanimatedKeyboardAnimation\(\)[\s\S]*?paddingBottom: Math\.max\(-height\.value, bottomInset\)/)
+  assert.match(chatScreen, /Platform\.OS === 'android' \? \(\s*<AndroidKeyboardBody bottomInset=\{insets\.bottom\}>\{bodyChildren\}<\/AndroidKeyboardBody>/)
+  assert.match(chatScreen, /paddingBottom: Platform\.OS === 'ios'[\s\S]*?: Platform\.OS === 'android'[\s\S]*?\? 0[\s\S]*?: keyboardVisible \? 0 : insets\.bottom/)
+  assert.match(keyboardControllerPatch, /src\/components\/KeyboardAvoidingView\/hooks\.ts/)
+  assert.match(keyboardControllerPatch, /e\.height > 0 && e\.progress === 1[\s\S]*?heightWhenOpened\.value = e\.height/)
 })
 
 test('Android sideload updater is signer-pinned while the Play flavor has no install permission', () => {

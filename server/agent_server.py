@@ -64051,8 +64051,10 @@ def probe_runtime(backend: str) -> dict[str, Any]:
         try:
             version = safe_runtime_version(runtime_command([exe, "--version"]).stdout)
             # The CLI prints a subcommand's help on stderr.
-            if not version or "--disable-telemetry" not in runtime_command([exe, "acp", "--help"]).stderr:
+            acp_help = runtime_command([exe, "acp", "--help"]).stderr
+            if not version or "--disable-telemetry" not in acp_help:
                 raise RuntimeError("Incompatible Antigravity CLI")
+            isolated_app_data = gemini_agent_client.supports_isolated_app_data(acp_help)
             # The CLI lists the models it offers with a Gemini API key only with this setting, so it runs in a scratch
             # home. The key is not used: listing models sends no request.
             with tempfile.TemporaryDirectory(prefix="agentsdock-agy-") as home:
@@ -64099,7 +64101,7 @@ def probe_runtime(backend: str) -> dict[str, Any]:
             return runtime_diagnostic_payload(backend, "error", installed=True, authenticated=None, version=version,
                                              message="The Antigravity CLI is incompatible or could not be checked.")
         return {**runtime_diagnostic_payload(backend, "ready", installed=True, authenticated=True, version=version,
-                    executable=exe), "_gemini_families": available}
+                    executable=exe), "_gemini_families": available, "_gemini_isolated_app_data": isolated_app_data}
     if backend == BACKEND_OPENCODE:
         (
             resolved,
@@ -76477,6 +76479,7 @@ async def run_gemini(
     cwd = None
     env = None
     memory = None
+    isolated_app_dir: Path | None = None
     # The chat's goal before this turn's /goal set one; restored when the CLI kept no conversation.
     goal_replaced = False
     goal_before: dict[str, Any] | None = None
@@ -76561,7 +76564,23 @@ async def run_gemini(
         env = gemini_agent_client.environment(agent_runner_env(session_id), access)
         add_provider_no_proxy_environment(env, "127.0.0.1")
         permission = sess.get("gemini_permission_mode") or gemini_agent_client.DEFAULT_PERMISSION_MODE
-        cmd = gemini_agent_client.command(sess["_gemini_executable"], permission)
+        gemini_dir = rel_app_data = None
+        if sess.get("_gemini_isolated_app_data"):
+            # Isolate each chat/run from ~/.gemini/antigravity-cli/jetbox_summaries_proto.pb so concurrent
+            # `agy acp` processes never auto-revive and overwrite each other's live SQLite conversations.
+            safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", run_id if standalone_provider_context else session_id)
+            rel_app_data = (
+                f"antigravity-cli/.agentsdock-runs/{safe_id}"
+                if standalone_provider_context
+                else f"antigravity-cli/.agentsdock-sessions/{safe_id}"
+            )
+            isolated_app_dir = await asyncio.to_thread(
+                gemini_history.prepare_isolated_app_data, Path.home(), rel_app_data, resume_id=resume,
+            )
+            gemini_dir = Path.home() / ".gemini"
+        cmd = gemini_agent_client.command(
+            sess["_gemini_executable"], permission, gemini_dir=gemini_dir, app_data_dir=rel_app_data,
+        )
         # A rewind to this turn continues a copy of the conversation that keeps the prompts it had before this run
         # (0: a new conversation). Nothing is recorded for a standalone run, whose conversation is not the chat's, or
         # when the store cannot be read; a rewind then refuses.
@@ -76655,6 +76674,15 @@ async def run_gemini(
                     await connection.close(terminate)
                 elif proc is not None and proc.returncode is None:
                     await terminate(proc)
+                if isolated_app_dir is not None:
+                    if native_id and not standalone_provider_context:
+                        await asyncio.to_thread(
+                            gemini_history.sync_conversation_back, Path.home(), isolated_app_dir, native_id,
+                        )
+                    elif standalone_provider_context:
+                        await asyncio.to_thread(shutil.rmtree, isolated_app_dir, True)
+                    else:
+                        await asyncio.to_thread(gemini_history.clear_revival_state, isolated_app_dir)
                 if stderr_task is not None:
                     stderr = await finish_bounded_process_stream(stderr_task)
                     if failure:
@@ -81918,7 +81946,12 @@ async def _start_turn_locked(
         if provider_context_mode == "chat":
             sess = await STORE.mark_backend_started(session_id, str(backend))
         if backend == BACKEND_GEMINI:
-            sess = {**sess, "_gemini_executable": runtime_status["_executable"], "_gemini_default_model": default}
+            sess = {
+                **sess,
+                "_gemini_executable": runtime_status["_executable"],
+                "_gemini_default_model": default,
+                "_gemini_isolated_app_data": bool(runtime_status.get("_gemini_isolated_app_data")),
+            }
         if backend in (BACKEND_CURSOR, BACKEND_OPENCODE):
             # Keep the exact compatibility-probed executable pinned through
             # admission; mark_backend_started returns a fresh durable snapshot.
@@ -93309,7 +93342,7 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
         requested_cwd = str(session.get("cwd") or DEFAULT_CWD)
         cwd = existing_cwd(requested_cwd)
         copy_id = str(uuid.uuid4())
-        answer = executable = copying = None
+        answer = executable = copying = side_app_dir = None
         with ExitStack() as resources:
             try:
                 if str(Path(requested_cwd).expanduser()) != cwd:
@@ -93362,9 +93395,18 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                             step["output"] = data["output"][-2000:]
                         await on_step(step)
 
+                side_gemini_dir = side_rel_app_data = None
+                if runtime.get("_gemini_isolated_app_data"):
+                    side_rel_app_data = f"antigravity-cli/.agentsdock-runs/side-{copy_id}"
+                    side_app_dir = await asyncio.to_thread(
+                        gemini_history.prepare_isolated_app_data, Path.home(), side_rel_app_data, resume_id=copy_id,
+                    )
+                    side_gemini_dir = Path.home() / ".gemini"
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable, str(CURSOR_PROCESS_GUARD), "--parent-pid", str(os.getpid()), "--",
-                    *gemini_agent_client.command(executable, permission),
+                    *gemini_agent_client.command(
+                        executable, permission, gemini_dir=side_gemini_dir, app_data_dir=side_rel_app_data,
+                    ),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                     cwd=cwd, env=env, limit=PROCESS_STREAM_LIMIT, start_new_session=True)
                 connection = gemini_agent_client.AcpConnection(
@@ -93406,6 +93448,9 @@ class AntigravitySideChat(side_questions.SideChatCarrier):
                 logger.warning("Side chat in a copy of the Antigravity conversation failed error_type=%s", type(exc).__name__)
                 answer = None
             finally:
+                if side_app_dir is not None:
+                    with suppress(Exception):
+                        shutil.rmtree(side_app_dir, ignore_errors=True)
                 if copying is not None:
                     async def remove():
                         # A worker thread cannot be cancelled: the copy it makes is removed once it is done. A failed
@@ -104430,6 +104475,7 @@ async def search_chats(
                 "id": session_id,
                 "title": title,
                 "folder": folder or None,
+                "cwd": str(session.get("cwd") or "").strip() or None,
                 "backend": session.get("backend") or DEFAULT_BACKEND,
                 # The session id, the provider's own, as the chat header shows it; `id` is the chat id.
                 # The @ picker finds a chat by either. List summaries omit provider ids; this record may
@@ -109262,11 +109308,15 @@ async def stop_turn(
             manager=codex_manager,
         )
     if active and active.get("acp_cancel") is not None:
-        # The Antigravity CLI ends its turn on session/cancel and records it as cancelled; the process ends after.
+        # The Antigravity CLI ends its turn on session/cancel and records it as cancelled; give run_gemini's
+        # stdin-close teardown a brief moment to flush SQLite and exit cleanly before sending SIGTERM.
         await active["acp_cancel"]()
+        if proc and proc.returncode is None:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
     # The app-server process may serve multiple Codex chats and must never be
     # terminated as a per-chat Stop action.
-    if proc and active.get("transport") != CODEX_TRANSPORT_APP_SERVER:
+    if proc and proc.returncode is None and active.get("transport") != CODEX_TRANSPORT_APP_SERVER:
         stop_grace = (
             max(STOP_GRACE_SECONDS, CURSOR_GUARD_TEARDOWN_GRACE_SECONDS)
             if active.get("backend") == BACKEND_CURSOR

@@ -25,6 +25,7 @@ const mocks = {
     export const useColorScheme=()=>fixture.scheme; export const useWindowDimensions=()=>({width:fixture.width,height:844,scale:3,fontScale:1});
     export const Alert={alert:(...args)=>fixture.alerts.push(args)};`,
   'react-native-safe-area-context': `export const SafeAreaView='SafeAreaView'; export const useSafeAreaInsets=()=>({top:0,bottom:0,left:0,right:0});`,
+  'react-native-keyboard-controller': `export const KeyboardAvoidingView='KeyboardAvoidingView'; export const KeyboardController={async dismiss(){},isVisible:()=>false}; export const useGenericKeyboardHandler=()=>{}; export const useReanimatedKeyboardAnimation=()=>({height:{value:0},progress:{value:0}});`,
   'expo-image': `export const Image='Image';`,
   'expo-document-picker': `export async function getDocumentAsync(){return {canceled:true}}`,
   'expo-image-picker': `export async function launchImageLibraryAsync(){return {canceled:true}}`,
@@ -1099,4 +1100,36 @@ test('captured server row cannot select after same-profile recipient reload and 
   const second=await renderPicker()
   try{assert.equal(byID(second.renderer,'team-target-refresh').length,1);empty=false;await click(second.renderer,'team-target-refresh');assert.ok(recipient(second.renderer))}
   finally{await act(async()=>second.renderer.unmount())}
+})
+
+test('active Antigravity (gemini) chat enables Run now on queued turns and Steer on live drafts',async()=>{
+  const ranNow=[]
+  const session={id:'chat',title:'AGY',backend:'gemini'}
+  const queued={queued_id:'q-agy',session_id:'chat',prompt:'go on',file_ids:[],position:1}
+  reset({
+    sessions:[session],
+    activeSessionIds:new Set(['chat']),
+    health:{...health(),capabilities:{...health().capabilities,gemini_backend:{available:true,version:1}}},
+    runtime:{backends:{gemini:{available:true,models:[{value:'gcp/google/gemini-4-argon',label:'Argon'}],efforts:[]}}},
+    snapshots:{chat:{session,events:[],queuedTurns:[queued],files:[],hasMoreEvents:false,filesTotal:0}},
+    runQueuedNow:async(...args)=>{ranNow.push(args);return true},
+  })
+  const renderer=await render()
+  try{
+    const runNow=renderer.root.findAllByType('Pressable').find(node=>node.props.accessibilityLabel==='Run queued message now')
+    assert.ok(runNow)
+    assert.equal(runNow.props.disabled,false)
+    await act(async()=>runNow.props.onPress())
+    assert.deepEqual(ranNow,[['chat','q-agy',1]])
+
+    await type(renderer,'switch now')
+    const steer=byID(renderer,'chat-send-now')[0]
+    assert.ok(steer)
+    assert.equal(steer.props.accessibilityLabel,'Steer current turn')
+    assert.equal(steer.props.disabled,false)
+    await act(async()=>steer.props.onPress())
+    assert.equal(fixture.sends.length,1)
+    assert.equal(fixture.sends[0][0],true)
+    assert.equal(fixture.sends[0][2],'chat')
+  }finally{await act(async()=>renderer.unmount())}
 })

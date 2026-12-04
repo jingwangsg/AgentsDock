@@ -27,6 +27,7 @@ import { secureRandomUUID } from '../lib/browser-crypto'
 import { backendLabel, shortRelativeTime } from '../lib/format'
 import { useLocale } from '../lib/i18n'
 import { captureWorkspaceScope } from '../lib/workspace-preferences'
+import { collectWorkingDirectoryCandidates, filterWorkingDirectoryCandidates, workingDirectoryCandidateLabel } from '../lib/working-directory-path'
 import { useAppStore } from '../store/app-store'
 import { BackendMark } from './BackendMark'
 import { MarkdownContent } from './MarkdownContent'
@@ -162,6 +163,7 @@ export function GroupChatPane({
               id: session.id,
               title: session.title,
               folder: session.folder ?? null,
+              cwd: session.cwd ?? null,
               backend: session.backend,
               cross_chat_handoff_supported: true,
               updated_at: session.updated_at ? String(session.updated_at) : null
@@ -832,6 +834,14 @@ function CreateGroupAgentModal({
   const requestIdRef = useRef<string>(secureRandomUUID())
 
   const selectedServer = servers.find(s => s.server_identity === serverIdentity)
+  const localServerIdentity = useAppStore(state => state.health?.server_identity ?? '')
+  const cwdCandidates = useMemo(() => {
+    if (selectedServer && selectedServer.server_identity === localServerIdentity) {
+      return collectWorkingDirectoryCandidates([], useAppStore.getState().sessions, selectedServer.default_cwd)
+    }
+    return collectWorkingDirectoryCandidates([], selectedServer?.chats ?? [], selectedServer?.default_cwd)
+  }, [selectedServer, localServerIdentity])
+  const visibleCwdCandidates = useMemo(() => filterWorkingDirectoryCandidates(cwdCandidates, cwd), [cwdCandidates, cwd])
 
   const submit = async () => {
     if (!serverIdentity || submitting) return
@@ -915,6 +925,23 @@ function CreateGroupAgentModal({
             <span>{t('groupChat.cwd')}</span>
             <input className="text-input" value={cwd} placeholder={t('groupChat.cwdPlaceholder')} onChange={event => setCwd(event.target.value)} />
           </label>
+          {visibleCwdCandidates.length > 0 && (
+            <div className="new-agent-cwd-candidates" role="group" aria-label={t('groupChat.cwd')}>
+              {visibleCwdCandidates.map(candidate => (
+                <button
+                  key={candidate}
+                  type="button"
+                  className={`new-agent-cwd-candidate${cwd.trim() === candidate ? ' active' : ''}`}
+                  aria-pressed={cwd.trim() === candidate}
+                  title={candidate}
+                  onClick={() => setCwd(candidate)}
+                >
+                  <strong>{workingDirectoryCandidateLabel(candidate)}</strong>
+                  <small>{candidate}</small>
+                </button>
+              ))}
+            </div>
+          )}
           {localError && <div className="group-chat-form-error">{localError}</div>}
           <div className="modal-actions">
             <button type="button" className="quiet-button" onClick={onClose}>{t('groupChat.cancel')}</button>

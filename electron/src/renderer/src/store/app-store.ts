@@ -2026,7 +2026,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ error: runtimeError })
       return false
     }
-    if (steer && (currentTarget.backend === 'opencode' || currentTarget.backend === 'gemini') && get().activeSessionIds.has(sessionId)) {
+    if (steer && currentTarget.backend === 'opencode' && get().activeSessionIds.has(sessionId)) {
       set({ error: t('composer.runtimeSteerUnavailable') }); return false
     }
     const admissionToken = options?.admissionToken ?? get().beginTurnAdmission(sessionId)

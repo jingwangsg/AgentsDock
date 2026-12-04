@@ -11,8 +11,10 @@ export const Line = 'Line'
 export const Polyline = 'Polyline'
 export const Polygon = 'Polygon'
 export const G = 'G'
-export const KeyboardController = { async dismiss(_options?: unknown) {} }
+export const KeyboardController = { async dismiss(_options?: unknown) {}, isVisible: () => false }
 export const KeyboardAvoidingView = 'KeyboardAvoidingView'
+export const useGenericKeyboardHandler = () => {}
+export const useReanimatedKeyboardAnimation = () => ({ height: { value: 0 }, progress: { value: 0 } })
 export let mockImagePickerResult: { canceled: boolean; assets: Array<{ uri: string; fileName?: string; mimeType?: string }> } = { canceled: true, assets: [] }
 export function setMockImagePickerResult(next: typeof mockImagePickerResult): void { mockImagePickerResult = next }
 export async function launchImageLibraryAsync() { return mockImagePickerResult }

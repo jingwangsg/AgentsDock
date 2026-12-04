@@ -129,6 +129,7 @@ import { useNoHealthConnectionLabel } from './ServerSelector'
 import { ShortcutTooltip } from './ShortcutTooltip'
 import { WorkingDirectoryInput } from './WorkingDirectoryInput'
 import { WorkingDirectoryPopover } from './WorkingDirectoryPopover'
+import { collectWorkingDirectoryCandidates, filterWorkingDirectoryCandidates, workingDirectoryCandidateLabel } from '../lib/working-directory-path'
 import { DialogShell } from './DialogShell'
 
 const EMPTY_UPLOADS: AgentFile[] = []
@@ -1314,7 +1315,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
 
   const send = async (steer = false, promptOverride?: string, consumeComposer = true) => {
     if (writeDisabled) return
-    if (steer && running && (session?.backend === 'opencode' || session?.backend === 'gemini')) { useAppStore.getState().setError(t('composer.runtimeSteerUnavailable')); return }
+    if (steer && running && session?.backend === 'opencode') { useAppStore.getState().setError(t('composer.runtimeSteerUnavailable')); return }
     if (!profileIsActive(activeProfileId, profileGeneration)) return
     let steerConsent: InboundDeliveryConsent | undefined
     if (steer && selectedId) {
@@ -1692,7 +1693,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   }
 
   const steerFirstQueued = async () => {
-    if (running && (session?.backend === 'opencode' || session?.backend === 'gemini')) { reportActionError(t('composer.runtimeSteerUnavailable')); return }
+    if (running && session?.backend === 'opencode') { reportActionError(t('composer.runtimeSteerUnavailable')); return }
     if (writeDisabled) return
     if (!selectedId || !steeringScope) return
     if (!profileIsActive(activeProfileId, profileGeneration)) return
@@ -2370,7 +2371,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
             }
             if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
               event.preventDefault()
-              const forceSend = (event.metaKey || event.ctrlKey) && !steeringPending && session.backend !== 'opencode' && session.backend !== 'gemini'
+              const forceSend = (event.metaKey || event.ctrlKey) && !steeringPending && session.backend !== 'opencode'
               if (canSend) void send(forceSend)
               else if (
                 (event.metaKey || event.ctrlKey)
@@ -2529,7 +2530,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
             }}
             title={stopping ? t("ui.Composer.Composer.stopping_agent_ec42789") : t("ui.Composer.Composer.stop_f9da57a", { "provider": String(session.title) })}
           ><span className="activity-ring" /><Square size={12} fill="currentColor" /><span className="stop-button-label">{stopping ? t("ui.Composer.Composer.stopping_bbe8574") : t("ui.Composer.Composer.stop_cae7d57")}</span></button>}
-          <ShortcutTooltip shortcut={running && session.backend !== 'opencode' && session.backend !== 'gemini' ? ['sendMessage', 'steerMessage'] : 'sendMessage'} label={running ? session.backend === 'opencode' || session.backend === 'gemini' ? t("ui.Composer.Composer.queue_message_891d4ef") : activeCodexGoal ? t('composer.queueMessageDuringGoal') : t("ui.Composer.Composer.queue_message_steer_now_eea53cb") : t("ui.Composer.Composer.send_message_93a26b1")}><button className="send-button" aria-label={sessionId === undefined ? (running ? t("ui.Composer.Composer.queue_message_891d4ef") : t("ui.Composer.Composer.send_message_93a26b1")) : t(running ? 'ui.composer.queueFor' : 'ui.composer.sendTo', { title: session.title })} disabled={!canSend} onClick={() => void send()}><Send size={17} /></button></ShortcutTooltip>
+          <ShortcutTooltip shortcut={running && session.backend !== 'opencode' ? ['sendMessage', 'steerMessage'] : 'sendMessage'} label={running ? session.backend === 'opencode' ? t("ui.Composer.Composer.queue_message_891d4ef") : activeCodexGoal ? t('composer.queueMessageDuringGoal') : t("ui.Composer.Composer.queue_message_steer_now_eea53cb") : t("ui.Composer.Composer.send_message_93a26b1")}><button className="send-button" aria-label={sessionId === undefined ? (running ? t("ui.Composer.Composer.queue_message_891d4ef") : t("ui.Composer.Composer.send_message_93a26b1")) : t(running ? 'ui.composer.queueFor' : 'ui.composer.sendTo', { title: session.title })} disabled={!canSend} onClick={() => void send()}><Send size={17} /></button></ShortcutTooltip>
         </div>
       </fieldset>
       <div className="drop-overlay" role="status" aria-label={dropActive ? t("ui.Composer.Composer.drop_to_attach_34a7a63") : undefined} aria-live="polite" aria-atomic="true" aria-hidden={!dropActive}>
@@ -3359,6 +3360,14 @@ export function NewAgentDialog({
   const serverName = chosenServer?.name ?? ''
   // This server is not in `servers`; its own health names its default directory.
   const chosenDefaultCwd = serverIdentity === null ? defaultCwd : chosenServer?.default_cwd ?? ''
+  const cwdCandidates = useMemo(() => {
+    if (!open) return []
+    if (serverIdentity === null) {
+      return collectWorkingDirectoryCandidates([session.cwd], useAppStore.getState().sessions, defaultCwd)
+    }
+    return collectWorkingDirectoryCandidates([], chosenServer?.chats ?? [], chosenServer?.default_cwd)
+  }, [open, serverIdentity, session.cwd, defaultCwd, chosenServer])
+  const visibleCwdCandidates = useMemo(() => filterWorkingDirectoryCandidates(cwdCandidates, cwd), [cwdCandidates, cwd])
   return <DialogShell
     open={open}
     onOpenChange={onOpenChange}
@@ -3397,6 +3406,23 @@ export function NewAgentDialog({
         hideUnavailableHint={serverIdentity !== null}
         showBrowseButton
       />
+      {visibleCwdCandidates.length > 0 && (
+        <div className="new-agent-cwd-candidates span-two" role="group" aria-label={t('ui.composer.newAgent.workingDirectory')}>
+          {visibleCwdCandidates.map(candidate => (
+            <button
+              key={candidate}
+              type="button"
+              className={`new-agent-cwd-candidate${cwd.trim() === candidate ? ' active' : ''}`}
+              aria-pressed={cwd.trim() === candidate}
+              title={candidate}
+              onClick={() => setCwd(candidate)}
+            >
+              <strong>{workingDirectoryCandidateLabel(candidate)}</strong>
+              <small>{candidate}</small>
+            </button>
+          ))}
+        </div>
+      )}
       <label className={hasReasoning ? undefined : 'span-two'}><span>{t('ui.composer.newAgent.model')}</span><select value={model} onChange={event => selectModel(event.target.value)}>{models.map(option => <option value={option.value} key={option.value || 'default'} disabled={option.locked}>{option.label}</option>)}</select></label>
       {hasReasoning && <label><span>{t('ui.composer.newAgent.reasoning')}</span><select value={effort} onChange={event => setEffort(event.target.value)}>{efforts.map(option => <option value={option.value} key={option.value || 'default'}>{option.label}</option>)}</select></label>}
       {handoverArchiveSupported && (
@@ -4320,7 +4346,7 @@ const QueueShelf = memo(function QueueShelf({
   }
   const saveEdit = async (steer = false) => {
     if (!editing || savingEdit) return
-    if (steer && running && (sourceSession?.backend === 'opencode' || sourceSession?.backend === 'gemini')) { reportActionError(t('composer.runtimeSteerUnavailable')); return }
+    if (steer && running && sourceSession?.backend === 'opencode') { reportActionError(t('composer.runtimeSteerUnavailable')); return }
     if (!profileIsActive(profileId, profileGeneration)) return
     let steerConsent: InboundDeliveryConsent | undefined
     if (steer) {
@@ -4716,7 +4742,7 @@ function QueuedRow({ profileId, profileGeneration, steeringScope, turn, sessionI
   useLocale()
   const steeringBlocked = useAppStore(state => {
     const backend = state.sessions.find(session => session.id === sessionId)?.backend
-    return running && (backend === 'opencode' || backend === 'gemini')
+    return running && backend === 'opencode'
   })
   const agentMessage = isAsyncAgentQueuedTurn(turn)
   const senderTitle = useAppStore(state => agentMessage ? liveChatTitle(state, turn.source_session_id, turn.source_title) || t('timeline.ui.unknownAgent') : null)

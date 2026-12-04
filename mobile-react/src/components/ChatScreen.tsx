@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useReducer, useState } from 'react'
+import { useCallback, useEffect, useReducer, useState, type ReactNode } from 'react'
 import { AppState, DeviceEventEmitter, Keyboard, Platform, StyleSheet, View } from 'react-native'
 import { Alert } from '../lib/alert'
-import { KeyboardAvoidingView, KeyboardController, useGenericKeyboardHandler } from 'react-native-keyboard-controller'
-import { runOnJS } from 'react-native-reanimated'
+import { KeyboardAvoidingView, KeyboardController, useGenericKeyboardHandler, useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller'
+import Reanimated, { runOnJS, useAnimatedStyle } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { initialIOSKeyboardLifecycle, IOS_KEYBOARD_HIDE_FALLBACK_MS, reduceIOSKeyboardLifecycle } from '../lib/keyboard-lifecycle'
 import { usePalette } from '../theme'
@@ -27,6 +27,18 @@ import { OPEN_WORKSPACE_PATH_EVENT, type OpenWorkspacePathRequest } from '../lib
 import { isWelcomeSession } from '../lib/welcome-session'
 import { useFileViewer } from './file-viewer/FileViewerContext'
 
+function AndroidKeyboardBody({ bottomInset, children }: { bottomInset: number; children: ReactNode }) {
+  // Edge-to-edge Android draws the chat body flush to the bottom of the window.
+  // Driving paddingBottom directly from KeyboardProvider's live IME height
+  // (floored by the navigation-bar safe area) tracks IME toolbar/candidate-strip
+  // resizes, foldable geometry changes, and chat switches without stale frames.
+  const { height } = useReanimatedKeyboardAnimation()
+  const animatedStyle = useAnimatedStyle(() => ({
+    paddingBottom: Math.max(-height.value, bottomInset),
+  }), [bottomInset])
+  return <Reanimated.View style={[styles.body, animatedStyle]}>{children}</Reanimated.View>
+}
+
 export function ChatScreen({ sessionId, compact, inlineInspectorAvailable, sidebarCollapsed, onToggleSidebar, onBack, onOptions, onSearch, onToggleInspector, onReview, onChanges, onSetupServer, onOpenMcp, onShellAction }: { sessionId: string; compact: boolean; inlineInspectorAvailable: boolean; sidebarCollapsed: boolean; onToggleSidebar: () => void; onBack: () => void; onOptions: () => void; onSearch: () => void; onToggleInspector: () => void; onReview: (runId: string) => void; onChanges: () => void; onSetupServer: () => void; onOpenMcp: () => void; onShellAction: (action: ComposerShellAction) => void }) {
   const colors = usePalette()
   const insets = useSafeAreaInsets()
@@ -50,12 +62,18 @@ export function ChatScreen({ sessionId, compact, inlineInspectorAvailable, sideb
     dispatchIOSKeyboard({ type: 'keyboard-did-hide' })
     setKeyboardSettleRequest(value => value + 1)
   }, [])
+  const syncNonIOSKeyboardEnd = useCallback((visible: boolean) => {
+    if (Platform.OS === 'ios') return
+    setNonIOSKeyboardVisible(visible)
+    setKeyboardSettleRequest(value => value + 1)
+  }, [])
   useGenericKeyboardHandler({
     onEnd: event => {
       'worklet'
       if (event.height <= 0) runOnJS(completeIOSKeyboardControllerHide)()
+      runOnJS(syncNonIOSKeyboardEnd)(event.height > 0)
     },
-  }, [completeIOSKeyboardControllerHide])
+  }, [completeIOSKeyboardControllerHide, syncNonIOSKeyboardEnd])
   useEffect(() => {
     let hideFallbackTimer: ReturnType<typeof setTimeout> | null = null
     const cancelHideFallback = () => {
@@ -140,42 +158,47 @@ export function ChatScreen({ sessionId, compact, inlineInspectorAvailable, sideb
     })
     return () => subscription.remove()
   }, [openAbsoluteFile, openWorkspace, sessionId])
+  const bodyChildren = (
+    <>
+      <View style={styles.timeline}>
+        <Timeline sessionId={sessionId} scrollRequest={scrollRequest} keyboardVisible={keyboardVisible} keyboardSettleRequest={keyboardSettleRequest} bottomInset={0} onReview={onReview} />
+      </View>
+      {!welcome ? <RunActivityBar sessionId={sessionId} /> : null}
+      {!welcome ? <CodexInteractionShelf /> : null}
+      {!welcome ? <ClaudeInteractionShelf /> : null}
+      <View
+        style={[styles.composerDock, {
+          paddingBottom: Platform.OS === 'ios'
+            ? iosKeyboard.avoidanceEnabled ? 0 : insets.bottom
+            : Platform.OS === 'android'
+              ? 0
+              : keyboardVisible ? 0 : insets.bottom,
+        }]}
+      >
+        <Composer sessionId={sessionId} keyboardVisible={composerKeyboardConstrained} onSent={() => setScrollRequest(value => value + 1)} onOpenMcp={onOpenMcp} onShellAction={onShellAction} />
+      </View>
+    </>
+  )
   const content = (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
       <ChatHeader sessionId={sessionId} compact={compact} inlineInspectorAvailable={inlineInspectorAvailable} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={onToggleSidebar} onBack={onBack} onOptions={onOptions} onSearch={onSearch} onFiles={() => { trackEvent('open_file_clicked'); dismissAppKeyboard(); openWorkspace(sessionId) }} outputsOpen={outputsOpen} onOutputs={() => { dismissAppKeyboard(); setOutputsOpen(true) }} onToggleInspector={onToggleInspector} onSetupServer={onSetupServer} />
       {!welcome && backend ? <RuntimeHealthNotice backend={backend} sessionId={sessionId} /> : null}
-      <KeyboardAvoidingView
-            style={styles.body}
-            behavior={Platform.OS === 'ios' ? 'padding' : Platform.OS === 'android' ? 'height' : undefined}
-            enabled={Platform.OS !== 'ios' || iosKeyboard.avoidanceEnabled}
-            // Expo's edge-to-edge Android root deliberately preserves the full
-            // window instead of applying adjustResize padding. Measure this
-            // chat body in screen coordinates and shrink it by the actual IME
-            // overlap so the absolute mobile pane cannot remain under the
-            // keyboard. iOS keeps its explicit, deterministic safe-area offset.
-            automaticOffset={Platform.OS === 'android'}
-            // App.tsx lays this view out below the top safe area, while iOS reports
-            // keyboard frames in full-screen coordinates. Correct that offset or
-            // the composer toolbar can remain underneath the keyboard on notched
-            // and Dynamic Island phones.
-            keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
-          >
-            <View style={styles.timeline}>
-              <Timeline sessionId={sessionId} scrollRequest={scrollRequest} keyboardVisible={keyboardVisible} keyboardSettleRequest={keyboardSettleRequest} bottomInset={0} onReview={onReview} />
-            </View>
-            {!welcome ? <RunActivityBar sessionId={sessionId} /> : null}
-            {!welcome ? <CodexInteractionShelf /> : null}
-            {!welcome ? <ClaudeInteractionShelf /> : null}
-            <View
-              style={[styles.composerDock, {
-                paddingBottom: Platform.OS === 'ios'
-                  ? iosKeyboard.avoidanceEnabled ? 0 : insets.bottom
-                  : keyboardVisible ? 0 : insets.bottom,
-              }]}
-            >
-              <Composer sessionId={sessionId} keyboardVisible={composerKeyboardConstrained} onSent={() => setScrollRequest(value => value + 1)} onOpenMcp={onOpenMcp} onShellAction={onShellAction} />
-            </View>
-      </KeyboardAvoidingView>
+      {Platform.OS === 'android' ? (
+        <AndroidKeyboardBody bottomInset={insets.bottom}>{bodyChildren}</AndroidKeyboardBody>
+      ) : (
+        <KeyboardAvoidingView
+          style={styles.body}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          enabled={Platform.OS !== 'ios' || iosKeyboard.avoidanceEnabled}
+          // App.tsx lays this view out below the top safe area, while iOS reports
+          // keyboard frames in full-screen coordinates. Correct that offset or
+          // the composer toolbar can remain underneath the keyboard on notched
+          // and Dynamic Island phones.
+          keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top : 0}
+        >
+          {bodyChildren}
+        </KeyboardAvoidingView>
+      )}
       {!welcome ? <ChatOutputsPanel sessionId={sessionId} visible={outputsOpen} onClose={() => setOutputsOpen(false)} onReview={onReview} onChanges={onChanges} onOpenCanvas={setCanvasName} /> : null}
       {!welcome ? <CanvasSheet sessionId={sessionId} name={canvasName} onClose={() => setCanvasName(null)} /> : null}
     </View>

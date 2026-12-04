@@ -1515,7 +1515,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
             onPress={() => { if (remoteComposerScopeIsCurrent(activeProfileId, profileGeneration, sessionId)) void stopTurn(profileGeneration, sessionId) }}
             style={({ pressed }) => [styles.stop, !compactToolbar && styles.stopWide, { backgroundColor: compactToolbar ? 'transparent' : colors.red, opacity: networkDisabled || stopping ? 0.35 : pressed ? 0.65 : 1 }]}
           >{compactToolbar ? <View style={[styles.compactStopFace, { backgroundColor: `${colors.red}18`, borderColor: `${colors.red}55` }]}>{stopping ? <ActivityIndicator size="small" color={colors.red} /> : <Square size={14} color={colors.red} fill={colors.red} strokeWidth={2} />}</View> : <>{stopping ? <ActivityIndicator size="small" color={colors.textOnAccent} /> : <Square size={17} color={colors.textOnAccent} fill={colors.textOnAccent} strokeWidth={2.2} />}<Text style={[styles.stopLabel, { color: colors.textOnAccent }]}>{stopping ? 'Stopping' : 'Stop'}</Text></>}</Pressable> : null}
-          {active && backend !== 'gemini' && hasReadyContent && !mcpCommand ? <Pressable
+          {active && hasReadyContent && !mcpCommand ? <Pressable
             accessibilityRole="button"
             accessibilityLabel="Steer current turn"
             accessibilityState={{ disabled: sendDisabled, busy: sending || admitting }}
@@ -1599,6 +1599,7 @@ export function Composer({ sessionId, keyboardVisible, onSent, onOpenMcp, onShel
         model={model}
         effort={effort}
         folder={sourceSession.folder?.trim() || 'General'}
+        currentCwd={sourceSession.cwd}
         defaultCwd={health?.default_cwd?.trim() || ''}
         runtime={runtime}
         handoverArchiveSupported={health?.capabilities?.cross_chat_handoffs_v1?.features?.handover_archive_routes === true}
@@ -2228,7 +2229,6 @@ export function QueueShelf({ sessionId, profileId, profileGeneration, networkDis
   const update = useAppStore(state => state.updateQueued)
   const remove = useAppStore(state => state.removeQueued)
   const move = useAppStore(state => state.moveQueued)
-  const geminiRunning = useAppStore(state => state.activeSessionIds.has(sessionId) && state.sessions.find(chat => chat.id === sessionId)?.backend === 'gemini')
   const runNow = useAppStore(state => state.runQueuedNow)
   const skipDelivery = useAppStore(state => state.skipQueuedDelivery)
   const skippingDeliveryIds = useAppStore(state => state.skippingQueuedDeliveryIds ?? EMPTY_ROUTE_IDS)
@@ -2455,7 +2455,7 @@ export function QueueShelf({ sessionId, profileId, profileGeneration, networkDis
             <Pressable accessibilityRole="button" accessibilityLabel="Cancel queued message edit" disabled={Boolean(busyTurn)} onPress={cancelEdit} style={({ pressed }) => [styles.queueEditButton, { backgroundColor: colors.raised, opacity: busyTurn || pressed ? 0.5 : 1 }]}><Text style={[styles.queueEditButtonText, { color: colors.text }]}>Cancel</Text></Pressable>
             <Pressable testID={`queued-save-${turn.queued_id}`} accessibilityRole="button" accessibilityLabel="Save queued message" accessibilityState={{ disabled: networkDisabled || busy || !editText.trim() || !validEditReferences, busy }} disabled={networkDisabled || busy || !editText.trim() || !validEditReferences} onPress={() => void commitEdit(turn)} style={({ pressed }) => [styles.queueEditButton, { backgroundColor: colors.blue, opacity: networkDisabled || busy || !editText.trim() || !validEditReferences || pressed ? 0.45 : 1 }]}>{busy ? <ActivityIndicator size="small" color={colors.textOnAccent} /> : <><Check size={14} color={colors.textOnAccent} /><Text style={[styles.queueEditButtonText, { color: colors.textOnAccent }]}>Save</Text></>}</Pressable>
           </View> : <View style={styles.queueActions}>
-            <Pressable testID={`queued-send-now-${turn.queued_id}`} accessibilityRole="button" accessibilityLabel="Run queued message now" accessibilityHint={blockedByEarlierDelivery ? 'Wait for the earlier delivery barrier to finish.' : undefined} accessibilityState={{ disabled: networkDisabled || geminiRunning || queueBusy || blockedByEarlierDelivery, busy }} disabled={networkDisabled || geminiRunning || queueBusy || blockedByEarlierDelivery} onPress={() => void act(turn.queued_id, () => runNow(sessionId, turn.queued_id, profileGeneration)).then(sent => { if (sent && remoteComposerScopeIsCurrent(profileId, profileGeneration, sessionId)) onSent() })} style={({ pressed }) => [styles.runNow, { opacity: networkDisabled || geminiRunning || blockedByEarlierDelivery || pressed || queueBusy && !busy ? 0.45 : 1 }]}>
+            <Pressable testID={`queued-send-now-${turn.queued_id}`} accessibilityRole="button" accessibilityLabel="Run queued message now" accessibilityHint={blockedByEarlierDelivery ? 'Wait for the earlier delivery barrier to finish.' : undefined} accessibilityState={{ disabled: networkDisabled || queueBusy || blockedByEarlierDelivery, busy }} disabled={networkDisabled || queueBusy || blockedByEarlierDelivery} onPress={() => void act(turn.queued_id, () => runNow(sessionId, turn.queued_id, profileGeneration)).then(sent => { if (sent && remoteComposerScopeIsCurrent(profileId, profileGeneration, sessionId)) onSent() })} style={({ pressed }) => [styles.runNow, { opacity: networkDisabled || blockedByEarlierDelivery || pressed || queueBusy && !busy ? 0.45 : 1 }]}>
               {busy ? <ActivityIndicator size="small" color={colors.yellow} /> : <CornerDownRight size={14} color={colors.yellow} />}
               <Text style={{ color: colors.yellow, fontSize: 11, fontWeight: '800' }}>Run now</Text>
             </Pressable>

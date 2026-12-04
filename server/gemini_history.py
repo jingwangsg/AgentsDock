@@ -112,3 +112,112 @@ def remove_copy_files(home: str | Path, copy_id: str) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         path.with_name(path.name + suffix).unlink(missing_ok=True)
     shutil.rmtree(store_dir(home) / "brain" / copy_id, ignore_errors=True)
+
+
+# Read-only or shared Antigravity CLI state symlinked into each isolated app-data directory.
+# Deliberately excludes jetbox_summaries_proto.pb and conversation_summaries.db: sharing
+# jetbox_summaries_proto.pb causes a newly started `agy acp` process to auto-revive another
+# chat's live conversation ("Resuming N conversation(s) interrupted by server restart") and
+# write colliding step indices into its SQLite database.
+ISOLATED_SHARED_ENTRIES = (
+    "brain", "builtin", "mcp", "settings.json", "bin",
+    "annotations", "implicit", "updater", "installation_id",
+)
+REVIVAL_STATE_FILES = (
+    "jetbox_summaries_proto.pb",
+    "conversation_summaries.db",
+    "conversation_summaries.db-wal",
+    "conversation_summaries.db-shm",
+    "conversation_summaries.db-journal",
+    "jetski_state.pbtxt",
+)
+
+
+def backup_conversation_file(source: Path, target: Path) -> None:
+    """Atomically copy a conversation SQLite file (checkpointing any WAL frames) to ``target``."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        if source.stat().st_size > 0:
+            with closing(sqlite3.connect(source, timeout=10.0)) as src, closing(sqlite3.connect(tmp)) as dst:
+                src.backup(dst)
+                dst.commit()
+        os.replace(tmp, target)
+        for suffix in ("-wal", "-shm", "-journal"):
+            target.with_name(target.name + suffix).unlink(missing_ok=True)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def clear_revival_state(app_dir: Path) -> None:
+    for name in REVIVAL_STATE_FILES:
+        (app_dir / name).unlink(missing_ok=True)
+
+
+def prepare_isolated_app_data(
+    home: str | Path,
+    rel_app_data: str,
+    *,
+    resume_id: str | None = None,
+    link_conversations: bool = False,
+) -> Path:
+    """Prepare a per-session or per-run ``--app-data-dir`` under ``~/.gemini``.
+
+    Clears startup-revival state so launching ``agy acp`` never auto-resumes another live or
+    stopped conversation in the background, and stages only ``resume_id`` when provided.
+    """
+    gemini_root = Path(home) / ".gemini"
+    canonical = store_dir(home)
+    app_dir = gemini_root / rel_app_data
+    app_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(app_dir, 0o700)
+    except OSError:
+        pass
+    clear_revival_state(app_dir)
+    for name in ISOLATED_SHARED_ENTRIES:
+        src = canonical / name
+        dst = app_dir / name
+        if src.exists() and not dst.exists() and not dst.is_symlink():
+            dst.symlink_to(src)
+    conversations_dir = app_dir / "conversations"
+    if link_conversations:
+        canonical_conversations = canonical / "conversations"
+        canonical_conversations.mkdir(parents=True, exist_ok=True)
+        if conversations_dir.is_symlink():
+            if conversations_dir.resolve() != canonical_conversations.resolve():
+                conversations_dir.unlink()
+                conversations_dir.symlink_to(canonical_conversations)
+        elif conversations_dir.exists():
+            shutil.rmtree(conversations_dir)
+            conversations_dir.symlink_to(canonical_conversations)
+        else:
+            conversations_dir.symlink_to(canonical_conversations)
+    else:
+        if conversations_dir.is_symlink():
+            conversations_dir.unlink()
+        conversations_dir.mkdir(parents=True, exist_ok=True)
+        for entry in list(conversations_dir.iterdir()):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        if resume_id:
+            source = conversation_path(home, resume_id)
+            if source.is_file():
+                backup_conversation_file(source, conversations_dir / f"{resume_id}.db")
+    return app_dir
+
+
+def sync_conversation_back(home: str | Path, app_dir: Path, native_id: str) -> bool:
+    """Persist an isolated run's conversation SQLite DB back to the canonical Antigravity store."""
+    clear_revival_state(app_dir)
+    if not session_id(native_id):
+        return False
+    staged = app_dir / "conversations" / f"{native_id}.db"
+    canonical = conversation_path(home, native_id)
+    if staged.is_file():
+        backup_conversation_file(staged, canonical)
+    return canonical.is_file()

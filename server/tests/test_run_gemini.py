@@ -27,6 +27,8 @@ from pathlib import Path
 STORE = Path(os.environ["HOME"]) / ".gemini/antigravity-cli"
 LOG = Path(os.environ["HOME"]) / "agy-calls.jsonl"
 args = sys.argv[1:]
+if "--gemini-dir" in args and "--app-data-dir" in args:
+    STORE = Path(args[args.index("--gemini-dir") + 1]) / args[args.index("--app-data-dir") + 1]
 
 def log(**fields):
     with LOG.open("a") as f:
@@ -321,6 +323,23 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gemini_prompt_count", next(e for e in self.events(run) if e["type"] == "process_started"))
         self.assertEqual(self.session["gemini_session_id"], native_id)
 
+    async def test_isolated_app_data_run_gemini_passes_flags_and_syncs_conversation_back(self):
+        iso_session = {**self.session, "_gemini_isolated_app_data": True}
+        server.STORE.sessions[self.sid] = iso_session
+        run1, task1 = self.run_turn("ok", session=iso_session)
+        await task1
+        started1 = next(e for e in self.events(run1) if e["type"] == "process_started")
+        self.assertIn("--gemini-dir", started1["argv"])
+        self.assertIn("--app-data-dir", started1["argv"])
+        native_id = iso_session["gemini_session_id"]
+        self.assertTrue(gemini_history.conversation_path(self.home, native_id).is_file())
+        self.assertEqual(gemini_history.prompt_count(self.home, native_id), 1)
+
+        run2, task2 = self.run_turn("ok", session=iso_session)
+        await task2
+        self.assertEqual(self.calls("session/resume")[-1]["params"]["sessionId"], native_id)
+        self.assertEqual(gemini_history.prompt_count(self.home, native_id), 2)
+
     async def test_a_chat_whose_conversation_the_cli_lacks_continues_in_a_new_one_with_its_history(self):
         legacy = str(uuid4())
         self.session.update(gemini_session_id=legacy, gemini_lineage=[str(uuid4())])
@@ -490,6 +509,33 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
             for pid in (guard_pid, cli_pid):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+    async def test_stop_turn_lets_acp_cancel_exit_cleanly_without_forced_termination_and_search_chats_includes_cwd(self):
+        run, task = self.run_turn("wait")
+        try:
+            await self.wait_for_tool(run, task)
+            with patch.object(server, "terminate_process_tree", wraps=server.terminate_process_tree) as term:
+                stop = await asyncio.wait_for(server.stop_turn(
+                    self.sid, schedule_queue=False, cascade_codex_subagents=False, cascade_claude_subagents=False,
+                ), 8)
+                self.assertTrue(stop["stopped"])
+                await asyncio.wait_for(task, 8)
+            # Clean cancel lets the ACP process exit on its own instead of getting SIGTERM mid-flush.
+            self.assertEqual(term.call_count, 0)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        # search_chats exposes each chat's working directory for remote New agent candidates.
+        other_sid = "sess_no_cwd"
+        self.session["cwd"] = str(self.root)
+        with patch.dict(server.STORE.sessions, {self.sid: self.session, other_sid: {
+            "id": other_sid, "title": "No CWD", "backend": "gemini", "folder": "General", "cwd": "",
+        }}):
+            listed = {item["id"]: item for item in (await server.search_chats(q="", limit=50, exclude_session_id=None))["chats"]}
+        self.assertEqual(listed[self.sid]["cwd"], str(self.root))
+        self.assertIsNone(listed[other_sid]["cwd"])
 
     async def test_helper_authority_requires_exact_gemini_process_and_run(self):
         run = "run_" + uuid4().hex
@@ -1243,6 +1289,23 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         _, items, _ = await asyncio.to_thread(server.gemini_initial_history, native_id, str(self.root))
         self.assertEqual(items[0], {"kind": "user", "text": "Create a Canvas"})
 
+    async def test_search_chats_includes_working_directory(self):
+        self.session["cwd"] = str(self.root)
+        other = {
+            "id": "sess_empty_cwd",
+            "title": "Empty cwd",
+            "folder": "General",
+            "backend": "gemini",
+            "cwd": "   ",
+            "archived": False,
+        }
+        with patch.dict(server.STORE.sessions, {other["id"]: other}):
+            result = await server.search_chats(q="", limit=50)
+        by_id = {row["id"]: row for row in result["chats"]}
+        self.assertEqual(by_id[self.sid]["cwd"], str(self.root))
+        self.assertIsNone(by_id[other["id"]]["cwd"])
+
+
 class GeminiRewindTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -1377,6 +1440,53 @@ class GeminiProtocolTests(unittest.TestCase):
         self.assertEqual(turn.calls, {})
         with self.assertRaises(ValueError):
             turn.update({**started, "toolCallId": "bad id/"})
+
+    def test_isolated_app_data_dir_clears_revival_state_and_syncs_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            canonical = home / ".gemini/antigravity-cli"
+            (canonical / "conversations").mkdir(parents=True)
+            (canonical / "brain").mkdir(parents=True)
+            (canonical / "settings.json").write_text('{"modelProvider":"gemini"}', encoding="utf-8")
+            (canonical / "jetbox_summaries_proto.pb").write_bytes(b"running-other-chat")
+
+            other_id = str(uuid4())
+            resume_id = str(uuid4())
+            for cid in (other_id, resume_id):
+                db_path = canonical / "conversations" / f"{cid}.db"
+                with closing(sqlite3.connect(db_path)) as con:
+                    con.execute("CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text)")
+                    con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer)")
+                    con.execute("CREATE TABLE executor_metadata (idx integer PRIMARY KEY)")
+                    con.execute("INSERT INTO trajectory_meta VALUES (?, ?)", (str(uuid4()), cid))
+                    con.execute("INSERT INTO steps VALUES (0, 14)")
+                    con.execute("INSERT INTO executor_metadata VALUES (0)")
+                    con.commit()
+
+            app_dir = gemini_history.prepare_isolated_app_data(
+                home, "antigravity-cli/.agentsdock-sessions/sess_1", resume_id=resume_id,
+            )
+            self.assertFalse((app_dir / "jetbox_summaries_proto.pb").exists())
+            self.assertTrue((app_dir / "brain").is_symlink())
+            self.assertTrue((app_dir / "settings.json").is_symlink())
+            self.assertTrue((app_dir / "conversations" / f"{resume_id}.db").is_file())
+            self.assertFalse((app_dir / "conversations" / f"{other_id}.db").exists())
+
+            # Simulate an isolated agy turn writing a new step and a revival file.
+            with closing(sqlite3.connect(app_dir / "conversations" / f"{resume_id}.db")) as con:
+                con.execute("INSERT INTO steps VALUES (1, 14)")
+                con.commit()
+            (app_dir / "jetbox_summaries_proto.pb").write_bytes(b"running-this-chat")
+
+            self.assertTrue(gemini_history.sync_conversation_back(home, app_dir, resume_id))
+            self.assertFalse((app_dir / "jetbox_summaries_proto.pb").exists())
+            self.assertEqual(gemini_history.prompt_count(home, resume_id), 2)
+            # Re-preparing the same session dir after an abrupt stop clears any leftover revival state.
+            (app_dir / "jetbox_summaries_proto.pb").write_bytes(b"stale")
+            gemini_history.prepare_isolated_app_data(
+                home, "antigravity-cli/.agentsdock-sessions/sess_1", resume_id=resume_id,
+            )
+            self.assertFalse((app_dir / "jetbox_summaries_proto.pb").exists())
 
 
 if __name__ == "__main__":

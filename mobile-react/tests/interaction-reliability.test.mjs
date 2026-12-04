@@ -106,7 +106,7 @@ test('send, steer, and queued run-now controls retain touch-safe targets and dur
   assert.match(store, /locallyObservedSeq[\s\S]*?void get\(\)\.syncSelectedSession\('recovery'\)/)
   assert.match(composer, /disabled=\{crossChatDelivery \|\| networkDisabled \|\| queueBusy\} style=\{styles\.queuePrompt\}/)
   assert.match(composer, /const blockedByEarlierDelivery = queuedTurnHasEarlierDeliveryBarrier\(allTurns, turn\.queued_id\)/)
-  assert.match(composer, /disabled=\{networkDisabled \|\| geminiRunning \|\| queueBusy \|\| blockedByEarlierDelivery\}/)
+  assert.match(composer, /disabled=\{networkDisabled \|\| queueBusy \|\| blockedByEarlierDelivery\}/)
   assert.match(ui, /touchSize = 44/)
   assert.match(ui, /iconButton: \{ flexShrink: 0/)
   assert.match(sidebar, /header: \{ minHeight: 44/)
@@ -197,9 +197,9 @@ test('server bookkeeping packets update projections without churning the residen
 })
 
 test('iOS keyboard avoidance keeps the composer toolbar above attachment pickers', () => {
-  assert.match(chatScreen, /behavior=\{Platform\.OS === 'ios' \? 'padding' : Platform\.OS === 'android' \? 'height' : undefined\}/)
+  assert.match(chatScreen, /behavior=\{Platform\.OS === 'ios' \? 'padding' : undefined\}/)
   assert.match(chatScreen, /keyboardVerticalOffset=\{Platform\.OS === 'ios' \? insets\.top : 0\}/)
-  assert.match(chatScreen, /automaticOffset=\{Platform\.OS === 'android'\}/)
+  assert.match(chatScreen, /<AndroidKeyboardBody bottomInset=\{insets\.bottom\}>/)
   assert.match(chatScreen, /state !== 'active'\) cancelHideFallback\(\)/)
   assert.match(chatScreen, /state === 'active' \|\| state === 'inactive' \|\| state === 'background'/)
   assert.match(chatScreen, /paddingBottom: Platform\.OS === 'ios'[\s\S]*?\? iosKeyboard\.avoidanceEnabled \? 0 : insets\.bottom/)
@@ -1047,9 +1047,9 @@ test('timeline preserves ordinary interaction and keeps the keyboard while dragg
 
   assert.match(chatScreen, /Keyboard\.addListener\('keyboardDidShow',[\s\S]*?setKeyboardSettleRequest/)
   assert.match(chatScreen, /Keyboard\.addListener\('keyboardDidHide',[\s\S]*?setKeyboardSettleRequest/)
-  assert.match(chatScreen, /behavior=\{Platform\.OS === 'ios' \? 'padding' : Platform\.OS === 'android' \? 'height' : undefined\}/)
+  assert.match(chatScreen, /behavior=\{Platform\.OS === 'ios' \? 'padding' : undefined\}/)
   assert.match(chatScreen, /keyboardVerticalOffset=\{Platform\.OS === 'ios' \? insets\.top : 0\}/)
-  assert.match(chatScreen, /automaticOffset=\{Platform\.OS === 'android'\}/)
+  assert.match(chatScreen, /<AndroidKeyboardBody bottomInset=\{insets\.bottom\}>/)
   assert.match(chatScreen, /paddingBottom: Platform\.OS === 'ios'[\s\S]*?\? iosKeyboard\.avoidanceEnabled \? 0 : insets\.bottom/)
 })
 

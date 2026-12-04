@@ -2990,6 +2990,46 @@ describe('Composer', () => {
     expect(runNow).not.toHaveBeenCalled()
   })
 
+  it('enables Send now and Steer while an Antigravity (gemini) turn is active', async () => {
+    const queued = { queued_id: 'queued-agy', session_id: 'chat-1', prompt: 'go on', file_ids: [], position: 1 }
+    const session: Session = { id: 'chat-1', title: 'AGY chat', backend: 'gemini' }
+    const runNow = vi.fn().mockResolvedValue({ ok: true, mode: 'interrupted_and_started' })
+    const send = vi.fn().mockResolvedValue({ session, queued: true, queued_id: 'queued-steer' })
+    Object.defineProperty(window, 'agentsDock', {
+      configurable: true,
+      value: {
+        preferences: { get: vi.fn().mockResolvedValue(''), set: vi.fn().mockResolvedValue(undefined) },
+        queue: { runNow, list: vi.fn().mockResolvedValue([queued]) },
+        turns: { send }
+      } as unknown as AgentsDockAPI
+    })
+    useAppStore.setState({
+      sessions: [session],
+      activeSessionIds: new Set(['chat-1']),
+      health: { ok: true, capabilities: { gemini_backend: { available: true, version: 1 } } },
+      runtimeCatalog: { backends: { gemini: { available: true, models: [{ value: 'gcp/google/gemini-4-argon', label: 'Argon' }], efforts: [] } } },
+      snapshots: {
+        'chat-1': {
+          session,
+          events: [], queuedTurns: [queued], files: [], hasMoreEvents: false, filesTotal: 0, cachedAt: 0
+        }
+      }
+    })
+    const user = userEvent.setup()
+    render(<Composer />)
+
+    const sendNow = screen.getByRole('button', { name: 'Send now' })
+    expect(sendNow).toBeEnabled()
+    await user.click(sendNow)
+    expect(runNow).toHaveBeenCalledWith('chat-1', 'queued-agy')
+
+    const editor = screen.getByPlaceholderText('Message')
+    fireEvent.change(editor, { target: { value: 'switch track' } })
+    fireEvent.keyDown(editor, { key: 'Enter', metaKey: true })
+    await waitFor(() => expect(runNow).toHaveBeenCalledWith('chat-1', 'queued-steer'))
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'chat-1', prompt: 'switch track' }))
+  })
+
   it('blocks a previously selected locked model instead of sending through it', async () => {
     const send = vi.fn()
     Object.defineProperty(window, 'agentsDock', {
@@ -6095,7 +6135,7 @@ describe('Composer', () => {
     const chats = vi.fn().mockResolvedValue({
       servers: [
         { server_identity: 'server-a', name: '', chats: [] },
-        { server_identity: 'srv-l40', name: 'gpu-box', default_cwd: '/home/gpu', chats: [{ id: 'remote-1', title: 'Trainer', backend: 'codex', folder: 'Lab', cross_chat_handoff_supported: true }] }
+        { server_identity: 'srv-l40', name: 'gpu-box', default_cwd: '/home/gpu', chats: [{ id: 'remote-1', title: 'Trainer', backend: 'codex', folder: 'Lab', cwd: '/data/train', cross_chat_handoff_supported: true }] }
       ],
       create_chats: true
     } satisfies CrossServerChatsSnapshot)
@@ -6111,7 +6151,10 @@ describe('Composer', () => {
     useAppStore.setState({
       activeProfileId: 'profile-a', profileGeneration: 7, connected: true,
       profiles: [{ id: 'profile-a', name: 'Server', serverIdentity: 'server-a' } as PublicServerProfile],
-      sessions: [{ id: 'chat-1', title: 'Chat', backend: 'codex', folder: 'Research', cwd: '/srv/app' }],
+      sessions: [
+        { id: 'chat-1', title: 'Chat', backend: 'codex', folder: 'Research', cwd: '/srv/app', updated_at: '2026-12-04T10:00:00Z' },
+        { id: 'chat-2', title: 'Recent', backend: 'claude', folder: 'Research', cwd: '/srv/worker', updated_at: '2026-12-04T12:00:00Z' }
+      ],
       health: {
         ok: true,
         default_cwd: '/srv',
@@ -6130,7 +6173,15 @@ describe('Composer', () => {
     await user.click(await screen.findByRole('option', { name: /Create new agent/ }))
     const dialog = await screen.findByRole('dialog', { name: 'New agent' })
     const workingDirectory = within(dialog).getByRole('combobox', { name: 'Working directory' })
-    await user.click(workingDirectory)
+
+    // Local server candidates include current chat cwd, recent chat cwds, and server default cwd.
+    const localCandidates = within(dialog).getByRole('group', { name: 'Working directory' })
+    expect(within(localCandidates).getByRole('button', { name: /\/srv\/app/ })).toBeInTheDocument()
+    expect(within(localCandidates).getByRole('button', { name: /\/srv\/worker/ })).toBeInTheDocument()
+    await user.click(within(localCandidates).getByRole('button', { name: /\/srv\/worker/ }))
+    expect(workingDirectory).toHaveValue('/srv/worker')
+
+    await user.clear(workingDirectory)
     await user.type(workingDirectory, '/srv/')
 
     await waitFor(() => expect(complete).toHaveBeenCalledWith('/srv/', 24))
@@ -6140,9 +6191,12 @@ describe('Composer', () => {
     complete.mockClear()
     await user.selectOptions(await within(dialog).findByRole('combobox', { name: 'Server' }), 'srv-l40')
     const remoteWorkingDirectory = within(dialog).getByRole('textbox', { name: 'Working directory' })
-    await user.click(remoteWorkingDirectory)
+    await user.clear(remoteWorkingDirectory)
     expect(complete).not.toHaveBeenCalled()
     expect(within(dialog).queryByText(/newer AgentsServer/i)).not.toBeInTheDocument()
+    const remoteCandidates = within(dialog).getByRole('group', { name: 'Working directory' })
+    await user.click(within(remoteCandidates).getByRole('button', { name: /\/data\/train/ }))
+    expect(remoteWorkingDirectory).toHaveValue('/data/train')
   })
 
   it('blocks a seventeenth chat reference with an explicit picker limit', async () => {

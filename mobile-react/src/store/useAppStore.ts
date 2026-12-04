@@ -3381,9 +3381,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!prompt && !files.length) return false
     const session = get().sessions.find(value => value.id === sessionId)
     if (!session || (options?.allowBackgroundSession && session.archived)) return false
-    if (steer && session.backend === 'gemini' && get().activeSessionIds.has(sessionId)) {
-      set({ error: 'Antigravity does not support live steering. Queue the message or stop the active turn.' }); return false
-    }
     const selectionError = runtimeSelectionError(get().health, get().runtime, session.backend, session.model)
     if (selectionError) {
       set({ error: selectionError })
@@ -4459,9 +4456,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     return scope ? queueAction(scope, sessionId, () => scope.client.moveQueued(sessionId, queuedId, direction), set, get) : false
   },
   async runQueuedNow(sessionId, queuedId, expectedGeneration) {
-    if (get().activeSessionIds.has(sessionId) && get().sessions.find(chat => chat.id === sessionId)?.backend === 'gemini') {
-      set({ error: 'Antigravity does not support live steering. Wait for the active turn or stop it first.' }); return false
-    }
     const queuedTurns = get().snapshots[sessionId]?.queuedTurns ?? []
     const queued = queuedTurns.find(turn => turn.queued_id === queuedId)
     if (queued && !isUserQueuedTurn(queued)) {

@@ -150,6 +150,7 @@ export function GroupChatScreen({
               id: session.id,
               title: session.title,
               folder: session.folder ?? null,
+              cwd: session.cwd ?? null,
               backend: session.backend,
               cross_chat_handoff_supported: true,
               updated_at: session.updated_at ? String(session.updated_at) : null,
