@@ -4272,6 +4272,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       await scope.client.deleteSession(sessionId)
       if (!connectionIsCurrent(scope)) return
+      pendingSummaryBatch.delete(sessionId)
       const deletedSelectedSession = get().selectedSessionId === sessionId
       if (deletedSelectedSession) {
         selectionEpoch += 1
@@ -4279,6 +4280,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       await removeSnapshot(scope.namespace, sessionId)
       if (!connectionIsCurrent(scope)) return
+      pendingSummaryBatch.delete(sessionId)
       const sessions = get().sessions.filter(value => value.id !== sessionId)
       const next = deletedSelectedSession ? firstListedSession(sessions)?.id ?? null : get().selectedSessionId
       set(state => {
@@ -6870,11 +6872,23 @@ function startSessionSummaryStream(): void {
 
 let summaryBatchTimer: ReturnType<typeof setTimeout> | null = null
 let summaryCacheSaveTimer: ReturnType<typeof setTimeout> | null = null
+let summaryCacheSaveScope: ConnectionScope | null = null
 const pendingSummaryBatch = new Map<string, Session>()
 
 function stopSessionSummaryStream(): void {
   if (summaryBatchTimer) { clearTimeout(summaryBatchTimer); summaryBatchTimer = null }
-  if (summaryCacheSaveTimer) { clearTimeout(summaryCacheSaveTimer); summaryCacheSaveTimer = null }
+  if (summaryCacheSaveTimer) {
+    clearTimeout(summaryCacheSaveTimer)
+    summaryCacheSaveTimer = null
+    const pendingScope = summaryCacheSaveScope
+    summaryCacheSaveScope = null
+    const state = useAppStore.getState()
+    if (pendingScope && connectionIsCurrent(pendingScope) && state.connected && pendingScope.client.isValidated) {
+      void saveCachedSessions(pendingScope.namespace, state.sessions)
+    }
+  } else {
+    summaryCacheSaveScope = null
+  }
   pendingSummaryBatch.clear()
   backgroundTurnIds.clear()
   stopGroupChatStream()
@@ -6941,12 +6955,17 @@ function flushPendingSummaryBatch(scope: ConnectionScope): void {
   }
   // Debounce full-list AsyncStorage persistence during high-frequency bursts across 1,000 agents.
   if (currentSessions.length < 32 || background) {
+    if (summaryCacheSaveTimer) { clearTimeout(summaryCacheSaveTimer); summaryCacheSaveTimer = null }
+    summaryCacheSaveScope = null
     void saveCachedSessions(scope.namespace, currentSessions)
   } else if (!summaryCacheSaveTimer) {
+    summaryCacheSaveScope = scope
     summaryCacheSaveTimer = setTimeout(() => {
+      const pendingScope = summaryCacheSaveScope
       summaryCacheSaveTimer = null
-      if (connectionIsCurrent(scope) && get().connected) {
-        void saveCachedSessions(scope.namespace, get().sessions)
+      summaryCacheSaveScope = null
+      if (pendingScope && connectionIsCurrent(pendingScope) && get().connected) {
+        void saveCachedSessions(pendingScope.namespace, get().sessions)
       }
     }, 400)
   }
@@ -6959,9 +6978,10 @@ function applyPushedSessionSummary(scope: ConnectionScope, incoming: Session): v
   pendingSummaryBatch.set(incoming.id, incoming)
   const background = NativeAppState.currentState !== 'active'
   const terminal = incoming.latest_agent_event_type === 'turn_finished' || incoming.latest_agent_event_type === 'turn_stopped'
+  const started = incoming.latest_event_type === 'turn_started'
   // Coalesce high-frequency bursts across large fleets (>=32 agents) into a 40ms
-  // batch while flushing small workspaces, background notices, and turn ends immediately.
-  if (get().sessions.length < 32 || background || terminal) {
+  // batch while flushing small workspaces, background notices, turn starts, and turn ends immediately.
+  if (get().sessions.length < 32 || background || terminal || started) {
     flushPendingSummaryBatch(scope)
     return
   }

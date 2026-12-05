@@ -117,6 +117,90 @@ function isSnapshotCacheKey(key: string): boolean {
   return key.startsWith(SNAPSHOT_STORAGE_PREFIX) || key.startsWith(SNAPSHOT_RECENT_PREFIX)
 }
 
+function rustSessionsPrefKey(cacheNamespace: string): string {
+  return `sessions:${cacheNamespace}`
+}
+
+function rustSnapshotPrefKey(cacheNamespace: string, sessionId: string): string {
+  return `snapshot:${cacheNamespace}:${sessionId}`
+}
+
+async function rustGetPref(key: string): Promise<string | null> {
+  if (!rustCoreAvailable()) return null
+  const res = await rustEngineDispatchAsync<{ value?: string | null }>({ type: 'get_pref', key })
+  return res?.ok && typeof res.data?.value === 'string' && res.data.value.length > 0
+    ? res.data.value
+    : null
+}
+
+async function rustSetPref(key: string, value: string): Promise<boolean> {
+  if (!rustCoreAvailable()) return false
+  const res = await rustEngineDispatchAsync({ type: 'set_pref', key, value })
+  return Boolean(res?.ok)
+}
+
+async function rustDeletePref(key: string): Promise<void> {
+  if (!rustCoreAvailable()) return
+  const deleted = await rustEngineDispatchAsync({ type: 'delete_pref', key })
+  if (deleted?.ok) return
+  // Backward-compatible fallback for older native binaries without `delete_pref`:
+  // readers treat an empty string preference value as absent.
+  await rustEngineDispatchAsync({ type: 'set_pref', key, value: '' })
+}
+
+async function rustDeletePrefPrefix(prefix: string, fallbackKeys: readonly string[] = []): Promise<void> {
+  if (!rustCoreAvailable()) return
+  const deleted = await rustEngineDispatchAsync({ type: 'delete_pref_prefix', prefix })
+  if (deleted?.ok) return
+  await Promise.all(uniqueStrings(fallbackKeys).map(key => rustDeletePref(key)))
+}
+
+function extractFallbackRustSnapshotKeys(asyncKeys: readonly string[]): string[] {
+  const knownNamespaces: Array<{ namespace: string; prefix: string }> = []
+  for (const key of asyncKeys) {
+    if (!key.startsWith(SNAPSHOT_RECENT_PREFIX)) continue
+    try {
+      const namespace = decodeURIComponent(key.slice(SNAPSHOT_RECENT_PREFIX.length))
+      if (namespace) knownNamespaces.push({ namespace, prefix: snapshotKeyPrefix(namespace) })
+    } catch { /* ignore malformed legacy key */ }
+  }
+  const rustKeys: string[] = []
+  for (const key of asyncKeys) {
+    if (!key.startsWith(SNAPSHOT_STORAGE_PREFIX)) continue
+    const matched = knownNamespaces.find(entry => key.startsWith(entry.prefix))
+    if (matched) {
+      const sessionId = key.slice(matched.prefix.length)
+      if (sessionId) rustKeys.push(rustSnapshotPrefKey(matched.namespace, sessionId))
+      continue
+    }
+    const suffix = key.slice(SNAPSHOT_STORAGE_PREFIX.length)
+    const dot = suffix.lastIndexOf('.')
+    if (dot > 0 && dot < suffix.length - 1) {
+      try {
+        const namespace = decodeURIComponent(suffix.slice(0, dot))
+        const sessionId = suffix.slice(dot + 1)
+        if (namespace && sessionId) rustKeys.push(rustSnapshotPrefKey(namespace, sessionId))
+      } catch { /* ignore malformed legacy key */ }
+    }
+  }
+  return uniqueStrings(rustKeys)
+}
+
+function rustKeysForNamespaceAsyncKeys(cacheNamespace: string, asyncKeys: readonly string[]): string[] {
+  const sessionsStorageKey = sessionsKey(cacheNamespace)
+  const snapshotPrefix = snapshotKeyPrefix(cacheNamespace)
+  const rustKeys: string[] = []
+  for (const key of asyncKeys) {
+    if (key === sessionsStorageKey) {
+      rustKeys.push(rustSessionsPrefKey(cacheNamespace))
+    } else if (key.startsWith(snapshotPrefix)) {
+      const sessionId = key.slice(snapshotPrefix.length)
+      if (sessionId) rustKeys.push(rustSnapshotPrefKey(cacheNamespace, sessionId))
+    }
+  }
+  return uniqueStrings(rustKeys)
+}
+
 // Android keeps AsyncStorage in one size-capped SQLite database; once it is full every write fails
 // with SQLITE_FULL ("database or disk is full"), including the settings write that switches servers.
 // Chat snapshots hold most of the data and are downloaded again: drop them all and retry once.
@@ -148,6 +232,7 @@ export function prepareSnapshotCacheGeneration(): Promise<void> {
     if (await AsyncStorage.getItem(SNAPSHOT_CACHE_GENERATION_KEY) === generation) return
 
     const legacyKeys = (await AsyncStorage.getAllKeys()).filter(isSnapshotCacheKey)
+    await rustDeletePrefPrefix('snapshot:', extractFallbackRustSnapshotKeys(legacyKeys))
     if (legacyKeys.length) await AsyncStorage.multiRemove(legacyKeys)
     // Commit the marker last. An interrupted cleanup is therefore retried on
     // the next launch instead of trusting a partially invalidated cache.
@@ -348,15 +433,10 @@ async function drainWorkspaceWrites(key: string, state: WorkspaceWriteState): Pr
 
 export async function loadCachedSessions(cacheNamespace: string): Promise<Session[]> {
   try {
-    if (rustCoreAvailable()) {
-      const res = await rustEngineDispatchAsync<{ value?: string | null }>({
-        type: 'get_pref',
-        key: `sessions:${cacheNamespace}`,
-      })
-      if (res?.ok && typeof res.data?.value === 'string' && res.data.value.length > 0) {
-        const parsed = JSON.parse(res.data.value) as unknown
-        if (Array.isArray(parsed)) return parsed as Session[]
-      }
+    const rustRaw = await rustGetPref(rustSessionsPrefKey(cacheNamespace))
+    if (rustRaw) {
+      const parsed = JSON.parse(rustRaw) as unknown
+      if (Array.isArray(parsed)) return parsed as Session[]
     }
     const parsed = JSON.parse(await AsyncStorage.getItem(sessionsKey(cacheNamespace)) ?? '[]') as unknown
     return Array.isArray(parsed) ? parsed as Session[] : []
@@ -365,12 +445,8 @@ export async function loadCachedSessions(cacheNamespace: string): Promise<Sessio
 
 export async function saveCachedSessions(cacheNamespace: string, sessions: Session[]): Promise<void> {
   const payload = JSON.stringify(sessions)
-  let rustSaved = false
-  if (rustCoreAvailable()) {
-    // Store in Rust SQLite WAL/FTS5 (no 6 MB Android AsyncStorage SQLITE_FULL cap).
-    const res = await rustEngineDispatchAsync({ type: 'set_pref', key: `sessions:${cacheNamespace}`, value: payload })
-    rustSaved = Boolean(res?.ok)
-  }
+  // Store in Rust SQLite WAL/FTS5 (no 6 MB Android AsyncStorage SQLITE_FULL cap).
+  const rustSaved = await rustSetPref(rustSessionsPrefKey(cacheNamespace), payload)
   try {
     await setItem(sessionsKey(cacheNamespace), payload)
   } catch (error) {
@@ -385,16 +461,7 @@ export async function loadSnapshot(cacheNamespace: string, sessionId: string): P
     // memory before their version field can be inspected.
     await prepareSnapshotCacheGeneration()
     const key = snapshotKey(cacheNamespace, sessionId)
-    let raw: string | null = null
-    if (rustCoreAvailable()) {
-      const res = await rustEngineDispatchAsync<{ value?: string | null }>({
-        type: 'get_pref',
-        key: `snapshot:${cacheNamespace}:${sessionId}`,
-      })
-      if (res?.ok && typeof res.data?.value === 'string' && res.data.value.length > 0) {
-        raw = res.data.value
-      }
-    }
+    let raw: string | null = await rustGetPref(rustSnapshotPrefKey(cacheNamespace, sessionId))
     if (!raw) raw = await AsyncStorage.getItem(key)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Snapshot
@@ -404,6 +471,7 @@ export async function loadSnapshot(cacheNamespace: string, sessionId: string): P
       // Older builds could persist a disconnected history slice under the
       // correct session key. Do not flash that unverified content while the
       // authoritative server tail is loading after an upgrade.
+      await rustDeletePref(rustSnapshotPrefKey(cacheNamespace, sessionId))
       await AsyncStorage.removeItem(key)
       return null
     }
@@ -530,15 +598,7 @@ async function writeSnapshot(cacheNamespace: string, snapshot: Snapshot): Promis
     cachedAt: Date.now(),
   }
   const compactJson = JSON.stringify(compact)
-  let rustSaved = false
-  if (rustCoreAvailable()) {
-    const res = await rustEngineDispatchAsync({
-      type: 'set_pref',
-      key: `snapshot:${cacheNamespace}:${snapshot.session.id}`,
-      value: compactJson,
-    })
-    rustSaved = Boolean(res?.ok)
-  }
+  const rustSaved = await rustSetPref(rustSnapshotPrefKey(cacheNamespace, snapshot.session.id), compactJson)
   try {
     await setItem(snapshotKey(cacheNamespace, snapshot.session.id), compactJson)
   } catch (error) {
@@ -552,7 +612,10 @@ async function writeSnapshot(cacheNamespace: string, snapshot: Snapshot): Promis
   recent = [snapshot.session.id, ...recent.filter(id => id !== snapshot.session.id)]
   const evicted = recent.slice(CACHE_SNAPSHOT_SESSION_LIMIT)
   await setItem(recentKey(cacheNamespace), JSON.stringify(recent.slice(0, CACHE_SNAPSHOT_SESSION_LIMIT)))
-  await Promise.all(evicted.map(id => AsyncStorage.removeItem(snapshotKey(cacheNamespace, id))))
+  await Promise.all(evicted.flatMap(id => [
+    AsyncStorage.removeItem(snapshotKey(cacheNamespace, id)),
+    rustDeletePref(rustSnapshotPrefKey(cacheNamespace, id)),
+  ]))
 }
 
 export function removeSnapshot(cacheNamespace: string, sessionId: string): Promise<void> {
@@ -577,13 +640,7 @@ export function removeSnapshot(cacheNamespace: string, sessionId: string): Promi
 }
 
 async function deleteSnapshot(cacheNamespace: string, sessionId: string): Promise<void> {
-  if (rustCoreAvailable()) {
-    await rustEngineDispatchAsync({
-      type: 'set_pref',
-      key: `snapshot:${cacheNamespace}:${sessionId}`,
-      value: '',
-    })
-  }
+  await rustDeletePref(rustSnapshotPrefKey(cacheNamespace, sessionId))
   await AsyncStorage.removeItem(snapshotKey(cacheNamespace, sessionId))
   let recent: string[] = []
   try {
@@ -659,7 +716,13 @@ export async function purgeCacheNamespace(sourceValue: string, verifiedSourceKey
     if (sourceKeys.some(key => !fixedKeys.has(key) && !key.startsWith(snapshotPrefix))) {
       throw new Error('Fallback cleanup received a key outside its cache namespace.')
     }
-    if (sourceKeys.length) await AsyncStorage.multiRemove(sourceKeys)
+    if (sourceKeys.length) {
+      await AsyncStorage.multiRemove(sourceKeys)
+      const rustKeys = rustKeysForNamespaceAsyncKeys(sourceNamespace, sourceKeys)
+      if (rustKeys.length) {
+        await Promise.all(rustKeys.map(key => rustDeletePref(key)))
+      }
+    }
     return sourceKeys.length
   })
   cacheNamespaceMigration = operation
@@ -726,18 +789,32 @@ async function performCacheNamespaceMigration(
       throw new Error(`Cache namespace migration could not verify ${key}.`)
     }
   }
+  if (rustCoreAvailable()) {
+    await rustSetPref(rustSessionsPrefKey(targetNamespace), JSON.stringify(merged.sessions))
+    await Promise.all(Object.entries(merged.snapshots).map(([sessionId, snapshot]) => (
+      rustSetPref(rustSnapshotPrefKey(targetNamespace, sessionId), JSON.stringify(snapshot))
+    )))
+  }
 
   if (cleanupSource) {
     const desiredTargetKeys = new Set(targetPairs.map(([key]) => key))
     const staleTargetSnapshots = target.presentKeys.filter(key => (
       key.startsWith(snapshotKeyPrefix(targetNamespace)) && !desiredTargetKeys.has(key)
     ))
-    if (staleTargetSnapshots.length) await AsyncStorage.multiRemove(staleTargetSnapshots)
+    if (staleTargetSnapshots.length) {
+      await AsyncStorage.multiRemove(staleTargetSnapshots)
+      const staleRustKeys = rustKeysForNamespaceAsyncKeys(targetNamespace, staleTargetSnapshots)
+      if (staleRustKeys.length) await Promise.all(staleRustKeys.map(key => rustDeletePref(key)))
+    }
 
     // AsyncStorage has no transaction. Metadata already selects the target,
     // which was verified above, so interruption here can only leave an extra
     // source copy for a later cleanup retry.
     await AsyncStorage.multiRemove(source.presentKeys)
+    const sourceRustKeys = rustKeysForNamespaceAsyncKeys(sourceNamespace, source.presentKeys)
+    if (sourceRustKeys.length) {
+      await Promise.all(sourceRustKeys.map(key => rustDeletePref(key)))
+    }
   }
   return {
     sourceNamespace,
@@ -783,10 +860,15 @@ async function readNamespacePayload(cacheNamespace: string, allKeys: readonly st
   const values = new Map(pairs)
   const presentKeys: string[] = []
   const sessionsStorageKey = sessionsKey(cacheNamespace)
+  const rustSessionsRaw = await rustGetPref(rustSessionsPrefKey(cacheNamespace))
+  const parsedRustSessions = parseJSONArray<Session>(rustSessionsRaw)
   const sessionsRaw = values.get(sessionsStorageKey)
-  const parsedSessions = parseJSONArray<Session>(sessionsRaw)
+  const parsedAsyncSessions = parseJSONArray<Session>(sessionsRaw)
+  const parsedSessions = parsedRustSessions ?? parsedAsyncSessions
   const sessions = parsedSessions ?? []
-  if (sessionsRaw != null && parsedSessions) presentKeys.push(sessionsStorageKey)
+  if ((rustSessionsRaw != null && parsedRustSessions) || (sessionsRaw != null && parsedAsyncSessions)) {
+    presentKeys.push(sessionsStorageKey)
+  }
   const recentStorageKey = recentKey(cacheNamespace)
   const recentRaw = values.get(recentStorageKey)
   const parsedRecent = parseJSONArray<unknown>(recentRaw)
@@ -803,10 +885,16 @@ async function readNamespacePayload(cacheNamespace: string, allKeys: readonly st
   const workspace = normalizeWorkspacePreferences(parsedWorkspace)
   if (workspaceRaw != null && parsedWorkspace !== undefined) presentKeys.push(workspaceStorageKey)
   const snapshots: Record<string, Snapshot> = {}
-  for (const key of snapshotKeys) {
-    const raw = values.get(key)
+  const candidateSessionIds = uniqueStrings([
+    ...snapshotKeys.map(key => key.slice(snapshotPrefix.length)),
+    ...recentSessionIds,
+    ...sessions.map(session => session.id),
+  ])
+  for (const sessionId of candidateSessionIds) {
+    const key = snapshotKey(cacheNamespace, sessionId)
+    const rustRaw = await rustGetPref(rustSnapshotPrefKey(cacheNamespace, sessionId))
+    const raw = rustRaw ?? values.get(key)
     if (raw === null || raw === undefined) continue
-    const sessionId = key.slice(snapshotPrefix.length)
     const snapshot = parseJSON(raw) as Snapshot | undefined
     // Invalid legacy cache rows stay at the source key for forensic recovery,
     // but cannot block migration of every other valid workspace row.
@@ -814,7 +902,7 @@ async function readNamespacePayload(cacheNamespace: string, allKeys: readonly st
     snapshots[sessionId] = snapshot
     presentKeys.push(key)
   }
-  return { payload: { sessions, recentSessionIds, snapshots, pins, workspace }, presentKeys }
+  return { payload: { sessions, recentSessionIds, snapshots, pins, workspace }, presentKeys: uniqueStrings(presentKeys) }
 }
 
 function namespacePayloadPairs(cacheNamespace: string, payload: NamespaceCachePayload): Array<[string, string]> {

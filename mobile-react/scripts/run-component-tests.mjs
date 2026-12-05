@@ -32,6 +32,7 @@ const aliases = new Map(Object.entries({
   'expo-image-picker': 'tests/component-mocks/native-wrappers.ts',
   'react-native-gesture-handler': 'tests/component-mocks/gesture-handler.ts',
   'react-native-reanimated': 'tests/component-mocks/reanimated.ts',
+  'agentsdock-rust-core': 'tests/mocks/agentsdock-rust-core.ts',
 }).map(([name, path]) => [name, resolve(projectRoot, path)]))
 
 try {

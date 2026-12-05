@@ -11,8 +11,11 @@ export interface RustQuicSyncDeltaResponse<TSession = unknown> {
   ok: boolean
   error?: string
   server_global_lsn?: number
+  server_instance_id?: string | null
+  has_more?: boolean
   sessions?: TSession[]
   session_deletes?: string[]
+  health?: unknown
   metrics?: {
     transport: string
     rtt_ms: number
@@ -42,6 +45,7 @@ interface AgentsDockRustCoreNativeModule {
   quicSyncDeltaAsync(profileJson: string, clientLsn: number, cursorsJson: string): Promise<string>
   fleetIngestAsync(serverId: string, sessionsJson: string): Promise<string>
   fleetQueryAsync(filterJson: string): Promise<string>
+  fleetRemoveSessionAsync?(serverId: string, sessionId: string): Promise<boolean>
   engineDispatchAsync(commandJson: string): Promise<string>
   engineSnapshotAsync(): Promise<string>
 }
@@ -110,7 +114,7 @@ export async function rustFleetIngestAsync(
 }
 
 export async function rustFleetQueryAsync(
-  filter: 'all' | 'running' | 'unread' | 'emergency' = 'all',
+  filter: 'all' | 'running' | 'unread' | 'needs_action' | 'emergency' = 'all',
   limit = 200,
 ): Promise<{ stats: RustFleetStats; total: number; items: unknown[] } | null> {
   if (!nativeModule) return null
@@ -121,6 +125,18 @@ export async function rustFleetQueryAsync(
     return { stats: parsed.stats, total: parsed.total ?? 0, items: parsed.items ?? [] }
   } catch {
     return null
+  }
+}
+
+export async function rustFleetRemoveSession(
+  serverId: string,
+  sessionId: string,
+): Promise<boolean> {
+  if (!nativeModule || typeof nativeModule.fleetRemoveSessionAsync !== 'function') return false
+  try {
+    return await nativeModule.fleetRemoveSessionAsync(serverId, sessionId)
+  } catch {
+    return false
   }
 }
 

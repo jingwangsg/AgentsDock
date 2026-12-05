@@ -342,14 +342,22 @@ export interface SessionPageOptions {
   prefetch?: boolean
 }
 
+const ADK2_QUIC_BACKOFF_INITIAL_MS = 5_000
+const ADK2_QUIC_BACKOFF_MAX_MS = 60_000
+const ADK2_QUIC_MAX_SYNC_PAGES = 32
+
 interface ClientConfiguration {
   baseURL: string
   token: string
   websocketSubprotocolAuth: boolean
   adk2QuicAddr: string | null
   adk2CertFingerprint: string | null
+  adk2ServerInstanceId: string | null
   adk2ClientLsn: number
   adk2SessionCache: Map<string, Session>
+  adk2SyncChain: Promise<void>
+  adk2ConsecutiveFailures: number
+  adk2BackoffUntilMs: number
   abortController: AbortController
   transports: Set<() => void>
   securePeerAdmissions: Map<string, SecurePeerRequestAdmission>
@@ -490,10 +498,34 @@ export class AgentServerClient {
       )
       const adk2Cap = (health.capabilities as Record<string, { available?: boolean; quic_port?: number; cert_fingerprint_sha256?: string | null } | undefined> | undefined)?.adk2_quic_v1
       const qport = adk2Cap?.available ? (adk2Cap.quic_port ?? (health as unknown as { quic_port?: number }).quic_port) : undefined
-      configuration.adk2QuicAddr = typeof qport === 'number' ? deriveQuicAddr(configuration.baseURL, qport) : null
-      configuration.adk2CertFingerprint = typeof adk2Cap?.cert_fingerprint_sha256 === 'string' && adk2Cap.cert_fingerprint_sha256.length > 0
+      const nextQuicAddr = typeof qport === 'number' ? deriveQuicAddr(configuration.baseURL, qport) : null
+      const nextCertFingerprint = typeof adk2Cap?.cert_fingerprint_sha256 === 'string' && adk2Cap.cert_fingerprint_sha256.length > 0
         ? adk2Cap.cert_fingerprint_sha256
         : null
+      const nextInstanceId = typeof health.server_instance_id === 'string' && health.server_instance_id.length > 0
+        ? health.server_instance_id
+        : null
+      const instanceChanged = Boolean(
+        nextInstanceId
+        && configuration.adk2ServerInstanceId
+        && configuration.adk2ServerInstanceId !== nextInstanceId
+      )
+      const endpointChanged = (
+        configuration.adk2QuicAddr !== nextQuicAddr
+        || configuration.adk2CertFingerprint !== nextCertFingerprint
+      )
+      if (instanceChanged || endpointChanged) {
+        for (const existingId of configuration.adk2SessionCache.keys()) {
+          RustCoreBridge.fleetRemove(configuration.baseURL, existingId)
+        }
+        configuration.adk2SessionCache.clear()
+        configuration.adk2ClientLsn = 0
+        configuration.adk2ConsecutiveFailures = 0
+        configuration.adk2BackoffUntilMs = 0
+      }
+      if (nextInstanceId) configuration.adk2ServerInstanceId = nextInstanceId
+      configuration.adk2QuicAddr = nextQuicAddr
+      configuration.adk2CertFingerprint = nextCertFingerprint
     }
     const agentTeamMessages = health.capabilities?.agent_team_messages_v1
     const teamBulletinAlias = health.capabilities?.team_bulletin_alias_v1
@@ -1081,19 +1113,76 @@ export class AgentServerClient {
   }
   async sessions(): Promise<Session[]> {
     const config = this.configuration
-    if (config.adk2QuicAddr && RustCoreBridge.isAvailable()) {
-      const delta = await RustCoreBridge.tryQuicSyncDeltaAsync({
-        profileId: config.baseURL,
-        baseURL: config.baseURL,
-        quicAddr: config.adk2QuicAddr,
-        certFingerprint: config.adk2CertFingerprint,
-        token: config.token,
-        clientLsn: config.adk2ClientLsn
-      })
-      if (this.configuration !== config) {
-        return []
-      }
-      if (delta?.ok && Array.isArray(delta.sessions)) {
+    this.assertConfigurationActive(config)
+    if (config.adk2QuicAddr && RustCoreBridge.isAvailable() && Date.now() >= config.adk2BackoffUntilMs) {
+      const synced = await this.syncSessionsViaAdk2Quic(config)
+      this.assertConfigurationActive(config)
+      if (synced !== null) return synced
+    }
+    this.assertConfigurationActive(config)
+    return (await this.getRevalidated<{ sessions: Session[] }>('/api/sessions?summary=true')).sessions
+  }
+
+  private assertConfigurationActive(config: ClientConfiguration): void {
+    if (this.configuration !== config || config.abortController.signal.aborted) {
+      throw securePeerAbortReason(config.abortController.signal)
+    }
+  }
+
+  private syncSessionsViaAdk2Quic(config: ClientConfiguration): Promise<Session[] | null> {
+    const run = config.adk2SyncChain.then(async (): Promise<Session[] | null> => {
+      let resetPerformed = false
+      for (let page = 0; page < ADK2_QUIC_MAX_SYNC_PAGES; page += 1) {
+        this.assertConfigurationActive(config)
+        if (!config.adk2QuicAddr || Date.now() < config.adk2BackoffUntilMs) return null
+        const sentClientLsn = config.adk2ClientLsn
+        const delta = await RustCoreBridge.tryQuicSyncDeltaAsync({
+          profileId: config.baseURL,
+          baseURL: config.baseURL,
+          quicAddr: config.adk2QuicAddr,
+          certFingerprint: config.adk2CertFingerprint,
+          token: config.token,
+          clientLsn: sentClientLsn
+        })
+        this.assertConfigurationActive(config)
+        if (!delta?.ok || !Array.isArray(delta.sessions)) {
+          config.adk2ConsecutiveFailures += 1
+          const delayMs = Math.min(
+            ADK2_QUIC_BACKOFF_INITIAL_MS * 2 ** (config.adk2ConsecutiveFailures - 1),
+            ADK2_QUIC_BACKOFF_MAX_MS
+          )
+          config.adk2BackoffUntilMs = Date.now() + delayMs
+          return null
+        }
+        config.adk2ConsecutiveFailures = 0
+        config.adk2BackoffUntilMs = 0
+
+        const deltaInstanceId = extractAdk2ServerInstanceId(delta)
+        const instanceChanged = Boolean(
+          deltaInstanceId
+          && config.adk2ServerInstanceId
+          && config.adk2ServerInstanceId !== deltaInstanceId
+        )
+        const serverLsn = typeof delta.server_global_lsn === 'number' && Number.isFinite(delta.server_global_lsn)
+          ? delta.server_global_lsn
+          : null
+        const lsnRegressed = serverLsn !== null && sentClientLsn > serverLsn
+
+        if (instanceChanged || lsnRegressed) {
+          for (const existingId of config.adk2SessionCache.keys()) {
+            RustCoreBridge.fleetRemove(config.baseURL, existingId)
+          }
+          config.adk2SessionCache.clear()
+          config.adk2ClientLsn = 0
+          if (deltaInstanceId) config.adk2ServerInstanceId = deltaInstanceId
+          if (!resetPerformed && sentClientLsn > 0) {
+            resetPerformed = true
+            continue
+          }
+        } else if (deltaInstanceId) {
+          config.adk2ServerInstanceId = deltaInstanceId
+        }
+
         for (const sess of delta.sessions) {
           config.adk2SessionCache.set(sess.id, sess)
         }
@@ -1101,16 +1190,27 @@ export class AgentServerClient {
           config.adk2SessionCache.delete(delId)
           RustCoreBridge.fleetRemove(config.baseURL, delId)
         }
-        if (typeof delta.server_global_lsn === 'number') {
-          config.adk2ClientLsn = delta.server_global_lsn
+        if (serverLsn !== null) {
+          config.adk2ClientLsn = serverLsn
         }
-        const merged = Array.from(config.adk2SessionCache.values())
-        if (merged.length > 0 || delta.sessions.length === 0) {
-          return merged
+
+        if (delta.has_more === true) {
+          if (serverLsn === null || serverLsn <= sentClientLsn) {
+            config.adk2SessionCache.clear()
+            config.adk2ClientLsn = 0
+            return null
+          }
+          continue
         }
+
+        return Array.from(config.adk2SessionCache.values()).sort(compareAdk2Sessions)
       }
-    }
-    return (await this.getRevalidated<{ sessions: Session[] }>('/api/sessions?summary=true')).sessions
+      config.adk2SessionCache.clear()
+      config.adk2ClientLsn = 0
+      return null
+    })
+    config.adk2SyncChain = run.then(() => undefined, () => undefined)
+    return run
   }
   /** Full rows carry each chat's provider IDs, which the summary list omits. */
   async sessionsWithProviderIds(): Promise<Session[]> { return (await this.get<{ sessions: Session[] }>('/api/sessions')).sessions }
@@ -1266,8 +1366,14 @@ export class AgentServerClient {
   }
 
   async deleteSession(sessionId: string): Promise<boolean> {
+    const config = this.configuration
     const response = await this.delete<{ deleted?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`)
-    return response.deleted !== false
+    const deleted = response.deleted !== false
+    if (deleted && this.configuration === config) {
+      config.adk2SessionCache.delete(sessionId)
+      RustCoreBridge.fleetRemove(config.baseURL, sessionId)
+    }
+    return deleted
   }
 
   async forkSession(sessionId: string): Promise<{ session: Session; sessions?: Session[] }> {
@@ -3474,12 +3580,48 @@ function createConfiguration(baseURL: string, token: string): ClientConfiguratio
     websocketSubprotocolAuth: false,
     adk2QuicAddr: null,
     adk2CertFingerprint: null,
+    adk2ServerInstanceId: null,
     adk2ClientLsn: 0,
     adk2SessionCache: new Map(),
+    adk2SyncChain: Promise.resolve(),
+    adk2ConsecutiveFailures: 0,
+    adk2BackoffUntilMs: 0,
     abortController: new AbortController(),
     transports: new Set(),
     securePeerAdmissions: new Map()
   }
+}
+
+function extractAdk2ServerInstanceId(delta: { server_instance_id?: string | null; health?: unknown }): string | null {
+  if (typeof delta.server_instance_id === 'string' && delta.server_instance_id.length > 0) {
+    return delta.server_instance_id
+  }
+  const health = delta.health as { server_instance_id?: unknown } | null | undefined
+  if (health && typeof health === 'object' && typeof health.server_instance_id === 'string' && health.server_instance_id.length > 0) {
+    return health.server_instance_id
+  }
+  return null
+}
+
+function compareAdk2Sessions(a: Session, b: Session): number {
+  const archived = Number(Boolean(a.archived)) - Number(Boolean(b.archived))
+  if (archived !== 0) return archived
+  if (!a.archived && !b.archived) {
+    const pinned = Number(!a.pinned) - Number(!b.pinned)
+    if (pinned !== 0) return pinned
+  }
+  const folderA = a.archived || a.pinned ? '' : ((a.folder || 'General').trim() || 'General').toLowerCase()
+  const folderB = b.archived || b.pinned ? '' : ((b.folder || 'General').trim() || 'General').toLowerCase()
+  if (folderA !== folderB) return folderA < folderB ? -1 : 1
+  const orderA = typeof a.sort_order === 'number' && Number.isFinite(a.sort_order) ? a.sort_order : 0
+  const orderB = typeof b.sort_order === 'number' && Number.isFinite(b.sort_order) ? b.sort_order : 0
+  if (orderA !== orderB) return orderA - orderB
+  const createdA = String(a.created_at ?? '')
+  const createdB = String(b.created_at ?? '')
+  if (createdA !== createdB) return createdA < createdB ? -1 : 1
+  const idA = String(a.id ?? '')
+  const idB = String(b.id ?? '')
+  return idA < idB ? -1 : idA > idB ? 1 : 0
 }
 
 function authenticatedWebSocketProtocols(

@@ -236,6 +236,52 @@ if grep -R -I -q -E -e "$SECRET_PATTERN" "${AUDIT_TARGETS[@]}"; then
   exit 2
 fi
 
+PERSONAL_PATH_PATTERN='(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+\\)'
+case "$EXPECTED_ARCH" in
+  x64) EXPECTED_ELF_ARCH='x86-64' ;;
+  arm64) EXPECTED_ELF_ARCH='ARM aarch64' ;;
+esac
+audit_linux_native_dir() {
+  local native_dir="$1"
+  local label="$2"
+  [[ -d "$native_dir" ]] || return 0
+  local native_file file_kind
+  while IFS= read -r -d '' native_file; do
+    file_kind="$(file -b "$native_file")"
+    if [[ "$(basename "$native_file")" == *darwin* || "$(basename "$native_file")" == *win32* || "$file_kind" == *Mach-O* || "$file_kind" == *PE32* ]]; then
+      echo "$label bundled a non-Linux native binary: $native_file ($file_kind)" >&2
+      exit 2
+    fi
+    if [[ "$native_file" == *.node ]]; then
+      if [[ "$file_kind" != *ELF* || "$file_kind" != *"$EXPECTED_ELF_ARCH"* ]]; then
+        echo "$label native addon has unexpected ELF architecture ($native_file): $file_kind (expected $EXPECTED_ELF_ARCH)" >&2
+        exit 2
+      fi
+    fi
+    if command -v strings >/dev/null 2>&1; then
+      strings -a "$native_file" > "$TEMP_DIR/native-strings.txt"
+    else
+      python3 - "$native_file" "$TEMP_DIR/native-strings.txt" <<'PY'
+import re, sys
+data = open(sys.argv[1], 'rb').read()
+with open(sys.argv[2], 'wb') as out:
+    for match in re.finditer(rb'[ -~]{4,}', data):
+        out.write(match.group(0) + b'\n')
+PY
+    fi
+    if grep -q -i -E "$FORBIDDEN_PATTERN|$PERSONAL_PATH_PATTERN" "$TEMP_DIR/native-strings.txt"; then
+      echo "$label packaged native binary contains a legacy brand, personal host, or personal path ($native_file)." >&2
+      exit 2
+    fi
+    if grep -q -E -e "$SECRET_PATTERN" "$TEMP_DIR/native-strings.txt"; then
+      echo "$label packaged native binary appears to contain a private key or API token ($native_file)." >&2
+      exit 2
+    fi
+  done < <(find "$native_dir" -type f -print0)
+}
+audit_linux_native_dir "$APP_ROOT/resources/native" AppImage
+audit_linux_native_dir "$TAR_ROOT/resources/native" Tarball
+
 SMOKE_DATA="$TEMP_DIR/user-data"
 mkdir -p "$SMOKE_DATA"
 set +e

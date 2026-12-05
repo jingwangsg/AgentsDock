@@ -171,6 +171,44 @@ try {
   $ForbiddenSources = @(Get-ChildItem -LiteralPath $AsarExtract -File -Recurse | Where-Object { $_.Extension -in @('.map', '.ts', '.tsx') })
   Assert-Condition ($ForbiddenSources.Count -eq 0) 'ASAR contains source maps or TypeScript source files'
 
+  $NativeDir = Join-Path $Resources 'native'
+  if (Test-Path -LiteralPath $NativeDir -PathType Container) {
+    $LegacyProduct = 'Zeni' + 'th'
+    $ForbiddenPattern = [regex]::Escape($LegacyProduct)
+    if ($env:AGENTSDOCK_PRIVATE_CONTENT_PATTERN) {
+      $ForbiddenPattern = "$ForbiddenPattern|$($env:AGENTSDOCK_PRIVATE_CONTENT_PATTERN)"
+    }
+    $PersonalPathPattern = '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+\\)'
+    $SecretPattern = '-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{20,}|gh[opusr]_[A-Za-z0-9]{20,}|sk-(proj-|ant-)?[A-Za-z0-9_-]{20,}'
+
+    $NativeFiles = @(Get-ChildItem -LiteralPath $NativeDir -File -Recurse)
+    foreach ($NativeFile in $NativeFiles) {
+      Assert-Condition ($NativeFile.Name -notmatch '(?i)(darwin|linux)') "Windows package bundled a non-Windows native artifact: $($NativeFile.Name)"
+      $NativeBytes = [System.IO.File]::ReadAllBytes($NativeFile.FullName)
+      if ($NativeFile.Extension -ieq '.node') {
+        Assert-Condition ($NativeBytes.Length -gt 64 -and $NativeBytes[0] -eq 0x4D -and $NativeBytes[1] -eq 0x5A) "$($NativeFile.Name) is not a PE binary"
+        $NativePeOffset = [BitConverter]::ToInt32($NativeBytes, 0x3C)
+        Assert-Condition ($NativePeOffset -gt 0 -and $NativePeOffset + 6 -lt $NativeBytes.Length) "$($NativeFile.Name) PE header is invalid"
+        Assert-Condition ($NativeBytes[$NativePeOffset] -eq 0x50 -and $NativeBytes[$NativePeOffset + 1] -eq 0x45) "$($NativeFile.Name) PE signature is invalid"
+        $NativeMachine = [BitConverter]::ToUInt16($NativeBytes, $NativePeOffset + 4)
+        Assert-Condition ($NativeMachine -eq 0x8664) "$($NativeFile.Name) machine is 0x$($NativeMachine.ToString('X4')), expected x64 (0x8664)"
+        $NativeSignature = Get-AuthenticodeSignature -LiteralPath $NativeFile.FullName
+        if ($SigningPolicy -eq 'require-signed') {
+          Assert-Condition ($NativeSignature.Status -eq 'Valid') "$($NativeFile.Name) signature is $($NativeSignature.Status); a valid Authenticode signature is required"
+        } else {
+          Assert-Condition ($NativeSignature.Status -in @('Valid', 'NotSigned')) "$($NativeFile.Name) has an invalid Authenticode status: $($NativeSignature.Status)"
+        }
+        if ($NativeSignature.Status -eq 'Valid' -and $ExpectedPublisher) {
+          Assert-Condition ($NativeSignature.SignerCertificate.Subject -like "*$ExpectedPublisher*") "$($NativeFile.Name) publisher does not contain '$ExpectedPublisher'"
+        }
+      }
+      $NativeAscii = [System.Text.Encoding]::ASCII.GetString($NativeBytes)
+      $NativeUnicode = [System.Text.Encoding]::Unicode.GetString($NativeBytes)
+      Assert-Condition (($NativeAscii -notmatch "(?i)$ForbiddenPattern|$PersonalPathPattern") -and ($NativeUnicode -notmatch "(?i)$ForbiddenPattern|$PersonalPathPattern")) "Packaged native binary $($NativeFile.Name) contains a legacy brand, personal host, or personal path"
+      Assert-Condition (($NativeAscii -notmatch $SecretPattern) -and ($NativeUnicode -notmatch $SecretPattern)) "Packaged native binary $($NativeFile.Name) appears to contain a private key or API token"
+    }
+  }
+
   $FuseReport = (& node $FusesCli read --app $Executable.FullName | Out-String)
   foreach ($Expectation in @(
     'RunAsNode is Disabled',

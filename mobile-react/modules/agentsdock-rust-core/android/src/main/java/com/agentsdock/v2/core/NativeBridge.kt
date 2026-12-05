@@ -38,6 +38,7 @@ object NativeBridge {
   @JvmStatic external fun nativePollNotificationsJson(handle: Long): String
   @JvmStatic external fun nativeFleetCreate(): Long
   @JvmStatic external fun nativeFleetDestroy(handle: Long)
+  @JvmStatic external fun nativeFleetRemoveSession(handle: Long, serverId: String, sessionId: String)
   @JvmStatic external fun nativeFleetIngestJson(handle: Long, serverId: String, sessionsJson: String): String
   @JvmStatic external fun nativeFleetQueryJson(handle: Long, filterJson: String): String
   @JvmStatic external fun nativeQuicSyncDeltaJson(profileJson: String, clientLsn: Long, cursorsJson: String): String
