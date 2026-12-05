@@ -772,6 +772,7 @@ impl AgentsDockEngine {
                         mode: effective_mode.clone(),
                         created_at: now.clone(),
                         client_request_id: Some(req_id.clone()),
+                        ..Default::default()
                     };
                     turns.push(qt.clone());
                     self.store.replace_queued_turns(&pid, &session_id, &turns)?;
@@ -1061,6 +1062,7 @@ impl AgentsDockEngine {
                     event_seq,
                     label,
                     created_at: Utc::now().to_rfc3339(),
+                    ..Default::default()
                 };
                 self.store.upsert_pin(&pid, &pin)?;
                 self.bump();
@@ -1103,6 +1105,7 @@ impl AgentsDockEngine {
                     max_runs: None,
                     created_at: Some(now.clone()),
                     updated_at: Some(now),
+                    ..Default::default()
                 };
                 self.store.upsert_job(&pid, &job)?;
                 self.bump();
@@ -2266,8 +2269,8 @@ impl AgentsDockEngine {
                 prompt: Some("@Testing chat tell the other chat that we want to verify pixel-level Zed UI parity across Dark and Light themes.".into()),
                 chat_references: vec![agentsdock_proto::ChatReference {
                     session_id: "sess_testing_chat".into(),
-                    server_id: None,
-                    title: Some("Testing chat".into()),
+                    target_server_identity: None,
+                    display_title_snapshot: Some("Testing chat".into()),
                     action: Some("send".into()),
                     ..Default::default()
                 }],
@@ -2312,6 +2315,7 @@ impl AgentsDockEngine {
                 sha256: None,
                 thumbnail_blob_sha256: None,
                 created_at: now.clone(),
+                ..Default::default()
             },
             AgentFile {
                 id: "file_gif".into(),
@@ -2322,6 +2326,7 @@ impl AgentsDockEngine {
                 sha256: None,
                 thumbnail_blob_sha256: None,
                 created_at: now.clone(),
+                ..Default::default()
             },
             AgentFile {
                 id: "file_png".into(),
@@ -2332,6 +2337,7 @@ impl AgentsDockEngine {
                 sha256: None,
                 thumbnail_blob_sha256: None,
                 created_at: now.clone(),
+                ..Default::default()
             },
             AgentFile {
                 id: "file_html".into(),
@@ -2342,6 +2348,7 @@ impl AgentsDockEngine {
                 sha256: None,
                 thumbnail_blob_sha256: None,
                 created_at: now.clone(),
+                ..Default::default()
             },
         ];
         for f in &demo_files {
@@ -2363,6 +2370,7 @@ impl AgentsDockEngine {
                 mode: "queue".into(),
                 created_at: now.clone(),
                 client_request_id: None,
+                ..Default::default()
             }],
         )?;
         self.store.upsert_pin(
@@ -2373,6 +2381,7 @@ impl AgentsDockEngine {
                 event_seq: 4,
                 label: "Evaluation & Low-Bandwidth Summary".into(),
                 created_at: now.clone(),
+                ..Default::default()
             },
         )?;
         self.store.upsert_job(
@@ -2394,6 +2403,7 @@ impl AgentsDockEngine {
                 max_runs: None,
                 created_at: Some(now.clone()),
                 updated_at: Some(now.clone()),
+                ..Default::default()
             },
         )?;
         self.store.upsert_side_chat(

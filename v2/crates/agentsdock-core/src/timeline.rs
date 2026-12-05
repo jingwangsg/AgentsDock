@@ -286,12 +286,21 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                             chat_refs: ev
                                 .chat_references
                                 .iter()
-                                .map(|c| c.title.clone().unwrap_or_else(|| c.session_id.clone()))
+                                .map(|c| {
+                                    c.display_title_snapshot
+                                        .clone()
+                                        .unwrap_or_else(|| c.session_id.clone())
+                                })
                                 .collect(),
                             team_refs: ev
                                 .team_references
                                 .iter()
-                                .map(|t| t.target.clone())
+                                .map(|t| {
+                                    t.display_name_snapshot
+                                        .clone()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| t.target_id.clone())
+                                })
                                 .collect(),
                             editable: true,
                         });

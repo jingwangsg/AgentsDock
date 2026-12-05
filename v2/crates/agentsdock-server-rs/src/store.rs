@@ -431,6 +431,7 @@ impl ServerStore {
             websocket_runtime: true,
             capabilities: caps,
             runtimes: crate::providers::runtime_diagnostics_snapshot(),
+            ..Default::default()
         })
     }
 
