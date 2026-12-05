@@ -775,6 +775,7 @@ without losing chat state:
 
 | Variable | Purpose | Default |
 |---|---|---|
+| `AGENTSDOCK_RESUME_INTERRUPTED_TURNS` | Continue eligible interrupted turns in the original native session on server startup | `false` |
 | `AGENTSDOCK_STATE_DIR` | Persistent session/job/file state directory | `~/.agentsdock` |
 | `AGENTSDOCK_AGENT_CWD` | Default working directory for new sessions | user home |
 | `AGENTSDOCK_AGENT_BIND` | Bind address | `0.0.0.0` |
@@ -812,6 +813,14 @@ If the refresh budget is exhausted, unfinished checks keep any prior diagnostic
 with its original timestamp; providers without a prior result are reported as
 unknown, not missing or unauthenticated. Model discovery uses its existing
 fallbacks, and incomplete checks are not added to the diagnostic cache.
+
+### Resume after an unexpected restart
+
+Set `AGENTSDOCK_RESUME_INTERRUPTED_TURNS=1` in the **target server’s service environment** to opt in. Its authenticated health response reports `capabilities.local_interrupted_turn_resume_v1`. Each target acts locally after recovering its durable queue. A monitoring job needs no message route to the affected chat.
+
+The server marks newly detected crash interruptions of turns admitted while recovery was enabled with their native session identity, working directory and server identity. Before continuing, it checks the original turn, the latest durable boundary, the provider binding, outstanding input and queue, and the explicit Stop fence. A busy original writer, an unavailable native store, or temporary admission pressure leaves the turn waiting. A newer user turn takes precedence. Ordinary completion, manual Stop, forced restart, scheduled jobs, delegated deliveries and archived chats are ineligible. Earlier releases’ already-closed interruptions have no enrollment marker. OpenCode policy modes that require creating a native fork are ineligible.
+
+The continuation sends a server-authored instruction to reconcile existing tool and job results in the original conversation. The accepted user prompt and its per-turn grants are never replayed. Its `turn_started` receipt carries `purpose=restart_resume`, `provider_generated=true`, `resumed_from_run_id` and `resumed_from_seq`. Operators can match that receipt to the original crash marker, then check fresh tool or assistant activity. The desktop timeline identifies the continuation as a server action.
 
 ### Codex subagent concurrency
 

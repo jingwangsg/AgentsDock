@@ -547,4 +547,14 @@ it('gates Gemini independently of other CLIs and admits only this server’s mod
   expect(runtimeSelectionError(health, runtime, 'gemini', 'gcp/google/gemini')).toBe(null)
   expect(Boolean(runtimeSelectionError(health, runtime, 'gemini', 'gemini-through-cursor'))).toBe(true)
   expect(runtimeEffortAfterModelChange(runtime, 'gemini', 'gcp/google/gemini', 'high')).toBe(null)
+
+  // Missing or still-probing catalog must not block sending when health reports Gemini supported and healthy/unknown.
+  expect(runtimeSelectionError(health, null, 'gemini')).toBe(null)
+  const readyHealth: Health = { ...health, runtimes: { gemini: { backend: 'gemini', status: 'ready', available: true, message: '' } } }
+  const emptyCatalog: RuntimeCatalog = { backends: { gemini: { available: false, models: [], efforts: [] } } }
+  expect(runtimeSelectionError(readyHealth, emptyCatalog, 'gemini')).toBe(null)
+  const unknownCatalog: RuntimeCatalog = { backends: { gemini: { available: false, models: [], efforts: [], diagnostic: { backend: 'gemini', status: 'unknown', available: false, message: '' } } } }
+  expect(runtimeSelectionError(health, unknownCatalog, 'gemini')).toBe(null)
+  const failedHealth: Health = { ...health, runtimes: { gemini: { backend: 'gemini', status: 'error', available: false, message: 'CLI broken' } } }
+  expect(runtimeSelectionError(failedHealth, null, 'gemini')).toBe('CLI broken')
 })

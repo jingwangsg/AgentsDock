@@ -1850,8 +1850,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       // The catalog takes the server seconds to build (it probes the CLIs) and changes only with them: kept across
       // reconnects to the same server process, read again after a restart. RuntimeHealth's Refresh rechecks the CLIs.
       const cachedRuntime = get().runtime
+      const geminiCatalogIncomplete = geminiBackendSupported(health)
+        && (!cachedRuntime?.backends.gemini?.available || !cachedRuntime.backends.gemini.models.some(option => option.value))
       const heldRuntime = health.server_instance_id && runtimeServerInstance === health.server_instance_id
-        && !(health.runtimes?.gemini?.status === 'ready' && !cachedRuntime?.backends.gemini?.available) ? cachedRuntime : null
+        && !geminiCatalogIncomplete ? cachedRuntime : null
       const optionalRequests = Promise.allSettled([heldRuntime ?? scope.client.runtimeCatalog(), scope.client.jobs()] as const)
       void optionalRequests.then(([runtimeResult, jobsResult]) => {
         if (NativeAppState.currentState !== 'active' || !connectionIsCurrent(scope)) return
@@ -3522,6 +3524,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (selectionError) {
       set({ error: selectionError })
       return false
+    }
+    if (
+      session.backend === 'gemini'
+      && geminiBackendSupported(get().health)
+      && !get().runtime?.backends.gemini?.models?.some(option => option.value)
+    ) {
+      void get().refreshRuntime()
     }
     const rawPrompt = options?.promptOverride ?? originalDraft
     const leadingWhitespace = rawPrompt.length - rawPrompt.trimStart().length

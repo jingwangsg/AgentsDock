@@ -83,9 +83,22 @@ export function runtimeSelectionError(health: Health | null | undefined, catalog
     if (!geminiBackendSupported(health)) return 'Update this AgentsServer to use Antigravity.'
     const runtime = catalog?.backends.gemini
     const diagnostic = runtimeDiagnosticFor(health, catalog, backend)
-    if (diagnostic && (!diagnostic.available || diagnostic.status !== 'ready')) return diagnostic.message || diagnostic.action || 'Antigravity is unavailable on this server.'
-    if (!runtime?.available || !runtime.models.some(option => option.value)) return 'Antigravity model availability has not been confirmed on this server.'
-    if (model?.trim() && !runtime.models.some(option => option.value === model.trim())) return 'Select a Gemini model offered by this server’s NVIDIA Inference Hub account.'
+    if (diagnostic && diagnostic.status !== 'unknown' && (!diagnostic.available || diagnostic.status !== 'ready')) {
+      return diagnostic.message || diagnostic.action || 'Antigravity is unavailable on this server.'
+    }
+    // Before the catalog arrives or while a cold server probe is still unknown, let the server confirm
+    // live readiness at turn admission rather than blocking sends on a stale/missing client catalog.
+    if (runtime) {
+      const hasModels = runtime.models.some(option => option.value)
+      const healthReady = health?.runtimes?.gemini?.status === 'ready' && health.runtimes.gemini.available === true
+      const probePending = diagnostic?.status === 'unknown' || healthReady || (!diagnostic && !runtime.available && !hasModels)
+      if (!probePending && (!runtime.available || !hasModels)) {
+        return 'Antigravity model availability has not been confirmed on this server.'
+      }
+      if (hasModels && model?.trim() && !runtime.models.some(option => option.value === model.trim())) {
+        return 'Select a Gemini model offered by this server’s NVIDIA Inference Hub account.'
+      }
+    }
   }
   if (backend === 'cursor' && !cursorBackendAvailable(health, catalog)) return cursorBackendUnavailableReason(health, catalog)
   const selected = model?.trim()

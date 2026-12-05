@@ -47,6 +47,22 @@ function legacyReplyCorrelationFixture() {
   ]
 }
 
+describe('server restart continuation', () => {
+  it('keeps the recovery receipt in order and the following assistant output in its own turn', () => {
+    const start = event(6, 'turn_started', { run_id: 'run-next', backend: 'cursor', prompt: '',
+      purpose: 'restart_resume', provider_generated: true, resumed_from_run_id: 'run-old', resumed_from_seq: 5 })
+    const items = projectTimeline([
+      event(1, 'turn_started', { run_id: 'run-old', prompt: 'original request' }),
+      event(5, 'turn_stopped', { run_id: 'run-old' }), start,
+      event(7, 'assistant_text', { run_id: 'run-next', text: 'continued' })
+    ], [])
+    expect(items.some(item => item.kind === 'system' && item.event.id === start.id)).toBe(true)
+    const continued = items.find(item => item.kind === 'turn' && item.runId === 'run-next')
+    expect(continued?.kind === 'turn' && !continued.user).toBe(true)
+    expect(JSON.stringify(continued)).toContain('continued')
+  })
+})
+
 describe('projectTimeline', () => {
   it('projects exact async imported input and provider-message answer replays only once', () => {
     const body = 'Original independent message.'

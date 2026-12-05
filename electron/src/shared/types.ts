@@ -1334,6 +1334,8 @@ export interface Event extends SharedChatAttribution {
   mailbox_wake_id?: string | null
   mailbox_wake_through_seq?: number | null
   provider_generated?: boolean | null
+  resumed_from_run_id?: string | null
+  resumed_from_seq?: number | null
   provider_input_sha256?: string | null
   phase?: string | null
   /** Durable summary placement at its first streamed section, without changing its ledger sequence. */

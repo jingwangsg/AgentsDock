@@ -1,0 +1,4 @@
+interface:
+  display_name: "Nightwatch"
+  short_description: "Recover interrupted servers, conversations and Ray training"
+  default_prompt: "Use $nightwatch to inspect the fleet and recover interrupted work from the operator notebook."

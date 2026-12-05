@@ -1,5 +1,55 @@
 # Public development log
 
+## 2026-12-05 — Live Hub relay refresh, network-blip retry, and per-attempt access recovery for Antigravity
+
+- **Gateway (`server/gemini_gateway.py`, `server/tests/test_gemini_gateway.py`):**
+  - Added optional `refresh_route` callback to `open_gateway()` so hub-managed remotes refresh their live `(direct_key, relay)` route mid-turn when a Hub restart or SSH reconnect drops the old relay port or revokes its token (`403` → live refresh / direct fallback / transient `502` instead of failing the turn permanently).
+  - Added short bounded network-blip retry (`NETWORK_RETRY_WAITS_SECONDS = (0.25, 0.75)`) on `DIRECT_NETWORK_ERRORS` when no fallback route remains, and extended `models_with_fallback()` to fall back across transient direct 5xx and stale relay `403`.
+- **Runner (`server/agent_server.py`, `server/tests/test_gemini_self_recovery.py`):**
+  - Fronted all hub-managed remote Gemini turns (including relay-only remotes without `directKey`) with local `gemini_gateway.open_gateway(..., refresh_route=resolve_hub_gemini_route)` in `open_gemini_turn_access()`.
+  - Moved `open_gemini_turn_access()` and runner `env`/`secrets` construction inside `run_gemini`'s retry loop (tearing down each attempt's gateway stack cleanly before retry) and treated transient `hub_provider_auth.HubTransportError` as recoverable with backoff while keeping explicit non-transport `HubLoginError` denials fail-closed.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `test_gemini_gateway` (`19/19`) + `test_gemini_self_recovery` (`8/8`) = `27/27` passed; `test_hub_provider_auth` (`20/20`) passed.
+  - Real isolated HTTP server E2E: verified `POST /api/sessions` → `POST /api/sessions/{id}/turns` recovering automatically across attempt 1 `⚠ There was a network issue connecting to the server, please try again.`, attempt 2 `HubTransportError` (Hub mid-restart), and attempt 3 fresh gateway access + `session/resume` (`"go on"`), finishing with `is_error=False`.
+- **Untested boundaries:** Live production Mac Hub restart and remote GB300/OCI server redeploy (server-only fix; no Desktop/Mobile rebuild required).
+- **Availability:** committed locally on `main` (not pushed or deployed; requires Hub restart and remote redeploy to take effect).
+
+## 2026-12-05 — Auto-retry Antigravity user-facing transient `⚠` banners (`network issue`, `high traffic`, concurrent limit)
+
+- **Server (`server/agent_server.py`, `server/tests/test_gemini_self_recovery.py`):**
+  - Observed `agy acp` emits terminal cascade errors as `\n⚠ %s`, including user-facing transient messages without the `agent executor error:` prefix such as `⚠ There was a network issue connecting to the server, please try again.`, `⚠ Our servers are experiencing high traffic right now, please try again in a minute.`, and `⚠ Limit of concurrent requests reached (N), try again later.`.
+  - Added whole-line matcher `GEMINI_TRANSIENT_BANNER_LINE_RE` (preserving zero false-positive retries on ordinary prose starting with `⚠`) alongside `GEMINI_EXECUTOR_ERROR_LINE_RE`, extended `GEMINI_TRANSIENT_ERROR_RE` and `gemini_transient_error_label`, and replaced per-chunk `attempt_non_error_text` tracking with chunk-split-safe `bool(attempt_clean)` so standalone transient banners never reset the bounded no-progress retry counter and are stripped from final `result_text` after recovery.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `test_gemini_self_recovery` (`7/7`) + `test_gemini_gateway` (`17/17`) passed (`24/24`).
+  - Real isolated HTTP server E2E (`agent_server.py` on an ephemeral loopback port + isolated state dir + fake ACP CLI emitting `\n⚠ There was a network issue connecting to the server, please try again.` on attempt 1): verified `POST /api/sessions` → `POST /api/sessions/{id}/turns` → automatic `session/resume` + `"go on"` → `GET /api/sessions/{id}` returning `turn_finished` (`is_error=False`, commentary recovery notice recorded, zero `error` events, clean `result_text`).
+- **Untested boundaries:** Live production Mac Hub restart and remote server redeploy (server-only fix; no Desktop/Mobile rebuild required).
+- **Availability:** committed locally on `main` (not pushed or deployed; requires server restart/redeploy on Hub and remotes to take effect).
+
+## 2026-12-05 — Opt-in continuation after a server crash
+
+AgentsServer can continue an interrupted interactive turn in its original native conversation when its operator enables `AGENTSDOCK_RESUME_INTERRUPTED_TURNS`. The desktop timeline identifies the recovery and keeps the original user input in place. Nightwatch can reconcile the new run against the interrupted run and the server’s health capability.
+
+Tested on disposable, authenticated services with real Cursor, Codex, Claude and Gemini conversations. Each resumed once after forced process loss, retained its native ID and finished a filesystem task using information from the preceding turn. The Electron client displayed the recovery, and a separate turn stopped through the desktop stayed stopped across restart.
+
+## 2026-12-05 — Antigravity self-recovery, unbounded turn lifetime, gateway 5xx retry, catalog unblock, and mobile UI parity
+
+- **Gateway transparent transient retry (`server/gemini_gateway.py`, `server/tests/test_gemini_gateway.py`):**
+  - Added pre-header retry with short backoff for transient upstream `500/502/503/504` responses and pre-response transport errors (`ReadTimeout`, `RemoteProtocolError`, `ReadError`, `WriteError`) on both generation (`0.5s / 1.5s / 3.0s`) and `/v1/models` (`0.5s / 1.5s`), plus automatic failover between `direct` and `relay` routes on transient 5xx while preserving fail-fast non-fallback behavior for `400/401/403/422/429/307`.
+- **Unbounded Antigravity turn lifetime & in-run auto-recovery (`server/agent_server.py`, `server/gemini_agent_client.py`, `server/tests/test_gemini_self_recovery.py`, `server/tests/test_run_gemini.py`):**
+  - Replaced the hardcoded 3600 s wall-clock kill in `run_gemini` with `GEMINI_TURN_TIMEOUT_SECONDS` defaulting to `0.0` (unbounded, matching Claude and Cursor).
+  - Added an automatic recovery/continuation loop inside `run_gemini` (`15s / 30s / 60s / 120s / 180s / 300s`, reset on real tool/text progress) for transient trailing `⚠ agent executor error:` lines (`500/502/503/504/429`/unavailable/overloaded/timeout/EOF/disconnect), unexpected CLI disconnects, transient `GatewayError`s, and CLI startup timeouts — while never retrying permanent `400/401/403/404/422`/budget/step-corruption errors or ordinary prose mentioning `502`. Resumes the persisted conversation with `"go on"` once the turn prompt is saved (or resends the original prompt otherwise), emits a commentary recovery notice, respects Stop immediately during backoff, and strips recovered transient error lines from final `result_text`.
+- **Unblock Antigravity sends on missing/stale client catalog (`mobile-react/src/lib/runtime-catalog.ts`, `mobile-react/src/store/useAppStore.ts`, `electron/src/shared/runtime-catalog.ts`, `electron/src/main/service.ts`):**
+  - Stopped `runtimeSelectionError(..., 'gemini')` from blocking sends when `catalog` is `null`, diagnostic status is `unknown`, or `health.runtimes.gemini` is `ready` while `catalog.backends.gemini.models` is stale/empty; confirmed failure states and invalid explicit model choices still fail closed. Added background catalog self-healing on reconnect/send (Mobile) and 30 s retry cadence while Gemini models are pending (Desktop).
+- **Mobile Antigravity UI parity, error/banner fixes, and Hub skills sync polish (`mobile-react/`, `server/hub_antigravity_skills.py`, `server/remote_servers.py`, `electron/src/shared/chat-outputs.ts`):**
+  - Brought Mobile Antigravity timeline/trace/subagent/tool formatting and folding to parity with Desktop, fixed duplicate `Turn Finished` error cards and empty `result_text` fallback, refined `RuntimeHealthNotice` to display `Latest chat error` when a ready CLI hits a turn error without claiming unavailable, and expanded pre-turn Hub Antigravity skills sync coverage.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `test_gemini_gateway` + `test_gemini_self_recovery` (`23/23`), `test_hub_antigravity_skills` passed; `test_run_gemini` (`62/63`, excluding pre-existing unrelated `on_step=None` side-chat kwarg mismatch).
+  - Real-socket & isolated HTTP server boundaries: verified live `gemini_gateway.open_gateway` recovering transparently from 2× upstream HTTP `502` on `/v1/models` and `:streamGenerateContent`; verified isolated `agent_server.py` accepting `POST /api/sessions` + `POST /api/sessions/{id}/turns` (`"go on"`) with `200` (`turn_started`) while `/api/health` reports `runtimes.gemini.status = "unknown"` and `/api/runtime/catalog` has never been fetched.
+  - Mobile (`mobile-react/`): `tsc --noEmit` passed; `runtime-catalog.test.ts` (`19/19`), `runtime-chip.test.ts`, `awaiting-connection-notices.test.tsx` (`4/4`), `interaction-reliability.test.mjs` + `scheduled-job-ui-contract.test.mjs` (`45/45`) passed.
+  - Desktop (`electron/`): `tsc --noEmit`, `vitest run` (`runtime-catalog.test.ts` `39`, `service.test.ts` `533`, `Composer.test.tsx`), and `npm run build` passed.
+- **Untested boundaries:** Live production `/Applications/AgentsDock.app` and Android sideload reinstall (`.pkg`/`.apk` built locally and attached to chat, not yet installed); live Mac Hub restart and remote server redeploy.
+- **Availability:** committed locally on `main` (`6424d699`) with local packages built (`AgentsDock-0.2.0-174-mac-arm64.pkg`, `AgentsDock-0.1.1-114-sideload.apk`; not installed, pushed, or deployed).
+
 ## 2026-12-04 — Rebind durable Side chats when main provider session IDs rotate
 
 - **Server (`server/agent_server.py`, `server/side_questions.py`, `server/docs/NATIVE_SIDE_CHAT.md`, `server/tests/test_side_chat_carriers.py`, `server/tests/test_side_chat_sync_isolated.py`):**

@@ -1184,6 +1184,60 @@ CURSOR_STARTUP_RETRY_LIMIT = 3
 # premature clean EOF after saving progress, or broken stdin pipe during startup). Resets only after
 # a start persists completed progress (a finished tool call or assistant text on an advanced root).
 CURSOR_CRASH_RETRY_WAITS_SECONDS = (15, 30, 60, 120, 180)
+# An active Antigravity turn has no useful wall-clock lifetime limit. Long-running
+# tool work, subagents, benchmarks, and /goal tasks can legitimately span hours;
+# gateway per-request timeouts, retry caps, and Stop bound genuine stalls.
+# Operators that need a hard ceiling may set a positive value; zero (default) disables it.
+GEMINI_TURN_TIMEOUT_SECONDS = max(
+    0.0,
+    float(agentsdock_setting("GEMINI_TURN_TIMEOUT_SECONDS", "0")),
+)
+# Backoff waits when an Antigravity turn hits a transient upstream or CLI failure
+# (500/502/503/504/429, stream/EOF disconnect, startup timeout, or unexpected exit).
+# Resets to 0 whenever an attempt makes real progress (tool execution or non-error output).
+GEMINI_PROVIDER_RETRY_WAITS_SECONDS = (15, 30, 60, 120, 180, 300)
+GEMINI_PROVIDER_RETRY_PROMPT = "go on"
+GEMINI_EXECUTOR_ERROR_LINE_RE = re.compile(
+    r"^\s*⚠\ufe0f?\s*agent executor error:\s*(.+)$",
+    re.IGNORECASE,
+)
+# agy acp formats terminal cascade errors as `\n⚠ %s`. Besides raw
+# `agent executor error: ...`, it maps common transient network/capacity errors
+# to user-facing `⚠ ...` banners without that prefix. Match only known banner
+# phrasings (whole line) so ordinary assistant prose starting with `⚠` never retries.
+GEMINI_TRANSIENT_BANNER_LINE_RE = re.compile(
+    r"^\s*⚠\ufe0f?\s*("
+    r"there was a network issue connecting to the server,?\s*please try again\.?"
+    r"|our servers are experiencing high traffic right now,?\s*please try again(?: in a minute)?\.?"
+    r"|limit of concurrent requests reached(?:\s*\(\d+\))?,?\s*try again later\.?"
+    r"|temporary network error[^.\n]*\.?\s*please try again\.?"
+    r"|(?:model|service)(?:\s+is)?\s+(?:currently\s+|temporarily\s+)?(?:unavailable|overloaded)(?:[^.\n]{0,80}\.?)?"
+    r"|error\s*(?:429|500|502|503|504)\b.+"
+    r"|generating and executing:\s*.+"
+    r")\s*$",
+    re.IGNORECASE,
+)
+GEMINI_PERMANENT_ERROR_RE = re.compile(
+    r"\b(?:error\s*(?:400|401|403|404|422)|budget_exceeded|budget\b.*exhausted|"
+    r"authentication required|invalid_argument|permission_denied|unauthenticated|"
+    r"expected (?:pending )?tool step|not found in map|request would have ended on a model turn|"
+    r"exceeds the output limit|invalid conversation id|invalid antigravity|"
+    r"rejected the gemini request|requires a valid hub credential|"
+    r"cannot access the requested inference hub model)\b",
+    re.IGNORECASE,
+)
+GEMINI_TRANSIENT_ERROR_RE = re.compile(
+    r"\b(?:error\s*(?:429|500|502|503|504)|"
+    r"502 bad gateway|503 service unavailable|504 gateway timeout|429 too many requests|"
+    r"500 internal server error|nvidia inference hub is unavailable|rate limit(?:ed)?|"
+    r"overloaded|service unavailable|bad gateway|gateway timeout|internal server error|"
+    r"temporarily unavailable|unavailable|deadline[_ ]exceeded|resource[_ ]exhausted|"
+    r"timed out|timeout|unexpected eof|eof|connection reset|connection closed|"
+    r"broken pipe|socket hang up|stream closed|econnreset|etimedout|econnrefused|epipe|"
+    r"network error|network issue|temporary network error|high traffic|"
+    r"limit of concurrent requests reached|tls handshake|closed its connection)\b",
+    re.IGNORECASE,
+)
 CURSOR_POST_TERMINAL_EXIT_SECONDS = max(
     0.1,
     float(agentsdock_setting("CURSOR_POST_TERMINAL_EXIT_SECONDS", "30")),
@@ -18520,12 +18574,14 @@ async def update_session_event_metadata(
     if event_type == "turn_started" and run_id and not imported_event:
         # Imported history is a replay of old transcript messages; it never
         # represents a live run and must not make the chat look busy.
+        sess.pop("_pending_restart_resume_run_id", None)
         sess["active_run"] = {
             key: event[key]
             for key in (
                 "run_id",
                 "backend",
                 "purpose",
+                "restart_resume_client_capabilities",
                 "provider_context_mode",
                 "job_context_mode",
                 "job_id",
@@ -18541,6 +18597,12 @@ async def update_session_event_metadata(
         }
         active_run_changed = True
     elif event_type in {"turn_finished", "turn_stopped"} and run_id:
+        if not imported_event and event_type == "turn_stopped" and event.get("restart_resume_binding"):
+            sess["_pending_restart_resume_run_id"] = run_id
+            active_run_changed = True
+        if (sess.get("_restart_resume_writer") or {}).get("run_id") == run_id:
+            sess.pop("_restart_resume_writer", None)
+            active_run_changed = True
         active_run = sess.get("active_run")
         if (
             isinstance(active_run, dict)
@@ -27724,6 +27786,16 @@ async def recover_queued_turns_after_start() -> tuple[int, int]:
     return rebuilt, scheduled
 
 
+RESUME_INTERRUPTED_TURNS = boolean_setting("RESUME_INTERRUPTED_TURNS", False)
+RESTART_RESUME_PURPOSE = "restart_resume"
+RESTART_RESUME_PROMPT = (
+    "AgentsServer recovered this original conversation after an unexpected restart. "
+    "Continue the unfinished work in its existing native context. Check the workspace, "
+    "tool receipts and external jobs before repeating an operation. Respect any stop, "
+    "approval or scope constraint in the conversation."
+)
+
+
 RESTART_ORPHAN_ACTIVITY_TYPES = {
     "turn_started",
     "process_started",
@@ -27826,9 +27898,162 @@ def abandoned_turn_after_restart(
     )
 
 
+def restart_resume_boundary(session_id: str, session: dict[str, Any], identity: str) -> dict[str, Any] | None:
+    """Find the original admission and its server-owned crash marker in the same durable timeline."""
+    if (session.get("archived") or session.get("scheduled_job_run") or session.get("_group_chat_internal")
+            or session.get("codex_needs_user_action") or session.get("claude_needs_user_action")
+            or session.get("codex_pending_interaction_count") or session.get("claude_pending_interaction_count")
+            or session.get("codex_goal_time_budget_exhausted")
+            or any((session.get(k) or {}).get("status") in {"paused", "blocked", "usage_limited", "budget_limited"}
+                   for k in ("codex_goal", "gemini_goal", "cursor_goal") if isinstance(session.get(k), dict))):
+        return None
+    native_id = session_provider_id(session)
+    if not native_id or not session.get("cwd"):
+        return None
+    marker = None
+    progressed = False
+    resolved_interactions: set[str] = set()
+    for event in reversed_jsonl_events(events_path(session_id)):
+        kind = event.get("type")
+        if kind in {"history_rewound", "turn_queued", "turn_queue_run_now"}:
+            return None
+        if marker is None:
+            if kind == "turn_started" or is_native_steer_event(event):
+                return None
+            if kind not in RESTART_ORPHAN_TERMINAL_TYPES:
+                continue
+            binding = event.get("restart_resume_binding") or {}
+            if (kind != "turn_stopped" or event.get("recovered_after_restart") is not True
+                    or event.get("forced_restart") or event.get("imported")
+                    or not event.get("run_id") or str(event["run_id"]).startswith("import_")
+                    or event.get("backend") != session.get("backend")
+                    or binding.get("server") != identity or binding.get("native_id") != native_id
+                    or binding.get("cwd") != session["cwd"]):
+                return None
+            marker = event
+            continue
+        if kind in {"codex_interaction_resolved", "claude_interaction_resolved"}:
+            if event.get("interaction_id"):
+                resolved_interactions.add(str(event["interaction_id"]))
+        if kind in {"codex_interaction_requested", "claude_interaction_requested"}:
+            interaction = str((event.get("interaction") or {}).get("id") or "")
+            if not interaction or interaction not in resolved_interactions:
+                return None
+        if event.get("run_id") != marker["run_id"]:
+            if kind == "turn_started" or kind in RESTART_ORPHAN_TERMINAL_TYPES:
+                return None
+            continue
+        if kind in RESTART_ORPHAN_TERMINAL_TYPES:
+            return None
+        if (kind == "process_started" and event.get("cwd")
+                and Path(event["cwd"]).resolve() != Path(session["cwd"]).resolve()):
+            return None
+        if kind == "assistant_text" and event.get("phase") == "final_answer" and not progressed:
+            return None
+        if kind in {"tool_finished", "assistant_text"}:
+            progressed = True
+        if kind != "turn_started":
+            continue
+        purpose = event.get("purpose")
+        if (not isinstance(event.get("restart_resume_client_capabilities"), list) or not event.get("seq")
+                or int(session.get("_stop_recovery_through_seq") or 0) >= event["seq"]
+                or event.get("imported") or event.get("backend") != session.get("backend")
+                or event.get("provider_context_mode", "chat") != "chat"
+                or purpose not in (None, RESTART_RESUME_PURPOSE)
+                or (purpose == RESTART_RESUME_PURPOSE and (not progressed or not event.get("resumed_from_run_id")))
+                or any(event.get(k) for k in ("job_id", "shared_chat_id", "cross_chat_envelope_id",
+                                               "secure_peer_envelope_id", "chat_references", "team_references"))):
+            return None
+        allowed_caps = {CODEX_INTERACTIVE_CLIENT_CAPABILITY, CLAUDE_SDK_INTERACTIVE_CLIENT_CAPABILITY}
+        return {"run_id": marker["run_id"], "seq": marker["seq"],
+                "client_capabilities": [c for c in event.get("restart_resume_client_capabilities", []) if c in allowed_caps],
+                "binding": marker["restart_resume_binding"]}
+
+
+def require_original_restart_context(run_id: str, session: dict[str, Any], native_id: str | None, cwd: str) -> None:
+    # User-initiated turns can fall back to a new provider conversation. Recovery belongs to the original one.
+    if ((RUN_METADATA.get(run_id) or {}).get("purpose") == RESTART_RESUME_PURPOSE
+            and (not native_id or native_id != session_provider_id(session)
+                 or Path(cwd).resolve() != Path(session["cwd"]).resolve())):
+        raise RuntimeError("Original workspace or native session is unavailable for restart recovery.")
+
+
+def restart_resume_native_available(session: dict[str, Any], binding: dict[str, Any]) -> bool:
+    native = session_provider_id(session)
+    cwd = session.get("cwd")
+    if not native or not cwd or not Path(cwd).is_dir():
+        return False
+    writer = binding.get("writer") or {}
+    pid = writer.get("pid")
+    if (pid and writer.get("host") == socket.gethostname() and provider_child_process_exists(pid)
+            and (not writer.get("start") or provider_child_process_start_identity(pid) == writer["start"])):
+        return False
+    backend = session.get("backend")
+    if backend == BACKEND_CLAUDE:
+        return resolve_claude_resume_provider(session, cwd)[0] == native
+    if backend == BACKEND_CODEX:
+        path = codex_rollout_path(native)
+        return bool(path and path.is_file() and codex_rollout_head_matches(path, native))
+    if backend == BACKEND_CURSOR:
+        return bool(cursor_history.latest_root_blob_id(native, cwd))
+    if backend == BACKEND_GEMINI:
+        return gemini_history.conversation_path(Path.home(), native).is_file()
+    if backend == BACKEND_OPENCODE:
+        return (effective_opencode_permission_mode(session) not in {"plan", "full_access"}
+                and resolve_opencode_resume_provider(session, cwd)[0] == native)
+    return False
+
+
+async def resume_interrupted_turns_after_start() -> None:
+    await wait_for_queue_recovery_admission()
+    identity = server_identity()
+    pending: dict[str, str | None] = dict.fromkeys(STORE.sessions)
+    retry_delay = 30
+    while pending and not SERVER_SHUTTING_DOWN:
+        deferred: dict[str, str | None] = {}
+        for sid, original_run in pending.items():
+            try:
+                async with session_lifecycle_lock(sid):
+                    session = STORE.sessions.get(sid)
+                    if (not session or sid in BUSY_SESSIONS or QUEUED_TURNS.get(sid)
+                            or RUN_NOW_TURNS.get(sid) or stop_cleanup_in_progress(sid)):
+                        continue
+                    boundary = await asyncio.to_thread(restart_resume_boundary, sid, dict(session), identity)
+                    if boundary is None or (original_run is not None and boundary["run_id"] != original_run):
+                        continue
+                    original_run = boundary["run_id"]
+                    try:
+                        available = await asyncio.to_thread(restart_resume_native_available, dict(session), boundary["binding"])
+                    except (OSError, sqlite3.Error, ValueError):
+                        available = False
+                    if not available:
+                        if retry_delay == 30:
+                            logger.warning("Interrupted turn native context unavailable or still in use session=%s", sid)
+                        deferred[sid] = original_run
+                        continue
+                    await _start_turn_locked(
+                        sid, TurnRequest(prompt=RESTART_RESUME_PROMPT, display_prompt="",
+                                         purpose=RESTART_RESUME_PURPOSE,
+                                         client_capabilities=boundary["client_capabilities"]),
+                        queue_if_busy=False, admission_backend=session["backend"], restart_resume=boundary,
+                    )
+            except TransientAdmissionWait:
+                deferred[sid] = original_run
+            except HTTPException as exc:
+                logger.warning("Interrupted turn recovery not admitted session=%s status=%d detail=%s",
+                               sid, exc.status_code, concise_error_message(exc.detail)[:220])
+            except Exception as exc:
+                logger.warning("Interrupted turn recovery failed session=%s error_type=%s", sid, type(exc).__name__)
+        pending = deferred
+        if pending:
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 1200)
+
+
 async def recover_abandoned_turns_after_start(
     *,
     forced_restart_request_id: str | None = None,
+    forced_update: bool = False,
 ) -> int:
     """Close runs orphaned by a crash without replaying accepted user input."""
 
@@ -27881,6 +28106,18 @@ async def recover_abandoned_turns_after_start(
                 "Its accepted user message was not replayed."
             ),
         }
+        session = STORE.sessions.get(session_id) or {}
+        native_id = session_provider_id(session)
+        if (RESUME_INTERRUPTED_TURNS and not forced_restart_request_id and not forced_update and native_id and session.get("cwd")
+                and not session.get("archived") and not session.get("scheduled_job_run")
+                and isinstance(abandoned.get("restart_resume_client_capabilities"), list)
+                and abandoned.get("purpose") in (None, RESTART_RESUME_PURPOSE)):
+            payload["restart_resume_binding"] = {
+                "server": server_identity(), "native_id": native_id, "cwd": session["cwd"],
+            }
+            writer = session.get("_restart_resume_writer") or {}
+            if writer.get("run_id") == run_id:
+                payload["restart_resume_binding"]["writer"] = writer
         if forced_restart_request_id:
             payload.update({
                 "forced_restart": True,
@@ -32245,12 +32482,17 @@ def client_safe_event(event: dict[str, Any]) -> dict[str, Any]:
     if (
         "provider_cross_chat_route_snapshot" in event
         or "secure_peer_route_snapshots" in event
+        or "restart_resume_binding" in event
+        or "restart_resume_client_capabilities" in event
         or "_history_sync_checkpoint" in event
     ):
         # This is a durable recovery/auth ceiling, not client timeline state.
         safe = dict(event)
         safe.pop("provider_cross_chat_route_snapshot", None)
         safe.pop("secure_peer_route_snapshots", None)
+        if safe.pop("restart_resume_binding", None):
+            safe["local_resume_enrolled"] = True
+        safe.pop("restart_resume_client_capabilities", None)
         safe.pop("_history_sync_checkpoint", None)
     if str(event.get("type") or "").startswith("emergency_alert_") and (
         "emergency_request_id" in event
@@ -32392,6 +32634,10 @@ async def bind_active_turn(
     that successor from the delayed startup path.
     """
 
+    writer = None
+    if RESUME_INTERRUPTED_TURNS and isinstance(record.get("pid"), int) and record["pid"] > 1 and record["pid"] != os.getpid():
+        writer = {"run_id": run_id, "pid": record["pid"], "host": socket.gethostname(),
+                  "start": await asyncio.to_thread(provider_child_process_start_identity, record["pid"])}
     async with ACTIVE_LOCK:
         current_turn = CURRENT_TURNS.get(session_id)
         current_run_id = (
@@ -32419,7 +32665,15 @@ async def bind_active_turn(
             STOPPED_RUNS.add(run_id)
         record["stop_requested"] = stop_requested
         ACTIVE[session_id] = record
-        return True, stop_requested
+        session = STORE.sessions.get(session_id)
+        if writer and session is not None:
+            session["_restart_resume_writer"] = writer
+    if writer and session is not None:
+        try:
+            await STORE.save(durable=True)
+        except OSError:
+            logger.exception("Could not persist native process identity for restart recovery session=%s", session_id)
+    return True, stop_requested
 
 
 async def turn_slot_is_owned(session_id: str, run_id: str) -> bool:
@@ -64078,12 +64332,14 @@ async def open_gemini_turn_access(resources: ExitStack) -> dict[str, Any]:
     if not HUB_PROVIDER_INSTALL:
         return resources.enter_context(gemini_gateway.open_gateway(CONFIG_ENV_FILE.parent))
     route = await asyncio.to_thread(resolve_hub_gemini_route)
-    if route["direct_key"]:
-        return resources.enter_context(gemini_gateway.open_gateway(
-            direct_key=route["direct_key"],
-            relay=route["relay"],
-        ))
-    return {"accessToken": route["relay_token"], "port": route["relay_port"], "supportsAntigravity": True}
+    # Always front hub-managed remote access with a local loopback gateway so
+    # both direct-first and relay-only remotes get transparent 5xx/transport
+    # retries and live Hub relay port/token refresh mid-turn.
+    return resources.enter_context(gemini_gateway.open_gateway(
+        direct_key=route["direct_key"],
+        relay=route["relay"],
+        refresh_route=resolve_hub_gemini_route,
+    ))
 
 
 def cursor_api_key_configured() -> bool:
@@ -69518,6 +69774,7 @@ async def run_claude_print(
     cwd = existing_cwd(requested_cwd)
     diff_baseline = await capture_git_baseline(session_id, run_id, cwd)
     resume_provider_id, resume_skip_message = resolve_claude_resume_provider(sess, cwd)
+    require_original_restart_context(run_id, sess, resume_provider_id, cwd)
     no_session_persistence = (
         standalone_provider_context
         and await asyncio.to_thread(claude_supports_no_session_persistence)
@@ -70518,6 +70775,7 @@ async def run_claude_sdk(
         sess,
         cwd,
     )
+    require_original_restart_context(run_id, sess, resume_provider_id, cwd)
     diff_baseline = await capture_git_baseline(session_id, run_id, cwd)
     try:
         options, configuration_key, cli_path = build_claude_sdk_options(
@@ -73059,7 +73317,7 @@ async def run_codex_exec(
         produced_activity=produced_activity,
     )
     should_rollover = should_recover_codex_resume(
-        allow_rollover=allow_compaction_rollover,
+        allow_rollover=allow_compaction_rollover and (RUN_METADATA.get(run_id) or {}).get("purpose") != RESTART_RESUME_PURPOSE,
         resumed_provider_id=resumed_provider_id,
         stopped=stopped,
         stream_error=stream_error,
@@ -74142,6 +74400,7 @@ async def _run_cursor_process_impl(
                 }
     requested_cwd = str(sess.get("cwd") or DEFAULT_CWD)
     cwd = existing_cwd(requested_cwd)
+    require_original_restart_context(run_id, sess, session_provider_id(sess), cwd)
     diff_baseline = await capture_git_baseline(session_id, run_id, cwd)
     if str(Path(requested_cwd).expanduser()) != cwd:
         await append_event(session_id, "cwd_fallback", {"run_id": run_id, "requested_cwd": requested_cwd, "cwd": cwd})
@@ -76845,6 +77104,49 @@ async def gemini_reasoning_event(
         await clear_reasoning_summary_stream(session_id, run_id, data["item_id"])
 
 
+def gemini_transient_error_label(text: str, *, require_executor_prefix: bool = False) -> str | None:
+    """Return a public transient-failure label for a recoverable Antigravity error, or None."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if require_executor_prefix:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return None
+        match = (
+            GEMINI_EXECUTOR_ERROR_LINE_RE.match(lines[-1])
+            or GEMINI_TRANSIENT_BANNER_LINE_RE.match(lines[-1])
+        )
+        if match is None:
+            return None
+        detail = match.group(1).strip()
+    else:
+        detail = text.strip()
+    if not detail or GEMINI_PERMANENT_ERROR_RE.search(detail):
+        return None
+    if not GEMINI_TRANSIENT_ERROR_RE.search(detail):
+        return None
+    lower = detail.lower()
+    if "429" in lower or "rate limit" in lower or "resource_exhausted" in lower:
+        return "NVIDIA Inference Hub rate limiting (HTTP 429)"
+    if "limit of concurrent requests reached" in lower:
+        return "provider concurrent-request rate limiting"
+    if "high traffic" in lower:
+        return "high provider server traffic"
+    if "network issue" in lower or "temporary network error" in lower:
+        return "a network issue connecting to the provider server"
+    if "502" in lower or "bad gateway" in lower or "nvidia inference hub is unavailable" in lower:
+        return "NVIDIA Inference Hub unavailability (HTTP 502)"
+    if "503" in lower or "service unavailable" in lower or "overloaded" in lower:
+        return "provider service unavailability (HTTP 503)"
+    if "504" in lower or "gateway timeout" in lower or "deadline" in lower or "timed out" in lower or "timeout" in lower:
+        return "a provider gateway timeout"
+    if "500" in lower or "internal server error" in lower:
+        return "a provider server error (HTTP 500)"
+    if any(marker in lower for marker in ("closed its connection", "eof", "connection reset", "connection closed", "broken pipe", "stream closed", "socket hang up")):
+        return "an unexpected Antigravity CLI/network disconnect"
+    return "a transient provider error"
+
+
 async def run_gemini(
     session_id: str, run_id: str, prompt: str, sess: dict, manifest: Path,
     *, standalone_provider_context: bool = False, runtime_context: str = "",
@@ -76854,6 +77156,7 @@ async def run_gemini(
     if standalone_provider_context:
         sess = standalone_provider_session(sess)
     resume = sess.get("gemini_session_id") or sess.get("session_id")
+    initial_resume = resume
     native_id = resume
     turn = gemini_agent_client.AcpTurn()
     result: dict[str, Any] = {}
@@ -76869,6 +77172,8 @@ async def run_gemini(
     seen_artifacts = set()
     changed_paths = set()
     completed_thoughts: set[str | tuple[str, str]] = set()
+    all_parts: list[str] = []
+    goal_status: str | None = None
     baseline = None
     failure = None
     stopped = False
@@ -76879,7 +77184,13 @@ async def run_gemini(
     # The chat's goal before this turn's /goal set one; restored when the CLI kept no conversation.
     goal_replaced = False
     goal_before: dict[str, Any] | None = None
+    goal_cleared_this_turn = False
+    goal_set_this_turn = False
+    process_started_emitted = False
+    attempt_tool_finished = False
+    last_exit_code: int | None = None
     resources = ExitStack()
+    attempt_resources: ExitStack | None = None
     metadata = {"backend": BACKEND_GEMINI, "run_id": run_id, **run_event_metadata(run_id)}
 
     async def flush_turn_events(*, keep_partial_thought: bool = False) -> None:
@@ -76939,6 +77250,7 @@ async def run_gemini(
             return str(exc), True
 
     async def on_update(params):
+        nonlocal attempt_tool_finished
         if not native_id or params.get("sessionId") != native_id:
             return
         for kind, data in turn.update(params.get("update") or {}):
@@ -76949,6 +77261,8 @@ async def run_gemini(
                 tool = data["tool"]
                 tool["input"] = bounded_codex_interaction_value(tool["input"], remaining=CODEX_APP_SERVER_TOOL_OUTPUT_MAX_CHARS)
                 changed_paths.update(tool_changed_paths(tool))
+            elif kind == "tool_finished":
+                attempt_tool_finished = True
             await append_event(session_id, kind, {**metadata, **data})
 
     async def cancel():
@@ -76960,6 +77274,46 @@ async def run_gemini(
             # asyncio.wait: the turn's own teardown can cancel the prompt meanwhile, which must not end Stop.
             await asyncio.wait(in_flight, timeout=5)
 
+    async def teardown_attempt(*, final: bool) -> str:
+        nonlocal proc, stderr_task, connection, prompting, superseded_prompts, last_exit_code, attempt_resources
+        await detach_native_steer_admission()
+        in_flight = [task for task in (prompting, *superseded_prompts) if task is not None and not task.done()]
+        if in_flight:
+            await cancel()
+            for task in in_flight:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*in_flight, return_exceptions=True)
+        prompting = None
+        superseded_prompts = []
+        terminate = functools.partial(terminate_process_tree, grace=CURSOR_GUARD_TEARDOWN_GRACE_SECONDS)
+        if connection is not None:
+            await connection.close(terminate)
+            connection = None
+        elif proc is not None and proc.returncode is None:
+            await terminate(proc)
+        if proc is not None and proc.returncode is not None:
+            last_exit_code = proc.returncode
+        proc = None
+        if attempt_resources is not None:
+            attempt_resources.close()
+            attempt_resources = None
+        if isolated_app_dir is not None:
+            if native_id and not standalone_provider_context:
+                await asyncio.to_thread(
+                    gemini_history.sync_conversation_back, Path.home(), isolated_app_dir, native_id,
+                )
+            elif standalone_provider_context and final:
+                await asyncio.to_thread(shutil.rmtree, isolated_app_dir, True)
+            else:
+                await asyncio.to_thread(gemini_history.clear_revival_state, isolated_app_dir)
+        stderr_text = ""
+        if stderr_task is not None:
+            stderr_bytes = await finish_bounded_process_stream(stderr_task)
+            stderr_task = None
+            stderr_text = stderr_bytes.decode("utf-8", "replace")
+        return stderr_text
+
     broker = CursorToolBroker(codex_provider_mcp_tool_definition(), execute)
     try:
         cwd = str(Path(sess.get("cwd") or DEFAULT_CWD).resolve())
@@ -76967,10 +77321,13 @@ async def run_gemini(
             failure = "The original Antigravity workspace is unavailable."
             return
         if resume and not (gemini_history.session_id(resume) and gemini_history.conversation_path(Path.home(), resume).is_file()):
+            if (RUN_METADATA.get(run_id) or {}).get("purpose") == RESTART_RESUME_PURPOSE:
+                failure = "The original Antigravity conversation is unavailable for restart recovery."
+                return
             # A chat of the earlier Gemini CLI integration, or a conversation deleted from the CLI's store: the turn
             # starts a new conversation, which gets the chat's history as memory text. The text is kept as the chat's
             # memory seed, as a fork's is, so that the turn after a failed one or after a rewind to this one gets it too.
-            resume = native_id = None
+            resume = initial_resume = native_id = None
             seed = await asyncio.to_thread(
                 build_fork_memory, dict(sess), session_id, exclude_run_id=run_id,
                 reason="The chat's earlier conversation is not available to the Antigravity CLI.")
@@ -76981,29 +77338,29 @@ async def run_gemini(
             await STORE.save()
         # As for Cursor: a new conversation gets the memory seed, and a resumed one until a turn with it completed.
         memory = sess.get("memory_seed") if not sess.get("memory_seed_used") or not resume else None
-        access = await open_gemini_turn_access(resources)
         async with CROSS_CHAT_CAPABILITY_LOCK:
             granted = any(c.get("source_session_id") == session_id and c.get("source_run_id") == run_id
                           for c in CROSS_CHAT_CAPABILITIES.values())
-        protected = [access["accessToken"]]
+        base_protected: list[str] = []
         mcp_servers = []
         if granted:
             binding = await broker.start()
-            protected.append(binding[ENV_SECRET])
+            base_protected.append(binding[ENV_SECRET])
             name = gemini_agent_client.MCP_SERVER_NAME
             mcp_servers.append({"name": name, "command": sys.executable,
                                 "args": [str(SERVER_ROOT / "cursor_provider_mcp.py"), "--mcp"],
                                 "env": [{"name": k, "value": binding[k]} for k in (ENV_PORT, ENV_SECRET)]})
             runtime_context += f"\nUse the run-bound MCP server {name} and its run tool for authorized AgentsDock actions."
-        turn.secrets = tuple(protected)
+        turn.secrets = tuple(base_protected)
         canvas_guidance = await asyncio.to_thread(agentsdock_canvas.prompt_section, STATE_DIR, session_id)
         context = "\n\n".join(part for part in (session_prompt_addendum(sess), canvas_guidance, memory, runtime_context) if part)
         # A standalone run's conversation is not the chat's, nor is its goal. The CLI takes /goal also behind the context
         # build_memory_augmented_prompt puts first (agy 1.5.19: such a prompt set and achieved a goal).
         objective = None if standalone_provider_context else gemini_goal_objective(prompt)
-        prompt = build_memory_augmented_prompt(gemini_history.CONTEXT_LABEL, context, prompt)
-        env = gemini_agent_client.environment(agent_runner_env(session_id), access)
-        add_provider_no_proxy_environment(env, "127.0.0.1")
+        initial_prompt = build_memory_augmented_prompt(gemini_history.CONTEXT_LABEL, context, prompt)
+        retry_prompt = build_memory_augmented_prompt(
+            gemini_history.CONTEXT_LABEL, runtime_context, GEMINI_PROVIDER_RETRY_PROMPT,
+        )
         permission = sess.get("gemini_permission_mode") or gemini_agent_client.DEFAULT_PERMISSION_MODE
         gemini_dir = rel_app_data = None
         if sess.get("_gemini_isolated_app_data"):
@@ -77015,9 +77372,6 @@ async def run_gemini(
                 if standalone_provider_context
                 else f"antigravity-cli/.agentsdock-sessions/{safe_id}"
             )
-            isolated_app_dir = await asyncio.to_thread(
-                gemini_history.prepare_isolated_app_data, Path.home(), rel_app_data, resume_id=resume,
-            )
             gemini_dir = Path.home() / ".gemini"
         cmd = gemini_agent_client.command(
             sess["_gemini_executable"], permission, gemini_dir=gemini_dir, app_data_dir=rel_app_data,
@@ -77026,268 +77380,427 @@ async def run_gemini(
         # (0: a new conversation). Nothing is recorded for a standalone run, whose conversation is not the chat's, or
         # when the store cannot be read; a rewind then refuses.
         rewind_record: dict[str, int] = {}
+        prompts_before_turn = 0
         if not standalone_provider_context:
             try:
-                rewind_record = {"gemini_conversation": resume or "", "gemini_prompt_count": await asyncio.to_thread(
-                    gemini_history.prompt_count, Path.home(), resume) if resume else 0}
+                prompts_before_turn = await asyncio.to_thread(
+                    gemini_history.prompt_count, Path.home(), resume) if resume else 0
+                rewind_record = {"gemini_conversation": resume or "", "gemini_prompt_count": prompts_before_turn}
             except Exception as exc:
                 logger.warning("gemini conversation unreadable session=%s run=%s error_type=%s",
                                session_id, run_id, type(exc).__name__)
         baseline = await capture_git_baseline(session_id, run_id, cwd)
-        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-            sys.executable, str(CURSOR_PROCESS_GUARD), "--parent-pid", str(os.getpid()), "--", *cmd,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=cwd, env=env, start_new_session=True, limit=PROCESS_STREAM_LIMIT,
-        ))
-        try:
-            proc = await asyncio.shield(spawn)
-        except asyncio.CancelledError:
-            proc = await join_task_despite_caller_cancellation(spawn)
-            raise
-        stderr_task = asyncio.create_task(drain_bounded_process_stream(proc.stderr, limit_bytes=65536))
+        watcher = asyncio.create_task(watch_manifest_artifacts(session_id, run_id, manifest, seen_artifacts))
         active_model = gemini_agent_client.model_family(sess.get("model") or sess["_gemini_default_model"])
         active_effort = sess.get("effort") or sess.get("_gemini_default_effort")
-        bound, stopped = await bind_active_turn(session_id, run_id, {
-            "proc": proc, "pid": proc.pid, "pgid": process_group_for_pid(proc.pid), "run_id": run_id,
-            "backend": BACKEND_GEMINI, "transport": "exec", "cwd": cwd, "argv": cmd,
-            "started_at": time.time(), "started_at_iso": now_iso(), "provider_tools_ready": ready,
-            "cursor_mcp_owner_token": owner, "provider_turn_ready": False, "acp_cancel": cancel,
-            "native_steer_queue": None, "gemini_model": active_model, "gemini_effort": active_effort,
-            "gemini_default_model": sess.get("_gemini_default_model"),
-            "gemini_default_effort": sess.get("_gemini_default_effort"),
-            "gemini_permission_mode": permission, "gemini_mcp_enabled": bool(mcp_servers),
-            "stdout_tail": deque(maxlen=LIVE_STDOUT_MAX_LINES), "stdout_total_lines": 0, "stdout_updated_at": None,
-        })
-        if not bound or stopped:
-            return
-        await append_event(session_id, "process_started", {**metadata, "argv": cmd, "cwd": cwd, **rewind_record})
-        watcher = asyncio.create_task(watch_manifest_artifacts(session_id, run_id, manifest, seen_artifacts))
-        connection = gemini_agent_client.AcpConnection(proc, on_update=on_update, on_request=gemini_agent_client.decline)
-        await asyncio.wait_for(connection.start(), 60)
-        additional_dirs = await asyncio.to_thread(gemini_additional_directories, session_id)
-        native_id = await asyncio.wait_for(connection.open(
-            resume, cwd=cwd, model=active_model,
-            effort=active_effort, permission=permission, mcp_servers=mcp_servers,
-            directories=additional_dirs), 60)
-        await mark_provider_turn_ready(session_id, run_id, native_id)
-        ready.set()
-        if resume and sess.get("gemini_goal_cancel_pending") and not standalone_provider_context:
-            # Set by a fork of a chat with an active goal, or by an edit among a fork's copied turns: the copy can carry
-            # a goal this chat does not have. Tried again each turn until the CLI answers with the cancel marker. The
-            # bound is the turn's own scale: a /goal clear answer took 6 to 57 s (it may stop the CLI's background tasks).
-            if not await asyncio.wait_for(gemini_agent_client.clear_goal(connection, native_id, turn.secrets), 600):
-                # As a side run: no message goes to a conversation that can still work on another chat's goal.
-                failure = "Antigravity CLI did not end the goal this chat's conversation copied. Send the message again."
-                return
-            async with STORE._lock:
-                if current := STORE.sessions.get(session_id):
-                    current.pop("gemini_goal_cancel_pending", None)
-            # Saved with an event that records the end, which an edit of a later turn keeps (rewind_session).
-            await set_gemini_goal(session_id, None)
-        if objective:
-            goal_before = (STORE.sessions.get(session_id) or {}).get("gemini_goal")
-            goal_replaced = True
-            await set_gemini_goal(session_id, {"objective": objective, "status": "active", "set_at": now_iso()})
-        initial_future = await connection.start_request(
-            "session/prompt", {"sessionId": native_id, "prompt": [{"type": "text", "text": prompt}]},
-        )
-        prompting = asyncio.ensure_future(connection.await_reply(initial_future))
-        # Expose native_steer_queue only once the user's own session/prompt is in flight (never during clear_goal).
-        if native_steer_queue is not None:
-            async with ACTIVE_LOCK:
-                live = ACTIVE.get(session_id)
-                if live and str(live.get("run_id") or "") == run_id and not live.get("stop_requested"):
-                    live["native_steer_queue"] = native_steer_queue
-        # load-bearing: shielding prompting across waits keeps the prompt request alive past timeout or cancellation,
-        # so finish() can still send session/cancel and the CLI records the turn as cancelled. A turn's bound: an hour.
-        deadline = time.monotonic() + 3600
+
+        attempt_prompt = initial_prompt
+        consecutive_retries = 0
         while True:
-            remaining_timeout = deadline - time.monotonic()
-            if remaining_timeout <= 0:
-                raise asyncio.TimeoutError()
-            if native_steer_queue is not None and steer_task is None:
-                steer_task = asyncio.create_task(native_steer_queue.get())
-            waiters: set[asyncio.Future[Any]] = {prompting}
-            if steer_task is not None:
-                waiters.add(steer_task)
-            done, _ = await asyncio.wait(
-                waiters,
-                timeout=max(0.01, remaining_timeout),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                raise asyncio.TimeoutError()
-            if prompting in done:
-                # If a steer arrived on the exact tick prompting completed, return it safely to the queue.
-                await detach_native_steer_admission()
-                result = prompting.result()
-                break
-            if steer_task is not None and steer_task in done:
-                request = steer_task.result()
-                steer_task = None
-                mark_native_steer_accepted(request)
-                selected = request.get("selected") or {}
-                steer_future = request.get("future")
-                declined = ""
-                async with ACTIVE_LOCK:
-                    live = ACTIVE.get(session_id) or {}
-                    if (
-                        str(live.get("run_id") or "") != run_id
-                        or live.get("stop_requested")
-                        or prompting.done()
-                    ):
-                        declined = "run is stopping or finished"
-                if declined:
-                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
-                        steer_future.set_exception(NativeSteerHandoffError(
-                            declined, safe_to_requeue=True,
-                        ))
-                    continue
-                try:
-                    raw_steer_prompt = str(selected.get("prompt") or "")
-                    steer_prompt = build_user_provider_prompt(
-                        session_id,
-                        raw_steer_prompt,
-                        list(selected.get("file_ids") or []),
-                    ) + chat_reference_routes_block(
-                        session_id, raw_steer_prompt, selected.get("chat_references"),
-                    )
-                except Exception as exc:
-                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
-                        steer_future.set_exception(NativeSteerHandoffError(
-                            concise_error_message(exc), safe_to_requeue=True,
-                        ))
-                    continue
-                if selected.get("shared_chat_id"):
-                    await revoke_run_chat_routes_for_guest(session_id, run_id)
-                try:
-                    new_raw_future = await connection.start_request(
-                        "session/prompt",
-                        {"sessionId": native_id, "prompt": [{"type": "text", "text": steer_prompt}]},
-                    )
-                except Exception as exc:
-                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
-                        steer_future.set_exception(NativeSteerHandoffError(
-                            concise_error_message(exc), safe_to_requeue=True,
-                        ))
-                    continue
-                old_prompting = prompting
-                new_prompting = asyncio.ensure_future(connection.await_reply(new_raw_future))
-                # Verified with agy acp 1.5.24: accepting a mid-turn session/prompt immediately resolves the
-                # previous prompt with end_turn while keeping running tools alive; rejecting it immediately
-                # replies to the new prompt with a JSON-RPC error while keeping the running prompt untouched.
-                handoff_done, _ = await asyncio.wait(
-                    {old_prompting, new_prompting},
-                    timeout=1.0,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if new_prompting in handoff_done and not new_prompting.cancelled() and new_prompting.exception() is not None:
-                    err = new_prompting.exception()
-                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
-                        steer_future.set_exception(NativeSteerHandoffError(
-                            concise_error_message(err), safe_to_requeue=True,
-                        ))
-                    continue
-                if old_prompting.done():
-                    if not old_prompting.cancelled() and old_prompting.exception() is None:
-                        old_res = old_prompting.result()
-                        if isinstance(old_res, dict) and isinstance(old_res.get("usage"), dict) and old_res["usage"]:
-                            last_usage = old_res["usage"]
-                else:
-                    superseded_prompts.append(old_prompting)
-                prompting = new_prompting
-                deadline = time.monotonic() + 3600
-                # Close any open pre-steer thought/text block before inserting the steered user message.
-                await flush_turn_events()
-                await append_event(session_id, "turn_steered", {
-                    "run_id": run_id,
-                    "backend": BACKEND_GEMINI,
-                    "queued_id": selected.get("queued_id"),
-                    "prompt": str(selected.get("display_prompt") or selected.get("prompt") or ""),
-                    "file_ids": list(selected.get("file_ids") or []),
-                    "chat_references": list(selected.get("chat_references") or []),
-                    "native_steer": True,
-                    "provider_user_authored": True,
-                })
-                steer_mentions = provider_route_mentions([
-                    ChatReference.model_validate(reference)
-                    for reference in selected.get("chat_references") or []
-                ])
-                steer_text = str(
-                    selected.get("display_prompt") if selected.get("display_prompt") is not None
-                    else selected.get("prompt") or ""
-                )
-                async with CROSS_CHAT_CAPABILITY_LOCK:
-                    for capability in CROSS_CHAT_CAPABILITIES.values():
-                        if (capability.get("source_session_id") != session_id
-                                or capability.get("source_run_id") != run_id
-                                or capability.get("source_is_user_turn") is not True):
-                            continue
-                        capability["provider_route_mentions"] = (
-                            set(capability.get("provider_route_mentions") or ()) | steer_mentions
+            block_offset = turn.block
+            turn = gemini_agent_client.AcpTurn(secrets=tuple(base_protected))
+            turn.block = block_offset
+            result = {}
+            attempt_tool_finished = False
+            attempt_failure: str | None = None
+            retry_reason: str | None = None
+            startup_phase = True
+            try:
+                # Re-acquire gateway/Hub relay access on every attempt so retries recover
+                # automatically after a Hub restart, SSH relay port/token rotation, or direct drop.
+                attempt_resources = ExitStack()
+                access = await open_gemini_turn_access(attempt_resources)
+                turn.secrets = tuple([access["accessToken"], *base_protected])
+                env = gemini_agent_client.environment(agent_runner_env(session_id), access)
+                add_provider_no_proxy_environment(env, "127.0.0.1")
+                if rel_app_data is not None:
+                    if standalone_provider_context and isolated_app_dir is not None and resume:
+                        await asyncio.to_thread(gemini_history.clear_revival_state, isolated_app_dir)
+                    else:
+                        isolated_app_dir = await asyncio.to_thread(
+                            gemini_history.prepare_isolated_app_data, Path.home(), rel_app_data, resume_id=resume,
                         )
-                        if steer_text.strip():
-                            capability["source_user_instruction"] = steer_text
-                if isinstance(steer_future, asyncio.Future) and not steer_future.done():
-                    steer_future.set_result({
-                        "ok": True,
-                        "queued_id": selected.get("queued_id"),
-                        "run_id": run_id,
-                        "interrupted": False,
-                        "native_steer": True,
-                        "replays_interrupted_message": False,
-                        "superseded_queued_ids": [],
+                spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                    sys.executable, str(CURSOR_PROCESS_GUARD), "--parent-pid", str(os.getpid()), "--", *cmd,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    cwd=cwd, env=env, start_new_session=True, limit=PROCESS_STREAM_LIMIT,
+                ))
+                try:
+                    proc = await asyncio.shield(spawn)
+                except asyncio.CancelledError:
+                    proc = await join_task_despite_caller_cancellation(spawn)
+                    raise
+                stderr_task = asyncio.create_task(drain_bounded_process_stream(proc.stderr, limit_bytes=65536))
+                bound, stopped = await bind_active_turn(session_id, run_id, {
+                    "proc": proc, "pid": proc.pid, "pgid": process_group_for_pid(proc.pid), "run_id": run_id,
+                    "backend": BACKEND_GEMINI, "transport": "exec", "cwd": cwd, "argv": cmd,
+                    "started_at": time.time(), "started_at_iso": now_iso(), "provider_tools_ready": ready,
+                    "cursor_mcp_owner_token": owner, "provider_turn_ready": False, "acp_cancel": cancel,
+                    "native_steer_queue": None, "gemini_model": active_model, "gemini_effort": active_effort,
+                    "gemini_default_model": sess.get("_gemini_default_model"),
+                    "gemini_default_effort": sess.get("_gemini_default_effort"),
+                    "gemini_permission_mode": permission, "gemini_mcp_enabled": bool(mcp_servers),
+                    "stdout_tail": deque(maxlen=LIVE_STDOUT_MAX_LINES), "stdout_total_lines": 0, "stdout_updated_at": None,
+                })
+                if not bound or stopped:
+                    return
+                if not process_started_emitted:
+                    await append_event(session_id, "process_started", {**metadata, "argv": cmd, "cwd": cwd, **rewind_record})
+                    process_started_emitted = True
+                connection = gemini_agent_client.AcpConnection(proc, on_update=on_update, on_request=gemini_agent_client.decline)
+                await asyncio.wait_for(connection.start(), 60)
+                additional_dirs = await asyncio.to_thread(gemini_additional_directories, session_id)
+                native_id = await asyncio.wait_for(connection.open(
+                    resume, cwd=cwd, model=active_model,
+                    effort=active_effort, permission=permission, mcp_servers=mcp_servers,
+                    directories=additional_dirs), 60)
+                startup_phase = False
+                await mark_provider_turn_ready(session_id, run_id, native_id)
+                ready.set()
+                if resume and sess.get("gemini_goal_cancel_pending") and not standalone_provider_context and not goal_cleared_this_turn:
+                    # Set by a fork of a chat with an active goal, or by an edit among a fork's copied turns: the copy can carry
+                    # a goal this chat does not have. Tried again each turn until the CLI answers with the cancel marker. The
+                    # bound is the turn's own scale: a /goal clear answer took 6 to 57 s (it may stop the CLI's background tasks).
+                    if not await asyncio.wait_for(gemini_agent_client.clear_goal(connection, native_id, turn.secrets), 600):
+                        # As a side run: no message goes to a conversation that can still work on another chat's goal.
+                        failure = "Antigravity CLI did not end the goal this chat's conversation copied. Send the message again."
+                        return
+                    goal_cleared_this_turn = True
+                    async with STORE._lock:
+                        if current := STORE.sessions.get(session_id):
+                            current.pop("gemini_goal_cancel_pending", None)
+                    # Saved with an event that records the end, which an edit of a later turn keeps (rewind_session).
+                    await set_gemini_goal(session_id, None)
+                if objective and not goal_set_this_turn:
+                    goal_before = (STORE.sessions.get(session_id) or {}).get("gemini_goal")
+                    goal_replaced = True
+                    goal_set_this_turn = True
+                    await set_gemini_goal(session_id, {"objective": objective, "status": "active", "set_at": now_iso()})
+                initial_future = await connection.start_request(
+                    "session/prompt", {"sessionId": native_id, "prompt": [{"type": "text", "text": attempt_prompt}]},
+                )
+                prompting = asyncio.ensure_future(connection.await_reply(initial_future))
+                # Expose native_steer_queue only once the user's own session/prompt is in flight (never during clear_goal).
+                if native_steer_queue is not None:
+                    async with ACTIVE_LOCK:
+                        live = ACTIVE.get(session_id)
+                        if live and str(live.get("run_id") or "") == run_id and not live.get("stop_requested"):
+                            live["native_steer_queue"] = native_steer_queue
+                # load-bearing: shielding prompting across waits keeps the prompt request alive past timeout or cancellation,
+                # so finish() can still send session/cancel and the CLI records the turn as cancelled.
+                deadline = (
+                    time.monotonic() + GEMINI_TURN_TIMEOUT_SECONDS
+                    if GEMINI_TURN_TIMEOUT_SECONDS > 0
+                    else None
+                )
+                while True:
+                    remaining_timeout = None
+                    if deadline is not None:
+                        remaining_timeout = deadline - time.monotonic()
+                        if remaining_timeout <= 0:
+                            raise asyncio.TimeoutError()
+                    if native_steer_queue is not None and steer_task is None:
+                        steer_task = asyncio.create_task(native_steer_queue.get())
+                    waiters: set[asyncio.Future[Any]] = {prompting}
+                    if steer_task is not None:
+                        waiters.add(steer_task)
+                    done, _ = await asyncio.wait(
+                        waiters,
+                        timeout=max(0.01, remaining_timeout) if remaining_timeout is not None else None,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        raise asyncio.TimeoutError()
+                    if prompting in done:
+                        # If a steer arrived on the exact tick prompting completed, return it safely to the queue.
+                        await detach_native_steer_admission()
+                        result = prompting.result()
+                        if isinstance(result, dict) and isinstance(result.get("usage"), dict) and result["usage"]:
+                            last_usage = result["usage"]
+                        break
+                    if steer_task is not None and steer_task in done:
+                        request = steer_task.result()
+                        steer_task = None
+                        mark_native_steer_accepted(request)
+                        selected = request.get("selected") or {}
+                        steer_future = request.get("future")
+                        declined = ""
+                        async with ACTIVE_LOCK:
+                            live = ACTIVE.get(session_id) or {}
+                            if (
+                                str(live.get("run_id") or "") != run_id
+                                or live.get("stop_requested")
+                                or prompting.done()
+                            ):
+                                declined = "run is stopping or finished"
+                        if declined:
+                            if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                                steer_future.set_exception(NativeSteerHandoffError(
+                                    declined, safe_to_requeue=True,
+                                ))
+                            continue
+                        try:
+                            raw_steer_prompt = str(selected.get("prompt") or "")
+                            steer_prompt = build_user_provider_prompt(
+                                session_id,
+                                raw_steer_prompt,
+                                list(selected.get("file_ids") or []),
+                            ) + chat_reference_routes_block(
+                                session_id, raw_steer_prompt, selected.get("chat_references"),
+                            )
+                        except Exception as exc:
+                            if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                                steer_future.set_exception(NativeSteerHandoffError(
+                                    concise_error_message(exc), safe_to_requeue=True,
+                                ))
+                            continue
+                        if selected.get("shared_chat_id"):
+                            await revoke_run_chat_routes_for_guest(session_id, run_id)
+                        try:
+                            new_raw_future = await connection.start_request(
+                                "session/prompt",
+                                {"sessionId": native_id, "prompt": [{"type": "text", "text": steer_prompt}]},
+                            )
+                        except Exception as exc:
+                            if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                                steer_future.set_exception(NativeSteerHandoffError(
+                                    concise_error_message(exc), safe_to_requeue=True,
+                                ))
+                            continue
+                        old_prompting = prompting
+                        new_prompting = asyncio.ensure_future(connection.await_reply(new_raw_future))
+                        # Verified with agy acp 1.5.24: accepting a mid-turn session/prompt immediately resolves the
+                        # previous prompt with end_turn while keeping running tools alive; rejecting it immediately
+                        # replies to the new prompt with a JSON-RPC error while keeping the running prompt untouched.
+                        handoff_done, _ = await asyncio.wait(
+                            {old_prompting, new_prompting},
+                            timeout=1.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if new_prompting in handoff_done and not new_prompting.cancelled() and new_prompting.exception() is not None:
+                            err = new_prompting.exception()
+                            if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                                steer_future.set_exception(NativeSteerHandoffError(
+                                    concise_error_message(err), safe_to_requeue=True,
+                                ))
+                            continue
+                        if old_prompting.done():
+                            if not old_prompting.cancelled() and old_prompting.exception() is None:
+                                old_res = old_prompting.result()
+                                if isinstance(old_res, dict) and isinstance(old_res.get("usage"), dict) and old_res["usage"]:
+                                    last_usage = old_res["usage"]
+                        else:
+                            superseded_prompts.append(old_prompting)
+                        prompting = new_prompting
+                        if GEMINI_TURN_TIMEOUT_SECONDS > 0:
+                            deadline = time.monotonic() + GEMINI_TURN_TIMEOUT_SECONDS
+                        # Close any open pre-steer thought/text block before inserting the steered user message.
+                        await flush_turn_events()
+                        await append_event(session_id, "turn_steered", {
+                            "run_id": run_id,
+                            "backend": BACKEND_GEMINI,
+                            "queued_id": selected.get("queued_id"),
+                            "prompt": str(selected.get("display_prompt") or selected.get("prompt") or ""),
+                            "file_ids": list(selected.get("file_ids") or []),
+                            "chat_references": list(selected.get("chat_references") or []),
+                            "native_steer": True,
+                            "provider_user_authored": True,
+                        })
+                        steer_mentions = provider_route_mentions([
+                            ChatReference.model_validate(reference)
+                            for reference in selected.get("chat_references") or []
+                        ])
+                        steer_text = str(
+                            selected.get("display_prompt") if selected.get("display_prompt") is not None
+                            else selected.get("prompt") or ""
+                        )
+                        async with CROSS_CHAT_CAPABILITY_LOCK:
+                            for capability in CROSS_CHAT_CAPABILITIES.values():
+                                if (capability.get("source_session_id") != session_id
+                                        or capability.get("source_run_id") != run_id
+                                        or capability.get("source_is_user_turn") is not True):
+                                    continue
+                                capability["provider_route_mentions"] = (
+                                    set(capability.get("provider_route_mentions") or ()) | steer_mentions
+                                )
+                                if steer_text.strip():
+                                    capability["source_user_instruction"] = steer_text
+                        if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                            steer_future.set_result({
+                                "ok": True,
+                                "queued_id": selected.get("queued_id"),
+                                "run_id": run_id,
+                                "interrupted": False,
+                                "native_steer": True,
+                                "replays_interrupted_message": False,
+                                "superseded_queued_ids": [],
+                            })
+                        if prompting.done():
+                            await detach_native_steer_admission()
+                            result = prompting.result()
+                            if isinstance(result, dict) and isinstance(result.get("usage"), dict) and result["usage"]:
+                                last_usage = result["usage"]
+                            break
+                stopped = result.get("stopReason") == "cancelled" or run_id in STOPPED_RUNS or session_id in STOP_REQUESTS
+                if not stopped and result.get("stopReason") == "refusal":
+                    attempt_failure = "The model declined to answer."
+                elif not stopped:
+                    await flush_turn_events()
+                    retry_reason = gemini_transient_error_label("".join(turn.parts), require_executor_prefix=True)
+            except asyncio.CancelledError:
+                stopped = True
+                raise
+            except asyncio.TimeoutError:
+                if startup_phase:
+                    retry_reason = "an Antigravity CLI startup timeout"
+                else:
+                    attempt_failure = "Antigravity CLI timed out."
+            except hub_provider_auth.HubTransportError:
+                retry_reason = "a temporary Hub auth relay disconnect"
+            except (gemini_gateway.GatewayError, hub_provider_auth.HubLoginError) as exc:
+                if (
+                    isinstance(exc, gemini_gateway.GatewayError)
+                    and exc.kind != "budget_exceeded"
+                    and exc.status in (429, 500, 502, 503, 504)
+                ):
+                    retry_reason = gemini_transient_error_label(f"Error {exc.status}: {exc}") or str(exc)
+                else:
+                    attempt_failure = str(exc)
+            except gemini_agent_client.AcpError as exc:
+                stopped = stopped or run_id in STOPPED_RUNS or session_id in STOP_REQUESTS
+                if not stopped:
+                    transient = gemini_transient_error_label(str(exc), require_executor_prefix=False)
+                    if transient is not None:
+                        retry_reason = transient
+                    else:
+                        attempt_failure = gemini_agent_client.failure_message(str(exc)) or "Antigravity CLI could not complete the turn."
+            except Exception as exc:
+                logger.warning("Gemini turn failed error_type=%s", type(exc).__name__)
+                attempt_failure = "Antigravity CLI failed to start or sent an invalid message."
+
+            changed_paths.update(turn.changed)
+            if turn.goal_status:
+                goal_status = turn.goal_status
+            stopped = stopped or run_id in STOPPED_RUNS or session_id in STOP_REQUESTS
+
+            stderr_text = await teardown_attempt(final=False)
+            if attempt_failure and stderr_text:
+                mapped = gemini_agent_client.failure_message(stderr_text)
+                if mapped:
+                    attempt_failure = mapped
+                elif retry_reason is None and attempt_failure == "Antigravity CLI could not complete the turn.":
+                    stderr_transient = gemini_transient_error_label(stderr_text, require_executor_prefix=False)
+                    if stderr_transient is not None:
+                        retry_reason = stderr_transient
+                        attempt_failure = None
+
+            if retry_reason is None or stopped or SERVER_SHUTTING_DOWN:
+                if attempt_failure:
+                    failure = attempt_failure
+                break
+
+            # Flush partial thoughts/text and close open tool calls before backing off and continuing in a fresh CLI.
+            if await turn_slot_is_owned(session_id, run_id):
+                await flush_turn_events(keep_partial_thought=True)
+                await finish_reasoning_summary_stream(session_id, run_id, completed_thoughts)
+                for call_id, tool in list(turn.calls.items()):
+                    await append_event(session_id, "tool_finished", {
+                        **metadata, "tool_id": call_id, "tool": tool, "exit_code": None,
+                        "output": "Antigravity CLI stopped before reporting the tool result.",
                     })
-                if prompting.done():
-                    await detach_native_steer_admission()
-                    result = prompting.result()
-                    break
-        stopped = result.get("stopReason") == "cancelled" or run_id in STOPPED_RUNS
-        if result.get("stopReason") == "refusal":
-            failure = "The model declined to answer."
+                turn.calls.clear()
+            attempt_clean = "\n".join(
+                line for line in "".join(turn.parts).splitlines()
+                if not (
+                    GEMINI_EXECUTOR_ERROR_LINE_RE.match(line.strip())
+                    or GEMINI_TRANSIENT_BANNER_LINE_RE.match(line.strip())
+                )
+            ).strip()
+            if attempt_clean:
+                all_parts.append(attempt_clean + "\n")
+            turn.parts.clear()
+
+            if attempt_tool_finished or bool(attempt_clean):
+                consecutive_retries = 0
+            if consecutive_retries >= len(GEMINI_PROVIDER_RETRY_WAITS_SECONDS):
+                failure = (
+                    f"Antigravity kept failing with {retry_reason}: "
+                    f"{consecutive_retries} retries in a row made no progress."
+                )
+                break
+
+            retry_wait = GEMINI_PROVIDER_RETRY_WAITS_SECONDS[consecutive_retries]
+            consecutive_retries += 1
+
+            # Resume the conversation with "go on" once the CLI already stored this turn's prompt;
+            # otherwise resend the original prompt so nothing is lost on a pre-prompt failure.
+            if native_id:
+                stored_path = (
+                    isolated_app_dir / "conversations" / f"{native_id}.db"
+                    if standalone_provider_context and isolated_app_dir is not None
+                    else gemini_history.conversation_path(Path.home(), native_id)
+                )
+                if stored_path.is_file():
+                    prompt_saved = attempt_tool_finished or bool(attempt_clean)
+                    if not prompt_saved and not standalone_provider_context:
+                        with suppress(Exception):
+                            prompt_saved = (
+                                await asyncio.to_thread(gemini_history.prompt_count, Path.home(), native_id)
+                                > prompts_before_turn
+                            )
+                    if prompt_saved:
+                        if not standalone_provider_context and not initial_resume:
+                            await persist_run_provider_session(session_id, run_id, BACKEND_GEMINI, native_id, cwd=cwd)
+                        resume = native_id
+                        attempt_prompt = retry_prompt
+
+            retry_at_clock = time.strftime("%H:%M:%S %z", time.localtime(time.time() + retry_wait))
+            if await turn_slot_is_owned(session_id, run_id):
+                await append_event(session_id, "reasoning_summary", {
+                    **metadata,
+                    "phase": "commentary",
+                    "text": (
+                        f"Antigravity hit {retry_reason}. Continuing automatically in "
+                        f"{retry_wait:g} seconds, at {retry_at_clock} "
+                        f"(retry {consecutive_retries} of {len(GEMINI_PROVIDER_RETRY_WAITS_SECONDS)} without progress)."
+                    ),
+                })
+            bound, stopped = await bind_active_turn(session_id, run_id, {
+                "run_id": run_id, "backend": BACKEND_GEMINI, "transport": "exec", "cwd": cwd,
+                "started_at": time.time(), "started_at_iso": now_iso(),
+                "provider_turn_ready": True, "native_steer_queue": None,
+                "gemini_model": active_model, "gemini_effort": active_effort,
+                "gemini_default_model": sess.get("_gemini_default_model"),
+                "gemini_default_effort": sess.get("_gemini_default_effort"),
+                "gemini_permission_mode": permission, "gemini_mcp_enabled": bool(mcp_servers),
+            })
+            if not bound or stopped:
+                break
+            wait_until = time.monotonic() + retry_wait
+            while not stopped and not SERVER_SHUTTING_DOWN and (wait_left := wait_until - time.monotonic()) > 0:
+                await asyncio.sleep(min(0.25, wait_left))
+                stopped = (
+                    run_id in STOPPED_RUNS
+                    or session_id in STOP_REQUESTS
+                    or bool((ACTIVE.get(session_id) or {}).get("stop_requested"))
+                )
+            if stopped or SERVER_SHUTTING_DOWN:
+                break
     except asyncio.CancelledError:
         stopped = True
         raise
-    except asyncio.TimeoutError:
-        failure = "Antigravity CLI timed out."
     except (gemini_gateway.GatewayError, hub_provider_auth.HubLoginError) as exc:
         failure = str(exc)
-    except gemini_agent_client.AcpError as exc:
-        stopped = stopped or run_id in STOPPED_RUNS
-        failure = gemini_agent_client.failure_message(str(exc)) or "Antigravity CLI could not complete the turn."
     except Exception as exc:
         logger.warning("Gemini turn failed error_type=%s", type(exc).__name__)
         failure = "Antigravity CLI failed to start or sent an invalid message."
     finally:
         async def finish():
-            nonlocal failure, stopped
+            nonlocal failure, stopped, goal_status
             try:
-                await detach_native_steer_admission()
-                in_flight = [task for task in (prompting, *superseded_prompts) if task is not None and not task.done()]
-                if in_flight:
-                    await cancel()
-                    for task in in_flight:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*in_flight, return_exceptions=True)
-                terminate = functools.partial(terminate_process_tree, grace=CURSOR_GUARD_TEARDOWN_GRACE_SECONDS)
-                if connection is not None:
-                    await connection.close(terminate)
-                elif proc is not None and proc.returncode is None:
-                    await terminate(proc)
-                if isolated_app_dir is not None:
-                    if native_id and not standalone_provider_context:
-                        await asyncio.to_thread(
-                            gemini_history.sync_conversation_back, Path.home(), isolated_app_dir, native_id,
-                        )
-                    elif standalone_provider_context:
-                        await asyncio.to_thread(shutil.rmtree, isolated_app_dir, True)
-                    else:
-                        await asyncio.to_thread(gemini_history.clear_revival_state, isolated_app_dir)
-                if stderr_task is not None:
-                    stderr = await finish_bounded_process_stream(stderr_task)
-                    if failure:
-                        failure = gemini_agent_client.failure_message(stderr.decode("utf-8", "replace")) or failure
+                stderr_text = await teardown_attempt(final=True)
+                if failure and stderr_text:
+                    failure = gemini_agent_client.failure_message(stderr_text) or failure
                 await broker.close()
                 if watcher is not None:
                     watcher.cancel()
@@ -77302,27 +77815,29 @@ async def run_gemini(
                         **metadata, "tool_id": call_id, "tool": tool, "exit_code": None,
                         "output": "Antigravity CLI stopped before reporting the tool result.",
                     })
+                if turn.goal_status:
+                    goal_status = turn.goal_status
                 goal = (STORE.sessions.get(session_id) or {}).get("gemini_goal") or {}
-                if turn.goal_status and goal.get("status") == "active" and not standalone_provider_context:
-                    await set_gemini_goal(session_id, {**goal, "status": turn.goal_status, "ended_at": now_iso()})
+                if goal_status and goal.get("status") == "active" and not standalone_provider_context:
+                    await set_gemini_goal(session_id, {**goal, "status": goal_status, "ended_at": now_iso()})
                 success = bool(result) and not failure and not stopped
                 saved = bool(native_id) and ready.is_set() and not standalone_provider_context and (
-                    bool(resume) or gemini_history.conversation_path(Path.home(), native_id).is_file()
+                    bool(initial_resume) or gemini_history.conversation_path(Path.home(), native_id).is_file()
                 )
                 if success and not standalone_provider_context and not saved:
                     failure = "Antigravity CLI completed without saving a resumable conversation in this workspace."
-                if goal_replaced and not resume and not saved:
+                if goal_replaced and not initial_resume and not saved:
                     # The CLI kept no conversation, so no goal either.
                     await set_gemini_goal(session_id, goal_before)
                 if failure and not stopped:
                     await append_event(session_id, "error", {**metadata, "message": failure})
-                if saved and (success or not resume):
+                if saved and (success or not initial_resume):
                     persisted = await persist_run_provider_session(session_id, run_id, BACKEND_GEMINI, native_id, cwd=cwd)
-                    if persisted and (not resume or success and memory):
+                    if persisted and (not initial_resume or success and memory):
                         async with STORE._lock:
                             current = STORE.sessions.get(session_id)
                             if current and current.get("gemini_session_id") == native_id:
-                                if not resume:
+                                if not initial_resume:
                                     # A new conversation continues no earlier one.
                                     current["gemini_lineage"] = []
                                 if success and memory:
@@ -77340,10 +77855,11 @@ async def run_gemini(
                 resources.close()
                 stopped = stopped or run_id in STOPPED_RUNS
                 stats = result.get("usage") or last_usage or {}
+                combined_parts = "".join(all_parts) + "".join(turn.parts)
                 await finalize_owned_turn_finished(session_id, run_id, stopped=stopped, payload={
-                    **metadata, "exit_code": proc.returncode if proc else None,
+                    **metadata, "exit_code": last_exit_code,
                     "is_error": bool(failure and not stopped), "stopped": stopped,
-                    "result_text": "".join(turn.parts) if result and not failure and not stopped else "",
+                    "result_text": combined_parts if result and not failure and not stopped else "",
                     **({"message": failure} if failure and not stopped else {}),
                     **{target: stats[source] for target, source in (
                         ("total_tokens", "totalTokens"), ("input_tokens", "inputTokens"),
@@ -77471,6 +77987,7 @@ async def run_opencode(
     resumed_provider_id, resume_skipped_reason = (
         resolve_opencode_resume_provider(sess, cwd)
     )
+    require_original_restart_context(run_id, sess, resumed_provider_id, cwd)
     resumed_provider_id = resumed_provider_id or ""
     if resume_skipped_reason:
         # Starting fresh is a visible change in behaviour - the model will not
@@ -77521,6 +78038,8 @@ async def run_opencode(
     enforced_resume_fork = bool(
         enforced_agent_name is not None and resumed_provider_id
     )
+    if enforced_resume_fork and (RUN_METADATA.get(run_id) or {}).get("purpose") == RESTART_RESUME_PURPOSE:
+        raise RuntimeError("OpenCode requires a native fork for this policy; original turn recovery stopped.")
     # The prompt is intentionally omitted so it travels over stdin instead of
     # appearing in argv.
     cmd = build_opencode_cmd(
@@ -81405,7 +81924,7 @@ async def run_codex_app_server(
         and not child_continuation_attempts
         and goal_continuation_result is None
         and should_recover_codex_resume(
-            allow_rollover=allow_resume_rollover,
+            allow_rollover=allow_resume_rollover and (RUN_METADATA.get(run_id) or {}).get("purpose") != RESTART_RESUME_PURPOSE,
             resumed_provider_id=resumed_provider_id,
             stopped=stopped,
             stream_error=None,
@@ -81757,6 +82276,7 @@ async def _start_turn_locked(
     mailbox_wake_claim: dict[str, Any] | None = None,
     cursor_goal_pending: dict[str, Any] | None = None,
     server_steer_interrupted_run_id: str | None = None,
+    restart_resume: dict[str, Any] | None = None,
     cursor_goal_control: bool = False,
 ) -> dict[str, Any]:
     # Internal delivery paths can enter with the lifecycle lock already held
@@ -81784,6 +82304,11 @@ async def _start_turn_locked(
         raise HTTPException(status_code=404, detail="session not found")
     if sess.get("archived"):
         raise HTTPException(status_code=409, detail="archived chats cannot start turns")
+    if req.purpose == RESTART_RESUME_PURPOSE or restart_resume is not None:
+        if (not RESUME_INTERRUPTED_TURNS or restart_resume is None or req.purpose != RESTART_RESUME_PURPOSE
+                or req.prompt != RESTART_RESUME_PROMPT or req.display_prompt != "" or queue_if_busy
+                or queued_id or provider_context_mode != "chat" or req.file_ids or req.chat_references or req.team_references):
+            raise HTTPException(status_code=400, detail="Restart recovery requires internal idle admission.")
     if req.purpose == "chat_mailbox_wake" or mailbox_wake_claim is not None:
         if (req.purpose != "chat_mailbox_wake" or mailbox_wake_claim is None
                 or mailbox_wake_claim.get("target_session_id") != session_id
@@ -82303,7 +82828,7 @@ async def _start_turn_locked(
     should_queue = False
     has_prior_queue = False
     reservation_admission_id = uuid.uuid4().hex
-    if queue_if_busy:
+    if queue_if_busy or restart_resume is not None:
         async with QUEUE_LOCK:
             promotion_owner = QUEUE_START_TASKS.get(session_id)
             has_prior_queue = bool(
@@ -83084,6 +83609,11 @@ async def _start_turn_locked(
                 route_grant_mutation,
             ),
         }
+        if RESUME_INTERRUPTED_TURNS and req.purpose in (None, RESTART_RESUME_PURPOSE):
+            started_payload["restart_resume_client_capabilities"] = [
+                cap for cap in req.client_capabilities
+                if cap in {CODEX_INTERACTIVE_CLIENT_CAPABILITY, CLAUDE_SDK_INTERACTIVE_CLIENT_CAPABILITY}
+            ]
         if req.cross_chat_envelope_id:
             started_payload["cross_chat_envelope_id"] = req.cross_chat_envelope_id
         if req.cross_chat_exchange_id:
@@ -83133,6 +83663,9 @@ async def _start_turn_locked(
             run_metadata["job_context_mode"] = provider_context_mode
             run_metadata["job_revision"] = scheduled_job_revision
             run_metadata["manual_run"] = scheduled_job_manual_run
+        if restart_resume is not None:
+            run_metadata.update({"resumed_from_run_id": restart_resume["run_id"],
+                                 "resumed_from_seq": restart_resume["seq"], "provider_generated": True})
         if mailbox_wake_claim is not None:
             run_metadata.update({"mailbox_wake_id": mailbox_wake_claim["claim_id"],
                                  "mailbox_wake_through_seq": mailbox_wake_claim["through_seq"],
@@ -87578,6 +88111,7 @@ async def lifespan(app: FastAPI):
     )
     abandoned_turn_count = await recover_abandoned_turns_after_start(
         forced_restart_request_id=(forced_restart_request_id or None),
+        forced_update=managed_server_force_update_is_pending(startup_update_status),
     )
     if managed_server_force_update_is_pending(startup_update_status):
         # Give an explicitly confirmed force update first admission after its
@@ -87763,10 +88297,15 @@ async def lifespan(app: FastAPI):
         recover_group_chats_after_queue_recovery(),
         name="group-chats-startup-recovery",
     )
+    restart_resume_task = (asyncio.create_task(resume_interrupted_turns_after_start(), name="restart-resume")
+                           if RESUME_INTERRUPTED_TURNS else None)
     try:
         yield
     finally:
         SERVER_SHUTTING_DOWN = True
+        if restart_resume_task is not None:
+            restart_resume_task.cancel()
+            await bounded_shutdown_phase("restart-resume", asyncio.gather(restart_resume_task, return_exceptions=True))
         group_chats_recovery_task.cancel()
         await bounded_shutdown_phase("group-chats", GROUP_CHATS.shutdown())
         await CROSS_SERVER_RELAY.stop()
@@ -91326,6 +91865,7 @@ async def health() -> dict[str, Any]:
             and bool(tmux["available"])
         ),
         "capabilities": {
+            "local_interrupted_turn_resume_v1": RESUME_INTERRUPTED_TURNS,
             "subagent_limit_v1": {"version": 1, "backends": ["codex", "claude"]},
             "provider_usage": {"available": bool(AGENT_TOKEN), "version": 1, "backends": ["codex", "claude"]},
             "side_questions": side_questions.capability(
@@ -105434,6 +105974,8 @@ MAX_TURN_REQUEST_RECEIPTS = 1024
 @app.post("/api/sessions/{session_id}/turns")
 async def post_turn(session_id: str, req: TurnRequest) -> dict[str, Any]:
     ensure_session_public(session_id)
+    if req.purpose == RESTART_RESUME_PURPOSE:
+        raise HTTPException(status_code=400, detail="Restart recovery is admitted by the original server.")
     MODEL_CAPACITY_RESEND_ATTEMPTS.pop(session_id, None)
     if req.steer_interrupted_run_id is not None:
         # Only server-owned Send-now promotion may attribute a turn to an interrupted run.
@@ -109190,6 +109732,17 @@ async def stop_turn_endpoint(session_id: str) -> dict[str, Any]:
                         "shortly."
                     ),
                 )
+            # Stop also withdraws recovery after an orphan was terminalized, or just before a crash.
+            session = STORE.sessions.get(session_id)
+            if (session and session.get("latest_event_seq")
+                    and (RESUME_INTERRUPTED_TURNS or session.get("_pending_restart_resume_run_id"))):
+                session.pop("_pending_restart_resume_run_id", None)
+                session["_stop_recovery_through_seq"] = session["latest_event_seq"]
+                try:
+                    await STORE.save(durable=True)
+                except OSError:
+                    # The in-memory fence still applies; Stop must continue through provider teardown.
+                    logger.exception("Could not persist interrupted-turn Stop fence session=%s", session_id)
             # The durable message may precede its in-memory unread projection.
             # Stop fences committed mail even in that publication window.
             try:
