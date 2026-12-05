@@ -286,6 +286,16 @@ pub struct Event {
     pub mailbox_wake_id: Option<String>,
     #[serde(default, deserialize_with = "de_lossy_bool")]
     pub provider_generated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_from_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_after_restart: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_resume_enrolled: Option<bool>,
     #[serde(default)]
     pub provider_runtime_context: Option<String>,
     #[serde(default)]
@@ -550,6 +560,8 @@ pub struct Health {
     pub websocket_runtime: bool,
     #[serde(default)]
     pub capabilities: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub runtimes: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

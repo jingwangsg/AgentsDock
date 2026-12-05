@@ -16,6 +16,24 @@ use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
 const PROFILE_LOCAL: &str = "server";
+pub const RESTART_RESUME_PURPOSE: &str = "restart_resume";
+pub const RESTART_RESUME_CONTINUATION_PROMPT: &str = "AgentsServer recovered this original conversation after an unexpected restart. Continue from the existing native session state and reconcile any in-flight tool or job results without repeating completed work.";
+
+#[derive(Debug, Clone)]
+pub struct RestartResumeCandidate {
+    pub session_id: String,
+    pub original_run_id: String,
+    pub stop_marker_seq: i64,
+    pub native_session_id: String,
+    pub cwd: String,
+}
+
+pub fn resume_interrupted_turns_from_env() -> bool {
+    std::env::var("AGENTSDOCK_RESUME_INTERRUPTED_TURNS")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
 
 pub struct ServerStore {
     local: LocalStore,
@@ -23,6 +41,8 @@ pub struct ServerStore {
     server_instance_id: String,
     server_name: String,
     auth_token: String,
+    resume_interrupted_turns: bool,
+    pending_restart_resumes: Mutex<Vec<RestartResumeCandidate>>,
     quic_port: AtomicU16,
     quic_cert_fingerprint: RwLock<Option<String>>,
     global_lsn: AtomicU64,
@@ -50,6 +70,20 @@ pub struct ServerStore {
 
 impl ServerStore {
     pub fn open(db_path: &str, server_name: String, auth_token: String) -> Result<Self> {
+        Self::open_with_resume_interrupted(
+            db_path,
+            server_name,
+            auth_token,
+            resume_interrupted_turns_from_env(),
+        )
+    }
+
+    pub fn open_with_resume_interrupted(
+        db_path: &str,
+        server_name: String,
+        auth_token: String,
+        resume_interrupted_turns: bool,
+    ) -> Result<Self> {
         let local = LocalStore::open(db_path)?;
         let server_identity = local
             .get_pref("server", "identity")?
@@ -64,13 +98,116 @@ impl ServerStore {
             .unwrap_or(1);
         let (summary_tx, _) = broadcast::channel(256);
 
-        // Clear any stale `running: true` left behind by a previous process crash/restart.
+        // Recover any stale `running: true` left behind by a previous process crash/restart,
+        // emitting a durable `turn_stopped` marker (`recovered_after_restart: true`) and enrolling
+        // eligible native sessions when `AGENTSDOCK_RESUME_INTERRUPTED_TURNS=1` (5ae6c870 parity).
+        let mut pending_restart_resumes = Vec::new();
         if let Ok(existing) = local.list_sessions(PROFILE_LOCAL) {
             for mut s in existing {
-                if s.running {
-                    s.running = false;
-                    let _ = local.upsert_session(PROFILE_LOCAL, &s);
+                if !s.running {
+                    continue;
                 }
+                let recent = local
+                    .load_events_page(PROFILE_LOCAL, &s.id, None, 64)
+                    .unwrap_or_default();
+                let open_start = recent
+                    .iter()
+                    .rev()
+                    .find(|e| e.event_type == "turn_started");
+                let stop_fence = s
+                    .extra
+                    .get("_stop_recovery_through_seq")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let native_id = crate::providers::existing_resume_id(&s);
+                let valid_cwd = s
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && Path::new(c).is_dir())
+                    .map(ToString::to_string);
+
+                let eligible = if resume_interrupted_turns
+                    && !s.archived
+                    && !s.needs_user_action
+                    && s.goal.as_ref().map(|g| g.status.as_str()) != Some("paused")
+                    && !s.extra.contains_key("scheduled_job_run")
+                {
+                    if let (Some(start), Some(nid), Some(cwd_str)) =
+                        (open_start, native_id.as_ref(), valid_cwd.as_ref())
+                    {
+                        let orig_run_id = start.run_id.as_deref().unwrap_or("");
+                        let has_disallowed_grant = start.extra.contains_key("job_id")
+                            || start.extra.contains_key("shared_chat_id")
+                            || start.extra.contains_key("cross_chat_envelope_id")
+                            || !start.chat_references.is_empty()
+                            || !start.team_references.is_empty();
+                        let progressed_if_repeat = if start.purpose.as_deref() == Some(RESTART_RESUME_PURPOSE) {
+                            start.resumed_from_run_id.is_some()
+                                && recent.iter().any(|e| {
+                                    e.seq > start.seq
+                                        && e.run_id.as_deref() == Some(orig_run_id)
+                                        && matches!(
+                                            e.event_type.as_str(),
+                                            "tool_finished" | "tool_result" | "assistant_message" | "assistant_text"
+                                        )
+                                })
+                        } else {
+                            true
+                        };
+                        let has_final_answer = recent.iter().any(|e| {
+                            e.seq > start.seq
+                                && e.run_id.as_deref() == Some(orig_run_id)
+                                && e.phase.as_deref() == Some("final_answer")
+                        });
+                        if !orig_run_id.is_empty()
+                            && stop_fence < start.seq
+                            && !has_disallowed_grant
+                            && progressed_if_repeat
+                            && !has_final_answer
+                        {
+                            Some((orig_run_id.to_string(), nid.clone(), cwd_str.clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let stop_seq = s.latest_event_seq + 1;
+                let stop_ts = Utc::now().to_rfc3339();
+                let stop_event = Event {
+                    seq: stop_seq,
+                    id: format!("evt_{}", Uuid::new_v4().simple()),
+                    session_id: s.id.clone(),
+                    event_type: "turn_stopped".into(),
+                    ts: stop_ts.clone(),
+                    run_id: open_start.and_then(|e| e.run_id.clone()),
+                    backend: Some(s.backend),
+                    message: Some("Interrupted by server restart".into()),
+                    recovered_after_restart: Some(true),
+                    local_resume_enrolled: eligible.as_ref().map(|_| true),
+                    ..Default::default()
+                };
+                if local.upsert_events(PROFILE_LOCAL, &[stop_event]).is_ok() {
+                    s.latest_event_seq = stop_seq;
+                    s.latest_event_at = Some(stop_ts);
+                    s.latest_event_type = Some("turn_stopped".into());
+                    if let Some((orig_run_id, nid, cwd_str)) = eligible {
+                        pending_restart_resumes.push(RestartResumeCandidate {
+                            session_id: s.id.clone(),
+                            original_run_id: orig_run_id,
+                            stop_marker_seq: stop_seq,
+                            native_session_id: nid,
+                            cwd: cwd_str,
+                        });
+                    }
+                }
+                s.running = false;
+                let _ = local.upsert_session(PROFILE_LOCAL, &s);
             }
         }
 
@@ -80,6 +217,8 @@ impl ServerStore {
             server_instance_id: format!("boot_{}", &Uuid::new_v4().simple().to_string()[..12]),
             server_name,
             auth_token,
+            resume_interrupted_turns,
+            pending_restart_resumes: Mutex::new(pending_restart_resumes),
             quic_port: AtomicU16::new(0),
             quic_cert_fingerprint: RwLock::new(None),
             global_lsn: AtomicU64::new(stored_lsn),
@@ -263,6 +402,10 @@ impl ServerStore {
         );
         caps.insert("browser_tunnel_hosts_v1".into(), serde_json::json!({ "available": true }));
         caps.insert("tmux".into(), serde_json::json!({ "available": true }));
+        caps.insert(
+            "local_interrupted_turn_resume_v1".into(),
+            serde_json::Value::Bool(self.resume_interrupted_turns),
+        );
         caps.insert("gemini_backend".into(), serde_json::json!({ "available": true, "version": 1, "native_resume": true, "goals": true }));
         caps.insert("cursor_backend".into(), serde_json::json!({ "available": true, "version": 2 }));
         caps.insert("opencode_backend".into(), serde_json::json!({ "available": true, "version": 1 }));
@@ -287,6 +430,7 @@ impl ServerStore {
             auth_required: !self.auth_token.is_empty(),
             websocket_runtime: true,
             capabilities: caps,
+            runtimes: crate::providers::runtime_diagnostics_snapshot(),
         })
     }
 
@@ -602,8 +746,106 @@ impl ServerStore {
         } else {
             false
         };
+        let _ = self.record_manual_stop_fence(session_id);
         let _ = self.set_session_running(session_id, false);
         stopped
+    }
+
+    /// Record the explicit user Stop fence so a later restart never auto-resumes a manually stopped turn.
+    pub fn record_manual_stop_fence(&self, session_id: &str) -> Result<()> {
+        let _guard = self.append_lock.lock();
+        if let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? {
+            let prev = sess
+                .extra
+                .get("_stop_recovery_through_seq")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if sess.latest_event_seq > prev {
+                sess.extra.insert(
+                    "_stop_recovery_through_seq".into(),
+                    serde_json::json!(sess.latest_event_seq),
+                );
+                self.local.upsert_session(PROFILE_LOCAL, &sess)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resume eligible interrupted interactive turns on idle startup in their original native sessions
+    /// (`AGENTSDOCK_RESUME_INTERRUPTED_TURNS=1`, matching 5ae6c870).
+    pub fn resume_interrupted_turns(self: &Arc<Self>) -> usize {
+        self.resume_interrupted_turns_with(crate::providers::spawn_provider_turn)
+    }
+
+    fn resume_interrupted_turns_with<F>(self: &Arc<Self>, mut spawn_fn: F) -> usize
+    where
+        F: FnMut(Arc<Self>, Session, String, String),
+    {
+        if !self.resume_interrupted_turns {
+            return 0;
+        }
+        let candidates: Vec<RestartResumeCandidate> = {
+            let mut guard = self.pending_restart_resumes.lock();
+            std::mem::take(&mut *guard)
+        };
+        let mut resumed = 0usize;
+        for cand in candidates {
+            let Ok(Some(sess)) = self.get_session(&cand.session_id) else {
+                continue;
+            };
+            if sess.running || sess.archived || sess.needs_user_action {
+                continue;
+            }
+            if sess.latest_event_seq != cand.stop_marker_seq {
+                // Newer user turn, rewind, or event superseded the restart marker.
+                continue;
+            }
+            if !self.list_queued(&cand.session_id).unwrap_or_default().is_empty() {
+                continue;
+            }
+            if crate::providers::existing_resume_id(&sess).as_deref()
+                != Some(cand.native_session_id.as_str())
+            {
+                continue;
+            }
+            if sess.cwd.as_deref() != Some(cand.cwd.as_str()) || !Path::new(&cand.cwd).is_dir() {
+                continue;
+            }
+            let stop_fence = sess
+                .extra
+                .get("_stop_recovery_through_seq")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if stop_fence >= cand.stop_marker_seq {
+                continue;
+            }
+            let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let appended = self.append_event(
+                &cand.session_id,
+                Event {
+                    event_type: "turn_started".into(),
+                    run_id: Some(run_id.clone()),
+                    backend: Some(sess.backend),
+                    prompt: Some(String::new()),
+                    purpose: Some(RESTART_RESUME_PURPOSE.into()),
+                    provider_generated: true,
+                    resumed_from_run_id: Some(cand.original_run_id.clone()),
+                    resumed_from_seq: Some(cand.stop_marker_seq),
+                    ..Default::default()
+                },
+                4096,
+            );
+            if appended.is_ok() {
+                spawn_fn(
+                    self.clone(),
+                    sess,
+                    run_id,
+                    RESTART_RESUME_CONTINUATION_PROMPT.to_string(),
+                );
+                resumed += 1;
+            }
+        }
+        resumed
     }
 
     fn set_session_running(&self, session_id: &str, running: bool) -> Result<()> {
@@ -958,4 +1200,180 @@ pub fn project_session_summary(s: &Session) -> Session {
             && k != "memory_seed"
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_exposes_runtimes_and_interrupted_turn_resume_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("health.sqlite3");
+        let store_off =
+            ServerStore::open_with_resume_interrupted(db.to_str().unwrap(), "test".into(), "".into(), false)
+                .unwrap();
+        let h_off = store_off.health().unwrap();
+        assert_eq!(
+            h_off.capabilities.get("local_interrupted_turn_resume_v1"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        for backend in ["claude", "codex", "cursor", "gemini", "opencode"] {
+            assert!(h_off.runtimes.contains_key(backend), "missing runtime diagnostic for {backend}");
+        }
+
+        let store_on =
+            ServerStore::open_with_resume_interrupted(db.to_str().unwrap(), "test".into(), "".into(), true)
+                .unwrap();
+        let h_on = store_on.health().unwrap();
+        assert_eq!(
+            h_on.capabilities.get("local_interrupted_turn_resume_v1"),
+            Some(&serde_json::Value::Bool(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_recovery_resumes_only_eligible_native_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restart_resume.sqlite3");
+        let cwd = dir.path().to_string_lossy().to_string();
+
+        {
+            let store = ServerStore::open_with_resume_interrupted(
+                db.to_str().unwrap(),
+                "test".into(),
+                "".into(),
+                true,
+            )
+            .unwrap();
+
+            // 1. Eligible session: running=true, native id + valid cwd, no stop fence
+            let s_ok = store
+                .create_session(Some("s_ok".into()), "OK".into(), Backend::Cursor, None, Some(cwd.clone()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&s_ok.id, Backend::Cursor, "cur-native-1").unwrap();
+            store
+                .append_event(
+                    &s_ok.id,
+                    Event {
+                        event_type: "turn_started".into(),
+                        run_id: Some("run_orig".into()),
+                        backend: Some(Backend::Cursor),
+                        prompt: Some("secret user prompt".into()),
+                        ..Default::default()
+                    },
+                    4096,
+                )
+                .unwrap();
+
+            // 2. Manually stopped session: has stop fence >= start.seq
+            let s_stopped = store
+                .create_session(Some("s_stopped".into()), "Stopped".into(), Backend::Cursor, None, Some(cwd.clone()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&s_stopped.id, Backend::Cursor, "cur-native-2").unwrap();
+            store
+                .append_event(
+                    &s_stopped.id,
+                    Event {
+                        event_type: "turn_started".into(),
+                        run_id: Some("run_man".into()),
+                        backend: Some(Backend::Cursor),
+                        prompt: Some("manual stop".into()),
+                        ..Default::default()
+                    },
+                    4096,
+                )
+                .unwrap();
+            store.record_manual_stop_fence(&s_stopped.id).unwrap();
+
+            // 3. Archived session: ineligible
+            let s_arch = store
+                .create_session(Some("s_arch".into()), "Archived".into(), Backend::Cursor, None, Some(cwd.clone()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&s_arch.id, Backend::Cursor, "cur-native-3").unwrap();
+            store
+                .append_event(
+                    &s_arch.id,
+                    Event {
+                        event_type: "turn_started".into(),
+                        run_id: Some("run_arch".into()),
+                        backend: Some(Backend::Cursor),
+                        prompt: Some("archived prompt".into()),
+                        ..Default::default()
+                    },
+                    4096,
+                )
+                .unwrap();
+            store.patch_session(&s_arch.id, &serde_json::json!({ "archived": true })).unwrap();
+
+            // 4. Repeat restart_resume without progress: ineligible (prevents crash loops)
+            let s_loop = store
+                .create_session(Some("s_loop".into()), "Loop".into(), Backend::Cursor, None, Some(cwd.clone()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&s_loop.id, Backend::Cursor, "cur-native-4").unwrap();
+            store
+                .append_event(
+                    &s_loop.id,
+                    Event {
+                        event_type: "turn_started".into(),
+                        run_id: Some("run_repeat".into()),
+                        backend: Some(Backend::Cursor),
+                        prompt: Some(String::new()),
+                        purpose: Some(RESTART_RESUME_PURPOSE.into()),
+                        provider_generated: true,
+                        resumed_from_run_id: Some("run_older".into()),
+                        resumed_from_seq: Some(1),
+                        ..Default::default()
+                    },
+                    4096,
+                )
+                .unwrap();
+        }
+
+        // Reopen with recovery enabled (simulating server restart)
+        let restarted = Arc::new(
+            ServerStore::open_with_resume_interrupted(db.to_str().unwrap(), "test".into(), "".into(), true)
+                .unwrap(),
+        );
+        // Verify crash stop markers were recorded
+        let ok_events_before = restarted.load_events_page("s_ok", 0, None, 20).unwrap();
+        let stop_marker = ok_events_before.last().unwrap();
+        assert_eq!(stop_marker.event_type, "turn_stopped");
+        assert_eq!(stop_marker.recovered_after_restart, Some(true));
+        assert_eq!(stop_marker.local_resume_enrolled, Some(true));
+        let stop_seq = stop_marker.seq;
+
+        // Only s_ok should resume; s_stopped, s_arch, and s_loop must NOT resume
+        let mut spawned: Vec<(String, String, String)> = Vec::new();
+        let resumed_count = restarted.resume_interrupted_turns_with(|_store, sess, run_id, prompt| {
+            spawned.push((sess.id, run_id, prompt));
+        });
+        assert_eq!(resumed_count, 1);
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].0, "s_ok");
+        assert_eq!(spawned[0].2, RESTART_RESUME_CONTINUATION_PROMPT);
+        assert_ne!(spawned[0].2, "secret user prompt");
+
+        let ok_events_after = restarted.load_events_page("s_ok", 0, None, 20).unwrap();
+        let resumed_start = ok_events_after
+            .iter()
+            .find(|e| e.event_type == "turn_started" && e.purpose.as_deref() == Some(RESTART_RESUME_PURPOSE))
+            .expect("expected restart_resume turn_started event");
+        assert!(resumed_start.provider_generated);
+        assert_eq!(resumed_start.prompt.as_deref(), Some(""));
+        assert_eq!(resumed_start.resumed_from_run_id.as_deref(), Some("run_orig"));
+        assert_eq!(resumed_start.resumed_from_seq, Some(stop_seq));
+
+        for sid in ["s_stopped", "s_arch", "s_loop"] {
+            let evs = restarted.load_events_page(sid, 0, None, 20).unwrap();
+            assert!(
+                !evs.iter().any(|e| e.event_type == "turn_started" && e.seq > 1),
+                "{sid} should not have been auto-resumed: {:?}",
+                evs
+            );
+        }
+
+        // Calling resume_interrupted_turns() a second time must be a no-op
+        assert_eq!(restarted.resume_interrupted_turns(), 0);
+    }
 }

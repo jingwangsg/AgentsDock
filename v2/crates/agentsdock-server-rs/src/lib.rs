@@ -81,6 +81,11 @@ impl RunningServer {
                 .await;
         });
 
+        let resumed_count = store.resume_interrupted_turns();
+        if resumed_count > 0 {
+            tracing::info!("Resumed {} interrupted interactive turn(s) in original native sessions", resumed_count);
+        }
+
         Ok(Self {
             http_addr,
             quic_addr,

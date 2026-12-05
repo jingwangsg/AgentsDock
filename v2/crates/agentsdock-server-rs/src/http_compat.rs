@@ -205,60 +205,29 @@ async fn runtime_catalog(State(store): State<Arc<ServerStore>>, headers: HeaderM
         let available = probe.map(|p| p.available).unwrap_or(b.available);
         let version = probe.and_then(|p| p.version.clone());
         let executable = probe.and_then(|p| p.executable.clone());
-        let (label, model_source, effort_source, perm_modes, default_perm) = match b.backend.as_str() {
-            "claude" => ("Claude Code", "Claude CLI", "claude --help", None, None),
-            "codex" => ("Codex", "codex CLI", "codex CLI", None, None),
+        let (model_source, effort_source, perm_modes, default_perm) = match b.backend.as_str() {
+            "claude" => ("Claude CLI", "claude --help", None, None),
+            "codex" => ("codex CLI", "codex CLI", None, None),
             "cursor" => (
-                "Cursor",
                 "cursor-agent --list-models",
                 "none",
                 Some(vec!["default", "full_access", "plan"]),
                 Some("full_access"),
             ),
             "gemini" => (
-                "Antigravity CLI",
                 "NVIDIA Inference Hub",
                 "none",
                 Some(vec!["default", "accept_edits", "plan", "full_access"]),
                 Some("full_access"),
             ),
             _ => (
-                "OpenCode",
                 if available { "opencode CLI" } else { "OpenCode runtime unavailable" },
                 "none",
                 Some(vec!["default", "full_access", "plan"]),
                 Some("full_access"),
             ),
         };
-        let mut diagnostic = serde_json::json!({
-            "backend": b.backend,
-            "status": if available { "ready" } else { "missing" },
-            "available": available,
-            "installed": available,
-            "authenticated": available,
-            "version": version,
-            "message": if available {
-                format!("{label} is installed and ready.")
-            } else {
-                format!("{label} is not installed or is not available to the agent server.")
-            },
-            "action": if available {
-                serde_json::Value::Null
-            } else {
-                serde_json::Value::String(format!("Install {label} on PATH, then recheck runtimes."))
-            },
-            "checked_at": checked_at,
-            "last_error": serde_json::Value::Null,
-            "last_error_at": serde_json::Value::Null,
-        });
-        if b.backend == "claude" {
-            if let Some(obj) = diagnostic.as_object_mut() {
-                obj.insert(
-                    "oauth_token_configured".into(),
-                    serde_json::Value::Bool(available),
-                );
-            }
-        }
+        let diagnostic = crate::providers::runtime_diagnostic_for(&b.backend, &checked_at);
         let mut entry = serde_json::json!({
             "available": available,
             "executable": executable,
