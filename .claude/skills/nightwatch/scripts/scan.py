@@ -93,6 +93,7 @@ def original_state(server):
             raise ValueError("health identity unavailable")
         result["health"] = {k: h.get(k) for k in ("server_identity", "server_instance_id", "server_version",
                                                    "state_dir", "active", "queued")}
+        result["health"]["local_restart_resume"] = h.get("capabilities", {}).get("local_interrupted_turn_resume_v1") is True
     except Exception as exc:
         result["health"] = error(exc)
         return result

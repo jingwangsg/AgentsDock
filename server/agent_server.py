@@ -18553,12 +18553,14 @@ async def update_session_event_metadata(
     if event_type == "turn_started" and run_id and not imported_event:
         # Imported history is a replay of old transcript messages; it never
         # represents a live run and must not make the chat look busy.
+        sess.pop("_pending_restart_resume_run_id", None)
         sess["active_run"] = {
             key: event[key]
             for key in (
                 "run_id",
                 "backend",
                 "purpose",
+                "restart_resume_client_capabilities",
                 "provider_context_mode",
                 "job_context_mode",
                 "job_id",
@@ -18574,6 +18576,12 @@ async def update_session_event_metadata(
         }
         active_run_changed = True
     elif event_type in {"turn_finished", "turn_stopped"} and run_id:
+        if not imported_event and event_type == "turn_stopped" and event.get("restart_resume_binding"):
+            sess["_pending_restart_resume_run_id"] = run_id
+            active_run_changed = True
+        if (sess.get("_restart_resume_writer") or {}).get("run_id") == run_id:
+            sess.pop("_restart_resume_writer", None)
+            active_run_changed = True
         active_run = sess.get("active_run")
         if (
             isinstance(active_run, dict)
@@ -27757,6 +27765,16 @@ async def recover_queued_turns_after_start() -> tuple[int, int]:
     return rebuilt, scheduled
 
 
+RESUME_INTERRUPTED_TURNS = boolean_setting("RESUME_INTERRUPTED_TURNS", False)
+RESTART_RESUME_PURPOSE = "restart_resume"
+RESTART_RESUME_PROMPT = (
+    "AgentsServer recovered this original conversation after an unexpected restart. "
+    "Continue the unfinished work in its existing native context. Check the workspace, "
+    "tool receipts and external jobs before repeating an operation. Respect any stop, "
+    "approval or scope constraint in the conversation."
+)
+
+
 RESTART_ORPHAN_ACTIVITY_TYPES = {
     "turn_started",
     "process_started",
@@ -27859,9 +27877,162 @@ def abandoned_turn_after_restart(
     )
 
 
+def restart_resume_boundary(session_id: str, session: dict[str, Any], identity: str) -> dict[str, Any] | None:
+    """Find the original admission and its server-owned crash marker in the same durable timeline."""
+    if (session.get("archived") or session.get("scheduled_job_run") or session.get("_group_chat_internal")
+            or session.get("codex_needs_user_action") or session.get("claude_needs_user_action")
+            or session.get("codex_pending_interaction_count") or session.get("claude_pending_interaction_count")
+            or session.get("codex_goal_time_budget_exhausted")
+            or any((session.get(k) or {}).get("status") in {"paused", "blocked", "usage_limited", "budget_limited"}
+                   for k in ("codex_goal", "gemini_goal", "cursor_goal") if isinstance(session.get(k), dict))):
+        return None
+    native_id = session_provider_id(session)
+    if not native_id or not session.get("cwd"):
+        return None
+    marker = None
+    progressed = False
+    resolved_interactions: set[str] = set()
+    for event in reversed_jsonl_events(events_path(session_id)):
+        kind = event.get("type")
+        if kind in {"history_rewound", "turn_queued", "turn_queue_run_now"}:
+            return None
+        if marker is None:
+            if kind == "turn_started" or is_native_steer_event(event):
+                return None
+            if kind not in RESTART_ORPHAN_TERMINAL_TYPES:
+                continue
+            binding = event.get("restart_resume_binding") or {}
+            if (kind != "turn_stopped" or event.get("recovered_after_restart") is not True
+                    or event.get("forced_restart") or event.get("imported")
+                    or not event.get("run_id") or str(event["run_id"]).startswith("import_")
+                    or event.get("backend") != session.get("backend")
+                    or binding.get("server") != identity or binding.get("native_id") != native_id
+                    or binding.get("cwd") != session["cwd"]):
+                return None
+            marker = event
+            continue
+        if kind in {"codex_interaction_resolved", "claude_interaction_resolved"}:
+            if event.get("interaction_id"):
+                resolved_interactions.add(str(event["interaction_id"]))
+        if kind in {"codex_interaction_requested", "claude_interaction_requested"}:
+            interaction = str((event.get("interaction") or {}).get("id") or "")
+            if not interaction or interaction not in resolved_interactions:
+                return None
+        if event.get("run_id") != marker["run_id"]:
+            if kind == "turn_started" or kind in RESTART_ORPHAN_TERMINAL_TYPES:
+                return None
+            continue
+        if kind in RESTART_ORPHAN_TERMINAL_TYPES:
+            return None
+        if (kind == "process_started" and event.get("cwd")
+                and Path(event["cwd"]).resolve() != Path(session["cwd"]).resolve()):
+            return None
+        if kind == "assistant_text" and event.get("phase") == "final_answer" and not progressed:
+            return None
+        if kind in {"tool_finished", "assistant_text"}:
+            progressed = True
+        if kind != "turn_started":
+            continue
+        purpose = event.get("purpose")
+        if (not isinstance(event.get("restart_resume_client_capabilities"), list) or not event.get("seq")
+                or int(session.get("_stop_recovery_through_seq") or 0) >= event["seq"]
+                or event.get("imported") or event.get("backend") != session.get("backend")
+                or event.get("provider_context_mode", "chat") != "chat"
+                or purpose not in (None, RESTART_RESUME_PURPOSE)
+                or (purpose == RESTART_RESUME_PURPOSE and (not progressed or not event.get("resumed_from_run_id")))
+                or any(event.get(k) for k in ("job_id", "shared_chat_id", "cross_chat_envelope_id",
+                                               "secure_peer_envelope_id", "chat_references", "team_references"))):
+            return None
+        allowed_caps = {CODEX_INTERACTIVE_CLIENT_CAPABILITY, CLAUDE_SDK_INTERACTIVE_CLIENT_CAPABILITY}
+        return {"run_id": marker["run_id"], "seq": marker["seq"],
+                "client_capabilities": [c for c in event.get("restart_resume_client_capabilities", []) if c in allowed_caps],
+                "binding": marker["restart_resume_binding"]}
+
+
+def require_original_restart_context(run_id: str, session: dict[str, Any], native_id: str | None, cwd: str) -> None:
+    # User-initiated turns can fall back to a new provider conversation. Recovery belongs to the original one.
+    if ((RUN_METADATA.get(run_id) or {}).get("purpose") == RESTART_RESUME_PURPOSE
+            and (not native_id or native_id != session_provider_id(session)
+                 or Path(cwd).resolve() != Path(session["cwd"]).resolve())):
+        raise RuntimeError("Original workspace or native session is unavailable for restart recovery.")
+
+
+def restart_resume_native_available(session: dict[str, Any], binding: dict[str, Any]) -> bool:
+    native = session_provider_id(session)
+    cwd = session.get("cwd")
+    if not native or not cwd or not Path(cwd).is_dir():
+        return False
+    writer = binding.get("writer") or {}
+    pid = writer.get("pid")
+    if (pid and writer.get("host") == socket.gethostname() and provider_child_process_exists(pid)
+            and (not writer.get("start") or provider_child_process_start_identity(pid) == writer["start"])):
+        return False
+    backend = session.get("backend")
+    if backend == BACKEND_CLAUDE:
+        return resolve_claude_resume_provider(session, cwd)[0] == native
+    if backend == BACKEND_CODEX:
+        path = codex_rollout_path(native)
+        return bool(path and path.is_file() and codex_rollout_head_matches(path, native))
+    if backend == BACKEND_CURSOR:
+        return bool(cursor_history.latest_root_blob_id(native, cwd))
+    if backend == BACKEND_GEMINI:
+        return gemini_history.conversation_path(Path.home(), native).is_file()
+    if backend == BACKEND_OPENCODE:
+        return (effective_opencode_permission_mode(session) not in {"plan", "full_access"}
+                and resolve_opencode_resume_provider(session, cwd)[0] == native)
+    return False
+
+
+async def resume_interrupted_turns_after_start() -> None:
+    await wait_for_queue_recovery_admission()
+    identity = server_identity()
+    pending: dict[str, str | None] = dict.fromkeys(STORE.sessions)
+    retry_delay = 30
+    while pending and not SERVER_SHUTTING_DOWN:
+        deferred: dict[str, str | None] = {}
+        for sid, original_run in pending.items():
+            try:
+                async with session_lifecycle_lock(sid):
+                    session = STORE.sessions.get(sid)
+                    if (not session or sid in BUSY_SESSIONS or QUEUED_TURNS.get(sid)
+                            or RUN_NOW_TURNS.get(sid) or stop_cleanup_in_progress(sid)):
+                        continue
+                    boundary = await asyncio.to_thread(restart_resume_boundary, sid, dict(session), identity)
+                    if boundary is None or (original_run is not None and boundary["run_id"] != original_run):
+                        continue
+                    original_run = boundary["run_id"]
+                    try:
+                        available = await asyncio.to_thread(restart_resume_native_available, dict(session), boundary["binding"])
+                    except (OSError, sqlite3.Error, ValueError):
+                        available = False
+                    if not available:
+                        if retry_delay == 30:
+                            logger.warning("Interrupted turn native context unavailable or still in use session=%s", sid)
+                        deferred[sid] = original_run
+                        continue
+                    await _start_turn_locked(
+                        sid, TurnRequest(prompt=RESTART_RESUME_PROMPT, display_prompt="",
+                                         purpose=RESTART_RESUME_PURPOSE,
+                                         client_capabilities=boundary["client_capabilities"]),
+                        queue_if_busy=False, admission_backend=session["backend"], restart_resume=boundary,
+                    )
+            except TransientAdmissionWait:
+                deferred[sid] = original_run
+            except HTTPException as exc:
+                logger.warning("Interrupted turn recovery not admitted session=%s status=%d detail=%s",
+                               sid, exc.status_code, concise_error_message(exc.detail)[:220])
+            except Exception as exc:
+                logger.warning("Interrupted turn recovery failed session=%s error_type=%s", sid, type(exc).__name__)
+        pending = deferred
+        if pending:
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 1200)
+
+
 async def recover_abandoned_turns_after_start(
     *,
     forced_restart_request_id: str | None = None,
+    forced_update: bool = False,
 ) -> int:
     """Close runs orphaned by a crash without replaying accepted user input."""
 
@@ -27914,6 +28085,18 @@ async def recover_abandoned_turns_after_start(
                 "Its accepted user message was not replayed."
             ),
         }
+        session = STORE.sessions.get(session_id) or {}
+        native_id = session_provider_id(session)
+        if (RESUME_INTERRUPTED_TURNS and not forced_restart_request_id and not forced_update and native_id and session.get("cwd")
+                and not session.get("archived") and not session.get("scheduled_job_run")
+                and isinstance(abandoned.get("restart_resume_client_capabilities"), list)
+                and abandoned.get("purpose") in (None, RESTART_RESUME_PURPOSE)):
+            payload["restart_resume_binding"] = {
+                "server": server_identity(), "native_id": native_id, "cwd": session["cwd"],
+            }
+            writer = session.get("_restart_resume_writer") or {}
+            if writer.get("run_id") == run_id:
+                payload["restart_resume_binding"]["writer"] = writer
         if forced_restart_request_id:
             payload.update({
                 "forced_restart": True,
@@ -32278,12 +32461,17 @@ def client_safe_event(event: dict[str, Any]) -> dict[str, Any]:
     if (
         "provider_cross_chat_route_snapshot" in event
         or "secure_peer_route_snapshots" in event
+        or "restart_resume_binding" in event
+        or "restart_resume_client_capabilities" in event
         or "_history_sync_checkpoint" in event
     ):
         # This is a durable recovery/auth ceiling, not client timeline state.
         safe = dict(event)
         safe.pop("provider_cross_chat_route_snapshot", None)
         safe.pop("secure_peer_route_snapshots", None)
+        if safe.pop("restart_resume_binding", None):
+            safe["local_resume_enrolled"] = True
+        safe.pop("restart_resume_client_capabilities", None)
         safe.pop("_history_sync_checkpoint", None)
     if str(event.get("type") or "").startswith("emergency_alert_") and (
         "emergency_request_id" in event
@@ -32425,6 +32613,10 @@ async def bind_active_turn(
     that successor from the delayed startup path.
     """
 
+    writer = None
+    if RESUME_INTERRUPTED_TURNS and isinstance(record.get("pid"), int) and record["pid"] > 1 and record["pid"] != os.getpid():
+        writer = {"run_id": run_id, "pid": record["pid"], "host": socket.gethostname(),
+                  "start": await asyncio.to_thread(provider_child_process_start_identity, record["pid"])}
     async with ACTIVE_LOCK:
         current_turn = CURRENT_TURNS.get(session_id)
         current_run_id = (
@@ -32452,7 +32644,15 @@ async def bind_active_turn(
             STOPPED_RUNS.add(run_id)
         record["stop_requested"] = stop_requested
         ACTIVE[session_id] = record
-        return True, stop_requested
+        session = STORE.sessions.get(session_id)
+        if writer and session is not None:
+            session["_restart_resume_writer"] = writer
+    if writer and session is not None:
+        try:
+            await STORE.save(durable=True)
+        except OSError:
+            logger.exception("Could not persist native process identity for restart recovery session=%s", session_id)
+    return True, stop_requested
 
 
 async def turn_slot_is_owned(session_id: str, run_id: str) -> bool:
@@ -69550,6 +69750,7 @@ async def run_claude_print(
     cwd = existing_cwd(requested_cwd)
     diff_baseline = await capture_git_baseline(session_id, run_id, cwd)
     resume_provider_id, resume_skip_message = resolve_claude_resume_provider(sess, cwd)
+    require_original_restart_context(run_id, sess, resume_provider_id, cwd)
     no_session_persistence = (
         standalone_provider_context
         and await asyncio.to_thread(claude_supports_no_session_persistence)
@@ -70550,6 +70751,7 @@ async def run_claude_sdk(
         sess,
         cwd,
     )
+    require_original_restart_context(run_id, sess, resume_provider_id, cwd)
     diff_baseline = await capture_git_baseline(session_id, run_id, cwd)
     try:
         options, configuration_key, cli_path = build_claude_sdk_options(
@@ -73091,7 +73293,7 @@ async def run_codex_exec(
         produced_activity=produced_activity,
     )
     should_rollover = should_recover_codex_resume(
-        allow_rollover=allow_compaction_rollover,
+        allow_rollover=allow_compaction_rollover and (RUN_METADATA.get(run_id) or {}).get("purpose") != RESTART_RESUME_PURPOSE,
         resumed_provider_id=resumed_provider_id,
         stopped=stopped,
         stream_error=stream_error,
@@ -73988,6 +74190,7 @@ async def _run_cursor_process_impl(
                 }
     requested_cwd = str(sess.get("cwd") or DEFAULT_CWD)
     cwd = existing_cwd(requested_cwd)
+    require_original_restart_context(run_id, sess, session_provider_id(sess), cwd)
     diff_baseline = await capture_git_baseline(session_id, run_id, cwd)
     if str(Path(requested_cwd).expanduser()) != cwd:
         await append_event(session_id, "cwd_fallback", {"run_id": run_id, "requested_cwd": requested_cwd, "cwd": cwd})
@@ -76856,6 +77059,9 @@ async def run_gemini(
             failure = "The original Antigravity workspace is unavailable."
             return
         if resume and not (gemini_history.session_id(resume) and gemini_history.conversation_path(Path.home(), resume).is_file()):
+            if (RUN_METADATA.get(run_id) or {}).get("purpose") == RESTART_RESUME_PURPOSE:
+                failure = "The original Antigravity conversation is unavailable for restart recovery."
+                return
             # A chat of the earlier Gemini CLI integration, or a conversation deleted from the CLI's store: the turn
             # starts a new conversation, which gets the chat's history as memory text. The text is kept as the chat's
             # memory seed, as a fork's is, so that the turn after a failed one or after a rewind to this one gets it too.
@@ -77512,6 +77718,7 @@ async def run_opencode(
     resumed_provider_id, resume_skipped_reason = (
         resolve_opencode_resume_provider(sess, cwd)
     )
+    require_original_restart_context(run_id, sess, resumed_provider_id, cwd)
     resumed_provider_id = resumed_provider_id or ""
     if resume_skipped_reason:
         # Starting fresh is a visible change in behaviour - the model will not
@@ -77562,6 +77769,8 @@ async def run_opencode(
     enforced_resume_fork = bool(
         enforced_agent_name is not None and resumed_provider_id
     )
+    if enforced_resume_fork and (RUN_METADATA.get(run_id) or {}).get("purpose") == RESTART_RESUME_PURPOSE:
+        raise RuntimeError("OpenCode requires a native fork for this policy; original turn recovery stopped.")
     # The prompt is intentionally omitted so it travels over stdin instead of
     # appearing in argv.
     cmd = build_opencode_cmd(
@@ -81446,7 +81655,7 @@ async def run_codex_app_server(
         and not child_continuation_attempts
         and goal_continuation_result is None
         and should_recover_codex_resume(
-            allow_rollover=allow_resume_rollover,
+            allow_rollover=allow_resume_rollover and (RUN_METADATA.get(run_id) or {}).get("purpose") != RESTART_RESUME_PURPOSE,
             resumed_provider_id=resumed_provider_id,
             stopped=stopped,
             stream_error=None,
@@ -81798,6 +82007,7 @@ async def _start_turn_locked(
     mailbox_wake_claim: dict[str, Any] | None = None,
     cursor_goal_pending: dict[str, Any] | None = None,
     server_steer_interrupted_run_id: str | None = None,
+    restart_resume: dict[str, Any] | None = None,
     cursor_goal_control: bool = False,
 ) -> dict[str, Any]:
     # Internal delivery paths can enter with the lifecycle lock already held
@@ -81825,6 +82035,11 @@ async def _start_turn_locked(
         raise HTTPException(status_code=404, detail="session not found")
     if sess.get("archived"):
         raise HTTPException(status_code=409, detail="archived chats cannot start turns")
+    if req.purpose == RESTART_RESUME_PURPOSE or restart_resume is not None:
+        if (not RESUME_INTERRUPTED_TURNS or restart_resume is None or req.purpose != RESTART_RESUME_PURPOSE
+                or req.prompt != RESTART_RESUME_PROMPT or req.display_prompt != "" or queue_if_busy
+                or queued_id or provider_context_mode != "chat" or req.file_ids or req.chat_references or req.team_references):
+            raise HTTPException(status_code=400, detail="Restart recovery requires internal idle admission.")
     if req.purpose == "chat_mailbox_wake" or mailbox_wake_claim is not None:
         if (req.purpose != "chat_mailbox_wake" or mailbox_wake_claim is None
                 or mailbox_wake_claim.get("target_session_id") != session_id
@@ -82344,7 +82559,7 @@ async def _start_turn_locked(
     should_queue = False
     has_prior_queue = False
     reservation_admission_id = uuid.uuid4().hex
-    if queue_if_busy:
+    if queue_if_busy or restart_resume is not None:
         async with QUEUE_LOCK:
             promotion_owner = QUEUE_START_TASKS.get(session_id)
             has_prior_queue = bool(
@@ -83108,6 +83323,11 @@ async def _start_turn_locked(
                 route_grant_mutation,
             ),
         }
+        if RESUME_INTERRUPTED_TURNS and req.purpose in (None, RESTART_RESUME_PURPOSE):
+            started_payload["restart_resume_client_capabilities"] = [
+                cap for cap in req.client_capabilities
+                if cap in {CODEX_INTERACTIVE_CLIENT_CAPABILITY, CLAUDE_SDK_INTERACTIVE_CLIENT_CAPABILITY}
+            ]
         if req.cross_chat_envelope_id:
             started_payload["cross_chat_envelope_id"] = req.cross_chat_envelope_id
         if req.cross_chat_exchange_id:
@@ -83157,6 +83377,9 @@ async def _start_turn_locked(
             run_metadata["job_context_mode"] = provider_context_mode
             run_metadata["job_revision"] = scheduled_job_revision
             run_metadata["manual_run"] = scheduled_job_manual_run
+        if restart_resume is not None:
+            run_metadata.update({"resumed_from_run_id": restart_resume["run_id"],
+                                 "resumed_from_seq": restart_resume["seq"], "provider_generated": True})
         if mailbox_wake_claim is not None:
             run_metadata.update({"mailbox_wake_id": mailbox_wake_claim["claim_id"],
                                  "mailbox_wake_through_seq": mailbox_wake_claim["through_seq"],
@@ -87602,6 +87825,7 @@ async def lifespan(app: FastAPI):
     )
     abandoned_turn_count = await recover_abandoned_turns_after_start(
         forced_restart_request_id=(forced_restart_request_id or None),
+        forced_update=managed_server_force_update_is_pending(startup_update_status),
     )
     if managed_server_force_update_is_pending(startup_update_status):
         # Give an explicitly confirmed force update first admission after its
@@ -87787,10 +88011,15 @@ async def lifespan(app: FastAPI):
         recover_group_chats_after_queue_recovery(),
         name="group-chats-startup-recovery",
     )
+    restart_resume_task = (asyncio.create_task(resume_interrupted_turns_after_start(), name="restart-resume")
+                           if RESUME_INTERRUPTED_TURNS else None)
     try:
         yield
     finally:
         SERVER_SHUTTING_DOWN = True
+        if restart_resume_task is not None:
+            restart_resume_task.cancel()
+            await bounded_shutdown_phase("restart-resume", asyncio.gather(restart_resume_task, return_exceptions=True))
         group_chats_recovery_task.cancel()
         await bounded_shutdown_phase("group-chats", GROUP_CHATS.shutdown())
         await CROSS_SERVER_RELAY.stop()
@@ -91350,6 +91579,7 @@ async def health() -> dict[str, Any]:
             and bool(tmux["available"])
         ),
         "capabilities": {
+            "local_interrupted_turn_resume_v1": RESUME_INTERRUPTED_TURNS,
             "subagent_limit_v1": {"version": 1, "backends": ["codex", "claude"]},
             "provider_usage": {"available": bool(AGENT_TOKEN), "version": 1, "backends": ["codex", "claude"]},
             "side_questions": side_questions.capability(
@@ -105418,6 +105648,8 @@ MAX_TURN_REQUEST_RECEIPTS = 1024
 @app.post("/api/sessions/{session_id}/turns")
 async def post_turn(session_id: str, req: TurnRequest) -> dict[str, Any]:
     ensure_session_public(session_id)
+    if req.purpose == RESTART_RESUME_PURPOSE:
+        raise HTTPException(status_code=400, detail="Restart recovery is admitted by the original server.")
     MODEL_CAPACITY_RESEND_ATTEMPTS.pop(session_id, None)
     if req.steer_interrupted_run_id is not None:
         # Only server-owned Send-now promotion may attribute a turn to an interrupted run.
@@ -109174,6 +109406,17 @@ async def stop_turn_endpoint(session_id: str) -> dict[str, Any]:
                         "shortly."
                     ),
                 )
+            # Stop also withdraws recovery after an orphan was terminalized, or just before a crash.
+            session = STORE.sessions.get(session_id)
+            if (session and session.get("latest_event_seq")
+                    and (RESUME_INTERRUPTED_TURNS or session.get("_pending_restart_resume_run_id"))):
+                session.pop("_pending_restart_resume_run_id", None)
+                session["_stop_recovery_through_seq"] = session["latest_event_seq"]
+                try:
+                    await STORE.save(durable=True)
+                except OSError:
+                    # The in-memory fence still applies; Stop must continue through provider teardown.
+                    logger.exception("Could not persist interrupted-turn Stop fence session=%s", session_id)
             # The durable message may precede its in-memory unread projection.
             # Stop fences committed mail even in that publication window.
             try:

@@ -1462,6 +1462,12 @@ function SystemView({ item, sessionId, profileScope, pinned, codexLifecycleActiv
     && state.activeProfileId === profileScope.profileId
     && state.profileGeneration === profileScope.profileGeneration
     ? state.sessions.find(session => session.id === event.target_session_id)?.title : undefined)
+  if (event.type === 'turn_started' && event.purpose === 'restart_resume' && event.provider_generated) {
+    return <article className="system-row" data-event-id={event.id}>
+      <span className="system-icon"><History size={15} /></span>
+      <div><header><strong>{t('timeline.restartResumed')}</strong><time>{formatTime(event.ts)}</time></header></div>
+    </article>
+  }
   if (isImportedProviderInterruption(event)) return <article className="system-row" data-event-id={event.id}>
     <span className="system-icon"><History size={15} /></span>
     <div><header><strong>{t('timeline.providerInterruption.title')}</strong><time>{formatTime(event.provider_origin.timestamp)}</time></header>

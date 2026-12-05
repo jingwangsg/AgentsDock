@@ -806,7 +806,14 @@ export class TimelineProjector {
       const prior = event.run_id ? this.turnByRun.get(event.run_id) : this.activeTurn
       const followsSilentInput = event.run_id ? this.silentInputRuns.delete(event.run_id) : false
       this.activeTurn = this.writableTurn(this.ensureTurn(event, Boolean(prior?.user) || followsSilentInput))
-      if (!isDigestDeliveryTurn(event) && !isNativeMailboxWakeInput(event)) this.activeTurn.user = event
+      const recovered = event.purpose === 'restart_resume' && event.provider_generated === true
+        && event.prompt === '' && !event.imported && !hasProviderUserProvenance(event)
+        && Boolean(event.resumed_from_run_id) && (event.resumed_from_seq ?? 0) > 0
+      if (recovered) {
+        this.addItem({ kind: 'system', id: `event:${event.id}`, key: `event:${event.id}`, seq: event.seq, event })
+      } else if (!isDigestDeliveryTurn(event) && !isNativeMailboxWakeInput(event)) {
+        this.activeTurn.user = event
+      }
       this.activeTurn.seq = Math.min(this.activeTurn.seq, event.seq)
       this.activeTurn.startedAt = event.ts
       this.activeTurn.purpose = event.purpose

@@ -2355,6 +2355,7 @@
   "timeline.rewind.checkpointRestored": "Workspace restored to checkpoint",
   "timeline.rewind.editTurn": "Edit this turn",
   "timeline.rewind.restoreCheckpoint": "Restore checkpoint",
+  "timeline.restartResumed": "Resumed after server restart",
   "timeline.rewind.rewoundHere": "Rewound to here",
   "timeline.rewind.readMailRemoved": "Agent mail read in the removed turns: {count}. It stays read and is not delivered again.",
   "teamNetwork.name": "Team Network",

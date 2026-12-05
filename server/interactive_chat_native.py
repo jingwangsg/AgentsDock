@@ -11,6 +11,7 @@ PRIVATE_FIELDS = frozenset({
     "token", "access_token", "refresh_token", "api_key", "password", "secret",
     "authority", "authority_file", "authority_path", "request_prompt", "provider_cross_chat_route_snapshot",
     "secure_peer_route_snapshots", "chat_references", "team_references",
+    "restart_resume_binding", "restart_resume_client_capabilities",
     "claude_session_id", "codex_thread_id", "cursor_session_id",
 })
 SESSION_FIELDS = frozenset({

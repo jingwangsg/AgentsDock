@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-05 — Opt-in continuation after a server crash
+
+AgentsServer can continue an interrupted interactive turn in its original native conversation when its operator enables `AGENTSDOCK_RESUME_INTERRUPTED_TURNS`. The desktop timeline identifies the recovery and keeps the original user input in place. Nightwatch can reconcile the new run against the interrupted run and the server’s health capability.
+
+Tested on disposable, authenticated services with real Cursor, Codex, Claude and Gemini conversations. Each resumed once after forced process loss, retained its native ID and finished a filesystem task using information from the preceding turn. The Electron client displayed the recovery, and a separate turn stopped through the desktop stayed stopped across restart.
+
 ## 2026-12-05 — Antigravity self-recovery, unbounded turn lifetime, gateway 5xx retry, catalog unblock, and mobile UI parity
 
 - **Gateway transparent transient retry (`server/gemini_gateway.py`, `server/tests/test_gemini_gateway.py`):**
