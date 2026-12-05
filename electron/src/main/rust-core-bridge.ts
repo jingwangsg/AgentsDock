@@ -1,3 +1,4 @@
+import { app } from 'electron'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
@@ -20,6 +21,8 @@ export interface RustQuicSyncResult {
   ok: boolean
   error?: string
   server_global_lsn?: number
+  server_instance_id?: string | null
+  has_more?: boolean
   sessions?: Session[]
   session_deletes?: string[]
   events?: unknown[]
@@ -52,17 +55,49 @@ interface NativeRustCoreAddon {
 let cachedAddon: NativeRustCoreAddon | null | undefined
 let sharedFleetHandle: number | null = null
 
-function candidateAddonPaths(): string[] {
-  const candidates: string[] = []
-  if (typeof process.resourcesPath === 'string' && process.resourcesPath.length > 0) {
-    candidates.push(join(process.resourcesPath, 'native', 'agentsdock_core.darwin-arm64.node'))
+export function nativeAddonFilenames(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch
+): string[] {
+  const names = [`agentsdock_core.${platform}-${arch}.node`]
+  if (platform === 'darwin') {
+    names.push('agentsdock_core.darwin-universal.node')
   }
-  candidates.push(
-    resolve(__dirname, '../../native/agentsdock_core.darwin-arm64.node'),
-    resolve(process.cwd(), 'native/agentsdock_core.darwin-arm64.node'),
-    resolve(process.cwd(), 'electron/native/agentsdock_core.darwin-arm64.node')
-  )
-  return candidates
+  return names
+}
+
+export function candidateAddonPaths(options?: {
+  isPackaged?: boolean
+  resourcesPath?: string
+  platform?: NodeJS.Platform
+  arch?: string
+  baseDir?: string
+  cwd?: string
+}): string[] {
+  const isPackaged = options?.isPackaged ?? Boolean(app?.isPackaged)
+  const resourcesPath = options?.resourcesPath ?? (typeof process.resourcesPath === 'string' ? process.resourcesPath : '')
+  const names = nativeAddonFilenames(options?.platform ?? process.platform, options?.arch ?? process.arch)
+  const candidates: string[] = []
+  if (resourcesPath.length > 0) {
+    for (const name of names) {
+      candidates.push(join(resourcesPath, 'native', name))
+    }
+  }
+  // load-bearing: packaged signed apps must never probe process.cwd() or relative workspace paths
+  // so an attacker-controlled working directory cannot hijack dlopen inside Electron Main.
+  if (isPackaged) {
+    return candidates
+  }
+  const baseDir = options?.baseDir ?? __dirname
+  const cwd = options?.cwd ?? process.cwd()
+  for (const name of names) {
+    candidates.push(
+      resolve(baseDir, '../../native', name),
+      resolve(cwd, 'native', name),
+      resolve(cwd, 'electron/native', name)
+    )
+  }
+  return [...new Set(candidates)]
 }
 
 function loadAddon(): NativeRustCoreAddon | null {
@@ -184,24 +219,46 @@ export const RustCoreBridge = {
     }
   },
 
-  fleetIngest(serverId: string, sessions: Session[]): RustFleetStats | null {
+  fleetIngest(serverId: string, sessions: Session[], activeSessionIds?: ReadonlySet<string>): RustFleetStats | null {
     const addon = loadAddon()
     if (!addon || sessions.length === 0) return null
     try {
       const handle = ensureFleetHandle(addon)
-      const compact = sessions.map(s => ({
-        id: s.id,
-        title: s.title || 'New chat',
-        backend: s.backend || 'claude',
-        running: Boolean((s as unknown as { running?: boolean }).running),
-        archived: Boolean(s.archived),
-        manual_unread: Boolean((s as unknown as { manual_unread?: boolean }).manual_unread),
-        needs_user_action: Boolean((s as unknown as { needs_user_action?: boolean }).needs_user_action),
-        emergency_alert: (s as unknown as { emergency_alert?: unknown }).emergency_alert ?? null,
-        latest_event_seq: Number(s.latest_event_seq ?? 0),
-        latest_agent_event_seq: Number(s.latest_agent_event_seq ?? 0),
-        last_read_agent_event_seq: Number(s.last_read_agent_event_seq ?? 0)
-      }))
+      const compact = sessions.map(s => {
+        const extra = s as unknown as {
+          running?: boolean
+          active?: boolean
+          manual_unread?: boolean
+          needs_user_action?: boolean
+          emergency_alert?: unknown
+        }
+        const running = Boolean(
+          extra.running
+          || extra.active
+          || activeSessionIds?.has(s.id)
+          || s.codex_thread_status?.type === 'active'
+        )
+        const needsUserAction = Boolean(
+          extra.needs_user_action
+          || s.codex_needs_user_action
+          || s.claude_needs_user_action
+          || (typeof s.codex_pending_interaction_count === 'number' && s.codex_pending_interaction_count > 0)
+          || (typeof s.claude_pending_interaction_count === 'number' && s.claude_pending_interaction_count > 0)
+        )
+        return {
+          id: s.id,
+          title: s.title || 'New chat',
+          backend: s.backend || 'claude',
+          running,
+          archived: Boolean(s.archived),
+          manual_unread: Boolean(extra.manual_unread),
+          needs_user_action: needsUserAction,
+          emergency_alert: extra.emergency_alert ?? null,
+          latest_event_seq: Number(s.latest_event_seq ?? 0),
+          latest_agent_event_seq: Number(s.latest_agent_event_seq ?? 0),
+          last_read_agent_event_seq: Number(s.last_read_agent_event_seq ?? 0)
+        }
+      })
       const parsed = JSON.parse(
         addon.fleetIngestJson(handle, serverId, JSON.stringify(compact))
       ) as { stats?: RustFleetStats }
@@ -271,11 +328,16 @@ export function deriveQuicAddr(baseURL: string, quicPort: number): string | null
   if (!Number.isInteger(quicPort) || quicPort <= 0 || quicPort > 65535) return null
   try {
     const parsed = new URL(baseURL)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    // Hub-proxied remote profiles must stay on HTTP/WS through the hub instead of dialing QUIC UDP to the hub host.
+    if (/(?:^|\/)api\/remote(?:\/|$)/.test(parsed.pathname)) return null
     let host = parsed.hostname
     if (!host) return null
     // Rust Hub binds QUIC UDP on 0.0.0.0:<port>; normalize loopback IPv6 [::1]/localhost to 127.0.0.1 for UDP
     if (host === '::1' || host === '[::1]' || host === 'localhost') {
       host = '127.0.0.1'
+    } else if (host.includes(':') && !host.startsWith('[')) {
+      host = `[${host}]`
     }
     return `${host}:${quicPort}`
   } catch {

@@ -1,5 +1,5 @@
 import { File } from 'expo-file-system'
-import { rustCoreAvailable, rustQuicSyncDeltaAsync } from 'agentsdock-rust-core'
+import { rustCoreAvailable, rustFleetRemoveSession, rustQuicSyncDeltaAsync } from 'agentsdock-rust-core'
 
 import type {
   AgentFile,
@@ -229,6 +229,10 @@ export interface TimelineStreamHandlers {
   onCanvasCommentsChanged?: () => void
 }
 
+const ADK2_QUIC_BACKOFF_INITIAL_MS = 5_000
+const ADK2_QUIC_BACKOFF_MAX_MS = 60_000
+const ADK2_QUIC_MAX_SYNC_PAGES = 32
+
 interface ClientConfiguration {
   readonly baseURL: string
   readonly token: string
@@ -237,8 +241,12 @@ interface ClientConfiguration {
   sessionSummaryEvents: boolean
   adk2QuicAddr: string | null
   adk2CertFingerprint: string | null
+  adk2ServerInstanceId: string | null
   adk2ClientLsn: number
   adk2SessionCache: Map<string, Session>
+  adk2SyncChain: Promise<void>
+  adk2ConsecutiveFailures: number
+  adk2BackoffUntilMs: number
   serverIdentity: string | null
 }
 
@@ -406,12 +414,39 @@ export class AgentServerClient {
       configuration.sessionSummaryEvents = health.capabilities?.session_summary_events_v1?.available === true
       configuration.serverIdentity = health.server_identity ?? null
       const quicCap = health.capabilities?.adk2_quic_v1
-      configuration.adk2QuicAddr = quicCap?.available === true && typeof quicCap.quic_port === 'number'
+      const nextQuicAddr = quicCap?.available === true && typeof quicCap.quic_port === 'number'
         ? deriveQuicAddr(configuration.baseURL, quicCap.quic_port)
         : null
-      configuration.adk2CertFingerprint = typeof quicCap?.cert_fingerprint_sha256 === 'string' && quicCap.cert_fingerprint_sha256.length > 0
+      const nextCertFingerprint = typeof quicCap?.cert_fingerprint_sha256 === 'string' && quicCap.cert_fingerprint_sha256.length > 0
         ? quicCap.cert_fingerprint_sha256
         : null
+      const nextInstanceId = typeof health.server_instance_id === 'string' && health.server_instance_id.length > 0
+        ? health.server_instance_id
+        : null
+      const instanceChanged = Boolean(
+        nextInstanceId
+        && configuration.adk2ServerInstanceId
+        && configuration.adk2ServerInstanceId !== nextInstanceId,
+      )
+      const endpointChanged = (
+        configuration.adk2QuicAddr !== nextQuicAddr
+        || configuration.adk2CertFingerprint !== nextCertFingerprint
+      )
+      if (instanceChanged || endpointChanged) {
+        const fleetServerId = configuration.serverIdentity ?? configuration.baseURL
+        if (rustCoreAvailable()) {
+          for (const existingId of configuration.adk2SessionCache.keys()) {
+            void rustFleetRemoveSession(fleetServerId, existingId)
+          }
+        }
+        configuration.adk2SessionCache.clear()
+        configuration.adk2ClientLsn = 0
+        configuration.adk2ConsecutiveFailures = 0
+        configuration.adk2BackoffUntilMs = 0
+      }
+      if (nextInstanceId) configuration.adk2ServerInstanceId = nextInstanceId
+      configuration.adk2QuicAddr = nextQuicAddr
+      configuration.adk2CertFingerprint = nextCertFingerprint
     }
     return health
   }
@@ -589,34 +624,108 @@ export class AgentServerClient {
     const normalizeSummary = (session: Session): Session => 'emergency_alert' in session
       ? session
       : { ...session, emergency_alert: null, unacknowledged_emergency_count: 0 }
-    const config = this.configuration
-    if (config.adk2QuicAddr && rustCoreAvailable()) {
-      const quic = await rustQuicSyncDeltaAsync<Session>({
-        id: config.serverIdentity ?? config.baseURL,
-        name: config.serverIdentity ?? config.baseURL,
-        server_url: config.baseURL,
-        quic_addr: config.adk2QuicAddr,
-        cert_fingerprint_sha256: config.adk2CertFingerprint,
-        access_token: config.token,
-        server_identity: config.serverIdentity,
-      }, config.adk2ClientLsn, [])
-      if (this.configuration === config && quic?.ok && Array.isArray(quic.sessions)) {
+    const scope = this.captureScope()
+    const config = scope.configuration
+    if (config.adk2QuicAddr && rustCoreAvailable() && Date.now() >= config.adk2BackoffUntilMs) {
+      const synced = await this.syncSessionsViaAdk2Quic(scope, normalizeSummary)
+      this.assertScopeActive(scope)
+      if (synced !== null) return synced
+    }
+    this.assertScopeActive(scope)
+    return this.getRevalidated('/api/sessions?summary=true', ({ sessions }: { sessions: Session[] }) => sessions.map(normalizeSummary))
+  }
+
+  private syncSessionsViaAdk2Quic(
+    scope: ClientScope,
+    normalizeSummary: (session: Session) => Session,
+  ): Promise<Session[] | null> {
+    const config = scope.configuration
+    const run = config.adk2SyncChain.then(async (): Promise<Session[] | null> => {
+      let resetPerformed = false
+      const fleetServerId = config.serverIdentity ?? config.baseURL
+      for (let page = 0; page < ADK2_QUIC_MAX_SYNC_PAGES; page += 1) {
+        this.assertScopeActive(scope)
+        if (!config.adk2QuicAddr || Date.now() < config.adk2BackoffUntilMs) return null
+        const sentClientLsn = config.adk2ClientLsn
+        const quic = await rustQuicSyncDeltaAsync<Session>({
+          id: fleetServerId,
+          name: fleetServerId,
+          server_url: config.baseURL,
+          quic_addr: config.adk2QuicAddr,
+          cert_fingerprint_sha256: config.adk2CertFingerprint,
+          access_token: config.token,
+          server_identity: config.serverIdentity,
+        }, sentClientLsn, [])
+        this.assertScopeActive(scope)
+        if (this.configuration !== config) {
+          this.throwScopeAbort(scope.signal)
+        }
+        if (!quic?.ok || !Array.isArray(quic.sessions)) {
+          config.adk2ConsecutiveFailures += 1
+          const delayMs = Math.min(
+            ADK2_QUIC_BACKOFF_INITIAL_MS * 2 ** (config.adk2ConsecutiveFailures - 1),
+            ADK2_QUIC_BACKOFF_MAX_MS,
+          )
+          config.adk2BackoffUntilMs = Date.now() + delayMs
+          return null
+        }
+        config.adk2ConsecutiveFailures = 0
+        config.adk2BackoffUntilMs = 0
+
+        const deltaInstanceId = extractAdk2ServerInstanceId(quic)
+        const instanceChanged = Boolean(
+          deltaInstanceId
+          && config.adk2ServerInstanceId
+          && config.adk2ServerInstanceId !== deltaInstanceId,
+        )
+        const serverLsn = typeof quic.server_global_lsn === 'number' && Number.isFinite(quic.server_global_lsn)
+          ? quic.server_global_lsn
+          : null
+        const lsnRegressed = serverLsn !== null && sentClientLsn > serverLsn
+
+        if (instanceChanged || lsnRegressed) {
+          for (const existingId of config.adk2SessionCache.keys()) {
+            void rustFleetRemoveSession(fleetServerId, existingId)
+          }
+          config.adk2SessionCache.clear()
+          config.adk2ClientLsn = 0
+          if (deltaInstanceId) config.adk2ServerInstanceId = deltaInstanceId
+          if (!resetPerformed && sentClientLsn > 0) {
+            resetPerformed = true
+            continue
+          }
+        } else if (deltaInstanceId) {
+          config.adk2ServerInstanceId = deltaInstanceId
+        }
+
         for (const sess of quic.sessions) {
           config.adk2SessionCache.set(sess.id, normalizeSummary(sess))
         }
         for (const delId of quic.session_deletes ?? []) {
           config.adk2SessionCache.delete(delId)
+          void rustFleetRemoveSession(fleetServerId, delId)
         }
-        if (typeof quic.server_global_lsn === 'number') {
-          config.adk2ClientLsn = quic.server_global_lsn
+        if (serverLsn !== null) {
+          config.adk2ClientLsn = serverLsn
         }
-        const merged = Array.from(config.adk2SessionCache.values())
-        if (merged.length > 0 || quic.sessions.length === 0) {
-          return merged
+
+        if (quic.has_more === true) {
+          if (serverLsn === null || serverLsn <= sentClientLsn) {
+            config.adk2SessionCache.clear()
+            config.adk2ClientLsn = 0
+            return null
+          }
+          continue
         }
+
+        return Array.from(config.adk2SessionCache.values()).sort(compareAdk2Sessions)
       }
-    }
-    return this.getRevalidated('/api/sessions?summary=true', ({ sessions }: { sessions: Session[] }) => sessions.map(normalizeSummary))
+      config.adk2SessionCache.clear()
+      config.adk2ClientLsn = 0
+      return null
+    })
+    config.adk2SyncChain = run.then(() => undefined, () => undefined)
+    return run
   }
   async jobs(): Promise<Job[]> { return (await this.get<{ jobs: Job[] }>('/api/jobs')).jobs }
 
@@ -717,8 +826,16 @@ export class AgentServerClient {
     }
   }
   async deleteSession(sessionId: string): Promise<boolean> {
+    const config = this.configuration
     const result = await this.delete<{ deleted?: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`)
-    return result.deleted !== false
+    const deleted = result.deleted !== false
+    if (deleted && this.configuration === config) {
+      config.adk2SessionCache.delete(sessionId)
+      if (rustCoreAvailable()) {
+        void rustFleetRemoveSession(config.serverIdentity ?? config.baseURL, sessionId)
+      }
+    }
+    return deleted
   }
   async listSurfaces(): Promise<Surface[]> { return (await this.get<{ surfaces: Surface[] }>('/api/surfaces')).surfaces }
   async createSurface(input: CreateSurfaceInput): Promise<Surface> { return (await this.post<{ surface: Surface }>('/api/surfaces', input)).surface }
@@ -2103,16 +2220,57 @@ function createConfiguration(baseURL: string, token: string): ClientConfiguratio
     sessionSummaryEvents: false,
     adk2QuicAddr: null,
     adk2CertFingerprint: null,
+    adk2ServerInstanceId: null,
     adk2ClientLsn: 0,
     adk2SessionCache: new Map(),
+    adk2SyncChain: Promise.resolve(),
+    adk2ConsecutiveFailures: 0,
+    adk2BackoffUntilMs: 0,
     serverIdentity: null,
   }
 }
 
-function deriveQuicAddr(baseURL: string, quicPort: number): string | null {
+function extractAdk2ServerInstanceId(delta: { server_instance_id?: string | null; health?: unknown }): string | null {
+  if (typeof delta.server_instance_id === 'string' && delta.server_instance_id.length > 0) {
+    return delta.server_instance_id
+  }
+  const health = delta.health as { server_instance_id?: unknown } | null | undefined
+  if (health && typeof health === 'object' && typeof health.server_instance_id === 'string' && health.server_instance_id.length > 0) {
+    return health.server_instance_id
+  }
+  return null
+}
+
+function compareAdk2Sessions(a: Session, b: Session): number {
+  const archived = Number(Boolean(a.archived)) - Number(Boolean(b.archived))
+  if (archived !== 0) return archived
+  if (!a.archived && !b.archived) {
+    const pinned = Number(!a.pinned) - Number(!b.pinned)
+    if (pinned !== 0) return pinned
+  }
+  const folderA = a.archived || a.pinned ? '' : ((a.folder || 'General').trim() || 'General').toLowerCase()
+  const folderB = b.archived || b.pinned ? '' : ((b.folder || 'General').trim() || 'General').toLowerCase()
+  if (folderA !== folderB) return folderA < folderB ? -1 : 1
+  const orderA = typeof a.sort_order === 'number' && Number.isFinite(a.sort_order) ? a.sort_order : 0
+  const orderB = typeof b.sort_order === 'number' && Number.isFinite(b.sort_order) ? b.sort_order : 0
+  if (orderA !== orderB) return orderA - orderB
+  const createdA = String(a.created_at ?? '')
+  const createdB = String(b.created_at ?? '')
+  if (createdA !== createdB) return createdA < createdB ? -1 : 1
+  const idA = String(a.id ?? '')
+  const idB = String(b.id ?? '')
+  return idA < idB ? -1 : idA > idB ? 1 : 0
+}
+
+export function deriveQuicAddr(baseURL: string, quicPort: number): string | null {
+  if (!Number.isInteger(quicPort) || quicPort <= 0 || quicPort > 65535) return null
   try {
     const parsed = new URL(baseURL)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    // Hub-proxied remote profiles must stay on HTTP/WS through the hub instead of dialing QUIC UDP to the hub host.
+    if (/(?:^|\/)api\/remote(?:\/|$)/.test(parsed.pathname)) return null
     let host = parsed.hostname
+    if (!host) return null
     if (host === 'localhost' || host === '::1' || host === '[::1]') host = '127.0.0.1'
     if (host.includes(':') && !host.startsWith('[')) host = `[${host}]`
     return `${host}:${quicPort}`

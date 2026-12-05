@@ -79,4 +79,33 @@ if /usr/bin/grep -R -I -n -E -e "$SECRET_PATTERN" "${AUDIT_TARGETS[@]}"; then
   exit 2
 fi
 
-echo "Audited $APP_PATH: identity, Electron $ELECTRON_VERSION, fuses, source artifacts, branding, personal paths, and high-confidence secrets are clean."
+NATIVE_DIR="$APP_PATH/Contents/Resources/native"
+PERSONAL_PATH_PATTERN='(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+\\)'
+if [[ -d "$NATIVE_DIR" ]]; then
+  while IFS= read -r -d '' NATIVE_FILE; do
+    FILE_KIND="$(/usr/bin/file -b "$NATIVE_FILE")"
+    if [[ "$NATIVE_FILE" == *.node && "$FILE_KIND" != *Mach-O* ]]; then
+      echo "Packaged macOS native addon is not a Mach-O binary ($NATIVE_FILE): $FILE_KIND" >&2
+      exit 2
+    fi
+    if [[ "$FILE_KIND" == *Mach-O* ]]; then
+      INSTALL_NAME="$(/usr/bin/otool -D "$NATIVE_FILE" | /usr/bin/tail -n +2 | /usr/bin/tr -d '\r')"
+      if [[ -n "$INSTALL_NAME" ]] && printf '%s\n' "$INSTALL_NAME" | /usr/bin/grep -Eiq "$PERSONAL_PATH_PATTERN|/private/var/|/target/|$FORBIDDEN_PATTERN"; then
+        echo "Packaged native binary has an unsafe Mach-O install name ($NATIVE_FILE): $INSTALL_NAME" >&2
+        exit 2
+      fi
+    fi
+    /usr/bin/strings -a "$NATIVE_FILE" > "$TEMP_DIR/native-strings.txt"
+    if /usr/bin/grep -q -i -E "$FORBIDDEN_PATTERN|$PERSONAL_PATH_PATTERN" "$TEMP_DIR/native-strings.txt"; then
+      echo "Packaged native binary contains a legacy brand, personal host, or personal path ($NATIVE_FILE):" >&2
+      /usr/bin/grep -n -i -E "$FORBIDDEN_PATTERN|$PERSONAL_PATH_PATTERN" "$TEMP_DIR/native-strings.txt" | /usr/bin/head -20 >&2 || true
+      exit 2
+    fi
+    if /usr/bin/grep -q -E -e "$SECRET_PATTERN" "$TEMP_DIR/native-strings.txt"; then
+      echo "Packaged native binary appears to contain a private key or API token ($NATIVE_FILE)." >&2
+      exit 2
+    fi
+  done < <(/usr/bin/find "$NATIVE_DIR" -type f -print0)
+fi
+
+echo "Audited $APP_PATH: identity, Electron $ELECTRON_VERSION, fuses, source artifacts, native binaries, branding, personal paths, and high-confidence secrets are clean."

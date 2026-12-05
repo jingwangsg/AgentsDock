@@ -3666,6 +3666,65 @@ describe('emergency contact service fencing', () => {
     expect(stop).toHaveBeenCalledTimes(1)
   })
 
+  it('evicts deleted sessions from pendingSummaryDeltas so 40ms batch flush cannot resurrect them', async () => {
+    vi.useFakeTimers()
+    try {
+      let onSession!: (session: Session) => void
+      const sessionSummaryStream = vi.fn((_expectedServerIdentity: string, listener: typeof onSession) => {
+        onSession = listener
+        return vi.fn()
+      })
+      const deleteSession = vi.fn(async () => true)
+      const scope = { profileId: 'profile-a', generation: 7, namespace: 'server-a', client: { sessionSummaryStream, deleteSession } }
+      const putSessions = vi.fn()
+      const removeSessionCache = vi.fn()
+      const emitSessions = vi.fn()
+      const refreshProfileUnread = vi.fn()
+      const noticePolledTurnEnds = vi.fn()
+      const disposeSession = vi.fn()
+      const initialSessions: Session[] = Array.from({ length: 35 }, (_, i) => ({
+        id: `chat-${i}`,
+        title: `Chat ${i}`,
+        backend: 'codex',
+        latest_agent_event_seq: 1,
+        latest_agent_event_type: 'assistant_text'
+      }))
+      const service = Object.create(AppService.prototype) as AppService
+      Object.assign(service, {
+        scope, activeProfileId: scope.profileId, profileGeneration: scope.generation, validatedGeneration: scope.generation,
+        sessions: initialSessions,
+        sessionSummaryStreamStop: null, sessionSummaryStreamGeneration: null, sessionSummaryStreamServerIdentity: null,
+        portTunnels: { disposeSession },
+        cache: { putSessions, removeSession: removeSessionCache },
+        emitSessions, refreshProfileUnread, noticePolledTurnEnds,
+        ensureValidatedScope: vi.fn(async () => {})
+      })
+      const internals = service as unknown as {
+        ensureSessionSummaryStream(capturedScope: unknown, health: Health): void
+        sessions: Session[]
+      }
+      internals.ensureSessionSummaryStream(scope, {
+        ok: true,
+        server_identity: 'server-a',
+        capabilities: { session_summary_events_v1: { available: true, required: false, message: 'Live chat rows.', action: null } }
+      })
+
+      // Non-terminal update in a >=32-chat workspace queues into the 40ms pendingSummaryDeltas batch.
+      onSession({ id: 'chat-0', title: 'Updated before delete', backend: 'codex', latest_agent_event_seq: 2, latest_agent_event_type: 'assistant_text' })
+      onSession({ id: 'chat-1', title: 'Sibling update', backend: 'codex', latest_agent_event_seq: 2, latest_agent_event_type: 'assistant_text' })
+
+      expect(await service.removeSession('chat-0')).toBe(true)
+      expect(internals.sessions.some(s => s.id === 'chat-0')).toBe(false)
+
+      // Advancing past the 40ms batch window must flush chat-1 without resurrecting chat-0.
+      vi.advanceTimersByTime(50)
+      expect(internals.sessions.some(s => s.id === 'chat-0')).toBe(false)
+      expect(internals.sessions.find(s => s.id === 'chat-1')?.title).toBe('Sibling update')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('merges snapshot and change packets only while their authenticated profile generation remains current', () => {
     let onSessions!: (sessions: Session[], snapshot: boolean, removedSessionId?: string) => void
     const stop = vi.fn()

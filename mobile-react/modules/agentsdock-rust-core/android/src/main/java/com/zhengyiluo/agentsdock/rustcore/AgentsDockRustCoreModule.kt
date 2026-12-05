@@ -71,6 +71,20 @@ class AgentsDockRustCoreModule : Module() {
       }
     }
 
+    AsyncFunction("fleetRemoveSessionAsync") Coroutine { serverId: String, sessionId: String ->
+      withContext(Dispatchers.IO) {
+        val handle = fleetHandle
+        if (handle == 0L || !NativeBridge.loaded) {
+          false
+        } else {
+          runCatching {
+            NativeBridge.nativeFleetRemoveSession(handle, serverId, sessionId)
+            true
+          }.getOrDefault(false)
+        }
+      }
+    }
+
     AsyncFunction("engineDispatchAsync") Coroutine { commandJson: String ->
       withContext(Dispatchers.IO) {
         val handle = ensureEngineHandle()

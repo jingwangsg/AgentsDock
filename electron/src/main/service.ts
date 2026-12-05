@@ -3780,6 +3780,7 @@ export class AppService {
     const removed = await scope.client.deleteSession(sessionId)
     this.assertCurrentScope(scope)
     if (removed) {
+      this.pendingSummaryDeltas?.delete(sessionId)
       this.portTunnels.disposeSession(sessionId)
       this.sessions = this.sessions.filter(session => session.id !== sessionId)
       this.cache.removeSession(scope.namespace, sessionId)
@@ -4485,7 +4486,8 @@ export class AppService {
       // 40ms window while flushing small workspaces and terminal turn transitions at once.
       const isTerminal = incoming.latest_agent_event_type === 'turn_finished'
         || incoming.latest_agent_event_type === 'turn_stopped'
-      if (this.sessions.length < 32 || isTerminal) {
+      const isStarted = incoming.latest_event_type === 'turn_started'
+      if (this.sessions.length < 32 || isTerminal || isStarted) {
         flushSummaryDeltas()
         return
       }

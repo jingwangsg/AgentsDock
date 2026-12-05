@@ -9,8 +9,11 @@ export interface RustQuicSyncDeltaResponse<TSession = unknown> {
   ok: boolean
   error?: string
   server_global_lsn?: number
+  server_instance_id?: string | null
+  has_more?: boolean
   sessions?: TSession[]
   session_deletes?: string[]
+  health?: unknown
   metrics?: {
     transport: string
     rtt_ms: number
@@ -34,26 +37,105 @@ export interface RustFleetStats {
   batches_flushed: number
 }
 
+export interface RustCoreMockHandlers {
+  available?: boolean
+  quicSyncDelta?: <TSession = unknown>(
+    profile: {
+      id: string
+      name: string
+      server_url: string
+      quic_addr: string
+      cert_fingerprint_sha256?: string | null
+      access_token: string
+      server_identity?: string | null
+    },
+    clientLsn: number,
+    cursors: Array<[string, number]>,
+  ) => Promise<RustQuicSyncDeltaResponse<TSession> | null>
+  fleetIngest?: (serverId: string, sessions: unknown[]) => Promise<{ stats: RustFleetStats; deltas: unknown[] } | null>
+  fleetQuery?: (
+    filter: 'all' | 'running' | 'unread' | 'needs_action' | 'emergency',
+    limit: number,
+  ) => Promise<{ stats: RustFleetStats; total: number; items: unknown[] } | null>
+  fleetRemoveSession?: (serverId: string, sessionId: string) => Promise<boolean>
+  engineDispatch?: <T = unknown>(command: Record<string, unknown>) => Promise<{
+    ok: boolean
+    error?: string | null
+    data?: T
+    revision?: number
+  } | null>
+}
+
+let mockHandlers: RustCoreMockHandlers = {}
+
+export function __setRustCoreMock(handlers: RustCoreMockHandlers): void {
+  mockHandlers = { ...handlers }
+}
+
+export function __resetRustCoreMock(): void {
+  mockHandlers = {}
+}
+
 export function rustCoreAvailable(): boolean {
-  return false
+  return mockHandlers.available === true
 }
 
 export async function getRustCoreStatusAsync(): Promise<RustCoreStatus> {
-  return { available: false, version: '', error: 'mock', dbPath: '' }
+  return {
+    available: rustCoreAvailable(),
+    version: rustCoreAvailable() ? 'mock-rust-core' : '',
+    error: rustCoreAvailable() ? '' : 'mock',
+    dbPath: '',
+  }
 }
 
-export async function rustQuicSyncDeltaAsync<TSession = unknown>(): Promise<RustQuicSyncDeltaResponse<TSession> | null> {
-  return null
+export async function rustQuicSyncDeltaAsync<TSession = unknown>(
+  profile: {
+    id: string
+    name: string
+    server_url: string
+    quic_addr: string
+    cert_fingerprint_sha256?: string | null
+    access_token: string
+    server_identity?: string | null
+  },
+  clientLsn = 0,
+  cursors: Array<[string, number]> = [],
+): Promise<RustQuicSyncDeltaResponse<TSession> | null> {
+  if (!mockHandlers.quicSyncDelta) return null
+  return mockHandlers.quicSyncDelta<TSession>(profile, clientLsn, cursors)
 }
 
-export async function rustFleetIngestAsync(): Promise<{ stats: RustFleetStats; deltas: unknown[] } | null> {
-  return null
+export async function rustFleetIngestAsync(
+  serverId: string,
+  sessions: unknown[],
+): Promise<{ stats: RustFleetStats; deltas: unknown[] } | null> {
+  if (!mockHandlers.fleetIngest) return null
+  return mockHandlers.fleetIngest(serverId, sessions)
 }
 
-export async function rustFleetQueryAsync(): Promise<{ stats: RustFleetStats; total: number; items: unknown[] } | null> {
-  return null
+export async function rustFleetQueryAsync(
+  filter: 'all' | 'running' | 'unread' | 'needs_action' | 'emergency' = 'all',
+  limit = 200,
+): Promise<{ stats: RustFleetStats; total: number; items: unknown[] } | null> {
+  if (!mockHandlers.fleetQuery) return null
+  return mockHandlers.fleetQuery(filter, limit)
 }
 
-export async function rustEngineDispatchAsync(): Promise<{ ok: boolean; error?: string | null; data?: unknown; revision?: number } | null> {
-  return null
+export async function rustFleetRemoveSession(
+  serverId: string,
+  sessionId: string,
+): Promise<boolean> {
+  if (!mockHandlers.fleetRemoveSession) return false
+  return mockHandlers.fleetRemoveSession(serverId, sessionId)
+}
+
+export async function rustEngineDispatchAsync<T = unknown>(command: Record<string, unknown>): Promise<{
+  ok: boolean
+  error?: string | null
+  data?: T
+  revision?: number
+} | null> {
+  if (!mockHandlers.engineDispatch) return null
+  return mockHandlers.engineDispatch<T>(command)
 }

@@ -64,6 +64,62 @@ for (const permission of [
 const mainApplication = path.join('android', 'app', 'src', 'main', 'java', ...android.package.split('.'), 'MainApplication.kt')
 if (!fs.existsSync(path.join(root, mainApplication))) fail(`missing package-scoped ${mainApplication}`)
 
+function collectSharedLibraries(dir) {
+  if (!fs.existsSync(dir)) return []
+  const found = []
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name)
+    if (entry.isDirectory()) found.push(...collectSharedLibraries(fullPath))
+    else if (entry.isFile() && entry.name.endsWith('.so')) found.push(fullPath)
+  }
+  return found
+}
+
+function verifyElf16kPageAlignment(soPath) {
+  const rel = path.relative(root, soPath)
+  const buf = fs.readFileSync(soPath)
+  if (buf.length < 64 || buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
+    fail(`${rel} is not a valid ELF binary`)
+    return
+  }
+  const elfClass = buf[4]
+  const littleEndian = buf[5] === 1
+  if (elfClass !== 2) return // Android 15+ 16 KB page alignment applies to 64-bit ELF shared libraries (arm64-v8a / x86_64)
+  const readU16 = offset => littleEndian ? buf.readUInt16LE(offset) : buf.readUInt16BE(offset)
+  const readU32 = offset => littleEndian ? buf.readUInt32LE(offset) : buf.readUInt32BE(offset)
+  const readU64 = offset => Number(littleEndian ? buf.readBigUInt64LE(offset) : buf.readBigUInt64BE(offset))
+  const ePhoff = readU64(32)
+  const ePhentsize = readU16(54)
+  const ePhnum = readU16(56)
+  if (ePhentsize < 56 || ePhnum === 0 || ePhoff + ePhentsize * ePhnum > buf.length) {
+    fail(`${rel} has corrupt ELF64 program headers`)
+    return
+  }
+  let loadSegments = 0
+  for (let i = 0; i < ePhnum; i += 1) {
+    const off = ePhoff + i * ePhentsize
+    const pType = readU32(off)
+    if (pType !== 1) continue // PT_LOAD
+    loadSegments += 1
+    const pAlign = readU64(off + 48)
+    if (pAlign < 0x4000 || (pAlign % 0x4000) !== 0) {
+      fail(`${rel} PT_LOAD[${i}] has p_align=0x${pAlign.toString(16)}, expected >= 0x4000 (16 KB Android 15+ page alignment)`)
+    }
+  }
+  if (loadSegments === 0) {
+    fail(`${rel} contains no PT_LOAD segments`)
+  }
+}
+
+for (const jniLibsRoot of [
+  path.join(root, 'modules', 'agentsdock-rust-core', 'android', 'src', 'main', 'jniLibs'),
+  path.join(root, 'android', 'app', 'src', 'main', 'jniLibs'),
+]) {
+  for (const soPath of collectSharedLibraries(jniLibsRoot)) {
+    verifyElf16kPageAlignment(soPath)
+  }
+}
+
 if (!process.exitCode) {
   console.log(`Android native project verified: ${android.package} ${config.version} (${android.versionCode})`)
 }

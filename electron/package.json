@@ -54,10 +54,6 @@
       {
         "from": "../NOTICE",
         "to": "licenses/AgentsDock-NOTICE"
-      },
-      {
-        "from": "native",
-        "to": "native"
       }
     ],
     "electronFuses": {
@@ -72,6 +68,16 @@
       "icon": "build/AgentsDock.icns",
       "artifactName": "${productName}-${version}-mac-${arch}.${ext}",
       "category": "public.app-category.developer-tools",
+      "extraResources": [
+        {
+          "from": "native",
+          "to": "native",
+          "filter": [
+            "agentsdock_core.darwin-${arch}.node",
+            "agentsdock_core.darwin-universal.node"
+          ]
+        }
+      ],
       "target": [
         "zip",
         "dmg"
@@ -103,6 +109,15 @@
       "syncDesktopName": true,
       "executableArgs": [],
       "artifactName": "${productName}-${version}-linux-${arch}.${ext}",
+      "extraResources": [
+        {
+          "from": "native",
+          "to": "native",
+          "filter": [
+            "agentsdock_core.linux-${arch}.node"
+          ]
+        }
+      ],
       "target": [
         "AppImage",
         "tar.gz"
@@ -111,6 +126,18 @@
     "win": {
       "icon": "build/AgentsDock.png",
       "artifactName": "${productName}-${version}-win-${arch}.${ext}",
+      "extraResources": [
+        {
+          "from": "native",
+          "to": "native",
+          "filter": [
+            "agentsdock_core.win32-${arch}.node"
+          ]
+        }
+      ],
+      "signExts": [
+        ".node"
+      ],
       "target": [
         {
           "target": "nsis",
