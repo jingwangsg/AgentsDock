@@ -203,7 +203,11 @@ async fn runtime_catalog(State(store): State<Arc<ServerStore>>, headers: HeaderM
     let mut backends = serde_json::Map::new();
     for b in cat.backends {
         let probe = discovered.get(b.backend.as_str());
-        let available = probe.map(|p| p.available).unwrap_or(b.available);
+        let diagnostic = crate::providers::runtime_diagnostic_for(&b.backend, &checked_at);
+        let available = diagnostic
+            .get("available")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(b.available);
         let version = probe.and_then(|p| p.version.clone());
         let executable = probe.and_then(|p| p.executable.clone());
         let (model_source, effort_source, perm_modes, default_perm) = match b.backend.as_str() {
@@ -228,7 +232,6 @@ async fn runtime_catalog(State(store): State<Arc<ServerStore>>, headers: HeaderM
                 Some("full_access"),
             ),
         };
-        let diagnostic = crate::providers::runtime_diagnostic_for(&b.backend, &checked_at);
         let mut entry = serde_json::json!({
             "available": available,
             "executable": executable,

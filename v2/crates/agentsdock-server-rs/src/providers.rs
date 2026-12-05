@@ -156,7 +156,24 @@ pub(crate) fn refresh_provider(backend: Backend) {
 pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Value {
     let discovered = discover_installed_providers();
     let probe = discovered.get(backend);
-    let available = probe.map(|p| p.available).unwrap_or(false);
+    let available_bin = probe.map(|p| p.available).unwrap_or(false);
+    let authenticated = if backend == "gemini" {
+        available_bin && crate::gemini_acp::is_hub_credential_configured()
+    } else {
+        available_bin
+    };
+    let available = if backend == "gemini" {
+        authenticated
+    } else {
+        available_bin
+    };
+    let status = if !available_bin {
+        "missing"
+    } else if !authenticated {
+        "unauthenticated"
+    } else {
+        "ready"
+    };
     let version = probe.and_then(|p| p.version.clone());
     let label = match backend {
         "claude" => "Claude Code",
@@ -167,18 +184,22 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
     };
     let mut diagnostic = serde_json::json!({
         "backend": backend,
-        "status": if available { "ready" } else { "missing" },
+        "status": status,
         "available": available,
-        "installed": available,
-        "authenticated": available,
+        "installed": available_bin,
+        "authenticated": authenticated,
         "version": version,
         "message": if available {
             format!("{label} is installed and ready.")
+        } else if available_bin && backend == "gemini" {
+            "Antigravity CLI is installed, but NVIDIA Inference Hub credential (gemini-inference-key) is not configured.".to_string()
         } else {
             format!("{label} is not installed or is not available to the agent server.")
         },
         "action": if available {
             serde_json::Value::Null
+        } else if available_bin && backend == "gemini" {
+            serde_json::Value::String("Configure ~/.config/agents-server/gemini-inference-key or AGENTSDOCK_GEMINI_INFERENCE_KEY, then recheck runtimes.".into())
         } else {
             serde_json::Value::String(format!("Install {label} on PATH, then recheck runtimes."))
         },
@@ -206,14 +227,14 @@ pub fn runtime_diagnostics_snapshot() -> BTreeMap<String, serde_json::Value> {
 pub const GEMINI_PROVIDER_RETRY_WAITS_SECONDS: [u64; 6] = [15, 30, 60, 120, 180, 300];
 pub const GEMINI_PROVIDER_RETRY_PROMPT: &str = "go on";
 
-fn gemini_turn_timeout_seconds() -> u64 {
+pub(crate) fn gemini_turn_timeout_seconds() -> u64 {
     std::env::var("GEMINI_TURN_TIMEOUT_SECONDS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0)
 }
 
-fn gemini_retry_waits() -> Vec<std::time::Duration> {
+pub(crate) fn gemini_retry_waits() -> Vec<std::time::Duration> {
     if let Ok(raw) = std::env::var("AGENTSDOCK_GEMINI_RETRY_WAITS_MS") {
         let parsed: Vec<std::time::Duration> = raw
             .split(',')
@@ -425,7 +446,7 @@ fn resolved_cwd(sess: &Session) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
-fn resolve_permission_mode(sess: &Session) -> &'static str {
+pub(crate) fn resolve_permission_mode(sess: &Session) -> &'static str {
     let provider_key = match sess.backend {
         Backend::Claude => "claude_permission_mode",
         Backend::Codex => "codex_sandbox_mode",
@@ -1096,6 +1117,19 @@ fn spawn_provider_turn_inner(
                 4096,
             );
             store.finish_active_run(&session_id, &run_id);
+            return;
+        }
+
+        if backend == Backend::Gemini && program_override.is_none() {
+            crate::gemini_acp::run_gemini_acp_turn(
+                store,
+                sess,
+                run_id,
+                prompt,
+                cancel_rx,
+                None,
+            )
+            .await;
             return;
         }
 
