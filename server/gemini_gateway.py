@@ -40,6 +40,7 @@ TRANSIENT_PRE_RESPONSE_ERRORS = (
     httpx.WriteError,
 )
 GATEWAY_RETRY_WAITS_SECONDS = (0.5, 1.5, 3.0)
+NETWORK_RETRY_WAITS_SECONDS = (0.25, 0.75)
 MODELS_RETRY_WAITS_SECONDS = (0.5, 1.5)
 RELAY_PRE_RESPONSE_ERRORS = (
     httpx.ConnectError,
@@ -186,11 +187,12 @@ def models_with_fallback(*, direct_key: str = "", relay: tuple[str, str] | None 
         except GatewayError as exc:
             last_error = exc
             has_fallback = index + 1 < len(routes)
-            if kind == "direct" and exc.unreachable:
-                mark_direct_unreachable()
-                if has_fallback:
+            if kind == "direct":
+                if exc.unreachable:
+                    mark_direct_unreachable()
+                if (exc.unreachable or exc.retryable) and has_fallback:
                     continue
-            elif kind == "relay" and exc.unreachable and has_fallback:
+            elif kind == "relay" and (exc.unreachable or exc.retryable or exc.status == 403) and has_fallback:
                 continue
             raise
         if kind == "direct":
@@ -212,18 +214,50 @@ def hub_model(name, offered):
 
 
 @contextmanager
-def open_gateway(config_dir=None, *, direct_key="", relay=None):
+def open_gateway(config_dir=None, *, direct_key="", relay=None, refresh_route=None):
     """Issue a temporary bearer accepted only by this loopback listener.
 
     When ``config_dir`` is given, reads the local Hub credential on each request and talks directly
     to NVIDIA Inference Hub. When ``direct_key`` / ``relay`` are given instead (hub-managed remote),
     tries direct Inference Hub access first and transparently falls back to the Hub SSH relay on
-    transport-level unreachability.
+    transport-level unreachability, optionally refreshing the Hub route live if the relay drops or
+    rotates mid-turn.
     """
     token = secrets.token_urlsafe(48)
     revoked = Event()
     offered = []  # The Hub's model ids, read once for the first model named without its Hub prefix.
     offered_lock = Lock()
+    route_lock = Lock()
+    route_state = {"direct_key": direct_key, "relay": relay}
+
+    def snapshot_route():
+        with route_lock:
+            return route_state["direct_key"], route_state["relay"]
+
+    def try_refresh_route() -> bool:
+        if refresh_route is None or config_dir is not None or revoked.is_set():
+            return False
+        try:
+            updated = refresh_route()
+        except Exception:
+            return False
+        if not isinstance(updated, dict):
+            return False
+        new_direct = updated.get("direct_key") if isinstance(updated.get("direct_key"), str) else ""
+        new_relay = updated.get("relay")
+        if not (
+            isinstance(new_relay, tuple) and len(new_relay) == 2
+            and isinstance(new_relay[0], str) and new_relay[0]
+            and isinstance(new_relay[1], str) and new_relay[1]
+        ):
+            new_relay = None
+        if not new_direct and new_relay is None:
+            return False
+        with route_lock:
+            changed = new_direct != route_state["direct_key"] or new_relay != route_state["relay"]
+            route_state["direct_key"] = new_direct
+            route_state["relay"] = new_relay
+        return changed
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
@@ -290,22 +324,35 @@ def open_gateway(config_dir=None, *, direct_key="", relay=None):
                 routes = [("direct", HUB, key)]
             else:
                 if catalog:
-                    self.reply(200, {"data": [{"id": value} for value in models_with_fallback(
-                        direct_key=direct_key, relay=relay)]})
+                    cur_direct, cur_relay = snapshot_route()
+                    try:
+                        listed = models_with_fallback(direct_key=cur_direct, relay=cur_relay)
+                    except GatewayError as exc:
+                        if (exc.unreachable or exc.retryable or exc.status == 403) and try_refresh_route():
+                            cur_direct, cur_relay = snapshot_route()
+                            listed = models_with_fallback(direct_key=cur_direct, relay=cur_relay)
+                        else:
+                            raise
+                    self.reply(200, {"data": [{"id": value} for value in listed]})
                     return
-                routes = _upstream_routes(direct_key=direct_key, relay=relay)
+                cur_direct, cur_relay = snapshot_route()
+                routes = _upstream_routes(direct_key=cur_direct, relay=cur_relay)
                 if not routes:
                     raise GatewayError(401)
 
-            last_error = None
-            for attempt in range(len(GATEWAY_RETRY_WAITS_SECONDS) + 1):
+            http_retries = 0
+            network_retries = 0
+            route_refreshed = False
+            while True:
                 if revoked.is_set():
                     return
                 if config_dir is None:
-                    routes = _upstream_routes(direct_key=direct_key, relay=relay)
+                    cur_direct, cur_relay = snapshot_route()
+                    routes = _upstream_routes(direct_key=cur_direct, relay=cur_relay)
                     if not routes:
                         raise GatewayError(401)
                 last_error = None
+                refreshed_this_pass = False
                 for index, (kind, base, upstream_token) in enumerate(routes):
                     if revoked.is_set():
                         return
@@ -356,6 +403,15 @@ def open_gateway(config_dir=None, *, direct_key="", relay=None):
                     except GatewayError as exc:
                         if kind == "direct" and config_dir is None and exc.unreachable:
                             mark_direct_unreachable()
+                        if kind == "relay" and config_dir is None and (exc.unreachable or exc.retryable or exc.status == 403):
+                            if not route_refreshed and try_refresh_route():
+                                route_refreshed = True
+                                refreshed_this_pass = True
+                                break
+                            if exc.status == 403:
+                                # A Hub restart or SSH reconnect revokes the old relay token (403); treat as a
+                                # transient relay disconnect so direct fallback or outer retry recovers cleanly.
+                                exc = GatewayError(502, unreachable=True, retryable=True)
                         if (exc.unreachable or exc.retryable) and has_fallback:
                             last_error = exc
                             continue
@@ -366,24 +422,46 @@ def open_gateway(config_dir=None, *, direct_key="", relay=None):
                     except DIRECT_NETWORK_ERRORS:
                         if kind == "direct" and config_dir is None:
                             mark_direct_unreachable()
-                        last_error = GatewayError(502, unreachable=True)
+                        if kind == "relay" and config_dir is None and not route_refreshed and try_refresh_route():
+                            route_refreshed = True
+                            refreshed_this_pass = True
+                            break
+                        last_error = GatewayError(502, unreachable=True, retryable=True)
                         if has_fallback:
                             continue
-                        raise last_error from None
+                        break
                     except TRANSIENT_PRE_RESPONSE_ERRORS:
+                        if kind == "relay" and config_dir is None and not route_refreshed and try_refresh_route():
+                            route_refreshed = True
+                            refreshed_this_pass = True
+                            break
                         last_error = GatewayError(502, unreachable=kind == "relay", retryable=True)
                         if has_fallback:
                             continue
                         break
                     except RELAY_PRE_RESPONSE_ERRORS:
+                        if kind == "relay" and config_dir is None and not route_refreshed and try_refresh_route():
+                            route_refreshed = True
+                            refreshed_this_pass = True
+                            break
                         last_error = GatewayError(502, unreachable=kind == "relay", retryable=True)
                         if has_fallback:
                             continue
                         break
-                if last_error is not None and last_error.retryable and attempt < len(GATEWAY_RETRY_WAITS_SECONDS):
-                    if revoked.wait(GATEWAY_RETRY_WAITS_SECONDS[attempt]):
-                        return
+                if refreshed_this_pass:
                     continue
+                if last_error is not None and last_error.retryable:
+                    if last_error.unreachable:
+                        if network_retries < len(NETWORK_RETRY_WAITS_SECONDS):
+                            if revoked.wait(NETWORK_RETRY_WAITS_SECONDS[network_retries]):
+                                return
+                            network_retries += 1
+                            continue
+                    elif http_retries < len(GATEWAY_RETRY_WAITS_SECONDS):
+                        if revoked.wait(GATEWAY_RETRY_WAITS_SECONDS[http_retries]):
+                            return
+                        http_retries += 1
+                        continue
                 raise last_error or GatewayError(502)
 
         def do_POST(self):

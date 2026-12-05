@@ -382,6 +382,61 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(finished[0]["is_error"])
         self.assertEqual(len(self._calls("session/prompt")), 1)
 
+    async def test_hub_transport_error_and_per_attempt_access_refresh_auto_recover(self):
+        import hub_provider_auth
+
+        opened_tokens: list[str] = []
+        closed_tokens: list[str] = []
+        access_step = 0
+
+        async def flaky_open_access(resources):
+            nonlocal access_step
+            access_step += 1
+            if access_step == 1:
+                tok = "tok-attempt-1"
+                opened_tokens.append(tok)
+                resources.callback(closed_tokens.append, tok)
+                return {"port": 91, "accessToken": tok}
+            if access_step == 2:
+                raise hub_provider_auth.HubTransportError(hub_provider_auth.FAILURE)
+            tok = "tok-attempt-3"
+            opened_tokens.append(tok)
+            resources.callback(closed_tokens.append, tok)
+            return {"port": 93, "accessToken": tok}
+
+        with patch.object(server, "open_gemini_turn_access", side_effect=flaky_open_access):
+            await self._run_turn("network_issue_then_ok", "Long remote task")
+
+        finished = [e for e in self.captured_events if e["type"] == "turn_finished"]
+        self.assertEqual(len(finished), 1)
+        self.assertFalse(finished[0]["is_error"])
+        self.assertIn("Continued after network blip.", finished[0]["result_text"])
+        self.assertEqual(access_step, 3)
+        self.assertEqual(opened_tokens, ["tok-attempt-1", "tok-attempt-3"])
+        self.assertEqual(closed_tokens, ["tok-attempt-1", "tok-attempt-3"])
+        notices = [e for e in self.captured_events if e["type"] == "reasoning_summary" and e.get("phase") == "commentary"]
+        self.assertEqual(len(notices), 2)
+        self.assertIn("network issue", notices[0]["text"])
+        self.assertIn("Hub auth relay disconnect", notices[1]["text"])
+        self.assertEqual(len(self._calls("session/resume")), 1)
+
+        # Reachable Hub explicitly denying login (non-transport HubLoginError) must NOT retry.
+        self.captured_events.clear()
+        deny_calls = 0
+
+        async def denied_open_access(resources):
+            nonlocal deny_calls
+            deny_calls += 1
+            raise hub_provider_auth.HubLoginError("Hub denied credential")
+
+        with patch.object(server, "open_gemini_turn_access", side_effect=denied_open_access):
+            await self._run_turn("network_issue_then_ok", "Denied login")
+        self.assertEqual(deny_calls, 1)
+        finished_denied = [e for e in self.captured_events if e["type"] == "turn_finished"]
+        self.assertEqual(len(finished_denied), 1)
+        self.assertTrue(finished_denied[0]["is_error"])
+        self.assertIn("Hub denied credential", finished_denied[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

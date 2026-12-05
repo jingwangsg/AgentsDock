@@ -1,5 +1,19 @@
 # Public development log
 
+## 2026-12-05 — Live Hub relay refresh, network-blip retry, and per-attempt access recovery for Antigravity
+
+- **Gateway (`server/gemini_gateway.py`, `server/tests/test_gemini_gateway.py`):**
+  - Added optional `refresh_route` callback to `open_gateway()` so hub-managed remotes refresh their live `(direct_key, relay)` route mid-turn when a Hub restart or SSH reconnect drops the old relay port or revokes its token (`403` → live refresh / direct fallback / transient `502` instead of failing the turn permanently).
+  - Added short bounded network-blip retry (`NETWORK_RETRY_WAITS_SECONDS = (0.25, 0.75)`) on `DIRECT_NETWORK_ERRORS` when no fallback route remains, and extended `models_with_fallback()` to fall back across transient direct 5xx and stale relay `403`.
+- **Runner (`server/agent_server.py`, `server/tests/test_gemini_self_recovery.py`):**
+  - Fronted all hub-managed remote Gemini turns (including relay-only remotes without `directKey`) with local `gemini_gateway.open_gateway(..., refresh_route=resolve_hub_gemini_route)` in `open_gemini_turn_access()`.
+  - Moved `open_gemini_turn_access()` and runner `env`/`secrets` construction inside `run_gemini`'s retry loop (tearing down each attempt's gateway stack cleanly before retry) and treated transient `hub_provider_auth.HubTransportError` as recoverable with backoff while keeping explicit non-transport `HubLoginError` denials fail-closed.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `test_gemini_gateway` (`19/19`) + `test_gemini_self_recovery` (`8/8`) = `27/27` passed; `test_hub_provider_auth` (`20/20`) passed.
+  - Real isolated HTTP server E2E: verified `POST /api/sessions` → `POST /api/sessions/{id}/turns` recovering automatically across attempt 1 `⚠ There was a network issue connecting to the server, please try again.`, attempt 2 `HubTransportError` (Hub mid-restart), and attempt 3 fresh gateway access + `session/resume` (`"go on"`), finishing with `is_error=False`.
+- **Untested boundaries:** Live production Mac Hub restart and remote GB300/OCI server redeploy (server-only fix; no Desktop/Mobile rebuild required).
+- **Availability:** committed locally on `main` (not pushed or deployed; requires Hub restart and remote redeploy to take effect).
+
 ## 2026-12-05 — Auto-retry Antigravity user-facing transient `⚠` banners (`network issue`, `high traffic`, concurrent limit)
 
 - **Server (`server/agent_server.py`, `server/tests/test_gemini_self_recovery.py`):**

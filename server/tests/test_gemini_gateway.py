@@ -412,3 +412,68 @@ class GeminiGatewayDirectFirstFallbackTests(unittest.TestCase):
         direct_posts = [call for call in self.direct_upstream.calls if call[0] != "/v1/models"]
         self.assertEqual(len(direct_posts), 1)
         self.assertEqual(len(self.relay_upstream.calls), 1)
+
+    def test_live_relay_refresh_recovers_after_hub_restart_port_and_token_rotation(self):
+        # Case 1: old relay port dies mid-turn -> refresh_route supplies the new live relay port/token.
+        dead_relay_port = self._closed_port()
+        relay2 = self._start_upstream()
+        relay2_token = "hub-relay-token-2"
+        relay3 = self._start_upstream()
+        relay3_token = "hub-relay-token-3"
+        refreshed = [
+            {"direct_key": "", "relay": (f"http://127.0.0.1:{relay2.server_port}", relay2_token)},
+            {"direct_key": "", "relay": (f"http://127.0.0.1:{relay3.server_port}", relay3_token)},
+        ]
+        refresh_calls = 0
+
+        def next_route():
+            nonlocal refresh_calls
+            refresh_calls += 1
+            return refreshed.pop(0)
+
+        with gateway.open_gateway(
+            direct_key="",
+            relay=(f"http://127.0.0.1:{dead_relay_port}", "stale-token-1"),
+            refresh_route=next_route,
+        ) as access:
+            with self._request(access["port"], access["accessToken"], "POST") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), PART + b"data: {}\n\n")
+            self.assertEqual(refresh_calls, 1)
+            self.assertEqual(len(relay2.calls), 1)
+            self.assertEqual(relay2.calls[-1][1]["Authorization"], "Bearer " + relay2_token)
+
+            # Case 2: Hub restarts and revokes relay2's token (403) -> refresh_route rotates to relay3 transparently.
+            relay2.status = 403
+            relay2.get_status = 403
+            relay2.error = b'{"error":{"code":403,"message":"Invalid Gemini gateway session."}}'
+            with self._request(access["port"], access["accessToken"], "POST") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), PART + b"data: {}\n\n")
+            with self._request(access["port"], access["accessToken"], "GET", "/v1/models") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.load(resp), {"data": [{"id": MODEL}]})
+            self.assertEqual(refresh_calls, 2)
+            self.assertEqual(len(relay3.calls), 2)
+            self.assertEqual(relay3.calls[-1][1]["Authorization"], "Bearer " + relay3_token)
+
+    def test_models_with_fallback_recovers_from_direct_5xx_and_stale_relay_403(self):
+        relay = (f"http://127.0.0.1:{self.relay_upstream.server_port}", self.relay_token)
+        self.direct_upstream.get_status = 502
+        self.direct_upstream.error = b'{"error":{"message":"bad gateway"}}'
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"), \
+                patch.object(gateway, "MODELS_RETRY_WAITS_SECONDS", (0.01,)):
+            self.assertEqual(gateway.models_with_fallback(direct_key=self.direct_key, relay=relay), [MODEL])
+            self.assertFalse(gateway.direct_in_cooldown())
+            self.assertEqual(len(self.relay_upstream.calls), 1)
+
+        # During direct cooldown, a stale relay 403 falls back to direct and clears cooldown.
+        gateway.mark_direct_unreachable()
+        self.direct_upstream.get_status = 0
+        self.relay_upstream.get_status = 403
+        self.relay_upstream.error = b'{"error":{"code":403,"message":"Invalid Gemini gateway session."}}'
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"):
+            self.assertEqual(gateway.models_with_fallback(direct_key=self.direct_key, relay=relay), [MODEL])
+            self.assertFalse(gateway.direct_in_cooldown())

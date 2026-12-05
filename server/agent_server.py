@@ -64327,12 +64327,14 @@ async def open_gemini_turn_access(resources: ExitStack) -> dict[str, Any]:
     if not HUB_PROVIDER_INSTALL:
         return resources.enter_context(gemini_gateway.open_gateway(CONFIG_ENV_FILE.parent))
     route = await asyncio.to_thread(resolve_hub_gemini_route)
-    if route["direct_key"]:
-        return resources.enter_context(gemini_gateway.open_gateway(
-            direct_key=route["direct_key"],
-            relay=route["relay"],
-        ))
-    return {"accessToken": route["relay_token"], "port": route["relay_port"], "supportsAntigravity": True}
+    # Always front hub-managed remote access with a local loopback gateway so
+    # both direct-first and relay-only remotes get transparent 5xx/transport
+    # retries and live Hub relay port/token refresh mid-turn.
+    return resources.enter_context(gemini_gateway.open_gateway(
+        direct_key=route["direct_key"],
+        relay=route["relay"],
+        refresh_route=resolve_hub_gemini_route,
+    ))
 
 
 def cursor_api_key_configured() -> bool:
@@ -76953,6 +76955,7 @@ async def run_gemini(
     attempt_tool_finished = False
     last_exit_code: int | None = None
     resources = ExitStack()
+    attempt_resources: ExitStack | None = None
     metadata = {"backend": BACKEND_GEMINI, "run_id": run_id, **run_event_metadata(run_id)}
 
     async def flush_turn_events(*, keep_partial_thought: bool = False) -> None:
@@ -77037,7 +77040,7 @@ async def run_gemini(
             await asyncio.wait(in_flight, timeout=5)
 
     async def teardown_attempt(*, final: bool) -> str:
-        nonlocal proc, stderr_task, connection, prompting, superseded_prompts, last_exit_code
+        nonlocal proc, stderr_task, connection, prompting, superseded_prompts, last_exit_code, attempt_resources
         await detach_native_steer_admission()
         in_flight = [task for task in (prompting, *superseded_prompts) if task is not None and not task.done()]
         if in_flight:
@@ -77057,6 +77060,9 @@ async def run_gemini(
         if proc is not None and proc.returncode is not None:
             last_exit_code = proc.returncode
         proc = None
+        if attempt_resources is not None:
+            attempt_resources.close()
+            attempt_resources = None
         if isolated_app_dir is not None:
             if native_id and not standalone_provider_context:
                 await asyncio.to_thread(
@@ -77097,22 +77103,20 @@ async def run_gemini(
             await STORE.save()
         # As for Cursor: a new conversation gets the memory seed, and a resumed one until a turn with it completed.
         memory = sess.get("memory_seed") if not sess.get("memory_seed_used") or not resume else None
-        access = await open_gemini_turn_access(resources)
         async with CROSS_CHAT_CAPABILITY_LOCK:
             granted = any(c.get("source_session_id") == session_id and c.get("source_run_id") == run_id
                           for c in CROSS_CHAT_CAPABILITIES.values())
-        protected = [access["accessToken"]]
+        base_protected: list[str] = []
         mcp_servers = []
         if granted:
             binding = await broker.start()
-            protected.append(binding[ENV_SECRET])
+            base_protected.append(binding[ENV_SECRET])
             name = gemini_agent_client.MCP_SERVER_NAME
             mcp_servers.append({"name": name, "command": sys.executable,
                                 "args": [str(SERVER_ROOT / "cursor_provider_mcp.py"), "--mcp"],
                                 "env": [{"name": k, "value": binding[k]} for k in (ENV_PORT, ENV_SECRET)]})
             runtime_context += f"\nUse the run-bound MCP server {name} and its run tool for authorized AgentsDock actions."
-        protected_tuple = tuple(protected)
-        turn.secrets = protected_tuple
+        turn.secrets = tuple(base_protected)
         canvas_guidance = await asyncio.to_thread(agentsdock_canvas.prompt_section, STATE_DIR, session_id)
         context = "\n\n".join(part for part in (session_prompt_addendum(sess), canvas_guidance, memory, runtime_context) if part)
         # A standalone run's conversation is not the chat's, nor is its goal. The CLI takes /goal also behind the context
@@ -77161,7 +77165,7 @@ async def run_gemini(
         consecutive_retries = 0
         while True:
             block_offset = turn.block
-            turn = gemini_agent_client.AcpTurn(secrets=protected_tuple)
+            turn = gemini_agent_client.AcpTurn(secrets=tuple(base_protected))
             turn.block = block_offset
             result = {}
             attempt_tool_finished = False
@@ -77169,6 +77173,13 @@ async def run_gemini(
             retry_reason: str | None = None
             startup_phase = True
             try:
+                # Re-acquire gateway/Hub relay access on every attempt so retries recover
+                # automatically after a Hub restart, SSH relay port/token rotation, or direct drop.
+                attempt_resources = ExitStack()
+                access = await open_gemini_turn_access(attempt_resources)
+                turn.secrets = tuple([access["accessToken"], *base_protected])
+                env = gemini_agent_client.environment(agent_runner_env(session_id), access)
+                add_provider_no_proxy_environment(env, "127.0.0.1")
                 if rel_app_data is not None:
                     if standalone_provider_context and isolated_app_dir is not None and resume:
                         await asyncio.to_thread(gemini_history.clear_revival_state, isolated_app_dir)
@@ -77411,6 +77422,8 @@ async def run_gemini(
                     retry_reason = "an Antigravity CLI startup timeout"
                 else:
                     attempt_failure = "Antigravity CLI timed out."
+            except hub_provider_auth.HubTransportError:
+                retry_reason = "a temporary Hub auth relay disconnect"
             except (gemini_gateway.GatewayError, hub_provider_auth.HubLoginError) as exc:
                 if (
                     isinstance(exc, gemini_gateway.GatewayError)
