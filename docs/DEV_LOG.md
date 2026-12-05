@@ -1,5 +1,11 @@
 # Public development log
 
+## 2026-12-05 — CLI updates from the desktop on a Rust hub
+
+The Rust hub now handles the desktop's native administrator requests to update Claude, Codex, Cursor and Antigravity. It can run the vendor installer for a missing CLI, returns the updater's result as JSON, and refreshes the runtime version reported by health and catalog requests.
+
+Verified all four Settings menu actions with desktop build 176, a Rust release binary, disposable CLI executables and fixture installer downloads. The HTTP regression covers successful updates, first installs, repeat updates, concurrent requests, failed commands and native administrator authorization. Live vendor installation and remote server redeployment were outside this check.
+
 ## 2026-12-05 — Live Hub relay refresh, network-blip retry, and per-attempt access recovery for Antigravity
 
 - **Gateway (`server/gemini_gateway.py`, `server/tests/test_gemini_gateway.py`):**

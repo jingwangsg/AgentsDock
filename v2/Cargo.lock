@@ -118,6 +118,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "nix",
  "parking_lot",
  "portable-pty",
  "prost",

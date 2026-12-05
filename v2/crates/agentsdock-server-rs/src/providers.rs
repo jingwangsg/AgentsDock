@@ -4,10 +4,11 @@
 
 use crate::store::ServerStore;
 use agentsdock_proto::{Backend, Event, Session};
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -53,7 +54,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn resolve_candidate_bins(env_key: &str, names: &[&str]) -> Option<String> {
+pub(super) fn resolve_candidate_bins(env_key: &str, names: &[&str]) -> Option<String> {
     if let Ok(explicit) = std::env::var(env_key) {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -98,11 +99,16 @@ pub fn resolve_provider_binary(backend: Backend) -> Option<String> {
 fn probe_version(executable: &str) -> Option<String> {
     let out = std::process::Command::new(executable)
         .arg("--version")
+        .env_remove("AGENTSDOCK_TOKEN")
+        .env_remove("AGENTSDOCK_AGENT_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let combined = if !out.stdout.is_empty() {
         String::from_utf8_lossy(&out.stdout).to_string()
     } else {
@@ -115,31 +121,36 @@ fn probe_version(executable: &str) -> Option<String> {
         .map(|l| l.chars().take(120).collect())
 }
 
-pub fn discover_installed_providers() -> &'static BTreeMap<&'static str, ProviderBinaryInfo> {
-    static CACHE: OnceLock<BTreeMap<&'static str, ProviderBinaryInfo>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut map = BTreeMap::new();
-        for (key, backend) in [
-            ("claude", Backend::Claude),
-            ("codex", Backend::Codex),
-            ("cursor", Backend::Cursor),
-            ("gemini", Backend::Gemini),
-            ("opencode", Backend::OpenCode),
-        ] {
-            let exe = resolve_provider_binary(backend);
-            let version = exe.as_deref().and_then(probe_version);
-            map.insert(
-                key,
-                ProviderBinaryInfo {
-                    backend: key,
-                    available: exe.is_some(),
-                    executable: exe,
-                    version,
-                },
-            );
-        }
-        map
-    })
+type ProviderMap = BTreeMap<&'static str, ProviderBinaryInfo>;
+
+static INSTALLED: LazyLock<RwLock<Arc<ProviderMap>>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    for backend in [
+        Backend::Claude, Backend::Codex, Backend::Cursor, Backend::Gemini, Backend::OpenCode,
+    ] {
+        map.insert(backend.as_str(), probe_provider(backend));
+    }
+    RwLock::new(Arc::new(map))
+});
+
+fn probe_provider(backend: Backend) -> ProviderBinaryInfo {
+    let executable = resolve_provider_binary(backend);
+    let version = executable.as_deref().and_then(probe_version);
+    ProviderBinaryInfo {
+        backend: backend.as_str(),
+        available: executable.is_some(),
+        executable,
+        version,
+    }
+}
+
+pub fn discover_installed_providers() -> Arc<ProviderMap> {
+    Arc::clone(&INSTALLED.read())
+}
+
+pub(crate) fn refresh_provider(backend: Backend) {
+    let provider = probe_provider(backend);
+    Arc::make_mut(&mut INSTALLED.write()).insert(backend.as_str(), provider);
 }
 
 pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Value {

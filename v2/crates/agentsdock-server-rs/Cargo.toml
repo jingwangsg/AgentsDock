@@ -28,6 +28,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 zstd.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.25", default-features = false, features = ["signal"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 reqwest.workspace = true

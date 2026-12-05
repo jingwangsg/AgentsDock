@@ -69,6 +69,7 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
         .route("/api/sessions/:session_id/workspace/git/status", get(session_workspace_git_status))
         .route("/api/sessions/:session_id/workspace/git/diff", get(session_workspace_git_diff))
         .route("/api/folders/order", get(get_folder_order).put(put_folder_order))
+        .route("/api/admin/runtimes/:backend/update", post(crate::runtime_update::update))
         .route("/api/runtime/catalog", get(runtime_catalog))
         .route("/api/runtime-catalog", get(runtime_catalog))
         .route("/api/admin/remote-servers", get(list_remote_servers).post(upsert_remote_server))

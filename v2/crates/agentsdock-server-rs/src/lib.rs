@@ -2,6 +2,7 @@ pub mod http_compat;
 pub mod providers;
 pub mod pty;
 pub mod quic_api;
+mod runtime_update;
 pub mod store;
 
 use agentsdock_proto::{QuicServer, QuicServerConfig};
