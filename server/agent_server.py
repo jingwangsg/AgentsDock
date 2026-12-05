@@ -1198,7 +1198,23 @@ GEMINI_TURN_TIMEOUT_SECONDS = max(
 GEMINI_PROVIDER_RETRY_WAITS_SECONDS = (15, 30, 60, 120, 180, 300)
 GEMINI_PROVIDER_RETRY_PROMPT = "go on"
 GEMINI_EXECUTOR_ERROR_LINE_RE = re.compile(
-    r"^\s*⚠\s*agent executor error:\s*(.+)$",
+    r"^\s*⚠\ufe0f?\s*agent executor error:\s*(.+)$",
+    re.IGNORECASE,
+)
+# agy acp formats terminal cascade errors as `\n⚠ %s`. Besides raw
+# `agent executor error: ...`, it maps common transient network/capacity errors
+# to user-facing `⚠ ...` banners without that prefix. Match only known banner
+# phrasings (whole line) so ordinary assistant prose starting with `⚠` never retries.
+GEMINI_TRANSIENT_BANNER_LINE_RE = re.compile(
+    r"^\s*⚠\ufe0f?\s*("
+    r"there was a network issue connecting to the server,?\s*please try again\.?"
+    r"|our servers are experiencing high traffic right now,?\s*please try again(?: in a minute)?\.?"
+    r"|limit of concurrent requests reached(?:\s*\(\d+\))?,?\s*try again later\.?"
+    r"|temporary network error[^.\n]*\.?\s*please try again\.?"
+    r"|(?:model|service)(?:\s+is)?\s+(?:currently\s+|temporarily\s+)?(?:unavailable|overloaded)(?:[^.\n]{0,80}\.?)?"
+    r"|error\s*(?:429|500|502|503|504)\b.+"
+    r"|generating and executing:\s*.+"
+    r")\s*$",
     re.IGNORECASE,
 )
 GEMINI_PERMANENT_ERROR_RE = re.compile(
@@ -1218,7 +1234,8 @@ GEMINI_TRANSIENT_ERROR_RE = re.compile(
     r"temporarily unavailable|unavailable|deadline[_ ]exceeded|resource[_ ]exhausted|"
     r"timed out|timeout|unexpected eof|eof|connection reset|connection closed|"
     r"broken pipe|socket hang up|stream closed|econnreset|etimedout|econnrefused|epipe|"
-    r"network error|tls handshake|closed its connection)\b",
+    r"network error|network issue|temporary network error|high traffic|"
+    r"limit of concurrent requests reached|tls handshake|closed its connection)\b",
     re.IGNORECASE,
 )
 CURSOR_POST_TERMINAL_EXIT_SECONDS = max(
@@ -76858,7 +76875,10 @@ def gemini_transient_error_label(text: str, *, require_executor_prefix: bool = F
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         if not lines:
             return None
-        match = GEMINI_EXECUTOR_ERROR_LINE_RE.match(lines[-1])
+        match = (
+            GEMINI_EXECUTOR_ERROR_LINE_RE.match(lines[-1])
+            or GEMINI_TRANSIENT_BANNER_LINE_RE.match(lines[-1])
+        )
         if match is None:
             return None
         detail = match.group(1).strip()
@@ -76871,6 +76891,12 @@ def gemini_transient_error_label(text: str, *, require_executor_prefix: bool = F
     lower = detail.lower()
     if "429" in lower or "rate limit" in lower or "resource_exhausted" in lower:
         return "NVIDIA Inference Hub rate limiting (HTTP 429)"
+    if "limit of concurrent requests reached" in lower:
+        return "provider concurrent-request rate limiting"
+    if "high traffic" in lower:
+        return "high provider server traffic"
+    if "network issue" in lower or "temporary network error" in lower:
+        return "a network issue connecting to the provider server"
     if "502" in lower or "bad gateway" in lower or "nvidia inference hub is unavailable" in lower:
         return "NVIDIA Inference Hub unavailability (HTTP 502)"
     if "503" in lower or "service unavailable" in lower or "overloaded" in lower:
@@ -76925,7 +76951,6 @@ async def run_gemini(
     goal_set_this_turn = False
     process_started_emitted = False
     attempt_tool_finished = False
-    attempt_non_error_text = False
     last_exit_code: int | None = None
     resources = ExitStack()
     metadata = {"backend": BACKEND_GEMINI, "run_id": run_id, **run_event_metadata(run_id)}
@@ -76987,7 +77012,7 @@ async def run_gemini(
             return str(exc), True
 
     async def on_update(params):
-        nonlocal attempt_tool_finished, attempt_non_error_text
+        nonlocal attempt_tool_finished
         if not native_id or params.get("sessionId") != native_id:
             return
         for kind, data in turn.update(params.get("update") or {}):
@@ -77000,10 +77025,6 @@ async def run_gemini(
                 changed_paths.update(tool_changed_paths(tool))
             elif kind == "tool_finished":
                 attempt_tool_finished = True
-            elif kind == "assistant_text":
-                chunk_text = str(data.get("text") or "").strip()
-                if chunk_text and not GEMINI_EXECUTOR_ERROR_LINE_RE.match(chunk_text):
-                    attempt_non_error_text = True
             await append_event(session_id, kind, {**metadata, **data})
 
     async def cancel():
@@ -77144,7 +77165,6 @@ async def run_gemini(
             turn.block = block_offset
             result = {}
             attempt_tool_finished = False
-            attempt_non_error_text = False
             attempt_failure: str | None = None
             retry_reason: str | None = None
             startup_phase = True
@@ -77445,13 +77465,16 @@ async def run_gemini(
                 turn.calls.clear()
             attempt_clean = "\n".join(
                 line for line in "".join(turn.parts).splitlines()
-                if not GEMINI_EXECUTOR_ERROR_LINE_RE.match(line.strip())
+                if not (
+                    GEMINI_EXECUTOR_ERROR_LINE_RE.match(line.strip())
+                    or GEMINI_TRANSIENT_BANNER_LINE_RE.match(line.strip())
+                )
             ).strip()
             if attempt_clean:
                 all_parts.append(attempt_clean + "\n")
             turn.parts.clear()
 
-            if attempt_tool_finished or attempt_non_error_text:
+            if attempt_tool_finished or bool(attempt_clean):
                 consecutive_retries = 0
             if consecutive_retries >= len(GEMINI_PROVIDER_RETRY_WAITS_SECONDS):
                 failure = (
@@ -77472,7 +77495,7 @@ async def run_gemini(
                     else gemini_history.conversation_path(Path.home(), native_id)
                 )
                 if stored_path.is_file():
-                    prompt_saved = attempt_tool_finished or attempt_non_error_text
+                    prompt_saved = attempt_tool_finished or bool(attempt_clean)
                     if not prompt_saved and not standalone_provider_context:
                         with suppress(Exception):
                             prompt_saved = (

@@ -1,5 +1,16 @@
 # Public development log
 
+## 2026-12-05 — Auto-retry Antigravity user-facing transient `⚠` banners (`network issue`, `high traffic`, concurrent limit)
+
+- **Server (`server/agent_server.py`, `server/tests/test_gemini_self_recovery.py`):**
+  - Observed `agy acp` emits terminal cascade errors as `\n⚠ %s`, including user-facing transient messages without the `agent executor error:` prefix such as `⚠ There was a network issue connecting to the server, please try again.`, `⚠ Our servers are experiencing high traffic right now, please try again in a minute.`, and `⚠ Limit of concurrent requests reached (N), try again later.`.
+  - Added whole-line matcher `GEMINI_TRANSIENT_BANNER_LINE_RE` (preserving zero false-positive retries on ordinary prose starting with `⚠`) alongside `GEMINI_EXECUTOR_ERROR_LINE_RE`, extended `GEMINI_TRANSIENT_ERROR_RE` and `gemini_transient_error_label`, and replaced per-chunk `attempt_non_error_text` tracking with chunk-split-safe `bool(attempt_clean)` so standalone transient banners never reset the bounded no-progress retry counter and are stripped from final `result_text` after recovery.
+- **Verification:**
+  - Server (`server/`): `py_compile` passed; `test_gemini_self_recovery` (`7/7`) + `test_gemini_gateway` (`17/17`) passed (`24/24`).
+  - Real isolated HTTP server E2E (`agent_server.py` on an ephemeral loopback port + isolated state dir + fake ACP CLI emitting `\n⚠ There was a network issue connecting to the server, please try again.` on attempt 1): verified `POST /api/sessions` → `POST /api/sessions/{id}/turns` → automatic `session/resume` + `"go on"` → `GET /api/sessions/{id}` returning `turn_finished` (`is_error=False`, commentary recovery notice recorded, zero `error` events, clean `result_text`).
+- **Untested boundaries:** Live production Mac Hub restart and remote server redeploy (server-only fix; no Desktop/Mobile rebuild required).
+- **Availability:** committed locally on `main` (not pushed or deployed; requires server restart/redeploy on Hub and remotes to take effect).
+
 ## 2026-12-05 — Opt-in continuation after a server crash
 
 AgentsServer can continue an interrupted interactive turn in its original native conversation when its operator enables `AGENTSDOCK_RESUME_INTERRUPTED_TURNS`. The desktop timeline identifies the recovery and keeps the original user input in place. Nightwatch can reconcile the new run against the interrupted run and the server’s health capability.

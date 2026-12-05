@@ -123,6 +123,22 @@ for line in sys.stdin:
                 "text": "\n⚠ agent executor error: generating and executing: Error 502, Message: NVIDIA Inference Hub is unavailable., Status: , Details: []",
             })
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
+        elif mode == "network_issue_then_ok":
+            if attempt == 1:
+                update(sid, sessionUpdate="agent_message_chunk", content={
+                    "type": "text",
+                    "text": "\n⚠ There was a network issue connecting to the server, please try again.",
+                })
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
+            else:
+                update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Continued after network blip."})
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
+        elif mode == "always_network_issue":
+            update(sid, sessionUpdate="agent_message_chunk", content={
+                "type": "text",
+                "text": "\n⚠ There was a network issue connecting to the server, please try again.",
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
 '''
 
 
@@ -228,9 +244,38 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "⚠ agent executor error: generating and executing: Error 429, Message: NVIDIA Inference Hub is rate limited.",
             require_executor_prefix=True,
         ))
-        # Ordinary prose discussing a 502 must never trigger a retry.
+        self.assertEqual(
+            server.gemini_transient_error_label(
+                "Implemented gRPC hooks.\n⚠ There was a network issue connecting to the server, please try again.",
+                require_executor_prefix=True,
+            ),
+            "a network issue connecting to the provider server",
+        )
+        self.assertEqual(
+            server.gemini_transient_error_label(
+                "⚠ Our servers are experiencing high traffic right now, please try again in a minute.",
+                require_executor_prefix=True,
+            ),
+            "high provider server traffic",
+        )
+        self.assertEqual(
+            server.gemini_transient_error_label(
+                "⚠ Limit of concurrent requests reached (10), try again later.",
+                require_executor_prefix=True,
+            ),
+            "provider concurrent-request rate limiting",
+        )
+        # Ordinary prose (with or without leading ⚠) must never trigger a retry.
         self.assertIsNone(server.gemini_transient_error_label(
             "I saw Error 502 from NVIDIA Inference Hub earlier and fixed the retry logic.",
+            require_executor_prefix=True,
+        ))
+        self.assertIsNone(server.gemini_transient_error_label(
+            "I saw There was a network issue connecting to the server, please try again. in the screenshot.",
+            require_executor_prefix=True,
+        ))
+        self.assertIsNone(server.gemini_transient_error_label(
+            "⚠ Note: the CI run hit a timeout earlier and still needs investigation.",
             require_executor_prefix=True,
         ))
         # Permanent errors must never trigger retries.
@@ -288,6 +333,32 @@ class GeminiSelfRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(finished), 1)
         self.assertTrue(finished[0]["is_error"])
         self.assertIn("2 retries in a row made no progress", finished[0]["message"])
+        self.assertEqual(len(self._calls("session/prompt")), 3)
+
+    async def test_network_issue_banner_auto_recovers_and_bounds_no_progress_retries(self):
+        await self._run_turn("network_issue_then_ok", "Implement hybrid engine")
+        finished = [e for e in self.captured_events if e["type"] == "turn_finished"]
+        self.assertEqual(len(finished), 1)
+        self.assertFalse(finished[0]["is_error"])
+        self.assertIn("Continued after network blip.", finished[0]["result_text"])
+        self.assertNotIn("network issue connecting to the server", finished[0]["result_text"])
+        notices = [e for e in self.captured_events if e["type"] == "reasoning_summary" and e.get("phase") == "commentary"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("network issue", notices[0]["text"])
+        self.assertEqual(len(self._calls("session/resume")), 1)
+        prompts = [p["prompt"][0]["text"] for p in self._calls("session/prompt")]
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].rstrip().endswith("go on"))
+
+        # Repeating the standalone network-issue banner without progress must NOT reset the retry counter.
+        self.captured_events.clear()
+        self.log_file.unlink(missing_ok=True)
+        self.state_file.unlink(missing_ok=True)
+        await self._run_turn("always_network_issue", "Outage network banner")
+        finished2 = [e for e in self.captured_events if e["type"] == "turn_finished"]
+        self.assertEqual(len(finished2), 1)
+        self.assertTrue(finished2[0]["is_error"])
+        self.assertIn("2 retries in a row made no progress", finished2[0]["message"])
         self.assertEqual(len(self._calls("session/prompt")), 3)
 
     async def test_stop_during_retry_backoff_aborts_immediately(self):
