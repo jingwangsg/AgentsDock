@@ -1,7 +1,10 @@
-use crate::codec::{AdkFrame, FrameFlags, Priority};
-use crate::compress::{StreamZstdDecoder, StreamZstdEncoder};
-use anyhow::{anyhow, Result};
+use crate::codec::{AdkFrame, FrameFlags, Priority, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD};
+use crate::compress::{
+    StreamZstdDecoder, StreamZstdEncoder, DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
+};
+use anyhow::{anyhow, bail, Result};
 use bytes::BytesMut;
+use parking_lot::Mutex;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -13,6 +16,26 @@ use std::time::Duration;
 
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+fn parse_pin_sha256(raw: &str) -> Result<[u8; 32]> {
+    let cleaned = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim()).trim();
+    if cleaned.len() != 64 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid QUIC SHA-256 certificate fingerprint (expected 64 hex chars)");
+    }
+    let decoded = hex::decode(cleaned)?;
+    let arr: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| anyhow!("invalid QUIC SHA-256 fingerprint byte length"))?;
+    Ok(arr)
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +56,7 @@ impl QuicServer {
             cfg.server_name.clone(),
             "localhost".into(),
             "127.0.0.1".into(),
+            "::1".into(),
         ])?;
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -83,7 +107,8 @@ impl QuicServer {
 /// matching AgentsDock's TOFU/self-hosted peer trust model.
 #[derive(Debug)]
 struct PinnedFingerprintVerifier {
-    expected_sha256: Option<String>,
+    expected_sha256: Option<[u8; 32]>,
+    require_pin: bool,
 }
 
 impl ServerCertVerifier for PinnedFingerprintVerifier {
@@ -95,14 +120,25 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        if let Some(ref expected) = self.expected_sha256 {
-            let actual = hex::encode(Sha256::digest(end_entity.as_ref()));
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(rustls::Error::General(format!(
-                    "QUIC cert fingerprint mismatch: expected {} got {}",
-                    expected, actual
-                )));
+        let digest = Sha256::digest(end_entity.as_ref());
+        let mut actual = [0u8; 32];
+        actual.copy_from_slice(&digest);
+        match self.expected_sha256 {
+            Some(ref expected) => {
+                if !ct_eq_32(&actual, expected) {
+                    return Err(rustls::Error::General(format!(
+                        "QUIC cert fingerprint mismatch: expected {} got {}",
+                        hex::encode(expected),
+                        hex::encode(actual)
+                    )));
+                }
             }
+            None if self.require_pin => {
+                return Err(rustls::Error::General(
+                    "QUIC TLS pinning required but no certificate fingerprint configured".into(),
+                ));
+            }
+            None => {}
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -143,16 +179,42 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
 }
 
 pub struct QuicClient {
-    endpoint: Endpoint,
+    client_config: ClientConfig,
+    endpoint_v4: Mutex<Option<Endpoint>>,
+    endpoint_v6: Mutex<Option<Endpoint>>,
 }
 
 impl QuicClient {
+    /// Creates a strictly pinned QUIC client that requires a valid 64-hex SHA-256 cert fingerprint.
+    pub fn new_pinned(expected_cert_sha256: impl AsRef<str>) -> Result<Self> {
+        let parsed = parse_pin_sha256(expected_cert_sha256.as_ref())?;
+        Self::build(Some(parsed), true)
+    }
+
+    /// Explicitly opt-in to unpinned TOFU mode (dev/first-connect discovery only).
+    pub fn new_unpinned_tofu() -> Result<Self> {
+        Self::build(None, false)
+    }
+
+    /// Creates a QUIC client. When `expected_cert_sha256` is `Some(fp)`, enforces strict 64-hex
+    /// SHA-256 leaf-certificate pinning (rejecting empty or malformed fingerprints).
     pub fn new(expected_cert_sha256: Option<String>) -> Result<Self> {
+        match expected_cert_sha256 {
+            Some(fp) => {
+                let parsed = parse_pin_sha256(&fp)?;
+                Self::build(Some(parsed), true)
+            }
+            None => Self::build(None, false),
+        }
+    }
+
+    fn build(expected_sha256: Option<[u8; 32]>, require_pin: bool) -> Result<Self> {
         ensure_crypto_provider();
         let mut client_crypto = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedFingerprintVerifier {
-                expected_sha256: expected_cert_sha256,
+                expected_sha256,
+                require_pin,
             }))
             .with_no_client_auth();
         client_crypto.alpn_protocols = vec![b"agentsdock-adk2".to_vec()];
@@ -166,13 +228,32 @@ impl QuicClient {
         transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
         client_config.transport_config(Arc::new(transport));
 
-        let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
-        endpoint.set_default_client_config(client_config);
-        Ok(Self { endpoint })
+        Ok(Self {
+            client_config,
+            endpoint_v4: Mutex::new(None),
+            endpoint_v6: Mutex::new(None),
+        })
+    }
+
+    fn endpoint_for(&self, addr: SocketAddr) -> Result<Endpoint> {
+        let (slot, bind_str) = if addr.is_ipv6() {
+            (&self.endpoint_v6, "[::]:0")
+        } else {
+            (&self.endpoint_v4, "0.0.0.0:0")
+        };
+        let mut guard = slot.lock();
+        if let Some(ref ep) = *guard {
+            return Ok(ep.clone());
+        }
+        let mut ep = Endpoint::client(bind_str.parse()?)?;
+        ep.set_default_client_config(self.client_config.clone());
+        *guard = Some(ep.clone());
+        Ok(ep)
     }
 
     pub async fn connect(&self, addr: SocketAddr, server_name: &str) -> Result<Connection> {
-        let connecting = self.endpoint.connect(addr, server_name)?;
+        let endpoint = self.endpoint_for(addr)?;
+        let connecting = endpoint.connect(addr, server_name)?;
         let conn = tokio::time::timeout(Duration::from_millis(1500), connecting)
             .await
             .map_err(|_| anyhow!("QUIC connect timed out after 1500ms to {}", addr))??;
@@ -180,7 +261,12 @@ impl QuicClient {
     }
 
     pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"client_close");
+        if let Some(ep) = self.endpoint_v4.lock().take() {
+            ep.close(0u32.into(), b"client_close");
+        }
+        if let Some(ep) = self.endpoint_v6.lock().take() {
+            ep.close(0u32.into(), b"client_close");
+        }
     }
 }
 
@@ -239,27 +325,52 @@ pub struct AdkQuicStreamReader {
     recv: RecvStream,
     decoder: StreamZstdDecoder,
     buf: BytesMut,
+    max_frame_bytes: usize,
 }
 
 impl AdkQuicStreamReader {
     pub fn new(recv: RecvStream) -> Result<Self> {
+        Self::with_max_frame_bytes(recv, DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES)
+    }
+
+    pub fn with_max_frame_bytes(recv: RecvStream, max_frame_bytes: usize) -> Result<Self> {
+        let cap = max_frame_bytes.min(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
         Ok(Self {
             recv,
-            decoder: StreamZstdDecoder::new()?,
-            buf: BytesMut::with_capacity(64 * 1024),
+            decoder: StreamZstdDecoder::with_max_frame_bytes(cap)?,
+            buf: BytesMut::with_capacity(cap.min(64 * 1024)),
+            max_frame_bytes: cap,
         })
+    }
+
+    pub fn set_max_frame_bytes(&mut self, max_frame_bytes: usize) {
+        let cap = max_frame_bytes.min(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
+        self.max_frame_bytes = cap;
+        self.decoder.set_max_frame_bytes(cap);
     }
 
     pub async fn read_frame(&mut self) -> Result<Option<(AdkFrame, Vec<u8>)>> {
         let mut chunk = [0u8; 16 * 1024];
+        let wire_cap = self.max_frame_bytes.min(MAX_FRAME_PAYLOAD);
         loop {
-            if let Some(frame) = AdkFrame::decode_from_buf(&mut self.buf)? {
+            if let Some(frame) = AdkFrame::decode_from_buf_with_limit(&mut self.buf, wire_cap)? {
                 let raw = if frame.header.flags.has(FrameFlags::ZSTD_STREAM) {
-                    self.decoder.decompress_frame(&frame.payload)?
+                    self.decoder
+                        .decompress_frame_with_limit(&frame.payload, self.max_frame_bytes)?
                 } else {
+                    if frame.payload.len() > self.max_frame_bytes {
+                        bail!(
+                            "ADK2 uncompressed frame exceeds {} byte limit: {}",
+                            self.max_frame_bytes,
+                            frame.payload.len()
+                        );
+                    }
                     frame.payload.to_vec()
                 };
                 return Ok(Some((frame, raw)));
+            }
+            if self.buf.len() > FRAME_HEADER_LEN + wire_cap {
+                bail!("ADK2 stream buffer exceeded frame limit");
             }
             match self.recv.read(&mut chunk).await? {
                 Some(n) if n > 0 => self.buf.extend_from_slice(&chunk[..n]),
@@ -310,7 +421,11 @@ mod tests {
             }
         });
 
-        let client = QuicClient::new(Some(fp)).unwrap();
+        // Malformed/empty pin must be rejected immediately
+        assert!(QuicClient::new_pinned("").is_err());
+        assert!(QuicClient::new(Some("not-hex".into())).is_err());
+
+        let client = QuicClient::new_pinned(&fp).unwrap();
         let conn = client.connect(addr, "agentsdock.local").await.unwrap();
         let (send, recv) = conn.open_bi().await.unwrap();
         let mut writer = AdkQuicStreamWriter::new(send, Priority::P0Control, 1, true).unwrap();
@@ -334,9 +449,39 @@ mod tests {
         conn.close(0u32.into(), b"done");
 
         // Wrong fingerprint must be rejected!
-        let bad_client = QuicClient::new(Some("00".repeat(32))).unwrap();
+        let bad_client = QuicClient::new_pinned("00".repeat(32)).unwrap();
         assert!(bad_client.connect(addr, "agentsdock.local").await.is_err());
         server.close();
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn quic_connects_over_ipv6_loopback() {
+        let Ok(server) = QuicServer::bind(QuicServerConfig {
+            bind_addr: "[::1]:0".parse().unwrap(),
+            server_name: "agentsdock.local".into(),
+        }) else {
+            // Skip cleanly only on hosts without IPv6 loopback enabled.
+            return;
+        };
+        let server = Arc::new(server);
+        let addr = server.local_addr().unwrap();
+        let fp = server.cert_fingerprint_sha256().to_string();
+
+        let srv_bg = server.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Some(inc) = srv_bg.accept().await {
+                if let Ok(conn) = inc.await {
+                    let _ = conn.closed().await;
+                }
+            }
+        });
+
+        let client = QuicClient::new_pinned(fp).unwrap();
+        let conn = client.connect(addr, "agentsdock.local").await.unwrap();
+        conn.close(0u32.into(), b"ok");
+        client.close();
+        server.close();
+        let _ = srv_task.await;
     }
 }

@@ -1,6 +1,12 @@
 use anyhow::Result;
 use zstd::stream::raw::{Decoder, Encoder, InBuffer, Operation, OutBuffer};
 
+/// Hard ceiling for any single decompressed ADK2 streaming Zstd frame.
+pub const DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Tight pre-authentication ceiling so unauthenticated peers cannot trigger large allocations.
+pub const PRE_AUTH_MAX_DECOMPRESSED_FRAME_BYTES: usize = 64 * 1024;
+const INITIAL_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+
 /// Pre-shared AgentsDock protocol dictionary seeded with high-frequency JSON/Protobuf/ANSI tokens.
 /// Gives immediate compression gains even on the very first 60-byte delta frame.
 pub const AGENTSDOCK_PROTOCOL_DICT: &[u8] = concat!(
@@ -36,7 +42,7 @@ impl StreamZstdEncoder {
     pub fn compress_frame(&mut self, input: &[u8]) -> Result<Vec<u8>> {
         self.raw_bytes += input.len() as u64;
         let mut out = Vec::with_capacity(input.len() / 2 + 68);
-        // 4-byte uncompressed length header enables exact preallocation and exact drain
+        // 4-byte uncompressed length header enables exact length verification and exact drain
         // termination on multi-chunk frames without guessing zstd internal buffer state.
         out.extend_from_slice(&(input.len() as u32).to_be_bytes());
         let mut in_buf = InBuffer::around(input);
@@ -69,39 +75,100 @@ impl StreamZstdEncoder {
 /// Paired stateful streaming Zstd decoder. Must receive frames in exact stream order.
 pub struct StreamZstdDecoder {
     decoder: Decoder<'static>,
+    max_frame_bytes: usize,
 }
 
 impl StreamZstdDecoder {
     pub fn new() -> Result<Self> {
+        Self::with_max_frame_bytes(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES)
+    }
+
+    pub fn with_max_frame_bytes(max_frame_bytes: usize) -> Result<Self> {
         let decoder = Decoder::with_dictionary(AGENTSDOCK_PROTOCOL_DICT)?;
-        Ok(Self { decoder })
+        Ok(Self {
+            decoder,
+            max_frame_bytes: max_frame_bytes.min(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES),
+        })
+    }
+
+    pub fn set_max_frame_bytes(&mut self, max_frame_bytes: usize) {
+        self.max_frame_bytes = max_frame_bytes.min(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
+    }
+
+    pub fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
     }
 
     pub fn decompress_frame(&mut self, compressed: &[u8]) -> Result<Vec<u8>> {
+        self.decompress_frame_with_limit(compressed, self.max_frame_bytes)
+    }
+
+    pub fn decompress_frame_with_limit(
+        &mut self,
+        compressed: &[u8],
+        max_frame_bytes: usize,
+    ) -> Result<Vec<u8>> {
         if compressed.len() < 4 {
             anyhow::bail!("truncated zstd stream frame header");
         }
-        let expected_len =
-            u32::from_be_bytes([compressed[0], compressed[1], compressed[2], compressed[3]]) as usize;
-        if expected_len > 64 * 1024 * 1024 {
-            anyhow::bail!("zstd decompressed frame exceeds 64 MiB limit: {}", expected_len);
+        let expected_len = u32::from_be_bytes([
+            compressed[0],
+            compressed[1],
+            compressed[2],
+            compressed[3],
+        ]) as usize;
+        let limit = max_frame_bytes.min(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
+        if expected_len > limit {
+            anyhow::bail!(
+                "zstd decompressed frame exceeds {} byte limit: {}",
+                limit,
+                expected_len
+            );
         }
-        let mut out = Vec::with_capacity(expected_len);
-        let mut in_buf = InBuffer::around(&compressed[4..]);
-        let mut scratch = vec![0u8; 64 * 1024];
 
-        while out.len() < expected_len {
+        // Bound initial allocation so an untrusted header cannot force multi-MiB upfront allocation.
+        let mut out = Vec::with_capacity(expected_len.min(INITIAL_OUTPUT_CAP_BYTES));
+        let mut in_buf = InBuffer::around(&compressed[4..]);
+        let mut scratch = vec![0u8; INITIAL_OUTPUT_CAP_BYTES];
+
+        // Always run at least once so `expected_len == 0` still drains the empty Zstd frame header/block
+        // and keeps the stateful decoder synchronized for subsequent frames on the same stream.
+        loop {
+            let prev_in = in_buf.pos;
             let mut out_buf = OutBuffer::around(&mut scratch);
             self.decoder.run(&mut in_buf, &mut out_buf)?;
             let produced = out_buf.pos();
-            out.extend_from_slice(out_buf.as_slice());
-            if produced == 0 && in_buf.pos >= in_buf.src.len() {
-                anyhow::bail!(
-                    "zstd frame underflow: expected {} bytes, got {}",
-                    expected_len,
-                    out.len()
-                );
+            if produced > 0 {
+                let new_len = out.len().saturating_add(produced);
+                if new_len > expected_len {
+                    anyhow::bail!(
+                        "zstd frame overshoot: expected {} bytes, decoded at least {}",
+                        expected_len,
+                        new_len
+                    );
+                }
+                out.extend_from_slice(out_buf.as_slice());
             }
+            if in_buf.pos >= in_buf.src.len() && produced < scratch.len() {
+                break;
+            }
+            if in_buf.pos == prev_in && produced == 0 {
+                break;
+            }
+        }
+
+        if in_buf.pos < in_buf.src.len() {
+            anyhow::bail!(
+                "zstd frame has {} unread trailing bytes",
+                in_buf.src.len() - in_buf.pos
+            );
+        }
+        if out.len() != expected_len {
+            anyhow::bail!(
+                "zstd frame length mismatch: expected {} bytes, got {}",
+                expected_len,
+                out.len()
+            );
         }
         Ok(out)
     }
@@ -167,5 +234,71 @@ mod tests {
         let lz = enc.compress_frame(&large).unwrap();
         let restored_large = dec.decompress_frame(&lz).unwrap();
         assert_eq!(restored_large, large);
+    }
+
+    #[test]
+    fn zero_len_frame_drains_and_preserves_stream_sync() {
+        let mut enc = StreamZstdEncoder::new(3).unwrap();
+        let mut dec = StreamZstdDecoder::new().unwrap();
+
+        // Empty frame from encoder before and between real frames stays synchronized
+        let z0 = enc.compress_frame(b"").unwrap();
+        assert_eq!(dec.decompress_frame(&z0).unwrap(), b"");
+
+        let z1 = enc.compress_frame(b"first non-empty payload").unwrap();
+        assert_eq!(dec.decompress_frame(&z1).unwrap(), b"first non-empty payload");
+
+        let z2 = enc.compress_frame(b"").unwrap();
+        assert_eq!(dec.decompress_frame(&z2).unwrap(), b"");
+
+        let z3 = enc.compress_frame(b"second non-empty payload after empty").unwrap();
+        assert_eq!(
+            dec.decompress_frame(&z3).unwrap(),
+            b"second non-empty payload after empty"
+        );
+
+        // Explicit 0-byte standalone Zstd frame bytes MUST be drained by decoder
+        let empty_zstd_bytes = zstd::bulk::compress(b"", 3).unwrap();
+        assert!(!empty_zstd_bytes.is_empty());
+        let mut framed_empty = 0u32.to_be_bytes().to_vec();
+        framed_empty.extend_from_slice(&empty_zstd_bytes);
+        let mut dec_fresh = StreamZstdDecoder::new().unwrap();
+        assert_eq!(dec_fresh.decompress_frame(&framed_empty).unwrap(), b"");
+
+        // Corrupt bytes behind expected_len == 0 MUST be rejected (not silently skipped)
+        let corrupt_zero = vec![0, 0, 0, 0, 0xff, 0xfe, 0xfd, 0xfc];
+        let mut dec_corrupt = StreamZstdDecoder::new().unwrap();
+        assert!(dec_corrupt.decompress_frame(&corrupt_zero).is_err());
+    }
+
+    #[test]
+    fn rejects_overshoot_underflow_trailing_and_dos_limits() {
+        let mut enc = StreamZstdEncoder::new(3).unwrap();
+        let valid = enc.compress_frame(b"hello world payload 1234567890").unwrap();
+
+        // 1. Pre-auth / configurable limit enforcement
+        let mut dec_small = StreamZstdDecoder::with_max_frame_bytes(16).unwrap();
+        let err = dec_small.decompress_frame(&valid).unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+
+        // 2. Overshoot: header claims 5 bytes, compressed stream produces 30 bytes
+        let mut overshoot = valid.clone();
+        overshoot[0..4].copy_from_slice(&5u32.to_be_bytes());
+        let mut dec_over = StreamZstdDecoder::new().unwrap();
+        let err = dec_over.decompress_frame(&overshoot).unwrap_err();
+        assert!(err.to_string().contains("overshoot"));
+
+        // 3. Underflow / fake huge expected_len DoS (does NOT allocate 64 MiB upfront)
+        let mut fake_huge = valid.clone();
+        fake_huge[0..4].copy_from_slice(&(60u32 * 1024 * 1024).to_be_bytes());
+        let mut dec_under = StreamZstdDecoder::new().unwrap();
+        let err = dec_under.decompress_frame(&fake_huge).unwrap_err();
+        assert!(err.to_string().contains("length mismatch"));
+
+        // 4. Trailing corrupt bytes rejected
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+        let mut dec_trail = StreamZstdDecoder::new().unwrap();
+        assert!(dec_trail.decompress_frame(&trailing).is_err());
     }
 }
