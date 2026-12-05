@@ -12,10 +12,9 @@
 //   stopped rows inline with `main`'s `Resumed · <status>` badges once resumed,
 //   and only when the run's subagent set is known to be complete (never showing
 //   a partial count from a 64-item truncated snapshot or a sampled compact page).
-import { isSubagentActive, subagentsFromEvents, type SubagentActivity } from './subagents'
+import { isSubagentActive, subagentsFromEvents, type SubagentActivity, type SubagentBackend } from './subagents'
 import type { Event } from '../types'
 
-type SubagentBackend = 'claude' | 'codex' | 'cursor'
 type CacheBackendKey = SubagentBackend | 'none'
 
 export const EMPTY_SUBAGENTS: SubagentActivity[] = []
@@ -57,7 +56,7 @@ const sessionCache = new WeakMap<
 >()
 
 function subagentOwnerBackend(backend?: string | null): SubagentBackend | undefined {
-  return backend === 'claude' || backend === 'codex' || backend === 'cursor' ? backend : undefined
+  return backend === 'claude' || backend === 'codex' || backend === 'cursor' || backend === 'gemini' ? backend : undefined
 }
 
 function bySpawnOrder(left: SubagentActivity, right: SubagentActivity): number {

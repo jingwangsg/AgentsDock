@@ -34,12 +34,19 @@ if [[ -f "$PID_FILE" ]]; then
   rm -f "$PID_FILE"
 fi
 
+LEGACY_SOURCE="${AGENTSDOCK_LEGACY_STATE_DIR:-$HOME/.agentsdock}"
+IMPORT_ARGS=()
+if [[ -f "$LEGACY_SOURCE/sessions.json" ]]; then
+  IMPORT_ARGS=(--import-legacy-dir "$LEGACY_SOURCE")
+fi
+
 nohup "$BIN" \
   --http "[::]:${HTTP_PORT}" \
   --quic "0.0.0.0:${QUIC_PORT}" \
   --state-dir "$STATE_DIR" \
   --token "$TOKEN" \
   --name "AgentsDock Rust Hub v2 (7851)" \
+  "${IMPORT_ARGS[@]}" \
   > "$LOG_FILE" 2>&1 < /dev/null &
 
 NEW_PID=$!

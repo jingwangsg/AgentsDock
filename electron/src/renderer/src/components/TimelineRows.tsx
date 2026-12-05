@@ -121,15 +121,23 @@ function Message({ item, sessionId, profileScope, pinned, rewindIdle, checkpoint
           {canRestoreCheckpoint && <button type="button" title={t('timeline.rewind.restoreCheckpoint')} onClick={() => window.dispatchEvent(new CustomEvent('agentsdock:confirm-restore-checkpoint', { detail: { sessionId, runId: item.runId, files } }))}><RotateCcw size={12} /></button>}
         </header>
         <div className="message-parts" onCopy={role === 'user' ? copySelectionWithChatTokens : undefined}>
-          {events.map(part => <MarkdownContent
-            key={part.id}
-            text={messageText(part)}
-            files={files}
-            sessionId={sessionId}
-            inlineChatReferences={role === 'user' ? inlineTimelineChatReferences(part) : []}
-            inlineTeamReferences={role === 'user' ? part.team_references ?? [] : []}
-            onChatReferenceClick={selectTimelineChatReference}
-          />)}
+          {role === 'assistant' && events.length > 1
+            ? <MarkdownContent
+              key={primary.id}
+              text={text}
+              files={files}
+              sessionId={sessionId}
+              onChatReferenceClick={selectTimelineChatReference}
+            />
+            : events.map(part => <MarkdownContent
+              key={part.id}
+              text={messageText(part)}
+              files={files}
+              sessionId={sessionId}
+              inlineChatReferences={role === 'user' ? inlineTimelineChatReferences(part) : []}
+              inlineTeamReferences={role === 'user' ? part.team_references ?? [] : []}
+              onChatReferenceClick={selectTimelineChatReference}
+            />)}
         </div>
         {chatReferences.length > 0 && <div className="sent-chat-references" aria-label={t('timeline.ui.referencedChats')}>
           {chatReferences.map((reference, index) => {
@@ -537,12 +545,17 @@ function TraceDisclosure({
     () => events.find(event => event.run_id?.trim())?.run_id?.trim() || null,
     [events]
   )
-  const runSubagents = useAppStore(state => {
-    const sessionEvents = subagentEvents ?? state.snapshots[sessionId]?.events
-    return runActivityMode && runId && sessionEvents && (backend === 'claude' || backend === 'codex' || backend === 'cursor')
-      ? subagentsForRun(sessionEvents, backend, runId, { afterSeq: runActivity?.afterSeq, throughSeq: runActivity?.throughSeq })
+  const snapshotSubagentEvents = useAppStore(state => subagentEvents ?? state.snapshots[sessionId]?.events)
+  const runSubagents = useMemo(() => {
+    if (!runActivityMode || !runId || (backend !== 'claude' && backend !== 'codex' && backend !== 'cursor' && backend !== 'gemini')) {
+      return EMPTY_SUBAGENTS
+    }
+    const baseEvents = snapshotSubagentEvents ?? events
+    const source = loadedEvents ? mergeTraceEvents(baseEvents, loadedEvents) : baseEvents
+    return source.length
+      ? subagentsForRun(source, backend, runId, { afterSeq: runActivity?.afterSeq, throughSeq: runActivity?.throughSeq })
       : EMPTY_SUBAGENTS
-  })
+  }, [backend, events, loadedEvents, runActivity?.afterSeq, runActivity?.throughSeq, runActivityMode, runId, snapshotSubagentEvents])
   const diffScope = JSON.stringify([sessionId, runId, resetKey, runActivity?.key])
   useEffect(() => setReasoningHistoryOpen(false), [diffScope])
   const [expandedDiffScope, setExpandedDiffScope] = useState<string | null>(() => open ? diffScope : null)
@@ -2904,7 +2917,9 @@ async function toggleSystemPin(event: Event, sessionId: string, profileScope: Wo
 function toolHeadline(event?: Event): string {
   if (!event) return ''
   const input = event.tool?.input
-  const command = input && typeof input === 'object' && !Array.isArray(input)
-    ? String(input.command ?? input.cmd ?? '') : ''
-  return command || event.tool?.name || ''
+  const fields = input && typeof input === 'object' && !Array.isArray(input)
+    ? input as Record<string, unknown> : null
+  const command = fields
+    ? String(fields.command ?? fields.cmd ?? fields.CommandLine ?? fields.toolSummary ?? '') : ''
+  return command || event.tool?.title || event.tool?.name || ''
 }

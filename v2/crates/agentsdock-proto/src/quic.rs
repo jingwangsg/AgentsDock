@@ -109,20 +109,30 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -162,7 +172,10 @@ impl QuicClient {
     }
 
     pub async fn connect(&self, addr: SocketAddr, server_name: &str) -> Result<Connection> {
-        let conn = self.endpoint.connect(addr, server_name)?.await?;
+        let connecting = self.endpoint.connect(addr, server_name)?;
+        let conn = tokio::time::timeout(Duration::from_millis(1500), connecting)
+            .await
+            .map_err(|_| anyhow!("QUIC connect timed out after 1500ms to {}", addr))??;
         Ok(conn)
     }
 
@@ -309,6 +322,7 @@ mod tests {
                 action: "ping".into(),
                 session_id: "sess_1".into(),
                 body_json: br#"{"msg":"hello over quic with stateful zstd compression payload padding"}"#.to_vec(),
+                auth_token: "test-tok".into(),
             })),
         };
         let encoded = env.to_bytes();

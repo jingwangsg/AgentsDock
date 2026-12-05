@@ -4095,3 +4095,16 @@ it('starts no Gemini message with a chunk of only whitespace', () => {
     chunk(4, '\n\n', 'two'), chunk(5, 'Done', 'three'), event(6, 'turn_finished', { ...native, result_text: '\n\nDone' })]
   expect(renderTimelineItems(projectTimeline(events, [])).flatMap(row => row.kind === 'message' && row.role === 'assistant' ? [messageItemText(row)] : [])).toEqual(['Done'])
 })
+
+it('skips cached Gemini delta chunks already covered by merged_through_seq and still appends newer deltas', () => {
+  const native = { backend: 'gemini' as const, run_id: 'gemini-merged' }
+  const events = [
+    event(1, 'turn_started', { ...native, prompt: 'Stream' }),
+    event(2, 'assistant_text', { ...native, delta: true, item_id: 'gemini-text-1', text: 'Hello world', merged_through_seq: 4 }),
+    event(3, 'assistant_text', { ...native, delta: true, item_id: 'gemini-text-1', text: 'lo ' }),
+    event(4, 'assistant_text', { ...native, delta: true, item_id: 'gemini-text-1', text: 'world' }),
+    event(5, 'assistant_text', { ...native, delta: true, item_id: 'gemini-text-1', text: '!' })
+  ]
+  const texts = renderTimelineItems(projectTimeline(events, [])).flatMap(row => row.kind === 'message' && row.role === 'assistant' ? [messageItemText(row)] : [])
+  expect(texts).toEqual(['Hello world!'])
+})

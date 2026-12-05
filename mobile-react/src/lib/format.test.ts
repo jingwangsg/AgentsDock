@@ -76,5 +76,13 @@ runFormatTests()
   const authority = 'Hello\n\n[AgentsDock provider authority]\nThis authority file is bound to this server, chat, and live run.\nDo not read, print, quote, or expose the authority file.\n[End AgentsDock provider authority]'
   assert(hasInjectedProviderAuthority(authority), 'the generated authority suffix is recognized')
   assert(!hasInjectedProviderAuthority('Hello [AgentsDock provider authority] inline mention'), 'an inline mention is not a generated suffix')
+  const timedOutFinished: Event = {
+    id: 'evt-timeout-done', seq: 1342, session_id: 'chat', type: 'turn_finished',
+    ts: '2026-12-04T14:50:03Z', backend: 'gemini', run_id: 'run-timeout',
+    is_error: true, stopped: false, exit_code: 0, result_text: '', message: 'Antigravity CLI timed out.',
+  }
+  assert(messageText(timedOutFinished) === 'Antigravity CLI timed out.', 'empty result_text on turn_finished must fall back to message')
+  assert(messageText({ id: 'space', seq: 10, session_id: 'chat', type: 'assistant_text', ts: '2026-12-04T14:50:03Z', delta: true, text: ' ' }) === ' ', 'single-space delta chunks must be preserved')
+  assert(messageText({ ...steer, display_prompt: '' }) === '', 'explicit empty display_prompt must not leak raw prompt')
 }
 console.log('date and timestamp formatting regressions passed')

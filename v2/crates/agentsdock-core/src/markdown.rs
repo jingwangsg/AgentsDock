@@ -389,16 +389,58 @@ fn parse_cmark_segment(markdown: &str, out: &mut Vec<RenderBlock>) {
 
 fn tokenize_mentions_and_math(input: &str, out: &mut Vec<RenderInline>) {
     let mut rest = input;
+    let mut prev_char: Option<char> = None;
     while !rest.is_empty() {
-        if let Some(pos) = rest.find('@') {
-            if pos > 0 {
-                out.push(RenderInline::Text {
-                    text: rest[..pos].to_string(),
-                });
+        let next_at = rest.find('@');
+        let next_dollar = rest.find('$');
+        let pick = match (next_at, next_dollar) {
+            (Some(a), Some(d)) if d < a => Some((d, '$')),
+            (Some(a), _) => Some((a, '@')),
+            (None, Some(d)) => Some((d, '$')),
+            (None, None) => None,
+        };
+        let Some((pos, sym)) = pick else {
+            out.push(RenderInline::Text {
+                text: rest.to_string(),
+            });
+            break;
+        };
+
+        if pos > 0 {
+            let before = &rest[..pos];
+            prev_char = before.chars().last();
+            out.push(RenderInline::Text {
+                text: before.to_string(),
+            });
+        }
+
+        if sym == '$' {
+            let after = &rest[pos + 1..];
+            if let Some(close) = after.find('$') {
+                let inner = &after[..close];
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    out.push(RenderInline::MathInline {
+                        latex: inner.to_string(),
+                    });
+                    prev_char = Some('$');
+                    rest = &after[close + 1..];
+                    continue;
+                }
             }
-            let after = &rest[pos..];
-            let prefix = if after.starts_with("@@") { "@@" } else { "@" };
-            let name_start = prefix.len();
+            out.push(RenderInline::Text { text: "$".into() });
+            prev_char = Some('$');
+            rest = after;
+            continue;
+        }
+
+        // Only treat @ / @@ as a mention when preceded by start-of-text or non-alphanumeric (avoiding emails like a@b.com).
+        let boundary_ok = prev_char
+            .map(|c| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .unwrap_or(true);
+        let after = &rest[pos..];
+        let prefix = if after.starts_with("@@") { "@@" } else { "@" };
+        let name_start = prefix.len();
+        if boundary_ok {
             let name_end = after[name_start..]
                 .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
                 .map(|i| name_start + i)
@@ -408,19 +450,16 @@ fn tokenize_mentions_and_math(input: &str, out: &mut Vec<RenderInline>) {
                     prefix: prefix.to_string(),
                     target: after[name_start..name_end].to_string(),
                 });
+                prev_char = after[name_start..name_end].chars().last();
                 rest = &after[name_end..];
-            } else {
-                out.push(RenderInline::Text {
-                    text: prefix.to_string(),
-                });
-                rest = &after[name_start..];
+                continue;
             }
-        } else {
-            out.push(RenderInline::Text {
-                text: rest.to_string(),
-            });
-            break;
         }
+        out.push(RenderInline::Text {
+            text: prefix.to_string(),
+        });
+        prev_char = Some('@');
+        rest = &after[name_start..];
     }
 }
 

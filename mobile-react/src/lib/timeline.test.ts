@@ -1967,3 +1967,63 @@ console.log('timeline projection regressions passed')
   assert(jumpWindow !== null && timelineTargetIsRepresented(jumpWindow, { eventId: 'event-3', seq: 3 }),
     'a search hit on an early thought of a running older-server Cursor turn is in the projected window')
 }
+
+{
+  // Antigravity parity with Desktop: merged_through_seq deduplication and single-row folding of consecutive text parts.
+  const native = { backend: 'gemini' as const, run_id: 'gemini-parity' }
+  const deduped = projectTimeline([
+    event(1, 'turn_started', { ...native, prompt: 'Stream' }),
+    event(2, 'assistant_text', { ...native, delta: true, item_id: 'g-1', text: 'Hello world', merged_through_seq: 4 }),
+    event(3, 'assistant_text', { ...native, delta: true, item_id: 'g-1', text: 'lo ' }),
+    event(4, 'assistant_text', { ...native, delta: true, item_id: 'g-1', text: 'world' }),
+    event(5, 'assistant_text', { ...native, delta: true, item_id: 'g-1', text: '!' }),
+  ], [], 'gemini')
+  const dedupTexts = deduped.filter(row => row.kind === 'message' && row.role === 'assistant').map(rowText)
+  assert(JSON.stringify(dedupTexts) === JSON.stringify(['Hello world!']), `expected deduped Gemini delta text, got ${JSON.stringify(dedupTexts)}`)
+
+  const multiPart = projectTimeline([
+    event(1, 'turn_started', { ...native, prompt: 'Write long' }),
+    event(2, 'assistant_text', { ...native, delta: true, item_id: 'g-a', text: 'Part A\n' }),
+    event(3, 'assistant_text', { ...native, delta: true, item_id: 'g-b', text: 'Part B' }),
+    event(4, 'turn_finished', { ...native, result_text: 'Part A\nPart B' }),
+  ], [], 'gemini')
+  const assistantRows = multiPart.filter(row => row.kind === 'message' && row.role === 'assistant')
+  assert(assistantRows.length === 1 && rowText(assistantRows[0]) === 'Part A\nPart B',
+    `consecutive Gemini assistant parts in one segment must fold as one message row, got ${assistantRows.length} rows`)
+
+  // Redundant failed turn_finished after an explicit error for the same run must not append a second "Turn Finished" red card.
+  const timedOutTurn = projectTimeline([
+    event(1, 'turn_started', { backend: 'gemini', run_id: 'run-timeout', prompt: 'Merge to main' }),
+    event(2, 'assistant_text', { backend: 'gemini', run_id: 'run-timeout', delta: true, item_id: 'g-1', text: 'Rebasing...' }),
+    event(3, 'error', { backend: 'gemini', run_id: 'run-timeout', message: 'Antigravity CLI timed out.' }),
+    event(4, 'turn_checkpoint', { run_id: 'run-timeout', checkpoint_commit: 'abc123' }),
+    event(5, 'turn_finished', { backend: 'gemini', run_id: 'run-timeout', exit_code: 0, is_error: true, stopped: false, result_text: '', message: 'Antigravity CLI timed out.' }),
+  ], [], 'gemini')
+  const timeoutErrors = timedOutTurn.filter(row => row.kind === 'system')
+  assert(timeoutErrors.length === 1 && timeoutErrors[0].event.type === 'error',
+    `duplicate turn_finished error must be suppressed after run error, got ${timeoutErrors.map(row => row.event.type).join(',')}`)
+
+  const emptyTerminalAfterError = projectTimeline([
+    event(1, 'turn_started', { backend: 'gemini', run_id: 'run-empty-term', prompt: 'Run' }),
+    event(2, 'error', { backend: 'gemini', run_id: 'run-empty-term', message: 'Backend failed.' }),
+    event(3, 'turn_finished', { backend: 'gemini', run_id: 'run-empty-term', is_error: true, result_text: '' }),
+  ], [], 'gemini')
+  assert(emptyTerminalAfterError.filter(row => row.kind === 'system').map(row => row.event.type).join(',') === 'error',
+    'empty turn_finished error after an explicit error for the same run must be suppressed')
+
+  const distinctTerminalAfterError = projectTimeline([
+    event(1, 'turn_started', { backend: 'gemini', run_id: 'run-distinct-term', prompt: 'Run' }),
+    event(2, 'error', { backend: 'gemini', run_id: 'run-distinct-term', message: 'First error.' }),
+    event(3, 'turn_finished', { backend: 'gemini', run_id: 'run-distinct-term', is_error: true, result_text: '', message: 'Additional detail.' }),
+  ], [], 'gemini')
+  assert(distinctTerminalAfterError.filter(row => row.kind === 'system').map(row => row.event.type).join(',') === 'error,turn_finished',
+    'a turn_finished error carrying new detail must still be shown')
+
+  const standaloneTerminal = projectTimeline([
+    event(1, 'turn_started', { backend: 'gemini', run_id: 'run-standalone', prompt: 'Run' }),
+    event(2, 'turn_finished', { backend: 'gemini', run_id: 'run-standalone', is_error: true, result_text: '', message: 'Standalone failure.' }),
+  ], [], 'gemini')
+  const standaloneRows = standaloneTerminal.filter(row => row.kind === 'system')
+  assert(standaloneRows.length === 1 && standaloneRows[0].event.type === 'turn_finished',
+    'a standalone failed turn_finished without a prior error must still render')
+}

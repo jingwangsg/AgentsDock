@@ -13,8 +13,8 @@ use crate::timeline::{
 use agentsdock_proto::{
     codec::ControlCommand, AgentFile, Backend, BandwidthMode, CanvasSummary, ConnectionState,
     EmergencyAlert, Event, GoalState, GroupChat, Health, Job, NetworkMetrics, PinnedItem,
-    QueuedTurn, SecurePeer, ServerProfile, Session, SideChatThread, Surface, TeamMailMessage,
-    TerminalScreenSnapshot, TransportKind, WorkspaceGitSnapshot,
+    QueuedTurn, RuntimeCatalogSnapshot, SecurePeer, ServerProfile, Session, SideChatThread,
+    Surface, TeamMailMessage, TerminalScreenSnapshot, TransportKind, WorkspaceGitSnapshot,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -64,11 +64,21 @@ pub enum EngineCommand {
         #[serde(default)]
         folder: Option<String>,
         #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        system_prompt: Option<String>,
+        #[serde(default)]
+        backend: Option<Backend>,
+        #[serde(default)]
         pinned: Option<bool>,
         #[serde(default)]
         archived: Option<bool>,
         #[serde(default)]
         manual_unread: Option<bool>,
+        #[serde(default)]
+        handover_and_archive: Option<bool>,
+        #[serde(default)]
+        sort_order: Option<i64>,
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]
@@ -91,6 +101,19 @@ pub enum EngineCommand {
         session_id: String,
         queued_id: String,
         new_index: usize,
+    },
+    DeleteQueuedTurn {
+        session_id: String,
+        queued_id: String,
+    },
+    EditQueuedTurn {
+        session_id: String,
+        queued_id: String,
+        prompt: String,
+    },
+    SteerQueuedTurn {
+        session_id: String,
+        queued_id: String,
     },
     StopSession {
         session_id: String,
@@ -146,6 +169,30 @@ pub enum EngineCommand {
     },
     DeleteJob {
         job_id: String,
+    },
+    ToggleJob {
+        job_id: String,
+        enabled: bool,
+    },
+    CreateFolder {
+        name: String,
+    },
+    RenameFolder {
+        old_name: String,
+        new_name: String,
+    },
+    HandoverSession {
+        source_session_id: String,
+        target_session_id: String,
+        #[serde(default)]
+        archive_source: bool,
+    },
+    UpsertFile {
+        file: AgentFile,
+    },
+    DeleteFile {
+        session_id: String,
+        file_id: String,
     },
     CreateSurface {
         kind: String, // terminal | browser
@@ -205,6 +252,12 @@ pub enum EngineCommand {
     GitSnapshot {
         repo_path: String,
     },
+    GitDiff {
+        repo_path: String,
+        path: String,
+        #[serde(default)]
+        staged: bool,
+    },
     GitStage {
         repo_path: String,
         path: String,
@@ -218,6 +271,24 @@ pub enum EngineCommand {
         message: String,
         expected_fingerprint: String,
     },
+    ListWorkspaceFiles {
+        root_path: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ReadWorkspaceFile {
+        root_path: String,
+        rel_path: String,
+    },
+    WriteWorkspaceFile {
+        root_path: String,
+        rel_path: String,
+        content: String,
+    },
+    ListResumableSessions,
+    SeedVisualShowcase,
     SecurePeerGenerateInvite {
         endpoint: String,
     },
@@ -245,6 +316,13 @@ pub enum EngineCommand {
         cache_key: String,
         markdown: String,
     },
+    SetPref {
+        key: String,
+        value: String,
+    },
+    GetPref {
+        key: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +349,8 @@ pub struct EngineSnapshot {
     pub folder_order: Vec<String>,
     pub timeline: SemanticTimeline,
     pub rendered_markdown_by_seq: HashMap<i64, Vec<CachedMarkdownBlock>>,
+    pub secondary_timeline: SemanticTimeline,
+    pub secondary_rendered_markdown_by_seq: HashMap<i64, Vec<CachedMarkdownBlock>>,
     pub queued_turns: Vec<QueuedTurn>,
     pub pins: Vec<PinnedItem>,
     pub jobs: Vec<Job>,
@@ -286,6 +366,9 @@ pub struct EngineSnapshot {
     pub terminal: Option<TerminalScreenSnapshot>,
     pub metrics: NetworkMetrics,
     pub health: Option<Health>,
+    pub runtime_catalog: RuntimeCatalogSnapshot,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 /// Unified local-first client engine shared identically by macOS (Swift C-ABI) and Android (Kotlin JNI).
@@ -310,6 +393,7 @@ struct EngineInnerState {
     health: Option<Health>,
     folder_order: Vec<String>,
     dedup: NotificationDedupLedger,
+    last_error: Option<String>,
 }
 
 impl AgentsDockEngine {
@@ -370,6 +454,7 @@ impl AgentsDockEngine {
                 health: None,
                 folder_order,
                 dedup: NotificationDedupLedger::default(),
+                last_error: None,
             }),
             notifications: Mutex::new(VecDeque::new()),
             md_caches: Mutex::new(HashMap::new()),
@@ -526,9 +611,14 @@ impl AgentsDockEngine {
                 session_id,
                 title,
                 folder,
+                cwd,
+                system_prompt,
+                backend,
                 pinned,
                 archived,
                 manual_unread,
+                handover_and_archive,
+                sort_order,
                 model,
                 effort,
                 permission_mode,
@@ -538,11 +628,28 @@ impl AgentsDockEngine {
                     .store
                     .get_session(&pid, &session_id)?
                     .ok_or_else(|| anyhow!("session not found: {}", session_id))?;
+                let mut patch_map = serde_json::Map::new();
                 if let Some(t) = title {
-                    sess.title = t;
+                    sess.title = t.clone();
+                    patch_map.insert("title".into(), serde_json::json!(t));
                 }
                 if let Some(f) = folder {
-                    sess.folder = Some(f);
+                    sess.folder = Some(f.clone());
+                    patch_map.insert("folder".into(), serde_json::json!(f));
+                }
+                if let Some(c) = cwd {
+                    sess.cwd = if c.trim().is_empty() { None } else { Some(c.clone()) };
+                    patch_map.insert("cwd".into(), serde_json::json!(c));
+                }
+                if let Some(sp) = system_prompt {
+                    sess.system_prompt = if sp.is_empty() { None } else { Some(sp.clone()) };
+                    patch_map.insert("system_prompt".into(), serde_json::json!(sp));
+                }
+                if let Some(b) = backend {
+                    if !sess.backend_locked {
+                        sess.backend = b;
+                        patch_map.insert("backend".into(), serde_json::json!(b));
+                    }
                 }
                 if let Some(p) = pinned {
                     sess.pinned = p;
@@ -551,6 +658,7 @@ impl AgentsDockEngine {
                     } else {
                         None
                     };
+                    patch_map.insert("pinned".into(), serde_json::json!(p));
                 }
                 if let Some(a) = archived {
                     sess.archived = a;
@@ -559,30 +667,69 @@ impl AgentsDockEngine {
                     } else {
                         None
                     };
+                    patch_map.insert("archived".into(), serde_json::json!(a));
                 }
                 if let Some(u) = manual_unread {
                     sess.manual_unread = u;
+                    patch_map.insert("manual_unread".into(), serde_json::json!(u));
+                }
+                if let Some(h) = handover_and_archive {
+                    sess.handover_and_archive = h;
+                    patch_map.insert("handover_and_archive".into(), serde_json::json!(h));
+                }
+                if let Some(so) = sort_order {
+                    sess.sort_order = so;
+                    patch_map.insert("sort_order".into(), serde_json::json!(so));
                 }
                 if let Some(m) = model {
-                    sess.model = Some(m);
+                    sess.model = Some(m.clone());
+                    patch_map.insert("model".into(), serde_json::json!(m));
                 }
                 if let Some(e) = effort {
-                    sess.effort = Some(e);
+                    sess.effort = Some(e.clone());
+                    patch_map.insert("effort".into(), serde_json::json!(e));
                 }
                 if let Some(pm) = permission_mode {
-                    sess.permission_mode = Some(pm);
+                    sess.permission_mode = Some(pm.clone());
+                    patch_map.insert("permission_mode".into(), serde_json::json!(pm));
                 }
-                sess.updated_at = Some(Utc::now().to_rfc3339());
+                let now = Utc::now().to_rfc3339();
+                sess.updated_at = Some(now.clone());
                 self.store.upsert_session(&pid, &sess)?;
+                if !patch_map.is_empty() {
+                    self.store.enqueue_outbox(&OutboxItem {
+                        client_request_id: format!("req_{}", Uuid::new_v4().simple()),
+                        profile_id: pid,
+                        session_id: session_id.clone(),
+                        action: "patch_session".into(),
+                        payload_json: serde_json::Value::Object(patch_map).to_string(),
+                        created_at: now,
+                        attempts: 0,
+                        last_error: None,
+                    })?;
+                }
                 self.bump();
                 Ok(serde_json::to_value(sess)?)
             }
             EngineCommand::DeleteSession { session_id } => {
                 let pid = self.active_profile_id();
                 self.store.delete_session(&pid, &session_id)?;
+                self.store.enqueue_outbox(&OutboxItem {
+                    client_request_id: format!("req_{}", Uuid::new_v4().simple()),
+                    profile_id: pid,
+                    session_id: session_id.clone(),
+                    action: "delete_session".into(),
+                    payload_json: "{}".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    attempts: 0,
+                    last_error: None,
+                })?;
                 let mut st = self.state.lock();
                 if st.active_session_id.as_deref() == Some(session_id.as_str()) {
                     st.active_session_id = None;
+                }
+                if st.secondary_session_id.as_deref() == Some(session_id.as_str()) {
+                    st.secondary_session_id = None;
                 }
                 drop(st);
                 self.bump();
@@ -685,6 +832,58 @@ impl AgentsDockEngine {
                 self.store.replace_queued_turns(&pid, &session_id, &turns)?;
                 self.bump();
                 Ok(serde_json::to_value(turns)?)
+            }
+            EngineCommand::DeleteQueuedTurn {
+                session_id,
+                queued_id,
+            } => {
+                let pid = self.active_profile_id();
+                let mut turns = self.store.list_queued_turns(&pid, &session_id)?;
+                turns.retain(|t| t.id != queued_id);
+                for (i, t) in turns.iter_mut().enumerate() {
+                    t.position = i as i64;
+                }
+                self.store.replace_queued_turns(&pid, &session_id, &turns)?;
+                self.bump();
+                Ok(serde_json::to_value(turns)?)
+            }
+            EngineCommand::EditQueuedTurn {
+                session_id,
+                queued_id,
+                prompt,
+            } => {
+                let pid = self.active_profile_id();
+                let mut turns = self.store.list_queued_turns(&pid, &session_id)?;
+                if let Some(t) = turns.iter_mut().find(|t| t.id == queued_id) {
+                    t.prompt = prompt;
+                } else {
+                    anyhow::bail!("queued item not found: {}", queued_id);
+                }
+                self.store.replace_queued_turns(&pid, &session_id, &turns)?;
+                self.bump();
+                Ok(serde_json::to_value(turns)?)
+            }
+            EngineCommand::SteerQueuedTurn {
+                session_id,
+                queued_id,
+            } => {
+                let pid = self.active_profile_id();
+                let mut turns = self.store.list_queued_turns(&pid, &session_id)?;
+                let Some(pos) = turns.iter().position(|t| t.id == queued_id) else {
+                    anyhow::bail!("queued item not found: {}", queued_id);
+                };
+                let chosen = turns.remove(pos);
+                for (i, t) in turns.iter_mut().enumerate() {
+                    t.position = i as i64;
+                }
+                self.store.replace_queued_turns(&pid, &session_id, &turns)?;
+                // Promote immediately as an active turn
+                self.dispatch_inner(EngineCommand::SendTurn {
+                    session_id,
+                    prompt: chosen.prompt,
+                    mode: "start".into(),
+                    client_request_id: chosen.client_request_id,
+                })
             }
             EngineCommand::StopSession { session_id } => {
                 let pid = self.active_profile_id();
@@ -915,6 +1114,143 @@ impl AgentsDockEngine {
                 self.bump();
                 Ok(serde_json::json!({ "deleted": job_id }))
             }
+            EngineCommand::ToggleJob { job_id, enabled } => {
+                let pid = self.active_profile_id();
+                let jobs = self.store.list_jobs(&pid)?;
+                let mut job = jobs
+                    .into_iter()
+                    .find(|j| j.id == job_id)
+                    .ok_or_else(|| anyhow!("job not found: {}", job_id))?;
+                job.enabled = enabled;
+                job.updated_at = Some(Utc::now().to_rfc3339());
+                self.store.upsert_job(&pid, &job)?;
+                self.bump();
+                Ok(serde_json::to_value(job)?)
+            }
+            EngineCommand::CreateFolder { name } => {
+                let clean = name.trim().to_string();
+                if clean.is_empty() {
+                    anyhow::bail!("folder name cannot be empty");
+                }
+                let pid = self.active_profile_id();
+                let mut order = self.state.lock().folder_order.clone();
+                if !order.iter().any(|f| f == &clean) {
+                    order.push(clean.clone());
+                    self.store
+                        .set_pref(&pid, "folder_order", &serde_json::to_string(&order)?)?;
+                    self.state.lock().folder_order = order.clone();
+                    self.bump();
+                }
+                Ok(serde_json::json!({ "folder": clean, "folder_order": order }))
+            }
+            EngineCommand::RenameFolder { old_name, new_name } => {
+                let clean_new = new_name.trim().to_string();
+                if clean_new.is_empty() {
+                    anyhow::bail!("new folder name cannot be empty");
+                }
+                let pid = self.active_profile_id();
+                let sessions = self.store.list_sessions(&pid)?;
+                let mut renamed_count = 0usize;
+                for mut s in sessions {
+                    if let Some(ref f) = s.folder {
+                        if f == &old_name {
+                            s.folder = Some(clean_new.clone());
+                            self.store.upsert_session(&pid, &s)?;
+                            renamed_count += 1;
+                        } else if let Some(rest) = f.strip_prefix(&format!("{}/", old_name)) {
+                            s.folder = Some(format!("{}/{}", clean_new, rest));
+                            self.store.upsert_session(&pid, &s)?;
+                            renamed_count += 1;
+                        }
+                    }
+                }
+                let mut order = self.state.lock().folder_order.clone();
+                for entry in &mut order {
+                    if entry == &old_name {
+                        *entry = clean_new.clone();
+                    } else if let Some(rest) = entry.strip_prefix(&format!("{}/", old_name)) {
+                        *entry = format!("{}/{}", clean_new, rest);
+                    }
+                }
+                self.store
+                    .set_pref(&pid, "folder_order", &serde_json::to_string(&order)?)?;
+                self.state.lock().folder_order = order;
+                self.bump();
+                Ok(serde_json::json!({ "renamed_sessions": renamed_count }))
+            }
+            EngineCommand::HandoverSession {
+                source_session_id,
+                target_session_id,
+                archive_source,
+            } => {
+                let pid = self.active_profile_id();
+                let mut src = self
+                    .store
+                    .get_session(&pid, &source_session_id)?
+                    .ok_or_else(|| anyhow!("source session not found"))?;
+                let mut tgt = self
+                    .store
+                    .get_session(&pid, &target_session_id)?
+                    .ok_or_else(|| anyhow!("target session not found"))?;
+                let now = Utc::now().to_rfc3339();
+                let handoff_id = format!("ho_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                src.latest_event_seq += 1;
+                let out_ev = Event {
+                    seq: src.latest_event_seq,
+                    id: format!("evt_{}", Uuid::new_v4().simple()),
+                    session_id: src.id.clone(),
+                    event_type: "cross_chat_outgoing".into(),
+                    ts: now.clone(),
+                    target_session_id: Some(tgt.id.clone()),
+                    target_title: Some(tgt.title.clone()),
+                    handoff_id: Some(handoff_id.clone()),
+                    handoff_status: Some("delivered".into()),
+                    text: Some(format!("Handed over context to @{}", tgt.title)),
+                    ..Default::default()
+                };
+                if archive_source {
+                    src.handover_and_archive = true;
+                }
+                src.updated_at = Some(now.clone());
+                self.store.upsert_events(&pid, &[out_ev])?;
+                self.store.upsert_session(&pid, &src)?;
+
+                tgt.latest_event_seq += 1;
+                let in_ev = Event {
+                    seq: tgt.latest_event_seq,
+                    id: format!("evt_{}", Uuid::new_v4().simple()),
+                    session_id: tgt.id.clone(),
+                    event_type: "cross_chat_incoming".into(),
+                    ts: now.clone(),
+                    source_session_id: Some(src.id.clone()),
+                    source_title: Some(src.title.clone()),
+                    handoff_id: Some(handoff_id.clone()),
+                    handoff_status: Some("received".into()),
+                    text: Some(format!("Received handover from @{}", src.title)),
+                    ..Default::default()
+                };
+                tgt.latest_agent_event_seq = tgt.latest_event_seq;
+                tgt.updated_at = Some(now);
+                self.store.upsert_events(&pid, &[in_ev])?;
+                self.store.upsert_session(&pid, &tgt)?;
+                self.bump();
+                Ok(serde_json::json!({ "handoff_id": handoff_id }))
+            }
+            EngineCommand::UpsertFile { file } => {
+                let pid = self.active_profile_id();
+                self.store.upsert_file(&pid, &file)?;
+                self.bump();
+                Ok(serde_json::to_value(file)?)
+            }
+            EngineCommand::DeleteFile {
+                session_id,
+                file_id,
+            } => {
+                let pid = self.active_profile_id();
+                self.store.delete_file(&pid, &session_id, &file_id)?;
+                self.bump();
+                Ok(serde_json::json!({ "deleted": file_id }))
+            }
             EngineCommand::CreateSurface {
                 kind,
                 folder,
@@ -1039,6 +1375,7 @@ impl AgentsDockEngine {
                             action: "fetch_blob".into(),
                             session_id: String::new(),
                             body_json: serde_json::json!({ "sha256": sha256 }).to_string().into_bytes(),
+                            auth_token: profile.access_token.clone(),
                         },
                     ))?;
                     if reply.ok {
@@ -1108,6 +1445,14 @@ impl AgentsDockEngine {
                 let snap: WorkspaceGitSnapshot = WorkspaceGitEngine::snapshot(Path::new(&repo_path))?;
                 Ok(serde_json::to_value(snap)?)
             }
+            EngineCommand::GitDiff {
+                repo_path,
+                path,
+                staged,
+            } => {
+                let diff = WorkspaceGitEngine::diff(Path::new(&repo_path), &path, staged)?;
+                Ok(serde_json::json!({ "path": path, "staged": staged, "diff": diff }))
+            }
             EngineCommand::GitStage { repo_path, path } => {
                 let snap = WorkspaceGitEngine::stage(Path::new(&repo_path), &path)?;
                 Ok(serde_json::to_value(snap)?)
@@ -1127,6 +1472,65 @@ impl AgentsDockEngine {
                     &expected_fingerprint,
                 )?;
                 Ok(serde_json::json!({ "commit_oid": oid }))
+            }
+            EngineCommand::ListWorkspaceFiles {
+                root_path,
+                query,
+                limit,
+            } => {
+                let files = list_workspace_files_bounded(
+                    Path::new(&root_path),
+                    query.as_deref().unwrap_or(""),
+                    limit.unwrap_or(200),
+                )?;
+                Ok(serde_json::to_value(files)?)
+            }
+            EngineCommand::ReadWorkspaceFile {
+                root_path,
+                rel_path,
+            } => {
+                let target = Path::new(&root_path).join(&rel_path);
+                let canon_root = std::fs::canonicalize(&root_path)?;
+                let canon_target = std::fs::canonicalize(&target)?;
+                if !canon_target.starts_with(&canon_root) {
+                    anyhow::bail!("path escapes workspace root");
+                }
+                let raw = std::fs::read(&canon_target)?;
+                let truncated = raw.len() > 512 * 1024;
+                let slice = if truncated { &raw[..512 * 1024] } else { &raw[..] };
+                let content = String::from_utf8_lossy(slice).to_string();
+                Ok(serde_json::json!({
+                    "rel_path": rel_path,
+                    "bytes": raw.len(),
+                    "truncated": truncated,
+                    "content": content
+                }))
+            }
+            EngineCommand::WriteWorkspaceFile {
+                root_path,
+                rel_path,
+                content,
+            } => {
+                let target = Path::new(&root_path).join(&rel_path);
+                let canon_root = std::fs::canonicalize(&root_path)?;
+                let parent = target
+                    .parent()
+                    .ok_or_else(|| anyhow!("invalid target path"))?;
+                let canon_parent = std::fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canon_root) {
+                    anyhow::bail!("path escapes workspace root");
+                }
+                std::fs::write(&target, content.as_bytes())?;
+                Ok(serde_json::json!({ "saved": true, "bytes": content.len() }))
+            }
+            EngineCommand::ListResumableSessions => {
+                let found = discover_local_resumable_sessions();
+                Ok(serde_json::to_value(found)?)
+            }
+            EngineCommand::SeedVisualShowcase => {
+                self.seed_visual_showcase()?;
+                self.bump();
+                Ok(serde_json::json!({ "seeded": true }))
             }
             EngineCommand::SecurePeerGenerateInvite { endpoint } => {
                 let invite = self.peer_identity.lock().create_signed_invite(&endpoint);
@@ -1204,6 +1608,16 @@ impl AgentsDockEngine {
                 let blocks = cache.update(&markdown);
                 Ok(serde_json::to_value(blocks)?)
             }
+            EngineCommand::SetPref { key, value } => {
+                let pid = self.active_profile_id();
+                self.store.set_pref(&pid, &key, &value)?;
+                Ok(serde_json::json!({ "saved": true, "key": key }))
+            }
+            EngineCommand::GetPref { key } => {
+                let pid = self.active_profile_id();
+                let value = self.store.get_pref(&pid, &key)?;
+                Ok(serde_json::json!({ "key": key, "value": value }))
+            }
         }
     }
 
@@ -1219,13 +1633,18 @@ impl AgentsDockEngine {
 
         self.state.lock().connection_state = ConnectionState::Connecting;
         let active_sid = self.state.lock().active_session_id.clone();
+        let secondary_sid = self.state.lock().secondary_session_id.clone();
 
         let result: Result<serde_json::Value> = self.rt.block_on(async {
-            // 1. Prefer ADK2 QUIC when configured or advertised by /api/health
-            let mut quic_addr: Option<SocketAddr> = profile
-                .quic_addr
-                .as_deref()
-                .and_then(|s| s.parse().ok());
+            // 1. Resolve configured QUIC address (supporting IP:port AND hostname:port like localhost:7852)
+            let mut quic_addr: Option<SocketAddr> = None;
+            if let Some(ref raw_q) = profile.quic_addr {
+                if let Ok(sa) = raw_q.parse::<SocketAddr>() {
+                    quic_addr = Some(sa);
+                } else if let Ok(mut addrs) = tokio::net::lookup_host(raw_q).await {
+                    quic_addr = addrs.next();
+                }
+            }
 
             let health = match self.transport.fetch_health(&profile).await {
                 Ok(h) => {
@@ -1233,7 +1652,12 @@ impl AgentsDockEngine {
                         if let Some(qp) = h.quic_port {
                             if let Ok(parsed) = reqwest::Url::parse(&profile.server_url) {
                                 if let Some(host) = parsed.host_str() {
-                                    quic_addr = format!("{}:{}", host, qp).parse().ok();
+                                    let host_port = format!("{}:{}", host, qp);
+                                    if let Ok(sa) = host_port.parse::<SocketAddr>() {
+                                        quic_addr = Some(sa);
+                                    } else if let Ok(mut addrs) = tokio::net::lookup_host(&host_port).await {
+                                        quic_addr = addrs.next();
+                                    }
                                 }
                             }
                         }
@@ -1259,6 +1683,7 @@ impl AgentsDockEngine {
                                 action: item.action.clone(),
                                 session_id: item.session_id.clone(),
                                 body_json: item.payload_json.as_bytes().to_vec(),
+                                auth_token: profile.access_token.clone(),
                             },
                         )
                         .await;
@@ -1279,15 +1704,19 @@ impl AgentsDockEngine {
                 }
 
                 // Single-roundtrip Global LSN delta sync over QUIC + Stateful Zstd
+                // Always use `max_local_event_seq` (NOT `session.latest_event_seq`) so pre-existing
+                // server chats reliably download their timeline history!
                 let lsn = self.store.get_profile_lsn(&pid)?;
                 let mut cursors = Vec::new();
                 if let Some(ref sid) = active_sid {
-                    let after = self
-                        .store
-                        .get_session(&pid, sid)?
-                        .map(|s| s.latest_event_seq)
-                        .unwrap_or(0);
+                    let after = self.store.max_local_event_seq(&pid, sid).unwrap_or(0);
                     cursors.push((sid.clone(), after));
+                }
+                if let Some(ref sid2) = secondary_sid {
+                    if Some(sid2) != active_sid.as_ref() {
+                        let after = self.store.max_local_event_seq(&pid, sid2).unwrap_or(0);
+                        cursors.push((sid2.clone(), after));
+                    }
                 }
                 let delta = self
                     .transport
@@ -1328,8 +1757,38 @@ impl AgentsDockEngine {
                         parsed_events.push(ev);
                     }
                 }
-                let events_synced = self.store.upsert_events(&pid, &parsed_events)?;
+                let mut events_synced = self.store.upsert_events(&pid, &parsed_events)?;
                 self.store.set_profile_lsn(&pid, delta.server_global_lsn)?;
+
+                // Auto-select first non-archived session on initial sync and fetch its history!
+                let mut chosen_sid = active_sid.clone();
+                if chosen_sid.is_none() {
+                    let all_sessions = self.store.list_sessions(&pid)?;
+                    if let Some(first) = all_sessions.into_iter().find(|s| !s.archived) {
+                        chosen_sid = Some(first.id.clone());
+                        self.state.lock().active_session_id = chosen_sid.clone();
+                        if first.latest_event_seq > 0
+                            && self.store.max_local_event_seq(&pid, &first.id).unwrap_or(0) == 0
+                        {
+                            if let Ok(ev_delta) = self
+                                .transport
+                                .sync_quic_delta(&profile, addr, delta.server_global_lsn, vec![(first.id.clone(), 0)])
+                                .await
+                            {
+                                let mut extra = Vec::new();
+                                for raw_e in &ev_delta.events_json {
+                                    if let Ok(mut ev) = serde_json::from_slice::<Event>(raw_e) {
+                                        if let Some((_sha, blob)) = compact_event_for_bandwidth(&mut ev, threshold) {
+                                            let _ = self.store.put_blob(&blob, Some("text/plain"));
+                                        }
+                                        extra.push(ev);
+                                    }
+                                }
+                                events_synced += self.store.upsert_events(&pid, &extra)?;
+                            }
+                        }
+                    }
+                }
 
                 let parsed_health = delta
                     .health_json
@@ -1340,6 +1799,7 @@ impl AgentsDockEngine {
                     let mut st = self.state.lock();
                     st.connection_state = ConnectionState::Online;
                     st.health = parsed_health;
+                    st.last_error = None;
                 }
                 return Ok(serde_json::json!({
                     "transport": "adk2_quic",
@@ -1350,7 +1810,58 @@ impl AgentsDockEngine {
                 }));
             }
 
-            // 2. Legacy AgentsServer HTTP/1.1 + ETag 304 compatibility path
+            // 2. Legacy AgentsServer HTTP/1.1 + ETag 304 compatibility path (flushing outbox too!)
+            let outbox = self.store.list_outbox(&pid)?;
+            let mut flushed = 0usize;
+            for item in outbox {
+                let body: serde_json::Value =
+                    serde_json::from_str(&item.payload_json).unwrap_or(serde_json::json!({}));
+                let res = match item.action.as_str() {
+                    "create_session" => self.transport.post_json(&profile, "/api/sessions", &body).await,
+                    "send_turn" => {
+                        self.transport
+                            .post_json(&profile, &format!("/api/sessions/{}/turns", item.session_id), &body)
+                            .await
+                    }
+                    "patch_session" => {
+                        self.transport
+                            .request_json_method(
+                                &profile,
+                                reqwest::Method::PATCH,
+                                &format!("/api/sessions/{}", item.session_id),
+                                Some(&body),
+                            )
+                            .await
+                    }
+                    "delete_session" => {
+                        self.transport
+                            .request_json_method(
+                                &profile,
+                                reqwest::Method::DELETE,
+                                &format!("/api/sessions/{}", item.session_id),
+                                None,
+                            )
+                            .await
+                    }
+                    "stop_session" => {
+                        self.transport
+                            .post_json(&profile, &format!("/api/sessions/{}/stop", item.session_id), &body)
+                            .await
+                    }
+                    _ => Ok(serde_json::json!({ "ok": true })),
+                };
+                match res {
+                    Ok(_) => {
+                        self.store.ack_outbox(&item.client_request_id)?;
+                        flushed += 1;
+                    }
+                    Err(err) => {
+                        self.store
+                            .record_outbox_failure(&item.client_request_id, &err.to_string())?;
+                    }
+                }
+            }
+
             let sessions = self.transport.fetch_sessions_legacy(&profile).await?;
             if !fence.matches(&self.state.lock().scope) {
                 return Ok(serde_json::json!({ "dropped_stale_scope": true }));
@@ -1358,13 +1869,16 @@ impl AgentsDockEngine {
             for sess in &sessions {
                 self.store.upsert_session(&pid, sess)?;
             }
+            let target_sid = if let Some(sid) = active_sid {
+                Some(sid)
+            } else {
+                let first = sessions.iter().find(|s| !s.archived).map(|s| s.id.clone());
+                self.state.lock().active_session_id = first.clone();
+                first
+            };
             let mut events_synced = 0usize;
-            if let Some(ref sid) = active_sid {
-                let after = self
-                    .store
-                    .get_session(&pid, sid)?
-                    .map(|s| s.latest_event_seq)
-                    .unwrap_or(0);
+            if let Some(ref sid) = target_sid {
+                let after = self.store.max_local_event_seq(&pid, sid).unwrap_or(0);
                 let evs = self
                     .transport
                     .fetch_session_events_legacy(&profile, sid, after, 200)
@@ -1375,12 +1889,14 @@ impl AgentsDockEngine {
                 let mut st = self.state.lock();
                 st.connection_state = ConnectionState::Online;
                 st.health = health;
+                st.last_error = None;
                 self.transport.metrics.lock().transport = TransportKind::LegacyHttpWs;
             }
             Ok(serde_json::json!({
                 "transport": "legacy_http_ws",
                 "sessions_synced": sessions.len(),
-                "events_synced": events_synced
+                "events_synced": events_synced,
+                "outbox_flushed": flushed
             }))
         });
 
@@ -1390,7 +1906,11 @@ impl AgentsDockEngine {
                 Ok(val)
             }
             Err(err) => {
-                self.state.lock().connection_state = ConnectionState::Offline;
+                {
+                    let mut st = self.state.lock();
+                    st.connection_state = ConnectionState::Offline;
+                    st.last_error = Some(err.to_string());
+                }
                 self.bump();
                 Err(err)
             }
@@ -1398,7 +1918,7 @@ impl AgentsDockEngine {
     }
 
     pub fn snapshot(&self) -> Result<EngineSnapshot> {
-        let (theme, pid, active_sid, secondary_sid, conn_state, health, folder_order) = {
+        let (theme, pid, active_sid, secondary_sid, conn_state, health, folder_order, last_error) = {
             let st = self.state.lock();
             (
                 st.theme.clone(),
@@ -1408,6 +1928,7 @@ impl AgentsDockEngine {
                 st.connection_state,
                 st.health.clone(),
                 st.folder_order.clone(),
+                st.last_error.clone(),
             )
         };
 
@@ -1417,6 +1938,8 @@ impl AgentsDockEngine {
 
         let mut timeline = SemanticTimeline::default();
         let mut rendered_markdown_by_seq = HashMap::new();
+        let mut secondary_timeline = SemanticTimeline::default();
+        let mut secondary_rendered_markdown_by_seq = HashMap::new();
         let mut queued_turns = Vec::new();
         let mut pins = Vec::new();
         let mut files = Vec::new();
@@ -1459,6 +1982,23 @@ impl AgentsDockEngine {
             }
         }
 
+        if let Some(ref sid2) = secondary_sid {
+            let backend2 = sessions
+                .iter()
+                .find(|s| &s.id == sid2)
+                .map(|s| s.backend)
+                .unwrap_or(Backend::Claude);
+            let events2 = self.store.load_events_page(&pid, sid2, None, 200)?;
+            secondary_timeline = project_semantic_timeline(&events2, backend2);
+            let mut caches = self.md_caches.lock();
+            for row in &secondary_timeline.rows {
+                if let crate::timeline::TimelineRow::AssistantMessage { seq, text, .. } = row {
+                    let cache = caches.entry(format!("{}:{}", sid2, seq)).or_default();
+                    secondary_rendered_markdown_by_seq.insert(*seq, cache.update(text));
+                }
+            }
+        }
+
         let jobs = self.store.list_jobs(&pid)?;
         let surfaces = self.store.list_surfaces(&pid)?;
         let group_chats = self.store.list_group_chats(&pid)?;
@@ -1481,6 +2021,8 @@ impl AgentsDockEngine {
             folder_order,
             timeline,
             rendered_markdown_by_seq,
+            secondary_timeline,
+            secondary_rendered_markdown_by_seq,
             queued_turns,
             pins,
             jobs,
@@ -1496,13 +2038,534 @@ impl AgentsDockEngine {
             terminal,
             metrics,
             health,
+            runtime_catalog: RuntimeCatalogSnapshot::default(),
+            last_error,
         })
+    }
+
+    /// Populates an isolated visual-showcase dataset ONLY when explicitly invoked by the
+    /// screenshot QA harness (`--showcase` / `--screenshot-dir`), never during normal user launch.
+    fn seed_visual_showcase(&self) -> Result<()> {
+        let pid = self.active_profile_id();
+        let now = Utc::now().to_rfc3339();
+        let folder_order = vec![
+            "General".to_string(),
+            "Me".to_string(),
+            "AgentsDock".to_string(),
+            "AgentsDock/Rust v2".to_string(),
+        ];
+        self.store
+            .set_pref(&pid, "folder_order", &serde_json::to_string(&folder_order)?)?;
+        self.state.lock().folder_order = folder_order;
+
+        let demo_sessions = vec![
+            Session {
+                id: "019f7cf2-e41a".into(),
+                title: "CLIP and LLaVA".into(),
+                folder: Some("General".into()),
+                cwd: Some("/Users/jingwang/WORKSPACE/PodcastEditor".into()),
+                backend: Backend::Codex,
+                model: Some("GPT-5.5".into()),
+                effort: Some("xhigh".into()),
+                permission_mode: Some("full_access".into()),
+                system_prompt: Some("Verify humanoid eval rollouts and keep diffs surgical.".into()),
+                backend_locked: true,
+                running: true,
+                latest_event_seq: 9,
+                latest_event_at: Some(now.clone()),
+                latest_agent_event_seq: 9,
+                last_read_agent_event_seq: 9,
+                context_used_tokens: Some(42_800),
+                context_window_tokens: Some(200_000),
+                provider_session_id: Some("019f7cf2-e41a-77b0".into()),
+                created_at: Some(now.clone()),
+                updated_at: Some(now.clone()),
+                ..Default::default()
+            },
+            Session {
+                id: "sess_testing_chat".into(),
+                title: "Testing chat".into(),
+                folder: Some("AgentsDock".into()),
+                cwd: Some("/Users/jingwang/WORKSPACE/agentdock/AgentsDock".into()),
+                backend: Backend::Cursor,
+                model: Some("Auto".into()),
+                effort: Some("high".into()),
+                latest_event_seq: 2,
+                latest_event_at: Some(now.clone()),
+                latest_agent_event_seq: 2,
+                last_read_agent_event_seq: 0,
+                manual_unread: true,
+                created_at: Some(now.clone()),
+                updated_at: Some(now.clone()),
+                ..Default::default()
+            },
+            Session {
+                id: "sess_server_v2".into(),
+                title: "Server".into(),
+                folder: Some("AgentsDock".into()),
+                cwd: Some("/Users/jingwang/WORKSPACE/agentdock/AgentsDock/server".into()),
+                backend: Backend::Codex,
+                model: Some("gpt-6-astra".into()),
+                effort: Some("ultra".into()),
+                running: true,
+                latest_event_seq: 4,
+                latest_event_at: Some(now.clone()),
+                latest_agent_event_seq: 4,
+                last_read_agent_event_seq: 1,
+                created_at: Some(now.clone()),
+                updated_at: Some(now.clone()),
+                ..Default::default()
+            },
+            Session {
+                id: "sess_rust_quic".into(),
+                title: "QUIC MuxTunnel & Zstd".into(),
+                folder: Some("AgentsDock/Rust v2".into()),
+                cwd: Some("/Users/jingwang/WORKSPACE/agentdock/AgentsDock-rust-native-v2/v2".into()),
+                backend: Backend::Gemini,
+                model: Some("gemini-4-neon".into()),
+                effort: Some("xhigh".into()),
+                pinned: true,
+                needs_user_action: true,
+                latest_event_seq: 3,
+                latest_event_at: Some(now.clone()),
+                latest_agent_event_seq: 3,
+                last_read_agent_event_seq: 3,
+                created_at: Some(now.clone()),
+                updated_at: Some(now.clone()),
+                ..Default::default()
+            },
+            Session {
+                id: "sess_podcast_claude".into(),
+                title: "Podcast Scrape".into(),
+                folder: Some("Me".into()),
+                cwd: Some("/Users/jingwang/WORKSPACE/podcast-builder".into()),
+                backend: Backend::Claude,
+                model: Some("Opus 4.8".into()),
+                effort: Some("high".into()),
+                latest_event_seq: 2,
+                latest_event_at: Some(now.clone()),
+                latest_agent_event_seq: 2,
+                last_read_agent_event_seq: 2,
+                created_at: Some(now.clone()),
+                updated_at: Some(now.clone()),
+                ..Default::default()
+            },
+            Session {
+                id: "sess_archived_old".into(),
+                title: "Legacy Migration Notes".into(),
+                folder: Some("General".into()),
+                cwd: Some("/Users/jingwang/WORKSPACE/archive".into()),
+                backend: Backend::Claude,
+                model: Some("Sonnet 4.6".into()),
+                archived: true,
+                latest_event_seq: 1,
+                latest_event_at: Some(now.clone()),
+                created_at: Some(now.clone()),
+                updated_at: Some(now.clone()),
+                ..Default::default()
+            },
+        ];
+
+        for s in &demo_sessions {
+            self.store.upsert_session(&pid, s)?;
+        }
+
+        let big_log = (0..180)
+            .map(|i| format!("[step {:03}] eval reward={:.3} contact_ok=true latency_ms=0.14", i, 0.82 + (i as f64) * 0.0008))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sha = self.store.put_blob(big_log.as_bytes(), Some("text/plain"))?;
+
+        let events = vec![
+            Event {
+                seq: 1,
+                id: "evt_1".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_type: "turn_started".into(),
+                ts: now.clone(),
+                run_id: Some("run_01".into()),
+                backend: Some(Backend::Codex),
+                prompt: Some("Run humanoid loco-manipulation eval in `agentsdock_training_mockup/`, benchmark ADK2 QUIC vs Legacy HTTP, and attach rollout artifacts.".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                id: "evt_2".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_type: "reasoning_summary".into(),
+                ts: now.clone(),
+                run_id: Some("run_01".into()),
+                backend: Some(Backend::Codex),
+                text: Some("Inspecting rollout checkpoint metrics and verifying **Stateful Zstd** compression ratio across 1,000 live agents on `agentsdock-server-rs`.".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                id: "evt_3".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_type: "tool_result".into(),
+                ts: now.clone(),
+                run_id: Some("run_01".into()),
+                backend: Some(Backend::Codex),
+                tool_name: Some("run_command".into()),
+                tool_input: Some(serde_json::json!({ "command": "cargo test --workspace --release && ./target/release/agentsdock-bench" })),
+                output_blob: Some(agentsdock_proto::BlobRef {
+                    sha256: sha,
+                    byte_size: big_log.len() as u64,
+                    head_preview: "[step 000] eval reward=0.820 contact_ok=true latency_ms=0.14\n[step 001] eval reward=0.821 contact_ok=true latency_ms=0.14".into(),
+                    tail_preview: "[step 178] eval reward=0.962 contact_ok=true latency_ms=0.14\n[step 179] eval reward=0.963 contact_ok=true latency_ms=0.14".into(),
+                    mime_type: Some("text/plain".into()),
+                }),
+                ..Default::default()
+            },
+            Event {
+                seq: 4,
+                id: "evt_4".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_type: "assistant_message".into(),
+                ts: now.clone(),
+                run_id: Some("run_01".into()),
+                backend: Some(Backend::Codex),
+                text: Some(
+                    "## Evaluation & Low-Bandwidth Summary\n\nCompleted rollout verification in `agentsdock_training_mockup/` and cross-checked with @TestingChat and @@bulletin.\n\n| Metric | Legacy v1 | Rust Native v2 | Gain |\n|---|---:|---:|---:|\n| Server RSS (200 chats) | 401.9 MiB | 11.3 MiB | **35.6x** |\n| 500 Stream Deltas | 116.3 KB | 11.5 KB | **10.1x** |\n| P0 Ctrl+C @ 27 KiB/s | 806.0 ms | 0.13 ms | **6,028x** |\n| 1,000 Agents Full Sync | — | 23.4 ms | **42 KB** |\n\n```rust\nlet delta = transport.sync_quic_delta(&profile, addr, lsn, cursors).await?;\nassert!(delta.server_global_lsn >= lsn);\n```\n\n> Stateful Zstd + skeleton-first tool compaction keeps interactive latency below $1\\text{ ms}$ even when the SSH relay is saturated.\n\n- Attached rollout video, GIF, PNG, and HTML summary below.\n- Verified zero regressions across all 19 workspace release tests.".into()
+                ),
+                ..Default::default()
+            },
+            Event {
+                seq: 5,
+                id: "evt_5".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_type: "cross_chat_outgoing".into(),
+                ts: now.clone(),
+                run_id: Some("run_01".into()),
+                target_session_id: Some("sess_testing_chat".into()),
+                target_title: Some("Testing chat".into()),
+                handoff_status: Some("delivered".into()),
+                text: Some("Forwarded rollout metrics to @Testing chat for verification.".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 6,
+                id: "evt_6".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_type: "subagent_finished".into(),
+                ts: now.clone(),
+                run_id: Some("run_01".into()),
+                subagent_id: Some("Repo Scout".into()),
+                text: Some("Verified 19/19 Rust tests and 100% SQLite WAL + FTS5 parity.".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 7,
+                id: "evt_7".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_type: "turn_started".into(),
+                ts: now.clone(),
+                run_id: Some("run_02".into()),
+                backend: Some(Backend::Codex),
+                prompt: Some("@Testing chat tell the other chat that we want to verify pixel-level Zed UI parity across Dark and Light themes.".into()),
+                chat_references: vec![agentsdock_proto::ChatReference {
+                    session_id: "sess_testing_chat".into(),
+                    server_id: None,
+                    title: Some("Testing chat".into()),
+                    action: Some("send".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        self.store.upsert_events(&pid, &events)?;
+
+        // Secondary chat events for Split Pane verification
+        let sec_events = vec![
+            Event {
+                seq: 1,
+                id: "evt_s1".into(),
+                session_id: "sess_server_v2".into(),
+                event_type: "turn_started".into(),
+                ts: now.clone(),
+                backend: Some(Backend::Codex),
+                prompt: Some("Inspect Hub 7851 QUIC & HTTP metrics.".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                id: "evt_s2".into(),
+                session_id: "sess_server_v2".into(),
+                event_type: "assistant_message".into(),
+                ts: now.clone(),
+                backend: Some(Backend::Codex),
+                text: Some("Hub `7851` is **Online** (`11.2 MiB` RSS, QUIC UDP `7852`, 1,000-agent aggregator ready).".into()),
+                ..Default::default()
+            },
+        ];
+        self.store.upsert_events(&pid, &sec_events)?;
+
+        // Attached Files & Media matching overview screenshot
+        let demo_files = vec![
+            AgentFile {
+                id: "file_mp4".into(),
+                session_id: "019f7cf2-e41a".into(),
+                name: "agentsdock_training_job_mockup.mp4".into(),
+                size: 219_545,
+                mime_type: "video/mp4".into(),
+                sha256: None,
+                thumbnail_blob_sha256: None,
+                created_at: now.clone(),
+            },
+            AgentFile {
+                id: "file_gif".into(),
+                session_id: "019f7cf2-e41a".into(),
+                name: "agentsdock_training_job_mockup.gif".into(),
+                size: 996_864,
+                mime_type: "image/gif".into(),
+                sha256: None,
+                thumbnail_blob_sha256: None,
+                created_at: now.clone(),
+            },
+            AgentFile {
+                id: "file_png".into(),
+                session_id: "019f7cf2-e41a".into(),
+                name: "agentsdock_training_job_mockup.png".into(),
+                size: 184_320,
+                mime_type: "image/png".into(),
+                sha256: None,
+                thumbnail_blob_sha256: None,
+                created_at: now.clone(),
+            },
+            AgentFile {
+                id: "file_html".into(),
+                session_id: "019f7cf2-e41a".into(),
+                name: "mockup.html".into(),
+                size: 19_660,
+                mime_type: "text/html".into(),
+                sha256: None,
+                thumbnail_blob_sha256: None,
+                created_at: now.clone(),
+            },
+        ];
+        for f in &demo_files {
+            self.store.upsert_file(&pid, f)?;
+        }
+
+        // Queued turn, pin, job, side chat, team mail, terminal output
+        self.store.replace_queued_turns(
+            &pid,
+            "019f7cf2-e41a",
+            &[QueuedTurn {
+                id: "q_demo_1".into(),
+                session_id: "019f7cf2-e41a".into(),
+                prompt: "Export final markdown benchmark report after eval finishes".into(),
+                file_ids: Vec::new(),
+                chat_references: Vec::new(),
+                team_references: Vec::new(),
+                position: 0,
+                mode: "queue".into(),
+                created_at: now.clone(),
+                client_request_id: None,
+            }],
+        )?;
+        self.store.upsert_pin(
+            &pid,
+            &PinnedItem {
+                id: "pin_demo_1".into(),
+                session_id: "019f7cf2-e41a".into(),
+                event_seq: 4,
+                label: "Evaluation & Low-Bandwidth Summary".into(),
+                created_at: now.clone(),
+            },
+        )?;
+        self.store.upsert_job(
+            &pid,
+            &Job {
+                id: "job_demo_1".into(),
+                session_id: "019f7cf2-e41a".into(),
+                title: "Hourly 1000-Agent Fleet Health Check".into(),
+                prompt: "Verify QUIC RTT and RSS across all connected GPU nodes".into(),
+                cron_expression: Some("0 * * * *".into()),
+                interval_seconds: None,
+                timezone: Some("UTC".into()),
+                enabled: true,
+                context_mode: "chat".into(),
+                archive_successful_runs: false,
+                next_run_at_iso: Some(now.clone()),
+                last_run_at: None,
+                run_count: 14,
+                max_runs: None,
+                created_at: Some(now.clone()),
+                updated_at: Some(now.clone()),
+            },
+        )?;
+        self.store.upsert_side_chat(
+            &pid,
+            &SideChatThread {
+                id: "side_demo_1".into(),
+                parent_session_id: "019f7cf2-e41a".into(),
+                anchor_event_seq: Some(4),
+                canvas_id: None,
+                question: "Why does Stateful Zstd beat per-frame gzip by 8.5x?".into(),
+                answer: Some("Because streaming Zstd preserves its sliding window + custom ADK2 protocol dictionary across token deltas instead of resetting header/dictionary state per frame.".into()),
+                status: "completed".into(),
+                created_at: now.clone(),
+            },
+        )?;
+        self.store.upsert_team_mail(
+            &pid,
+            &TeamMailMessage {
+                id: "mail_demo_1".into(),
+                team_id: "default".into(),
+                thread_id: "thr_demo_1".into(),
+                sender: "gb300-node-04".into(),
+                recipient: "@@bulletin".into(),
+                subject: "Rust Hub v2 7851 Benchmark Passed".into(),
+                body: "1,000 live agents synced in 23.4ms over ADK2 QUIC (42.0 KiB total wire).".into(),
+                created_at: now.clone(),
+                read: false,
+                dismissed: false,
+            },
+        )?;
+        self.store.upsert_surface(
+            &pid,
+            &Surface {
+                id: "surf_term_1".into(),
+                kind: "terminal".into(),
+                name: Some("mac-mini shell".into()),
+                folder: "AgentsDock".into(),
+                cwd: Some("/Users/jingwang/WORKSPACE/agentdock/AgentsDock-rust-native-v2/v2".into()),
+                url: None,
+                page_title: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        )?;
+
+        {
+            let mut terms = self.terminals.lock();
+            let vt = terms
+                .entry("019f7cf2-e41a".into())
+                .or_insert_with(|| VirtualTerminal::new("019f7cf2-e41a", 110, 32));
+            vt.process_bytes(
+                b"\x1b[32mjingwang@mac-mini\x1b[0m \x1b[34m~/AgentsDock/v2\x1b[0m % cargo test --workspace --release\r\nrunning 19 tests\r\ntest result: \x1b[32mok\x1b[0m. 19 passed; 0 failed; finished in 0.42s\r\n\x1b[32mjingwang@mac-mini\x1b[0m \x1b[34m~/AgentsDock/v2\x1b[0m % ",
+            );
+        }
+
+        {
+            let mut st = self.state.lock();
+            st.active_session_id = Some("019f7cf2-e41a".into());
+            st.secondary_session_id = Some("sess_server_v2".into());
+            st.connection_state = ConnectionState::Online;
+            st.last_error = None;
+        }
+        {
+            let mut m = self.transport.metrics.lock();
+            m.transport = TransportKind::Adk2Quic;
+            m.rtt_ms = 2;
+            m.bytes_raw_in = 148_240;
+            m.bytes_wire_in = 14_610;
+        }
+        Ok(())
     }
 
     pub fn poll_notifications(&self) -> Vec<serde_json::Value> {
         let mut q = self.notifications.lock();
         q.drain(..).collect()
     }
+}
+
+fn list_workspace_files_bounded(root: &Path, query: &str, limit: usize) -> Result<Vec<serde_json::Value>> {
+    let q = query.trim().to_lowercase();
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        if out.len() >= limit || visited > 5000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "target" || name == "node_modules" || name == "build" || name == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().to_string();
+                if q.is_empty() || rel_str.to_lowercase().contains(&q) {
+                    let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push(serde_json::json!({
+                        "rel_path": rel_str,
+                        "name": name,
+                        "bytes": bytes
+                    }));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a["rel_path"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["rel_path"].as_str().unwrap_or(""))
+    });
+    Ok(out)
+}
+
+fn discover_local_resumable_sessions() -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return out;
+    }
+    let home_path = Path::new(&home);
+    let roots = [
+        ("claude", home_path.join(".claude").join("projects")),
+        ("codex", home_path.join(".codex").join("sessions")),
+        ("gemini", home_path.join(".gemini").join("antigravity-cli")),
+    ];
+    for (backend, dir) in roots {
+        if !dir.exists() {
+            continue;
+        }
+        let mut stack = vec![dir];
+        while let Some(cur) = stack.pop() {
+            if out.len() >= 40 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "session".into());
+                    let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push(serde_json::json!({
+                        "backend": backend,
+                        "title": name,
+                        "path": path.to_string_lossy().to_string(),
+                        "bytes": bytes
+                    }));
+                    if out.len() >= 40 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

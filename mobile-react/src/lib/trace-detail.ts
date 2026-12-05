@@ -156,10 +156,13 @@ export function reasoningTracePreview(value?: string | null): string {
 export function toolTraceHeadline(event?: Pick<Event, 'tool'>): string {
   if (!event) return ''
   const input = event.tool?.input
-  const command = input && typeof input === 'object' && !Array.isArray(input) && 'command' in input
-    ? String(input.command || '').trim()
+  const fields = input && typeof input === 'object' && !Array.isArray(input)
+    ? input as Record<string, unknown>
+    : null
+  const command = fields
+    ? String(fields.command ?? fields.cmd ?? fields.CommandLine ?? fields.toolSummary ?? '').trim()
     : ''
-  return boundedHeadline(command || event.tool?.name || '')
+  return boundedHeadline(command || event.tool?.title?.trim() || event.tool?.name || '')
 }
 
 /**

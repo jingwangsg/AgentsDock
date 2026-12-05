@@ -1192,5 +1192,33 @@ describe('subagentsFromEvents', () => {
       expect(agents.find(a => a.id === 'call-a')).toMatchObject({ name: 'First task', status: 'running' })
       expect(agents.find(a => a.id === 'call-b')).toMatchObject({ name: 'Second task', status: 'completed' })
     })
+
+    it('tracks Antigravity invoke_subagent and invoke_agent lifecycles cleanly', () => {
+      const agents = subagentsFromEvents([
+        event(1, 'tool_started', {
+          run_id: 'run-g', backend: 'gemini', tool_id: 'call-1',
+          tool: { id: 'call-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Codebase Researcher', Prompt: 'Scan repo' } }
+        }),
+        event(2, 'tool_finished', {
+          run_id: 'run-g', backend: 'gemini', tool_id: 'call-1', exit_code: 0,
+          tool: { id: 'call-1', name: 'invoke_subagent' }, output: 'Found 3 files'
+        }),
+        event(3, 'tool_started', {
+          run_id: 'run-g', backend: 'gemini', tool_id: 'call-2',
+          tool: { id: 'call-2', name: 'invoke_agent', input: { agent_name: 'code_explorer', prompt: 'Check callers' } }
+        }),
+        event(4, 'tool_finished', {
+          run_id: 'run-g', backend: 'gemini', tool_id: 'call-2', exit_code: null,
+          tool: { id: 'call-2', name: 'invoke_agent' }, output: 'Antigravity CLI stopped before reporting the tool result.'
+        })
+      ], 'gemini')
+      expect(agents).toHaveLength(2)
+      expect(agents.find(a => a.id === 'call-1')).toMatchObject({
+        backend: 'gemini', name: 'Codebase Researcher', kind: 'research', status: 'completed'
+      })
+      expect(agents.find(a => a.id === 'call-2')).toMatchObject({
+        backend: 'gemini', name: 'code_explorer', kind: 'code_explorer', status: 'stopped'
+      })
+    })
   })
 })

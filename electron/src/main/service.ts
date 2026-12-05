@@ -506,6 +506,8 @@ export class AppService {
   private sessionSummaryStreamStop: (() => void) | null = null
   private sessionSummaryStreamGeneration: number | null = null
   private sessionSummaryStreamServerIdentity: string | null = null
+  private pendingSummaryDeltas = new Map<string, Session>()
+  private pendingSummaryFlushTimer: ReturnType<typeof setTimeout> | null = null
   private groupChatStreamStop: (() => void) | null = null
   private groupChatStreamClient: AgentServerClient | null = null
   private groupChatStreamGroupId: string | null = null
@@ -4446,19 +4448,50 @@ export class AppService {
       && this.sessionSummaryStreamServerIdentity === serverIdentity
     ) return
     this.stopSessionSummaryStream()
-    const stop = scope.client.sessionSummaryStream(serverIdentity!, incoming => {
-      if (!this.isCurrentScope(scope) || !this.isValidatedScope(scope)) return
-      const existing = this.sessions.find(session => session.id === incoming.id)
-      const merged = mergeSessionSummaries(existing ? [existing] : [], [incoming])[0]
-      const sessions = existing
-        ? this.sessions.map(session => session.id === merged.id ? merged : session)
-        : [...this.sessions, merged]
-      if (jsonEqual(this.sessions, sessions)) return
+    const pending = (this.pendingSummaryDeltas ??= new Map<string, Session>())
+    const flushSummaryDeltas = (): void => {
+      if (this.pendingSummaryFlushTimer != null) {
+        clearTimeout(this.pendingSummaryFlushTimer)
+        this.pendingSummaryFlushTimer = null
+      }
+      if (!pending.size || !this.isCurrentScope(scope) || !this.isValidatedScope(scope)) {
+        pending.clear()
+        return
+      }
+      const batch = Array.from(pending.values())
+      pending.clear()
+      const byId = new Map(this.sessions.map(session => [session.id, session]))
+      let changed = false
+      for (const incoming of batch) {
+        const existing = byId.get(incoming.id)
+        const merged = mergeSessionSummaries(existing ? [existing] : [], [incoming])[0]
+        if (!existing || !jsonEqual(existing, merged)) {
+          byId.set(merged.id, merged)
+          changed = true
+        }
+      }
+      if (!changed) return
+      const sessions = Array.from(byId.values())
       this.sessions = sessions
       this.cache.putSessions(scope.namespace, sessions)
       this.noticePolledTurnEnds(scope, sessions)
       this.emitSessions(scope, sessions)
       this.refreshProfileUnread(scope)
+    }
+    const stop = scope.client.sessionSummaryStream(serverIdentity!, incoming => {
+      if (!this.isCurrentScope(scope) || !this.isValidatedScope(scope)) return
+      pending.set(incoming.id, incoming)
+      // Coalesce high-frequency bursts across large fleets (>=32 agents) into a
+      // 40ms window while flushing small workspaces and terminal turn transitions at once.
+      const isTerminal = incoming.latest_agent_event_type === 'turn_finished'
+        || incoming.latest_agent_event_type === 'turn_stopped'
+      if (this.sessions.length < 32 || isTerminal) {
+        flushSummaryDeltas()
+        return
+      }
+      if (this.pendingSummaryFlushTimer == null) {
+        this.pendingSummaryFlushTimer = setTimeout(flushSummaryDeltas, 40)
+      }
     }, (connected, error) => {
       if (!this.isCurrentScope(scope)) return
       if (!connected && error) appLog('session-summaries', 'live chat row stream reconnecting', {
@@ -4492,6 +4525,11 @@ export class AppService {
   }
 
   private stopSessionSummaryStream(): void {
+    if (this.pendingSummaryFlushTimer != null) {
+      clearTimeout(this.pendingSummaryFlushTimer)
+      this.pendingSummaryFlushTimer = null
+    }
+    this.pendingSummaryDeltas?.clear()
     const stop = this.sessionSummaryStreamStop
     this.sessionSummaryStreamStop = null
     this.sessionSummaryStreamGeneration = null

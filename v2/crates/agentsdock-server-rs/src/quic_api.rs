@@ -56,11 +56,7 @@ async fn handle_quic_stream(
                 return Ok(());
             }
 
-            let sessions = store.list_sessions_since_lsn(req.client_global_lsn)?;
-            let mut session_upserts_json = Vec::with_capacity(sessions.len());
-            for s in &sessions {
-                session_upserts_json.push(serde_json::to_vec(s)?);
-            }
+            let session_upserts_json = store.list_sessions_summary_json_since_lsn(req.client_global_lsn)?;
 
             let mut events_json = Vec::new();
             let threshold = req.skeleton_threshold_bytes as usize;
@@ -74,12 +70,13 @@ async fn handle_quic_stream(
                 }
             }
 
+            let session_deletes = store.deleted_sessions_since_lsn(req.client_global_lsn);
             let health_json = Some(serde_json::to_vec(&store.health()?)?);
             let reply = WireEnvelope {
                 body: Some(wire_envelope::Body::SyncDelta(SyncDeltaBatch {
                     server_global_lsn: store.global_lsn(),
                     session_upserts_json,
-                    session_deletes: Vec::new(),
+                    session_deletes,
                     events_json,
                     health_json,
                     has_more: false,
@@ -92,7 +89,17 @@ async fn handle_quic_stream(
         }
 
         Some(wire_envelope::Body::ControlCmd(cmd)) => {
-            let reply = execute_control_cmd(&store, cmd);
+            let reply = if !store.authorize_token(Some(&cmd.auth_token)) {
+                ControlReply {
+                    client_request_id: cmd.client_request_id,
+                    ok: false,
+                    status_code: 401,
+                    error: "unauthorized".into(),
+                    body_json: Vec::new(),
+                }
+            } else {
+                execute_control_cmd(&store, cmd)
+            };
             let out = WireEnvelope {
                 body: Some(wire_envelope::Body::ControlReply(reply)),
             };
@@ -103,18 +110,29 @@ async fn handle_quic_stream(
         }
 
         Some(wire_envelope::Body::BlobChunk(chunk)) => {
-            let sha = store.put_blob(&chunk.data, None)?;
-            let reply = WireEnvelope {
-                body: Some(wire_envelope::Body::ControlReply(ControlReply {
+            let reply = if !store.authorize_token(Some(&chunk.auth_token)) {
+                ControlReply {
+                    client_request_id: chunk.sha256,
+                    ok: false,
+                    status_code: 401,
+                    error: "unauthorized".into(),
+                    body_json: Vec::new(),
+                }
+            } else {
+                let sha = store.put_blob(&chunk.data, None)?;
+                ControlReply {
                     client_request_id: chunk.sha256,
                     ok: true,
                     status_code: 200,
                     error: String::new(),
                     body_json: serde_json::json!({ "sha256": sha }).to_string().into_bytes(),
-                })),
+                }
+            };
+            let out = WireEnvelope {
+                body: Some(wire_envelope::Body::ControlReply(reply)),
             };
             writer
-                .write_payload(&reply.to_bytes(), FrameFlags::FINAL)
+                .write_payload(&out.to_bytes(), FrameFlags::FINAL)
                 .await?;
             writer.finish().await?;
         }
@@ -125,7 +143,7 @@ async fn handle_quic_stream(
     Ok(())
 }
 
-fn execute_control_cmd(store: &ServerStore, cmd: ControlCommand) -> ControlReply {
+fn execute_control_cmd(store: &Arc<ServerStore>, cmd: ControlCommand) -> ControlReply {
     let parsed: serde_json::Value =
         serde_json::from_slice(&cmd.body_json).unwrap_or(serde_json::Value::Null);
 
@@ -187,6 +205,10 @@ fn execute_control_cmd(store: &ServerStore, cmd: ControlCommand) -> ControlReply
             let sess = store.patch_session(&cmd.session_id, &parsed)?;
             Ok(serde_json::to_vec(&sess)?)
         }
+        "delete_session" => {
+            store.delete_session(&cmd.session_id)?;
+            Ok(serde_json::to_vec(&serde_json::json!({ "deleted": cmd.session_id }))?)
+        }
         "rewind_session" => {
             let through = parsed
                 .get("through_seq")
@@ -215,6 +237,7 @@ fn execute_control_cmd(store: &ServerStore, cmd: ControlCommand) -> ControlReply
             }
         }
         "stop_session" => {
+            let killed = store.stop_active_run(&cmd.session_id);
             let ev = store.append_event(
                 &cmd.session_id,
                 agentsdock_proto::Event {
@@ -224,7 +247,11 @@ fn execute_control_cmd(store: &ServerStore, cmd: ControlCommand) -> ControlReply
                 },
                 4096,
             )?;
-            Ok(serde_json::to_vec(&ev)?)
+            Ok(serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "killed_process": killed,
+                "event": ev
+            }))?)
         }
         other => anyhow::bail!("unknown control action: {}", other),
     })();

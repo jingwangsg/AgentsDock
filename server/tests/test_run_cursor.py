@@ -8114,6 +8114,129 @@ print(json.dumps({{"type": "result", "subtype": "success", "duration_ms": 5, "is
             finally:
                 agent_server.clear_cursor_goal_state(session_id)
 
+    async def test_switching_cwd_migrates_cursor_store_across_roundtrip_and_fails_closed_on_copy_error(self) -> None:
+        import cursor_history
+        from tests.test_cursor_local_import import store_conversation
+
+        with tempfile.TemporaryDirectory(prefix="cursor-cwd-migrate-") as tmp:
+            root = Path(tmp)
+            config_dir = root / ".cursor"
+            dir_a = root / "dir_a"
+            dir_b = root / "dir_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            real_a = os.path.realpath(dir_a)
+            real_b = os.path.realpath(dir_b)
+
+            # Fake CLI records argv + cwd and echoes back --resume id (or creates a store on turn 1).
+            argv_log = root / "invocations.jsonl"
+            fake_cli = _write_fake_cli(root, f'''#!/usr/bin/env python3
+import hashlib, json, os, sqlite3, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+resume_id = args[args.index("--resume") + 1] if "--resume" in args else "cursor-initial-1"
+cwd = os.path.realpath(os.getcwd())
+config = Path(os.environ["CURSOR_CONFIG_DIR"])
+bucket = hashlib.md5(cwd.encode()).hexdigest()
+store_dir = config / "chats" / bucket / resume_id
+existed = (store_dir / "store.db").is_file()
+with open({str(argv_log)!r}, "a", encoding="utf-8") as log:
+    log.write(json.dumps({{"resume": resume_id, "cwd": cwd, "existed": existed}}) + "\\n")
+for ev in (
+    {{"type": "system", "subtype": "init", "cwd": cwd, "session_id": resume_id, "model": "Auto"}},
+    {{"type": "assistant", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "ok"}}]}}, "session_id": resume_id}},
+    {{"type": "result", "subtype": "success", "duration_ms": 5, "is_error": False, "result": "ok", "session_id": resume_id}},
+):
+    print(json.dumps(ev), flush=True)
+''')
+
+            # Seed an existing real Cursor store in dir_a's bucket (simulating completed Turn 1 in dir_a).
+            bucket_a = hashlib.md5(real_a.encode(), usedforsecurity=False).hexdigest()
+            store_a = config_dir / "chats" / bucket_a / "cursor-initial-1"
+            store_a.mkdir(parents=True)
+            (store_a / "meta.json").write_text(json.dumps({
+                "schemaVersion": 1, "hasConversation": True, "cwd": real_a, "updatedAtMs": 1_790_000_000_000,
+            }))
+            with sqlite3.connect(store_a / "store.db") as db:
+                db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                db.execute("INSERT INTO meta VALUES ('0', ?)", (json.dumps({"agentId": "cursor-initial-1", "name": "Chat"}).encode().hex(),))
+            roots_a = store_conversation(store_a, ["remember MANGO-7421"])
+
+            session_id = "chat-cursor-cwd-migrate"
+            # Legacy session: cursor_session_cwd is None while store lives in dir_a and user switched cwd to dir_b.
+            session = {
+                "id": session_id,
+                "backend": agent_server.BACKEND_CURSOR,
+                "cwd": str(dir_b),
+                "session_id": "cursor-initial-1",
+                "cursor_session_id": "cursor-initial-1",
+                "cursor_session_cwd": None,
+                "_cursor_executable": str(fake_cli),
+            }
+            manifest = root / "manifest.json"
+            emitted: list[tuple[str, dict[str, object]]] = []
+
+            async def record_event(_sid: str, event_type: str, payload: dict[str, object]) -> None:
+                emitted.append((event_type, dict(payload)))
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, {"CURSOR_CONFIG_DIR": str(config_dir), "CURSOR_DATA_DIR": ""}))
+                stack.enter_context(patch.object(agent_server, "STATE_DIR", root / "state"))
+                stack.enter_context(patch.object(agent_server.STORE, "sessions", {session_id: session}))
+                stack.enter_context(patch.object(agent_server.STORE, "save", new=AsyncMock()))
+                stack.enter_context(patch.object(agent_server, "ACTIVE", {}))
+                stack.enter_context(patch.object(agent_server, "BUSY_SESSIONS", set()))
+                stack.enter_context(patch.object(agent_server, "CURRENT_TURNS", {}))
+                stack.enter_context(patch.object(agent_server, "STOP_REQUESTS", set()))
+                stack.enter_context(patch.object(agent_server, "STOPPED_RUNS", set()))
+                stack.enter_context(patch.object(agent_server, "schedule_next_queued_turn"))
+                stack.enter_context(patch.object(agent_server, "append_event", new=AsyncMock(side_effect=record_event)))
+                stack.enter_context(patch.object(agent_server, "append_turn_finished_event", new=AsyncMock(
+                    side_effect=lambda sid, payload: emitted.append(("turn_finished", dict(payload))),
+                )))
+
+                # Turn 2 in dir_b: auto-migrates legacy store from dir_a -> fresh UUID in dir_b.
+                agent_server.BUSY_SESSIONS.add(session_id)
+                agent_server.CURRENT_TURNS[session_id] = {"run_id": "run-b", "backend": agent_server.BACKEND_CURSOR}
+                await agent_server.run_cursor_process(session_id, "run-b", "continue in B", dict(session), manifest)
+                id_b = session["cursor_session_id"]
+                self.assertNotEqual(id_b, "cursor-initial-1")
+                self.assertEqual(session["cursor_session_cwd"], real_b)
+                self.assertEqual(cursor_history.latest_root_blob_id(id_b, str(dir_b)), roots_a[4])
+
+                # Turn 3 switches back to dir_a (A -> B -> A): migrates id_b -> fresh id_a2 (not stale cursor-initial-1).
+                session["cwd"] = str(dir_a)
+                agent_server.BUSY_SESSIONS.add(session_id)
+                agent_server.CURRENT_TURNS[session_id] = {"run_id": "run-a2", "backend": agent_server.BACKEND_CURSOR}
+                await agent_server.run_cursor_process(session_id, "run-a2", "back in A", dict(session), manifest)
+                id_a2 = session["cursor_session_id"]
+                self.assertNotIn(id_a2, {"cursor-initial-1", id_b})
+                self.assertEqual(session["cursor_session_cwd"], real_a)
+                self.assertEqual(cursor_history.latest_root_blob_id(id_a2, str(dir_a)), roots_a[4])
+
+                invocations = [json.loads(line) for line in argv_log.read_text().splitlines()]
+                self.assertEqual(
+                    invocations,
+                    [
+                        {"resume": id_b, "cwd": real_b, "existed": True},
+                        {"resume": id_a2, "cwd": real_a, "existed": True},
+                    ],
+                )
+
+                # Copy failure fails closed: never launches CLI into an empty bucket, keeps id_a2 + real_a intact.
+                session["cwd"] = str(dir_b)
+                emitted.clear()
+                agent_server.BUSY_SESSIONS.add(session_id)
+                agent_server.CURRENT_TURNS[session_id] = {"run_id": "run-fail", "backend": agent_server.BACKEND_CURSOR}
+                with patch.object(cursor_history, "copy_session", side_effect=OSError("disk full")):
+                    await agent_server.run_cursor_process(session_id, "run-fail", "fail copy", dict(session), manifest)
+                self.assertEqual(len(argv_log.read_text().splitlines()), 2)
+                self.assertEqual(session["cursor_session_id"], id_a2)
+                self.assertEqual(session["cursor_session_cwd"], real_a)
+                self.assertTrue(any(k == "error" and "disk full" in str(p.get("message", "")) for k, p in emitted))
+                self.assertTrue(any(k == "turn_finished" and p.get("is_error") is True for k, p in emitted))
+
 
 if __name__ == "__main__":
     unittest.main()

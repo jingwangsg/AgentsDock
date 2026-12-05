@@ -573,10 +573,11 @@ describe('Inspector', () => {
   })
 
   it.each([
-    ['claude', 'Agent', { backend: 'claude' }],
+    ['claude', 'Agent', { backend: 'claude' }, { description: 'Audit timeline performance' }, 'Claude'],
     // A Cursor tool event names no backend: the chat's own is used.
-    ['cursor', 'task', {}]
-  ] as const)('shows a compact live subagent section only when the %s chat has subagents', (backend, toolName, eventBackend) => {
+    ['cursor', 'task', {}, { description: 'Audit timeline performance' }, 'Cursor'],
+    ['gemini', 'invoke_subagent', { backend: 'gemini' }, { Role: 'Audit timeline performance', TypeName: 'research' }, 'Antigravity']
+  ] as const)('shows a compact live subagent section only when the %s chat has subagents', (backend, toolName, eventBackend, input, providerText) => {
     const session = { id: 'chat-1', title: 'Performance check', backend }
     useAppStore.setState({
       sessions: [session],
@@ -586,7 +587,7 @@ describe('Inspector', () => {
           events: [{
             id: 'agent-start', seq: 1, session_id: 'chat-1', run_id: 'run-1',
             type: 'tool_started', ts: '2026-07-12T10:00:00Z', ...eventBackend,
-            tool: { id: 'agent-1', name: toolName, input: { description: 'Audit timeline performance' } }
+            tool: { id: 'agent-1', name: toolName, input }
           }],
           queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: 1, filesTotal: 0, cachedAt: 1
         }
@@ -598,6 +599,7 @@ describe('Inspector', () => {
     const section = view.container.querySelector('.subagents-section')
     expect(section).toHaveTextContent('Subagents')
     expect(section).toHaveTextContent('Audit timeline performance')
+    expect(section).toHaveTextContent(providerText)
     expect(section).toHaveTextContent('1 active')
   })
 
@@ -1003,6 +1005,36 @@ describe('Inspector', () => {
     // Open OutputPanel stays live and shows Run 2's log, while elapsed time is 1m 30s (not 23h 1m).
     expect(screen.getByText(/Read: b\.py/)).toBeInTheDocument()
     expect(screen.getByText(/Cursor · completed · 2 runs · 1m 30s/)).toBeInTheDocument()
+  })
+
+  it('lists Antigravity invoke_subagent records in Inspector Subagents section', () => {
+    const session = { id: 'chat-1', title: 'Antigravity chat', backend: 'gemini' as const }
+    useAppStore.setState({
+      sessions: [session],
+      snapshots: {
+        'chat-1': {
+          session,
+          events: [
+            {
+              id: 't1', seq: 1, session_id: 'chat-1', run_id: 'run-1', type: 'tool_started',
+              ts: '2026-12-04T10:00:00Z', backend: 'gemini', tool_id: 'call-1',
+              tool: { id: 'call-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Skill Auditor', Prompt: 'Check skills' } }
+            },
+            {
+              id: 't2', seq: 2, session_id: 'chat-1', run_id: 'run-1', type: 'tool_finished',
+              ts: '2026-12-04T10:00:08Z', backend: 'gemini', tool_id: 'call-1', exit_code: 0,
+              tool: { id: 'call-1', name: 'invoke_subagent' }, output: 'All 37 skills verified'
+            }
+          ],
+          queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: 2, filesTotal: 0, cachedAt: 1
+        }
+      }
+    })
+    render(<Inspector />)
+    fireEvent.click(screen.getByRole('button', { name: /Subagents 0 active/i }))
+    fireEvent.click(screen.getByRole('button', { name: /History 1 records/i }))
+    expect(screen.getByText('Skill Auditor')).toBeInTheDocument()
+    expect(screen.getByText(/Antigravity · completed · 8s/)).toBeInTheDocument()
   })
 
 })

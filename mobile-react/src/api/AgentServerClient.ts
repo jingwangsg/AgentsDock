@@ -1,4 +1,5 @@
 import { File } from 'expo-file-system'
+import { rustCoreAvailable, rustQuicSyncDeltaAsync } from 'agentsdock-rust-core'
 
 import type {
   AgentFile,
@@ -234,6 +235,11 @@ interface ClientConfiguration {
   /** Learned from /api/health; a reconfigured client starts over at false. */
   websocketSubprotocolAuth: boolean
   sessionSummaryEvents: boolean
+  adk2QuicAddr: string | null
+  adk2CertFingerprint: string | null
+  adk2ClientLsn: number
+  adk2SessionCache: Map<string, Session>
+  serverIdentity: string | null
 }
 
 interface ClientScope {
@@ -398,6 +404,14 @@ export class AgentServerClient {
     if (this.configuration === configuration) {
       configuration.websocketSubprotocolAuth = health.capabilities?.websocket_auth_v1?.available === true
       configuration.sessionSummaryEvents = health.capabilities?.session_summary_events_v1?.available === true
+      configuration.serverIdentity = health.server_identity ?? null
+      const quicCap = health.capabilities?.adk2_quic_v1
+      configuration.adk2QuicAddr = quicCap?.available === true && typeof quicCap.quic_port === 'number'
+        ? deriveQuicAddr(configuration.baseURL, quicCap.quic_port)
+        : null
+      configuration.adk2CertFingerprint = typeof quicCap?.cert_fingerprint_sha256 === 'string' && quicCap.cert_fingerprint_sha256.length > 0
+        ? quicCap.cert_fingerprint_sha256
+        : null
     }
     return health
   }
@@ -565,16 +579,44 @@ export class AgentServerClient {
       'team-network',
     )
   }
-  sessions(): Promise<Session[]> {
+  async sessions(): Promise<Session[]> {
     // load-bearing: the server keeps these two keys sparse in summary rows on
     // purpose (agent_server.public_session, pinned by test_emergency_alerts) and
     // sends the explicit null/0 tombstone only on the emergency stream. This
     // store merges list rows over the retained session by spreading, so a
     // summary consumer must restore the tombstone itself or an alert another
     // client already acknowledged would survive here.
-    return this.getRevalidated('/api/sessions?summary=true', ({ sessions }: { sessions: Session[] }) => sessions.map(session => 'emergency_alert' in session
+    const normalizeSummary = (session: Session): Session => 'emergency_alert' in session
       ? session
-      : { ...session, emergency_alert: null, unacknowledged_emergency_count: 0 }))
+      : { ...session, emergency_alert: null, unacknowledged_emergency_count: 0 }
+    const config = this.configuration
+    if (config.adk2QuicAddr && rustCoreAvailable()) {
+      const quic = await rustQuicSyncDeltaAsync<Session>({
+        id: config.serverIdentity ?? config.baseURL,
+        name: config.serverIdentity ?? config.baseURL,
+        server_url: config.baseURL,
+        quic_addr: config.adk2QuicAddr,
+        cert_fingerprint_sha256: config.adk2CertFingerprint,
+        access_token: config.token,
+        server_identity: config.serverIdentity,
+      }, config.adk2ClientLsn, [])
+      if (this.configuration === config && quic?.ok && Array.isArray(quic.sessions)) {
+        for (const sess of quic.sessions) {
+          config.adk2SessionCache.set(sess.id, normalizeSummary(sess))
+        }
+        for (const delId of quic.session_deletes ?? []) {
+          config.adk2SessionCache.delete(delId)
+        }
+        if (typeof quic.server_global_lsn === 'number') {
+          config.adk2ClientLsn = quic.server_global_lsn
+        }
+        const merged = Array.from(config.adk2SessionCache.values())
+        if (merged.length > 0 || quic.sessions.length === 0) {
+          return merged
+        }
+      }
+    }
+    return this.getRevalidated('/api/sessions?summary=true', ({ sessions }: { sessions: Session[] }) => sessions.map(normalizeSummary))
   }
   async jobs(): Promise<Job[]> { return (await this.get<{ jobs: Job[] }>('/api/jobs')).jobs }
 
@@ -2054,7 +2096,29 @@ function isDeferredDuringSync(path: string, init: RequestInit): boolean {
 }
 
 function createConfiguration(baseURL: string, token: string): ClientConfiguration {
-  return { baseURL: normalizeServerURL(baseURL), token, websocketSubprotocolAuth: false, sessionSummaryEvents: false }
+  return {
+    baseURL: normalizeServerURL(baseURL),
+    token,
+    websocketSubprotocolAuth: false,
+    sessionSummaryEvents: false,
+    adk2QuicAddr: null,
+    adk2CertFingerprint: null,
+    adk2ClientLsn: 0,
+    adk2SessionCache: new Map(),
+    serverIdentity: null,
+  }
+}
+
+function deriveQuicAddr(baseURL: string, quicPort: number): string | null {
+  try {
+    const parsed = new URL(baseURL)
+    let host = parsed.hostname
+    if (host === 'localhost' || host === '::1' || host === '[::1]') host = '127.0.0.1'
+    if (host.includes(':') && !host.startsWith('[')) host = `[${host}]`
+    return `${host}:${quicPort}`
+  } catch {
+    return null
+  }
 }
 
 function buildURL(baseURL: string, path: string): string {

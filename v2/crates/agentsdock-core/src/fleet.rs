@@ -117,6 +117,13 @@ impl FleetAggregator {
         }
     }
 
+    /// Removes a deleted session from the fleet state so stale agents never linger.
+    pub fn remove_session(&self, server_id: &str, session_id: &str) {
+        let key = (server_id.to_string(), session_id.to_string());
+        self.agents.write().remove(&key);
+        self.dirty.write().remove(&key);
+    }
+
     /// Flushes up to `max_items` dirty coalesced deltas for a single P2 wire/UI batch.
     pub fn drain_dirty_batch(&self, max_items: usize) -> Vec<FleetSessionDelta> {
         let keys: Vec<(String, String)> = {

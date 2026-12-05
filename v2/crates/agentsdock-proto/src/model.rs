@@ -87,9 +87,49 @@ pub struct GoalState {
     pub updated_at: Option<String>,
 }
 
+fn de_lossy_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.parse::<i64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn de_lossy_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    })
+}
+
+fn de_lossy_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(other) => Some(other.to_string()),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Session {
     pub id: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub folder: Option<String>,
@@ -105,54 +145,63 @@ pub struct Session {
     pub permission_mode: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub backend_locked: bool,
     #[serde(default)]
     pub parent_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub pinned: bool,
     #[serde(default)]
     pub pinned_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub archived: bool,
     #[serde(default)]
     pub archived_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub handover_and_archive: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_i64")]
     pub sort_order: i64,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_i64")]
     pub latest_event_seq: i64,
     #[serde(default)]
     pub latest_event_at: Option<String>,
     #[serde(default)]
     pub latest_event_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_i64")]
     pub history_revision: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_i64")]
     pub latest_agent_event_seq: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_i64")]
     pub last_read_agent_event_seq: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub manual_unread: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub running: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub needs_user_action: bool,
     #[serde(default)]
     pub emergency_alert: Option<EmergencyAlert>,
     #[serde(default)]
     pub goal: Option<GoalState>,
     #[serde(default)]
+    pub context_used_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window_tokens: Option<u64>,
+    #[serde(default)]
+    pub provider_session_id: Option<String>,
+    #[serde(default)]
     pub global_lsn: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ChatReference {
+    #[serde(default)]
     pub session_id: String,
     #[serde(default)]
     pub server_id: Option<String>,
@@ -160,14 +209,20 @@ pub struct ChatReference {
     pub title: Option<String>,
     #[serde(default)]
     pub action: Option<String>, // send | ask | read
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TeamReference {
+    #[serde(default)]
     pub team_id: String,
+    #[serde(default)]
     pub target: String, // @@bulletin | @@NAME | skill slug
     #[serde(default)]
     pub kind: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Skeleton-first large payload descriptor: keeps wire traffic tiny on low-bandwidth links.
@@ -185,11 +240,15 @@ pub struct BlobRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Event {
+    #[serde(default, deserialize_with = "de_lossy_i64")]
     pub seq: i64,
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub session_id: String,
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     pub event_type: String,
+    #[serde(default)]
     pub ts: String,
     #[serde(default)]
     pub run_id: Option<String>,
@@ -197,19 +256,19 @@ pub struct Event {
     pub queued_id: Option<String>,
     #[serde(default)]
     pub backend: Option<Backend>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_opt_string")]
     pub prompt: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_opt_string")]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_opt_string")]
     pub result_text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_opt_string")]
     pub message: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
     pub tool_input: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_opt_string")]
     pub output: Option<String>,
     #[serde(default)]
     pub output_blob: Option<BlobRef>,
@@ -217,15 +276,15 @@ pub struct Event {
     pub phase: Option<String>,
     #[serde(default)]
     pub reasoning_after_seq: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub partial: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub imported: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub metadata_only: bool,
     #[serde(default)]
     pub mailbox_wake_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lossy_bool")]
     pub provider_generated: bool,
     #[serde(default)]
     pub provider_runtime_context: Option<String>,
@@ -253,7 +312,7 @@ pub struct Event {
     pub history_revision: Option<i64>,
     #[serde(default)]
     pub subagent_id: Option<String>,
-    #[serde(default)]
+    #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -400,6 +459,10 @@ pub struct WorkspaceGitFile {
     pub status: String, // modified | added | deleted | untracked | conflicted
     pub staged: bool,
     #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+    #[serde(default)]
     pub diff_preview: Option<String>,
 }
 
@@ -482,6 +545,10 @@ pub struct Health {
     #[serde(default)]
     pub default_cwd: Option<String>,
     #[serde(default)]
+    pub auth_required: bool,
+    #[serde(default)]
+    pub websocket_runtime: bool,
+    #[serde(default)]
     pub capabilities: BTreeMap<String, serde_json::Value>,
 }
 
@@ -557,6 +624,154 @@ impl Default for NetworkMetrics {
             bytes_wire_out: 0,
             frames_coalesced: 0,
             reconnect_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeOptionItem {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeBackendCatalog {
+    pub backend: String,
+    pub label: String,
+    pub available: bool,
+    pub default_model: String,
+    pub default_effort: String,
+    pub models: Vec<RuntimeOptionItem>,
+    pub efforts: Vec<RuntimeOptionItem>,
+    pub permission_modes: Vec<RuntimeOptionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeCatalogSnapshot {
+    pub backends: Vec<RuntimeBackendCatalog>,
+}
+
+impl Default for RuntimeCatalogSnapshot {
+    fn default() -> Self {
+        let std_permissions = vec![
+            RuntimeOptionItem {
+                value: "default".into(),
+                label: "Default · Ask on writes".into(),
+                description: Some("Prompt before shell commands and edits".into()),
+            },
+            RuntimeOptionItem {
+                value: "auto_edit".into(),
+                label: "Auto-edit".into(),
+                description: Some("Approve file edits automatically, ask on shell".into()),
+            },
+            RuntimeOptionItem {
+                value: "full_access".into(),
+                label: "Full access · No prompts".into(),
+                description: Some("Run tools and commands without approval prompts".into()),
+            },
+            RuntimeOptionItem {
+                value: "plan".into(),
+                label: "Plan mode".into(),
+                description: Some("Read-only analysis and planning without mutations".into()),
+            },
+        ];
+        Self {
+            backends: vec![
+                RuntimeBackendCatalog {
+                    backend: "claude".into(),
+                    label: "Claude".into(),
+                    available: true,
+                    default_model: "Opus 4.8".into(),
+                    default_effort: "high".into(),
+                    models: vec![
+                        RuntimeOptionItem { value: "Opus 4.8".into(), label: "Opus 4.8".into(), description: Some("Deepest reasoning and architecture".into()) },
+                        RuntimeOptionItem { value: "Sonnet 4.6".into(), label: "Sonnet 4.6".into(), description: Some("Fast everyday coding and review".into()) },
+                        RuntimeOptionItem { value: "Haiku 4.5".into(), label: "Haiku 4.5".into(), description: Some("Ultra-low latency edits".into()) },
+                    ],
+                    efforts: vec![
+                        RuntimeOptionItem { value: "low".into(), label: "Low".into(), description: None },
+                        RuntimeOptionItem { value: "medium".into(), label: "Medium".into(), description: None },
+                        RuntimeOptionItem { value: "high".into(), label: "High".into(), description: None },
+                        RuntimeOptionItem { value: "max".into(), label: "Max".into(), description: None },
+                    ],
+                    permission_modes: std_permissions.clone(),
+                },
+                RuntimeBackendCatalog {
+                    backend: "codex".into(),
+                    label: "Codex".into(),
+                    available: true,
+                    default_model: "GPT-5.5".into(),
+                    default_effort: "xhigh".into(),
+                    models: vec![
+                        RuntimeOptionItem { value: "GPT-5.5".into(), label: "GPT-5.5".into(), description: Some("Flagship agentic coding model".into()) },
+                        RuntimeOptionItem { value: "GPT-5.6-Sol".into(), label: "GPT-5.6-Sol".into(), description: Some("High-throughput repository agent".into()) },
+                        RuntimeOptionItem { value: "gpt-6-astra".into(), label: "gpt-6-astra".into(), description: Some("Long-horizon autonomous reasoning".into()) },
+                        RuntimeOptionItem { value: "o4-mini".into(), label: "o4-mini".into(), description: Some("Fast structured reasoning".into()) },
+                    ],
+                    efforts: vec![
+                        RuntimeOptionItem { value: "low".into(), label: "low".into(), description: None },
+                        RuntimeOptionItem { value: "medium".into(), label: "medium".into(), description: None },
+                        RuntimeOptionItem { value: "high".into(), label: "high".into(), description: None },
+                        RuntimeOptionItem { value: "xhigh".into(), label: "xhigh".into(), description: None },
+                        RuntimeOptionItem { value: "ultra".into(), label: "ultra".into(), description: None },
+                    ],
+                    permission_modes: std_permissions.clone(),
+                },
+                RuntimeBackendCatalog {
+                    backend: "cursor".into(),
+                    label: "Cursor".into(),
+                    available: true,
+                    default_model: "Auto".into(),
+                    default_effort: "high".into(),
+                    models: vec![
+                        RuntimeOptionItem { value: "Auto".into(), label: "Auto".into(), description: Some("Server-selected best available model".into()) },
+                        RuntimeOptionItem { value: "Claude 4.6 Sonnet".into(), label: "Claude 4.6 Sonnet".into(), description: None },
+                        RuntimeOptionItem { value: "GPT-5.5".into(), label: "GPT-5.5".into(), description: None },
+                    ],
+                    efforts: vec![
+                        RuntimeOptionItem { value: "medium".into(), label: "medium".into(), description: None },
+                        RuntimeOptionItem { value: "high".into(), label: "high".into(), description: None },
+                    ],
+                    permission_modes: std_permissions.clone(),
+                },
+                RuntimeBackendCatalog {
+                    backend: "gemini".into(),
+                    label: "Antigravity".into(),
+                    available: true,
+                    default_model: "gemini-4-neon".into(),
+                    default_effort: "xhigh".into(),
+                    models: vec![
+                        RuntimeOptionItem { value: "gemini-4-neon".into(), label: "Gemini 4 Neon".into(), description: Some("Default Antigravity flagship model".into()) },
+                        RuntimeOptionItem { value: "gemini-4-argon".into(), label: "Gemini 4 Argon".into(), description: Some("Fallback Antigravity model".into()) },
+                        RuntimeOptionItem { value: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), description: Some("1M context multimodal reasoning".into()) },
+                        RuntimeOptionItem { value: "gemini-2.5-flash".into(), label: "Gemini 2.5 Flash".into(), description: Some("Fast high-volume execution".into()) },
+                    ],
+                    efforts: vec![
+                        RuntimeOptionItem { value: "low".into(), label: "Low".into(), description: None },
+                        RuntimeOptionItem { value: "medium".into(), label: "Medium".into(), description: None },
+                        RuntimeOptionItem { value: "high".into(), label: "High".into(), description: None },
+                        RuntimeOptionItem { value: "xhigh".into(), label: "XHigh".into(), description: None },
+                    ],
+                    permission_modes: std_permissions.clone(),
+                },
+                RuntimeBackendCatalog {
+                    backend: "opencode".into(),
+                    label: "OpenCode".into(),
+                    available: true,
+                    default_model: "Server default".into(),
+                    default_effort: "medium".into(),
+                    models: vec![
+                        RuntimeOptionItem { value: "Server default".into(), label: "Server default".into(), description: None },
+                    ],
+                    efforts: vec![
+                        RuntimeOptionItem { value: "medium".into(), label: "medium".into(), description: None },
+                        RuntimeOptionItem { value: "high".into(), label: "high".into(), description: None },
+                    ],
+                    permission_modes: std_permissions,
+                },
+            ],
         }
     }
 }

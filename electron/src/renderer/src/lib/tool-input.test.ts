@@ -48,4 +48,17 @@ describe('readableToolInput', () => {
     expect(readableToolInput('Tool', [1, 2])).toBe('- 1\n- 2')
     expect(readableToolInput('Tool', {})).toBe('{}')
   })
+
+  it('formats Antigravity run_command, read_file, edit_file, and write_file identically to Bash/Read/Edit/Write', () => {
+    expect(readableToolInput('run_command', { CommandLine: 'git status', toolSummary: 'Git status check', WaitMsBeforeAsync: 5000 }))
+      .toBe('Git status check\n$ git status\nWaitMsBeforeAsync: 5000')
+    expect(readableToolInput('read_file', { Path: '/repo/a.py', StartLine: 10, EndLine: 40 }))
+      .toBe('/repo/a.py (lines 10-40)')
+    expect(readableToolInput('edit_file', { Path: '/repo/a.py', Target: 'old', Replacement: 'new' }))
+      .toBe('/repo/a.py\n- old\n+ new')
+    expect(readableToolInput('edit_file', { Path: '/repo/a.py', Edits: [{ Target: 'a', Replacement: 'b' }, { Target: 'c', Replacement: 'd' }] }))
+      .toBe('/repo/a.py\n- a\n+ b\n\n- c\n+ d')
+    expect(readableToolInput('write_file', { Path: '/repo/n.md', Content: 'hello' }))
+      .toBe('/repo/n.md\n\nhello')
+  })
 })

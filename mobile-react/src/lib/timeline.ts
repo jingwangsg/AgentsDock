@@ -307,6 +307,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
   const providerInteractionRows = new Map<string, SystemRow>()
   const providerInterruptionRows = new Map<string, SystemRow>()
   const deferredRows = new Map<string, SystemRow>()
+  const errorMessagesByRun = new Map<string, Set<string>>()
   const queuedInputFileIds = new Map<string, string[]>()
   const suppressedProviderEchoRuns = new Set<string>()
   let active: Turn | null = null
@@ -678,12 +679,24 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
     }
     const timelineError = isTimelineError(event)
     if (timelineError) {
+      const normalizedError = normalizeAssistantOutput(eventErrorText(event))
       const terminalTurn: Turn | null = event.run_id ? turnFor(event) : active
       if (terminalTurn) {
         terminalTurn.finishedAt = event.ts
         terminalTurn.finishedSeq = event.seq
         terminalTurn.failedAt = event.ts
         if (active?.key === terminalTurn.key) active = null
+      }
+      if (event.type === 'turn_finished') {
+        // A failed turn_finished that follows an explicit error for the same run
+        // with no new detail (either empty or repeating the same message) must
+        // not append a redundant "Turn Finished" red card.
+        const priorErrors = runId ? errorMessagesByRun.get(runId) : undefined
+        if (priorErrors && (!normalizedError || priorErrors.has(normalizedError))) continue
+      } else if (runId) {
+        const seen = errorMessagesByRun.get(runId) ?? new Set<string>()
+        if (normalizedError) seen.add(normalizedError)
+        errorMessagesByRun.set(runId, seen)
       }
       items.push({ kind: 'system', key: `event:${event.id}`, seq: event.seq, event })
       continue
@@ -745,7 +758,14 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
       if (event.backend === 'gemini' && event.type === 'assistant_text' && event.delta === true && event.item_id && text) {
         const previous = turn.assistant.at(-1)
         if (previous?.delta === true && previous.item_id === event.item_id) {
-          turn.assistant[turn.assistant.length - 1] = { ...previous, text: (previous.text ?? '') + text }
+          if (previous.merged_through_seq == null || event.seq > previous.merged_through_seq) {
+            const mergedThrough = event.merged_through_seq ?? previous.merged_through_seq
+            turn.assistant[turn.assistant.length - 1] = {
+              ...previous,
+              text: (previous.text ?? '') + text,
+              ...(mergedThrough != null ? { merged_through_seq: Math.max(previous.merged_through_seq ?? 0, mergedThrough) } : {}),
+            }
+          }
         } else if (text.trim()) turn.assistant.push(event)
       } else if (event.backend === 'gemini' && event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
         // A truncated replay can start halfway through a native item. The terminal snapshot restores its full answer.
@@ -911,7 +931,7 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
       // Each native text item is a message, with the activity before it as its trace. As on the Mac, a message ends
       // its trace only when activity follows it: what comes after the answer alone, such as the turn's code diff,
       // joins the trace before the answer.
-      const segments: Array<{ trace: Event[]; messages: Event[] }> = [{ trace: [], messages: [] }]
+      const segments: Array<{ trace: Event[]; messages: Event[]; after?: Event }> = [{ trace: [], messages: [] }]
       let after: Event[] = []
       for (const event of [...item.assistant, ...item.trace].sort((a, b) => activityEventSequence(a) - activityEventSequence(b) || a.seq - b.seq)) {
         const segment = segments.at(-1)!
@@ -922,23 +942,34 @@ export function projectTimeline(events: Event[], knownFiles: AgentFile[], backen
         } else if (!segment.messages.length) segment.trace.push(event)
         else if (event.type === 'tool_started' || event.type === 'tool_finished' || isPublicCommentary(event)
           || ((event.type === 'reasoning_summary' || event.type === 'reasoning_text') && messageText(event).trim())) {
-          segments.push({ trace: [...after, event], messages: [] })
+          segments.push({ trace: [...after, event], messages: [], after: segment.messages.at(-1) })
           after = []
         } else after.push(event)
       }
       segments.at(-1)!.trace.push(...after)
       for (const [index, segment] of segments.entries()) {
         const open = index === segments.length - 1 && !segment.messages.length
+        const segmentAfterSeq = segment.after?.seq ?? item.afterSeq
+        const segmentThroughSeq = segments[index + 1]?.after?.seq ?? item.throughSeq
         if ((open && (!item.finishedAt || item.stoppedAt)) || traceHasContent(segment.trace)) {
           rows.push({
             kind: 'trace', key: `${item.key}:trace:${segment.trace[0]?.id ?? index}`, seq: segment.trace[0]?.seq ?? item.seq,
             runId: item.runId, events: segment.trace, promotedCommentaryIds: [], active: open && !item.finishedAt,
+            ...(segmentAfterSeq != null ? { afterSeq: segmentAfterSeq } : {}),
+            ...(segmentThroughSeq != null ? { throughSeq: segmentThroughSeq } : {}),
             ...(open && item.stoppedAt ? { stoppedAt: item.stoppedAt } : {}),
             backend: turnBackend,
           })
         }
-        for (const message of segment.messages) {
-          rows.push({ kind: 'message', key: `${item.key}:assistant:${message.id}`, seq: message.seq, role: 'assistant', events: [message], files: [] })
+        if (segment.messages.length) {
+          rows.push({
+            kind: 'message',
+            key: `${item.key}:assistant:${segment.messages[0].id}`,
+            seq: segment.messages[0].seq,
+            role: 'assistant',
+            events: segment.messages,
+            files: [],
+          })
         }
       }
       if (item.stoppedAt && segments.at(-1)!.messages.length) {
@@ -1510,10 +1541,24 @@ function truncateJobPreview(value: string, limit = JOB_PREVIEW_CHARACTER_LIMIT):
   return `${value.slice(0, Math.max(0, limit - 1)).trimEnd()}…`
 }
 
+export function eventErrorText(event: Event): string {
+  for (const value of [event.error, event.message, event.output, event.text]) {
+    if (typeof value === 'string') {
+      if (value.length > 0) return value
+      continue
+    }
+    if (value != null) {
+      try { return JSON.stringify(value) } catch { return String(value) }
+    }
+  }
+  return ''
+}
+
 export function isTimelineError(event: Event): boolean {
   if (traces.has(event.type)) return false
   if (event.type === 'turn_finished' && event.stopped !== true && typeof event.exit_code === 'number' && event.exit_code !== 0) return true
-  return event.type === 'error' || event.type.endsWith('_error') || event.is_error === true || event.error != null
+  const hasErrorPayload = typeof event.error === 'string' ? event.error.trim().length > 0 : event.error != null
+  return event.type === 'error' || event.type.endsWith('_error') || event.is_error === true || hasErrorPayload
 }
 
 export function providerInteractionAuditKey(event: Event): string | null {

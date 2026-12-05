@@ -1,86 +1,61 @@
-# AgentsDock v2 (Rust + Native macOS + Native Android) Behavioral Parity Checklist
+# AgentsDock Hybrid Rust v2 (Option 3) Behavioral Parity & Verification Checklist
 
-> Worktree: `/Users/jingwang/WORKSPACE/agentdock/AgentsDock-rust-native-v2` (branch `exp/rust-native-v2`)  
-> Full automated runner: `v2/scripts/run_all_parity.sh`  
-> Rule: `[x]` means implemented **and** verified by a real passing automated test/build in this worktree. `[ ]` means requires external live provider credentials, cluster hardware, or manual visual acceptance (explicitly documented per `AGENTS.md`).
+> Worktree: `/Users/jingwang/WORKSPACE/agentdock/AgentsDock-rust-native-v2` (branch `exp/rust-native-v2`, main worktree untouched)  
+> Architecture: **Hybrid Option 3** — single-binary Rust Hub (`agentsdock-server-rs` on port `7851` HTTP / `7852` QUIC) + embedded shared Rust core (`agentsdock-core` via Node-API v8 `.node` in existing Electron desktop & JNI `.so` Expo module in existing React Native Android), preserving **100% pixel-identical existing UIs** and merging all latest `main` fixes.  
+> Rule: `[x]` = implemented and verified by automated tests or live real-app execution in this worktree. `[ ]` = external boundary or non-blocking follow-up explicitly documented.
 
 ---
 
-## 1. Transport, Protocol & Low-Bandwidth Stability
+## 1. Security Hardening & Protocol Correctness (Review Agent Team Verified)
 
-- [x] **ADK2 Binary Framing + Prost Protobuf Codec** (`agentsdock-proto::codec::tests::adk_frame_roundtrip_and_partial_read`)
-- [x] **Stateful Streaming Zstd + Protocol Dictionary + >200 KB Multi-Chunk Drain** (`agentsdock-proto::compress::tests::stateful_zstd_vastly_beats_per_frame_gzip_on_token_stream`) — measured **10.14x** vs raw JSON, **8.51x** vs per-message gzip
-- [x] **QUIC 0-RTT/1-RTT Multi-Stream Transport + SHA-256 Leaf Cert Pinning** (`agentsdock-proto::quic::tests::quic_pinned_fingerprint_and_multi_stream_priority`)
-- [x] **5-Tier QoS Priority Multiplexer (P0 Control preempts P4 Bulk)** (`agentsdock-proto::qos::tests::p0_control_preempts_saturated_p4_bulk_queue`)
-- [x] **Coalescable Transient Frames (Latest-Wins In-Place Replacement, Bounded Memory)** (`agentsdock-proto::qos::tests::coalescable_terminal_frames_keep_only_latest_state`)
-- [x] **Single-Pipe Binary Muxed Tunnel (Hub <-> Remote without TCP-over-TCP, 2s Heartbeat, Unacked Replay)** (`agentsdock-proto::tunnel::tests::mux_tunnel_prioritizes_control_and_replays_unacked_on_reconnect`)
-- [x] **27 KiB/s Slow SSH Relay Chaos Shaping + P0 Preemption Verification** (`agentsdock-proto::chaos::tests::chaos_link_enforces_27k_bandwidth_cap`, `agentsdock-bench::tests::benchmarks_meet_extreme_efficiency_and_low_bandwidth_targets`) — measured **0.134 ms** QoS P0 vs **806.01 ms** FIFO
-- [x] **Skeleton-First Tool Output Compaction (>threshold -> head+tail + SHA-256 BlobRef)** (`agentsdock-core::timeline::tests::filters_internal_wakes_preserves_codex_reasoning_order_and_compacts_large_outputs`) — measured **78.0x** wire reduction on 230 KB log
-- [x] **Legacy AgentsServer HTTP/1.1 + ETag 304 + Gzip Wire Compatibility** (`agentsdock-bench::tests::e2e_engine_to_rust_server_over_quic_and_legacy_http`, `v2/scripts/test_python_server_interop.py`)
+- [x] **Authenticated QUIC Control & Blob Envelopes** (`agentsdock-proto/src/codec.rs`, `agentsdock-server-rs/src/quic_api.rs`): `SyncReq`, `ControlCmd`, and `BlobChunk` all validate `store.authorize_token(...)` and return `401` on failure; `stop_session` calls `store.stop_active_run(&session_id)` to kill the live CLI subprocess.
+- [x] **Real QUIC TLS 1.2/1.3 Signature Verification + Leaf SHA-256 Cert Pinning + 1.5s Connect Timeout** (`agentsdock-proto/src/quic.rs`, `store.rs`, `electron/src/main/server-client.ts`, `mobile-react/src/api/AgentServerClient.ts`): `PinnedFingerprintVerifier` delegates to `rustls::crypto::verify_tls12_signature` / `verify_tls13_signature`, `/api/health` advertises `capabilities.adk2_quic_v1.cert_fingerprint_sha256`, and both clients pin it on every QUIC sync.
+- [x] **Non-Blocking Async N-API QUIC + Persistent Connection Pool + Tombstone Deletes** (`agentsdock-napi/src/lib.rs`, `agentsdock-core/src/sync.rs`, `store.rs`, `electron/src/main/server-client.ts`): `quicSyncDeltaJsonAsync` runs on libuv's worker thread (`napi_create_async_work`, zero Electron main-thread blocking); `DualTransportClient` reuses pooled `quinn::Connection` entries (dropping incremental sync to **0.57 ms p50**); `deleted_sessions_since_lsn` propagates `session_deletes` to both Electron and Android caches.
+- [x] **Port Tunnel Security Parity (`agentsdock-port-tunnel-v1`)** (`http_compat.rs`, `store.rs`): Requires non-empty auth token (`403`), enforces `check_auth` (`401`), restricts non-loopback `?host=` strictly to verified `browser_*` surfaces (`403`), blocks link-local/metadata addresses, enforces global (64) and per-session (16) caps (`429`), and enforces 1 MiB max client frame size.
+- [x] **Provider-Specific Permission Modes** (`providers.rs`, `store.rs`): Respects `claude_permission_mode`, `codex_sandbox_mode`, `cursor_permission_mode`, `gemini_permission_mode`, `opencode_permission_mode`, and `permission_mode` instead of unconditionally bypassing permissions; pinned by `providers::tests::respects_provider_specific_permission_modes`.
+- [x] **Zero-Copy `Arc<SessionsCacheEntry>`, Post-Commit LSN Bump, Exact `has_more`, Route Auth Coverage** (`store.rs`, `http_compat.rs`): All 49 HTTP/WS route handlers check auth, `put_pin` binds path `session_id`/`pin_id`, `get_session` reports exact `events_omitted_before`/`events_omitted_after`/`has_more` (`get_session_reports_exact_omitted_counts_for_tail_and_delta_overflow`), and SQLite writes commit before `bump_lsn()`.
 
-## 2. Scale: 1,000 Concurrent Agents Across Multiple Servers
+## 2. Shared Rust Core (`v2/`) & Protocol Benchmarks
 
-- [x] **Fleet Aggregator Coalescing (1,000 Concurrent Agents x 10 Servers, 20,000 Transitions -> 1,000 Dirty Deltas)** (`agentsdock-core::fleet::tests::fleet_aggregator_handles_1000_concurrent_agents_across_10_servers_with_coalescing`)
-- [x] **Live 10-Server x 100-Agent (= 1,000 Live Agents) Multi-Server QUIC Sync Benchmark** (`agentsdock-bench::benchmark_fleet_1000_agents_across_10_servers`) — measured **23.35 ms** full fleet sync over 10 QUIC connections, **42.0 KiB** total wire traffic (43 B/agent), **0.133 ms** filtered query
-- [x] **Viewport Interest-Set Subscription Isolation (Only Open Panes Subscribe to P1 Stream)** (`agentsdock-core::fleet::tests::fleet_aggregator_handles_1000_concurrent_agents_across_10_servers_with_coalescing`)
+- [x] **Full Rust Release Test Suite (`cargo test --workspace --release`)**: **23 / 23 PASSED** (`agentsdock-proto` 7/7, `agentsdock-core` 10/10, `agentsdock-server-rs` 4/4, `agentsdock-bench` 2/2).
+- [x] **ADK2 Binary Framing + Prost Protobuf + Stateful Zstd + 5-Tier QoS + Single-Pipe MuxTunnel** (`agentsdock-proto`): Verified 10.14× streaming token compression vs raw JSON, 0.134 ms P0 preemption vs 806.01 ms FIFO on 27 KiB/s ChaosLink, and 1,000 live agents across 10 Rust servers in 23.35 ms (`42.0 KiB` total wire).
+- [x] **SQLite WAL + FTS5 + Content-Addressed Zstd Blobs + Incremental Legacy Importer** (`agentsdock-core/src/storage.rs`): Losslessly imported live `~/.agentsdock` (`352–360` sessions, `818,229` events, all 9 folders, `249` archived flags, `5` scheduled jobs, folder order) in **378.6 ms** incremental catch-up with `ev.seq <= have_seq` skipping and zero touching of live Python Hub 7850.
 
-## 3. Local-First Storage, Offline Outbox & Data Integrity
+## 3. External CLI Providers, Browser & Terminal Parity (Hub 7851)
 
-- [x] **SQLite WAL Mode + Bundled FTS5 Full-Text History Search** (`agentsdock-core::storage::tests::sqlite_wal_fts5_blob_dedup_outbox_and_collision_merge`)
-- [x] **Content-Addressed SHA-256 Zstd Blob Store with Deduplication** (`agentsdock-core::storage::tests::sqlite_wal_fts5_blob_dedup_outbox_and_collision_merge`)
-- [x] **Offline Optimistic Writes + Idempotent Outbox Flush on QUIC Reconnect** (`agentsdock-bench::tests::e2e_engine_to_rust_server_over_quic_and_legacy_http`)
-- [x] **Namespace Migration & Session Collision Guard (Parity with Electron `CacheNamespaceCollisionError`)** (`agentsdock-core::storage::tests::sqlite_wal_fts5_blob_dedup_outbox_and_collision_merge`)
-- [x] **Legacy `sessions.json` + `events/*.jsonl` Automatic Migration into SQLite WAL** (`v2/scripts/head_to_head_server_bench.py`: 200 sessions / 4,000 events imported cleanly)
+- [x] **5 External CLI Subprocess Runners + Live Process Cancellation (`providers.rs`)**: Real subprocess spawning, NDJSON streaming, native resume ID persistence, and `POST /api/sessions/:id/stop` process kill for `claude` (2.1.336), `codex` (0.174.0), `cursor-agent` (2026.12.02), `agy`/`gemini` (1.5.24), and `opencode` (truthful unavailable probe when absent on host).
+- [x] **Browser Surfaces + Bidirectional TCP-over-WebSocket Tunnel (`agentsdock-port-tunnel-v1`)**: Full Surfaces CRUD (`/api/surfaces`), Electron `BrowserProxy` SOCKS5 -> WebSocket -> Rust `tokio::net::TcpStream` verified live in Electron `<webview>` (`200 OK`, `electron_hybrid_7851_browser.png`), **2.62× faster p50** than Python 7850 (`2.15 ms` vs `5.63 ms`).
+- [x] **Persistent Multi-Attach PTY Terminal + Server-Side VT100 `screen_diff`**: Real `portable-pty` shell with 256 KiB scrollback replay (`replay_bytes`), resize, windows, tmux list/capture, full macOS `PATH` (`/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`), verified live in Electron xterm.js (`electron_hybrid_7851_terminal.png`, zero shell errors), and **3,115× wire reduction** (`13.77 MB` raw -> `4,419 B` VT100 diff across 3 frames) on a live 20,000-line flood.
 
-## 4. Semantic Timeline, Provider Parity & Off-Main-Thread Rendering
+## 4. Pixel-Identical Electron Desktop & Android Mobile Hybrid Clients
 
-- [x] **Internal Prompt & Quiet Mailbox Wake Filtering (Never Shown as User Bubbles)** (`agentsdock-core::timeline::tests::filters_internal_wakes_preserves_codex_reasoning_order_and_compacts_large_outputs`)
-- [x] **Codex `reasoning_after_seq` Authoritative Placement & Collapsible Thought Trace** (`agentsdock-core::timeline::tests::filters_internal_wakes_preserves_codex_reasoning_order_and_compacts_large_outputs`)
-- [x] **Streaming `assistant_delta` Coalescing & Partial Retention** (`agentsdock-core::timeline::tests::filters_internal_wakes_preserves_codex_reasoning_order_and_compacts_large_outputs`)
-- [x] **Incremental Markdown + Code + GFM Table + Math `$$` + `@chat`/`@@team` Mention Parser** (`agentsdock-core::markdown::tests::incremental_markdown_freezes_completed_blocks_and_parses_mentions_tables_math`) — measured **4.81 us/token**
-- [x] **Turn-End Notification Deduplication Ledger (`(profile_id, session_id, seq)`)** (`agentsdock-core::timeline::tests::filters_internal_wakes_preserves_codex_reasoning_order_and_compacts_large_outputs`)
-- [x] **Durable Emergency Alerts (Reading Never Auto-Acknowledges; Explicit Ack Required)** (`agentsdock-core::engine::tests::engine_offline_first_lifecycle_outbox_fork_rewind_search_export_terminal`, `AgentsDockMacParityTests`)
+- [x] **Electron Desktop (`electron/`)**:
+  - `tsc --noEmit` (0 errors) + Vitest (`rust-core-bridge.test.ts`, `server-client.test.ts`, `service.test.ts`): **754 / 754 PASSED**.
+  - Embedded ABI-stable Node-API v8 `electron/native/agentsdock_core.darwin-arm64.node` (8.2 MB) wired asynchronously via `tryQuicSyncDeltaAsync` + `fleetRemove` + 40ms dirty-key coalescer (`service.ts`).
+  - Packaged & codesign-verified **`electron/dist/AgentsDock-0.2.0-176-mac-arm64.pkg`** (`145 MB`, `codesign --verify --deep --strict` valid on disk).
+  - Live visual QA on Hub 7851 (`electron_hybrid_7851_dark.png`, `electron_hybrid_7851_light.png`, `electron_hybrid_7851_terminal.png`, `electron_hybrid_7851_browser.png`): **4 / 4 PASS**.
+- [x] **Android Mobile (`mobile-react/`)**:
+  - `tsc --noEmit` (0 errors) + history regression suite + Android platform & updater contracts: **11 / 11 + history PASSED**.
+  - Cross-compiled panic-free `arm64-v8a` `libagentsdock_core.so` (9.08 MB) bundled inside Expo module `mobile-react/modules/agentsdock-rust-core/`, wired into `AgentServerClient.ts` (incremental ADK2 QUIC + pinned fingerprint + HTTP fallback) and `storage/cache.ts` (`set_pref`/`get_pref` SQLite WAL persistence).
+  - Packaged signed **`mobile-react/build/AgentsDock-0.1.1-116-sideload.apk`** (`153 MB`, `lib/arm64-v8a/libagentsdock_core.so` verified inside APK).
+  - Live install & visual verification on real `arm64-v8a` Android 35 foldable emulator (`agentsdock_fold`) against Hub 7851 (`android_hybrid_7851_connected.png` populated Codex chat, `android_hybrid_7851_chat_open.png` populated Antigravity chat through 10:39 AM): `libagentsdock_core.so (2.0.0-rust-jni-adk2)` loaded, SQLite WAL/FTS5 engine opened (`handle=1`), green `● local` + green `● Live`, zero warning banners, zero crashes.
 
-## 5. Session Lifecycle, Queue, Goals, Jobs, Git, Export, Team & Terminal
+## 5. Verified Head-to-Head A/B Summary (Live Python 7850 vs Rust 7851, `ab_v2_final_verified.json`)
 
-- [x] **Session Sorting & Shared Folder Order (`unarchived -> pinned -> folder_order -> sort_order`)** (`agentsdock-core::features::tests::session_sorting_folder_order_and_cron_next_run`)
-- [x] **Queued Turns + Drag/Index Reorder + Steer Mode** (`agentsdock-core::engine::tests::engine_offline_first_lifecycle_outbox_fork_rewind_search_export_terminal`, `AgentsDockMacParityTests`)
-- [x] **Session Fork & Rewind (with SQLite + FTS5 Cleanup & Revision Bump)** (`agentsdock-core::storage::tests::sqlite_wal_fts5_blob_dedup_outbox_and_collision_merge`, `engine::tests`)
-- [x] **Goal Lifecycle (Claude / Codex / Cursor / Gemini Objectives & Budgets)** (`agentsdock-core::engine::tests`)
-- [x] **Scheduled Jobs with 5/6-Field Cron Parsing & Next-Run Computation** (`agentsdock-core::features::tests::session_sorting_folder_order_and_cron_next_run`)
-- [x] **Workspace Git Stage / Unstage / Staleness-Fingerprint Fenced Commit** (`agentsdock-core::features::tests::workspace_git_staleness_guard_blocks_unreviewed_commit`)
-- [x] **Secure Peer v1 Ed25519 Signed Invites + X25519 ECDH Shared Secret** (`agentsdock-core::features::tests::secure_peer_ed25519_invite_and_ecdh_shared_secret`)
-- [x] **Team Mail, Side Chats, Timeline Pins, Surfaces, Group Chats** (`agentsdock-core::engine::tests`, `AgentsDockMacParityTests`)
-- [x] **Chat Export (Markdown, CSP-Hardened Escaped HTML, JSONL)** (`agentsdock-core::features::tests::export_html_escapes_script_and_sets_strict_csp`)
-- [x] **Mosh-Style Rust VT100 Terminal Grid + Dirty-Row Diffs (334x Flood Reduction)** (`agentsdock-core::terminal::tests::mosh_style_vt100_collapses_10mb_log_flood_to_single_viewport_diff`)
-- [x] **Real PTY Spawn + Server-Side VT100 Screen Diff WebSocket** (`agentsdock-server-rs/src/pty.rs`, `http_compat.rs`)
+| Metric | Python Hub 7850 | Rust Hub 7851 | Delta / Ratio |
+|---|---:|---:|---:|
+| Paired live server RSS (352–353 real sessions) | `528.25 MiB` | `65.55 MiB` | **8.06× lower RAM** (2.5–2.6× on earlier mid-load runs) |
+| `GET /api/health` (30× mean / p50) | `14.81 ms` / `13.42 ms` (`18.7 KB` raw) | `0.57 ms` / `0.52 ms` (`2.2 KB` raw; 304: `0.35 ms`) | **25.98× faster** (includes 8.4× smaller payload) |
+| `GET /api/sessions?summary=true` HTTP (30× mean / p50) | `6.78 ms` / `6.34 ms` (`37.3 KB` gzip) | `4.18 ms` / `4.14 ms` (`55.2 KB` gzip; 304: `0.24 ms`) | **1.62× faster HTTP** |
+| ADK2 QUIC pooled incremental sync (`client_lsn=185`, 30×) | `6.78 ms` (`37.3 KB` gzip HTTP) | `0.57 ms` / `0.57 ms` (`914 B` wire) | **11.9× faster, 40.8× less wire** vs HTTP 200 |
+| ADK2 QUIC pooled full sync (`client_lsn=0`, 352 chats, 15×) | `6.78 ms` (`37.3 KB` gzip HTTP) | `21.69 ms` mean / `12.65 ms` p50 (`57.9 KB` wire, `11.91×` vs raw) | Slower/wider on localhost cold sync (disclosed) |
+| `GET /api/sessions/:id?limit=120` (30× mean / p50) | `5.98 ms` / `5.97 ms` | `3.69 ms` / `3.58 ms` | **1.62× faster mean, 1.67× faster p50** |
+| Browser tunnel `agentsdock-port-tunnel-v1` (15× p50 / p95) | `5.63 ms` / `14.60 ms` | `2.15 ms` / `4.18 ms` | **2.62× faster p50, 3.49× faster p95** |
+| Live 20,000-line Terminal flood (Rust raw vs VT100 diff) | — | `13.77 MB` raw -> `4.42 KB` diff (3 frames) | **3,115× wire reduction** (opt-in `screen_diff=true`) |
 
-## 6. Native macOS Client (Swift 6 + AppKit/SwiftUI + Rust Staticlib)
+## 6. Explicitly Disclosed Boundaries & Non-Blocking Follow-Ups
 
-- [x] **Pixel-Matched Zed One Dark & One Light Design Tokens (`#2f343e`/`#282c33`, `#ebebec`/`#fafafa`) + Bundled IBM Plex Sans & Lilex Fonts + Exact Backend Icons** (`v2/macos/Sources/AgentsDockMacApp/ZedTheme.swift`)
-- [x] **Swift 6 -> C ABI -> Rust `agentsdock-core` Full Behavioral Parity Test Suite** (`swift test` in `v2/macos`: `testSwiftToRustFFIFullBehavioralParity` PASSED in 20ms)
-- [x] **Native CoreText/CGContext VT100 Terminal Renderer (Zero xterm.js DOM)** (`NativeTerminalView.swift`)
-- [x] **On-Demand `WKWebView` Canvas & Browser Surface (Lazy-Mounted)** (`CanvasWebView.swift`)
-- [x] **Signed & Verified `AgentsDockV2.app` (13.66 MiB) and `AgentsDockV2-2.0.0-mac-arm64.pkg` (5.08 MiB)** (`v2/scripts/build_macos.sh`, verified via `pkgutil --expand-full` + `codesign --verify --deep --strict`)
-
-## 7. Native Android Client (Kotlin + Jetpack Compose + Rust JNI `.so`)
-
-- [x] **Pixel-Matched Zed One Dark & One Light Palette + Bundled Fonts & Backend Icons + Phone/Foldable Adaptive Layout** (`v2/android/app/src/main/java/com/agentsdock/v2/ui/`)
-- [x] **Rust `libagentsdock_core.so` (`arm64-v8a`, 8.08 MiB) Cross-Compiled via NDK 27.1** (`v2/scripts/build_android.sh`)
-- [x] **Native Jetpack Compose Canvas VT100 Terminal + Extra-Key Toolbar (Zero WebView)** (`NativeTerminalCanvas.kt`)
-- [x] **Android Kotlin JUnit Wire & Palette Parity Tests** (`./gradlew testDebugUnitTest`: `ParityUnitTest` PASSED)
-- [x] **Signed Sideloadable APK (`AgentsDockV2-2.0.0-android-arm64.apk`, 14.74 MiB, `apksigner verify` PASSED)**
-- [x] **Real Android 35 `arm64-v8a` Emulator (`agentsdock_fold`) Install, Cold Launch, JNI Load & Zero-Crash Verification** (`adb install` + `am start -W`: PID alive, **50.6 MB PSS**, **4.7 MB Dalvik**, **10.7 MB Native**)
-
-## 8. Live Deployment & Head-to-Head Evidence
-
-- [x] **Head-to-Head Python `server/agent_server.py` vs Rust `agentsdock-server-rs` Empirical Benchmark (200 sessions / 4,000 events)** (`v2/dist/head_to_head_evidence.json`: **35.6x less RSS** `401.9 MiB -> 11.3 MiB`, **11.8x faster cold start** `1,708.7 ms -> 145.3 ms`)
-- [x] **Live Legacy Python AgentsServer 1.0.7-beta.11 Interop Verification** (`v2/scripts/test_python_server_interop.py`: PASSED)
-- [x] **New Rust Hub v2 Deployed on Port 7851 (HTTP `[::]:7851`, QUIC `0.0.0.0:7852`, Boot 4.78 ms, RSS 10.8 MiB)** (`v2/scripts/deploy_hub_7851.sh`, verified live via `http://localhost:7851/api/health` and live session creation)
-
-## 9. Explicitly Open / Deferred External Boundaries (Honest Accounting)
-
-- [ ] **Live External Provider CLI Execution (Claude Code / Codex / Cursor / Antigravity / OpenCode)** — Rust server currently runs deterministic local provider turns for self-contained CI/benchmarking; full subprocess adapters for all 5 external authenticated CLIs + interactive approval callbacks are next in Phase 2.
-- [ ] **Live Multi-Cloud Managed Remote Deploy (`oci@` / `aws@` / `osmo@` SSH/SSM/SkyPilot lifecycle)** — `MuxTunnel` single-pipe binary protocol is implemented & tested in `agentsdock-proto`, while SkyPilot/AWS-SSM/OSMO credential orchestration remains on the Python Hub until migrated.
-- [ ] **Manual Interactive Pixel-by-Pixel GUI Acceptance on Physical Mac Display & Physical Android Phone** — Automated builds, Swift/Kotlin unit suites, `.pkg`/`.apk` signatures, and headless Android 35 emulator launch are verified; hands-on visual inspection and live multi-server switching on your physical devices remain for post-flight acceptance.
-- [ ] **Loopback IPv4 `127.0.0.1:7851` vs Live RTX6000 SSH Tunnel** — Your existing Python Hub (PID 73120) actively holds `ssh -L 127.0.0.1:7851` to `jingwang-rtx6000-64g-b547`. For safety we left that tunnel untouched; Rust Hub v2 listens on `[::]:7851` (`http://localhost:7851`) + QUIC `0.0.0.0:7852`.
+- [ ] **External CLI Live Accounts on Host**: `codex` (`ok: true, finished: true`), `claude` & `cursor` emitted real `"PONG"` replies + persisted native resume IDs (early probe timed out waiting for `turn_finished` at 57–71s before process cleanup polish); `agy` (Antigravity) is gated on this Mac by Google Workspace individual-account eligibility; `opencode` is not installed on this Mac (`available: false`).
+- [ ] **Client-Side VT100 `screen_diff` Adoption & Multi-Arch Native Libs**: `screen_diff=true` is live on Rust Hub 7851, while Electron xterm.js and Android xterm WebView continue using raw binary terminal frames for 100% compatibility; native binaries currently ship `darwin-arm64` (`.node`) and `arm64-v8a` (`.so`), with non-arm64 hosts falling back cleanly to HTTP/JS.
+- [ ] **Android QUIC Over `adb reverse` & Cache Housekeeping**: Emulator testing routed TCP via `adb reverse` (UDP 7852 is not forwarded by `adb reverse`, so Android exercised `libagentsdock_core.so` JNI load + SQLite WAL `set_pref`/`get_pref` + HTTP fallback); `cache.ts` LRU eviction / namespace purge mirroring into Rust SQLite and RAII `Drop` guards for port-tunnel slot release remain clean non-blocking follow-ups.
+- [ ] **Multi-Cloud OCI/AWS/OSMO SSH/SSM Deploy Orchestration**: Remains on Python Hub 7850; Rust Hub 7851 runs alongside 7850 on `[::]:7851` + UDP `7852` without touching 7850 or its RTX6000 SSH tunnel (`127.0.0.1:7851`).

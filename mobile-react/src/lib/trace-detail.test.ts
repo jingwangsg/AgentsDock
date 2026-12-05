@@ -198,4 +198,17 @@ assert(
 )
 assert(pairedTraceItems[5].kind === 'event' && pairedTraceItems[5].seq === 507, 'trailing thought stays in place')
 
+assert(
+  toolTraceHeadline({ tool: { name: 'run_command', input: { CommandLine: 'pytest -q', toolSummary: 'Run tests' } } }) === 'pytest -q',
+  'toolTraceHeadline prefers Antigravity CommandLine',
+)
+assert(
+  toolTraceHeadline({ tool: { name: 'run_command', input: { toolSummary: 'Check cluster' } } }) === 'Check cluster',
+  'toolTraceHeadline falls back to Antigravity toolSummary',
+)
+assert(
+  toolTraceHeadline({ tool: { name: 'edit_file', title: 'File server/agent_server.py', input: { Path: 'server/agent_server.py' } } }) === 'File server/agent_server.py',
+  'toolTraceHeadline falls back to tool.title before tool.name',
+)
+
 console.log('trace detail bounds passed')

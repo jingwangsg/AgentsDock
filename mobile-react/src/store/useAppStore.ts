@@ -6064,7 +6064,7 @@ useAppStore.subscribe((state, previous) => {
   const states = sessionId ? Object.values(state.subagentsBySession[sessionId] ?? {}) : []
   const owner = sessionId ? state.snapshots[sessionId]?.session.backend : undefined
   const liveChild = sessionId
-    ? subagentsFromEvents([...openChatEventsWhileActive(state) ?? [], ...states], owner === 'claude' || owner === 'codex' || owner === 'cursor' ? owner : undefined).some(isSubagentActive)
+    ? subagentsFromEvents([...openChatEventsWhileActive(state) ?? [], ...states], owner === 'claude' || owner === 'codex' || owner === 'cursor' || owner === 'gemini' ? owner : undefined).some(isSubagentActive)
     : false
   const wanted = sessionId && state.connected && liveChild ? sessionId : null
   // When a turn ends or polling stops, fetch once more: final child statuses arrive after either. The turn-end fetch
@@ -6859,7 +6859,14 @@ function startSessionSummaryStream(): void {
   })
 }
 
+let summaryBatchTimer: ReturnType<typeof setTimeout> | null = null
+let summaryCacheSaveTimer: ReturnType<typeof setTimeout> | null = null
+const pendingSummaryBatch = new Map<string, Session>()
+
 function stopSessionSummaryStream(): void {
+  if (summaryBatchTimer) { clearTimeout(summaryBatchTimer); summaryBatchTimer = null }
+  if (summaryCacheSaveTimer) { clearTimeout(summaryCacheSaveTimer); summaryCacheSaveTimer = null }
+  pendingSummaryBatch.clear()
   backgroundTurnIds.clear()
   stopGroupChatStream()
   const stop = summaryStreamStop
@@ -6867,43 +6874,91 @@ function stopSessionSummaryStream(): void {
   stop?.()
 }
 
-function applyPushedSessionSummary(scope: ConnectionScope, incoming: Session): void {
+function flushPendingSummaryBatch(scope: ConnectionScope): void {
+  if (summaryBatchTimer) { clearTimeout(summaryBatchTimer); summaryBatchTimer = null }
+  if (!pendingSummaryBatch.size) return
+  const batch = Array.from(pendingSummaryBatch.values())
+  pendingSummaryBatch.clear()
   const get = useAppStore.getState
   if (!connectionIsCurrent(scope) || !get().connected || !scope.client.isValidated) return
-  const before = get().sessions.find(session => session.id === incoming.id)
-  const terminal = incoming.latest_agent_event_type === 'turn_finished' || incoming.latest_agent_event_type === 'turn_stopped'
-  const newTerminal = terminal && incoming.latest_event_type !== 'turn_started'
-    && (incoming.latest_agent_event_seq ?? 0) > (before?.latest_agent_event_seq ?? 0)
-  const background = NativeAppState.currentState !== 'active'
-  if (background && (!backgroundTurnIds.has(incoming.id) || !newTerminal)) return
   const sessionRead = sessionMutations.captureRead()
+  const background = NativeAppState.currentState !== 'active'
+  const newlyTerminalIds: string[] = []
   let changed = false
   useAppStore.setState(state => {
-    const sessions = before
-      ? state.sessions.map(value => value.id === incoming.id ? sessionMutations.reconcileIncoming(value, incoming, sessionRead) : value)
-      : [...state.sessions, incoming]
-    changed = !before || sessions.some((value, index) => value !== state.sessions[index])
-    if (!changed) return {}
-    // The running set follows the row so the health poll does not notify this turn end again.
+    const byId = new Map(state.sessions.map(session => [session.id, session]))
     let activeSessionIds = state.activeSessionIds
-    // turn_started is not an agent-visible event: latest_agent_event_type still names the previous
-    // turn's end when a run starts, so the running set would be cleared at the start of every run.
-    if (incoming.latest_event_type === 'turn_started' && !activeSessionIds.has(incoming.id)) activeSessionIds = new Set([...activeSessionIds, incoming.id])
-    else if (terminal && activeSessionIds.has(incoming.id)) { activeSessionIds = new Set(activeSessionIds); activeSessionIds.delete(incoming.id) }
+    let activeCloned = false
+    const ensureMutableActive = (): Set<string> => {
+      if (!activeCloned) { activeSessionIds = new Set(activeSessionIds); activeCloned = true }
+      return activeSessionIds
+    }
+    for (const incoming of batch) {
+      const before = byId.get(incoming.id)
+      const terminal = incoming.latest_agent_event_type === 'turn_finished' || incoming.latest_agent_event_type === 'turn_stopped'
+      const newTerminal = terminal && incoming.latest_event_type !== 'turn_started'
+        && (incoming.latest_agent_event_seq ?? 0) > (before?.latest_agent_event_seq ?? 0)
+      if (background && (!backgroundTurnIds.has(incoming.id) || !newTerminal)) continue
+      const next = before ? sessionMutations.reconcileIncoming(before, incoming, sessionRead) : incoming
+      if (!before || next !== before) {
+        byId.set(incoming.id, next)
+        changed = true
+      }
+      if (newTerminal) newlyTerminalIds.push(incoming.id)
+      // turn_started is not an agent-visible event: latest_agent_event_type still names the previous
+      // turn's end when a run starts, so the running set would be cleared at the start of every run.
+      if (incoming.latest_event_type === 'turn_started' && !activeSessionIds.has(incoming.id)) {
+        ensureMutableActive().add(incoming.id)
+      } else if (terminal && activeSessionIds.has(incoming.id)) {
+        ensureMutableActive().delete(incoming.id)
+      }
+    }
+    if (!changed) return {}
+    const sessions = Array.from(byId.values())
     return { sessions, activeSessionIds, profiles: updateProfileRuntime(state.profiles, scope.profileId, { cachedUnreadCount: unreadCount(sessions) }) }
   })
   if (!changed) return
-  // When the app is in the background, even the selected chat is off screen.
-  const after = get().sessions.find(session => session.id === incoming.id)
-  if (after && newTerminal && (background || incoming.id !== get().onScreenSessionId)) {
-    void notifyOnce(scope, after, `poll:${after.latest_event_seq ?? 0}`)
+  const currentSessions = get().sessions
+  const onScreen = get().onScreenSessionId
+  for (const id of newlyTerminalIds) {
+    const after = currentSessions.find(session => session.id === id)
+    if (after && (background || id !== onScreen)) {
+      void notifyOnce(scope, after, `poll:${after.latest_event_seq ?? 0}`)
+    }
+    if (background) {
+      backgroundTurnIds.delete(id)
+      if (!backgroundTurnIds.size) stopSessionSummaryStream()
+    }
   }
-  if (background) {
-    backgroundTurnIds.delete(incoming.id)
-    if (!backgroundTurnIds.size) stopSessionSummaryStream()
+  // Debounce full-list AsyncStorage persistence during high-frequency bursts across 1,000 agents.
+  if (currentSessions.length < 32 || background) {
+    void saveCachedSessions(scope.namespace, currentSessions)
+  } else if (!summaryCacheSaveTimer) {
+    summaryCacheSaveTimer = setTimeout(() => {
+      summaryCacheSaveTimer = null
+      if (connectionIsCurrent(scope) && get().connected) {
+        void saveCachedSessions(scope.namespace, get().sessions)
+      }
+    }, 400)
   }
-  void saveCachedSessions(scope.namespace, get().sessions)
   void updateBadge(get())
+}
+
+function applyPushedSessionSummary(scope: ConnectionScope, incoming: Session): void {
+  const get = useAppStore.getState
+  if (!connectionIsCurrent(scope) || !get().connected || !scope.client.isValidated) return
+  pendingSummaryBatch.set(incoming.id, incoming)
+  const background = NativeAppState.currentState !== 'active'
+  const terminal = incoming.latest_agent_event_type === 'turn_finished' || incoming.latest_agent_event_type === 'turn_stopped'
+  // Coalesce high-frequency bursts across large fleets (>=32 agents) into a 40ms
+  // batch while flushing small workspaces, background notices, and turn ends immediately.
+  if (get().sessions.length < 32 || background || terminal) {
+    flushPendingSummaryBatch(scope)
+    return
+  }
+  if (!summaryBatchTimer) {
+    summaryBatchTimer = setTimeout(() => flushPendingSummaryBatch(scope), 40)
+  }
 }
 
 /** Shows the shared folder order if it is newer than the one shown; the workspace keeps it for the next cold start. */

@@ -827,7 +827,14 @@ export class TimelineProjector {
       if (event.backend === 'gemini' && event.type === 'assistant_text' && event.delta === true && event.item_id && text) {
         const previous = turn.assistant.at(-1)
         if (previous?.delta === true && previous.item_id === event.item_id) {
-          turn.assistant[turn.assistant.length - 1] = { ...previous, text: (previous.text ?? '') + text }
+          if (previous.merged_through_seq == null || event.seq > previous.merged_through_seq) {
+            const mergedThrough = event.merged_through_seq ?? previous.merged_through_seq
+            turn.assistant[turn.assistant.length - 1] = {
+              ...previous,
+              text: (previous.text ?? '') + text,
+              ...(mergedThrough != null ? { merged_through_seq: Math.max(previous.merged_through_seq ?? 0, mergedThrough) } : {})
+            }
+          }
         } else if (text.trim()) turn.assistant.push(event)
       } else if (event.backend === 'gemini' && event.type === 'turn_finished' && text && turn.assistant.some(part => part.delta === true)) {
         // A truncated replay can start halfway through a native item. The terminal snapshot restores its full answer.

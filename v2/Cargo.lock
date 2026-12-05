@@ -13,8 +13,11 @@ name = "agentsdock-android-jni"
 version = "2.0.0-alpha.1"
 dependencies = [
  "agentsdock-core",
+ "agentsdock-proto",
  "jni 0.21.1",
+ "parking_lot",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -64,6 +67,18 @@ dependencies = [
  "vt100",
  "x25519-dalek",
  "zstd 0.13.6",
+]
+
+[[package]]
+name = "agentsdock-napi"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "agentsdock-core",
+ "agentsdock-proto",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

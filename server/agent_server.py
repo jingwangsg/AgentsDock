@@ -11123,6 +11123,7 @@ class SessionStore:
                             sess["session_id"] = None
                             runtime_changed = True
                         for key in (
+                            "cursor_session_cwd",
                             "cursor_instruction_hash",
                             "cursor_instruction_version",
                             # Sub-agents of the conversation the chat leaves; see save_provider_session.
@@ -11550,6 +11551,7 @@ class SessionStore:
             "claude_session_id": claude_session_id,
             "codex_thread_id": codex_thread_id,
             "cursor_session_id": cursor_session_id,
+            "cursor_session_cwd": None,
             "gemini_session_id": gemini_id,
             "gemini_session_cwd": str(Path(session_cwd).resolve()) if gemini_id else None,
             "gemini_permission_mode": req.gemini_permission_mode or gemini_agent_client.DEFAULT_PERMISSION_MODE,
@@ -12300,6 +12302,8 @@ class SessionStore:
                 sess["codex_thread_id"] = provider_id
             elif backend == BACKEND_CURSOR:
                 sess["cursor_session_id"] = provider_id
+                if cwd:
+                    sess["cursor_session_cwd"] = os.path.realpath(cwd)
                 if previous_cursor_session_id != provider_id:
                     sess.pop("cursor_instruction_hash", None)
                     sess.pop("cursor_instruction_version", None)
@@ -24357,6 +24361,33 @@ def queued_claude_runtime_matches_active(
     )
 
 
+def queued_gemini_runtime_matches_active(
+    session_id: str,
+    selected: dict[str, Any],
+    active: dict[str, Any],
+) -> bool:
+    session = dict(STORE.sessions.get(session_id) or {})
+    if selected.get("model") is not None:
+        session["model"] = selected.get("model")
+    if selected.get("effort") is not None:
+        session["effort"] = selected.get("effort")
+    default_model = str(active.get("gemini_default_model") or "")
+    default_effort = active.get("gemini_default_effort")
+    target_model = gemini_agent_client.model_family(session.get("model") or default_model)
+    target_effort = session.get("effort") or default_effort
+    target_permission = str(session.get("gemini_permission_mode") or gemini_agent_client.DEFAULT_PERMISSION_MODE)
+    try:
+        target_cwd = str(Path(session.get("cwd") or DEFAULT_CWD).resolve())
+    except OSError:
+        return False
+    return (
+        target_model == str(active.get("gemini_model") or "")
+        and str(target_effort or "") == str(active.get("gemini_effort") or "")
+        and target_permission == str(active.get("gemini_permission_mode") or "")
+        and target_cwd == str(active.get("cwd") or "")
+    )
+
+
 class NonNativeForceSendRequiresLifecycleLock(Exception):
     """Internal retry signal emitted before a queued turn is mutated."""
 
@@ -24836,9 +24867,14 @@ async def run_queued_turn_now(session_id: str, queued_id: str) -> dict[str, Any]
         result = await asyncio.shield(task)
         # The task's settlement recorded its deliver_now here before returning.
         cached = RUN_NOW_COMPLETED_RESULTS.get(cache_key) or {}
-    # load-bearing: only steer_or_release_for_queued_turn (Claude only) passes
-    # deliver_now=False; a result that was not cached reads None, not False.
-    if cached.get("deliver_now") is False and result.get("native_steer"):
+    # load-bearing: only steer_or_release_for_queued_turn passes deliver_now=False;
+    # a result that was not cached reads None, not False. Only Claude exposes a
+    # separate send_queued_now nudge to background a running tool.
+    if (
+        cached.get("deliver_now") is False
+        and result.get("native_steer")
+        and str((STORE.sessions.get(session_id) or {}).get("backend") or "") == BACKEND_CLAUDE
+    ):
         # The message already joined the turn as a frame queued at the CLI
         # until the running tool returns (Enter). Send now asks the CLI to move
         # that tool to the background and deliver it at once. The message is
@@ -25648,6 +25684,7 @@ async def _run_queued_turn_now_once(
                             # durable routes to equal the running turn's.
                             and (
                                 active_turn.get("transport") == CLAUDE_TRANSPORT_AGENT_SDK
+                                or active_turn.get("backend") == BACKEND_GEMINI
                                 or (selected.get("purpose") is None and interrupted_turn.get("purpose") is None)
                                 or provider_route_snapshots_match_for_native_steer(
                                     interrupted_turn.get("provider_cross_chat_route_snapshot"),
@@ -25682,6 +25719,22 @@ async def _run_queued_turn_now_once(
                                 selected, allow_live_route_chat_references=True,
                             )
                             and queued_claude_runtime_matches_active(
+                                session_id,
+                                selected,
+                                active_turn,
+                            )
+                        )
+                        or (
+                            active_turn.get("backend") == BACKEND_GEMINI
+                            and selected_backend == BACKEND_GEMINI
+                            and codex_goal_steer_selection_is_plain(
+                                selected,
+                                allow_live_route_chat_references=bool(
+                                    active_turn.get("gemini_mcp_enabled")
+                                ),
+                            )
+                            and not str(selected.get("prompt") or "").lstrip().startswith("/")
+                            and queued_gemini_runtime_matches_active(
                                 session_id,
                                 selected,
                                 active_turn,
@@ -53188,6 +53241,7 @@ def standalone_provider_session(sess: dict[str, Any]) -> dict[str, Any]:
     isolated["claude_session_id"] = None
     isolated["codex_thread_id"] = None
     isolated["cursor_session_id"] = None
+    isolated["cursor_session_cwd"] = None
     isolated["gemini_session_id"] = None
     isolated["opencode_session_id"] = None
     isolated["backend_locked"] = False
@@ -60923,10 +60977,16 @@ async def steer_or_release_for_queued_turn(session_id: str, queued_id: str) -> N
     for it. Codex turns are unchanged.
     """
     async with ACTIVE_LOCK:
-        transport = (ACTIVE.get(session_id) or {}).get("transport")
+        active = ACTIVE.get(session_id) or {}
+        transport = active.get("transport")
+        active_backend = active.get("backend")
+        gemini_steerable = bool(
+            active_backend == BACKEND_GEMINI and active.get("native_steer_queue") is not None
+        )
     # load-bearing: the admission below would also steer a Codex turn whose
     # routes match; only this guard keeps Codex on queue-order delivery.
-    if transport == CLAUDE_TRANSPORT_AGENT_SDK:
+    if transport == CLAUDE_TRANSPORT_AGENT_SDK or gemini_steerable:
+        provider_label = "Antigravity" if active_backend == BACKEND_GEMINI else "Claude"
         async with FOLLOW_UP_STEER_LOCKS.setdefault(session_id, asyncio.Lock()):
             async with QUEUE_LOCK:
                 head = next(iter(QUEUED_TURNS.get(session_id) or ()), None)
@@ -60955,34 +61015,34 @@ async def steer_or_release_for_queued_turn(session_id: str, queued_id: str) -> N
                 except HTTPException as exc:
                     detail = exc.detail.get("message", exc.detail) if isinstance(exc.detail, dict) else exc.detail
                     logger.info(
-                        "Claude follow-up stays queued session=%s queued_id=%s: %s",
-                        session_id, queued_id, detail,
+                        "%s follow-up stays queued session=%s queued_id=%s: %s",
+                        provider_label, session_id, queued_id, detail,
                     )
                 except NativeSteerHandoffError as exc:
                     if exc.delivery_uncertain:
                         # The frame may have reached the CLI; the message is not
                         # sent again. Say so where the user sent it.
                         logger.warning(
-                            "Claude follow-up delivery is uncertain session=%s queued_id=%s: %s",
-                            session_id, queued_id, concise_error_message(exc),
+                            "%s follow-up delivery is uncertain session=%s queued_id=%s: %s",
+                            provider_label, session_id, queued_id, concise_error_message(exc),
                         )
                         await append_event(session_id, "turn_deferred", {
                             "queued_id": queued_id,
                             "message": (
-                                "This message may already have reached Claude and was not "
+                                f"This message may already have reached {provider_label} and was not "
                                 "sent again. Check the reply before sending it once more."
                             ),
                             "remaining": 0,
                         })
                         return
                     logger.info(
-                        "Claude follow-up stays queued session=%s queued_id=%s: %s",
-                        session_id, queued_id, concise_error_message(exc),
+                        "%s follow-up stays queued session=%s queued_id=%s: %s",
+                        provider_label, session_id, queued_id, concise_error_message(exc),
                     )
                 except Exception as exc:
                     logger.warning(
-                        "Claude follow-up steer failed session=%s queued_id=%s: %s",
-                        session_id, queued_id, concise_error_message(exc),
+                        "%s follow-up steer failed session=%s queued_id=%s: %s",
+                        provider_label, session_id, queued_id, concise_error_message(exc),
                     )
     await release_waiting_claude_run(session_id)
 
@@ -73392,6 +73452,192 @@ async def run_cursor(
         profile.close()
 
 
+async def ensure_cursor_session_for_cwd(
+    session_id: str,
+    sess: dict[str, Any],
+    cwd: str,
+) -> dict[str, Any]:
+    """Carry an existing Cursor conversation store into ``cwd``'s MD5 bucket when the chat's cwd changed.
+
+    Cursor CLI keys ``--resume <id>`` strictly by ``md5(realpath(cwd))`` and silently creates an empty
+    ``store.db`` when the store lives in another directory's bucket. Copying to a fresh UUID in the
+    target bucket preserves full conversation history (and all earlier root blobs for rewind) while
+    leaving the source store read-only and avoiding cross-bucket UUID collisions on A -> B -> A switches.
+    """
+    provider_id = str(sess.get("cursor_session_id") or "").strip()
+    if not provider_id:
+        return sess
+    target_cwd = os.path.realpath(cwd)
+    saved_cwd = str(sess.get("cursor_session_cwd") or "").strip()
+    if saved_cwd and os.path.realpath(saved_cwd) == target_cwd:
+        return sess
+
+    if not saved_cwd:
+        try:
+            await asyncio.to_thread(
+                cursor_history.session_directory, provider_id, cwd, allow_cross_bucket=False,
+            )
+        except FileNotFoundError:
+            pass
+        else:
+            updated = {**sess, "cursor_session_cwd": target_cwd}
+            async with STORE._lock:
+                current = STORE.sessions.get(session_id)
+                if current is not None and str(current.get("cursor_session_id") or "") == provider_id:
+                    current["cursor_session_cwd"] = target_cwd
+                    await STORE.save()
+            return updated
+
+    try:
+        source_dir, source_sidecar = await asyncio.to_thread(
+            cursor_history.session_directory,
+            provider_id,
+            cwd,
+            preferred_cwd=saved_cwd or None,
+            allow_cross_bucket=True,
+        )
+    except FileNotFoundError:
+        # No local Cursor store on disk (e.g. unit-test fake CLI or externally pruned store).
+        return sess
+
+    target_buckets = {bucket for _, bucket in cursor_history._cwd_bucket_candidates(cwd)}
+    source_sidecar_cwd = str(source_sidecar.get("cwd") or "").strip()
+    source_bucket_is_md5 = bool(re.fullmatch(r"[0-9a-f]{32}", source_dir.parent.name))
+    if (
+        source_sidecar_cwd
+        and os.path.realpath(source_sidecar_cwd) == target_cwd
+        and (source_dir.parent.name in target_buckets or not source_bucket_is_md5)
+    ):
+        updated = {**sess, "cursor_session_cwd": target_cwd}
+        async with STORE._lock:
+            current = STORE.sessions.get(session_id)
+            if current is not None and str(current.get("cursor_session_id") or "") == provider_id:
+                current["cursor_session_cwd"] = target_cwd
+                await STORE.save()
+        return updated
+
+    old_store_cwd = source_sidecar_cwd or saved_cwd or None
+    new_id = str(uuid.uuid4())
+    copied_paths: list[Path] = []
+    copied_subagent_paths: list[list[Path]] = []
+    migrated_interrupted: list[dict[str, Any]] = []
+    new_aliases: dict[str, str] = {}
+    had_interrupted = isinstance(sess.get("cursor_interrupted_subagents"), list) and bool(sess.get("cursor_interrupted_subagents"))
+
+    def _cleanup_copies() -> None:
+        if copied_paths:
+            shutil.rmtree(copied_paths[0], ignore_errors=True)
+        for sub_paths in copied_subagent_paths:
+            if sub_paths:
+                shutil.rmtree(sub_paths[0], ignore_errors=True)
+            if len(sub_paths) > 1:
+                with suppress(OSError):
+                    sub_paths[1].unlink(missing_ok=True)
+                with suppress(OSError):
+                    sub_paths[1].parent.rmdir()
+                with suppress(OSError):
+                    sub_paths[1].parent.parent.rmdir()
+
+    try:
+        copied_paths = await asyncio.to_thread(
+            cursor_history.copy_session,
+            provider_id,
+            new_id,
+            cwd,
+            source_cwd=old_store_cwd,
+        )
+        if had_interrupted:
+            def _copy_interrupted() -> tuple[list[list[Path]], list[dict[str, Any]], dict[str, str]]:
+                sub_copies: list[list[Path]] = []
+                updated_entries: list[dict[str, Any]] = []
+                aliases_map: dict[str, str] = {}
+                for entry in sess.get("cursor_interrupted_subagents") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    old_sub_id = str(entry.get("agent_id") or "")
+                    if not old_sub_id:
+                        continue
+                    if entry.get("resumable") is False:
+                        updated_entries.append(dict(entry))
+                        continue
+                    copy_sub_id = str(uuid.uuid4())
+                    try:
+                        paths = cursor_history.copy_subagent_session(
+                            old_sub_id,
+                            copy_sub_id,
+                            new_id,
+                            cwd,
+                            source_cwd=old_store_cwd,
+                        )
+                    except Exception as sub_exc:
+                        logger.warning(
+                            "cursor cwd migration: sub-agent copy skipped session=%s subagent=%s error_type=%s",
+                            session_id, old_sub_id, type(sub_exc).__name__,
+                        )
+                        continue
+                    sub_copies.append(paths)
+                    updated_entries.append({**entry, "agent_id": copy_sub_id})
+                    aliases_map[old_sub_id] = copy_sub_id
+                return sub_copies, updated_entries, aliases_map
+
+            copied_subagent_paths, migrated_interrupted, new_aliases = await asyncio.to_thread(_copy_interrupted)
+
+        adopted = False
+        async with STORE._lock:
+            current = STORE.sessions.get(session_id)
+            if current is None:
+                # Direct unit-test call without STORE entry: adopt in caller's dict.
+                adopted = True
+            elif str(current.get("cursor_session_id") or "") == provider_id:
+                current["cursor_session_id"] = new_id
+                current["session_id"] = new_id
+                current["cursor_session_cwd"] = target_cwd
+                if migrated_interrupted:
+                    current["cursor_interrupted_subagents"] = migrated_interrupted
+                    merged_aliases = dict(current.get("cursor_subagent_aliases") or {})
+                    merged_aliases.update(new_aliases)
+                    if len(merged_aliases) > 64:
+                        for stale_key in list(merged_aliases.keys())[:-64]:
+                            merged_aliases.pop(stale_key, None)
+                    current["cursor_subagent_aliases"] = merged_aliases
+                elif had_interrupted:
+                    current.pop("cursor_interrupted_subagents", None)
+                    current.pop("cursor_interrupted_subagents_run_id", None)
+                    current.pop("cursor_interrupted_subagents_noted_run_id", None)
+                current["updated_at"] = now_iso()
+                await STORE.save(durable=True)
+                adopted = True
+        if not adopted:
+            _cleanup_copies()
+            current = STORE.sessions.get(session_id)
+            return {**sess, **current} if isinstance(current, dict) else sess
+    except BaseException:
+        _cleanup_copies()
+        raise
+
+    clear_cursor_goal_state(session_id)
+    updated = {
+        **sess,
+        "cursor_session_id": new_id,
+        "session_id": new_id,
+        "cursor_session_cwd": target_cwd,
+    }
+    if migrated_interrupted:
+        updated["cursor_interrupted_subagents"] = migrated_interrupted
+        merged_aliases = dict(updated.get("cursor_subagent_aliases") or {})
+        merged_aliases.update(new_aliases)
+        updated["cursor_subagent_aliases"] = merged_aliases
+    elif had_interrupted:
+        updated.pop("cursor_interrupted_subagents", None)
+        updated.pop("cursor_interrupted_subagents_run_id", None)
+        updated.pop("cursor_interrupted_subagents_noted_run_id", None)
+    logger.info(
+        "Migrated Cursor conversation store across working directories session=%s old_id=%s new_id=%s",
+        session_id, provider_id, new_id,
+    )
+    return updated
+
+
 async def run_cursor_process(
     session_id: str,
     run_id: str,
@@ -73946,6 +74192,49 @@ async def _run_cursor_process_impl(
             if released:
                 schedule_next_queued_turn(session_id)
         return
+    if not standalone_provider_context and sess.get("cursor_session_id"):
+        try:
+            sess = await ensure_cursor_session_for_cwd(session_id, sess, cwd)
+        except Exception as exc:
+            error_msg = (
+                "Could not carry the Cursor conversation into the new working directory: "
+                f"{concise_error_message(exc)}"
+            )
+            logger.warning(
+                "cursor cwd migration failed session=%s run=%s error_type=%s",
+                session_id, run_id, type(exc).__name__,
+            )
+            if not standalone_provider_context:
+                with suppress(Exception):
+                    await finish_cursor_goal_run(session_id, run_id=run_id)
+                    if goal_cleanup_state is not None:
+                        goal_cleanup_state["finished"] = True
+            released = await release_turn_slot(
+                session_id,
+                expected_run_id=run_id,
+            )
+            try:
+                if released:
+                    await append_event(session_id, "error", {
+                        "run_id": run_id,
+                        "backend": BACKEND_CURSOR,
+                        "message": error_msg,
+                        **run_event_metadata(run_id),
+                    })
+                    await append_turn_finished_event(session_id, {
+                        "run_id": run_id,
+                        "backend": BACKEND_CURSOR,
+                        "exit_code": None,
+                        "result_text": "",
+                        "is_error": True,
+                        **run_event_metadata(run_id),
+                    })
+            finally:
+                RUN_METADATA.pop(run_id, None)
+                STOPPED_RUNS.discard(run_id)
+                if released:
+                    schedule_next_queued_turn(session_id)
+            return
     provider_prompt, instruction_hash, _instructions_injected, memory_injected = (
         build_cursor_provider_prompt(
             session_id,
@@ -75794,6 +76083,7 @@ async def _run_cursor_process_impl(
                 run_id,
                 BACKEND_CURSOR,
                 provider_id,
+                cwd=cwd,
                 cursor_instruction_hash=instruction_hash if successful_terminal else None,
                 standalone_provider_context=standalone_provider_context,
                 emit_event=not provider_session_emitted,
@@ -76570,6 +76860,12 @@ async def run_gemini(
     ready = asyncio.Event()
     owner = secrets.token_urlsafe(48)
     proc = stderr_task = watcher = connection = prompting = None
+    steer_task: asyncio.Task[dict[str, Any]] | None = None
+    superseded_prompts: list[asyncio.Future[Any]] = []
+    last_usage: dict[str, Any] = {}
+    native_steer_queue: asyncio.Queue[dict[str, Any]] | None = (
+        None if standalone_provider_context else asyncio.Queue(maxsize=1)
+    )
     seen_artifacts = set()
     changed_paths = set()
     completed_thoughts: set[str | tuple[str, str]] = set()
@@ -76585,6 +76881,53 @@ async def run_gemini(
     goal_before: dict[str, Any] | None = None
     resources = ExitStack()
     metadata = {"backend": BACKEND_GEMINI, "run_id": run_id, **run_event_metadata(run_id)}
+
+    async def flush_turn_events(*, keep_partial_thought: bool = False) -> None:
+        for kind, data in turn.flush():
+            if kind == "reasoning_done" and keep_partial_thought:
+                # Interrupted: finish_reasoning_summary_stream keeps the thought as partial.
+                continue
+            if kind in ("reasoning_delta", "reasoning_done"):
+                await gemini_reasoning_event(session_id, run_id, kind, data, metadata, completed_thoughts)
+            else:
+                await append_event(session_id, kind, {**metadata, **data})
+
+    async def detach_native_steer_admission() -> None:
+        nonlocal steer_task
+        if native_steer_queue is None:
+            return
+        async with ACTIVE_LOCK:
+            active = ACTIVE.get(session_id)
+            if (
+                active
+                and str(active.get("run_id") or "") == run_id
+                and active.get("native_steer_queue") is native_steer_queue
+            ):
+                active["native_steer_queue"] = None
+        if steer_task is not None:
+            if steer_task.done() and not steer_task.cancelled() and steer_task.exception() is None:
+                pending_req = steer_task.result()
+                pending_future = pending_req.get("future")
+                if isinstance(pending_future, asyncio.Future) and not pending_future.done():
+                    pending_future.set_exception(NativeSteerHandoffError(
+                        "The active Antigravity turn finished before steering delivery.",
+                        safe_to_requeue=True,
+                    ))
+            elif not steer_task.done():
+                steer_task.cancel()
+                await asyncio.gather(steer_task, return_exceptions=True)
+            steer_task = None
+        while True:
+            try:
+                queued_req = native_steer_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            queued_future = queued_req.get("future")
+            if isinstance(queued_future, asyncio.Future) and not queued_future.done():
+                queued_future.set_exception(NativeSteerHandoffError(
+                    "The active Antigravity turn finished before steering delivery.",
+                    safe_to_requeue=True,
+                ))
 
     async def execute(value, key):
         try:
@@ -76610,11 +76953,12 @@ async def run_gemini(
 
     async def cancel():
         # Stop ends the turn the way Esc does in the CLI's terminal, so the conversation records it as cancelled.
-        if connection is not None and prompting is not None and not prompting.done():
+        in_flight = [task for task in (prompting, *superseded_prompts) if task is not None and not task.done()]
+        if connection is not None and in_flight:
             with suppress(Exception):
                 await connection.notify("session/cancel", {"sessionId": native_id})
             # asyncio.wait: the turn's own teardown can cancel the prompt meanwhile, which must not end Stop.
-            await asyncio.wait({prompting}, timeout=5)
+            await asyncio.wait(in_flight, timeout=5)
 
     broker = CursorToolBroker(codex_provider_mcp_tool_definition(), execute)
     try:
@@ -76701,11 +77045,17 @@ async def run_gemini(
             proc = await join_task_despite_caller_cancellation(spawn)
             raise
         stderr_task = asyncio.create_task(drain_bounded_process_stream(proc.stderr, limit_bytes=65536))
+        active_model = gemini_agent_client.model_family(sess.get("model") or sess["_gemini_default_model"])
+        active_effort = sess.get("effort") or sess.get("_gemini_default_effort")
         bound, stopped = await bind_active_turn(session_id, run_id, {
             "proc": proc, "pid": proc.pid, "pgid": process_group_for_pid(proc.pid), "run_id": run_id,
             "backend": BACKEND_GEMINI, "transport": "exec", "cwd": cwd, "argv": cmd,
             "started_at": time.time(), "started_at_iso": now_iso(), "provider_tools_ready": ready,
             "cursor_mcp_owner_token": owner, "provider_turn_ready": False, "acp_cancel": cancel,
+            "native_steer_queue": None, "gemini_model": active_model, "gemini_effort": active_effort,
+            "gemini_default_model": sess.get("_gemini_default_model"),
+            "gemini_default_effort": sess.get("_gemini_default_effort"),
+            "gemini_permission_mode": permission, "gemini_mcp_enabled": bool(mcp_servers),
             "stdout_tail": deque(maxlen=LIVE_STDOUT_MAX_LINES), "stdout_total_lines": 0, "stdout_updated_at": None,
         })
         if not bound or stopped:
@@ -76716,8 +77066,8 @@ async def run_gemini(
         await asyncio.wait_for(connection.start(), 60)
         additional_dirs = await asyncio.to_thread(gemini_additional_directories, session_id)
         native_id = await asyncio.wait_for(connection.open(
-            resume, cwd=cwd, model=gemini_agent_client.model_family(sess.get("model") or sess["_gemini_default_model"]),
-            effort=sess.get("effort") or sess.get("_gemini_default_effort"), permission=permission, mcp_servers=mcp_servers,
+            resume, cwd=cwd, model=active_model,
+            effort=active_effort, permission=permission, mcp_servers=mcp_servers,
             directories=additional_dirs), 60)
         await mark_provider_turn_ready(session_id, run_id, native_id)
         ready.set()
@@ -76738,11 +77088,160 @@ async def run_gemini(
             goal_before = (STORE.sessions.get(session_id) or {}).get("gemini_goal")
             goal_replaced = True
             await set_gemini_goal(session_id, {"objective": objective, "status": "active", "set_at": now_iso()})
-        prompting = asyncio.ensure_future(connection.request(
-            "session/prompt", {"sessionId": native_id, "prompt": [{"type": "text", "text": prompt}]}))
-        # load-bearing: the shield keeps the prompt request alive past this wait's timeout or cancellation, so that
-        # finish() can still send session/cancel and the CLI records the turn as cancelled. A turn's bound: an hour.
-        result = await asyncio.wait_for(asyncio.shield(prompting), 3600)
+        initial_future = await connection.start_request(
+            "session/prompt", {"sessionId": native_id, "prompt": [{"type": "text", "text": prompt}]},
+        )
+        prompting = asyncio.ensure_future(connection.await_reply(initial_future))
+        # Expose native_steer_queue only once the user's own session/prompt is in flight (never during clear_goal).
+        if native_steer_queue is not None:
+            async with ACTIVE_LOCK:
+                live = ACTIVE.get(session_id)
+                if live and str(live.get("run_id") or "") == run_id and not live.get("stop_requested"):
+                    live["native_steer_queue"] = native_steer_queue
+        # load-bearing: shielding prompting across waits keeps the prompt request alive past timeout or cancellation,
+        # so finish() can still send session/cancel and the CLI records the turn as cancelled. A turn's bound: an hour.
+        deadline = time.monotonic() + 3600
+        while True:
+            remaining_timeout = deadline - time.monotonic()
+            if remaining_timeout <= 0:
+                raise asyncio.TimeoutError()
+            if native_steer_queue is not None and steer_task is None:
+                steer_task = asyncio.create_task(native_steer_queue.get())
+            waiters: set[asyncio.Future[Any]] = {prompting}
+            if steer_task is not None:
+                waiters.add(steer_task)
+            done, _ = await asyncio.wait(
+                waiters,
+                timeout=max(0.01, remaining_timeout),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise asyncio.TimeoutError()
+            if prompting in done:
+                # If a steer arrived on the exact tick prompting completed, return it safely to the queue.
+                await detach_native_steer_admission()
+                result = prompting.result()
+                break
+            if steer_task is not None and steer_task in done:
+                request = steer_task.result()
+                steer_task = None
+                mark_native_steer_accepted(request)
+                selected = request.get("selected") or {}
+                steer_future = request.get("future")
+                declined = ""
+                async with ACTIVE_LOCK:
+                    live = ACTIVE.get(session_id) or {}
+                    if (
+                        str(live.get("run_id") or "") != run_id
+                        or live.get("stop_requested")
+                        or prompting.done()
+                    ):
+                        declined = "run is stopping or finished"
+                if declined:
+                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                        steer_future.set_exception(NativeSteerHandoffError(
+                            declined, safe_to_requeue=True,
+                        ))
+                    continue
+                try:
+                    raw_steer_prompt = str(selected.get("prompt") or "")
+                    steer_prompt = build_user_provider_prompt(
+                        session_id,
+                        raw_steer_prompt,
+                        list(selected.get("file_ids") or []),
+                    ) + chat_reference_routes_block(
+                        session_id, raw_steer_prompt, selected.get("chat_references"),
+                    )
+                except Exception as exc:
+                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                        steer_future.set_exception(NativeSteerHandoffError(
+                            concise_error_message(exc), safe_to_requeue=True,
+                        ))
+                    continue
+                if selected.get("shared_chat_id"):
+                    await revoke_run_chat_routes_for_guest(session_id, run_id)
+                try:
+                    new_raw_future = await connection.start_request(
+                        "session/prompt",
+                        {"sessionId": native_id, "prompt": [{"type": "text", "text": steer_prompt}]},
+                    )
+                except Exception as exc:
+                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                        steer_future.set_exception(NativeSteerHandoffError(
+                            concise_error_message(exc), safe_to_requeue=True,
+                        ))
+                    continue
+                old_prompting = prompting
+                new_prompting = asyncio.ensure_future(connection.await_reply(new_raw_future))
+                # Verified with agy acp 1.5.24: accepting a mid-turn session/prompt immediately resolves the
+                # previous prompt with end_turn while keeping running tools alive; rejecting it immediately
+                # replies to the new prompt with a JSON-RPC error while keeping the running prompt untouched.
+                handoff_done, _ = await asyncio.wait(
+                    {old_prompting, new_prompting},
+                    timeout=1.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if new_prompting in handoff_done and not new_prompting.cancelled() and new_prompting.exception() is not None:
+                    err = new_prompting.exception()
+                    if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                        steer_future.set_exception(NativeSteerHandoffError(
+                            concise_error_message(err), safe_to_requeue=True,
+                        ))
+                    continue
+                if old_prompting.done():
+                    if not old_prompting.cancelled() and old_prompting.exception() is None:
+                        old_res = old_prompting.result()
+                        if isinstance(old_res, dict) and isinstance(old_res.get("usage"), dict) and old_res["usage"]:
+                            last_usage = old_res["usage"]
+                else:
+                    superseded_prompts.append(old_prompting)
+                prompting = new_prompting
+                deadline = time.monotonic() + 3600
+                # Close any open pre-steer thought/text block before inserting the steered user message.
+                await flush_turn_events()
+                await append_event(session_id, "turn_steered", {
+                    "run_id": run_id,
+                    "backend": BACKEND_GEMINI,
+                    "queued_id": selected.get("queued_id"),
+                    "prompt": str(selected.get("display_prompt") or selected.get("prompt") or ""),
+                    "file_ids": list(selected.get("file_ids") or []),
+                    "chat_references": list(selected.get("chat_references") or []),
+                    "native_steer": True,
+                    "provider_user_authored": True,
+                })
+                steer_mentions = provider_route_mentions([
+                    ChatReference.model_validate(reference)
+                    for reference in selected.get("chat_references") or []
+                ])
+                steer_text = str(
+                    selected.get("display_prompt") if selected.get("display_prompt") is not None
+                    else selected.get("prompt") or ""
+                )
+                async with CROSS_CHAT_CAPABILITY_LOCK:
+                    for capability in CROSS_CHAT_CAPABILITIES.values():
+                        if (capability.get("source_session_id") != session_id
+                                or capability.get("source_run_id") != run_id
+                                or capability.get("source_is_user_turn") is not True):
+                            continue
+                        capability["provider_route_mentions"] = (
+                            set(capability.get("provider_route_mentions") or ()) | steer_mentions
+                        )
+                        if steer_text.strip():
+                            capability["source_user_instruction"] = steer_text
+                if isinstance(steer_future, asyncio.Future) and not steer_future.done():
+                    steer_future.set_result({
+                        "ok": True,
+                        "queued_id": selected.get("queued_id"),
+                        "run_id": run_id,
+                        "interrupted": False,
+                        "native_steer": True,
+                        "replays_interrupted_message": False,
+                        "superseded_queued_ids": [],
+                    })
+                if prompting.done():
+                    await detach_native_steer_admission()
+                    result = prompting.result()
+                    break
         stopped = result.get("stopReason") == "cancelled" or run_id in STOPPED_RUNS
         if result.get("stopReason") == "refusal":
             failure = "The model declined to answer."
@@ -76763,10 +77262,14 @@ async def run_gemini(
         async def finish():
             nonlocal failure, stopped
             try:
-                if prompting is not None and not prompting.done():
+                await detach_native_steer_admission()
+                in_flight = [task for task in (prompting, *superseded_prompts) if task is not None and not task.done()]
+                if in_flight:
                     await cancel()
-                    prompting.cancel()
-                    await asyncio.gather(prompting, return_exceptions=True)
+                    for task in in_flight:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*in_flight, return_exceptions=True)
                 terminate = functools.partial(terminate_process_tree, grace=CURSOR_GUARD_TEARDOWN_GRACE_SECONDS)
                 if connection is not None:
                     await connection.close(terminate)
@@ -76792,14 +77295,7 @@ async def run_gemini(
                 if not await turn_slot_is_owned(session_id, run_id):
                     return
                 stopped = stopped or run_id in STOPPED_RUNS or session_id in STOP_REQUESTS
-                for kind, data in turn.flush():
-                    if kind == "reasoning_done" and (stopped or failure):
-                        # Interrupted: finish_reasoning_summary_stream keeps the thought as partial.
-                        continue
-                    if kind in ("reasoning_delta", "reasoning_done"):
-                        await gemini_reasoning_event(session_id, run_id, kind, data, metadata, completed_thoughts)
-                    else:
-                        await append_event(session_id, kind, {**metadata, **data})
+                await flush_turn_events(keep_partial_thought=bool(stopped or failure))
                 await finish_reasoning_summary_stream(session_id, run_id, completed_thoughts)
                 for call_id, tool in turn.calls.items():
                     await append_event(session_id, "tool_finished", {
@@ -76843,7 +77339,7 @@ async def run_gemini(
             finally:
                 resources.close()
                 stopped = stopped or run_id in STOPPED_RUNS
-                stats = result.get("usage") or {}
+                stats = result.get("usage") or last_usage or {}
                 await finalize_owned_turn_finished(session_id, run_id, stopped=stopped, payload={
                     **metadata, "exit_code": proc.returncode if proc else None,
                     "is_error": bool(failure and not stopped), "stopped": stopped,
@@ -82396,7 +82892,7 @@ async def _start_turn_locked(
                 interrupted_subagents_source_run_id = str(raw_source_run_id).strip() if raw_source_run_id else None
             else:
                 try:
-                    fallback_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
+                    fallback_cwd = existing_cwd(str(sess.get("cursor_session_cwd") or sess.get("cwd") or DEFAULT_CWD))
                     current_cursor_id = str(sess.get("cursor_session_id") or "").strip() or None
                     is_forked_chat = bool(sess.get("parent_id") or sess.get("memory_forked"))
                     noted_run_id = str(sess.get("cursor_interrupted_subagents_noted_run_id") or "").strip() or None
@@ -82418,11 +82914,12 @@ async def _start_turn_locked(
                         allow_provider_inference=not is_forked_chat,
                     )
                     if inferred_provider_id and not current_cursor_id and not is_forked_chat:
-                        await STORE.save_provider_session(session_id, inferred_provider_id, BACKEND_CURSOR)
+                        await STORE.save_provider_session(session_id, inferred_provider_id, BACKEND_CURSOR, cwd=fallback_cwd)
                         # load-bearing: `sess` was shallow-copied above for executable pinning; keep it in sync
                         # so `run_cursor` passes `--resume <inferred_provider_id>` and reads the right root blob.
                         sess["cursor_session_id"] = inferred_provider_id
                         sess["session_id"] = inferred_provider_id
+                        sess["cursor_session_cwd"] = os.path.realpath(fallback_cwd)
                         sess["backend_locked"] = True
                         sess.pop("cursor_instruction_hash", None)
                         sess.pop("cursor_instruction_version", None)
@@ -82432,6 +82929,22 @@ async def _start_turn_locked(
                 except Exception as exc:
                     logger.warning(
                         "cursor interrupted sub-agent lazy derivation skipped session=%s error_type=%s",
+                        session_id,
+                        type(exc).__name__,
+                    )
+        if interrupted_subagents:
+            note_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
+            if sess.get("cursor_session_id"):
+                # Migrate before formatting the note so resumed sub-agent IDs belong to the target cwd bucket.
+                try:
+                    migrated_input = {**sess, "cursor_interrupted_subagents": interrupted_subagents}
+                    migrated_sess = await ensure_cursor_session_for_cwd(session_id, migrated_input, note_cwd)
+                    if migrated_sess.get("cursor_session_id") != sess.get("cursor_session_id"):
+                        sess = migrated_sess
+                        interrupted_subagents = list(migrated_sess.get("cursor_interrupted_subagents") or []) or None
+                except Exception as exc:
+                    logger.warning(
+                        "cursor cwd migration before interrupted sub-agent note deferred session=%s error_type=%s",
                         session_id,
                         type(exc).__name__,
                     )
@@ -93297,7 +93810,13 @@ class CopiedSessionSideChat(side_questions.SideChatCarrier):
                     provider_id = CursorSideChat.provider_id(session)
                     if not provider_id:
                         raise FileNotFoundError(requested_cwd)
-                    leftovers = functools.partial(cursor_history.copy_session, provider_id, copy_id, cwd)
+                    side_source_cwd = str(session.get("cursor_session_cwd") or "").strip()
+                    side_copy_kwargs = (
+                        {"source_cwd": side_source_cwd}
+                        if side_source_cwd and os.path.realpath(side_source_cwd) != os.path.realpath(cwd)
+                        else {}
+                    )
+                    leftovers = functools.partial(cursor_history.copy_session, provider_id, copy_id, cwd, **side_copy_kwargs)
                     # load-bearing: recorded before the copy exists. The CLI makes the copy a complete session, which
                     # Import Chat would offer during the run, and which nothing would remove after a server that
                     # ended during it.
@@ -100753,7 +101272,11 @@ async def refresh_cursor_goal(
                 return None
             projection = CursorGoalProjection(resolved_provider_id)
             CURSOR_GOAL_PROJECTIONS[session_id] = projection
-        changed = await asyncio.to_thread(projection.refresh, resolved_provider_id, cwd)
+        preferred_cwd = str(session.get("cursor_session_cwd") or "").strip() or None
+        changed = await asyncio.to_thread(
+            projection.refresh, resolved_provider_id, cwd,
+            **({"preferred_cwd": preferred_cwd} if preferred_cwd and os.path.realpath(preferred_cwd) != os.path.realpath(cwd) else {}),
+        )
         goal = projection.goal
         pending = CURSOR_GOAL_PENDING.get(session_id)
         if pending and changed:
@@ -103821,9 +104344,15 @@ async def cursor_rewind_root(
     prompt = str(events[turn_rows[turn]].get("prompt") or "") if turn is not None else ""
     same_prompt_turns = sum(1 for index in turn_rows if str(events[index].get("prompt") or "") == prompt)
     cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
+    saved_cursor_cwd = str(sess.get("cursor_session_cwd") or "").strip()
+    cursor_lookup_kwargs = (
+        {"preferred_cwd": saved_cursor_cwd}
+        if saved_cursor_cwd and os.path.realpath(saved_cursor_cwd) != os.path.realpath(cwd)
+        else {}
+    )
     try:
         if recorded is not None:
-            if not await asyncio.to_thread(cursor_history.has_blob, provider_id, cwd, recorded):
+            if not await asyncio.to_thread(cursor_history.has_blob, provider_id, cwd, recorded, **cursor_lookup_kwargs):
                 # The chat moved to another conversation after that run.
                 raise FileNotFoundError("Cursor conversation root")
             return recorded
@@ -103832,7 +104361,7 @@ async def cursor_rewind_root(
         # this prompt, and the conversation has one message that ends with this server's envelope of it, with
         # one root before it. When the timeline alone rules that out, the store is not read.
         stored = (
-            await asyncio.to_thread(cursor_history.prompt_roots, provider_id, cwd)
+            await asyncio.to_thread(cursor_history.prompt_roots, provider_id, cwd, **cursor_lookup_kwargs)
             if prompt and same_prompt_turns == 1 else []
         )
         # What a retry gave the CLI after the model provider returned RESOURCE_EXHAUSTED is a stored prompt of
@@ -104313,10 +104842,24 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     # unchanged, and a finished copy is adopted below even when the request is cancelled.
                     rewind_cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
                     old_cursor_session_id = str(sess["cursor_session_id"])
+                    rewind_source_cwd = str(sess.get("cursor_session_cwd") or "").strip()
+                    rewind_copy_kwargs = (
+                        {"source_cwd": rewind_source_cwd}
+                        if rewind_source_cwd and os.path.realpath(rewind_source_cwd) != os.path.realpath(rewind_cwd)
+                        else {}
+                    )
+                    subagent_source_cwd = rewind_source_cwd or rewind_cwd
+                    if not rewind_source_cwd:
+                        with suppress(FileNotFoundError, OSError):
+                            _, detected_sidecar = await asyncio.to_thread(
+                                cursor_history.session_directory, old_cursor_session_id, rewind_cwd,
+                            )
+                            if isinstance(detected_sidecar.get("cwd"), str) and detected_sidecar["cwd"].strip():
+                                subagent_source_cwd = detected_sidecar["cwd"].strip()
                     try:
                         cursor_copy = await asyncio.to_thread(
                             cursor_history.copy_session, old_cursor_session_id, cursor_copy_id,
-                            rewind_cwd, cursor_root,
+                            rewind_cwd, cursor_root, **rewind_copy_kwargs,
                         )
                     except Exception as exc:
                         logger.warning("session rewind: cursor copy failed session=%s error_type=%s", session_id, type(exc).__name__)
@@ -104338,7 +104881,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     def _copy_prefix_interrupted_subagents() -> tuple[list[list[Path]], list[dict[str, Any]], dict[str, str], str | None]:
                         prefix_interrupted, _, prefix_run_id, kept_runs_by_agent = derive_cursor_interrupted_subagents(
                             prefix,
-                            fallback_cwd=rewind_cwd,
+                            fallback_cwd=subagent_source_cwd,
                             provider_id=old_cursor_session_id,
                             aliases=existing_aliases,
                         )
@@ -104365,6 +104908,11 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                         copies: list[list[Path]] = []
                         updated_entries: list[dict[str, Any]] = []
                         new_aliases: dict[str, str] = {}
+                        sub_copy_source_kwargs = (
+                            {"source_cwd": subagent_source_cwd}
+                            if os.path.realpath(subagent_source_cwd) != os.path.realpath(rewind_cwd)
+                            else {}
+                        )
                         for entry in prefix_interrupted:
                             old_sub_id = str(entry.get("agent_id") or "")
                             if not old_sub_id:
@@ -104375,7 +104923,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                             kept_runs = kept_runs_by_agent.get(old_sub_id, 1)
                             needs_rewind, sub_root_blob_id = cursor_history.subagent_rewind_root_blob_id(
                                 old_sub_id,
-                                rewind_cwd,
+                                subagent_source_cwd,
                                 kept_runs,
                                 removed_resumes=removed_resumes_by_agent.get(old_sub_id, 0),
                             )
@@ -104396,6 +104944,7 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                                     rewind_cwd,
                                     root_blob_id=sub_root_blob_id,
                                     max_transcript_runs=kept_runs if needs_rewind else None,
+                                    **sub_copy_source_kwargs,
                                 )
                             except Exception as sub_exc:
                                 logger.warning(
@@ -104550,6 +105099,10 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                     # The copy for a fork, no conversation for a reset.
                     sess["cursor_session_id"] = cursor_copy_id
                     sess["session_id"] = cursor_copy_id
+                    sess["cursor_session_cwd"] = (
+                        os.path.realpath(existing_cwd(str(sess.get("cwd") or DEFAULT_CWD)))
+                        if cursor_copy_id else None
+                    )
                     # The cached goal state describes the conversation the chat leaves. Cleared here, where a
                     # cancelled request still finishes, and before the tombstone, on which clients read the goal again.
                     clear_cursor_goal_state(session_id)

@@ -31,6 +31,45 @@ pub fn compact_event_for_bandwidth(ev: &mut Event, threshold_bytes: usize) -> Op
     Some((sha256, bytes))
 }
 
+fn format_tool_input_preview(tool_name: &str, input: Option<&serde_json::Value>) -> String {
+    let Some(v) = input else {
+        return String::new();
+    };
+    let leaf = tool_name
+        .rsplit(|c| c == ':' || c == '.' || c == '/')
+        .next()
+        .unwrap_or(tool_name)
+        .to_lowercase();
+    if let Some(obj) = v.as_object() {
+        if matches!(leaf.as_str(), "run_command" | "bash" | "shell" | "exec") {
+            if let Some(cmd) = obj
+                .get("CommandLine")
+                .or_else(|| obj.get("command"))
+                .or_else(|| obj.get("cmd"))
+                .and_then(|x| x.as_str())
+            {
+                return format!("$ {}", safe_utf8_prefix(cmd.trim(), 200));
+            }
+        }
+        if matches!(leaf.as_str(), "read_file" | "read" | "edit_file" | "edit" | "write_file" | "write") {
+            if let Some(path) = obj
+                .get("file_path")
+                .or_else(|| obj.get("Path"))
+                .or_else(|| obj.get("path"))
+                .and_then(|x| x.as_str())
+            {
+                return safe_utf8_prefix(path, 200).to_string();
+            }
+        }
+    }
+    let s = v.to_string();
+    if s.len() > 240 {
+        format!("{}...", safe_utf8_prefix(&s, 240))
+    } else {
+        s
+    }
+}
+
 fn safe_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -377,18 +416,10 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         run.tool_count += 1;
                     }
                 }
-                let input_preview = ev
-                    .tool_input
-                    .as_ref()
-                    .map(|v| {
-                        let s = v.to_string();
-                        if s.len() > 240 {
-                            format!("{}...", safe_utf8_prefix(&s, 240))
-                        } else {
-                            s
-                        }
-                    })
-                    .unwrap_or_default();
+                let input_preview = format_tool_input_preview(
+                    ev.tool_name.as_deref().unwrap_or("tool"),
+                    ev.tool_input.as_ref(),
+                );
                 rows.push(TimelineRow::ToolActivity {
                     seq: ev.seq,
                     ts: ev.ts.clone(),
@@ -428,12 +459,14 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     }
                 }
                 if !attached {
+                    let tool_name = ev.tool_name.clone().unwrap_or_else(|| "tool".into());
+                    let input_preview = format_tool_input_preview(&tool_name, ev.tool_input.as_ref());
                     rows.push(TimelineRow::ToolActivity {
                         seq: ev.seq,
                         ts: ev.ts.clone(),
                         run_id: ev.run_id.clone(),
-                        tool_name: ev.tool_name.clone().unwrap_or_else(|| "tool".into()),
-                        input_preview: String::new(),
+                        tool_name,
+                        input_preview,
                         output_preview: preview,
                         output_blob: ev.output_blob.clone(),
                         status: "completed".into(),
@@ -441,9 +474,10 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 }
             }
 
-            "cross_chat_handoff" | "cross_chat_mail" | "cross_chat_exchange" => {
+            "cross_chat_handoff" | "cross_chat_mail" | "cross_chat_exchange" | "cross_chat_outgoing" | "cross_chat_incoming" => {
                 open_assistant_idx = None;
-                let incoming = ev.target_session_id.as_deref() == Some(ev.session_id.as_str());
+                let incoming = ev.event_type == "cross_chat_incoming"
+                    || ev.target_session_id.as_deref() == Some(ev.session_id.as_str());
                 rows.push(TimelineRow::CrossChatCard {
                     seq: ev.seq,
                     ts: ev.ts.clone(),

@@ -172,6 +172,91 @@ class CursorDiscoveryTests(CursorFixture, unittest.TestCase):
             cursor_history.copy_session("native-cursor", "copy-3", str(self.cwd), "ab" * 32)
         self.assertFalse(directory.with_name("copy-3").exists())
 
+    def test_copy_session_across_cwd_buckets_updates_sidecar_and_preserves_blobs(self):
+        dir_a = self.cwd
+        dir_b = self.root / "workspace-b"
+        dir_b.mkdir()
+        directory_a, _ = self.fixture("native-cursor", cwd=dir_a)
+        roots = store_conversation(directory_a, ["first prompt", "second prompt"])
+        before_a = {p: p.read_bytes() for p in (directory_a / "meta.json", directory_a / "store.db")}
+
+        copy_dir, copy_transcript = cursor_history.copy_session(
+            "native-cursor", "migrated-b", str(dir_b), source_cwd=str(dir_a),
+        )
+        real_b = os.path.realpath(dir_b)
+        expected_bucket_b = hashlib.md5(real_b.encode(), usedforsecurity=False).hexdigest()
+        self.assertEqual(copy_dir, self.config / "chats" / expected_bucket_b / "migrated-b")
+        self.assertEqual(
+            copy_transcript,
+            self.config / "projects" / cursor_history.project_slug(real_b) / "agent-transcripts" / "migrated-b",
+        )
+        self.assertEqual(json.loads((copy_dir / "meta.json").read_text())["cwd"], real_b)
+        self.assertEqual(cursor_history.latest_root_blob_id("migrated-b", str(dir_b)), roots[6])
+        self.assertTrue(cursor_history.has_blob("migrated-b", str(dir_b), roots[4]))
+        self.assertEqual({p: p.read_bytes() for p in before_a}, before_a)
+
+    def test_session_directory_prefers_target_and_preferred_cwd_over_duplicate_buckets(self):
+        dir_a = self.cwd
+        dir_b = self.root / "workspace-b"
+        dir_c = self.root / "workspace-c"
+        dir_b.mkdir()
+        dir_c.mkdir()
+        store_a, _ = self.fixture("dup-id", cwd=dir_a)
+        roots_a = store_conversation(store_a, ["turn one", "turn two"])
+        store_b, _ = self.fixture("dup-id", cwd=dir_b)
+        roots_b = store_conversation(store_b, ["empty-context turn"])
+
+        found_a, sidecar_a = cursor_history.session_directory("dup-id", str(dir_a))
+        found_b, sidecar_b = cursor_history.session_directory("dup-id", str(dir_b))
+        found_pref, _ = cursor_history.session_directory("dup-id", str(dir_b), preferred_cwd=str(dir_a))
+        self.assertEqual((found_a, sidecar_a["cwd"]), (store_a, str(dir_a)))
+        self.assertEqual((found_b, sidecar_b["cwd"]), (store_b, str(dir_b)))
+        self.assertEqual(found_pref, store_a)
+        self.assertEqual(cursor_history.latest_root_blob_id("dup-id", str(dir_a)), roots_a[6])
+        self.assertEqual(cursor_history.latest_root_blob_id("dup-id", str(dir_b)), roots_b[4])
+        self.assertEqual(cursor_history.latest_root_blob_id("dup-id", str(dir_b), preferred_cwd=str(dir_a)), roots_a[6])
+        with self.assertRaises(FileNotFoundError):
+            cursor_history.session_directory("dup-id", str(dir_c), allow_cross_bucket=False)
+
+    def test_copy_subagent_session_across_cwd_buckets(self):
+        dir_a = self.cwd
+        dir_b = self.root / "workspace-b"
+        dir_b.mkdir()
+        real_a = os.path.realpath(dir_a)
+        real_b = os.path.realpath(dir_b)
+        bucket_a = self.config / "chats" / hashlib.md5(real_a.encode(), usedforsecurity=False).hexdigest()
+        sub_src = bucket_a / "sub-orig"
+        sub_src.mkdir(parents=True)
+        (sub_src / "meta.json").write_text(json.dumps({"schemaVersion": 1, "isSubagent": True, "cwd": real_a}))
+        with sqlite3.connect(sub_src / "store.db") as db:
+            db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB)")
+            db.execute("INSERT INTO meta VALUES ('0', ?)", (json.dumps({
+                "agentId": "sub-orig",
+                "latestRootBlobId": "aa" * 32,
+                "subagentInfo": {"parentAgentId": "parent-a", "rootParentAgentId": "parent-a", "toolCallId": "tc1"},
+            }).encode().hex(),))
+        tx_a = self.config / "projects" / cursor_history.project_slug(real_a) / "agent-transcripts" / "parent-a" / "subagents" / "sub-orig.jsonl"
+        tx_a.parent.mkdir(parents=True)
+        tx_a.write_text(json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "scan"}]}}) + "\n")
+
+        copied_dir, copied_tx = cursor_history.copy_subagent_session(
+            "sub-orig", "sub-migrated", "parent-b", str(dir_b), source_cwd=str(dir_a),
+        )
+        expected_bucket_b = self.config / "chats" / hashlib.md5(real_b.encode(), usedforsecurity=False).hexdigest()
+        self.assertEqual(copied_dir, expected_bucket_b / "sub-migrated")
+        self.assertEqual(json.loads((copied_dir / "meta.json").read_text())["cwd"], real_b)
+        with sqlite3.connect(copied_dir / "store.db") as db:
+            meta = json.loads(bytes.fromhex(db.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))
+        self.assertEqual(meta["agentId"], "sub-migrated")
+        self.assertEqual(meta["subagentInfo"]["parentAgentId"], "parent-b")
+        self.assertEqual(meta["subagentInfo"]["rootParentAgentId"], "parent-b")
+        self.assertEqual(
+            copied_tx,
+            self.config / "projects" / cursor_history.project_slug(real_b) / "agent-transcripts" / "parent-b" / "subagents" / "sub-migrated.jsonl",
+        )
+        self.assertTrue(copied_tx.is_file())
+
     def test_a_store_is_read_for_a_rewind_only_while_its_session_can_be_copied(self):
         directory, _transcript = self.fixture()
         roots = store_conversation(directory, ["first prompt"])

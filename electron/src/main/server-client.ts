@@ -139,6 +139,7 @@ import { PinRevisionConflictError } from './pin-sync'
 import { PORT_TUNNEL_SSH_PORT, PORT_TUNNEL_SUBPROTOCOL } from './port-tunnel-manager'
 import { SecurePeerRequestAdmission } from './secure-peer-request-admission'
 import { appLog } from './logger'
+import { deriveQuicAddr, RustCoreBridge } from './rust-core-bridge'
 import type { UploadFileRead } from './file-upload-grants'
 import { networkErrorDetails } from './network-error'
 import {
@@ -345,6 +346,10 @@ interface ClientConfiguration {
   baseURL: string
   token: string
   websocketSubprotocolAuth: boolean
+  adk2QuicAddr: string | null
+  adk2CertFingerprint: string | null
+  adk2ClientLsn: number
+  adk2SessionCache: Map<string, Session>
   abortController: AbortController
   transports: Set<() => void>
   securePeerAdmissions: Map<string, SecurePeerRequestAdmission>
@@ -483,6 +488,12 @@ export class AgentServerClient {
       configuration.websocketSubprotocolAuth = (
         health.capabilities?.websocket_auth_v1?.available === true
       )
+      const adk2Cap = (health.capabilities as Record<string, { available?: boolean; quic_port?: number; cert_fingerprint_sha256?: string | null } | undefined> | undefined)?.adk2_quic_v1
+      const qport = adk2Cap?.available ? (adk2Cap.quic_port ?? (health as unknown as { quic_port?: number }).quic_port) : undefined
+      configuration.adk2QuicAddr = typeof qport === 'number' ? deriveQuicAddr(configuration.baseURL, qport) : null
+      configuration.adk2CertFingerprint = typeof adk2Cap?.cert_fingerprint_sha256 === 'string' && adk2Cap.cert_fingerprint_sha256.length > 0
+        ? adk2Cap.cert_fingerprint_sha256
+        : null
     }
     const agentTeamMessages = health.capabilities?.agent_team_messages_v1
     const teamBulletinAlias = health.capabilities?.team_bulletin_alias_v1
@@ -1068,7 +1079,39 @@ export class AgentServerClient {
       body: JSON.stringify({ ssh_host: input.sshHost, install_dir: input.installDir })
     })
   }
-  async sessions(): Promise<Session[]> { return (await this.getRevalidated<{ sessions: Session[] }>('/api/sessions?summary=true')).sessions }
+  async sessions(): Promise<Session[]> {
+    const config = this.configuration
+    if (config.adk2QuicAddr && RustCoreBridge.isAvailable()) {
+      const delta = await RustCoreBridge.tryQuicSyncDeltaAsync({
+        profileId: config.baseURL,
+        baseURL: config.baseURL,
+        quicAddr: config.adk2QuicAddr,
+        certFingerprint: config.adk2CertFingerprint,
+        token: config.token,
+        clientLsn: config.adk2ClientLsn
+      })
+      if (this.configuration !== config) {
+        return []
+      }
+      if (delta?.ok && Array.isArray(delta.sessions)) {
+        for (const sess of delta.sessions) {
+          config.adk2SessionCache.set(sess.id, sess)
+        }
+        for (const delId of delta.session_deletes ?? []) {
+          config.adk2SessionCache.delete(delId)
+          RustCoreBridge.fleetRemove(config.baseURL, delId)
+        }
+        if (typeof delta.server_global_lsn === 'number') {
+          config.adk2ClientLsn = delta.server_global_lsn
+        }
+        const merged = Array.from(config.adk2SessionCache.values())
+        if (merged.length > 0 || delta.sessions.length === 0) {
+          return merged
+        }
+      }
+    }
+    return (await this.getRevalidated<{ sessions: Session[] }>('/api/sessions?summary=true')).sessions
+  }
   /** Full rows carry each chat's provider IDs, which the summary list omits. */
   async sessionsWithProviderIds(): Promise<Session[]> { return (await this.get<{ sessions: Session[] }>('/api/sessions')).sessions }
   async surfaces(): Promise<Surface[]> { return (await this.get<{ surfaces: Surface[] }>('/api/surfaces')).surfaces }
@@ -3429,6 +3472,10 @@ function createConfiguration(baseURL: string, token: string): ClientConfiguratio
     baseURL: normalizeServerURL(baseURL),
     token,
     websocketSubprotocolAuth: false,
+    adk2QuicAddr: null,
+    adk2CertFingerprint: null,
+    adk2ClientLsn: 0,
+    adk2SessionCache: new Map(),
     abortController: new AbortController(),
     transports: new Set(),
     securePeerAdmissions: new Map()

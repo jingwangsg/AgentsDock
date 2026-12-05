@@ -130,6 +130,9 @@ impl WorkspaceGitEngine {
         fp_hasher.update(head_oid.as_bytes());
         fp_hasher.update(b"\n");
 
+        let staged_stats = git_numstat(repo_dir, true);
+        let unstaged_stats = git_numstat(repo_dir, false);
+
         for line in porcelain.lines() {
             if line.len() < 4 {
                 continue;
@@ -147,14 +150,46 @@ impl WorkspaceGitEngine {
             }
 
             if x != ' ' && x != '?' {
+                let (additions, deletions) = staged_stats.get(&path).copied().unwrap_or((0, 0));
+                let diff_preview = if files.len() < 24 {
+                    Self::diff(repo_dir, &path, true)
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(6000).collect())
+                } else {
+                    None
+                };
                 files.push(WorkspaceGitFile {
                     path: path.clone(),
                     status: git_code_status(x, is_conflict),
                     staged: true,
-                    diff_preview: None,
+                    additions,
+                    deletions,
+                    diff_preview,
                 });
             }
             if y != ' ' || x == '?' {
+                let (additions, deletions) = unstaged_stats.get(&path).copied().unwrap_or((0, 0));
+                let diff_preview = if files.len() < 24 {
+                    if x == '?' {
+                        std::fs::read_to_string(repo_dir.join(&path))
+                            .ok()
+                            .map(|body| {
+                                body.lines()
+                                    .take(80)
+                                    .map(|l| format!("+{}", l))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                    } else {
+                        Self::diff(repo_dir, &path, false)
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.chars().take(6000).collect())
+                    }
+                } else {
+                    None
+                };
                 files.push(WorkspaceGitFile {
                     path,
                     status: if x == '?' {
@@ -163,7 +198,9 @@ impl WorkspaceGitEngine {
                         git_code_status(y, is_conflict)
                     },
                     staged: false,
-                    diff_preview: None,
+                    additions,
+                    deletions,
+                    diff_preview,
                 });
             }
         }
@@ -235,6 +272,26 @@ fn git_code_status(code: char, conflict: bool) -> String {
         'R' => "renamed".into(),
         _ => "modified".into(),
     }
+}
+
+fn git_numstat(repo_dir: &Path, staged: bool) -> HashMap<String, (usize, usize)> {
+    let args: &[&str] = if staged {
+        &["diff", "--cached", "--numstat"]
+    } else {
+        &["diff", "--numstat"]
+    };
+    let mut map = HashMap::new();
+    if let Ok(out) = git_stdout(repo_dir, args) {
+        for line in out.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 3 {
+                let add = parts[0].parse::<usize>().unwrap_or(0);
+                let del = parts[1].parse::<usize>().unwrap_or(0);
+                map.insert(parts[2].to_string(), (add, del));
+            }
+        }
+    }
+    map
 }
 
 fn git_stdout(repo_dir: &Path, args: &[&str]) -> Result<String> {

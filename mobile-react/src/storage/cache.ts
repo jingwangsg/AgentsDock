@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as SecureStore from 'expo-secure-store'
+import { rustCoreAvailable, rustEngineDispatchAsync } from 'agentsdock-rust-core'
 import type {
   PinnedItem,
   QueuedTurn,
@@ -347,13 +348,34 @@ async function drainWorkspaceWrites(key: string, state: WorkspaceWriteState): Pr
 
 export async function loadCachedSessions(cacheNamespace: string): Promise<Session[]> {
   try {
+    if (rustCoreAvailable()) {
+      const res = await rustEngineDispatchAsync<{ value?: string | null }>({
+        type: 'get_pref',
+        key: `sessions:${cacheNamespace}`,
+      })
+      if (res?.ok && typeof res.data?.value === 'string' && res.data.value.length > 0) {
+        const parsed = JSON.parse(res.data.value) as unknown
+        if (Array.isArray(parsed)) return parsed as Session[]
+      }
+    }
     const parsed = JSON.parse(await AsyncStorage.getItem(sessionsKey(cacheNamespace)) ?? '[]') as unknown
     return Array.isArray(parsed) ? parsed as Session[] : []
   } catch { return [] }
 }
 
 export async function saveCachedSessions(cacheNamespace: string, sessions: Session[]): Promise<void> {
-  await setItem(sessionsKey(cacheNamespace), JSON.stringify(sessions))
+  const payload = JSON.stringify(sessions)
+  let rustSaved = false
+  if (rustCoreAvailable()) {
+    // Store in Rust SQLite WAL/FTS5 (no 6 MB Android AsyncStorage SQLITE_FULL cap).
+    const res = await rustEngineDispatchAsync({ type: 'set_pref', key: `sessions:${cacheNamespace}`, value: payload })
+    rustSaved = Boolean(res?.ok)
+  }
+  try {
+    await setItem(sessionsKey(cacheNamespace), payload)
+  } catch (error) {
+    if (!rustSaved) throw error
+  }
 }
 
 export async function loadSnapshot(cacheNamespace: string, sessionId: string): Promise<Snapshot | null> {
@@ -363,7 +385,17 @@ export async function loadSnapshot(cacheNamespace: string, sessionId: string): P
     // memory before their version field can be inspected.
     await prepareSnapshotCacheGeneration()
     const key = snapshotKey(cacheNamespace, sessionId)
-    const raw = await AsyncStorage.getItem(key)
+    let raw: string | null = null
+    if (rustCoreAvailable()) {
+      const res = await rustEngineDispatchAsync<{ value?: string | null }>({
+        type: 'get_pref',
+        key: `snapshot:${cacheNamespace}:${sessionId}`,
+      })
+      if (res?.ok && typeof res.data?.value === 'string' && res.data.value.length > 0) {
+        raw = res.data.value
+      }
+    }
+    if (!raw) raw = await AsyncStorage.getItem(key)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Snapshot
     if (parsed?.session?.id !== sessionId || !Array.isArray(parsed.events)) return null
@@ -497,7 +529,21 @@ async function writeSnapshot(cacheNamespace: string, snapshot: Snapshot): Promis
     latestSeq,
     cachedAt: Date.now(),
   }
-  await setItem(snapshotKey(cacheNamespace, snapshot.session.id), JSON.stringify(compact))
+  const compactJson = JSON.stringify(compact)
+  let rustSaved = false
+  if (rustCoreAvailable()) {
+    const res = await rustEngineDispatchAsync({
+      type: 'set_pref',
+      key: `snapshot:${cacheNamespace}:${snapshot.session.id}`,
+      value: compactJson,
+    })
+    rustSaved = Boolean(res?.ok)
+  }
+  try {
+    await setItem(snapshotKey(cacheNamespace, snapshot.session.id), compactJson)
+  } catch (error) {
+    if (!rustSaved) throw error
+  }
   let recent: string[] = []
   try {
     const parsed = JSON.parse(await AsyncStorage.getItem(recentKey(cacheNamespace)) ?? '[]') as unknown
@@ -531,6 +577,13 @@ export function removeSnapshot(cacheNamespace: string, sessionId: string): Promi
 }
 
 async function deleteSnapshot(cacheNamespace: string, sessionId: string): Promise<void> {
+  if (rustCoreAvailable()) {
+    await rustEngineDispatchAsync({
+      type: 'set_pref',
+      key: `snapshot:${cacheNamespace}:${sessionId}`,
+      value: '',
+    })
+  }
   await AsyncStorage.removeItem(snapshotKey(cacheNamespace, sessionId))
   let recent: string[] = []
   try {

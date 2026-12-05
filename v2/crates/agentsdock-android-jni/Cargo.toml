@@ -10,5 +10,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 agentsdock-core = { path = "../agentsdock-core" }
+agentsdock-proto = { path = "../agentsdock-proto" }
 jni.workspace = true
+parking_lot.workspace = true
 serde_json.workspace = true
+tokio.workspace = true

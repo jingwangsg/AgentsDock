@@ -299,10 +299,10 @@ def open_cursor_store_readonly(database: Path) -> sqlite3.Connection:
         return _open_readonly_uri(f"{resolved_uri}?mode=ro&immutable=1")
 
 
-def _locate_cursor_store_db(provider_id: str, cwd: str) -> Path:
+def _locate_cursor_store_db(provider_id: str, cwd: str, *, preferred_cwd: str | None = None) -> Path:
     """Resolve one Cursor session's ``store.db`` safely within ``config_root``."""
     try:
-        source, _sidecar = cursor_history.session_directory(provider_id, cwd)
+        source, _sidecar = cursor_history.session_directory(provider_id, cwd, preferred_cwd=preferred_cwd)
         database = source / "store.db"
         if database.is_file():
             return database
@@ -311,7 +311,13 @@ def _locate_cursor_store_db(provider_id: str, cwd: str) -> Path:
     if not cursor_history.IDENTIFIER.fullmatch(provider_id):
         raise FileNotFoundError("Cursor session store")
     root = cursor_history.config_root(cwd)
-    for candidate_cwd in dict.fromkeys((cwd, str(Path(cwd).resolve()))):
+    raw_candidates = [item for item in (preferred_cwd, cwd) if isinstance(item, str) and item]
+    expanded: list[str] = []
+    for item in raw_candidates:
+        for variant in (item, str(Path(item).resolve())):
+            if variant not in expanded:
+                expanded.append(variant)
+    for candidate_cwd in expanded:
         bucket = hashlib.md5(candidate_cwd.encode("utf-8"), usedforsecurity=False).hexdigest()
         database = root / "chats" / bucket / provider_id / "store.db"
         if cursor_history.safe_path(database, root) and database.is_file():
@@ -324,6 +330,7 @@ def read_cursor_store_goal(
     cwd: str,
     *,
     cached_root_blob_id: str | None = None,
+    preferred_cwd: str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, bool]:
     """Read ``(latest_root_blob_id, goal, unchanged)`` from one Cursor store.
 
@@ -332,7 +339,7 @@ def read_cursor_store_goal(
     Raises ``FileNotFoundError`` / ``sqlite3.Error`` / ``OSError`` if the store
     cannot be read (callers keep their last observed state on transient errors).
     """
-    database = _locate_cursor_store_db(provider_id, cwd)
+    database = _locate_cursor_store_db(provider_id, cwd, preferred_cwd=preferred_cwd)
     with closing(open_cursor_store_readonly(database)) as conn:
         meta_row = conn.execute(
             "SELECT substr(value, 1, 32769) FROM meta WHERE key = '0' AND typeof(value) = 'text'",
@@ -504,6 +511,8 @@ class CursorGoalProjection:
         self,
         provider_session_id: str,
         cwd: str,
+        *,
+        preferred_cwd: str | None = None,
     ) -> bool:
         """Re-read native ``store.db`` off the event loop; return if visible goal changed."""
         previous = self.goal
@@ -526,6 +535,7 @@ class CursorGoalProjection:
                 clean_id,
                 cwd,
                 cached_root_blob_id=self._stored_root_blob_id,
+                preferred_cwd=preferred_cwd,
             )
         except (FileNotFoundError, OSError, ValueError, RecursionError, sqlite3.Error):
             # A brand-new chat before its first checkpoint or a briefly busy DB

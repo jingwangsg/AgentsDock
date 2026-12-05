@@ -361,7 +361,7 @@ export function GroupChatScreen({
     group.home_server_identity && activeServerIdentity && group.home_server_identity !== activeServerIdentity,
   )
   const backends = readyChatBackends(health, runtime)
-  const availableBackends: Backend[] = backends.length ? backends : ['codex', 'claude']
+  const availableBackends: Backend[] = backends.length ? backends : ['codex', 'claude', 'cursor', 'gemini']
 
   return (
     <KeyboardAvoidingView

@@ -792,6 +792,32 @@ class CursorRewindTests(CursorFixture, RewindFixture):
         self.assertEqual(result["provider_rewind"], "cursor_fork")
         self.assertEqual(cursor_history.latest_root_blob_id(sess["cursor_session_id"], str(self.cwd)), roots[4])
 
+    async def test_cursor_rewind_after_cwd_switch_places_rewound_copy_in_new_cwd_bucket(self) -> None:
+        import hashlib
+        import os
+
+        roots = self.conversation("Earlier question", "Second question", "Third question")
+        self.started = {"first": {"cursor_root_blob_id": ""}, "second": {"cursor_root_blob_id": roots[4]},
+                        "third": {"cursor_root_blob_id": roots[6]}}
+        dir_a = self.cwd
+        dir_b = self.root / "workspace-b"
+        dir_b.mkdir()
+        sess = self.cursor_chat(cursor_session_cwd=os.path.realpath(dir_a))
+        sess["cwd"] = str(dir_b)
+
+        result = await server.rewind_session("chat", self.request("third"))
+
+        self.assertEqual(result["provider_rewind"], "cursor_fork")
+        copy_id = sess["cursor_session_id"]
+        real_b = os.path.realpath(dir_b)
+        bucket_b = hashlib.md5(real_b.encode(), usedforsecurity=False).hexdigest()
+        copy_dir = self.config / "chats" / bucket_b / copy_id
+        self.assertTrue((copy_dir / "store.db").is_file())
+        self.assertEqual(json.loads((copy_dir / "meta.json").read_text())["cwd"], real_b)
+        self.assertEqual(sess["cursor_session_cwd"], real_b)
+        self.assertEqual(cursor_history.latest_root_blob_id(copy_id, str(dir_b)), roots[6])
+        self.assertTrue(cursor_history.has_blob(copy_id, str(dir_b), roots[4]))
+
     async def test_a_rewind_keeps_the_interrupted_sub_agents_only_with_the_conversation_that_started_them(self) -> None:
         cut_off = [{"agent_id": "agent-a", "description": "Scan the server", "kind": "generalPurpose"}]
         roots = self.conversation("Earlier question", "Second question")

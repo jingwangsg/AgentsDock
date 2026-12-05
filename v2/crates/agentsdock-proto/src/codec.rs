@@ -209,6 +209,8 @@ pub struct ControlCommand {
     pub session_id: String,
     #[prost(bytes = "vec", tag = "4")]
     pub body_json: Vec<u8>,
+    #[prost(string, tag = "5")]
+    pub auth_token: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -254,6 +256,8 @@ pub struct BlobChunkFrame {
     pub is_last: bool,
     #[prost(bytes = "vec", tag = "5")]
     pub data: Vec<u8>,
+    #[prost(string, tag = "6")]
+    pub auth_token: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -305,6 +309,7 @@ mod tests {
                 action: "send_turn".into(),
                 session_id: "sess_1".into(),
                 body_json: br#"{"prompt":"hello"}"#.to_vec(),
+                auth_token: "tok".into(),
             })),
         };
         let frame = AdkFrame::new(

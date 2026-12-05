@@ -358,3 +358,32 @@ test('R3: sameSubagentList keeps earlier-turn references stable across live even
   // Latest turn always returns the shared EMPTY_SUBAGENTS reference.
   assert.equal(historicalRunSubagents(baseEvents, states, 'cursor', 'run-2'), EMPTY_SUBAGENTS)
 })
+
+test('activeRunSubagents and historicalRunSubagents include Antigravity subagents', () => {
+  const events: Event[] = [
+    { id: 'e1', seq: 1, session_id: 's', type: 'turn_started', ts: '2026-12-04T10:00:00Z', run_id: 'run-1', backend: 'gemini', prompt: 'Scan' },
+    {
+      id: 'e2', seq: 2, session_id: 's', type: 'tool_started', ts: '2026-12-04T10:00:01Z', run_id: 'run-1', backend: 'gemini', tool_id: 'sub-1',
+      tool: { id: 'sub-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Skill Auditor' } },
+    },
+    {
+      id: 'e3', seq: 3, session_id: 's', type: 'tool_finished', ts: '2026-12-04T10:00:05Z', run_id: 'run-1', backend: 'gemini', tool_id: 'sub-1',
+      tool: { id: 'sub-1', name: 'invoke_subagent' }, exit_code: 0, output: 'Verified',
+    },
+    { id: 'e4', seq: 4, session_id: 's', type: 'turn_finished', ts: '2026-12-04T10:00:06Z', run_id: 'run-1', backend: 'gemini', result_text: 'Done' },
+    { id: 'e5', seq: 5, session_id: 's', type: 'turn_started', ts: '2026-12-04T10:01:00Z', run_id: 'run-2', backend: 'gemini', prompt: 'Follow-up' },
+    {
+      id: 'e6', seq: 6, session_id: 's', type: 'tool_started', ts: '2026-12-04T10:01:01Z', run_id: 'run-2', backend: 'gemini', tool_id: 'sub-2',
+      tool: { id: 'sub-2', name: 'invoke_agent', input: { agent_name: 'verifier' } },
+    },
+  ]
+  const live = activeRunSubagents(events, {}, 'gemini', true)
+  assert.equal(live.length, 1)
+  assert.equal(live[0]?.name, 'verifier')
+  assert.equal(live[0]?.status, 'starting')
+
+  const historical = historicalRunSubagents(events, {}, 'gemini', 'run-1')
+  assert.equal(historical.length, 1)
+  assert.equal(historical[0]?.name, 'Skill Auditor')
+  assert.equal(historical[0]?.status, 'completed')
+})

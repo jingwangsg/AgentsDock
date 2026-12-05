@@ -951,42 +951,105 @@ def read_session(
     return LocalSession(provider_id, cwd, title, timestamp, transcript)
 
 
-def session_directory(provider_id: str, cwd: str) -> tuple[Path, dict]:
-    """A session's directory and its sidecar, which a copy of the session needs too."""
+def _cwd_bucket_candidates(cwd: str | None) -> list[tuple[str, str]]:
+    """Return deduplicated ``(path, md5_bucket)`` pairs for ``cwd`` (realpath first, then abspath)."""
+    if not isinstance(cwd, str) or not cwd.strip():
+        return []
+    candidates: list[str] = []
+    for raw in (os.path.realpath(cwd), os.path.abspath(cwd)):
+        if raw and raw not in candidates:
+            candidates.append(raw)
+    result: list[tuple[str, str]] = []
+    seen_buckets: set[str] = set()
+    for path in candidates:
+        try:
+            bucket = hashlib.md5(path.encode(), usedforsecurity=False).hexdigest()
+        except ValueError:
+            continue
+        if bucket not in seen_buckets:
+            seen_buckets.add(bucket)
+            result.append((path, bucket))
+    return result
+
+
+def _session_dir_candidates(
+    provider_id: str,
+    cwd: str,
+    *,
+    preferred_cwd: str | None = None,
+    allow_cross_bucket: bool = True,
+) -> tuple[Path, list[Path]]:
+    """Return ``(config_root, candidate_dirs)`` ordered by preferred/current bucket before cross-bucket scan."""
     root = config_root(cwd)
-    source = next((root / "chats").glob(f"*/{provider_id}"), None) if IDENTIFIER.fullmatch(provider_id) else None
-    if source is None or not safe_path(source / "store.db", root):
-        raise FileNotFoundError("Cursor session store")
-    sidecar_status, sidecar = _read_sidecar(source / "meta.json", root)
-    if sidecar_status == "ok" and sidecar is not None and isinstance(sidecar.get("cwd"), str):
-        return source, sidecar
-    if sidecar_status == "corrupt":
-        metadata = store_metadata(source / "store.db", root)
-        if metadata and metadata["id"] == provider_id and not metadata["is_subagent"] and metadata.get("has_root_blob") is not False:
-            candidates = [cwd]
-            try:
-                real = os.path.realpath(cwd)
-                if real != cwd:
-                    candidates.append(real)
-            except OSError:
-                pass
-            for candidate in candidates:
-                normalized = _valid_cwd(candidate)
-                if normalized is None:
-                    continue
-                try:
-                    bucket = hashlib.md5(normalized.encode(), usedforsecurity=False).hexdigest()
-                    if bucket == source.parent.name and Path(normalized).is_dir():
-                        synthesized: dict[str, Any] = {
-                            "schemaVersion": 1,
-                            "hasConversation": True,
-                            "cwd": normalized,
-                        }
-                        if metadata.get("created_at_ms"):
-                            synthesized["createdAtMs"] = metadata["created_at_ms"]
-                        return source, synthesized
-                except (OSError, ValueError):
-                    continue
+    if not isinstance(provider_id, str) or not IDENTIFIER.fullmatch(provider_id):
+        return root, []
+    chats = root / "chats"
+    ordered: list[Path] = []
+    seen_buckets: set[str] = set()
+    for hint in (preferred_cwd, cwd):
+        for _path, bucket in _cwd_bucket_candidates(hint):
+            if bucket in seen_buckets:
+                continue
+            seen_buckets.add(bucket)
+            candidate = chats / bucket / provider_id
+            if os.path.lexists(candidate):
+                # load-bearing: never bypass a symlinked store in the expected bucket by scanning other buckets.
+                if not safe_path(candidate / "store.db", root):
+                    raise FileNotFoundError("Cursor session store")
+                ordered.append(candidate)
+    if allow_cross_bucket and safe_path(chats, root) and chats.is_dir():
+        for candidate in sorted(chats.glob(f"*/{provider_id}")):
+            if candidate.parent.name in seen_buckets:
+                continue
+            seen_buckets.add(candidate.parent.name)
+            ordered.append(candidate)
+    return root, ordered
+
+
+def session_directory(
+    provider_id: str,
+    cwd: str,
+    *,
+    preferred_cwd: str | None = None,
+    allow_cross_bucket: bool = True,
+) -> tuple[Path, dict]:
+    """A session's directory and its sidecar, which a copy of the session needs too."""
+    root, candidates = _session_dir_candidates(
+        provider_id, cwd, preferred_cwd=preferred_cwd, allow_cross_bucket=allow_cross_bucket,
+    )
+    recovery_cwds: list[str] = []
+    for hint in (preferred_cwd, cwd):
+        if not isinstance(hint, str) or not hint:
+            continue
+        for raw in (hint, os.path.realpath(hint)):
+            if raw and raw not in recovery_cwds:
+                recovery_cwds.append(raw)
+    for source in candidates:
+        if not safe_path(source / "store.db", root) or not (source / "store.db").is_file():
+            continue
+        sidecar_status, sidecar = _read_sidecar(source / "meta.json", root)
+        if sidecar_status == "ok" and sidecar is not None and isinstance(sidecar.get("cwd"), str):
+            return source, sidecar
+        if sidecar_status == "corrupt":
+            metadata = store_metadata(source / "store.db", root)
+            if metadata and metadata["id"] == provider_id and not metadata["is_subagent"] and metadata.get("has_root_blob") is not False:
+                for candidate in recovery_cwds:
+                    normalized = _valid_cwd(candidate)
+                    if normalized is None:
+                        continue
+                    try:
+                        bucket = hashlib.md5(normalized.encode(), usedforsecurity=False).hexdigest()
+                        if bucket == source.parent.name and Path(normalized).is_dir():
+                            synthesized: dict[str, Any] = {
+                                "schemaVersion": 1,
+                                "hasConversation": True,
+                                "cwd": normalized,
+                            }
+                            if metadata.get("created_at_ms"):
+                                synthesized["createdAtMs"] = metadata["created_at_ms"]
+                            return source, synthesized
+                    except (OSError, ValueError):
+                        continue
     raise FileNotFoundError("Cursor session store")
 
 
@@ -1029,17 +1092,51 @@ def _backup_sqlite_with_timeout(
     original.backup(target, pages=-1, progress=_progress, sleep=0.05)
 
 
-def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | None = None) -> list[Path]:
+def copy_session(
+    provider_id: str,
+    copy_id: str,
+    cwd: str,
+    root_blob_id: str | None = None,
+    *,
+    source_cwd: str | None = None,
+) -> list[Path]:
     """Copy a session's store under another id, for the CLI to resume as a session of its own.
 
     SQLite's backup reads a consistent store while the session's own CLI writes it. Returns every path
     the copy and its resumed run leave on disk, the copy's directory first. With ``root_blob_id`` the
-    copy resumes from that earlier root of the conversation instead of its latest one.
+    copy resumes from that earlier root of the conversation instead of its latest one. When ``cwd``
+    maps to a different MD5 bucket than the source store, writes the copy into ``cwd``'s bucket with
+    updated sidecar ``cwd`` so Cursor CLI resumes it with full history in the new directory.
     """
-    source, sidecar = session_directory(provider_id, cwd)
-    copy = source.with_name(copy_id)
-    copy.mkdir(mode=0o700)
+    if not isinstance(copy_id, str) or not IDENTIFIER.fullmatch(copy_id):
+        raise ValueError("Invalid Cursor session identifier")
+    source, sidecar = session_directory(provider_id, cwd, preferred_cwd=source_cwd)
+    dest_candidates = _cwd_bucket_candidates(cwd)
+    same_bucket = any(source.parent.name == bucket for _, bucket in dest_candidates)
+    created_bucket = False
+    if same_bucket:
+        dest_root = config_root(cwd)
+        copy = source.with_name(copy_id)
+        if not safe_path(copy, dest_root):
+            raise ValueError("Unsafe Cursor session copy path")
+        dest_bucket = copy.parent
+        target_sidecar = sidecar
+        target_cwd = cwd
+    else:
+        dest_real = os.path.realpath(cwd)
+        if not Path(dest_real).is_dir():
+            raise FileNotFoundError("Target Cursor workspace")
+        dest_root = config_root(dest_real)
+        dest_bucket = dest_root / "chats" / hashlib.md5(dest_real.encode(), usedforsecurity=False).hexdigest()
+        copy = dest_bucket / copy_id
+        if not safe_path(copy, dest_root):
+            raise ValueError("Unsafe Cursor session copy path")
+        created_bucket = not dest_bucket.exists()
+        dest_bucket.mkdir(parents=True, mode=0o700, exist_ok=True)
+        target_sidecar = {**sidecar, "cwd": dest_real}
+        target_cwd = dest_real
     try:
+        copy.mkdir(mode=0o700)
         with ExitStack() as stack:
             original = stack.enter_context(closing(sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True)))
             target = stack.enter_context(closing(sqlite3.connect(copy / "store.db")))
@@ -1053,14 +1150,17 @@ def copy_session(provider_id: str, copy_id: str, cwd: str, root_blob_id: str | N
                 metadata["latestRootBlobId"] = root_blob_id
             with target:
                 target.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(metadata).encode().hex(),))
-        if _read_sidecar(source / "meta.json", config_root(cwd))[0] == "ok":
+        if same_bucket and _read_sidecar(source / "meta.json", config_root(cwd))[0] == "ok":
             shutil.copyfile(source / "meta.json", copy / "meta.json")
         else:
-            (copy / "meta.json").write_text(json.dumps(sidecar, separators=(",", ":")), encoding="utf-8")
+            (copy / "meta.json").write_text(json.dumps(target_sidecar, separators=(",", ":")), encoding="utf-8")
     except BaseException:
         shutil.rmtree(copy, ignore_errors=True)
+        if created_bucket:
+            with suppress(OSError):
+                dest_bucket.rmdir()
         raise
-    return session_paths(copy, sidecar, cwd)
+    return session_paths(copy, target_sidecar, target_cwd)
 
 
 def _root_blob_user_query_runs(
@@ -1217,6 +1317,7 @@ def copy_subagent_session(
     parent_copy_id: str,
     cwd: str,
     *,
+    source_cwd: str | None = None,
     root_blob_id: str | None = None,
     max_transcript_runs: int | None = None,
     timeout_seconds: float = SQLITE_BACKUP_TIMEOUT_SECONDS,
@@ -1227,29 +1328,37 @@ def copy_subagent_session(
     ``subagentInfo.parentAgentId`` and ``subagentInfo.rootParentAgentId`` match the resumed
     parent conversation. When ``root_blob_id`` is given, the copy's ``latestRootBlobId`` is
     repointed to that earlier root blob (and when ``max_transcript_runs`` is given, the copied
-    transcript keeps only the first ``max_transcript_runs`` runs).
+    transcript keeps only the first ``max_transcript_runs`` runs). When ``source_cwd`` differs from
+    ``cwd``, migrates the sub-agent store and transcript into ``cwd``'s bucket and project slug.
     Returns ``[copy_store_dir, copy_transcript_path]`` (copy directory first).
     """
     for value in (subagent_id, copy_subagent_id, parent_copy_id):
         if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
             raise ValueError("Invalid Cursor sub-agent identifier")
-    real_cwd = os.path.realpath(cwd)
-    root = config_root(real_cwd)
-    data = data_root(real_cwd)
-    bucket = root / "chats" / hashlib.md5(real_cwd.encode(), usedforsecurity=False).hexdigest()
-    source = bucket / subagent_id
-    if not safe_path(source / "store.db", root) or not (source / "store.db").is_file():
+    real_source_cwd = os.path.realpath(source_cwd or cwd)
+    real_target_cwd = os.path.realpath(cwd)
+    source_root = config_root(real_source_cwd)
+    source_data = data_root(real_source_cwd)
+    target_root = config_root(real_target_cwd)
+    target_data = data_root(real_target_cwd)
+    source_bucket = source_root / "chats" / hashlib.md5(real_source_cwd.encode(), usedforsecurity=False).hexdigest()
+    target_bucket = target_root / "chats" / hashlib.md5(real_target_cwd.encode(), usedforsecurity=False).hexdigest()
+    source = source_bucket / subagent_id
+    if not safe_path(source / "store.db", source_root) or not (source / "store.db").is_file():
         raise FileNotFoundError("Cursor sub-agent store")
-    copy = bucket / copy_subagent_id
-    if not safe_path(copy, root):
+    copy = target_bucket / copy_subagent_id
+    if not safe_path(copy, target_root):
         raise ValueError("Unsafe Cursor sub-agent copy path")
-    slug = project_slug(real_cwd)
+    source_slug = project_slug(real_source_cwd)
+    target_slug = project_slug(real_target_cwd)
     copy_transcript = (
-        data / "projects" / slug / "agent-transcripts" / parent_copy_id / "subagents" / f"{copy_subagent_id}.jsonl"
+        target_data / "projects" / target_slug / "agent-transcripts" / parent_copy_id / "subagents" / f"{copy_subagent_id}.jsonl"
     )
-    if not safe_path(copy_transcript, data):
+    if not safe_path(copy_transcript, target_data):
         raise ValueError("Unsafe Cursor sub-agent transcript path")
 
+    created_bucket = not target_bucket.exists()
+    target_bucket.mkdir(parents=True, mode=0o700, exist_ok=True)
     copy.mkdir(mode=0o700)
     subagents_dir = copy_transcript.parent
     parent_transcript_dir = subagents_dir.parent
@@ -1295,13 +1404,23 @@ def copy_subagent_session(
             with target:
                 target.execute("UPDATE meta SET value = ? WHERE key = '0'", (json.dumps(metadata).encode().hex(),))
         source_meta = source / "meta.json"
-        if source_meta.is_file() and safe_path(source_meta, root):
-            shutil.copyfile(source_meta, copy / "meta.json")
+        if source_meta.is_file() and safe_path(source_meta, source_root):
+            if real_source_cwd == real_target_cwd:
+                shutil.copyfile(source_meta, copy / "meta.json")
+            else:
+                meta_status, meta_dict = _read_sidecar(source_meta, source_root)
+                if meta_status == "ok" and meta_dict is not None:
+                    (copy / "meta.json").write_text(
+                        json.dumps({**meta_dict, "cwd": real_target_cwd}, separators=(",", ":")),
+                        encoding="utf-8",
+                    )
+                else:
+                    shutil.copyfile(source_meta, copy / "meta.json")
         if isinstance(old_root_parent_id, str) and IDENTIFIER.fullmatch(old_root_parent_id):
             old_transcript = (
-                data / "projects" / slug / "agent-transcripts" / old_root_parent_id / "subagents" / f"{subagent_id}.jsonl"
+                source_data / "projects" / source_slug / "agent-transcripts" / old_root_parent_id / "subagents" / f"{subagent_id}.jsonl"
             )
-            if safe_path(old_transcript, data) and old_transcript.is_file():
+            if safe_path(old_transcript, source_data) and old_transcript.is_file():
                 subagents_dir.mkdir(parents=True, exist_ok=True)
                 _copy_transcript_prefix(
                     old_transcript,
@@ -1312,6 +1431,9 @@ def copy_subagent_session(
                 )
     except BaseException:
         shutil.rmtree(copy, ignore_errors=True)
+        if created_bucket:
+            with suppress(OSError):
+                target_bucket.rmdir()
         with suppress(OSError):
             copy_transcript.unlink(missing_ok=True)
         if created_subagents_dir:
@@ -1324,10 +1446,10 @@ def copy_subagent_session(
     return [copy, copy_transcript]
 
 
-def open_store(provider_id: str, cwd: str) -> sqlite3.Connection:
+def open_store(provider_id: str, cwd: str, *, preferred_cwd: str | None = None) -> sqlite3.Connection:
     """A session's store, read-only, opened as ``store_metadata`` opens one, without its step limit:
     ``prompt_roots`` reads every root of the store."""
-    source, _sidecar = session_directory(provider_id, cwd)
+    source, _sidecar = session_directory(provider_id, cwd, preferred_cwd=preferred_cwd)
     store = sqlite3.connect((source / "store.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
     try:
         store.execute("PRAGMA query_only = ON")
@@ -1347,9 +1469,9 @@ def stored_root_blob_id(store: sqlite3.Connection) -> str:
     return root_blob_id
 
 
-def latest_root_blob_id(provider_id: str, cwd: str) -> str:
+def latest_root_blob_id(provider_id: str, cwd: str, *, preferred_cwd: str | None = None) -> str:
     """The id of the root blob a resume of the session continues from."""
-    with closing(open_store(provider_id, cwd)) as store:
+    with closing(open_store(provider_id, cwd, preferred_cwd=preferred_cwd)) as store:
         return stored_root_blob_id(store)
 
 
@@ -1357,8 +1479,12 @@ def new_session_root_blob_id(provider_id: str, cwd: str) -> str:
     """``latest_root_blob_id`` for a session that began with the CLI start that just ended, "" when that
     start stored nothing: the session has no directory, no store in it, or a store with an empty root.
     Any other store that cannot be read raises: what it holds is not known."""
-    source = next((config_root(cwd) / "chats").glob(f"*/{provider_id}"), None) if IDENTIFIER.fullmatch(provider_id) else None
-    if source is None or not os.path.lexists(source / "store.db"):
+    try:
+        _root, candidates = _session_dir_candidates(provider_id, cwd)
+    except FileNotFoundError:
+        raise
+    source = next((cand for cand in candidates if os.path.lexists(cand / "store.db")), None)
+    if source is None:
         return ""
     with closing(open_store(provider_id, cwd)) as store:
         if json.loads(bytes.fromhex(store.execute("SELECT value FROM meta WHERE key = '0'").fetchone()[0]))["latestRootBlobId"] == "":
@@ -1366,20 +1492,20 @@ def new_session_root_blob_id(provider_id: str, cwd: str) -> str:
         return stored_root_blob_id(store)
 
 
-def has_blob(provider_id: str, cwd: str, blob_id: str) -> bool:
+def has_blob(provider_id: str, cwd: str, blob_id: str, *, preferred_cwd: str | None = None) -> bool:
     """Whether a session's store holds a blob with this id."""
-    with closing(open_store(provider_id, cwd)) as store:
+    with closing(open_store(provider_id, cwd, preferred_cwd=preferred_cwd)) as store:
         return store.execute("SELECT 1 FROM blobs WHERE id = ?", (blob_id,)).fetchone() is not None
 
 
-def prompt_roots(provider_id: str, cwd: str) -> list[tuple[str, str | None]]:
+def prompt_roots(provider_id: str, cwd: str, *, preferred_cwd: str | None = None) -> list[tuple[str, str | None]]:
     """A session's user prompts, oldest first, each with the root of the conversation as it stood before it.
 
     The store keeps every earlier root, so the conversation before a prompt is the root whose entries
     are exactly the entries before that prompt's: None when the store holds no such root or more than
     one. The prompt a conversation begins with has "": no turn is before it.
     """
-    with closing(open_store(provider_id, cwd)) as store:
+    with closing(open_store(provider_id, cwd, preferred_cwd=preferred_cwd)) as store:
         latest = store.execute("SELECT data FROM blobs WHERE id = ?", (stored_root_blob_id(store),)).fetchone()[0]
         before: dict[int, list[str]] = {}
         for blob_id, data in store.execute("SELECT id, data FROM blobs WHERE substr(data, 1, 2) = x'0a20'"):

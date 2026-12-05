@@ -80,6 +80,9 @@ impl BandwidthController {
 pub struct DualTransportClient {
     http: reqwest::Client,
     etags: Mutex<HashMap<String, (String, Vec<u8>)>>,
+    /// Pooled persistent QUIC clients/connections keyed by `(quic_addr, cert_fingerprint_sha256)`.
+    /// Eliminates per-poll UDP socket creation and TLS 1.3 handshakes while enforcing fail-fast timeouts.
+    quic_pool: Mutex<HashMap<(SocketAddr, Option<String>), (Arc<QuicClient>, quinn::Connection)>>,
     pub metrics: Arc<Mutex<NetworkMetrics>>,
     pub bw: Arc<Mutex<BandwidthController>>,
 }
@@ -94,9 +97,39 @@ impl DualTransportClient {
         Ok(Self {
             http,
             etags: Mutex::new(HashMap::new()),
+            quic_pool: Mutex::new(HashMap::new()),
             metrics: Arc::new(Mutex::new(NetworkMetrics::default())),
             bw: Arc::new(Mutex::new(BandwidthController::default())),
         })
+    }
+
+    async fn get_or_connect_quic(
+        &self,
+        quic_addr: SocketAddr,
+        cert_fp: Option<String>,
+    ) -> Result<quinn::Connection> {
+        let key = (quic_addr, cert_fp.clone());
+        if let Some((_client, conn)) = self.quic_pool.lock().get(&key).cloned() {
+            if conn.close_reason().is_none() {
+                return Ok(conn);
+            }
+        }
+        let client = Arc::new(QuicClient::new(cert_fp)?);
+        let conn = client.connect(quic_addr, "agentsdock.local").await?;
+        let evicted = self.quic_pool.lock().insert(key, (client, conn.clone()));
+        if let Some((old_client, old_conn)) = evicted {
+            old_conn.close(0u32.into(), b"replaced");
+            old_client.close();
+        }
+        Ok(conn)
+    }
+
+    fn evict_quic(&self, quic_addr: SocketAddr, cert_fp: Option<String>) {
+        let key = (quic_addr, cert_fp);
+        if let Some((old_client, old_conn)) = self.quic_pool.lock().remove(&key) {
+            old_conn.close(0u32.into(), b"evicted");
+            old_client.close();
+        }
     }
 
     /// Probes `/api/health` over HTTP with ETag 304 revalidation and discovers ADK2 QUIC capability.
@@ -234,7 +267,7 @@ impl DualTransportClient {
         Ok(out)
     }
 
-    /// Performs a single-roundtrip incremental LSN sync over native ADK2 QUIC + Protobuf + Stateful Zstd!
+    /// Performs a single-roundtrip incremental LSN sync over pooled native ADK2 QUIC + Protobuf + Stateful Zstd.
     pub async fn sync_quic_delta(
         &self,
         profile: &ServerProfile,
@@ -243,9 +276,19 @@ impl DualTransportClient {
         cursors: Vec<(String, i64)>,
     ) -> Result<SyncDeltaBatch> {
         let start = Instant::now();
-        let client = QuicClient::new(profile.cert_fingerprint_sha256.clone())?;
-        let conn = client.connect(quic_addr, "agentsdock.local").await?;
-        let (send, recv) = conn.open_bi().await?;
+        let mut conn = self
+            .get_or_connect_quic(quic_addr, profile.cert_fingerprint_sha256.clone())
+            .await?;
+        let (send, recv) = match conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(_) => {
+                self.evict_quic(quic_addr, profile.cert_fingerprint_sha256.clone());
+                conn = self
+                    .get_or_connect_quic(quic_addr, profile.cert_fingerprint_sha256.clone())
+                    .await?;
+                conn.open_bi().await?
+            }
+        };
         let mut writer = AdkQuicStreamWriter::new(send, Priority::P2Metadata, 1, true)?;
         let mut reader = AdkQuicStreamReader::new(recv)?;
 
@@ -270,10 +313,22 @@ impl DualTransportClient {
         let (raw_out, wire_out) = writer.write_payload(&req_bytes, FrameFlags::FINAL).await?;
         writer.finish().await?;
 
-        let (frame, raw_in) = reader
-            .read_frame()
-            .await?
-            .ok_or_else(|| anyhow!("QUIC sync closed without reply"))?;
+        let read_res = tokio::time::timeout(Duration::from_secs(5), reader.read_frame()).await;
+        let (frame, raw_in) = match read_res {
+            Ok(Ok(Some(pair))) => pair,
+            Ok(Ok(None)) => {
+                self.evict_quic(quic_addr, profile.cert_fingerprint_sha256.clone());
+                bail!("QUIC sync closed without reply");
+            }
+            Ok(Err(e)) => {
+                self.evict_quic(quic_addr, profile.cert_fingerprint_sha256.clone());
+                return Err(e);
+            }
+            Err(_) => {
+                self.evict_quic(quic_addr, profile.cert_fingerprint_sha256.clone());
+                bail!("QUIC sync timed out waiting for reply");
+            }
+        };
         let elapsed = start.elapsed();
         {
             let mut m = self.metrics.lock();
@@ -291,20 +346,66 @@ impl DualTransportClient {
         let env = WireEnvelope::from_bytes(&raw_in)?;
         match env.body {
             Some(wire_envelope::Body::SyncDelta(batch)) => Ok(batch),
+            Some(wire_envelope::Body::ControlReply(reply)) => {
+                if reply.status_code == 401 {
+                    bail!("Unauthorized (401): invalid or missing server access token");
+                }
+                bail!("ADK2 sync error ({}): {}", reply.status_code, reply.error);
+            }
             _ => bail!("unexpected ADK2 envelope for SyncRequest"),
         }
     }
 
-    /// Sends a P0 ControlCommand over ADK2 QUIC (always preempts bulk streams).
+    /// Sends a JSON PATCH/DELETE/POST mutation over Legacy HTTP/1.1 compat endpoints.
+    pub async fn request_json_method(
+        &self,
+        profile: &ServerProfile,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}{}", profile.server_url.trim_end_matches('/'), path);
+        let mut req = self.http.request(method.clone(), &url);
+        if !profile.access_token.is_empty() {
+            req = req
+                .header("x-agentsdock-token", &profile.access_token)
+                .header("Authorization", format!("Bearer {}", profile.access_token));
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            bail!("{} {} -> {}: {}", method, path, st, txt);
+        }
+        Ok(resp.json().await.unwrap_or(serde_json::json!({ "ok": true })))
+    }
+
+    /// Sends a P0 ControlCommand over pooled ADK2 QUIC (always preempts bulk streams).
     pub async fn send_quic_control(
         &self,
         profile: &ServerProfile,
         quic_addr: SocketAddr,
-        cmd: ControlCommand,
+        mut cmd: ControlCommand,
     ) -> Result<ControlReply> {
-        let client = QuicClient::new(profile.cert_fingerprint_sha256.clone())?;
-        let conn = client.connect(quic_addr, "agentsdock.local").await?;
-        let (send, recv) = conn.open_bi().await?;
+        if cmd.auth_token.is_empty() {
+            cmd.auth_token = profile.access_token.clone();
+        }
+        let mut conn = self
+            .get_or_connect_quic(quic_addr, profile.cert_fingerprint_sha256.clone())
+            .await?;
+        let (send, recv) = match conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(_) => {
+                self.evict_quic(quic_addr, profile.cert_fingerprint_sha256.clone());
+                conn = self
+                    .get_or_connect_quic(quic_addr, profile.cert_fingerprint_sha256.clone())
+                    .await?;
+                conn.open_bi().await?
+            }
+        };
         let mut writer = AdkQuicStreamWriter::new(send, Priority::P0Control, 2, true)?;
         let mut reader = AdkQuicStreamReader::new(recv)?;
 
@@ -316,9 +417,9 @@ impl DualTransportClient {
             .await?;
         writer.finish().await?;
 
-        let (_frame, raw) = reader
-            .read_frame()
-            .await?
+        let (_frame, raw) = tokio::time::timeout(Duration::from_secs(5), reader.read_frame())
+            .await
+            .map_err(|_| anyhow!("QUIC control timed out waiting for reply"))??
             .ok_or_else(|| anyhow!("QUIC control closed without reply"))?;
         match WireEnvelope::from_bytes(&raw)?.body {
             Some(wire_envelope::Body::ControlReply(reply)) => Ok(reply),

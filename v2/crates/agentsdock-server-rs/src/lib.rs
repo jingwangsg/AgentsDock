@@ -1,4 +1,5 @@
 pub mod http_compat;
+pub mod providers;
 pub mod pty;
 pub mod quic_api;
 pub mod store;
@@ -50,6 +51,7 @@ impl RunningServer {
         let quic_addr = quic_server.local_addr()?;
         let quic_cert_fingerprint = quic_server.cert_fingerprint_sha256().to_string();
         store.set_quic_port(quic_addr.port());
+        store.set_quic_cert_fingerprint(quic_cert_fingerprint.clone());
 
         let (shutdown_tx, _) = broadcast::channel::<()>(4);
 

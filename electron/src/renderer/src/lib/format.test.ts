@@ -87,4 +87,34 @@ describe('runtimeLabel', () => {
 
     expect(runtimeLabel(session, catalog)).toBe('GPT · High')
   })
+
+  it('shows Antigravity Neon XHigh default and omits default effort on models without xhigh', () => {
+    const geminiCatalog: RuntimeCatalog = {
+      backends: {
+        gemini: {
+          default_model: 'gemini-4-neon',
+          default_effort: 'xhigh',
+          models: [
+            { value: '', label: 'Server default (Gemini 4 Neon)' },
+            { value: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+            { value: 'gemini-4-argon', label: 'Gemini 4 Argon' }
+          ],
+          efforts: [],
+          model_efforts: {
+            'gemini-4-neon': [
+              { value: 'high', label: 'High' },
+              { value: 'xhigh', label: 'XHigh' }
+            ],
+            'gemini-4-argon': [
+              { value: 'low', label: 'Low' },
+              { value: 'high', label: 'High' }
+            ]
+          }
+        }
+      }
+    }
+    expect(runtimeLabel({ id: 'g1', title: '', backend: 'gemini', model: null, effort: null }, geminiCatalog)).toBe('Gemini 4 Neon · XHigh')
+    expect(runtimeLabel({ id: 'g2', title: '', backend: 'gemini', model: 'gemini-4-argon', effort: null }, geminiCatalog)).toBe('Gemini 4 Argon')
+    expect(runtimeLabel({ id: 'g3', title: '', backend: 'gemini', model: 'gemini-4-argon', effort: 'high' }, geminiCatalog)).toBe('Gemini 4 Argon · High')
+  })
 })

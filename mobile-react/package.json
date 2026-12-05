@@ -21,6 +21,7 @@
     "agentsdock-browser-loopback": "file:modules/agentsdock-browser-loopback",
     "agentsdock-native-terminal": "file:modules/agentsdock-native-terminal",
     "agentsdock-native-video": "file:modules/agentsdock-native-video",
+    "agentsdock-rust-core": "file:modules/agentsdock-rust-core",
     "expo": "~57.0.4",
     "expo-blur": "~57.0.0",
     "expo-clipboard": "~57.0.0",

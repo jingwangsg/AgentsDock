@@ -221,6 +221,7 @@ export function ChatHeader({
           (session.backend === 'claude' && !claudeControlsSupported)
           || (session.backend === 'codex' && !codexControlsSupported)
           || session.backend === 'cursor'
+          || session.backend === 'gemini'
         ) && <AgentRunningStatus backend={session.backend} starting={!running && admitting} />}
         <BackgroundActivityButton session={session} />
         <ChatSyncStatus sessionId={session.id} />
@@ -231,7 +232,7 @@ export function ChatHeader({
   )
 }
 
-function AgentRunningStatus({ backend, starting = false }: { backend: 'claude' | 'codex' | 'cursor'; starting?: boolean }) {
+function AgentRunningStatus({ backend, starting = false }: { backend: 'claude' | 'codex' | 'cursor' | 'gemini'; starting?: boolean }) {
   const provider = backendLabel(backend)
   const status = t(starting ? 'timeline.status.starting' : 'timeline.status.running')
   return <span className="codex-status-button active agent-running-status" role="status" aria-label={`${provider} ${status}`} title={`${provider} ${status}`}>

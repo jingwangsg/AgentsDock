@@ -14,6 +14,7 @@ async fn main() -> Result<()> {
     let mut bind_http = "127.0.0.1:7850".to_string();
     let mut bind_quic = "127.0.0.1:7851".to_string();
     let mut state_dir = PathBuf::from(".agentsdock-v2-state");
+    let mut import_legacy_dir: Option<PathBuf> = None;
     let mut auth_token = std::env::var("AGENTSDOCK_TOKEN").unwrap_or_default();
     let mut server_name = "AgentsServer Rust v2".to_string();
 
@@ -45,6 +46,11 @@ async fn main() -> Result<()> {
                     server_name = v;
                 }
             }
+            "--import-legacy-dir" => {
+                if let Some(v) = args.next() {
+                    import_legacy_dir = Some(PathBuf::from(v));
+                }
+            }
             _ => {}
         }
     }
@@ -58,6 +64,31 @@ async fn main() -> Result<()> {
         server_name,
     })
     .await?;
+
+    if let Some(legacy_dir) = import_legacy_dir {
+        let store = running.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let imp_start = std::time::Instant::now();
+            match store.import_legacy_state_dir(&legacy_dir) {
+                Ok((sessions, events)) => {
+                    println!(
+                        "Imported legacy state from {} in {:.1}ms | sessions={} | events={}",
+                        legacy_dir.display(),
+                        imp_start.elapsed().as_secs_f64() * 1000.0,
+                        sessions,
+                        events
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: failed to import legacy state from {}: {}",
+                        legacy_dir.display(),
+                        e
+                    );
+                }
+            }
+        });
+    }
 
     println!(
         "AgentsServer Rust v2 ready in {:.2}ms | http={} | quic={} | cert_fp={}",

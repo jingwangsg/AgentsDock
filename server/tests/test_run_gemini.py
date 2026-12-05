@@ -59,6 +59,8 @@ lock = threading.Lock()
 cancelled = threading.Event()
 answers = {}
 answered = {}
+steer_lock = threading.Lock()
+steer_state = {"rid": None, "sid": None, "notes": []}
 
 def send(message):
     with lock:
@@ -122,6 +124,33 @@ def prompt(rid, sid, text):
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled", "usage": usage}})
             return
         update(sid, sessionUpdate="tool_call_update", toolCallId="call_w", status="completed", rawOutput={"output": "", "exit_code": 0})
+    if mode == "steer-wait":
+        with steer_lock:
+            steer_state["rid"] = rid
+            steer_state["sid"] = sid
+            steer_state["notes"] = []
+        update(sid, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "Pre-steer thought"})
+        update(sid, sessionUpdate="tool_call", toolCallId="call_sw", name="run_command", status="in_progress",
+               rawInput={"CommandLine": "sleep"})
+        Path("steer_ready").write_text("1")
+        while not cancelled.wait(0.01) and not Path("continue").exists():
+            pass
+        with steer_lock:
+            final_rid = steer_state["rid"]
+            notes = list(steer_state["notes"])
+            steer_state["rid"] = None
+            steer_state["sid"] = None
+        if cancelled.is_set():
+            log(cancelled=sid, steered_notes=notes)
+            update(sid, sessionUpdate="tool_call_update", toolCallId="call_sw", status="failed", rawOutput={"output": ""})
+            send({"jsonrpc": "2.0", "id": final_rid, "result": {"stopReason": "cancelled", "usage": usage}})
+            return
+        update(sid, sessionUpdate="tool_call_update", toolCallId="call_sw", status="completed", rawOutput={"output": "ok", "exit_code": 0})
+        reply = "steered:" + ",".join(notes)
+        update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": reply})
+        record(sid, False, reply)
+        send({"jsonrpc": "2.0", "id": final_rid, "result": {"stopReason": "end_turn", "usage": usage}})
+        return
     if mode == "edit":
         # As the CLI reports a file tool: PascalCase arguments, and the file in ACP's locations.
         update(sid, sessionUpdate="tool_call", toolCallId="call_e", name="write_file", kind="edit", status="pending",
@@ -223,7 +252,26 @@ for line in sys.stdin:
     elif method in ("session/set_config_option", "session/set_mode", "session/close"):
         reply({})
     elif method == "session/prompt":
-        threading.Thread(target=prompt, args=(rid, params["sessionId"], params["prompt"][0]["text"]), daemon=True).start()
+        text = params["prompt"][0]["text"]
+        mode = text.split("[Current user prompt]\n")[-1].split("Question:\n")[-1].splitlines()[0]
+        handed_off = False
+        with steer_lock:
+            if steer_state["rid"] is not None and steer_state["sid"] == params["sessionId"]:
+                if mode == "reject-steer":
+                    send({"jsonrpc": "2.0", "id": rid, "error": {
+                        "code": -32000,
+                        "message": "the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+                    }})
+                    handed_off = True
+                else:
+                    prev_rid = steer_state["rid"]
+                    steer_state["rid"] = rid
+                    steer_state["notes"].append(mode)
+                    record(params["sessionId"], True, text)
+                    send({"jsonrpc": "2.0", "id": prev_rid, "result": {"stopReason": "end_turn"}})
+                    handed_off = True
+        if not handed_off:
+            threading.Thread(target=prompt, args=(rid, params["sessionId"], text), daemon=True).start()
     elif method == "session/cancel":
         cancelled.set()
 '''
@@ -1287,6 +1335,147 @@ class GeminiRunnerTests(unittest.IsolatedAsyncioTestCase):
         terminal = self.events(run)[-1]
         self.assertEqual((terminal["type"], terminal["is_error"]), ("turn_finished", True))
         self.assertIn("disk full", terminal["message"])
+
+    async def _wait_for_steer_ready(self) -> None:
+        for _ in range(300):
+            if (self.root / "steer_ready").exists() and (server.ACTIVE.get(self.sid) or {}).get("native_steer_queue") is not None:
+                return
+            await asyncio.sleep(0.02)
+        self.fail("Antigravity turn did not become natively steerable in time")
+
+    async def test_native_mid_turn_steer_via_send_now_and_plain_enter_keeps_tool_running(self):
+        from collections import deque as _deque
+
+        run, task = self.run_turn("steer-wait")
+        await self._wait_for_steer_ready()
+
+        # 1. Explicit Send now injects natively into the live ACP turn without cancelling call_sw.
+        server.QUEUED_TURNS[self.sid] = _deque([{
+            "queued_id": "q-steer-1",
+            "session_id": self.sid,
+            "backend": server.BACKEND_GEMINI,
+            "prompt": "ALPHA-1",
+            "display_prompt": "ALPHA-1",
+            "file_ids": [],
+            "chat_references": [],
+        }])
+        res1 = await server.run_queued_turn_now(self.sid, "q-steer-1")
+        self.assertTrue(res1["ok"])
+        self.assertTrue(res1["native_steer"])
+        self.assertFalse(res1["interrupted"])
+
+        # 2. Plain Enter follow-up (steer_or_release_for_queued_turn) also injects natively as a 2nd steer.
+        server.QUEUED_TURNS[self.sid] = _deque([{
+            "queued_id": "q-steer-2",
+            "session_id": self.sid,
+            "backend": server.BACKEND_GEMINI,
+            "prompt": "BETA-2",
+            "display_prompt": "BETA-2",
+            "file_ids": [],
+            "chat_references": [],
+        }])
+        await server.steer_or_release_for_queued_turn(self.sid, "q-steer-2")
+        self.assertNotIn(self.sid, server.QUEUED_TURNS)
+
+        # Let the running tool finish and verify chronological ordering + SQLite prompt count.
+        (self.root / "continue").write_text("go")
+        await task
+
+        ev = self.events(run)
+        types = [row["type"] for row in ev]
+        steers = [row for row in ev if row["type"] == "turn_steered"]
+        self.assertEqual([s["prompt"] for s in steers], ["ALPHA-1", "BETA-2"])
+        self.assertTrue(all(s.get("backend") == server.BACKEND_GEMINI and s.get("native_steer") is True and s.get("provider_user_authored") is True for s in steers))
+        # Pre-steer thought must flush before the first turn_steered, and tool_finished arrives after both steers.
+        first_steer_idx = types.index("turn_steered")
+        self.assertIn("reasoning_summary", types[:first_steer_idx])
+        self.assertGreater(types.index("tool_finished"), first_steer_idx)
+        terminal = ev[-1]
+        self.assertEqual((terminal["type"], terminal["stopped"], terminal["is_error"]), ("turn_finished", False, False))
+        self.assertEqual(terminal["result_text"], "steered:ALPHA-1,BETA-2")
+        self.assertFalse(any(row.get("cancelled") for row in self.calls()))
+        self.assertEqual(gemini_history.prompt_count(self.home, self.session["gemini_session_id"]), 3)
+
+    async def test_stop_after_native_steer_cancels_the_active_steered_prompt(self):
+        from collections import deque as _deque
+
+        run, task = self.run_turn("steer-wait")
+        await self._wait_for_steer_ready()
+
+        server.QUEUED_TURNS[self.sid] = _deque([{
+            "queued_id": "q-stop-steer",
+            "session_id": self.sid,
+            "backend": server.BACKEND_GEMINI,
+            "prompt": "GAMMA-3",
+            "display_prompt": "GAMMA-3",
+            "file_ids": [],
+            "chat_references": [],
+        }])
+        res = await server.run_queued_turn_now(self.sid, "q-stop-steer")
+        self.assertTrue(res["native_steer"])
+
+        stop_res = await server.stop_turn(self.sid)
+        self.assertTrue(stop_res["ok"])
+        await task
+
+        terminal = self.events(run)[-1]
+        self.assertEqual((terminal["type"], terminal["stopped"], terminal["is_error"]), ("turn_finished", True, False))
+        cancel_records = [row for row in self.calls() if row.get("cancelled")]
+        self.assertEqual(len(cancel_records), 1)
+        self.assertEqual(cancel_records[0]["steered_notes"], ["GAMMA-3"])
+
+    async def test_native_steer_stays_queued_on_runtime_change_slash_command_or_acp_rejection(self):
+        from collections import deque as _deque
+
+        run, task = self.run_turn("steer-wait")
+        await self._wait_for_steer_ready()
+
+        # 1. Slash command never steers natively on plain Enter.
+        server.QUEUED_TURNS[self.sid] = _deque([{
+            "queued_id": "q-slash",
+            "session_id": self.sid,
+            "backend": server.BACKEND_GEMINI,
+            "prompt": "/goal ship it",
+            "display_prompt": "/goal ship it",
+            "file_ids": [],
+            "chat_references": [],
+        }])
+        await server.steer_or_release_for_queued_turn(self.sid, "q-slash")
+        self.assertEqual([item["queued_id"] for item in server.QUEUED_TURNS[self.sid]], ["q-slash"])
+
+        # 2. Model change never steers natively on plain Enter.
+        server.QUEUED_TURNS[self.sid] = _deque([{
+            "queued_id": "q-model",
+            "session_id": self.sid,
+            "backend": server.BACKEND_GEMINI,
+            "model": "gemini-4-argon",
+            "prompt": "use argon",
+            "display_prompt": "use argon",
+            "file_ids": [],
+            "chat_references": [],
+        }])
+        await server.steer_or_release_for_queued_turn(self.sid, "q-model")
+        self.assertEqual([item["queued_id"] for item in server.QUEUED_TURNS[self.sid]], ["q-model"])
+
+        # 3. ACP JSON-RPC rejection leaves the running turn untouched and safely keeps the message queued.
+        server.QUEUED_TURNS[self.sid] = _deque([{
+            "queued_id": "q-reject",
+            "session_id": self.sid,
+            "backend": server.BACKEND_GEMINI,
+            "prompt": "reject-steer",
+            "display_prompt": "reject-steer",
+            "file_ids": [],
+            "chat_references": [],
+        }])
+        await server.steer_or_release_for_queued_turn(self.sid, "q-reject")
+        self.assertEqual([item["queued_id"] for item in server.QUEUED_TURNS[self.sid]], ["q-reject"])
+
+        # Running turn finishes cleanly without any turn_steered events.
+        (self.root / "continue").write_text("go")
+        await task
+        ev = self.events(run)
+        self.assertFalse(any(row["type"] == "turn_steered" for row in ev))
+        self.assertEqual(ev[-1]["result_text"], "steered:")
 
     async def test_canvas_contract_is_scoped_to_the_chat_and_kept_out_of_imported_prompts(self):
         run, task = self.run_turn("Create a Canvas")

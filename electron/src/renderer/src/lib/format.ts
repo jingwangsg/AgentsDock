@@ -65,11 +65,14 @@ export function runtimeLabel(session: Session, catalog?: RuntimeCatalog | null):
     ? backend?.models.find(option => option.value === model)?.label ?? model
     : backend?.models.find(option => option.value === (backend.default_model ?? ''))?.label ?? (backend?.default_model?.trim() || (custom ? t('codexProvider.chooseModel') : session.backend === 'claude' ? 'Sonnet' : session.backend === 'codex' ? 'GPT' : session.backend === 'opencode' ? t('opencode.defaultModel') : session.backend === 'gemini' ? 'Antigravity' : 'Auto'))
   const supportedEfforts = custom || session.backend === 'gemini' ? runtimeEffortOptions(catalog, session.backend, session.model, null, session.codex_provider, session.codex_provider_catalog) : null
+  const defaultEffort = custom ? null : backend?.default_effort?.trim() || null
   const effortLabel = session.backend === 'cursor' || session.backend === 'opencode'
     ? null
     : effort
       ? supportedEfforts ? supportedEfforts.find(option => option.value === effort)?.label : backend?.efforts.find(option => option.value === effort)?.label ?? effort
-      : custom ? null : backend?.default_effort
+      : defaultEffort
+        ? supportedEfforts ? supportedEfforts.find(option => option.value === defaultEffort)?.label ?? null : defaultEffort
+        : null
   return [modelLabel, effortLabel].filter(Boolean).join(' · ')
 }
 

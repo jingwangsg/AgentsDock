@@ -363,6 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn e2e_engine_to_rust_server_over_quic_and_legacy_http() {
+        std::env::set_var("AGENTSDOCK_MOCK_PROVIDER", "1");
         let dir = tempfile::tempdir().unwrap();
         let srv = RunningServer::start(ServerOptions {
             bind_http: "127.0.0.1:0".parse().unwrap(),

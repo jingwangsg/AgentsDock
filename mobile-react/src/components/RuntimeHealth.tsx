@@ -5,7 +5,7 @@ import type { Backend, Event, RuntimeDiagnostic } from '../types'
 import { errorMessage } from '../lib/format'
 import { runtimeDiagnosticFor, runtimeLabel } from '../lib/runtime'
 import { geminiBackendSupported, runtimeSelectionError, cursorBackendAvailable, cursorBackendSupported, cursorBackendUnavailableReason } from '../lib/runtime-catalog'
-import { isTimelineError } from '../lib/timeline'
+import { eventErrorText, isTimelineError } from '../lib/timeline'
 import { client, useAppStore } from '../store/useAppStore'
 import { usePalette } from '../theme'
 import { Text, TextInput } from './AppText'
@@ -27,7 +27,15 @@ export function RuntimeHealthNotice({ backend, sessionId }: { backend: Backend; 
   const providerNeedsAttention = unavailable || Boolean(diagnostic && diagnostic.status !== 'ready')
   if (!chatError && !providerNeedsAttention && !tokenNeeded) return null
   return <>
-    <RuntimeRow backend={backend} diagnostic={diagnostic} compact detailOverride={chatError || unavailable} onRecheck={() => void refresh()} />
+    <RuntimeRow
+      backend={backend}
+      diagnostic={diagnostic}
+      compact
+      detailOverride={chatError || unavailable}
+      toneOverride={chatError || tokenNeeded ? 'warning' : unavailable ? 'error' : undefined}
+      labelOverride={chatError ? 'Latest chat error' : tokenNeeded ? 'Claude token' : unavailable ? 'Unavailable' : undefined}
+      onRecheck={providerNeedsAttention ? () => void refresh() : undefined}
+    />
     {tokenNeeded ? <ClaudeTokenForm onSaved={() => void refresh()} /> : null}
     {backend === 'codex' && CODEX_WRITER_HELD.test(chatError) ? <CodexWriterRelease sessionId={sessionId} /> : null}
   </>
@@ -132,16 +140,33 @@ export function RuntimeHealthPanel() {
   </View>
 }
 
-function RuntimeRow({ backend, diagnostic, compact = false, detailOverride, onRecheck }: { backend: Backend; diagnostic: RuntimeDiagnostic | null; compact?: boolean; detailOverride?: string | null; onRecheck?: () => void }) {
+function RuntimeRow({
+  backend,
+  diagnostic,
+  compact = false,
+  detailOverride,
+  toneOverride,
+  labelOverride,
+  onRecheck,
+}: {
+  backend: Backend
+  diagnostic: RuntimeDiagnostic | null
+  compact?: boolean
+  detailOverride?: string | null
+  toneOverride?: 'ready' | 'warning' | 'error' | 'unknown'
+  labelOverride?: string
+  onRecheck?: () => void
+}) {
   const colors = usePalette()
-  const tone = diagnostic?.status === 'ready' ? (diagnostic.last_error ? 'warning' : 'ready') : diagnostic?.status === 'unknown' || !diagnostic ? 'unknown' : 'error'
+  const tone = toneOverride ?? (diagnostic?.status === 'ready' ? (diagnostic.last_error ? 'warning' : 'ready') : diagnostic?.status === 'unknown' || !diagnostic ? 'unknown' : 'error')
   const color = tone === 'ready' ? colors.green : tone === 'warning' ? colors.orange : tone === 'error' ? colors.red : colors.muted
   const Icon = tone === 'ready' ? CircleCheck : tone === 'warning' ? AlertTriangle : tone === 'error' ? CircleX : CircleHelp
   const provider = backend === 'gemini' ? 'Antigravity CLI' : backend === 'claude' ? 'Claude Code' : backend === 'cursor' ? 'Cursor' : 'Codex'
   const detail = detailOverride || diagnostic?.last_error || diagnostic?.message || `${provider} has not been checked yet.`
+  const label = labelOverride ?? runtimeLabel(diagnostic)
   return <View accessibilityRole={tone === 'error' ? 'alert' : 'text'} style={[styles.row, compact && styles.compact, { borderColor: tone === 'error' || tone === 'warning' ? color : colors.border, backgroundColor: colors.surface }]}>
     <Icon size={compact ? 15 : 17} color={color} />
-    <View style={{ flex: 1, minWidth: 0 }}><Text style={[styles.title, { color: colors.text }]}>{provider} <Text style={{ color }}>{runtimeLabel(diagnostic)}</Text></Text><Text style={[styles.detail, { color: colors.muted }]} numberOfLines={compact ? 2 : undefined}>{detail}</Text>{!compact && diagnostic?.action ? <Text style={[styles.action, { color: colors.text }]}>{diagnostic.action}</Text> : null}</View>
+    <View style={{ flex: 1, minWidth: 0 }}><Text style={[styles.title, { color: colors.text }]}>{provider} <Text style={{ color }}>{label}</Text></Text><Text style={[styles.detail, { color: colors.muted }]} numberOfLines={compact ? 2 : undefined}>{detail}</Text>{!compact && diagnostic?.action ? <Text style={[styles.action, { color: colors.text }]}>{diagnostic.action}</Text> : null}</View>
     {compact && onRecheck ? <Pressable accessibilityRole="button" accessibilityLabel={`Recheck ${provider} CLI status`} onPress={onRecheck} style={[styles.refresh, { backgroundColor: colors.raised }]}><RefreshCw size={12} color={colors.blue} /><Text style={{ color: colors.blue, fontSize: 10, fontWeight: '700' }}>Recheck</Text></Pressable> : null}
     {!compact && diagnostic?.version ? <Text style={[styles.version, { color: colors.muted }]} numberOfLines={1}>{diagnostic.version}</Text> : null}
   </View>
@@ -154,18 +179,23 @@ function latestChatRunError(events: Event[] | undefined, backend: Backend): stri
     const event = events[index]
     if (event.backend && event.backend !== backend) continue
     if (event.run_id) { latestRunId = event.run_id; break }
-    if (isTimelineError(event)) return compactEventError(event)
+    if (isTimelineError(event)) return compactEventError(event) || 'The latest chat run failed.'
   }
   if (!latestRunId) return ''
+  let sawError = false
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]
-    if (event.run_id === latestRunId && (!event.backend || event.backend === backend) && isTimelineError(event)) return compactEventError(event)
+    if (event.run_id !== latestRunId || (event.backend && event.backend !== backend) || !isTimelineError(event)) continue
+    sawError = true
+    const text = compactEventError(event)
+    if (text) return text
   }
-  return ''
+  return sawError ? 'The latest chat run failed.' : ''
 }
 
 function compactEventError(event: Event): string {
-  const raw = typeof event.error === 'string' ? event.error : event.message || event.text || event.output || (event.error ? JSON.stringify(event.error) : 'The latest chat run failed.')
+  const raw = eventErrorText(event).trim()
+  if (!raw) return ''
   return raw.length > 520 ? `${raw.slice(0, 520).trim()}…` : raw
 }
 
