@@ -8,7 +8,7 @@ pub struct VirtualTerminal {
     parser: vt100::Parser,
     cols: u16,
     rows: u16,
-    prev_rows: Vec<(String, String)>,
+    prev_rows: Vec<String>,
     generation: u64,
     /// Optional Mosh-style local echo prediction buffer for high-RTT links (>150ms).
     predicted_echo: String,
@@ -23,7 +23,7 @@ impl VirtualTerminal {
             parser: vt100::Parser::new(rows, cols, 2000),
             cols,
             rows,
-            prev_rows: vec![(String::new(), String::new()); rows as usize],
+            prev_rows: vec![String::new(); rows as usize],
             generation: 0,
             predicted_echo: String::new(),
         }
@@ -42,7 +42,7 @@ impl VirtualTerminal {
         self.cols = cols;
         self.rows = rows;
         self.parser.set_size(rows, cols);
-        self.prev_rows = vec![(String::new(), String::new()); rows as usize];
+        self.prev_rows = vec![String::new(); rows as usize];
         self.generation += 1;
     }
 
@@ -65,6 +65,22 @@ impl VirtualTerminal {
     /// Computes a minimal dirty-row screen diff against the last emitted snapshot.
     /// If `force_full` is true (e.g. after reconnect or resize), emits all rows.
     pub fn take_diff(&mut self, force_full: bool) -> TerminalScreenSnapshot {
+        let mut prev_rows = std::mem::take(&mut self.prev_rows);
+        let snap = self.take_diff_against(&mut prev_rows, force_full);
+        self.prev_rows = prev_rows;
+        snap
+    }
+
+    /// Computes a minimal dirty-row screen diff against a caller-owned `prev_rows` buffer
+    /// so multi-attach subscribers keep independent diff state without overwriting each other.
+    pub fn take_diff_against(
+        &self,
+        prev_rows: &mut Vec<String>,
+        force_full: bool,
+    ) -> TerminalScreenSnapshot {
+        if prev_rows.len() != self.rows as usize {
+            prev_rows.resize(self.rows as usize, String::new());
+        }
         let screen = self.parser.screen();
         let (cursor_row, cursor_col) = screen.cursor_position();
         let cursor_visible = !screen.hide_cursor();
@@ -73,9 +89,12 @@ impl VirtualTerminal {
         for r in 0..self.rows {
             let mut text = String::with_capacity(self.cols as usize);
             let mut attrs = String::new();
-            let mut last_style = (0u8, 0u8, false);
+            let mut last_style = (0u16, 0u16, false);
             for c in 0..self.cols {
                 if let Some(cell) = screen.cell(r, c) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
                     let ch = cell.contents();
                     if ch.is_empty() {
                         text.push(' ');
@@ -98,19 +117,21 @@ impl VirtualTerminal {
                 }
             }
             let trimmed = text.trim_end().to_string();
-            let prev = self.prev_rows.get(r as usize);
-            let changed = force_full
-                || prev
-                    .map(|(pt, pa)| pt != &trimmed || pa != &attrs)
-                    .unwrap_or(true);
+            let row_key = if attrs.is_empty() {
+                trimmed.clone()
+            } else {
+                format!("{}\x00{}", trimmed, attrs)
+            };
+            let prev = prev_rows.get(r as usize);
+            let changed = force_full || prev.map(|p| p != &row_key).unwrap_or(true);
             if changed {
                 changed_rows.push(TerminalRowDiff {
                     row: r,
-                    text: trimmed.clone(),
-                    attrs: attrs.clone(),
+                    text: trimmed,
+                    attrs,
                 });
-                if let Some(slot) = self.prev_rows.get_mut(r as usize) {
-                    *slot = (trimmed, attrs);
+                if let Some(slot) = prev_rows.get_mut(r as usize) {
+                    *slot = row_key;
                 }
             }
         }
@@ -149,16 +170,16 @@ impl VirtualTerminal {
     }
 }
 
-fn color_code(c: vt100::Color) -> u8 {
+fn color_code(c: vt100::Color) -> u16 {
     match c {
         vt100::Color::Default => 0,
-        vt100::Color::Idx(i) => i.saturating_add(1),
+        vt100::Color::Idx(i) => (i as u16) + 1,
         vt100::Color::Rgb(r, g, b) => {
-            // Compact 6x6x6 quantization index for lightweight wire attrs
-            let rq = (r as u16 * 5 / 255) as u8;
-            let gq = (g as u16 * 5 / 255) as u8;
-            let bq = (b as u16 * 5 / 255) as u8;
-            16 + 36 * rq + 6 * gq + bq
+            // Compact 6x6x6 quantization index shifted by +1 to match Idx(16..=231) without colliding with Idx(15).
+            let rq = (r as u16 * 5 / 255) as u16;
+            let gq = (g as u16 * 5 / 255) as u16;
+            let bq = (b as u16 * 5 / 255) as u16;
+            16 + 36 * rq + 6 * gq + bq + 1
         }
     }
 }
@@ -190,5 +211,84 @@ mod tests {
             .changed_rows
             .iter()
             .any(|r| r.text.contains("[build 19999]")));
+    }
+
+    #[test]
+    fn wide_cjk_and_emoji_cells_do_not_inject_extra_spaces() {
+        let mut vt = VirtualTerminal::new("sess_wide", 80, 10);
+        vt.process_bytes("你好世界\r\n🚀ok\r\n中A文B".as_bytes());
+        let diff = vt.take_diff(false);
+        let row_texts: Vec<&str> = diff.changed_rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(row_texts, vec!["你好世界", "🚀ok", "中A文B"]);
+    }
+
+    #[test]
+    fn color_code_avoids_rgb_off_by_one_and_idx255_collisions() {
+        assert_eq!(color_code(vt100::Color::Default), 0);
+        assert_eq!(color_code(vt100::Color::Idx(0)), 1);
+        assert_eq!(color_code(vt100::Color::Idx(15)), 16);
+        assert_eq!(color_code(vt100::Color::Idx(16)), 17);
+        assert_eq!(color_code(vt100::Color::Idx(231)), 232);
+        assert_eq!(color_code(vt100::Color::Idx(254)), 255);
+        assert_eq!(color_code(vt100::Color::Idx(255)), 256);
+
+        // 24-bit RGB(0, 0, 0) must map to cube black (Idx(16) -> 17), never bright white (Idx(15) -> 16)
+        assert_eq!(
+            color_code(vt100::Color::Rgb(0, 0, 0)),
+            color_code(vt100::Color::Idx(16))
+        );
+        assert_ne!(
+            color_code(vt100::Color::Rgb(0, 0, 0)),
+            color_code(vt100::Color::Idx(15))
+        );
+        assert_eq!(
+            color_code(vt100::Color::Rgb(255, 255, 255)),
+            color_code(vt100::Color::Idx(231))
+        );
+
+        // End-to-end ANSI 24-bit black foreground emits fg=17 in attrs
+        let mut vt = VirtualTerminal::new("sess_rgb", 40, 6);
+        vt.process_bytes(b"\x1b[38;2;0;0;0mX\x1b[0m");
+        let diff = vt.take_diff(false);
+        assert_eq!(diff.changed_rows.len(), 1);
+        assert!(
+            diff.changed_rows[0].attrs.starts_with("0:17:0:0"),
+            "unexpected attrs: {}",
+            diff.changed_rows[0].attrs
+        );
+    }
+
+    #[test]
+    fn take_diff_against_isolates_multi_attach_subscribers() {
+        let mut vt = VirtualTerminal::new("sess_multi", 80, 8);
+        let mut sub_a: Vec<String> = Vec::new();
+        let mut sub_b: Vec<String> = Vec::new();
+
+        vt.process_bytes(b"line 1\r\n");
+        let a1 = vt.take_diff_against(&mut sub_a, false);
+        let b1 = vt.take_diff_against(&mut sub_b, false);
+        assert_eq!(a1.changed_rows.len(), 1);
+        assert_eq!(a1.changed_rows[0].text, "line 1");
+        assert_eq!(b1.changed_rows.len(), 1);
+        assert_eq!(b1.changed_rows[0].text, "line 1");
+
+        // Second poll with no new bytes produces 0 dirty rows for A
+        let a2 = vt.take_diff_against(&mut sub_a, false);
+        assert!(a2.changed_rows.is_empty());
+
+        // Color-only change on row 0 is detected independently by both subscribers
+        vt.process_bytes(b"\x1b[1;1H\x1b[32mline 1\x1b[0m");
+        let a3 = vt.take_diff_against(&mut sub_a, false);
+        let b2 = vt.take_diff_against(&mut sub_b, false);
+        assert_eq!(a3.changed_rows.len(), 1);
+        assert_eq!(a3.changed_rows[0].row, 0);
+        assert!(!a3.changed_rows[0].attrs.is_empty());
+        assert_eq!(b2.changed_rows.len(), 1);
+        assert_eq!(b2.changed_rows[0].row, 0);
+
+        // force_full emits every row
+        let full = vt.take_diff_against(&mut sub_a, true);
+        assert_eq!(full.changed_rows.len(), 8);
+        assert!(full.full_refresh);
     }
 }

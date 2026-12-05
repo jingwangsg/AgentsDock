@@ -1,7 +1,7 @@
 use agentsdock_proto::{Backend, BlobRef, Event, Session};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Compacts oversized tool/command output to a skeleton-first representation so low-bandwidth
 /// clients only pay for head+tail preview until the user expands the full blob on demand.
@@ -95,19 +95,222 @@ fn safe_utf8_suffix(s: &str, max_bytes: usize) -> &str {
 /// Returns true if this event represents internal/cron/mailbox/provider control metadata
 /// that must NEVER be rendered as a user-authored chat bubble.
 pub fn is_internal_hidden_event(ev: &Event) -> bool {
-    if ev.metadata_only || ev.mailbox_wake_id.is_some() {
+    if ev.metadata_only
+        || ev.mailbox_wake_id.is_some()
+        || ev.server_internal
+        || ev
+            .extra
+            .get("server_internal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || ev.event_type == "_event_sequence_checkpoint"
+    {
         return true;
     }
-    if ev.provider_generated && ev.event_type == "user_message" {
+    let purpose = ev
+        .purpose
+        .as_deref()
+        .or_else(|| ev.extra.get("purpose").and_then(|v| v.as_str()));
+    if purpose == Some("cross_chat_handoff_delivery") {
+        return true;
+    }
+    if ev.provider_generated && matches!(ev.event_type.as_str(), "user_message" | "turn_started") {
         return true;
     }
     if matches!(
         ev.provider_runtime_context.as_deref(),
-        Some("subagent_notification" | "provider_notice")
+        Some("subagent_notification" | "provider_notice" | "turn_aborted")
     ) {
         return true;
     }
     false
+}
+
+const SERVER_INTERNAL_EXTRA_KEYS: &[&str] = &[
+    "provider_cross_chat_route_snapshot",
+    "secure_peer_route_snapshots",
+    "restart_resume_client_capabilities",
+    "_history_sync_checkpoint",
+    "emergency_request_id",
+    "emergency_request_digest",
+];
+
+fn json_value_is_truthy(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(m) => !m.is_empty(),
+    }
+}
+
+/// Shared egress sanitizer stripping server-internal recovery/auth fields, normalizing
+/// `restart_resume_binding` -> `local_resume_enrolled: true`, and filling compatibility
+/// `job.prompt = ""` when omitted.
+pub fn client_safe_event(ev: &Event) -> Event {
+    let mut out = ev.clone();
+    for key in SERVER_INTERNAL_EXTRA_KEYS {
+        out.extra.remove(*key);
+    }
+    if let Some(binding) = out.extra.remove("restart_resume_binding") {
+        if json_value_is_truthy(&binding) {
+            out.local_resume_enrolled = Some(true);
+        }
+    }
+    if let Some(job_obj) = out.extra.get_mut("job").and_then(|v| v.as_object_mut()) {
+        if !matches!(job_obj.get("prompt"), Some(serde_json::Value::String(_))) {
+            job_obj.insert("prompt".into(), serde_json::Value::String(String::new()));
+        }
+    }
+    out
+}
+
+/// Shared JSON egress sanitizer for persisted event payloads (REST, WS, QUIC, exports).
+/// Returns `None` if the event is server-internal, a sequence checkpoint, invalid JSON,
+/// or references a nested `file`/`artifact` owned by a different session.
+pub fn client_safe_event_json(raw: &str, session_id: &str) -> Option<String> {
+    let mut val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object_mut()?;
+
+    let is_server_internal = match obj.get("server_internal") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    };
+    if is_server_internal {
+        return None;
+    }
+    if obj.get("type").and_then(|v| v.as_str()) == Some("_event_sequence_checkpoint") {
+        return None;
+    }
+
+    let owner = if !session_id.trim().is_empty() {
+        session_id.trim()
+    } else {
+        obj.get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+    };
+    if !owner.is_empty() {
+        for key in ["file", "artifact"] {
+            if let Some(record) = obj.get(key).and_then(|v| v.as_object()) {
+                if let Some(rec_sid) = record
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if rec_sid != owner {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    for key in SERVER_INTERNAL_EXTRA_KEYS {
+        obj.remove(*key);
+    }
+    if let Some(binding) = obj.remove("restart_resume_binding") {
+        if json_value_is_truthy(&binding) {
+            obj.insert("local_resume_enrolled".into(), serde_json::Value::Bool(true));
+        }
+    }
+    if let Some(job_obj) = obj.get_mut("job").and_then(|v| v.as_object_mut()) {
+        if !matches!(job_obj.get("prompt"), Some(serde_json::Value::String(_))) {
+            job_obj.insert("prompt".into(), serde_json::Value::String(String::new()));
+        }
+    }
+
+    serde_json::to_string(&val).ok()
+}
+
+fn event_item_id(ev: &Event) -> Option<&str> {
+    ev.item_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ev.extra
+                .get("item_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn event_is_delta(ev: &Event) -> bool {
+    ev.delta
+        .or_else(|| ev.extra.get("delta").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+fn event_tool_id(ev: &Event) -> Option<&str> {
+    let tool_obj = ev.tool.as_ref().or_else(|| ev.extra.get("tool"));
+    ev.tool_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ev.extra
+                .get("tool_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            tool_obj
+                .and_then(|t| t.get("id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn event_tool_name(ev: &Event) -> String {
+    let tool_obj = ev.tool.as_ref().or_else(|| ev.extra.get("tool"));
+    tool_obj
+        .and_then(|t| t.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            tool_obj
+                .and_then(|t| t.get("title"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| ev.tool_name.as_deref().filter(|s| !s.is_empty()))
+        .unwrap_or("tool")
+        .to_string()
+}
+
+fn event_tool_input(ev: &Event) -> Option<&serde_json::Value> {
+    let tool_obj = ev.tool.as_ref().or_else(|| ev.extra.get("tool"));
+    tool_obj
+        .and_then(|t| t.get("input"))
+        .filter(|v| !v.is_null())
+        .or(ev.tool_input.as_ref())
+}
+
+fn reasoning_summary_line(body: &str) -> String {
+    body.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Thinking")
+        .chars()
+        .take(96)
+        .collect()
+}
+
+fn is_cross_chat_event_type(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "cross_chat_handoff"
+            | "cross_chat_mail"
+            | "cross_chat_exchange"
+            | "cross_chat_outgoing"
+            | "cross_chat_incoming"
+    ) || event_type.starts_with("cross_chat_handoff_")
+        || event_type.starts_with("cross_chat_exchange_")
+        || event_type.starts_with("chat_conversation_message_")
+        || event_type.starts_with("handoff_digest_")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -194,6 +397,8 @@ pub struct SubagentProjection {
     pub subagent_id: String,
     pub status: String,
     pub step_count: usize,
+    #[serde(default)]
+    pub first_seq: i64,
     pub last_seq: i64,
     pub latest_text: String,
 }
@@ -216,9 +421,13 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
     let mut active_run_id: Option<String> = None;
     let mut latest_seq = 0i64;
 
-    // Track active streaming assistant delta accumulator per run so multiple token deltas
-    // coalesce into a single assistant row without losing chronological order.
-    let mut open_assistant_idx: Option<(Option<String>, usize)> = None;
+    // Track active streaming assistant delta accumulator per (run_id, item_id) so multiple token
+    // deltas coalesce into a single assistant row anchored to the first chunk's seq.
+    let mut open_assistant_idx: Option<(Option<String>, Option<String>, usize)> = None;
+    // Track active streaming reasoning delta accumulator per (run_id, item_id).
+    let mut open_reasoning_idx: Option<(Option<String>, Option<String>, usize)> = None;
+    // Track open running tool rows keyed by tool_id for exact parallel tool pairing.
+    let mut open_tools_by_id: HashMap<String, usize> = HashMap::new();
 
     for ev in events {
         latest_seq = latest_seq.max(ev.seq);
@@ -242,35 +451,216 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             entry.end_seq = entry.end_seq.max(ev.seq);
         }
 
-        // Subagent attribution tracking (preserves interrupted subagents across reload).
-        if let Some(ref sub_id) = ev.subagent_id {
+        // Subagent attribution tracking (`subagent_state` + legacy `ev.subagent_id`).
+        let subagent_id = ev
+            .subagent_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ev.extra
+                    .get("subagent_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                if ev.event_type == "subagent_state" {
+                    ev.extra
+                        .get("subagent_tool_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
+        if let Some(sub_id) = subagent_id {
             let sub = subagent_map
-                .entry(sub_id.clone())
+                .entry(sub_id.to_string())
                 .or_insert_with(|| SubagentProjection {
-                    subagent_id: sub_id.clone(),
+                    subagent_id: sub_id.to_string(),
                     status: "running".into(),
                     step_count: 0,
+                    first_seq: ev.seq,
                     last_seq: ev.seq,
                     latest_text: String::new(),
                 });
             sub.step_count += 1;
-            sub.last_seq = ev.seq;
-            if let Some(t) = ev.text.as_deref().or(ev.message.as_deref()) {
-                if !t.is_empty() {
-                    sub.latest_text = t.chars().take(240).collect();
-                }
+            sub.first_seq = sub.first_seq.min(ev.seq);
+            sub.last_seq = sub.last_seq.max(ev.seq);
+            if let Some(t) = ev
+                .extra
+                .get("subagent_summary")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ev.extra
+                        .get("subagent_activity")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| ev.text.as_deref().filter(|s| !s.is_empty()))
+                .or_else(|| ev.message.as_deref().filter(|s| !s.is_empty()))
+            {
+                sub.latest_text = t.chars().take(240).collect();
             }
-            if ev.event_type == "subagent_finished" {
+            if let Some(raw_status) = ev
+                .extra
+                .get("subagent_status")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                sub.status = match raw_status.to_ascii_lowercase().as_str() {
+                    "completed" | "done" | "finished" | "succeeded" => "completed".into(),
+                    "interrupted" | "stopped" | "cancelled" | "canceled" => "interrupted".into(),
+                    "failed" | "error" => "failed".into(),
+                    "running" | "starting" | "pending" | "in_progress" => "running".into(),
+                    other => other.to_string(),
+                };
+            } else if ev.event_type == "subagent_finished" {
                 sub.status = "completed".into();
             } else if ev.event_type == "subagent_interrupted" {
                 sub.status = "interrupted".into();
+            } else if ev.event_type == "subagent_failed" {
+                sub.status = "failed".into();
             }
             continue;
         }
 
-        match ev.event_type.as_str() {
+        let ev_type = ev.event_type.as_str();
+        if is_cross_chat_event_type(ev_type) {
+            open_assistant_idx = None;
+            open_reasoning_idx = None;
+            let incoming = if ev_type == "cross_chat_incoming"
+                || ev_type.ends_with("_received")
+                || ev_type.ends_with("_incoming")
+                || ev.extra.get("direction").and_then(|v| v.as_str()) == Some("incoming")
+            {
+                true
+            } else if ev_type == "cross_chat_outgoing"
+                || ev_type.ends_with("_sent")
+                || ev_type.ends_with("_outgoing")
+                || ev.extra.get("direction").and_then(|v| v.as_str()) == Some("outgoing")
+            {
+                false
+            } else {
+                !ev.session_id.is_empty()
+                    && ev.target_session_id.as_deref() == Some(ev.session_id.as_str())
+            };
+            let peer_session_id = if incoming {
+                ev.source_session_id
+                    .clone()
+                    .or_else(|| {
+                        ev.extra
+                            .get("counterpart_session_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_default()
+            } else {
+                ev.target_session_id
+                    .clone()
+                    .or_else(|| {
+                        ev.extra
+                            .get("counterpart_session_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_default()
+            };
+            let peer_title = if incoming {
+                ev.source_title
+                    .clone()
+                    .or_else(|| {
+                        ev.extra
+                            .get("counterpart_title")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "Peer chat".into())
+            } else {
+                ev.target_title
+                    .clone()
+                    .or_else(|| {
+                        ev.extra
+                            .get("counterpart_title")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "Peer chat".into())
+            };
+            let status = ev
+                .handoff_status
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ev.extra
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "delivered".into());
+            let handoff_id = ev
+                .handoff_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ev.extra
+                        .get("cross_chat_envelope_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    ev.extra
+                        .get("cross_chat_exchange_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+            let preview = ev
+                .text
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| ev.message.clone().filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    ev.extra
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    ev.extra
+                        .get("body")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    ev.extra
+                        .get("message_body")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_default();
+            rows.push(TimelineRow::CrossChatCard {
+                seq: ev.seq,
+                ts: ev.ts.clone(),
+                direction: if incoming { "incoming" } else { "outgoing" }.into(),
+                peer_session_id,
+                peer_title,
+                status,
+                preview,
+                handoff_id,
+            });
+            continue;
+        }
+
+        match ev_type {
             "turn_started" | "user_message" => {
                 open_assistant_idx = None;
+                open_reasoning_idx = None;
                 if ev.event_type == "turn_started" {
                     if let Some(ref rid) = ev.run_id {
                         active_run_id = Some(rid.clone());
@@ -309,17 +699,18 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             }
 
             "assistant_delta" => {
+                open_reasoning_idx = None;
                 let delta = ev.text.as_deref().unwrap_or("");
                 if delta.is_empty() {
                     continue;
                 }
-                if let Some((ref cur_run, idx)) = open_assistant_idx {
-                    if *cur_run == ev.run_id {
-                        if let Some(TimelineRow::AssistantMessage { text, seq, .. }) =
-                            rows.get_mut(idx)
+                let item_id = event_item_id(ev);
+                if let Some((ref cur_run, ref cur_item, idx)) = open_assistant_idx {
+                    if *cur_run == ev.run_id && cur_item.as_deref() == item_id {
+                        if let Some(TimelineRow::AssistantMessage { text, .. }) = rows.get_mut(idx)
                         {
                             text.push_str(delta);
-                            *seq = ev.seq;
+                            // load-bearing: keep seq anchored to first chunk so Markdown cache and UI row IDs stay stable.
                             continue;
                         }
                     }
@@ -333,10 +724,42 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                     partial: true,
                     backend: Some(effective_backend),
                 });
-                open_assistant_idx = Some((ev.run_id.clone(), idx));
+                open_assistant_idx = Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
             }
 
-            "assistant_message" | "result" => {
+            "assistant_text" | "assistant_message" | "result" => {
+                open_reasoning_idx = None;
+                let item_id = event_item_id(ev);
+                if ev_type == "assistant_text" && event_is_delta(ev) {
+                    let chunk = ev.text.as_deref().unwrap_or("");
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if let Some((ref cur_run, ref cur_item, idx)) = open_assistant_idx {
+                        if *cur_run == ev.run_id && cur_item.as_deref() == item_id {
+                            if let Some(TimelineRow::AssistantMessage { text, partial, .. }) =
+                                rows.get_mut(idx)
+                            {
+                                text.push_str(chunk);
+                                *partial = ev.partial;
+                                continue;
+                            }
+                        }
+                    }
+                    let idx = rows.len();
+                    rows.push(TimelineRow::AssistantMessage {
+                        seq: ev.seq,
+                        ts: ev.ts.clone(),
+                        run_id: ev.run_id.clone(),
+                        text: chunk.to_string(),
+                        partial: ev.partial,
+                        backend: Some(effective_backend),
+                    });
+                    open_assistant_idx =
+                        Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
+                    continue;
+                }
+
                 let final_text = ev
                     .text
                     .as_deref()
@@ -345,18 +768,18 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 if final_text.is_empty() {
                     continue;
                 }
-                if let Some((ref cur_run, idx)) = open_assistant_idx {
-                    if *cur_run == ev.run_id {
-                        if let Some(TimelineRow::AssistantMessage {
-                            text,
-                            partial,
-                            seq,
-                            ..
-                        }) = rows.get_mut(idx)
+                if let Some((ref cur_run, ref cur_item, idx)) = open_assistant_idx {
+                    if *cur_run == ev.run_id
+                        && (cur_item.is_none()
+                            || item_id.is_none()
+                            || cur_item.as_deref() == item_id)
+                    {
+                        if let Some(TimelineRow::AssistantMessage { text, partial, .. }) =
+                            rows.get_mut(idx)
                         {
                             *text = final_text.to_string();
                             *partial = ev.partial;
-                            *seq = ev.seq;
+                            // load-bearing: preserve first-chunk seq anchor on finalization.
                             open_assistant_idx = None;
                             continue;
                         }
@@ -374,10 +797,145 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             }
 
             // Provider-faithful thinking/reasoning placement:
-            // - Codex uses `reasoning_after_seq` to anchor commentary/summary at first streamed section.
-            // - Claude/Cursor/Gemini preserve chronological thinking trace & retain partial traces on interrupt.
+            // - Codex and Gemini use `reasoning_after_seq` to anchor commentary/summary at first streamed section.
+            // - Claude/Cursor preserve chronological thinking trace & retain partial traces on interrupt.
+            "reasoning_delta" => {
+                open_assistant_idx = None;
+                let delta = ev.text.as_deref().or(ev.message.as_deref()).unwrap_or("");
+                if delta.is_empty() {
+                    continue;
+                }
+                let item_id = event_item_id(ev);
+                let after_seq = ev.reasoning_after_seq.or_else(|| {
+                    ev.extra
+                        .get("reasoning_after_seq")
+                        .and_then(|v| v.as_i64())
+                });
+                if let Some((ref cur_run, ref cur_item, idx)) = open_reasoning_idx {
+                    if *cur_run == ev.run_id && cur_item.as_deref() == item_id {
+                        if let Some(TimelineRow::ReasoningTrace {
+                            body,
+                            summary,
+                            placement_seq,
+                            partial,
+                            ..
+                        }) = rows.get_mut(idx)
+                        {
+                            body.push_str(delta);
+                            *summary = reasoning_summary_line(body);
+                            if matches!(effective_backend, Backend::Codex | Backend::Gemini) {
+                                if let Some(after) = after_seq {
+                                    *placement_seq = after;
+                                }
+                            }
+                            *partial = true;
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ref rid) = ev.run_id {
+                    if let Some(run) = runs_map.get_mut(rid) {
+                        run.reasoning_count += 1;
+                    }
+                }
+                let placement_seq = if matches!(effective_backend, Backend::Codex | Backend::Gemini)
+                {
+                    after_seq.unwrap_or(ev.seq)
+                } else {
+                    ev.seq
+                };
+                let body = delta.to_string();
+                let summary = reasoning_summary_line(&body);
+                let idx = rows.len();
+                rows.push(TimelineRow::ReasoningTrace {
+                    seq: ev.seq,
+                    placement_seq,
+                    ts: ev.ts.clone(),
+                    run_id: ev.run_id.clone(),
+                    backend: Some(effective_backend),
+                    summary,
+                    body,
+                    partial: true,
+                    collapsed_by_default: true,
+                });
+                open_reasoning_idx = Some((ev.run_id.clone(), item_id.map(str::to_string), idx));
+            }
+
+            "reasoning_done" => {
+                open_assistant_idx = None;
+                let item_id = event_item_id(ev);
+                let after_seq = ev.reasoning_after_seq.or_else(|| {
+                    ev.extra
+                        .get("reasoning_after_seq")
+                        .and_then(|v| v.as_i64())
+                });
+                let final_body = ev
+                    .text
+                    .as_deref()
+                    .or(ev.message.as_deref())
+                    .unwrap_or("");
+                if let Some((ref cur_run, ref cur_item, idx)) = open_reasoning_idx {
+                    if *cur_run == ev.run_id
+                        && (cur_item.is_none()
+                            || item_id.is_none()
+                            || cur_item.as_deref() == item_id)
+                    {
+                        if let Some(TimelineRow::ReasoningTrace {
+                            body,
+                            summary,
+                            placement_seq,
+                            partial,
+                            ..
+                        }) = rows.get_mut(idx)
+                        {
+                            if !final_body.trim().is_empty() {
+                                *body = final_body.to_string();
+                                *summary = reasoning_summary_line(body);
+                            }
+                            if matches!(effective_backend, Backend::Codex | Backend::Gemini) {
+                                if let Some(after) = after_seq {
+                                    *placement_seq = after;
+                                }
+                            }
+                            *partial = ev.partial;
+                            open_reasoning_idx = None;
+                            continue;
+                        }
+                    }
+                }
+                open_reasoning_idx = None;
+                if final_body.trim().is_empty() {
+                    continue;
+                }
+                if let Some(ref rid) = ev.run_id {
+                    if let Some(run) = runs_map.get_mut(rid) {
+                        run.reasoning_count += 1;
+                    }
+                }
+                let placement_seq = if matches!(effective_backend, Backend::Codex | Backend::Gemini)
+                {
+                    after_seq.unwrap_or(ev.seq)
+                } else {
+                    ev.seq
+                };
+                let body = final_body.to_string();
+                let summary = reasoning_summary_line(&body);
+                rows.push(TimelineRow::ReasoningTrace {
+                    seq: ev.seq,
+                    placement_seq,
+                    ts: ev.ts.clone(),
+                    run_id: ev.run_id.clone(),
+                    backend: Some(effective_backend),
+                    summary,
+                    body,
+                    partial: ev.partial,
+                    collapsed_by_default: true,
+                });
+            }
+
             "reasoning" | "thinking" | "reasoning_summary" | "reasoning_summary_stream" => {
                 open_assistant_idx = None;
+                open_reasoning_idx = None;
                 let body = ev
                     .text
                     .as_deref()
@@ -392,18 +950,18 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         run.reasoning_count += 1;
                     }
                 }
-                let placement_seq = if effective_backend == Backend::Codex {
-                    ev.reasoning_after_seq.unwrap_or(ev.seq)
+                let after_seq = ev.reasoning_after_seq.or_else(|| {
+                    ev.extra
+                        .get("reasoning_after_seq")
+                        .and_then(|v| v.as_i64())
+                });
+                let placement_seq = if matches!(effective_backend, Backend::Codex | Backend::Gemini)
+                {
+                    after_seq.unwrap_or(ev.seq)
                 } else {
                     ev.seq
                 };
-                let summary_line = body
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("Thinking")
-                    .chars()
-                    .take(96)
-                    .collect();
+                let summary_line = reasoning_summary_line(&body);
                 rows.push(TimelineRow::ReasoningTrace {
                     seq: ev.seq,
                     placement_seq,
@@ -418,58 +976,108 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 });
             }
 
-            "tool_use" | "tool_call" => {
+            "tool_started" | "tool_use" | "tool_call" => {
                 open_assistant_idx = None;
+                open_reasoning_idx = None;
                 if let Some(ref rid) = ev.run_id {
                     if let Some(run) = runs_map.get_mut(rid) {
                         run.tool_count += 1;
                     }
                 }
-                let input_preview = format_tool_input_preview(
-                    ev.tool_name.as_deref().unwrap_or("tool"),
-                    ev.tool_input.as_ref(),
-                );
+                let tool_name = event_tool_name(ev);
+                let input_preview = format_tool_input_preview(&tool_name, event_tool_input(ev));
+                let idx = rows.len();
                 rows.push(TimelineRow::ToolActivity {
                     seq: ev.seq,
                     ts: ev.ts.clone(),
                     run_id: ev.run_id.clone(),
-                    tool_name: ev.tool_name.clone().unwrap_or_else(|| "tool".into()),
+                    tool_name,
                     input_preview,
                     output_preview: None,
                     output_blob: ev.output_blob.clone(),
                     status: "running".into(),
                 });
+                if let Some(tid) = event_tool_id(ev) {
+                    open_tools_by_id.insert(tid.to_string(), idx);
+                }
             }
 
-            "tool_result" => {
+            "tool_finished" | "tool_result" | "tool_failed" | "tool_rejected" => {
                 open_assistant_idx = None;
-                let preview = ev.output.clone().or_else(|| {
-                    ev.output_blob
-                        .as_ref()
-                        .map(|b| format!("{}\n... [{} bytes, click to expand] ...\n{}", b.head_preview, b.byte_size, b.tail_preview))
+                open_reasoning_idx = None;
+                let exit_code = ev.exit_code.or_else(|| {
+                    ev.extra
+                        .get("exit_code")
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32)
                 });
-                // Attach result to most recent matching running ToolActivity if present
+                let is_err = matches!(ev_type, "tool_failed" | "tool_rejected")
+                    || ev.is_error == Some(true)
+                    || exit_code.unwrap_or(0) != 0
+                    || ev
+                        .extra
+                        .get("is_error")
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                let final_status = if is_err { "error" } else { "completed" };
+                let preview = ev
+                    .output
+                    .clone()
+                    .or_else(|| {
+                        ev.output_blob.as_ref().map(|b| {
+                            format!(
+                                "{}\n... [{} bytes, click to expand] ...\n{}",
+                                b.head_preview, b.byte_size, b.tail_preview
+                            )
+                        })
+                    })
+                    .or_else(|| {
+                        if is_err {
+                            ev.message.clone().or_else(|| ev.text.clone())
+                        } else {
+                            None
+                        }
+                    });
                 let mut attached = false;
-                for row in rows.iter_mut().rev() {
-                    if let TimelineRow::ToolActivity {
-                        status,
-                        output_preview,
-                        output_blob,
-                        ..
-                    } = row
-                    {
-                        if status == "running" {
-                            *status = "completed".into();
+                if let Some(tid) = event_tool_id(ev) {
+                    if let Some(idx) = open_tools_by_id.remove(tid) {
+                        if let Some(TimelineRow::ToolActivity {
+                            status,
+                            output_preview,
+                            output_blob,
+                            ..
+                        }) = rows.get_mut(idx)
+                        {
+                            *status = final_status.into();
                             *output_preview = preview.clone();
                             *output_blob = ev.output_blob.clone();
                             attached = true;
-                            break;
+                        }
+                    }
+                } else {
+                    for (idx, row) in rows.iter_mut().enumerate().rev() {
+                        if let TimelineRow::ToolActivity {
+                            status,
+                            output_preview,
+                            output_blob,
+                            ..
+                        } = row
+                        {
+                            if status == "running" {
+                                *status = final_status.into();
+                                *output_preview = preview.clone();
+                                *output_blob = ev.output_blob.clone();
+                                open_tools_by_id.retain(|_, v| *v != idx);
+                                attached = true;
+                                break;
+                            }
                         }
                     }
                 }
                 if !attached {
-                    let tool_name = ev.tool_name.clone().unwrap_or_else(|| "tool".into());
-                    let input_preview = format_tool_input_preview(&tool_name, ev.tool_input.as_ref());
+                    let tool_name = event_tool_name(ev);
+                    let input_preview =
+                        format_tool_input_preview(&tool_name, event_tool_input(ev));
                     rows.push(TimelineRow::ToolActivity {
                         seq: ev.seq,
                         ts: ev.ts.clone(),
@@ -478,44 +1086,14 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                         input_preview,
                         output_preview: preview,
                         output_blob: ev.output_blob.clone(),
-                        status: "completed".into(),
+                        status: final_status.into(),
                     });
                 }
             }
 
-            "cross_chat_handoff" | "cross_chat_mail" | "cross_chat_exchange" | "cross_chat_outgoing" | "cross_chat_incoming" => {
-                open_assistant_idx = None;
-                let incoming = ev.event_type == "cross_chat_incoming"
-                    || ev.target_session_id.as_deref() == Some(ev.session_id.as_str());
-                rows.push(TimelineRow::CrossChatCard {
-                    seq: ev.seq,
-                    ts: ev.ts.clone(),
-                    direction: if incoming { "incoming" } else { "outgoing" }.into(),
-                    peer_session_id: if incoming {
-                        ev.source_session_id.clone().unwrap_or_default()
-                    } else {
-                        ev.target_session_id.clone().unwrap_or_default()
-                    },
-                    peer_title: if incoming {
-                        ev.source_title.clone().unwrap_or_else(|| "Peer chat".into())
-                    } else {
-                        ev.target_title.clone().unwrap_or_else(|| "Peer chat".into())
-                    },
-                    status: ev
-                        .handoff_status
-                        .clone()
-                        .unwrap_or_else(|| "delivered".into()),
-                    preview: ev
-                        .text
-                        .clone()
-                        .or_else(|| ev.message.clone())
-                        .unwrap_or_default(),
-                    handoff_id: ev.handoff_id.clone(),
-                });
-            }
-
             "turn_finished" | "turn_stopped" | "turn_interrupted" => {
                 open_assistant_idx = None;
+                open_reasoning_idx = None;
                 let stopped = ev.event_type != "turn_finished"
                     || ev
                         .extra
@@ -546,19 +1124,180 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
                 }
             }
 
-            "emergency_alert" => {
+            "emergency_alert_raised" | "emergency_alert" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let msg = ev
+                    .message
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ev.extra
+                            .get("emergency_alert")
+                            .and_then(|a| a.get("message"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "Emergency alert raised".into());
                 rows.push(TimelineRow::SystemNotice {
                     seq: ev.seq,
                     ts: ev.ts.clone(),
                     level: "emergency".into(),
+                    message: msg,
+                });
+            }
+
+            "emergency_alert_acknowledged" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "info".into(),
                     message: ev
                         .message
                         .clone()
-                        .unwrap_or_else(|| "Emergency alert raised".into()),
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Emergency alert acknowledged".into()),
+                });
+            }
+
+            "codex_interaction_requested" | "claude_interaction_requested" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let default_msg = if ev_type.starts_with("codex_") {
+                    "Codex interaction requested"
+                } else {
+                    "Claude interaction requested"
+                };
+                let msg = ev
+                    .message
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ev.extra
+                            .get("interaction")
+                            .and_then(|i| {
+                                i.get("message")
+                                    .or_else(|| i.get("title"))
+                                    .or_else(|| i.get("method"))
+                            })
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| default_msg.into());
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "warning".into(),
+                    message: msg,
+                });
+            }
+
+            "codex_interaction_resolved" | "claude_interaction_resolved" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let default_msg = if ev_type.starts_with("codex_") {
+                    "Codex interaction resolved"
+                } else {
+                    "Claude interaction resolved"
+                };
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "info".into(),
+                    message: ev
+                        .message
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| default_msg.into()),
+                });
+            }
+
+            "artifact_created" | "file_uploaded" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let fallback = if ev_type == "artifact_created" {
+                    "Artifact created"
+                } else {
+                    "File uploaded"
+                };
+                let msg = ev
+                    .message
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let rec = ev
+                            .extra
+                            .get("artifact")
+                            .or_else(|| ev.extra.get("file"));
+                        rec.and_then(|r| {
+                            r.get("title")
+                                .or_else(|| r.get("filename"))
+                                .or_else(|| r.get("name"))
+                        })
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|name| format!("{}: {}", fallback, name))
+                    })
+                    .unwrap_or_else(|| fallback.into());
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "info".into(),
+                    message: msg,
+                });
+            }
+
+            "job_started" | "job_ran" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                let fallback = if ev_type == "job_started" {
+                    "Scheduled job started"
+                } else {
+                    "Scheduled job ran"
+                };
+                let msg = ev
+                    .message
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ev.extra
+                            .get("job")
+                            .and_then(|j| j.get("title"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|title| format!("{}: {}", fallback, title))
+                    })
+                    .unwrap_or_else(|| fallback.into());
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "info".into(),
+                    message: msg,
+                });
+            }
+
+            "job_error" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
+                rows.push(TimelineRow::SystemNotice {
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    level: "error".into(),
+                    message: ev
+                        .message
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Scheduled job error".into()),
                 });
             }
 
             "history_rewound" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
                 rows.push(TimelineRow::SystemNotice {
                     seq: ev.seq,
                     ts: ev.ts.clone(),
@@ -571,6 +1310,8 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
             }
 
             "error" => {
+                open_assistant_idx = None;
+                open_reasoning_idx = None;
                 rows.push(TimelineRow::SystemNotice {
                     seq: ev.seq,
                     ts: ev.ts.clone(),
@@ -586,8 +1327,20 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
         }
     }
 
-    // Reorder Codex reasoning traces to their authoritative `placement_seq` if specified
-    // while keeping relative ledger stability.
+    let subagents: Vec<SubagentProjection> = subagent_map.into_values().collect();
+    for sub in &subagents {
+        rows.push(TimelineRow::SubagentSummaryRow {
+            subagent_id: sub.subagent_id.clone(),
+            first_seq: sub.first_seq,
+            last_seq: sub.last_seq,
+            status: sub.status.clone(),
+            step_count: sub.step_count,
+            latest_text: sub.latest_text.clone(),
+        });
+    }
+
+    // Reorder Codex & Gemini reasoning traces to their authoritative `placement_seq` if specified,
+    // and place subagent summary rows chronologically while keeping relative ledger stability.
     rows.sort_by_key(|r| match r {
         TimelineRow::ReasoningTrace { placement_seq, seq, .. } => (*placement_seq, *seq),
         TimelineRow::UserMessage { seq, .. }
@@ -597,18 +1350,6 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
         | TimelineRow::SystemNotice { seq, .. } => (*seq, *seq),
         TimelineRow::SubagentSummaryRow { first_seq, last_seq, .. } => (*first_seq, *last_seq),
     });
-
-    let subagents: Vec<SubagentProjection> = subagent_map.into_values().collect();
-    for sub in &subagents {
-        rows.push(TimelineRow::SubagentSummaryRow {
-            subagent_id: sub.subagent_id.clone(),
-            first_seq: sub.last_seq,
-            last_seq: sub.last_seq,
-            status: sub.status.clone(),
-            step_count: sub.step_count,
-            latest_text: sub.latest_text.clone(),
-        });
-    }
 
     SemanticTimeline {
         rows,
@@ -771,5 +1512,725 @@ mod tests {
         let mut dedup = NotificationDedupLedger::default();
         assert!(dedup.should_notify("p1", "s1", 7));
         assert!(!dedup.should_notify("p1", "s1", 7));
+    }
+
+    #[test]
+    fn hides_all_internal_events() {
+        let cases = vec![
+            Event {
+                event_type: "user_message".into(),
+                metadata_only: true,
+                ..Default::default()
+            },
+            Event {
+                event_type: "user_message".into(),
+                mailbox_wake_id: Some("wake_9".into()),
+                ..Default::default()
+            },
+            Event {
+                event_type: "turn_started".into(),
+                server_internal: true,
+                ..Default::default()
+            },
+            Event {
+                event_type: "_event_sequence_checkpoint".into(),
+                ..Default::default()
+            },
+            Event {
+                event_type: "turn_started".into(),
+                purpose: Some("cross_chat_handoff_delivery".into()),
+                ..Default::default()
+            },
+            Event {
+                event_type: "user_message".into(),
+                provider_generated: true,
+                ..Default::default()
+            },
+            Event {
+                event_type: "turn_started".into(),
+                provider_generated: true,
+                ..Default::default()
+            },
+            Event {
+                event_type: "user_message".into(),
+                provider_runtime_context: Some("subagent_notification".into()),
+                ..Default::default()
+            },
+            Event {
+                event_type: "user_message".into(),
+                provider_runtime_context: Some("provider_notice".into()),
+                ..Default::default()
+            },
+            Event {
+                event_type: "user_message".into(),
+                provider_runtime_context: Some("turn_aborted".into()),
+                ..Default::default()
+            },
+        ];
+        for ev in &cases {
+            assert!(
+                is_internal_hidden_event(ev),
+                "expected event to be hidden: {:?}",
+                ev
+            );
+        }
+
+        let visible_user = Event {
+            event_type: "user_message".into(),
+            prompt: Some("Hello".into()),
+            ..Default::default()
+        };
+        assert!(!is_internal_hidden_event(&visible_user));
+
+        let visible_assistant = Event {
+            event_type: "assistant_text".into(),
+            provider_generated: true,
+            text: Some("Hi".into()),
+            ..Default::default()
+        };
+        assert!(!is_internal_hidden_event(&visible_assistant));
+    }
+
+    #[test]
+    fn coalesces_streamed_assistant_text_and_keeps_first_chunk_seq_anchor() {
+        let mut extra_chunk1 = Event {
+            seq: 20,
+            event_type: "assistant_text".into(),
+            run_id: Some("r2".into()),
+            text: Some("Via ".into()),
+            ..Default::default()
+        };
+        extra_chunk1
+            .extra
+            .insert("delta".into(), serde_json::json!(true));
+        extra_chunk1
+            .extra
+            .insert("item_id".into(), serde_json::json!("g-extra"));
+
+        let mut extra_chunk2 = Event {
+            seq: 21,
+            event_type: "assistant_text".into(),
+            run_id: Some("r2".into()),
+            text: Some("extra".into()),
+            ..Default::default()
+        };
+        extra_chunk2
+            .extra
+            .insert("delta".into(), serde_json::json!(true));
+        extra_chunk2
+            .extra
+            .insert("item_id".into(), serde_json::json!("g-extra"));
+
+        let events = vec![
+            // assistant_delta + final assistant_message must keep seq anchored at 10
+            Event {
+                seq: 10,
+                event_type: "assistant_delta".into(),
+                run_id: Some("r1".into()),
+                text: Some("Hello ".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 11,
+                event_type: "assistant_delta".into(),
+                run_id: Some("r1".into()),
+                text: Some("world".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 12,
+                event_type: "assistant_message".into(),
+                run_id: Some("r1".into()),
+                text: Some("Hello world!".into()),
+                partial: false,
+                ..Default::default()
+            },
+            // Antigravity/Gemini streamed assistant_text chunks with typed delta + item_id
+            Event {
+                seq: 13,
+                event_type: "assistant_text".into(),
+                run_id: Some("r2".into()),
+                item_id: Some("gemini-text-1".into()),
+                delta: Some(true),
+                text: Some("Part 1 ".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 14,
+                event_type: "assistant_text".into(),
+                run_id: Some("r2".into()),
+                item_id: Some("gemini-text-1".into()),
+                delta: Some(true),
+                text: Some("done.".into()),
+                ..Default::default()
+            },
+            // Distinct item_id starts a new AssistantMessage row
+            Event {
+                seq: 15,
+                event_type: "assistant_text".into(),
+                run_id: Some("r2".into()),
+                item_id: Some("gemini-text-2".into()),
+                delta: Some(true),
+                text: Some("Second item".into()),
+                ..Default::default()
+            },
+            // Non-delta assistant_text rows do not overwrite each other
+            Event {
+                seq: 16,
+                event_type: "assistant_text".into(),
+                run_id: Some("r3".into()),
+                text: Some("Standalone 1".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 17,
+                event_type: "assistant_text".into(),
+                run_id: Some("r3".into()),
+                text: Some("Standalone 2".into()),
+                ..Default::default()
+            },
+            extra_chunk1,
+            extra_chunk2,
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Gemini);
+        assert_eq!(tl.rows.len(), 6);
+        assert!(matches!(
+            &tl.rows[0],
+            TimelineRow::AssistantMessage { seq: 10, text, partial: false, .. } if text == "Hello world!"
+        ));
+        assert!(matches!(
+            &tl.rows[1],
+            TimelineRow::AssistantMessage { seq: 13, text, .. } if text == "Part 1 done."
+        ));
+        assert!(matches!(
+            &tl.rows[2],
+            TimelineRow::AssistantMessage { seq: 15, text, .. } if text == "Second item"
+        ));
+        assert!(matches!(
+            &tl.rows[3],
+            TimelineRow::AssistantMessage { seq: 16, text, .. } if text == "Standalone 1"
+        ));
+        assert!(matches!(
+            &tl.rows[4],
+            TimelineRow::AssistantMessage { seq: 17, text, .. } if text == "Standalone 2"
+        ));
+        assert!(matches!(
+            &tl.rows[5],
+            TimelineRow::AssistantMessage { seq: 20, text, .. } if text == "Via extra"
+        ));
+    }
+
+    #[test]
+    fn pairs_parallel_tools_by_tool_id_and_marks_errors() {
+        let mut extra_err_finish = Event {
+            seq: 16,
+            event_type: "tool_finished".into(),
+            run_id: Some("r1".into()),
+            tool_id: Some("t4".into()),
+            output: Some("soft error".into()),
+            ..Default::default()
+        };
+        extra_err_finish
+            .extra
+            .insert("is_error".into(), serde_json::json!(true));
+
+        let events = vec![
+            Event {
+                seq: 10,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool: Some(serde_json::json!({
+                    "id": "t1",
+                    "name": "run_command",
+                    "input": { "command": "echo first" }
+                })),
+                ..Default::default()
+            },
+            Event {
+                seq: 11,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("t2".into()),
+                tool: Some(serde_json::json!({
+                    "title": "read_file",
+                    "input": { "path": "/tmp/a.rs" }
+                })),
+                ..Default::default()
+            },
+            Event {
+                seq: 12,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("t3".into()),
+                tool_name: Some("write_file".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 13,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("t4".into()),
+                tool_name: Some("Bash".into()),
+                ..Default::default()
+            },
+            // t1 finishes BEFORE t2 (out of LIFO order)
+            Event {
+                seq: 14,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool: Some(serde_json::json!({ "id": "t1" })),
+                output: Some("first ok".into()),
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            // t2 fails with non-zero exit_code
+            Event {
+                seq: 15,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("t2".into()),
+                output: Some("permission denied".into()),
+                exit_code: Some(1),
+                ..Default::default()
+            },
+            // t4 has extra.is_error == true
+            extra_err_finish,
+            // t3 rejected
+            Event {
+                seq: 17,
+                event_type: "tool_rejected".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("t3".into()),
+                message: Some("User rejected".into()),
+                ..Default::default()
+            },
+            // Standalone tool_failed with unknown tool_id
+            Event {
+                seq: 18,
+                event_type: "tool_failed".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("t_orphan".into()),
+                tool_name: Some("exec".into()),
+                message: Some("timed out".into()),
+                ..Default::default()
+            },
+            // Legacy fallback without tool_id
+            Event {
+                seq: 19,
+                event_type: "tool_call".into(),
+                run_id: Some("r1".into()),
+                tool_name: Some("grep".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 20,
+                event_type: "tool_result".into(),
+                run_id: Some("r1".into()),
+                is_error: Some(true),
+                output: Some("regex syntax error".into()),
+                ..Default::default()
+            },
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Claude);
+        assert_eq!(tl.rows.len(), 6);
+        assert!(matches!(
+            &tl.rows[0],
+            TimelineRow::ToolActivity { seq: 10, tool_name, input_preview, output_preview: Some(out), status, .. }
+                if tool_name == "run_command" && input_preview == "$ echo first" && out == "first ok" && status == "completed"
+        ));
+        assert!(matches!(
+            &tl.rows[1],
+            TimelineRow::ToolActivity { seq: 11, tool_name, input_preview, output_preview: Some(out), status, .. }
+                if tool_name == "read_file" && input_preview == "/tmp/a.rs" && out == "permission denied" && status == "error"
+        ));
+        assert!(matches!(
+            &tl.rows[2],
+            TimelineRow::ToolActivity { seq: 12, tool_name, output_preview: Some(out), status, .. }
+                if tool_name == "write_file" && out == "User rejected" && status == "error"
+        ));
+        assert!(matches!(
+            &tl.rows[3],
+            TimelineRow::ToolActivity { seq: 13, tool_name, output_preview: Some(out), status, .. }
+                if tool_name == "Bash" && out == "soft error" && status == "error"
+        ));
+        assert!(matches!(
+            &tl.rows[4],
+            TimelineRow::ToolActivity { seq: 18, tool_name, output_preview: Some(out), status, .. }
+                if tool_name == "exec" && out == "timed out" && status == "error"
+        ));
+        assert!(matches!(
+            &tl.rows[5],
+            TimelineRow::ToolActivity { seq: 19, tool_name, output_preview: Some(out), status, .. }
+                if tool_name == "grep" && out == "regex syntax error" && status == "error"
+        ));
+    }
+
+    #[test]
+    fn honors_gemini_and_codex_reasoning_placement_and_coalesces_reasoning_deltas() {
+        let events = vec![
+            Event {
+                seq: 1,
+                event_type: "turn_started".into(),
+                run_id: Some("r1".into()),
+                prompt: Some("Analyze".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                event_type: "tool_started".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("c1".into()),
+                tool_name: Some("read_file".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                event_type: "tool_finished".into(),
+                run_id: Some("r1".into()),
+                tool_id: Some("c1".into()),
+                output: Some("ok".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 4,
+                event_type: "reasoning_delta".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-1".into()),
+                reasoning_after_seq: Some(1),
+                text: Some("Inspecting ".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 5,
+                event_type: "reasoning_delta".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-1".into()),
+                reasoning_after_seq: Some(1),
+                text: Some("the protocol".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 6,
+                event_type: "reasoning_done".into(),
+                run_id: Some("r1".into()),
+                item_id: Some("th-1".into()),
+                partial: false,
+                ..Default::default()
+            },
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Gemini);
+        assert_eq!(tl.rows.len(), 3);
+        assert!(matches!(tl.rows[0], TimelineRow::UserMessage { seq: 1, .. }));
+        assert!(matches!(
+            &tl.rows[1],
+            TimelineRow::ReasoningTrace {
+                seq: 4,
+                placement_seq: 1,
+                body,
+                summary,
+                partial: false,
+                ..
+            } if body == "Inspecting the protocol" && summary == "Inspecting the protocol"
+        ));
+        assert!(matches!(tl.rows[2], TimelineRow::ToolActivity { seq: 2, .. }));
+        assert_eq!(tl.runs[0].reasoning_count, 1);
+    }
+
+    #[test]
+    fn projects_python_lifecycle_events_and_sorts_subagents_chronologically() {
+        let mut sub_start = Event {
+            seq: 2,
+            event_type: "subagent_state".into(),
+            run_id: Some("r1".into()),
+            ..Default::default()
+        };
+        sub_start
+            .extra
+            .insert("subagent_id".into(), serde_json::json!("sub_alpha"));
+        sub_start
+            .extra
+            .insert("subagent_status".into(), serde_json::json!("running"));
+        sub_start.extra.insert(
+            "subagent_activity".into(),
+            serde_json::json!("Scanning crates"),
+        );
+
+        let mut sub_done = Event {
+            seq: 4,
+            event_type: "subagent_state".into(),
+            run_id: Some("r1".into()),
+            ..Default::default()
+        };
+        sub_done
+            .extra
+            .insert("subagent_id".into(), serde_json::json!("sub_alpha"));
+        sub_done
+            .extra
+            .insert("subagent_status".into(), serde_json::json!("completed"));
+        sub_done.extra.insert(
+            "subagent_summary".into(),
+            serde_json::json!("Found 3 gaps"),
+        );
+
+        let mut handoff_ev = Event {
+            seq: 6,
+            session_id: "s1".into(),
+            event_type: "cross_chat_handoff_sent".into(),
+            target_session_id: Some("s2".into()),
+            target_title: Some("Worker Chat".into()),
+            ..Default::default()
+        };
+        handoff_ev
+            .extra
+            .insert("status".into(), serde_json::json!("queued"));
+        handoff_ev.extra.insert(
+            "cross_chat_envelope_id".into(),
+            serde_json::json!("env_123"),
+        );
+        handoff_ev
+            .extra
+            .insert("message_body".into(), serde_json::json!("Please check logs"));
+
+        let mut digest_ev = Event {
+            seq: 7,
+            session_id: "s1".into(),
+            event_type: "handoff_digest_received".into(),
+            source_session_id: Some("s2".into()),
+            source_title: Some("Worker Chat".into()),
+            ..Default::default()
+        };
+        digest_ev
+            .extra
+            .insert("cross_chat_exchange_id".into(), serde_json::json!("ex_9"));
+        digest_ev
+            .extra
+            .insert("summary".into(), serde_json::json!("Digest summary"));
+
+        let events = vec![
+            Event {
+                seq: 1,
+                event_type: "turn_started".into(),
+                run_id: Some("r1".into()),
+                prompt: Some("Start work".into()),
+                ..Default::default()
+            },
+            sub_start,
+            sub_done,
+            Event {
+                seq: 5,
+                event_type: "assistant_text".into(),
+                run_id: Some("r1".into()),
+                text: Some("All done".into()),
+                ..Default::default()
+            },
+            handoff_ev,
+            digest_ev,
+            Event {
+                seq: 8,
+                event_type: "emergency_alert_raised".into(),
+                message: Some("Disk full".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 9,
+                event_type: "emergency_alert_acknowledged".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 10,
+                event_type: "codex_interaction_requested".into(),
+                message: Some("Approve shell".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 11,
+                event_type: "codex_interaction_resolved".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 12,
+                event_type: "claude_interaction_requested".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 13,
+                event_type: "claude_interaction_resolved".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 14,
+                event_type: "artifact_created".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 15,
+                event_type: "file_uploaded".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 16,
+                event_type: "job_started".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 17,
+                event_type: "job_ran".into(),
+                ..Default::default()
+            },
+            Event {
+                seq: 18,
+                event_type: "job_error".into(),
+                message: Some("Cron boom".into()),
+                ..Default::default()
+            },
+        ];
+
+        let tl = project_semantic_timeline(&events, Backend::Codex);
+        // Subagent started at seq 2 must sort BEFORE seq 5 AssistantMessage!
+        assert!(matches!(tl.rows[0], TimelineRow::UserMessage { seq: 1, .. }));
+        assert!(matches!(
+            &tl.rows[1],
+            TimelineRow::SubagentSummaryRow {
+                subagent_id,
+                first_seq: 2,
+                last_seq: 4,
+                status,
+                step_count: 2,
+                latest_text,
+            } if subagent_id == "sub_alpha" && status == "completed" && latest_text == "Found 3 gaps"
+        ));
+        assert!(matches!(tl.rows[2], TimelineRow::AssistantMessage { seq: 5, .. }));
+        assert!(matches!(
+            &tl.rows[3],
+            TimelineRow::CrossChatCard {
+                seq: 6,
+                direction,
+                status,
+                preview,
+                handoff_id: Some(hid),
+                ..
+            } if direction == "outgoing" && status == "queued" && preview == "Please check logs" && hid == "env_123"
+        ));
+        assert!(matches!(
+            &tl.rows[4],
+            TimelineRow::CrossChatCard {
+                seq: 7,
+                direction,
+                preview,
+                handoff_id: Some(hid),
+                ..
+            } if direction == "incoming" && preview == "Digest summary" && hid == "ex_9"
+        ));
+
+        let expected_notices: &[(i64, &str)] = &[
+            (8, "emergency"),
+            (9, "info"),
+            (10, "warning"),
+            (11, "info"),
+            (12, "warning"),
+            (13, "info"),
+            (14, "info"),
+            (15, "info"),
+            (16, "info"),
+            (17, "info"),
+            (18, "error"),
+        ];
+        for (offset, (exp_seq, exp_level)) in expected_notices.iter().enumerate() {
+            assert!(
+                matches!(
+                    &tl.rows[5 + offset],
+                    TimelineRow::SystemNotice { seq, level, .. } if seq == exp_seq && level == exp_level
+                ),
+                "unexpected row at {}: {:?}",
+                5 + offset,
+                tl.rows[5 + offset]
+            );
+        }
+    }
+
+    #[test]
+    fn client_safe_event_sanitizes_internal_fields_and_filters_foreign_files() {
+        let mut ev = Event {
+            seq: 1,
+            session_id: "s1".into(),
+            event_type: "emergency_alert_raised".into(),
+            ..Default::default()
+        };
+        ev.extra.insert(
+            "provider_cross_chat_route_snapshot".into(),
+            serde_json::json!([]),
+        );
+        ev.extra.insert(
+            "secure_peer_route_snapshots".into(),
+            serde_json::json!([]),
+        );
+        ev.extra.insert(
+            "restart_resume_client_capabilities".into(),
+            serde_json::json!(["codex_interactive_v1"]),
+        );
+        ev.extra.insert(
+            "_history_sync_checkpoint".into(),
+            serde_json::json!(42),
+        );
+        ev.extra.insert(
+            "emergency_request_id".into(),
+            serde_json::json!("req_1"),
+        );
+        ev.extra.insert(
+            "emergency_request_digest".into(),
+            serde_json::json!("abc123"),
+        );
+        ev.extra.insert(
+            "restart_resume_binding".into(),
+            serde_json::json!({"server": "srv1", "native_id": "t1"}),
+        );
+        ev.extra
+            .insert("job".into(), serde_json::json!({"id": "j1", "title": "Nightly"}));
+
+        let safe = client_safe_event(&ev);
+        for key in SERVER_INTERNAL_EXTRA_KEYS {
+            assert!(!safe.extra.contains_key(*key), "key {} should be stripped", key);
+        }
+        assert!(!safe.extra.contains_key("restart_resume_binding"));
+        assert_eq!(safe.local_resume_enrolled, Some(true));
+        assert_eq!(safe.extra["job"]["prompt"], serde_json::json!(""));
+
+        // JSON sanitizer filters server_internal & _event_sequence_checkpoint & foreign file/artifact
+        assert!(client_safe_event_json(r#"{"type":"turn_started","server_internal":true}"#, "s1").is_none());
+        assert!(client_safe_event_json(r#"{"type":"_event_sequence_checkpoint","seq":9}"#, "s1").is_none());
+        assert!(client_safe_event_json(
+            r#"{"type":"file_uploaded","session_id":"s1","file":{"id":"f1","session_id":"s_other"}}"#,
+            "s1"
+        ).is_none());
+        assert!(client_safe_event_json(
+            r#"{"type":"artifact_created","session_id":"s1","artifact":{"id":"a1","session_id":"s_other"}}"#,
+            "s1"
+        ).is_none());
+
+        // Matching file.session_id passes and receives full field sanitization + job.prompt fill
+        let raw_ok = r#"{
+            "type": "job_ran",
+            "session_id": "s1",
+            "file": {"id": "f1", "session_id": "s1"},
+            "provider_cross_chat_route_snapshot": [{"id": "r1"}],
+            "secure_peer_route_snapshots": [],
+            "restart_resume_client_capabilities": ["x"],
+            "_history_sync_checkpoint": 1,
+            "emergency_request_id": "er1",
+            "emergency_request_digest": "ed1",
+            "restart_resume_binding": {"native_id": "n1"},
+            "job": {"id": "j1"}
+        }"#;
+        let out_str = client_safe_event_json(raw_ok, "s1").expect("valid event should pass");
+        let parsed: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+        for key in SERVER_INTERNAL_EXTRA_KEYS {
+            assert!(parsed.get(*key).is_none(), "json key {} should be stripped", key);
+        }
+        assert!(parsed.get("restart_resume_binding").is_none());
+        assert_eq!(parsed["local_resume_enrolled"], serde_json::json!(true));
+        assert_eq!(parsed["job"]["prompt"], serde_json::json!(""));
     }
 }
