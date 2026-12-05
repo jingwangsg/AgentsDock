@@ -94104,6 +94104,8 @@ class CodexSideChat(side_questions.SideChatCarrier):
         config = {key: value for key, value in config.items()
                   if key != reserved_prefix and not key.startswith(reserved_prefix + ".")}
         fork_overrides["config"] = config
+        if isinstance(model, str) and model.strip():
+            turn_overrides["model"] = model.strip()
         if effort:
             turn_overrides["effort"] = effort
         if service_tier:
@@ -94154,9 +94156,8 @@ class CodexSideChat(side_questions.SideChatCarrier):
         return bool(history) and self.codex is None and not self.durable
 
     async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
+        current = self.current()
         if self.codex is None:
-            current = self.current()
-
             async def side_server_request(request_id, method, params):
                 def is_current():
                     try:
@@ -94174,6 +94175,32 @@ class CodexSideChat(side_questions.SideChatCarrier):
                 resume_state=self.persisted_state, persist_state=self.persist_state,
                 server_request_handler=side_server_request,
             )
+        elif isinstance(getattr(self.codex, "turn_overrides", None), dict):
+            # Follow any main-chat model or reasoning effort change on warm side threads.
+            model, effort, service_tier = codex_runtime_settings(current)
+            if isinstance(model, str) and model.strip():
+                self.codex.turn_overrides["model"] = model.strip()
+            else:
+                self.codex.turn_overrides.pop("model", None)
+            if effort:
+                self.codex.turn_overrides["effort"] = effort
+            else:
+                self.codex.turn_overrides.pop("effort", None)
+            if service_tier:
+                self.codex.turn_overrides["serviceTier"] = codex_app_server_service_tier(service_tier)
+            else:
+                self.codex.turn_overrides.pop("serviceTier", None)
+            provider_selection = CODEX_PROVIDER_STORE.for_session(current, include_key=True)
+            if provider_selection and isinstance(getattr(self.codex, "provider_turn_overrides", None), dict):
+                provider_effort = codex_provider.runtime_effort(
+                    provider_selection, CODEX_PROVIDER_STORE.cached_catalog(provider_selection), current.get("effort"),
+                )
+                provider_summary = codex_provider.runtime_summary(
+                    provider_selection, CODEX_PROVIDER_STORE.cached_catalog(provider_selection),
+                )
+                self.codex.provider_turn_overrides = codex_provider.turn_overrides(
+                    provider_selection["model"], provider_effort, summary=provider_summary or "none",
+                )
         image_paths = side_chat_image_paths(self.session_id, file_ids) if file_ids else ()
         answer = (await self.codex.ask(question, on_step=on_step, image_paths=image_paths)
                   if image_paths else await self.codex.ask(question, on_step=on_step))

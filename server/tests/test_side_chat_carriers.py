@@ -623,6 +623,55 @@ class ActiveTurnOneSideChatTests(unittest.IsolatedAsyncioTestCase):
             ("tu-1", "completed", "Read /tmp/shot.png"),
         ])
 
+    async def test_codex_side_chat_tracks_main_chat_model_and_effort_including_warm_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = str(Path(tmp).resolve())
+            codex_chat = {
+                "id": "codex-runtime-1",
+                "backend": server.BACKEND_CODEX,
+                "codex_thread_id": "th-runtime-1",
+                "cwd": cwd,
+                "model": "gpt-5.4",
+                "effort": "high",
+            }
+            fake_provider_store = Mock(for_session=Mock(return_value=None), require_thread=Mock())
+            seen_overrides: list[dict] = []
+
+            class FakeNative:
+                def __init__(self, parent_thread_id, **kwargs):
+                    self.closed = False
+                    self.thread_id = "side-fork-rt"
+                    self.last_turn_id = "turn-1"
+                    self.model = kwargs.get("model")
+                    self.turn_overrides = dict(kwargs.get("turn_overrides") or {})
+                    self.provider_turn_overrides = {}
+
+                async def ask(self, question, *, on_step=None, image_paths=()):
+                    seen_overrides.append(dict(self.turn_overrides))
+                    return f"ok:{self.turn_overrides.get('model')}:{self.turn_overrides.get('effort')}"
+
+                async def close(self):
+                    self.closed = True
+
+            with (
+                patch.dict(server.STORE.sessions, {"codex-runtime-1": codex_chat}),
+                patch.object(server, "CODEX_PROVIDER_STORE", fake_provider_store),
+                patch("codex_side_question.NativeCodexSideChat", FakeNative),
+            ):
+                native = await server.create_native_side_chat("codex-runtime-1")
+                r1 = await native.ask("first?", history=[])
+                self.assertEqual(r1["answer"], "ok:gpt-5.4:high")
+                self.assertEqual(seen_overrides[0].get("model"), "gpt-5.4")
+                self.assertEqual(seen_overrides[0].get("effort"), "high")
+
+                # Switching the main chat's model and reasoning effort takes effect on the warm side thread.
+                codex_chat["model"] = "gpt-5.5"
+                codex_chat["effort"] = "xhigh"
+                r2 = await native.ask("second?", history=[])
+                self.assertEqual(r2["answer"], "ok:gpt-5.5:xhigh")
+                self.assertEqual(seen_overrides[1].get("model"), "gpt-5.5")
+                self.assertEqual(seen_overrides[1].get("effort"), "xhigh")
+
 
 if __name__ == "__main__":
     unittest.main()
