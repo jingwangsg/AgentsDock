@@ -16,8 +16,8 @@
   - Real-socket & isolated HTTP server boundaries: verified live `gemini_gateway.open_gateway` recovering transparently from 2× upstream HTTP `502` on `/v1/models` and `:streamGenerateContent`; verified isolated `agent_server.py` accepting `POST /api/sessions` + `POST /api/sessions/{id}/turns` (`"go on"`) with `200` (`turn_started`) while `/api/health` reports `runtimes.gemini.status = "unknown"` and `/api/runtime/catalog` has never been fetched.
   - Mobile (`mobile-react/`): `tsc --noEmit` passed; `runtime-catalog.test.ts` (`19/19`), `runtime-chip.test.ts`, `awaiting-connection-notices.test.tsx` (`4/4`), `interaction-reliability.test.mjs` + `scheduled-job-ui-contract.test.mjs` (`45/45`) passed.
   - Desktop (`electron/`): `tsc --noEmit`, `vitest run` (`runtime-catalog.test.ts` `39`, `service.test.ts` `533`, `Composer.test.tsx`), and `npm run build` passed.
-- **Untested boundaries:** Live production `/Applications/AgentsDock.app` and Android sideload reinstall (`.pkg`/`.apk` not yet rebuilt after the 2026-12-05 catalog/recovery fixes); live Mac Hub restart and remote server redeploy.
-- **Availability:** committed locally on `main` (not pushed, repackaged for 2026-12-05 fixes, or deployed; requires Hub restart, remote redeploy, and Desktop/Mobile rebuild to take effect).
+- **Untested boundaries:** Live production `/Applications/AgentsDock.app` and Android sideload reinstall (`.pkg`/`.apk` built locally and attached to chat, not yet installed); live Mac Hub restart and remote server redeploy.
+- **Availability:** committed locally on `main` (`6424d699`) with local packages built (`AgentsDock-0.2.0-174-mac-arm64.pkg`, `AgentsDock-0.1.1-114-sideload.apk`; not installed, pushed, or deployed).
 
 ## 2026-12-04 — Rebind durable Side chats when main provider session IDs rotate
 
