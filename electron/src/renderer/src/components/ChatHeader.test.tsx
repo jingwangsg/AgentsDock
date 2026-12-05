@@ -355,6 +355,25 @@ describe('ChatHeader', () => {
     expect(screen.getByRole('status', { name: 'Cursor Starting' })).toHaveTextContent('CursorStarting')
   })
 
+  it('shows the running and starting status for Antigravity', () => {
+    const session = { id: 'chat-gemini', title: 'Antigravity chat', backend: 'gemini' as const }
+    useAppStore.setState({
+      sessions: [session],
+      selectedSessionId: session.id,
+      activeSessionIds: new Set([session.id])
+    })
+
+    const view = render(<ChatHeader />)
+    expect(screen.getByRole('status', { name: 'Antigravity Running' })).toHaveTextContent('AntigravityRunning')
+
+    act(() => useAppStore.setState({
+      activeSessionIds: new Set(),
+      turnAdmissionTokens: { [session.id]: 'admit-1' }
+    }))
+    view.rerender(<ChatHeader />)
+    expect(screen.getByRole('status', { name: 'Antigravity Starting' })).toHaveTextContent('AntigravityStarting')
+  })
+
   it('does not fabricate a lifecycle status for an idle Claude chat', () => {
     const session = { id: 'chat', title: 'Chat', backend: 'claude' as const }
     useAppStore.setState({ sessions: [session], selectedSessionId: session.id })

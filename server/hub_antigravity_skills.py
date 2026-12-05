@@ -180,9 +180,14 @@ def _load_skills_json(
     if isinstance(inherits, list):
         for raw_parent in inherits:
             if isinstance(raw_parent, str):
-                parent_path = _resolve_path(raw_parent, base=base, home=home)
-                if parent_path is not None:
-                    _load_skills_json(parent_path, home, skills, native_names, visited=visited, depth=depth + 1)
+                parent_raw_path = raw_parent
+            elif isinstance(raw_parent, dict) and isinstance(raw_parent.get("path"), str):
+                parent_raw_path = raw_parent["path"]
+            else:
+                continue
+            parent_path = _resolve_path(parent_raw_path, base=base, home=home)
+            if parent_path is not None:
+                _load_skills_json(parent_path, home, skills, native_names, visited=visited, depth=depth + 1)
     entries = data.get("entries")
     if not isinstance(entries, list):
         return

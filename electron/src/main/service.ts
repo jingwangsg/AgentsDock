@@ -7395,7 +7395,13 @@ export class AppService {
       }
       this.runtimeCatalog = catalog
       this.cache.putPreference(scope.namespace, RUNTIME_CATALOG_CACHE_KEY, catalog)
-      this.runtimeRefreshNextAt = Date.now() + RUNTIME_CATALOG_REFRESH_MS
+      const geminiModelsPending = geminiBackendSupported(this.health)
+        && !(catalog.backends.gemini?.models ?? []).some(option => option.value)
+        && (
+          this.health?.runtimes?.gemini?.status === 'ready'
+          || (catalog.backends.gemini?.diagnostic?.status ?? 'unknown') === 'unknown'
+        )
+      this.runtimeRefreshNextAt = Date.now() + (geminiModelsPending ? RUNTIME_CATALOG_RETRY_MS : RUNTIME_CATALOG_REFRESH_MS)
       this.emitRuntime(scope, catalog)
       appLog('runtime', 'catalog refreshed', {
         durationMs: Date.now() - started,

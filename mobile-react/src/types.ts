@@ -680,7 +680,7 @@ export interface WorkspaceRemoveResult {
   removed: boolean
 }
 
-export interface ToolCall { id?: string; name: string; input?: JsonValue }
+export interface ToolCall { id?: string; name: string; title?: string | null; input?: JsonValue }
 export interface QueuePosition { queued_id: string; position: number }
 
 export type ChatReferenceAction = 'direct_message' | 'route' | 'request_reply' | 'instruction' | 'final_result'
@@ -1338,6 +1338,7 @@ export interface Event {
   turn_id?: string | null
   delta?: boolean
   item_id?: string | null
+  merged_through_seq?: number | null
   native_steer?: boolean | null
   /** Accepted user input on the existing native goal owner; not a new turn or Stop. */
   native_goal_steer?: boolean | null

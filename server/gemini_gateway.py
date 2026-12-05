@@ -32,6 +32,15 @@ CREDENTIAL_RE = re.compile(r"[!-~]{1,16384}")
 DIRECT_CONNECT_TIMEOUT = 4.0
 DIRECT_UNREACHABLE_COOLDOWN_SECONDS = 300.0
 DIRECT_NETWORK_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
+TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+TRANSIENT_PRE_RESPONSE_ERRORS = (
+    httpx.ReadTimeout,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+)
+GATEWAY_RETRY_WAITS_SECONDS = (0.5, 1.5, 3.0)
+MODELS_RETRY_WAITS_SECONDS = (0.5, 1.5)
 RELAY_PRE_RESPONSE_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
@@ -82,10 +91,11 @@ def _upstream_routes(*, direct_key: str = "", relay: tuple[str, str] | None = No
 
 
 class GatewayError(RuntimeError):
-    def __init__(self, status, *, budget=False, unreachable=False):
+    def __init__(self, status, *, budget=False, unreachable=False, retryable=False):
         self.status = status if 400 <= status <= 599 else 502
         self.kind = "budget_exceeded" if budget else "gateway_error"
         self.unreachable = bool(unreachable)
+        self.retryable = bool(retryable)
         super().__init__("The NVIDIA Inference Hub budget for this credential is exhausted." if budget else {
             400: "NVIDIA Inference Hub rejected the Gemini request.",
             401: "NVIDIA Inference Hub requires a valid Hub credential.",
@@ -109,7 +119,7 @@ def upstream_failure(response):
             budget = isinstance(error, dict) and "budget_exceeded" in (error.get("type"), error.get("code"))
         except (TypeError, ValueError, KeyError):
             pass
-    return GatewayError(response.status_code, budget=budget)
+    return GatewayError(response.status_code, budget=budget, retryable=response.status_code in TRANSIENT_HTTP_STATUSES)
 
 
 def credential(config_dir):
@@ -135,23 +145,34 @@ def credential(config_dir):
 
 
 def models(base, token):
-    try:
-        timeout = httpx.Timeout(5.0, connect=DIRECT_CONNECT_TIMEOUT) if base == HUB else 5
-        response = httpx.get(base + "/v1/models", headers={"Authorization": "Bearer " + token}, timeout=timeout,
-                             follow_redirects=False, trust_env=base == HUB)
-        if response.status_code != 200:
-            raise upstream_failure(response)
-        rows = response.json()["data"]
-        if not isinstance(rows, list):
-            raise GatewayError(502)
-        return sorted({row["id"] for row in rows if isinstance(row, dict)
-                       and isinstance(row.get("id"), str) and MODEL.fullmatch(row["id"])})
-    except DIRECT_NETWORK_ERRORS:
-        raise GatewayError(502, unreachable=True) from None
-    except RELAY_PRE_RESPONSE_ERRORS:
-        raise GatewayError(502, unreachable=base != HUB) from None
-    except (httpx.HTTPError, TypeError, KeyError, ValueError):
-        raise GatewayError(502) from None
+    timeout = httpx.Timeout(5.0, connect=DIRECT_CONNECT_TIMEOUT) if base == HUB else 5
+    for attempt in range(len(MODELS_RETRY_WAITS_SECONDS) + 1):
+        try:
+            response = httpx.get(base + "/v1/models", headers={"Authorization": "Bearer " + token}, timeout=timeout,
+                                 follow_redirects=False, trust_env=base == HUB)
+            if response.status_code != 200:
+                exc = upstream_failure(response)
+                if exc.retryable and attempt < len(MODELS_RETRY_WAITS_SECONDS):
+                    time.sleep(MODELS_RETRY_WAITS_SECONDS[attempt])
+                    continue
+                raise exc
+            rows = response.json()["data"]
+            if not isinstance(rows, list):
+                raise GatewayError(502)
+            return sorted({row["id"] for row in rows if isinstance(row, dict)
+                           and isinstance(row.get("id"), str) and MODEL.fullmatch(row["id"])})
+        except DIRECT_NETWORK_ERRORS:
+            raise GatewayError(502, unreachable=True) from None
+        except TRANSIENT_PRE_RESPONSE_ERRORS:
+            if attempt < len(MODELS_RETRY_WAITS_SECONDS):
+                time.sleep(MODELS_RETRY_WAITS_SECONDS[attempt])
+                continue
+            raise GatewayError(502, unreachable=base != HUB, retryable=True) from None
+        except RELAY_PRE_RESPONSE_ERRORS:
+            raise GatewayError(502, unreachable=base != HUB) from None
+        except (httpx.HTTPError, TypeError, KeyError, ValueError):
+            raise GatewayError(502) from None
+    raise GatewayError(502)
 
 
 def models_with_fallback(*, direct_key: str = "", relay: tuple[str, str] | None = None):
@@ -276,67 +297,94 @@ def open_gateway(config_dir=None, *, direct_key="", relay=None):
                 if not routes:
                     raise GatewayError(401)
 
-            for index, (kind, base, upstream_token) in enumerate(routes):
-                has_fallback = index + 1 < len(routes)
-                headers = {"Authorization": "Bearer " + upstream_token, "Content-Type": "application/json",
-                           "Accept": "text/event-stream, application/json"}
-                try:
-                    if kind == "direct":
-                        model = generate["model"]
-                        if not model.startswith(HUB_MODEL_PREFIX):
-                            with offered_lock:
-                                if not offered:
-                                    offered.extend(models(HUB, upstream_token))
-                                resolved_offered = list(offered)
-                            model = hub_model(model, resolved_offered)
-                        target = self.path.replace(generate["model"], model, 1)
-                        connect_timeout = DIRECT_CONNECT_TIMEOUT if has_fallback else 10
-                        trust_env = True
-                    else:
-                        # Hub's own gemini_gateway performs the HUB_MODEL_PREFIX / -preview rewrite.
-                        target = self.path
-                        connect_timeout = 10
-                        trust_env = False
-                    with httpx.stream("POST", base + target, content=body,
-                                      timeout=httpx.Timeout(240, connect=connect_timeout),
-                                      follow_redirects=False, headers=headers, trust_env=trust_env) as response:
-                        if kind == "direct" and config_dir is None:
-                            mark_direct_reachable()
-                        if response.status_code != 200:
-                            raise upstream_failure(response)
-                        self.send_response(200)
-                        content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
-                        self.send_header("Content-Type", "text/event-stream" if content_type == "text/event-stream" else "application/json")
-                        # An incomplete upstream stream must also be visibly incomplete to the native CLI.
-                        self.send_header("Transfer-Encoding", "chunked")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        try:
-                            for chunk in response.iter_bytes():
-                                if revoked.is_set():
-                                    return
-                                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
-                                self.wfile.flush()
-                            self.wfile.write(b"0\r\n\r\n")
-                        except httpx.HTTPError:
-                            return  # Headers were sent. Closing without the final chunk signals the failure.
+            last_error = None
+            for attempt in range(len(GATEWAY_RETRY_WAITS_SECONDS) + 1):
+                if revoked.is_set():
+                    return
+                if config_dir is None:
+                    routes = _upstream_routes(direct_key=direct_key, relay=relay)
+                    if not routes:
+                        raise GatewayError(401)
+                last_error = None
+                for index, (kind, base, upstream_token) in enumerate(routes):
+                    if revoked.is_set():
                         return
-                except GatewayError as exc:
-                    if kind == "direct" and config_dir is None and exc.unreachable:
-                        mark_direct_unreachable()
+                    has_fallback = index + 1 < len(routes)
+                    headers = {"Authorization": "Bearer " + upstream_token, "Content-Type": "application/json",
+                               "Accept": "text/event-stream, application/json"}
+                    try:
+                        if kind == "direct":
+                            model = generate["model"]
+                            if not model.startswith(HUB_MODEL_PREFIX):
+                                with offered_lock:
+                                    if not offered:
+                                        offered.extend(models(HUB, upstream_token))
+                                    resolved_offered = list(offered)
+                                model = hub_model(model, resolved_offered)
+                            target = self.path.replace(generate["model"], model, 1)
+                            connect_timeout = DIRECT_CONNECT_TIMEOUT if has_fallback else 10
+                            trust_env = True
+                        else:
+                            # Hub's own gemini_gateway performs the HUB_MODEL_PREFIX / -preview rewrite.
+                            target = self.path
+                            connect_timeout = 10
+                            trust_env = False
+                        with httpx.stream("POST", base + target, content=body,
+                                          timeout=httpx.Timeout(240, connect=connect_timeout),
+                                          follow_redirects=False, headers=headers, trust_env=trust_env) as response:
+                            if kind == "direct" and config_dir is None:
+                                mark_direct_reachable()
+                            if response.status_code != 200:
+                                raise upstream_failure(response)
+                            self.send_response(200)
+                            content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                            self.send_header("Content-Type", "text/event-stream" if content_type == "text/event-stream" else "application/json")
+                            # An incomplete upstream stream must also be visibly incomplete to the native CLI.
+                            self.send_header("Transfer-Encoding", "chunked")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            try:
+                                for chunk in response.iter_bytes():
+                                    if revoked.is_set():
+                                        return
+                                    self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                                    self.wfile.flush()
+                                self.wfile.write(b"0\r\n\r\n")
+                            except httpx.HTTPError:
+                                return  # Headers were sent. Closing without the final chunk signals the failure.
+                            return
+                    except GatewayError as exc:
+                        if kind == "direct" and config_dir is None and exc.unreachable:
+                            mark_direct_unreachable()
+                        if (exc.unreachable or exc.retryable) and has_fallback:
+                            last_error = exc
+                            continue
+                        if exc.retryable:
+                            last_error = exc
+                            break
+                        raise
+                    except DIRECT_NETWORK_ERRORS:
+                        if kind == "direct" and config_dir is None:
+                            mark_direct_unreachable()
+                        last_error = GatewayError(502, unreachable=True)
                         if has_fallback:
                             continue
-                    raise
-                except DIRECT_NETWORK_ERRORS:
-                    if kind == "direct" and config_dir is None:
-                        mark_direct_unreachable()
-                    if has_fallback:
-                        continue
-                    raise GatewayError(502, unreachable=True) from None
-                except RELAY_PRE_RESPONSE_ERRORS:
-                    if kind == "relay" and has_fallback:
-                        continue
-                    raise GatewayError(502, unreachable=kind == "relay") from None
+                        raise last_error from None
+                    except TRANSIENT_PRE_RESPONSE_ERRORS:
+                        last_error = GatewayError(502, unreachable=kind == "relay", retryable=True)
+                        if has_fallback:
+                            continue
+                        break
+                    except RELAY_PRE_RESPONSE_ERRORS:
+                        last_error = GatewayError(502, unreachable=kind == "relay", retryable=True)
+                        if has_fallback:
+                            continue
+                        break
+                if last_error is not None and last_error.retryable and attempt < len(GATEWAY_RETRY_WAITS_SECONDS):
+                    if revoked.wait(GATEWAY_RETRY_WAITS_SECONDS[attempt]):
+                        return
+                    continue
+                raise last_error or GatewayError(502)
 
         def do_POST(self):
             self.close_connection = True

@@ -26,4 +26,26 @@ assert(
     === 'items:\n  - id: 1\n    tags:\n      - a\n      - b\n    meta: {}\n  - id: 2\n    note:\n      line 1\n      line 2\nok: true\nmissing: null',
   'nested values read as indented key: value lines',
 )
+assert(
+  readableToolInput('run_command', { CommandLine: 'git status', toolSummary: 'Git status check', WaitMsBeforeAsync: 5000 })
+    === 'Git status check\n$ git status\nWaitMsBeforeAsync: 5000',
+  'Antigravity run_command formats like Bash',
+)
+assert(
+  readableToolInput('read_file', { Path: '/repo/a.py', StartLine: 10, EndLine: 40 }) === '/repo/a.py (lines 10-40)',
+  'Antigravity read_file formats path and line range',
+)
+assert(
+  readableToolInput('edit_file', { Path: '/repo/a.py', Target: 'old', Replacement: 'new' }) === '/repo/a.py\n- old\n+ new',
+  'Antigravity edit_file formats target and replacement',
+)
+assert(
+  readableToolInput('edit_file', { Path: '/repo/a.py', Edits: [{ Target: 'a', Replacement: 'b' }, { Target: 'c', Replacement: 'd' }] })
+    === '/repo/a.py\n- a\n+ b\n\n- c\n+ d',
+  'Antigravity multi-edit formats each edit block',
+)
+assert(
+  readableToolInput('write_file', { Path: '/repo/n.md', Content: 'hello' }) === '/repo/n.md\n\nhello',
+  'Antigravity write_file formats path then content',
+)
 console.log('tool input rendering passed')

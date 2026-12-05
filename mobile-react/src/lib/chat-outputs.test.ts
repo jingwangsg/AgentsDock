@@ -119,11 +119,19 @@ seq = 0
 
 seq = 0
 {
-  const events = [tool('WebSearch', 'a'), tool('web_search', 'b'), tool('WebFetch', 'c'), tool('mcp__fetch__fetch', 'd'), tool('browser/web_fetch', 'e')]
+  const events = [
+    tool('WebSearch', 'a'),
+    tool('web_search', 'b'),
+    tool('search_web', 'f'),
+    tool('google_web_search', 'g'),
+    tool('WebFetch', 'c'),
+    tool('mcp__fetch__fetch', 'd'),
+    tool('browser/web_fetch', 'e'),
+  ]
   assertEqual(collectChatOutputs(events).sources, [
-    { kind: 'web_search', count: 2, eventId: 'e1' },
-    { kind: 'web_fetch', count: 3, eventId: 'e3' },
-  ], 'web search and web fetch count by tool leaf, including MCP-hosted fetch tools')
+    { kind: 'web_search', count: 4, eventId: 'e1' },
+    { kind: 'web_fetch', count: 3, eventId: 'e5' },
+  ], 'web search and web fetch count by tool leaf, including Antigravity search tools and MCP-hosted fetch tools')
 }
 
 seq = 0

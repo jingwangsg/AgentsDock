@@ -248,9 +248,18 @@ export function runtimeSelectionError(
     if (!geminiBackendSupported(health)) return t('gemini.unsupportedServer')
     const runtime = catalog?.backends.gemini
     const diagnostic = runtimeDiagnosticFor(health, catalog, backend)
-    if (diagnostic && (!diagnostic.available || diagnostic.status !== 'ready')) return diagnostic.message || diagnostic.action || t('gemini.notReady')
-    if (!runtime?.available || !runtime.models.some(option => option.value)) return t('gemini.notReady')
-    if (model?.trim() && !runtime.models.some(option => option.value === model.trim())) return t('gemini.modelUnavailable')
+    if (diagnostic && diagnostic.status !== 'unknown' && (!diagnostic.available || diagnostic.status !== 'ready')) {
+      return diagnostic.message || diagnostic.action || t('gemini.notReady')
+    }
+    // Before the catalog arrives or while a cold server probe is still unknown, let the server confirm
+    // live readiness at turn admission rather than blocking sends on a stale/missing client catalog.
+    if (runtime) {
+      const hasModels = runtime.models.some(option => option.value)
+      const healthReady = health?.runtimes?.gemini?.status === 'ready' && health.runtimes.gemini.available === true
+      const probePending = diagnostic?.status === 'unknown' || healthReady || (!diagnostic && !runtime.available && !hasModels)
+      if (!probePending && (!runtime.available || !hasModels)) return t('gemini.notReady')
+      if (hasModels && model?.trim() && !runtime.models.some(option => option.value === model.trim())) return t('gemini.modelUnavailable')
+    }
   }
   if (backend === 'codex' && codexProvider === 'custom') {
     if (!codexCustomProviderSupported(health)) return health ? t('codexProvider.update') : t('serverConnection.availableOnceConnected')

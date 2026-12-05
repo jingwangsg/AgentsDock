@@ -54,6 +54,7 @@ class HubAntigravitySkillsUnitTests(unittest.TestCase):
             _write_skill(external / "pack", "kept-skill", "kept")
             _write_skill(external / "pack", "dropped-skill", "dropped")
             _write_skill(external / "inherited", "parent-skill", "from inherits")
+            _write_skill(external / "inherited-obj", "object-inherited-skill", "from object inherits")
             # Peer agent skills (Claude, Codex, Cursor, OpenCode)
             _write_skill(home / ".claude" / "skills", "claude-only", "from claude")
             _write_skill(home / ".codex" / "skills", "codex-only", "from codex")
@@ -73,8 +74,11 @@ class HubAntigravitySkillsUnitTests(unittest.TestCase):
             (cfg_dir / "base-skills.json").write_text(json.dumps({
                 "entries": [{"path": str(external / "inherited" / "parent-skill")}],
             }), encoding="utf-8")
+            (cfg_dir / "obj-skills.json").write_text(json.dumps({
+                "entries": [{"path": str(external / "inherited-obj" / "object-inherited-skill")}],
+            }), encoding="utf-8")
             (cfg_dir / "skills.json").write_text(json.dumps({
-                "inherits": ["base-skills.json"],
+                "inherits": ["base-skills.json", {"path": str(cfg_dir / "obj-skills.json")}],
                 "entries": [
                     {"path": str(external / "nested" / "deep" / "deep-tool")},
                     {"path": str(external / "pack"), "include_only": ["kept-skill"], "exclude": ["dropped-skill"]},
@@ -91,6 +95,7 @@ class HubAntigravitySkillsUnitTests(unittest.TestCase):
                 "gem-direct",
                 "kept-skill",
                 "linked-skill",
+                "object-inherited-skill",
                 "opencode-only",
                 "parent-skill",
             )
@@ -275,6 +280,94 @@ class HubAntigravitySkillsSyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(assistant_events[0]["merged_through_seq"], 123)
             self.assertEqual(assistant_events[0]["text"], "".join(f"chunk-{idx:03d} " for idx in range(120)))
             self.assertTrue(any(e.get("type") in ("tool_started", "tool_finished") for e in page["events"]))
+
+    async def test_proxy_syncs_antigravity_skills_before_all_turn_and_side_chat_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hub_home = root / "hub-home"
+            hub_state = root / "hub-state"
+            remote_state = root / "remote-state"
+            hub_state.mkdir()
+            remote_state.mkdir()
+            _write_skill(hub_home / ".gemini" / "skills", "hub-skill", "v1")
+
+            token = "b" * 48
+            remote_app = FastAPI()
+            synced_before_route: list[tuple[str, list[str]]] = []
+
+            @remote_app.get("/api/admin/antigravity-skills/status")
+            async def status() -> JSONResponse:
+                return JSONResponse(skills_mod.synced_skills_status(remote_state))
+
+            @remote_app.put("/api/admin/antigravity-skills")
+            async def put_skills(request: Request) -> JSONResponse:
+                body = await request.body()
+                digest = request.headers.get("x-agentsdock-skills-digest") or None
+                return JSONResponse(skills_mod.install_skills_bundle(remote_state, body, expected_digest=digest))
+
+            @remote_app.post("/{full_path:path}")
+            async def catch_post(full_path: str) -> JSONResponse:
+                synced_before_route.append((full_path, skills_mod.synced_skills_status(remote_state)["skills"]))
+                return JSONResponse({"ok": True})
+
+            remote_transport = httpx.ASGITransport(app=remote_app)
+            manager = rs.RemoteServerManager(hub_state, source_dir=rs.SERVER_DIR, manage_tunnels=False)
+            await manager.http.aclose()
+            await manager.read_http.aclose()
+            manager.http = httpx.AsyncClient(transport=remote_transport)
+            manager.read_http = httpx.AsyncClient(transport=remote_transport)
+
+            hub_app = FastAPI()
+
+            async def _noop_cli(_backend: str) -> tuple[str, bool]:
+                return ("ok", True)
+
+            async def _noop_restart(**_kwargs: object) -> str | None:
+                return None
+
+            rs.register_remote_server_routes(
+                hub_app,
+                manager=manager,
+                authorize_admin=lambda _req: None,
+                websocket_authorized=lambda _ws: True,
+                hub_running_chat_count=lambda: 0,
+                hub_update_cli=_noop_cli,
+                hub_restart=_noop_restart,
+            )
+            remote = rs.RemoteServer(
+                id="rem999888777",
+                name="gpu-spoke",
+                ssh_host="gpu-spoke",
+                install_dir=".agentsdock-server",
+                remote_port=7850,
+                local_port=17851,
+                token=token,
+                created_at="2026-12-04T00:00:00Z",
+            )
+            manager.servers[remote.id] = remote
+
+            routes = [
+                "api/sessions/s1/turns",
+                "api/sessions/s1/send-now",
+                "api/sessions/s1/queue/q1/run-now",
+                "api/sessions/s1/rewind",
+                "api/sessions/s1/side-questions",
+                "api/sessions/s1/side-chat",
+                "api/sessions/s1/side-chat/rewind",
+                "api/sessions/s1/canvases/report/comments",
+                "api/sessions/s1/canvases/report/comments/th1/messages",
+                "api/jobs/job1/run",
+            ]
+            try:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=hub_app), base_url="http://hub") as client:
+                    with patch.object(Path, "home", return_value=hub_home):
+                        for idx, route in enumerate(routes):
+                            _write_skill(hub_home / ".gemini" / "skills", f"skill-{idx}", f"v{idx}")
+                            resp = await client.post(f"{rs.PROXY_PREFIX}/{remote.id}/{route}", json={})
+                            self.assertEqual(resp.status_code, 200, route)
+                            self.assertIn(f"skill-{idx}", synced_before_route[-1][1], route)
+            finally:
+                await manager.stop()
 
 
 if __name__ == "__main__":

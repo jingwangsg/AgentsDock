@@ -249,3 +249,67 @@ describe('a turn is read by its own backend, not by the chat\'s current one', ()
     expect(container.querySelector('.trace-commentary')).toBeNull()
   })
 })
+
+describe('Antigravity UI parity with Cursor, Claude, and Codex', () => {
+  it('folds a multi-part long Antigravity assistant message as one MarkdownContent block', () => {
+    useAppStore.setState({ sessions: [{ id: 'chat-1', title: 'Antigravity', backend: 'gemini' }], snapshots: {} })
+    const partA = Array.from({ length: 45 }, (_, i) => `Line A-${i + 1}`).join('\n')
+    const partB = Array.from({ length: 45 }, (_, i) => `Line B-${i + 1}`).join('\n')
+    const events = [
+      event(1, 'turn_started', { run_id: 'r1', backend: 'gemini', prompt: 'Write long' }),
+      event(2, 'assistant_text', { run_id: 'r1', backend: 'gemini', delta: true, item_id: 'g-1', text: `${partA}\n` }),
+      event(3, 'assistant_text', { run_id: 'r1', backend: 'gemini', delta: true, item_id: 'g-2', text: partB }),
+      event(4, 'turn_finished', { run_id: 'r1', backend: 'gemini', result_text: `${partA}\n${partB}` })
+    ]
+    const messageRow = rows(events, false, 'gemini').find(item => item.kind === 'message' && item.role === 'assistant')!
+    const { container } = render(
+      <TimelineRowView item={messageRow} sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()} />
+    )
+    expect(container.querySelectorAll('.message-parts > .markdown')).toHaveLength(1)
+    expect(container.querySelector('.fold-notice')).not.toBeNull()
+  })
+
+  it('shows Antigravity run_command headline in collapsed trace preview and renders invoke_subagent rows under RunActivity', () => {
+    const runEvents = [
+      event(1, 'turn_started', { run_id: 'r2', backend: 'gemini', prompt: 'Inspect' }),
+      event(2, 'tool_started', {
+        run_id: 'r2', backend: 'gemini', tool_id: 'sub-1',
+        tool: { id: 'sub-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Repo Scout', Prompt: 'Scan' } }
+      }),
+      event(3, 'tool_finished', {
+        run_id: 'r2', backend: 'gemini', tool_id: 'sub-1', exit_code: 0,
+        tool: { id: 'sub-1', name: 'invoke_subagent' }, output: 'Done'
+      })
+    ]
+    useAppStore.setState({
+      sessions: [{ id: 'chat-1', title: 'Antigravity', backend: 'gemini' }],
+      snapshots: {
+        'chat-1': {
+          session: { id: 'chat-1', title: 'Antigravity', backend: 'gemini' },
+          events: runEvents, queuedTurns: [], files: [], hasMoreEvents: false, eventsTotal: 3, filesTotal: 0, cachedAt: 1
+        }
+      }
+    })
+    const trace = render(
+      <TimelineRowView
+        item={{
+          kind: 'trace', id: 'trace-g', key: 'trace-g', seq: 1, active: false, promotedCommentaryIds: [],
+          events: [event(2, 'tool_started', {
+            run_id: 'r2', backend: 'gemini',
+            tool: { id: 'cmd-1', name: 'run_command', input: { CommandLine: 'pytest -q', toolSummary: 'Run tests' } }
+          })]
+        }}
+        sessionId="chat-1" profileScope={null} onFindFile={() => {}} pinnedItemIds={new Set()}
+      />
+    )
+    expect(trace.container.querySelector('.trace-summary-preview')?.textContent).toContain('pytest -q')
+
+    const liveItems = rows(runEvents, true, 'gemini')
+    const activity = render(activities(liveItems))
+    const subagentToggle = activity.container.querySelector<HTMLButtonElement>('.subagent-rows-summary')!
+    expect(subagentToggle).not.toBeNull()
+    expect(subagentToggle.textContent).toContain('1 subagent · 1 completed')
+    fireEvent.click(subagentToggle)
+    expect(activity.container.textContent).toContain('Repo Scout')
+  })
+})

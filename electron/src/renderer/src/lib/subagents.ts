@@ -3,7 +3,7 @@ import { getLocale, t } from '@shared/i18n'
 import { timelineStatusLabel } from './timeline-labels'
 
 export type SubagentStatus = 'starting' | 'running' | 'completed' | 'failed' | 'stopped' | 'killed' | 'tracking_lost'
-export type SubagentBackend = 'claude' | 'codex' | 'cursor'
+export type SubagentBackend = 'claude' | 'codex' | 'cursor' | 'gemini'
 
 export interface SubagentLogEntry {
   ts: string
@@ -73,9 +73,15 @@ const CODEX_COORDINATION_OPERATIONS = new Set([
   'closeagent'
 ])
 const LOG_LIMIT = 80
-const DEFAULT_NAMES: Record<SubagentBackend, string> = { claude: 'Claude subagent', codex: 'Codex subagent', cursor: 'Cursor subagent' }
-// The server's output for a Cursor tool call that was open when its turn was stopped (CURSOR_TOOL_STOPPED_OUTPUT).
+const DEFAULT_NAMES: Record<SubagentBackend, string> = {
+  claude: 'Claude subagent',
+  codex: 'Codex subagent',
+  cursor: 'Cursor subagent',
+  gemini: 'Antigravity subagent'
+}
+// The server's output for a Cursor or Antigravity tool call that was open when its turn was stopped.
 const CURSOR_TOOL_STOPPED_OUTPUT = 'Cursor tool stopped before completion.'
+const GEMINI_TOOL_STOPPED_OUTPUT = 'Antigravity CLI stopped before reporting the tool result.'
 
 export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBackend): SubagentActivity[] {
   const agents = new Map<string, SubagentActivity>()
@@ -146,12 +152,12 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
   for (const event of orderedEvents) {
     const runId = String(event.run_id || '')
     if (runId && event.type !== 'subagent_state') loadedRunIds.add(runId)
-    if (event.backend && event.backend !== 'claude' && event.backend !== 'codex' && event.backend !== 'cursor') {
+    if (event.backend && event.backend !== 'claude' && event.backend !== 'codex' && event.backend !== 'cursor' && event.backend !== 'gemini') {
       if (runId) unsupportedRuns.add(runId)
       continue
     }
     if (unsupportedRuns.has(runId)) continue
-    const eventBackend = event.backend === 'claude' || event.backend === 'codex' || event.backend === 'cursor' ? event.backend : undefined
+    const eventBackend = event.backend === 'claude' || event.backend === 'codex' || event.backend === 'cursor' || event.backend === 'gemini' ? event.backend : undefined
     if (runId && eventBackend) runBackends.set(runId, eventBackend)
     const backend = eventBackend || runBackends.get(runId) || ownerBackend || 'codex'
     const tool = event.tool || undefined
@@ -173,6 +179,7 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
     )
     const isClaudeAgentTool = (toolName === 'agent' || tool?.name === 'Task') && backend === 'claude' && !isCoordinationOnlyAgent
     const isCursorTaskTool = toolName === 'task' && backend === 'cursor'
+    const isGeminiSubagentTool = (toolName === 'invoke_subagent' || toolName === 'invoke_agent') && backend === 'gemini'
 
     if (event.type === 'subagent_state' && event.subagent_id) {
       const childId = String(event.subagent_id)
@@ -238,18 +245,24 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
       note(agent, event.ts, event.subagent_activity)
     }
 
-    if (event.type === 'tool_started' && (isClaudeAgentTool || isLegacyCodexSpawn || isCursorTaskTool)) {
+    if (event.type === 'tool_started' && (isClaudeAgentTool || isLegacyCodexSpawn || isCursorTaskTool || isGeminiSubagentTool)) {
       const id = String(tool?.id || toolId || event.id)
       const alias = toolAlias(backend, runId, id)
       const key = toolKeys.get(alias) || `${backend}:${runId}:${id}`
-      const task = cleanIdentityText(input.description || input.subagent_type)
+      const task = isGeminiSubagentTool
+        ? cleanIdentityText(input.Role || input.role || input.agent_name || input.TypeName || input.type_name)
+        : cleanIdentityText(input.description || input.subagent_type)
       const agent = ensure(key, {
         id,
         runId,
         backend,
         name: task || DEFAULT_NAMES[backend],
         task: task || undefined,
-        kind: backend === 'codex' ? 'collaborator' : String(input.subagent_type || 'agent'),
+        kind: backend === 'codex'
+          ? 'collaborator'
+          : isGeminiSubagentTool
+            ? String(input.TypeName || input.type_name || input.agent_name || 'agent')
+            : String(input.subagent_type || 'agent'),
         status: 'starting',
         startedAt: event.ts,
         updatedAt: event.ts
@@ -302,6 +315,21 @@ export function subagentsFromEvents(events: Event[], ownerBackend?: SubagentBack
           agent.status = event.exit_code === 0 ? 'completed' : event.output === CURSOR_TOOL_STOPPED_OUTPUT ? 'stopped' : 'failed'
           note(agent, event.ts, t(agent.status === 'completed' ? 'timeline.subagent.completed' : agent.status === 'stopped' ? 'timeline.subagent.parentStopped' : 'timeline.subagent.failed'))
         }
+      }
+    }
+
+    if (event.type === 'tool_finished' && isGeminiSubagentTool) {
+      const agent = agents.get(toolKeys.get(toolAlias(backend, runId, String(event.tool_id || tool?.id || ''))) || '')
+      if (agent && ACTIVE_STATUSES.has(agent.status)) {
+        const stopped = event.stopped === true || event.output === GEMINI_TOOL_STOPPED_OUTPUT
+        const failed = !stopped && (event.is_error === true || (event.exit_code != null && event.exit_code !== 0))
+        agent.status = stopped ? 'stopped' : failed ? 'failed' : 'completed'
+        const detail = compactText(event.output)
+        note(agent, event.ts, stopped
+          ? t('timeline.subagent.parentStopped')
+          : failed
+            ? detail || t('timeline.subagent.failed')
+            : detail || t('timeline.subagent.completed'))
       }
     }
 
@@ -895,7 +923,7 @@ function cleanIdentityText(value: unknown): string {
   const clean = compactText(value)
   if (
     !clean
-    || /^(?:Codex|Claude|Cursor) subagent$/i.test(clean)
+    || /^(?:Codex|Claude|Cursor|Antigravity) subagent$/i.test(clean)
     || /^\[AgentsDock context\](?:\s|$)/i.test(clean)
   ) return ''
   return clean

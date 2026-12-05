@@ -41,4 +41,26 @@ assertEqual(runtimeChipLabel(null, 'claude', null, null), 'Server model', 'witho
 assertEqual(runtimeChipLabel(undefined, 'claude', '  ', 'low'), 'Server model · low', 'blank model with an effort keeps the fallback model text')
 // The chat list and header show the same resolved label after the backend, not "Server model".
 assertEqual(runtimeSummary({ backend: 'codex', model: null, effort: null } as Session, catalog), 'Codex · GPT-5.4', 'an unset chat model shows the server default by name')
+// Antigravity default Neon XHigh shows effort when supported and omits it on models without xhigh.
+const geminiCatalog: RuntimeCatalog = {
+  backends: {
+    gemini: {
+      default_model: 'gemini-4-neon',
+      default_effort: 'xhigh',
+      models: [
+        { value: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+        { value: 'gemini-4-argon', label: 'Gemini 4 Argon' },
+      ],
+      efforts: [],
+      model_efforts: {
+        'gemini-4-neon': [{ value: 'high', label: 'High' }, { value: 'xhigh', label: 'XHigh' }],
+        'gemini-4-argon': [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }],
+      },
+    },
+  },
+}
+assertEqual(runtimeChipLabel(geminiCatalog, 'gemini', null, null), 'Gemini 4 Neon · XHigh', 'Antigravity defaults to Neon XHigh')
+assertEqual(runtimeSummary({ backend: 'gemini', model: null, effort: null } as Session, geminiCatalog), 'Antigravity · Gemini 4 Neon · XHigh', 'Antigravity header summary shows Neon XHigh')
+assertEqual(runtimeChipLabel(geminiCatalog, 'gemini', 'gemini-4-argon', null), 'Gemini 4 Argon', 'Antigravity omits unsupported default effort on Argon')
+assertEqual(runtimeChipLabel(geminiCatalog, 'gemini', 'gemini-4-argon', 'high'), 'Gemini 4 Argon · High', 'Antigravity shows explicit supported effort on Argon')
 console.log('runtime-chip tests passed')

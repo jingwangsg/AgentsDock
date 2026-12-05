@@ -276,6 +276,16 @@ test('gates Gemini independently of other CLIs and admits only this server’s m
   assert.equal(runtimeSelectionError(health, runtime, 'gemini', 'gcp/google/gemini'), null)
   assert.equal(Boolean(runtimeSelectionError(health, runtime, 'gemini', 'gemini-through-cursor')), true)
   assert.equal(runtimeEffortAfterModelChange(runtime, 'gemini', 'gcp/google/gemini', 'high'), null)
+
+  // Missing or still-probing catalog must not block sending when health reports Gemini supported and healthy/unknown.
+  assert.equal(runtimeSelectionError(health, null, 'gemini'), null)
+  const readyHealth: Health = { ...health, runtimes: { gemini: { backend: 'gemini', status: 'ready', available: true } } }
+  const emptyCatalog: RuntimeCatalog = { backends: { gemini: { available: false, models: [], efforts: [] } } }
+  assert.equal(runtimeSelectionError(readyHealth, emptyCatalog, 'gemini'), null)
+  const unknownCatalog: RuntimeCatalog = { backends: { gemini: { available: false, models: [], efforts: [], diagnostic: { backend: 'gemini', status: 'unknown', available: false } } } }
+  assert.equal(runtimeSelectionError(health, unknownCatalog, 'gemini'), null)
+  const failedHealth: Health = { ...health, runtimes: { gemini: { backend: 'gemini', status: 'error', available: false, message: 'CLI broken' } } }
+  assert.equal(runtimeSelectionError(failedHealth, null, 'gemini'), 'CLI broken')
 })
 
 test('Gemini reasoning and chip follow the capabilities of the selected or default model', () => {

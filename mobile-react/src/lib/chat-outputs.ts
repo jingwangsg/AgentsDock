@@ -109,7 +109,7 @@ export function collectChatOutputs(events: readonly Event[], canvases: readonly 
         leaf = name.slice(name.lastIndexOf('/') + 1)
       }
       const lowerLeaf = leaf.toLowerCase()
-      const webKind = lowerLeaf === 'websearch' || lowerLeaf === 'web_search' ? 'web_search'
+      const webKind = lowerLeaf === 'websearch' || lowerLeaf === 'web_search' || lowerLeaf === 'search_web' || lowerLeaf === 'google_web_search' ? 'web_search'
         : lowerLeaf === 'webfetch' || lowerLeaf === 'web_fetch' || lowerLeaf === 'fetch' ? 'web_fetch'
           : null
       if (webKind) {

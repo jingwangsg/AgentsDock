@@ -116,17 +116,28 @@ class AcpConnection:
         self.proc.stdin.write(json.dumps(message).encode() + b"\n")
         await self.proc.stdin.drain()
 
-    async def request(self, method, params):
+    async def start_request(self, method, params):
         if self.reader.done():
             raise AcpError("Antigravity CLI closed its connection.")
         self.next_id += 1
+        req_id = self.next_id
         future = asyncio.get_running_loop().create_future()
-        self.pending[self.next_id] = future
-        await self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+        self.pending[req_id] = future
+        try:
+            await self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        except Exception:
+            self.pending.pop(req_id, None)
+            raise
+        return future
+
+    async def await_reply(self, future):
         reply = await future
         if "error" in reply:
             raise AcpError(str((reply["error"] or {}).get("message") or "Antigravity CLI rejected the request."))
         return reply.get("result") or {}
+
+    async def request(self, method, params):
+        return await self.await_reply(await self.start_request(method, params))
 
     async def notify(self, method, params):
         await self.send({"jsonrpc": "2.0", "method": method, "params": params})

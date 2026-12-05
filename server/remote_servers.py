@@ -4365,7 +4365,10 @@ def register_remote_server_routes(
         server, upstream_prefix = resolved
         encoded_path = raw_proxy_path(request.scope, remote_id, path)
         upstream_path = f"{upstream_prefix}{encoded_path}"
-        if request.method == "POST" and re.fullmatch(r"api/sessions/[^/]+/(?:turns|side-questions)", encoded_path):
+        if request.method == "POST" and re.fullmatch(
+            r"api/(?:sessions/[^/]+/(?:turns|send-now|rewind|side-questions|side-chat(?:/rewind)?|queue/[^/]+/run-now|canvases/[^/]+/comments(?:/[^/]+/messages)?)|jobs/[^/]+/run)",
+            encoded_path,
+        ):
             await manager.sync_antigravity_skills(server, timeout=10.0)
         headers = upstream_headers(request.scope.get("headers", []), server.token)
         query = swap_token_query(raw_query_string(request.scope, request.url.query), server.token)

@@ -44,9 +44,18 @@ export function stripProviderInternalMarkup(value: string): string {
 
 export function messageText(event: Event): string {
   const inputEvent = event.type === 'turn_started' || event.type === 'turn_steered' || event.type === 'turn_queued' || event.type === 'turn_queue_run_now'
-  const raw = inputEvent && event.display_prompt != null
-    ? event.display_prompt
-    : event.result_text ?? event.text ?? event.prompt ?? event.message ?? event.error ?? event.output ?? ''
+  let raw: unknown = ''
+  if (inputEvent && event.display_prompt != null) {
+    raw = event.display_prompt
+  } else {
+    for (const candidate of [event.result_text, event.text, event.prompt, event.message, event.error, event.output]) {
+      if (typeof candidate === 'string') {
+        if (candidate.length > 0) { raw = candidate; break }
+        continue
+      }
+      if (candidate != null) { raw = candidate; break }
+    }
+  }
   let text: string
   if (typeof raw === 'string') text = raw
   else {

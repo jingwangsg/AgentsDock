@@ -678,6 +678,30 @@ for (const [terminalType, patch] of [
     matches(partial.find(a => a.id === 'call-a'), { name: 'First task', status: 'running' }, 'partial page preserves call-a')
     matches(partial.find(a => a.id === 'call-b'), { name: 'Second task', status: 'completed' }, 'partial page keeps call-b separate')
   }
+  // Antigravity invoke_subagent and invoke_agent lifecycle parity with Claude/Codex/Cursor.
+  {
+    const agents = subagentsFromEvents([
+      event(1, 'tool_started', {
+        run_id: 'run-g', backend: 'gemini', tool_id: 'call-1',
+        tool: { id: 'call-1', name: 'invoke_subagent', input: { TypeName: 'research', Role: 'Codebase Researcher', Prompt: 'Scan repo' } },
+      }),
+      event(2, 'tool_finished', {
+        run_id: 'run-g', backend: 'gemini', tool_id: 'call-1', exit_code: 0,
+        tool: { id: 'call-1', name: 'invoke_subagent' }, output: 'Found 3 files',
+      }),
+      event(3, 'tool_started', {
+        run_id: 'run-g', backend: 'gemini', tool_id: 'call-2',
+        tool: { id: 'call-2', name: 'invoke_agent', input: { agent_name: 'code_explorer', prompt: 'Check callers' } },
+      }),
+      event(4, 'tool_finished', {
+        run_id: 'run-g', backend: 'gemini', tool_id: 'call-2', exit_code: null,
+        tool: { id: 'call-2', name: 'invoke_agent' }, output: 'Antigravity CLI stopped before reporting the tool result.',
+      }),
+    ], 'gemini')
+    assert.equal(agents.length, 2)
+    matches(agents.find(a => a.id === 'call-1'), { backend: 'gemini', name: 'Codebase Researcher', kind: 'research', status: 'completed' }, 'Antigravity invoke_subagent completes')
+    matches(agents.find(a => a.id === 'call-2'), { backend: 'gemini', name: 'code_explorer', kind: 'code_explorer', status: 'stopped' }, 'Antigravity invoke_agent stopped output')
+  }
 }
 
 console.log('subagent parser regressions passed')

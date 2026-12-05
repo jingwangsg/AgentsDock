@@ -20,8 +20,10 @@ PART = b'data: {"candidates":[{"content":{"parts":[{"text":"one"}]}}]}\n\n'
 class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.calls.append((self.path, self.headers, self.rfile.read(int(self.headers["Content-Length"]))))
-        if self.server.status:
-            self.send_response(self.server.status)
+        status_queue = getattr(self.server, "status_queue", None)
+        status = status_queue.pop(0) if status_queue else self.server.status
+        if status:
+            self.send_response(status)
             self.send_header("Location", "/untrusted-redirect")
             self.end_headers()
             self.wfile.write(self.server.error)
@@ -38,6 +40,14 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.calls.append((self.path, self.headers, b""))
+        get_queue = getattr(self.server, "get_status_queue", None)
+        if get_queue:
+            status = get_queue.pop(0)
+            if status:
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"transient"}}')
+                return
         self.send_response(200)
         self.end_headers()
         rows = [MODEL, MODEL, "openai/gpt", "gcp/google/gemini-injected:op"]
@@ -230,6 +240,22 @@ class GeminiGatewayTests(unittest.TestCase):
         with self.assertRaises(gateway.GatewayError):
             gateway.credential(self.config)
 
+    def test_transient_5xx_on_generation_and_models_retries_transparently(self):
+        self.upstream.status_queue = [502, 503, 0]
+        self.upstream.error = b'{"error":{"message":"transient upstream"}}'
+        self.upstream.finish.set()
+        with patch.object(gateway, "GATEWAY_RETRY_WAITS_SECONDS", (0.01, 0.01, 0.01)):
+            with self.request() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), PART + b"data: {}\n\n")
+        self.assertEqual(len(self.upstream.calls), 3)
+
+        self.upstream.calls.clear()
+        self.upstream.get_status_queue = [503, 0]
+        with patch.object(gateway, "MODELS_RETRY_WAITS_SECONDS", (0.01, 0.01)):
+            self.assertEqual(gateway.models(gateway.HUB, "fixture-key"), [MODEL])
+        self.assertEqual(len(self.upstream.calls), 2)
+
 
 class DualTestUpstream(Upstream):
     def do_GET(self):
@@ -371,3 +397,18 @@ class GeminiGatewayDirectFirstFallbackTests(unittest.TestCase):
             self.assertEqual(gateway.models_with_fallback(direct_key=self.direct_key, relay=relay), [MODEL])
             self.assertEqual(len(self.direct_upstream.calls), 0)
             self.assertEqual(len(self.relay_upstream.calls), 2)
+
+    def test_transient_5xx_retries_transparently_and_falls_back_to_relay(self):
+        relay = (f"http://127.0.0.1:{self.relay_upstream.server_port}", self.relay_token)
+        self.direct_upstream.status = 502
+        self.direct_upstream.error = b'{"error":{"message":"bad gateway"}}'
+        with patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}), \
+                patch.object(gateway, "HUB", f"http://127.0.0.1:{self.direct_upstream.server_port}"), \
+                patch.object(gateway, "GATEWAY_RETRY_WAITS_SECONDS", (0.01, 0.01)):
+            with gateway.open_gateway(direct_key=self.direct_key, relay=relay) as access:
+                with self._request(access["port"], access["accessToken"], "POST") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read(), PART + b"data: {}\n\n")
+        direct_posts = [call for call in self.direct_upstream.calls if call[0] != "/v1/models"]
+        self.assertEqual(len(direct_posts), 1)
+        self.assertEqual(len(self.relay_upstream.calls), 1)

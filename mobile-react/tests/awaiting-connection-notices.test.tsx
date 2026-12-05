@@ -51,3 +51,43 @@ test('the Cursor notice waits for the connection instead of asking for an update
   await act(async () => { useAppStore.setState({ health: { ok: true, capabilities: {} } } as never) })
   assert.match(texts(), /hardened Cursor backend in a newer AgentsServer/)
 })
+
+test('a ready Antigravity CLI showing a chat timeout renders Latest chat error without Ready or Recheck', async () => {
+  resetComponentStore({
+    health: {
+      ok: true,
+      capabilities: { gemini_backend: { available: true, version: 1 } },
+      runtimes: {
+        gemini: { backend: 'gemini', status: 'ready', available: true, message: 'Antigravity CLI is ready.' },
+      },
+    },
+    runtime: {
+      backends: {
+        gemini: {
+          available: true,
+          default_model: 'gemini-4-neon',
+          default_effort: 'xhigh',
+          models: [{ value: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: [{ value: 'xhigh', label: 'XHigh' }] }],
+          diagnostic: { backend: 'gemini', status: 'ready', available: true, message: 'Antigravity CLI is ready.' },
+        },
+      },
+    },
+    snapshots: {
+      s1: {
+        events: [
+          { id: 'e1', seq: 1, type: 'turn_started', run_id: 'r1', backend: 'gemini' },
+          { id: 'e2', seq: 2, type: 'error', run_id: 'r1', backend: 'gemini', message: 'Antigravity CLI timed out.' },
+          { id: 'e3', seq: 3, type: 'turn_finished', run_id: 'r1', backend: 'gemini', is_error: true, exit_code: 0, result_text: '' },
+        ],
+      },
+    },
+    refreshRuntime: async () => {},
+  } as never)
+  await act(async () => { tree = create(<RuntimeHealthNotice backend="gemini" sessionId="s1" />) })
+  const rendered = texts()
+  assert.match(rendered, /Antigravity CLI/)
+  assert.match(rendered, /Latest chat error/)
+  assert.match(rendered, /Antigravity CLI timed out\./)
+  assert.doesNotMatch(rendered, /\bReady\b/)
+  assert.doesNotMatch(rendered, /\bRecheck\b/)
+})
