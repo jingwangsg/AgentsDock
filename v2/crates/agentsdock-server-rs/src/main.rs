@@ -12,6 +12,7 @@ async fn main() -> Result<()> {
         .init();
 
     let mut bind_http = "127.0.0.1:7850".to_string();
+    let mut extra_http: Vec<String> = Vec::new();
     let mut bind_quic = "127.0.0.1:7851".to_string();
     let mut state_dir = PathBuf::from(".agentsdock-v2-state");
     let mut import_legacy_dir: Option<PathBuf> = None;
@@ -24,6 +25,11 @@ async fn main() -> Result<()> {
             "--http" => {
                 if let Some(v) = args.next() {
                     bind_http = v;
+                }
+            }
+            "--extra-http" => {
+                if let Some(v) = args.next() {
+                    extra_http.push(v);
                 }
             }
             "--quic" => {
@@ -65,6 +71,24 @@ async fn main() -> Result<()> {
     })
     .await?;
 
+    let mut bound_extras = Vec::new();
+    for raw_addr in &extra_http {
+        match raw_addr.parse::<std::net::SocketAddr>() {
+            Ok(addr) => match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => {
+                    let local = listener.local_addr()?;
+                    let app = agentsdock_server_rs::http_compat::build_router(running.store.clone());
+                    tokio::spawn(async move {
+                        let _ = axum::serve(listener, app).await;
+                    });
+                    bound_extras.push(local.to_string());
+                }
+                Err(e) => eprintln!("Warning: failed to bind --extra-http {}: {}", addr, e),
+            },
+            Err(e) => eprintln!("Warning: invalid --extra-http {}: {}", raw_addr, e),
+        }
+    }
+
     if let Some(legacy_dir) = import_legacy_dir {
         let store = running.store.clone();
         tokio::task::spawn_blocking(move || {
@@ -91,9 +115,10 @@ async fn main() -> Result<()> {
     }
 
     println!(
-        "AgentsServer Rust v2 ready in {:.2}ms | http={} | quic={} | cert_fp={}",
+        "AgentsServer Rust v2 ready in {:.2}ms | http={} | extra_http=[{}] | quic={} | cert_fp={}",
         start.elapsed().as_secs_f64() * 1000.0,
         running.http_addr,
+        bound_extras.join(", "),
         running.quic_addr,
         running.quic_cert_fingerprint
     );
