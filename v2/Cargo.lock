@@ -48,6 +48,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "libc",
  "parking_lot",
  "prost",
  "pulldown-cmark",

@@ -111,6 +111,10 @@ impl AdkFrame {
     }
 
     pub fn decode_from_buf(buf: &mut BytesMut) -> Result<Option<Self>> {
+        Self::decode_from_buf_with_limit(buf, MAX_FRAME_PAYLOAD)
+    }
+
+    pub fn decode_from_buf_with_limit(buf: &mut BytesMut, max_payload: usize) -> Result<Option<Self>> {
         if buf.len() < FRAME_HEADER_LEN {
             return Ok(None);
         }
@@ -129,8 +133,9 @@ impl AdkFrame {
             buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
         ]);
         let payload_len = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
-        if payload_len > MAX_FRAME_PAYLOAD {
-            bail!("ADK2 payload exceeds limit: {}", payload_len);
+        let cap = max_payload.min(MAX_FRAME_PAYLOAD);
+        if payload_len > cap {
+            bail!("ADK2 payload exceeds limit ({}): {}", cap, payload_len);
         }
         if buf.len() < FRAME_HEADER_LEN + payload_len {
             return Ok(None);
@@ -242,6 +247,8 @@ pub struct TerminalFrame {
     pub generation: u64,
     #[prost(bytes = "vec", tag = "6")]
     pub data: Vec<u8>,
+    #[prost(string, tag = "7")]
+    pub auth_token: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
