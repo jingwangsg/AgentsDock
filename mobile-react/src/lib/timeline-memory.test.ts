@@ -559,4 +559,41 @@ console.log('rewound row dropping passed')
   assert.equal(mergeFiles(files, [{ ...files[0] }]), files, 'identical file metadata must preserve file and array identities')
   assert.deepEqual(mergeFiles([files[2]], [files[0]]).map(value => value.id), ['oldest', 'newest'], 'files merge by id ordered by seq')
 }
+
+// Live-window eviction (>720 events) rolls up dropped trace counts onto the earliest surviving trace event.
+{
+  const longRun: Event[] = [
+    { id: 'start', session_id: 'chat', run_id: 'long-run', seq: 1, type: 'turn_started', ts: '2026-07-08T00:00:00Z', prompt: 'Go' },
+  ]
+  let seq = 2
+  for (let index = 0; index < 400; index += 1) {
+    longRun.push({ id: `ts-${index}`, session_id: 'chat', run_id: 'long-run', seq: seq++, type: 'tool_started', ts: '2026-07-08T00:00:01Z', tool_id: `tool-${index}`, tool: { id: `tool-${index}`, name: 'run_command' } })
+    longRun.push({ id: `tf-${index}`, session_id: 'chat', run_id: 'long-run', seq: seq++, type: 'tool_finished', ts: '2026-07-08T00:00:02Z', tool_id: `tool-${index}`, tool: { id: `tool-${index}`, name: 'run_command' } })
+  }
+  const bounded = boundLiveTimelineEvents(longRun)
+  assert.equal(bounded.length, LIVE_TIMELINE_EVENT_LIMIT, 'live window caps at 720 events')
+  assert(bounded[0].trace_counts != null, 'evicted trace events roll up onto earliest surviving trace event')
+  // Second eviction step (appending 2 more events) rolls forward without losing any earlier count.
+  const nextBounded = boundLiveTimelineEvents([
+    ...bounded,
+    { id: 'ts-400', session_id: 'chat', run_id: 'long-run', seq: seq++, type: 'tool_started', ts: '2026-07-08T00:00:03Z', tool_id: 'tool-400', tool: { id: 'tool-400', name: 'run_command' } },
+    { id: 'tf-400', session_id: 'chat', run_id: 'long-run', seq: seq++, type: 'tool_finished', ts: '2026-07-08T00:00:04Z', tool_id: 'tool-400', tool: { id: 'tool-400', name: 'run_command' } },
+  ])
+  const { summarizeTraceCounts } = require('./trace-detail') as typeof import('./trace-detail')
+  const totals = summarizeTraceCounts(nextBounded, nextBounded, { includeCommentary: false })
+  assert.equal(totals.toolCount, 401, `expected exact 401 tools across repeated live evictions, got ${totals.toolCount}`)
+
+  // historicalTimelineEvents keeps trace_counts carriers even when a later reasoning_summary exists.
+  const carrier: Event = {
+    id: 'hist-carrier', session_id: 'chat', run_id: 'hist-run', seq: 10, type: 'tool_finished', ts: '2026-07-08T00:00:05Z',
+    trace_counts: { from_seq: 2, through_seq: 10, tool_count: 50, summary_count: 12 },
+  }
+  const historical = historicalTimelineEvents([
+    { id: 'hist-start', session_id: 'chat', run_id: 'hist-run', seq: 1, type: 'turn_started', ts: '2026-07-08T00:00:00Z', prompt: 'Go' },
+    carrier,
+    { id: 'hist-commentary', session_id: 'chat', run_id: 'hist-run', seq: 11, type: 'reasoning_summary', phase: 'commentary', text: 'Done', ts: '2026-07-08T00:00:06Z' },
+    { id: 'hist-done', session_id: 'chat', run_id: 'hist-run', seq: 12, type: 'turn_finished', ts: '2026-07-08T00:00:07Z' },
+  ])
+  assert(historical.some(item => item.id === 'hist-carrier' && item.trace_counts?.tool_count === 50), 'historicalTimelineEvents preserves trace_counts carriers')
+}
 console.log('timeline merge semantics passed')

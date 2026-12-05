@@ -55,7 +55,9 @@ export function collectChatOutputs(events: readonly Event[], canvases: readonly 
     const assistantText = event.type === 'assistant_text' ? event.text : event.type === 'turn_finished' ? event.result_text : null
     if (assistantText) {
       for (const match of assistantText.matchAll(CANVAS_LINK_PATTERN)) {
-        const stem = match[2].split(/[\\/]/).pop()!.replace(/\.canvas\.tsx$/i, '')
+        const rawStem = match[2].split(/[\\/]/).pop()!.replace(/\.canvas\.tsx$/i, '')
+        let stem = rawStem
+        try { stem = decodeURIComponent(rawStem) } catch { /* keep raw stem */ }
         canvasLinkText.set(stem, match[1].trim())
       }
     }
@@ -95,7 +97,7 @@ export function collectChatOutputs(events: readonly Event[], canvases: readonly 
       if (seenToolIds.has(toolId)) continue
       seenToolIds.add(toolId)
 
-      // Claude names MCP tools `mcp__<server>__<tool>`, Codex app-server `<server>/<tool>`; anything else is built in.
+      // Claude names MCP tools `mcp__<server>__<tool>`, Codex `<server>/<tool>`, Antigravity `mcp_<server>_<tool>`; anything else is built in.
       const name = event.tool.name.trim()
       let server: string | null = null
       let leaf = name
@@ -104,6 +106,11 @@ export function collectChatOutputs(events: readonly Event[], canvases: readonly 
         const split = rest.lastIndexOf('__')
         server = split > 0 ? rest.slice(0, split) : rest
         leaf = split > 0 ? rest.slice(split + 2) : ''
+      } else if (name.startsWith('mcp_')) {
+        const rest = name.slice('mcp_'.length)
+        const split = rest.lastIndexOf('_')
+        server = split > 0 ? rest.slice(0, split) : rest
+        leaf = split > 0 ? rest.slice(split + 1) : ''
       } else if (name.lastIndexOf('/') > 0) {
         server = name.slice(0, name.lastIndexOf('/'))
         leaf = name.slice(name.lastIndexOf('/') + 1)

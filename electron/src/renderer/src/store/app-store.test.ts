@@ -4566,6 +4566,15 @@ describe('chat selection', () => {
     expect(compactSnapshotEvents(current)).toBe(current)
   })
 
+  it('preserves trace_counts when mergeEvents reconciles a duplicate event without trace_counts', () => {
+    const counts = { from_seq: 1, through_seq: 10, tool_count: 42, summary_count: 9 }
+    const existing = [eventFor('chat-a', 10, { type: 'tool_finished', trace_counts: counts })]
+    const replay = [eventFor('chat-a', 10, { type: 'tool_finished', output: 'done' })]
+    const merged = mergeEvents(existing, replay)
+    expect(merged[0]?.trace_counts).toEqual(counts)
+    expect(merged[0]?.output).toBe('done')
+  })
+
   it('replaces an oversized newest semantic unit with an authoritative-reload sentinel', () => {
     const older = Array.from({ length: 3 }, (_, index) => eventFor('chat-a', index + 1, {
       run_id: 'older-run'

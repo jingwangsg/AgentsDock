@@ -27,25 +27,31 @@ assert(
   'nested values read as indented key: value lines',
 )
 assert(
-  readableToolInput('run_command', { CommandLine: 'git status', toolSummary: 'Git status check', WaitMsBeforeAsync: 5000 })
-    === 'Git status check\n$ git status\nWaitMsBeforeAsync: 5000',
-  'Antigravity run_command formats like Bash',
+  readableToolInput('run_command', { CommandLine: 'git status --short', toolSummary: 'Check repo status', WaitMsBeforeAsync: 5000 }) === 'Check repo status\n$ git status --short\nWaitMsBeforeAsync: 5000',
+  'Antigravity run_command formats CommandLine under toolSummary',
 )
 assert(
-  readableToolInput('read_file', { Path: '/repo/a.py', StartLine: 10, EndLine: 40 }) === '/repo/a.py (lines 10-40)',
-  'Antigravity read_file formats path and line range',
+  readableToolInput('read_file', { Path: '/repo/a.ts', StartLine: 10, EndLine: 25 }) === '/repo/a.ts (lines 10-25)',
+  'Antigravity read_file formats Path and StartLine-EndLine',
 )
 assert(
-  readableToolInput('edit_file', { Path: '/repo/a.py', Target: 'old', Replacement: 'new' }) === '/repo/a.py\n- old\n+ new',
-  'Antigravity edit_file formats target and replacement',
+  readableToolInput('edit_file', { Path: '/repo/a.ts', Target: 'old', Replacement: 'new' }) === '/repo/a.ts\n- old\n+ new',
+  'Antigravity edit_file formats Target/Replacement diff',
 )
 assert(
-  readableToolInput('edit_file', { Path: '/repo/a.py', Edits: [{ Target: 'a', Replacement: 'b' }, { Target: 'c', Replacement: 'd' }] })
-    === '/repo/a.py\n- a\n+ b\n\n- c\n+ d',
-  'Antigravity multi-edit formats each edit block',
+  readableToolInput('edit_file', { Path: '/repo/a.ts', Edits: [{ Target: 'a', Replacement: 'b' }, { Target: 'c', Replacement: 'd' }] }) === '/repo/a.ts\n- a\n+ b\n\n- c\n+ d',
+  'Antigravity edit_file formats batch Edits',
 )
 assert(
-  readableToolInput('write_file', { Path: '/repo/n.md', Content: 'hello' }) === '/repo/n.md\n\nhello',
-  'Antigravity write_file formats path then content',
+  readableToolInput('edit_file', { Edits: [{ Target: 'a', Replacement: 'b' }, { Target: 'c', Replacement: 'd' }] }) === '- a\n+ b\n\n- c\n+ d',
+  'Antigravity edit_file formats batch Edits even when Path is omitted',
+)
+assert(
+  readableToolInput('write_file', { Path: '/repo/new.ts', Content: 'export const x = 1' }) === '/repo/new.ts\n\nexport const x = 1',
+  'Antigravity write_file formats Path and Content',
+)
+assert(
+  readableToolInput('write_file', { Content: 'export const y = 2' }) === 'export const y = 2',
+  'Antigravity write_file formats Content even when Path is omitted',
 )
 console.log('tool input rendering passed')

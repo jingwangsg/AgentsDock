@@ -43,6 +43,21 @@ describe('readableToolInput', () => {
     expect(readableToolInput('Grep', { pattern: 'foo', path: 'src', '-n': true })).toBe('pattern: foo\npath: src\n-n: true')
   })
 
+  it('formats Antigravity run_command, read_file, edit_file and write_file inputs', () => {
+    expect(readableToolInput('run_command', { CommandLine: 'git status --short', toolSummary: 'Check repo status', WaitMsBeforeAsync: 5000 }))
+      .toBe('Check repo status\n$ git status --short\nWaitMsBeforeAsync: 5000')
+    expect(readableToolInput('read_file', { Path: '/repo/a.ts', StartLine: 10, EndLine: 25 }))
+      .toBe('/repo/a.ts (lines 10-25)')
+    expect(readableToolInput('edit_file', { Path: '/repo/a.ts', Target: 'old', Replacement: 'new' }))
+      .toBe('/repo/a.ts\n- old\n+ new')
+    expect(readableToolInput('edit_file', { Edits: [{ Target: 'a', Replacement: 'b' }, { Target: 'c', Replacement: 'd' }] }))
+      .toBe('- a\n+ b\n\n- c\n+ d')
+    expect(readableToolInput('write_file', { Path: '/repo/new.ts', Content: 'export const x = 1' }))
+      .toBe('/repo/new.ts\n\nexport const x = 1')
+    expect(readableToolInput('write_file', { Content: 'export const y = 2' }))
+      .toBe('export const y = 2')
+  })
+
   it('leaves strings, arrays and empty objects as they are', () => {
     expect(readableToolInput('Tool', 'raw text')).toBe('raw text')
     expect(readableToolInput('Tool', [1, 2])).toBe('- 1\n- 2')

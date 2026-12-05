@@ -13,8 +13,11 @@ export interface OpenWorkspacePathRequest {
 /** True when `href` is a chat path rather than a URL and the open request was dispatched, so the caller skips Linking. */
 export function openWorkspacePathLink(href: string, sessionId: string | null): boolean {
   // Markdown without a chat (a previewed file) resolves relative links against
-  // its own folder, not the chat cwd. One-letter "schemes" are Windows drives.
-  if (!sessionId || !href.trim() || href.startsWith('#') || /^[a-z][a-z0-9+.-]+:/i.test(href)) return false
-  DeviceEventEmitter.emit(OPEN_WORKSPACE_PATH_EVENT, { sessionId, href } satisfies OpenWorkspacePathRequest)
+  // its own folder, not the chat cwd. Accept file:// links as server paths;
+  // other multi-letter schemes are URLs (one-letter "schemes" are Windows drives).
+  const trimmed = href.trim()
+  if (!sessionId || !trimmed || trimmed.startsWith('#')) return false
+  if (!/^file:\/\//i.test(trimmed) && /^[a-z][a-z0-9+.-]+:/i.test(trimmed)) return false
+  DeviceEventEmitter.emit(OPEN_WORKSPACE_PATH_EVENT, { sessionId, href: trimmed } satisfies OpenWorkspacePathRequest)
   return true
 }

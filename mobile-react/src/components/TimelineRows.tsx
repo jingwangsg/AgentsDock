@@ -43,9 +43,11 @@ import {
   boundLoadedTraceEvents,
   boundedTraceText,
   buildMobileTraceItems,
+  mergeTraceEventsPreservingCounts,
   reasoningTraceHeadline,
   reasoningTracePreview,
   selectTraceDetailRenderEvents,
+  summarizeTraceCounts,
   toolTraceHeadline,
   traceToolHasDetails,
   traceToolInputText,
@@ -289,8 +291,7 @@ function openInlineRoute(reference: ChatReference, sessionId: string, profileId:
 }
 
 function mergeTraceEvents(first: Event[], second: Event[]): Event[] {
-  return [...new Map([...first, ...second].map(event => [event.id, event])).values()]
-    .sort((left, right) => left.seq - right.seq)
+  return mergeTraceEventsPreservingCounts(first, second)
 }
 
 function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeCommentary = false, onTraceExpanded, scrollRowKey }: { row: Extract<TimelineRow, { kind: 'trace' }>; sessionId: string; onReview: (runId: string) => void; fontScale: number; anchorSeq?: number; includeCommentary?: boolean; onTraceExpanded?: (rowKey: string, expanded: boolean) => void; scrollRowKey?: string }) {
@@ -363,29 +364,30 @@ function TraceRowView({ row, sessionId, onReview, fontScale, anchorSeq, includeC
     ))
   }, [backend, includeCommentary, loadedEvents, row.active, row.events, row.promotedCommentaryIds])
   const traceSummary = useMemo(() => {
-    let toolEventCount = 0
-    let thoughtCount = 0
     let latestTool: Event | undefined
     let latestThought: Event | undefined
     let canonicalDiff: Event | null = null
     for (const event of displayEvents) {
       if (event.type === 'tool_started' || event.type === 'tool_finished') {
-        toolEventCount += 1
         latestTool = event
       } else if (event.type === 'reasoning_summary' || event.type === 'reasoning_text') {
-        thoughtCount += 1
         latestThought = event
       } else if (event.type === 'code_diff') {
         canonicalDiff = event
       }
     }
+    const counts = summarizeTraceCounts(
+      loadedEvents ? mergeTraceEvents(row.events, loadedEvents) : row.events,
+      displayEvents,
+      { includeReasoning: true, includeCommentary: includeCommentary || !row.active },
+    )
     return {
       canonicalDiff,
       preview: reasoningTracePreview(latestThought?.text) || toolTraceHeadline(latestTool),
-      thoughtCount,
-      toolCount: Math.ceil(toolEventCount / 2),
+      thoughtCount: counts.thoughtCount,
+      toolCount: counts.toolCount,
     }
-  }, [displayEvents])
+  }, [displayEvents, includeCommentary, loadedEvents, row.active, row.events])
   // Closed traces only need the one-pass summary above. Deferring the bounded
   // detail window avoids repeatedly filtering large lazy-loaded traces while
   // their recycled disclosure is collapsed.

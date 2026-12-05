@@ -93,11 +93,12 @@ seq = 0
   assertEqual(collectChatOutputs(events, [canvas('c')]).outputs.map(item => item.kind), ['canvas', 'artifact', 'local_preview', 'code_changes'], 'canvases lead the outputs')
   assertEqual(collectChatOutputs([
     event('assistant_text', { text: 'See [Budget v1](canvases/budget.canvas.tsx) and [Other](other.canvas.tsx?x=1).' }),
-    event('turn_finished', { result_text: 'Updated: [Budget board](/w/canvases/budget.canvas.tsx).' }),
-  ], [canvas('budget'), canvas('plain')]).outputs, [
+    event('turn_finished', { result_text: 'Updated: [Budget board](/w/canvases/budget.canvas.tsx) and [Q3](file:///w/canvases/q3%2Dreport.canvas.tsx).' }),
+  ], [canvas('budget'), canvas('plain'), canvas('q3-report')]).outputs, [
     { kind: 'canvas', label: 'Budget board', name: 'budget', path: 'canvases/budget.canvas.tsx' },
     { kind: 'canvas', label: 'plain', name: 'plain', path: 'canvases/plain.canvas.tsx' },
-  ], 'canvases are labelled with the latest Markdown link text the assistant used, else the name')
+    { kind: 'canvas', label: 'Q3', name: 'q3-report', path: 'canvases/q3-report.canvas.tsx' },
+  ], 'canvases are labelled with the latest Markdown link text the assistant used, decoding file:// stems')
 }
 
 // --- sources
@@ -127,11 +128,13 @@ seq = 0
     tool('WebFetch', 'c'),
     tool('mcp__fetch__fetch', 'd'),
     tool('browser/web_fetch', 'e'),
+    tool('mcp_agentsdock_internal_provider_9f3a2c71_run', 'h'),
   ]
   assertEqual(collectChatOutputs(events).sources, [
+    { kind: 'mcp', label: 'Agentsdock Internal Provider 9f3a2c71', count: 1, eventId: 'e8' },
     { kind: 'web_search', count: 4, eventId: 'e1' },
     { kind: 'web_fetch', count: 3, eventId: 'e5' },
-  ], 'web search and web fetch count by tool leaf, including Antigravity search tools and MCP-hosted fetch tools')
+  ], 'web search, web fetch and Antigravity search / mcp_<server>_<tool> are classified accurately')
 }
 
 seq = 0

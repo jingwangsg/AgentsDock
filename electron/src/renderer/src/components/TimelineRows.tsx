@@ -202,7 +202,7 @@ function claudeHeldStateShown(health: Health | null): boolean {
 function toolCallLabel(call: Event): string {
   const line = readableToolInput(call.tool?.name, call.tool?.input).split('\n')[0].trim()
   // load-bearing: the activity header does not ellipsize.
-  return boundedTracePreview(line || call.tool?.name || '', RUNNING_TOOL_LABEL_CHARS)
+  return boundedTracePreview(line || call.tool?.title?.trim() || call.tool?.name || '', RUNNING_TOOL_LABEL_CHARS)
 }
 
 function inlineTimelineChatReferences(event: Event): ChatReference[] {
@@ -292,8 +292,20 @@ function timelineActionError(error: unknown): string {
 }
 
 function mergeTraceEvents(first: Event[], second: Event[]): Event[] {
-  return [...new Map([...first, ...second].map(event => [(event.type === 'reasoning_summary' || event.type === 'reasoning_text') && !isPublicCommentary(event) ? reasoningItemKey(event) : event.id, event])).values()]
-    .sort((left, right) => left.seq - right.seq)
+  const byKey = new Map<string, Event>()
+  for (const event of [...first, ...second]) {
+    const key = (event.type === 'reasoning_summary' || event.type === 'reasoning_text') && !isPublicCommentary(event)
+      ? reasoningItemKey(event)
+      : event.id
+    const existing = byKey.get(key)
+    byKey.set(
+      key,
+      existing?.trace_counts && !event.trace_counts
+        ? { ...event, trace_counts: existing.trace_counts }
+        : event
+    )
+  }
+  return [...byKey.values()].sort((left, right) => left.seq - right.seq)
 }
 
 interface TraceReasoningEntry {
@@ -658,6 +670,41 @@ function TraceDisclosure({
     )) : [],
     [activityLive, activityParts, expandedReasoning, latestReasoning, nativeCodex, reasoningHistoryOpen, runActivityMode]
   )
+  const supportExtraTools = useMemo(() => {
+    const extras = new Map<string, number>()
+    if (!runActivityMode) return extras
+    const supportSegments = runActivitySegments.filter((segment): segment is RunSupportSegment => segment.kind === 'support')
+    if (!supportSegments.length) return extras
+    const allSourceEvents = loadedEvents
+      ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents)
+      : (runActivity?.sourceEvents ?? events)
+    const baselines = selectDisjointTraceCounts(allSourceEvents)
+    if (!baselines.length) return extras
+    for (const baseline of baselines) {
+      const openIds = new Set((baseline.open_tool_ids ?? []).map(id => id.trim()).filter(Boolean))
+      let visibleCovered = 0
+      let target: RunSupportSegment | null = null
+      for (const segment of supportSegments) {
+        let coveredInSegment = 0
+        for (const part of segment.parts) {
+          if (part.kind !== 'activity' || part.entry.kind !== 'tool') continue
+          const { started, finished } = part.entry
+          const id = traceToolIdentity(started ?? finished!)
+          const inInterval = (started != null && started.seq >= baseline.from_seq && started.seq <= baseline.through_seq)
+            || (finished != null && finished.seq >= baseline.from_seq && finished.seq <= baseline.through_seq)
+            || (id !== '' && openIds.has(id))
+          if (inInterval) coveredInSegment += 1
+        }
+        visibleCovered += coveredInSegment
+        if (coveredInSegment > 0) target = segment
+      }
+      const missing = Math.max(0, baseline.tool_count - visibleCovered)
+      if (!missing) continue
+      target ??= [...supportSegments].reverse().find(segment => segment.seq <= baseline.through_seq) ?? supportSegments[0]
+      extras.set(target.key, (extras.get(target.key) ?? 0) + missing)
+    }
+    return extras
+  }, [events, loadedEvents, runActivity?.sourceEvents, runActivityMode, runActivitySegments])
   const keepTerminalCommentaryVisible = Boolean(
     runActivity
     && !activityLive
@@ -666,8 +713,17 @@ function TraceDisclosure({
   const hasVisibleTerminalCommentary = keepTerminalCommentaryVisible
     && activity.some(entry => entry.kind === 'commentary')
   const summary = useMemo(
-    () => summarizeTrace(nativeCodex && !expandedReasoning ? displayEvents.filter(event => event.phase !== 'reasoning') : displayEvents, sessionId, activity.filter(entry => entry.kind === 'tool').length),
-    [activity, displayEvents, expandedReasoning, nativeCodex, sessionId]
+    () => summarizeTrace(
+      nativeCodex && !expandedReasoning ? displayEvents.filter(event => event.phase !== 'reasoning') : displayEvents,
+      sessionId,
+      activity.filter(entry => entry.kind === 'tool').length,
+      {
+        allEvents: loadedEvents ? mergeTraceEvents(runActivity?.sourceEvents ?? events, loadedEvents) : (runActivity?.sourceEvents ?? events),
+        includeReasoning: !nativeCodex || expandedReasoning,
+        includeCommentary
+      }
+    ),
+    [activity, displayEvents, events, expandedReasoning, includeCommentary, loadedEvents, nativeCodex, runActivity?.sourceEvents, sessionId]
   )
   const structuredDiffSummary = useMemo(
     () => summary.canonicalDiff ? null : summarizeStructuredToolDiff(displayEvents),
@@ -846,7 +902,7 @@ function TraceDisclosure({
                     ? nativeCodex
                       ? (expandedReasoning || reasoningHistoryOpen) && <CodexReasoningEvent key={segment.key} entry={{ ...segment.entry, events: segment.entry.events.filter(event => expandedReasoning || !activityLive || (event !== latestReasoning && event.phase !== 'reasoning')) }} sessionId={sessionId} expanded activeKey={expandedReasoning ? activeReasoningKey : null} labeled />
                       : <TraceReasoningEvent key={segment.key} entry={segment.entry} sessionId={sessionId} expanded={thinkingDisclosure ? expandedReasoning : true} />
-                    : <RunActivitySupportGroup key={segment.key} parts={segment.parts} sessionId={sessionId} profileScope={profileScope} nativeCodex={nativeCodex} activeToolKey={activeToolKey} runLive={activityLive} />
+                    : <RunActivitySupportGroup key={segment.key} parts={segment.parts} extraToolCount={supportExtraTools.get(segment.key) ?? 0} sessionId={sessionId} profileScope={profileScope} nativeCodex={nativeCodex} activeToolKey={activeToolKey} runLive={activityLive} />
                   : null)
             : activityParts.map(part => <TracePartView key={tracePartKey(part)} part={part} sessionId={sessionId} profileScope={profileScope} nativeCodex={nativeCodex} showPlaintext />)}
           {open && runActivity && nativeCodex && activityLive && latestReasoning && !expandedReasoning && <CodexReasoningEvent entry={{ kind: 'reasoning', key: reasoningItemKey(latestReasoning), seq: progressEventSequence(latestReasoning), events: [latestReasoning] }} sessionId={sessionId} activeKey={activeReasoningKey} />}
@@ -1196,8 +1252,8 @@ function TracePartView({ part, sessionId, profileScope, nativeCodex = false, sho
   return <ToolEvent entry={part.entry} nativeCodex={nativeCodex} />
 }
 
-function runActivitySupportSummary(parts: TracePart[]): string {
-  let toolCount = 0
+function runActivitySupportSummary(parts: TracePart[], extraToolCount = 0): string {
+  let toolCount = extraToolCount
   let thinkingCount = 0
   let statusCount = 0
   for (const part of parts) {
@@ -1216,7 +1272,7 @@ function runActivitySupportSummary(parts: TracePart[]): string {
   ].filter(Boolean).join(' · ') || t('timeline.activity.supportingActivity')
 }
 
-function RunActivitySupportGroup({ parts, sessionId, profileScope, nativeCodex = false, activeToolKey = null, runLive = false }: { parts: TracePart[]; sessionId: string; profileScope: WorkspaceProfileScope | null; nativeCodex?: boolean; activeToolKey?: string | null; runLive?: boolean }) {
+function RunActivitySupportGroup({ parts, extraToolCount = 0, sessionId, profileScope, nativeCodex = false, activeToolKey = null, runLive = false }: { parts: TracePart[]; extraToolCount?: number; sessionId: string; profileScope: WorkspaceProfileScope | null; nativeCodex?: boolean; activeToolKey?: string | null; runLive?: boolean }) {
   useLocale()
   const [open, setOpen] = useState(false)
   const detailsId = useId()
@@ -1225,14 +1281,14 @@ function RunActivitySupportGroup({ parts, sessionId, profileScope, nativeCodex =
   const activeTool = activePart?.kind === 'activity' && activePart.entry.kind === 'tool' ? activePart.entry : null
   const toolsOnly = nativeCodex && parts.every(part => part.kind === 'activity' && part.entry.kind === 'tool')
   if (!parts.length) return null
-  if (toolsOnly && parts.length === 1 && parts[0].kind === 'activity' && parts[0].entry.kind === 'tool') {
+  if (toolsOnly && extraToolCount === 0 && parts.length === 1 && parts[0].kind === 'activity' && parts[0].entry.kind === 'tool') {
     return <ToolEvent entry={parts[0].entry} nativeCodex active={Boolean(activeTool)} runLive={runLive} />
   }
   const completedTools = toolsOnly && parts.every(part => part.kind === 'activity' && part.entry.kind === 'tool' && part.entry.finished)
   // One chronological group owns the current status and its command history;
   // the running tool must not create a second row beside the finished calls.
   const summary = activeTool ? `${t('timeline.ui.running')} ${toolHeadline(activeTool.started ?? activeTool.finished!)}`
-    : completedTools ? t('timeline.activity.ranCommands') : runActivitySupportSummary(parts)
+    : completedTools ? t('timeline.activity.ranCommands') : runActivitySupportSummary(parts, extraToolCount)
   return <li className={`run-activity-support${open ? ' open' : ''}`}>
     <button
       type="button"
@@ -1256,7 +1312,44 @@ function TraceCommentaryEvent({ entry, sessionId }: { entry: TraceCommentaryEntr
   </li>
 }
 
-function summarizeTrace(events: Event[], sessionId: string, toolCount: number): {
+function selectDisjointTraceCounts(events: readonly Event[]): NonNullable<Event['trace_counts']>[] {
+  const candidates: NonNullable<Event['trace_counts']>[] = []
+  for (const event of events) {
+    const counts = event.trace_counts
+    if (
+      !counts
+      || !Number.isFinite(counts.from_seq)
+      || !Number.isFinite(counts.through_seq)
+      || counts.from_seq <= 0
+      || counts.through_seq < counts.from_seq
+      || !Number.isFinite(counts.tool_count)
+      || counts.tool_count < 0
+      || !Number.isFinite(counts.summary_count)
+      || counts.summary_count < 0
+    ) continue
+    candidates.push(counts)
+  }
+  if (!candidates.length) return []
+  candidates.sort((left, right) => (
+    left.from_seq - right.from_seq
+    || (right.through_seq - right.from_seq) - (left.through_seq - left.from_seq)
+    || right.tool_count - left.tool_count
+  ))
+  const selected: NonNullable<Event['trace_counts']>[] = []
+  for (const candidate of candidates) {
+    const previous = selected.at(-1)
+    if (previous && candidate.from_seq <= previous.through_seq) continue
+    selected.push(candidate)
+  }
+  return selected
+}
+
+function summarizeTrace(
+  events: Event[],
+  sessionId: string,
+  toolCount: number,
+  options?: { allEvents?: readonly Event[]; includeReasoning?: boolean; includeCommentary?: boolean }
+): {
   toolCount: number
   summaryCount: number
   preview: string
@@ -1275,6 +1368,83 @@ function summarizeTrace(events: Event[], sessionId: string, toolCount: number): 
     }
     if (event.session_id === sessionId && event.type === 'code_diff' && event.run_id) canonicalDiff = event
   }
+  const baselines = selectDisjointTraceCounts(options?.allEvents ?? events)
+  let resolvedToolCount = toolCount
+  let resolvedSummaryCount = summaryCount
+  if (baselines.length) {
+    const includeReasoning = options?.includeReasoning ?? true
+    const includeCommentary = options?.includeCommentary ?? true
+    let baselineTools = 0
+    let baselineSummaries = 0
+    const seenToolIds = new Set<string>()
+    const openToolIds = new Set<string>()
+    for (const baseline of baselines) {
+      baselineTools += baseline.tool_count
+      baselineSummaries += baseline.summary_count
+        + (includeReasoning ? baseline.reasoning_count ?? 0 : 0)
+        + (includeCommentary ? baseline.commentary_count ?? 0 : 0)
+      for (const id of baseline.open_tool_ids ?? []) {
+        const clean = id.trim()
+        if (!clean || seenToolIds.has(clean)) continue
+        seenToolIds.add(clean)
+        openToolIds.add(clean)
+      }
+    }
+    const covered = (seq: number) => baselines.some(interval => seq >= interval.from_seq && seq <= interval.through_seq)
+    let pendingLegacy: { runId: string; name: string } | null = null
+    const seenReasoningItems = new Set<string>()
+    const ordered = [...events].sort((left, right) => left.seq - right.seq)
+    for (const event of ordered) {
+      if (covered(event.seq)) continue
+      if (event.type === 'tool_started') {
+        const id = event.tool_id?.trim() || event.tool?.id?.trim() || ''
+        if (id) {
+          if (!seenToolIds.has(id)) {
+            seenToolIds.add(id)
+            openToolIds.add(id)
+            baselineTools += 1
+          }
+        } else {
+          baselineTools += 1
+          pendingLegacy = { runId: event.run_id?.trim() || '', name: event.tool?.name?.trim() || '' }
+        }
+      } else if (event.type === 'tool_finished') {
+        const id = event.tool_id?.trim() || event.tool?.id?.trim() || ''
+        if (id) {
+          if (openToolIds.has(id)) {
+            openToolIds.delete(id)
+          } else if (!seenToolIds.has(id)) {
+            seenToolIds.add(id)
+            baselineTools += 1
+          }
+        } else {
+          const runId = event.run_id?.trim() || ''
+          const name = event.tool?.name?.trim() || ''
+          if (pendingLegacy && pendingLegacy.name && pendingLegacy.name === name && pendingLegacy.runId === runId) {
+            pendingLegacy = null
+          } else {
+            baselineTools += 1
+            pendingLegacy = null
+          }
+        }
+      } else if ((event.type === 'reasoning_summary' || event.type === 'reasoning_text' || isPublicCommentary(event)) && traceReasoningText(event)) {
+        if (isPublicCommentary(event)) {
+          if (includeCommentary) baselineSummaries += 1
+          continue
+        }
+        const itemId = event.item_id?.trim()
+        if (itemId) {
+          const key = `${event.run_id?.trim() || ''}:${itemId}`
+          if (seenReasoningItems.has(key)) continue
+          seenReasoningItems.add(key)
+        }
+        if (event.phase === 'reasoning' && !includeReasoning) continue
+        baselineSummaries += 1
+      }
+    }
+    resolvedToolCount = baselineTools
+    resolvedSummaryCount = baselineSummaries
+  }
   const supersededCursorRetryNotice = Boolean(
     lastThought
     && lastTool
@@ -1285,8 +1455,8 @@ function summarizeTrace(events: Event[], sessionId: string, toolCount: number): 
     && lastThought.imported !== true
   )
   return {
-    toolCount,
-    summaryCount,
+    toolCount: resolvedToolCount,
+    summaryCount: resolvedSummaryCount,
     preview: boundedTracePreview(
       (!supersededCursorRetryNotice && lastThought ? traceSummaryPreview(traceReasoningText(lastThought)) : '') || toolHeadline(lastTool),
       TRACE_HEADER_PREVIEW_CHARS
@@ -2923,9 +3093,12 @@ async function toggleSystemPin(event: Event, sessionId: string, profileScope: Wo
 function toolHeadline(event?: Event): string {
   if (!event) return ''
   const input = event.tool?.input
-  const fields = input && typeof input === 'object' && !Array.isArray(input)
-    ? input as Record<string, unknown> : null
-  const command = fields
-    ? String(fields.command ?? fields.cmd ?? fields.CommandLine ?? fields.toolSummary ?? '') : ''
-  return command || event.tool?.title || event.tool?.name || ''
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    const fields = input as Record<string, unknown>
+    for (const key of ['command', 'cmd', 'CommandLine', 'toolSummary', 'file_path', 'Path'] as const) {
+      const candidate = fields[key]
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+    }
+  }
+  return event.tool?.title?.trim() || event.tool?.name || ''
 }

@@ -2,6 +2,7 @@ import type { AgentFile, CodexPendingInteraction, Event, JsonValue, Snapshot } f
 import { stripInjectedProviderAuthority } from './format'
 import { boundImportedCrossChatDeliveryPrompt } from './imported-cross-chat-delivery'
 import { isNativeSteerEvent } from './timeline'
+import { rollupDroppedTraceCounts } from './trace-detail'
 
 export const LIVE_TIMELINE_EVENT_LIMIT = 720
 export const HISTORY_WINDOW_EVENT_LIMIT = 2_400
@@ -95,6 +96,7 @@ export function historicalTimelineEvents(events: Event[], contextEvents: readonl
     // Preserve them independently of the single lazy-trace anchor so a later
     // tool packet cannot remove the Review entry point on mobile.
     if (event.type === 'code_diff' && runId && completedRunIds.has(runId)) return true
+    if (event.trace_counts && runId && completedRunIds.has(runId)) return true
     if (traceAnchorIds.has(event.id)) return true
     if (
       event.type !== 'reasoning_summary'
@@ -168,13 +170,17 @@ export function dropRewoundEvents(events: Event[]): Event[] {
   return kept.length === events.length ? events : kept
 }
 
-export function boundLiveTimelineEvents(events: Event[]): Event[] {
-  return takeWithinBudget(
-    retainLatestThreadStatus(dropRewoundEvents(events)),
+export function boundLiveTimelineEvents(events: Event[], limit = LIVE_TIMELINE_EVENT_LIMIT): Event[] {
+  const source = retainLatestThreadStatus(dropRewoundEvents(events))
+  const selected = takeWithinBudget(
+    source,
     'newest',
-    LIVE_TIMELINE_EVENT_LIMIT,
+    limit,
     TIMELINE_CHARACTER_BUDGET,
   )
+  if (selected.length >= source.length) return selected
+  const dropped = source.slice(0, source.length - selected.length)
+  return rollupDroppedTraceCounts(dropped, selected)
 }
 
 /** Distinguish real tail eviction from intentional transient-status coalescing. */
@@ -186,12 +192,16 @@ export function liveTimelineEventsWereTrimmed(source: Event[], bounded: Event[])
 }
 
 export function boundHistoricalTimelineEvents(events: Event[]): Event[] {
-  return takeWithinBudget(
-    dropRewoundEvents(events),
+  const source = dropRewoundEvents(events)
+  const selected = takeWithinBudget(
+    source,
     'newest',
     HISTORY_WINDOW_EVENT_LIMIT,
     HISTORY_TIMELINE_CHARACTER_BUDGET,
   )
+  if (selected.length >= source.length) return selected
+  const dropped = source.slice(0, source.length - selected.length)
+  return rollupDroppedTraceCounts(dropped, selected)
 }
 
 /**
@@ -206,7 +216,15 @@ export function mergeEvents(current: Event[], incoming: Event[]): Event[] {
   if (!current.length) return incoming.length === 1 ? incoming : [...incoming].sort((a, b) => a.seq - b.seq)
   if (incoming.length === 1 && incoming[0].seq > current[current.length - 1].seq) return [...current, incoming[0]]
   const byId = new Map(current.map(event => [event.id, event]))
-  for (const event of incoming) byId.set(event.id, event)
+  for (const event of incoming) {
+    const existing = byId.get(event.id)
+    byId.set(
+      event.id,
+      existing?.trace_counts && !event.trace_counts
+        ? { ...event, trace_counts: existing.trace_counts }
+        : event,
+    )
+  }
   const merged = [...byId.values()].sort((a, b) => a.seq - b.seq)
   return merged.length === current.length && merged.every((event, index) => event === current[index])
     ? current

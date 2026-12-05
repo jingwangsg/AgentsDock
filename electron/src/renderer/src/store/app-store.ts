@@ -4983,7 +4983,10 @@ export function mergeEvents(a: Event[], b: Event[]): Event[] {
   let byId: Map<string, Event> | null = null
   for (const event of b) {
     const previous = (byId ?? existing).get(event.id)
-    const incoming = previous ? mergeProviderInterruptionEvent(previous, event) : event
+    const merged = previous ? mergeProviderInterruptionEvent(previous, event) : event
+    const incoming = previous?.trace_counts && !merged.trace_counts
+      ? { ...merged, trace_counts: previous.trace_counts }
+      : merged
     if (!previous || previous !== incoming && !jsonEquivalent(previous, incoming)) {
       byId ??= new Map(existing)
       byId.set(incoming.id, incoming)

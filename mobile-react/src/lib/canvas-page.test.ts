@@ -39,6 +39,8 @@ function decodedScripts(html: string): string[] {
 // --- canvasNameFromPath
 assert.equal(canvasNameFromPath('canvases/budget.canvas.tsx'), 'budget')
 assert.equal(canvasNameFromPath('file:///w/canvases/q3-report.canvas.tsx?x=1#y'), 'q3-report')
+assert.equal(canvasNameFromPath('FILE://localhost/w/canvases/q3-report.canvas.tsx'), 'q3-report')
+assert.equal(canvasNameFromPath('file:///C:/w/canvases/q3-report.canvas.tsx'), 'q3-report')
 assert.equal(canvasNameFromPath('/w/canvases/q3%2Dreport.canvas.tsx'), 'q3-report', 'percent-encoded stems decode')
 assert.equal(canvasNameFromPath('notes/report.tsx'), null)
 assert.equal(canvasNameFromPath('canvases/.hidden.canvas.tsx'), null, 'names follow the server pattern')

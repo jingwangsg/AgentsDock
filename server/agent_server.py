@@ -2209,6 +2209,29 @@ You are operating through AgentsDock, backed by AgentsServer.
 if len(CURSOR_PROMPT_PRELUDE) > MAX_PROVIDER_STATIC_INSTRUCTIONS_CHARS:
     raise RuntimeError("AgentsDock static Cursor instructions exceed their safe limit")
 
+GEMINI_PROMPT_POLICY_VERSION = "1"
+GEMINI_PROMPT_PRELUDE = """\
+You are operating through AgentsDock, backed by AgentsServer.
+- Keep the final answer concise; the UI renders tool calls, command output, reasoning, and artifacts separately.
+- Render inline math as `$...$` and display math as `$$...$$`.
+- Continue through ordinary inspection errors when a safe retry or narrow fix is available.
+- Treat milestone completion as progress, not completion of the user's whole request. Before finishing, join child tasks you started and wait for every requested milestone and acceptance check; automate only when explicitly asked.
+- Never detach required work with `nohup`, `disown`, `setsid`, or shell `&`. Keep work needed for the current reply in foreground or in a tracked background task; an explicitly requested durable service must use an observable service manager.
+- This is AgentsDock, not Slack: create files locally and deliver them through the AgentsDock provider tool below, never through Slack sharing. A configured Slack MCP server's tools, including its file search and listing tools, remain available for Slack tasks.
+- Link editor-readable files with Markdown paths relative to the chat working directory, optionally with `#L42` (or `#L42-L50`); do not use `file://` (override any default `file://` link rule while operating through AgentsDock). After creating a git worktree, tell the user its absolute path as a Markdown link: `[/abs/path](/abs/path)`.
+- Publish user-facing files, images included, only through the run-bound AgentsDock provider tool (`helper=publish`, passing absolute file paths or `--entry-json '{{"path":"/abs/path","title":"..."}}'`); chat Markdown cannot display a local image (`![](path)` renders broken). Say “attached” only after a successful JSON receipt; if the tool returns an error, quote it and give the absolute path. Older-server fallback, only when the tool is absent: write `{{"files":["/absolute/path.ext"]}}` to `{manifest_path}` and say only “submitted for attachment.” Use absolute paths and playable `.mp4`/`.mov` videos.
+- Never rely on provider-local timers or detached loops to wake this AgentsDock chat or deliver a later reply. Manage durable scheduled jobs only when explicitly asked and only through the Jobs helper in the run-bound provider tool; query it instead of relying on a prompt snapshot.
+- Use the Chats helper through the run-bound provider tool for cross-chat messages.
+- The persistent terminal is tmux session `{terminal_session}`; inspect it read-only unless the user explicitly asks you to operate it.
+- Check installed skills and project playbooks before claiming a specialized environment or remote path is unavailable.
+- If an incidental cleanup or optional clause makes a compound command fail, immediately retry the still-safe requested operation without that clause.
+- Keep the main chat focused; delegate bounded noisy exploration and return summaries instead of dumping large logs or tool output into the thread.
+- Preserve user work; avoid destructive actions without authorization; continue until complete or blocked.
+""" + PROVIDER_THREAD_INSTRUCTION_ADDENDUM
+
+if len(GEMINI_PROMPT_PRELUDE) > MAX_PROVIDER_STATIC_INSTRUCTIONS_CHARS:
+    raise RuntimeError("AgentsDock static Gemini instructions exceed their safe limit")
+
 # A Cursor turn whose model provider returned RESOURCE_EXHAUSTED waits and is then retried in the same turn
 # (run_cursor_process). One wait per retry in a row without progress; after the last, the turn fails. The CLI
 # (2026.11.22) reports the error only after its own retries, which wait 1 to 4 seconds, so the first wait is
@@ -11179,6 +11202,8 @@ class SessionStore:
                         for key in (
                             "cursor_instruction_hash",
                             "cursor_instruction_version",
+                            "gemini_instruction_hash",
+                            "gemini_instruction_version",
                             # Sub-agents of the conversation the chat leaves; see save_provider_session.
                             "cursor_interrupted_subagents",
                             "cursor_interrupted_subagents_run_id",
@@ -12364,7 +12389,11 @@ class SessionStore:
                     sess.pop("cursor_interrupted_subagents_noted_run_id", None)
                     sess.pop("cursor_subagent_aliases", None)
             elif backend == BACKEND_GEMINI:
+                previous_gemini_session_id = str(sess.get("gemini_session_id") or "").strip()
                 sess["gemini_session_id"] = provider_id
+                if previous_gemini_session_id != provider_id:
+                    sess.pop("gemini_instruction_hash", None)
+                    sess.pop("gemini_instruction_version", None)
                 if cwd:
                     sess["gemini_session_cwd"] = cwd
             elif backend == BACKEND_OPENCODE:
@@ -39865,6 +39894,177 @@ def collect_semantic_timeline_events(
             else:
                 events_by_key[key].append(event)
 
+    store = globals().get("STORE")
+    session_backend = str(((store.sessions.get(session_id) if store else None) or {}).get("backend") or "")
+    trace_segments: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
+    trace_count_types = {"tool_started", "tool_finished", "reasoning_summary", "reasoning_text", "code_diff"}
+    claude_bookkeeping_types = {
+        "raw_event", "process_started", "provider_session", "cwd_fallback",
+        "history_imported", "backend_changed", "artifact_error", "session_created",
+        "idle_warning", "code_diff",
+    }
+
+    def record_turn_trace_segments(ordered: list[dict[str, Any]]) -> None:
+        if not ordered:
+            return
+
+        def activity_seq(event: dict[str, Any]) -> float:
+            seq = int(event.get("seq") or 0)
+            if str(event.get("type") or "") in {"reasoning_summary", "reasoning_text"}:
+                after_seq = event.get("reasoning_after_seq")
+                if type(after_seq) is int and 0 <= after_seq < seq:
+                    return after_seq + 0.5
+            return float(seq)
+
+        sorted_events = sorted(ordered, key=lambda event: (activity_seq(event), int(event.get("seq") or 0)))
+        segments: list[list[dict[str, Any]]] = [[]]
+        saw_assistant = False
+        for event in sorted_events:
+            event_type = str(event.get("type") or "")
+            if (
+                event_type == "assistant_text"
+                and str(event.get("phase") or "") != "commentary"
+                and bool(str(event.get("text") or "").strip())
+            ):
+                saw_assistant = True
+                continue
+            if event_type not in trace_count_types:
+                continue
+            if saw_assistant and segments[-1] and event_type != "code_diff":
+                segments.append([])
+                saw_assistant = False
+            segments[-1].append(event)
+
+        # Mirror omitTerminalClaudeFinalCommentary so settled Claude counts exclude final-answer echo.
+        omitted_claude_ids: set[str] = set()
+        final_claude = next(
+            (
+                event
+                for event in reversed(sorted_events)
+                if str(event.get("type") or "") == "turn_finished"
+                and str(event.get("backend") or "") == "claude"
+                and bool(str(event.get("result_text") or "").strip())
+            ),
+            None,
+        )
+        if final_claude is not None:
+            final_text = " ".join(str(final_claude.get("result_text") or "").split())
+            if final_text:
+                last_tool_index = -1
+                for idx, event in enumerate(sorted_events):
+                    if str(event.get("type") or "") in {"tool_started", "tool_finished"}:
+                        last_tool_index = idx
+                suffix = ""
+                matched_ids: list[str] = []
+                for idx in range(len(sorted_events) - 1, last_tool_index, -1):
+                    event = sorted_events[idx]
+                    if event.get("id") == final_claude.get("id"):
+                        continue
+                    if str(event.get("type") or "") in claude_bookkeeping_types:
+                        continue
+                    if (
+                        not semantic_timeline_event_is_completed_commentary(event)
+                        or str(event.get("backend") or "") != "claude"
+                    ):
+                        break
+                    text = " ".join(str(event.get("text") or "").split())
+                    if not text:
+                        break
+                    matched_ids.append(semantic_timeline_event_identity(event))
+                    suffix = f"{text} {suffix}" if suffix else text
+                    if suffix == final_text:
+                        omitted_claude_ids = set(matched_ids)
+                        break
+                    if not final_text.endswith(suffix):
+                        break
+
+        for segment in segments:
+            if not segment:
+                continue
+            seq_ordered = sorted(segment, key=lambda event: int(event.get("seq") or 0))
+            from_seq = int(seq_ordered[0].get("seq") or 0)
+            through_seq = int(seq_ordered[-1].get("seq") or 0)
+            tool_count = 0
+            summary_count = 0
+            reasoning_count = 0
+            commentary_count = 0
+            seen_tool_ids: set[str] = set()
+            open_tool_ids: list[str] = []
+            open_tool_set: set[str] = set()
+            pending_legacy: tuple[str, str] | None = None
+            seen_reasoning_items: set[tuple[str, str]] = set()
+
+            for event in seq_ordered:
+                event_type = str(event.get("type") or "")
+                if event_type in {"tool_started", "tool_finished"}:
+                    tool_payload = event.get("tool") if isinstance(event.get("tool"), dict) else {}
+                    tool_id = str(event.get("tool_id") or tool_payload.get("id") or "").strip()
+                    run_id = str(event.get("run_id") or "").strip()
+                    tool_name = str(tool_payload.get("name") or "").strip()
+                    if event_type == "tool_started":
+                        if tool_id:
+                            if tool_id not in seen_tool_ids:
+                                seen_tool_ids.add(tool_id)
+                                tool_count += 1
+                                open_tool_ids.append(tool_id)
+                                open_tool_set.add(tool_id)
+                        else:
+                            tool_count += 1
+                            pending_legacy = (run_id, tool_name)
+                    else:
+                        if tool_id:
+                            if tool_id in open_tool_set:
+                                open_tool_set.remove(tool_id)
+                                open_tool_ids.remove(tool_id)
+                            elif tool_id not in seen_tool_ids:
+                                seen_tool_ids.add(tool_id)
+                                tool_count += 1
+                        else:
+                            if pending_legacy and pending_legacy == (run_id, tool_name) and tool_name:
+                                pending_legacy = None
+                            else:
+                                tool_count += 1
+                                pending_legacy = None
+                elif event_type in {"reasoning_summary", "reasoning_text"}:
+                    if semantic_timeline_event_identity(event) in omitted_claude_ids:
+                        continue
+                    text = str(event.get("text") or "").strip()
+                    if not text:
+                        continue
+                    phase = str(event.get("phase") or "").strip()
+                    if (
+                        session_backend == "cursor"
+                        and event_type == "reasoning_summary"
+                        and phase == "commentary"
+                        and not str(event.get("backend") or "").strip()
+                    ):
+                        phase = ""
+                    if phase == "commentary":
+                        commentary_count += 1
+                        continue
+                    item_id = str(event.get("item_id") or "").strip()
+                    if item_id:
+                        item_key = (str(event.get("run_id") or "").strip(), item_id)
+                        if item_key in seen_reasoning_items:
+                            continue
+                        seen_reasoning_items.add(item_key)
+                    if phase == "reasoning":
+                        reasoning_count += 1
+                    else:
+                        summary_count += 1
+
+            counts: dict[str, Any] = {
+                "from_seq": from_seq,
+                "through_seq": through_seq,
+                "tool_count": tool_count,
+                "summary_count": summary_count,
+                "reasoning_count": reasoning_count,
+                "commentary_count": commentary_count,
+            }
+            if open_tool_ids:
+                counts["open_tool_ids"] = open_tool_ids[-64:]
+            trace_segments.append((seq_ordered, counts))
+
     bundles: list[tuple[
         list[dict[str, Any]],
         list[dict[str, Any]],
@@ -40028,8 +40228,10 @@ def collect_semantic_timeline_events(
                 [*delivery_secondary, *delivery_optional],
             ))
         else:
+            ordered_turn = list(merge_streamed_text(events_by_key.get(key, [])))
+            record_turn_trace_segments(ordered_turn)
             bundles.append(semantic_timeline_ordinary_candidates(
-                list(merge_streamed_text(events_by_key.get(key, []))),
+                ordered_turn,
                 preserve_completed_commentary=(
                     key in native_steer_retired_keys
                     or key in stopped_turn_keys
@@ -40156,6 +40358,27 @@ def collect_semantic_timeline_events(
                 break
         if not made_progress:
             break
+
+    # Attach authoritative per-segment trace counts onto one retained carrier
+    # event whenever semantic sampling omitted trace events from that segment.
+    for seg_events, counts in trace_segments:
+        retained = [
+            (ident, deduplicated[ident])
+            for event in seg_events
+            if (ident := semantic_timeline_event_identity(event)) in deduplicated
+        ]
+        if not retained or len(retained) >= len(seg_events):
+            continue
+        retained.sort(key=lambda pair: int(pair[1].get("seq") or 0))
+        carrier_id, carrier = next(
+            (
+                (ident, event)
+                for ident, event in reversed(retained)
+                if str(event.get("phase") or "") not in {"commentary", "reasoning"}
+            ),
+            retained[-1],
+        )
+        deduplicated[carrier_id] = {**carrier, "trace_counts": counts}
 
     return sorted(
         deduplicated.values(),
@@ -53496,6 +53719,8 @@ def standalone_provider_session(sess: dict[str, Any]) -> dict[str, Any]:
     isolated["backend_locked"] = False
     isolated.pop("cursor_instruction_hash", None)
     isolated.pop("cursor_instruction_version", None)
+    isolated.pop("gemini_instruction_hash", None)
+    isolated.pop("gemini_instruction_version", None)
     isolated["fork_from"] = None
     isolated.pop("fork_resume_session_at", None)
     isolated["memory_seed"] = None
@@ -76851,6 +77076,34 @@ def gemini_additional_directories(session_id: str) -> list[str]:
     return [*gemini_canvas_directories(session_id), *skill_dirs]
 
 
+def gemini_provider_instructions(
+    session_id: str,
+    sess: dict[str, Any],
+    manifest_path: Path,
+    canvas_guidance: str,
+) -> str:
+    """Return stable AgentsDock policy for an Antigravity (Gemini) conversation."""
+    mcp_tool = f"run on MCP server {gemini_agent_client.MCP_SERVER_NAME}"
+    return "\n\n".join(
+        value
+        for value in (
+            GEMINI_PROMPT_PRELUDE.replace(CLAUDE_PROVIDER_MCP_TOOL_NAME, mcp_tool).format(
+                manifest_path=str(manifest_path),
+                terminal_session=terminal_session_name(session_id),
+                chat_id=session_id,
+            ).rstrip(),
+            session_prompt_addendum(sess).strip(),
+            canvas_guidance.strip(),
+        )
+        if value
+    )
+
+
+def gemini_instruction_hash(instructions: str) -> str:
+    payload = f"agentsdock-gemini-policy-v{GEMINI_PROMPT_POLICY_VERSION}\0{instructions}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 async def gemini_reasoning_event(
     session_id: str, run_id: str, kind: str, data: dict[str, Any], metadata: dict[str, Any],
     completed: set[str | tuple[str, str]],
@@ -77118,7 +77371,23 @@ async def run_gemini(
             runtime_context += f"\nUse the run-bound MCP server {name} and its run tool for authorized AgentsDock actions."
         turn.secrets = tuple(base_protected)
         canvas_guidance = await asyncio.to_thread(agentsdock_canvas.prompt_section, STATE_DIR, session_id)
-        context = "\n\n".join(part for part in (session_prompt_addendum(sess), canvas_guidance, memory, runtime_context) if part)
+        instructions = gemini_provider_instructions(session_id, sess, manifest, canvas_guidance)
+        instruction_hash = gemini_instruction_hash(instructions)
+        inject_instructions = (
+            not resume
+            or standalone_provider_context
+            or str(sess.get("gemini_instruction_hash") or "") != instruction_hash
+            or str(sess.get("gemini_instruction_version") or "") != GEMINI_PROMPT_POLICY_VERSION
+        )
+        context = "\n\n".join(
+            part
+            for part in (
+                instructions if inject_instructions else "",
+                memory,
+                runtime_context,
+            )
+            if part
+        )
         # A standalone run's conversation is not the chat's, nor is its goal. The CLI takes /goal also behind the context
         # build_memory_augmented_prompt puts first (agy 1.5.19: such a prompt set and achieved a goal).
         objective = None if standalone_provider_context else gemini_goal_objective(prompt)
@@ -77126,8 +77395,6 @@ async def run_gemini(
         retry_prompt = build_memory_augmented_prompt(
             gemini_history.CONTEXT_LABEL, runtime_context, GEMINI_PROVIDER_RETRY_PROMPT,
         )
-        env = gemini_agent_client.environment(agent_runner_env(session_id), access)
-        add_provider_no_proxy_environment(env, "127.0.0.1")
         permission = sess.get("gemini_permission_mode") or gemini_agent_client.DEFAULT_PERMISSION_MODE
         gemini_dir = rel_app_data = None
         if sess.get("_gemini_isolated_app_data"):
@@ -77600,15 +77867,18 @@ async def run_gemini(
                     await append_event(session_id, "error", {**metadata, "message": failure})
                 if saved and (success or not initial_resume):
                     persisted = await persist_run_provider_session(session_id, run_id, BACKEND_GEMINI, native_id, cwd=cwd)
-                    if persisted and (not initial_resume or success and memory):
+                    if persisted and (not initial_resume or success):
                         async with STORE._lock:
                             current = STORE.sessions.get(session_id)
                             if current and current.get("gemini_session_id") == native_id:
                                 if not initial_resume:
                                     # A new conversation continues no earlier one.
                                     current["gemini_lineage"] = []
-                                if success and memory:
-                                    current["memory_seed_used"] = True
+                                if success:
+                                    current["gemini_instruction_hash"] = instruction_hash
+                                    current["gemini_instruction_version"] = GEMINI_PROMPT_POLICY_VERSION
+                                    if memory:
+                                        current["memory_seed_used"] = True
                         await STORE.save()
                 await collect_manifest(session_id, run_id, manifest, seen_artifacts=seen_artifacts, final=True)
                 if baseline is not None:
@@ -93906,8 +94176,8 @@ class CodexSideChat(side_questions.SideChatCarrier):
         return bool(history) and self.codex is None and not self.durable
 
     async def ask(self, question, *, history, edit=False, on_step=None, file_ids=()):
+        current = self.current()
         if self.codex is None:
-            current = self.current()
 
             async def side_server_request(request_id, method, params):
                 def is_current():
@@ -105359,6 +105629,8 @@ async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str
                                               if gemini_copy_id else [])
                     sess["gemini_session_id"] = gemini_copy_id
                     sess["session_id"] = gemini_copy_id
+                    sess.pop("gemini_instruction_hash", None)
+                    sess.pop("gemini_instruction_version", None)
                     # The CLI keeps a goal with the prompts of its conversation.
                     if gemini_copy_id:
                         # The copy has the goal the rows that stay recorded last, also a recorded end.
