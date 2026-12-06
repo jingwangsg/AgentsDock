@@ -1,10 +1,12 @@
 pub mod gemini_acp;
 pub mod http_compat;
+pub mod port_tunnel;
 pub mod providers;
 pub mod pty;
 pub mod quic_api;
 mod runtime_update;
 pub mod store;
+pub mod terminal_tmux;
 pub mod workspace_api;
 pub mod workspace_git_api;
 
