@@ -1,6 +1,8 @@
 pub mod files_api;
 pub mod gemini_acp;
 pub mod http_compat;
+pub mod jobs_daemon;
+pub mod local_sessions;
 pub mod pins_api;
 pub mod providers;
 pub mod pty;
