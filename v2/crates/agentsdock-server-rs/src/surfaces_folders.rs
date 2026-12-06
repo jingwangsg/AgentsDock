@@ -393,13 +393,7 @@ pub(crate) fn sanitize_segment(raw: &str) -> String {
 }
 
 pub fn default_state_dir(store: &ServerStore) -> PathBuf {
-    if let Ok(env_dir) = std::env::var("AGENTSDOCK_STATE_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    std::env::temp_dir().join("agentsdock-server-state").join(store.server_identity())
+    store.state_dir().to_path_buf()
 }
 
 pub(crate) fn json_error(status: StatusCode, detail: impl Serialize) -> Response {

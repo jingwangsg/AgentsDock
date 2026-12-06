@@ -73,6 +73,7 @@ pub struct RunningServer {
     pub quic_cert_fingerprint: String,
     pub server_identity: String,
     pub store: Arc<store::ServerStore>,
+    pub http_router: axum::Router,
     shutdown_tx: broadcast::Sender<()>,
     shutdown_watch_tx: watch::Sender<bool>,
     task_handles: Mutex<Vec<JoinHandle<()>>>,
@@ -96,6 +97,8 @@ impl RunningServer {
         }
 
         runtime_catalog::configure_native_model_store(&opts.state_dir);
+        #[cfg(not(test))]
+        runtime_catalog::spawn_background_prewarm();
 
         let db_path = opts.state_dir.join("agentsdock_v2.sqlite3");
         let store = Arc::new(store::ServerStore::open(
@@ -155,6 +158,7 @@ impl RunningServer {
         let http_addr = listener.local_addr()?;
         store.set_http_port(http_addr.port());
         let app = http_compat::build_router_with_emergency_hub(store.clone(), emergency_hub.clone());
+        let shared_router = app.clone();
         let mut http_rx = shutdown_tx.subscribe();
         handles.push(tokio::spawn(async move {
             let _ = axum::serve(
@@ -241,6 +245,7 @@ impl RunningServer {
             quic_cert_fingerprint,
             server_identity: store.server_identity().to_string(),
             store,
+            http_router: shared_router,
             shutdown_tx,
             shutdown_watch_tx,
             task_handles: Mutex::new(handles),

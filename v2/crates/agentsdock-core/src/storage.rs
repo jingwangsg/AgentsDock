@@ -132,7 +132,9 @@ impl LocalStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -16000;
+            PRAGMA cache_size = -4000;
+            PRAGMA wal_autocheckpoint = 1000;
+            PRAGMA journal_size_limit = 67108864;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
 
@@ -177,6 +179,10 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_events_session_seq
                 ON events(profile_id, session_id, seq DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_session_seq_type
+                ON events(profile_id, session_id, seq DESC, event_type);
+            CREATE INDEX IF NOT EXISTS idx_events_profile_type
+                ON events(profile_id, event_type, session_id, seq);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
                 profile_id UNINDEXED,
@@ -314,6 +320,13 @@ impl LocalStore {
             }
         }
 
+        if path != ":memory:" {
+            let wal_path = format!("{}-wal", path);
+            if std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 * 1024 {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+        }
+
         let read_conn = if path == ":memory:" {
             None
         } else {
@@ -323,7 +336,7 @@ impl LocalStore {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             rc.execute_batch(
-                "PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA busy_timeout = 5000;",
+                "PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4000; PRAGMA busy_timeout = 5000;",
             )?;
             Some(Mutex::new(rc))
         };
@@ -937,6 +950,82 @@ impl LocalStore {
             })?;
             for r in rows {
                 out.push(serde_json::from_str(&r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads only events whose `event_type` matches one of `event_types` across all sessions in a
+    /// profile using `idx_events_profile_type`, avoiding full-table event scans on large DBs.
+    pub fn load_events_by_types(
+        &self,
+        profile_id: &str,
+        event_types: &[&str],
+    ) -> Result<Vec<Event>> {
+        if event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.reader();
+        let placeholders = (0..event_types.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT json FROM events
+             WHERE profile_id = ?1 AND event_type IN ({})
+             ORDER BY session_id ASC, seq ASC",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(event_types.len() + 1);
+        bound.push(&profile_id);
+        for t in event_types {
+            bound.push(t);
+        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound), |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(ev) = serde_json::from_str::<Event>(&r?) {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads only events whose `event_type` matches `event_types` for a single session using
+    /// `idx_events_profile_type`.
+    pub fn load_session_events_by_types(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        event_types: &[&str],
+    ) -> Result<Vec<Event>> {
+        if event_types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.reader();
+        let placeholders = (0..event_types.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT json FROM events
+             WHERE profile_id = ?1 AND session_id = ?2 AND event_type IN ({})
+             ORDER BY seq ASC",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(event_types.len() + 2);
+        bound.push(&profile_id);
+        bound.push(&session_id);
+        for t in event_types {
+            bound.push(t);
+        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound), |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(ev) = serde_json::from_str::<Event>(&r?) {
+                out.push(ev);
             }
         }
         Ok(out)
@@ -2092,6 +2181,9 @@ impl LocalStore {
         }
 
         self.set_pref(profile_id, &sentinel_key, &Utc::now().to_rfc3339())?;
+        if events_imported > 0 {
+            let _ = self.conn.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok((sessions_imported, events_imported))
     }
 

@@ -167,6 +167,23 @@ pub fn client_safe_event(ev: &Event) -> Event {
     out
 }
 
+/// Fast-path egress sanitizer for JSON payloads already persisted by `LocalStore`.
+/// Avoids parsing & re-serializing `serde_json::Value` on the ~98% of ordinary events
+/// that contain no internal, checkpoint, job, file, or artifact fields.
+pub fn client_safe_persisted_event_json(raw: &str, session_id: &str) -> Option<String> {
+    let needs_slow_path = raw.contains("server_internal")
+        || raw.contains("_event_sequence_checkpoint")
+        || raw.contains("\"file\"")
+        || raw.contains("\"artifact\"")
+        || raw.contains("\"job\"")
+        || raw.contains("restart_resume_binding")
+        || SERVER_INTERNAL_EXTRA_KEYS.iter().any(|k| raw.contains(k));
+    if !needs_slow_path && raw.starts_with('{') && raw.ends_with('}') {
+        return Some(raw.to_string());
+    }
+    client_safe_event_json(raw, session_id)
+}
+
 /// Shared JSON egress sanitizer for persisted event payloads (REST, WS, QUIC, exports).
 /// Returns `None` if the event is server-internal, a sequence checkpoint, invalid JSON,
 /// or references a nested `file`/`artifact` owned by a different session.

@@ -12,7 +12,7 @@ use crate::auth_middleware::{
     constant_time_eq_str, extract_ws_subprotocol_token, select_ws_subprotocol, ApiError,
 };
 use crate::store::ServerStore;
-use crate::surfaces_folders::{check_auth, load_all_events_asc};
+use crate::surfaces_folders::check_auth;
 use crate::ws_close::{
     close_ws_with_handshake, reject_ws_after_upgrade_owned, WS_CLOSE_MISSING_PROTOCOL,
     WS_CLOSE_NORMAL, WS_CLOSE_UNAUTHORIZED,
@@ -119,14 +119,15 @@ pub fn normalize_emergency_alert(val: &Value) -> Option<EmergencyAlertRecord> {
     })
 }
 
-/// Replay durable events for a session and return its active (unacknowledged) alerts in order.
-pub fn reconcile_session_emergency_alerts(store: &ServerStore, session_id: &str) -> Vec<EmergencyAlertRecord> {
-    let Ok(events) = load_all_events_asc(store, session_id) else {
-        return Vec::new();
-    };
+const EMERGENCY_EVENT_TYPES: &[&str] = &[
+    "emergency_alert_raised",
+    "emergency_alert_acknowledged",
+];
+
+fn reduce_emergency_events(events: &[Event]) -> Vec<EmergencyAlertRecord> {
     let mut order: Vec<String> = Vec::new();
     let mut by_id: HashMap<String, EmergencyAlertRecord> = HashMap::new();
-    for ev in &events {
+    for ev in events {
         match ev.event_type.as_str() {
             "emergency_alert_raised" => {
                 if let Some(alert) = ev.extra.get("emergency_alert").and_then(normalize_emergency_alert) {
@@ -147,17 +148,34 @@ pub fn reconcile_session_emergency_alerts(store: &ServerStore, session_id: &str)
     order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
 }
 
-/// Reconcile active emergency alerts across all persisted sessions on startup.
+/// Replay durable emergency events for a session using the indexed event-type query and return
+/// its active (unacknowledged) alerts in chronological order.
+pub fn reconcile_session_emergency_alerts(store: &ServerStore, session_id: &str) -> Vec<EmergencyAlertRecord> {
+    let Ok(events) = store.load_session_events_by_types(session_id, EMERGENCY_EVENT_TYPES) else {
+        return Vec::new();
+    };
+    reduce_emergency_events(&events)
+}
+
+/// Reconcile active emergency alerts across all persisted sessions on startup in a single
+/// indexed SQLite scan over `emergency_alert_*` rows (never loading unrelated session history).
 pub fn reconcile_emergency_alerts_on_startup(
     store: &ServerStore,
 ) -> HashMap<String, Vec<EmergencyAlertRecord>> {
+    let Ok(events) = store.load_events_by_types(EMERGENCY_EVENT_TYPES) else {
+        return HashMap::new();
+    };
+    let mut grouped: HashMap<String, Vec<Event>> = HashMap::new();
+    for ev in events {
+        if !ev.session_id.is_empty() {
+            grouped.entry(ev.session_id.clone()).or_default().push(ev);
+        }
+    }
     let mut active = HashMap::new();
-    if let Ok(sessions) = store.list_sessions() {
-        for sess in sessions {
-            let alerts = reconcile_session_emergency_alerts(store, &sess.id);
-            if !alerts.is_empty() {
-                active.insert(sess.id, alerts);
-            }
+    for (sid, evs) in grouped {
+        let alerts = reduce_emergency_events(&evs);
+        if !alerts.is_empty() {
+            active.insert(sid, alerts);
         }
     }
     active
@@ -342,7 +360,7 @@ async fn acknowledge_emergency_handler(State(hub): State<Arc<EmergencyAlertHub>>
         Ok(None) => return ApiError::detail(StatusCode::NOT_FOUND, "session not found").into_response(),
         Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let events = load_all_events_asc(&hub.store, &session_id).unwrap_or_default();
+    let events = hub.store.load_session_events_by_types(&session_id, EMERGENCY_EVENT_TYPES).unwrap_or_default();
     if events.iter().any(|ev| ev.event_type == "emergency_alert_acknowledged" && ev.extra.get("emergency_alert_id").and_then(Value::as_str) == Some(alert_id.as_str())) {
         hub.apply_acknowledged(&session_id, &alert_id);
         return (StatusCode::OK, Json(json!({ "session": hub.public_emergency_session(&sess), "acknowledged": false }))).into_response();
@@ -378,7 +396,7 @@ async fn raise_emergency_alert_handler(State(hub): State<Arc<EmergencyAlertHub>>
     let request_digest = emergency_request_digest(&message);
     let cap = match hub.registry.reserve_emergency_request(peer, &headers, &session_id, &request_id, &request_digest, EMERGENCY_REQUESTS_PER_RUN) { Ok(c) => c, Err(e) => return e.into_response() };
     let alert_id = deterministic_emergency_alert_id(hub.store.server_identity(), &session_id, &cap.run_id, &request_id);
-    let events = load_all_events_asc(&hub.store, &session_id).unwrap_or_default();
+    let events = hub.store.load_session_events_by_types(&session_id, EMERGENCY_EVENT_TYPES).unwrap_or_default();
     if let Some(existing) = events.iter().rev().find(|ev| {
         ev.event_type == "emergency_alert_raised"
             && ev.run_id.as_deref() == Some(cap.run_id.as_str())

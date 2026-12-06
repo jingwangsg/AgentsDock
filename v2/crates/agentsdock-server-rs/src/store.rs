@@ -3,7 +3,7 @@ use crate::config::{agentsdock_setting, load_or_create_server_identity, RELEASE_
 use crate::pty::PtySession;
 use agentsdock_core::storage::LocalStore;
 use agentsdock_core::timeline::{
-    client_safe_event, client_safe_event_json, compact_event_for_bandwidth,
+    client_safe_event, client_safe_persisted_event_json, compact_event_for_bandwidth,
     is_internal_hidden_event,
 };
 use agentsdock_proto::{
@@ -11,13 +11,17 @@ use agentsdock_proto::{
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
@@ -181,6 +185,8 @@ pub struct ServerStore {
     /// HTTP summary `Bytes` + ETag + per-session JSON bytes so `/api/sessions?summary=true`
     /// and ADK2 QUIC sync serve 325..1,000 sessions with zero per-request cloning or JSON work.
     sessions_cache: RwLock<Option<Arc<SessionsCacheEntry>>>,
+    /// Short-TTL, revision-keyed pre-serialized `/api/health` JSON cache shared across HTTP & QUIC.
+    health_cache: RwLock<Option<HealthCacheEntry>>,
     /// Per-session bounded broadcast channel: slow consumers lag & catch up from SQLite
     /// instead of blocking other viewers or disabling transport backpressure!
     event_hub: Mutex<HashMap<String, broadcast::Sender<Event>>>,
@@ -398,6 +404,7 @@ impl ServerStore {
             active_tunnels_per_session: Mutex::new(HashMap::new()),
             ptys: Mutex::new(HashMap::new()),
             sessions_cache: RwLock::new(None),
+            health_cache: RwLock::new(None),
             event_hub: Mutex::new(HashMap::new()),
             summary_tx,
         })
@@ -549,6 +556,19 @@ impl ServerStore {
         merged.into_iter().collect()
     }
 
+    pub fn load_events_by_types(&self, event_types: &[&str]) -> Result<Vec<Event>> {
+        self.local.load_events_by_types(PROFILE_LOCAL, event_types)
+    }
+
+    pub fn load_session_events_by_types(
+        &self,
+        session_id: &str,
+        event_types: &[&str],
+    ) -> Result<Vec<Event>> {
+        self.local
+            .load_session_events_by_types(PROFILE_LOCAL, session_id, event_types)
+    }
+
     pub fn server_identity(&self) -> &str {
         &self.server_identity
     }
@@ -576,6 +596,7 @@ impl ServerStore {
 
     fn invalidate_cache_and_persist_lsn(&self, lsn: u64) {
         *self.sessions_cache.write() = None;
+        *self.health_cache.write() = None;
         let _ = self
             .local
             .set_pref("server", "global_lsn", &lsn.to_string());
@@ -1077,6 +1098,39 @@ impl ServerStore {
         Ok(val)
     }
 
+    fn health_cache_key(&self) -> HealthCacheKey {
+        HealthCacheKey {
+            lsn: self.global_lsn(),
+            active_count: self.active_runs.lock().len(),
+            tunnels_total: self.active_tunnels_total.load(Ordering::Acquire),
+            surfaces_rev: self.surfaces_revision(),
+            folder_rev: self.folder_order_revision(),
+            group_rev: self.group_chats_revision(),
+            unack_emergencies: self.total_unacknowledged_emergency_count(),
+            quic_port: self.quic_port.load(Ordering::Acquire),
+        }
+    }
+
+    /// Cached pre-serialized `/api/health` JSON bytes shared by HTTP `/api/health` and ADK2 QUIC
+    /// `SyncDeltaBatch`, invalidated immediately on any revision/LSN/active-run/emergency change
+    /// and bounded to a 250ms TTL so queue/jobs counts stay fresh with zero per-request overhead.
+    pub fn health_json_bytes(&self) -> Result<axum::body::Bytes> {
+        let key = self.health_cache_key();
+        if let Some(ref entry) = *self.health_cache.read() {
+            if entry.key == key && entry.cached_at.elapsed() < Duration::from_millis(250) {
+                return Ok(entry.json_bytes.clone());
+            }
+        }
+        let val = self.health_json()?;
+        let bytes = axum::body::Bytes::from(serde_json::to_vec(&val)?);
+        *self.health_cache.write() = Some(HealthCacheEntry {
+            key,
+            cached_at: Instant::now(),
+            json_bytes: bytes.clone(),
+        });
+        Ok(bytes)
+    }
+
     pub fn create_session(
         &self,
         id: Option<String>,
@@ -1164,6 +1218,11 @@ impl ServerStore {
             "W/\"{}\"",
             hex::encode(&Sha256::digest(&summary_vec)[..16])
         );
+        let summary_http_gzip = {
+            let mut enc = GzEncoder::new(Vec::with_capacity(summary_vec.len() / 5), Compression::fast());
+            let _ = enc.write_all(&summary_vec);
+            axum::body::Bytes::from(enc.finish().unwrap_or_default())
+        };
         let summary_http_json = axum::body::Bytes::from(summary_vec);
         let summary_per_item_json: Vec<(u64, Vec<u8>)> = summary
             .iter()
@@ -1174,6 +1233,7 @@ impl ServerStore {
             full,
             summary,
             summary_http_json,
+            summary_http_gzip,
             summary_http_etag,
             summary_per_item_json,
         });
@@ -1192,6 +1252,17 @@ impl ServerStore {
     pub fn list_sessions_summary_http_cached(&self) -> Result<(axum::body::Bytes, String)> {
         let e = self.ensure_sessions_cache()?;
         Ok((e.summary_http_json.clone(), e.summary_http_etag.clone()))
+    }
+
+    pub fn list_sessions_summary_http_cached_with_gzip(
+        &self,
+    ) -> Result<(axum::body::Bytes, axum::body::Bytes, String)> {
+        let e = self.ensure_sessions_cache()?;
+        Ok((
+            e.summary_http_json.clone(),
+            e.summary_http_gzip.clone(),
+            e.summary_http_etag.clone(),
+        ))
     }
 
     pub fn list_sessions_summary_json_since_lsn(&self, after_lsn: u64) -> Result<Vec<Vec<u8>>> {
@@ -1235,7 +1306,7 @@ impl ServerStore {
             .load_events_page_raw_json(PROFILE_LOCAL, session_id, before, clamped)?;
         let mut out = Vec::with_capacity(raw_rows.len());
         for raw in raw_rows {
-            let Some(mut safe) = client_safe_event_json(&raw, session_id) else {
+            let Some(mut safe) = client_safe_persisted_event_json(&raw, session_id) else {
                 continue;
             };
             if !skeleton_client && safe.contains("\"output_blob\"") {
@@ -2312,11 +2383,30 @@ impl ServerStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HealthCacheKey {
+    lsn: u64,
+    active_count: usize,
+    tunnels_total: usize,
+    surfaces_rev: u64,
+    folder_rev: u64,
+    group_rev: u64,
+    unack_emergencies: usize,
+    quic_port: u16,
+}
+
+struct HealthCacheEntry {
+    key: HealthCacheKey,
+    cached_at: Instant,
+    json_bytes: axum::body::Bytes,
+}
+
 struct SessionsCacheEntry {
     lsn: u64,
     full: Vec<Session>,
     summary: Vec<Session>,
     summary_http_json: axum::body::Bytes,
+    summary_http_gzip: axum::body::Bytes,
     summary_http_etag: String,
     summary_per_item_json: Vec<(u64, Vec<u8>)>,
 }

@@ -284,7 +284,16 @@ async fn runtime_catalog_route(
         }))
         .into_response();
     }
-    Json(crate::runtime_catalog::get_runtime_catalog(q.refresh, q.handoff).await).into_response()
+    let bytes = crate::runtime_catalog::get_runtime_catalog_bytes(q.refresh, q.handoff).await;
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -355,11 +364,17 @@ async fn health(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Re
         return resp;
     }
     // Omit ETag on /api/health so live active_runs / memory / revision probes are never 304-cached.
-    match store.health_json() {
-        Ok(h) => (
+    match store.health_json_bytes() {
+        Ok(bytes) => (
             StatusCode::OK,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(h),
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            bytes,
         )
             .into_response(),
         Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -388,8 +403,8 @@ async fn list_sessions(
         return resp;
     }
     if q.summary {
-        match store.list_sessions_summary_http_cached() {
-            Ok((body, etag)) => {
+        match store.list_sessions_summary_http_cached_with_gzip() {
+            Ok((body, gzip_body, etag)) => {
                 if let Some(inm) = headers
                     .get(header::IF_NONE_MATCH)
                     .and_then(|v| v.to_str().ok())
@@ -408,6 +423,31 @@ async fn list_sessions(
                         )
                             .into_response();
                     }
+                }
+                let accepts_gzip = !gzip_body.is_empty()
+                    && headers
+                        .get(header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ae| ae.to_ascii_lowercase().contains("gzip"));
+                if accepts_gzip {
+                    return (
+                        StatusCode::OK,
+                        [
+                            (
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            ),
+                            (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                            (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
+                            (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+                            (
+                                header::CACHE_CONTROL,
+                                HeaderValue::from_static("private, no-cache"),
+                            ),
+                        ],
+                        gzip_body,
+                    )
+                        .into_response();
                 }
                 return (
                     StatusCode::OK,

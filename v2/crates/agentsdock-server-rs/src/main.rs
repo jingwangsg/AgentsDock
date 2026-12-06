@@ -137,14 +137,17 @@ async fn main() -> Result<()> {
             Ok(addr) => match tokio::net::TcpListener::bind(addr).await {
                 Ok(listener) => {
                     let local = listener.local_addr()?;
-                    let app = agentsdock_server_rs::http_compat::build_router(running.store.clone());
+                    let app = running.http_router.clone();
                     let mut rx = extra_shutdown_tx.subscribe();
                     extra_handles.push(tokio::spawn(async move {
-                        let _ = axum::serve(listener, app)
-                            .with_graceful_shutdown(async move {
-                                let _ = rx.recv().await;
-                            })
-                            .await;
+                        let _ = axum::serve(
+                            listener,
+                            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        )
+                        .with_graceful_shutdown(async move {
+                            let _ = rx.recv().await;
+                        })
+                        .await;
                     }));
                     bound_extras.push(local.to_string());
                 }

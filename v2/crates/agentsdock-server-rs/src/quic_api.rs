@@ -190,12 +190,14 @@ async fn handle_quic_stream(
                 .deleted_sessions_since_lsn(req.client_global_lsn)
                 .into_iter()
                 .collect();
-            for persisted in read_persisted_deleted_sessions(db_path.as_deref(), req.client_global_lsn) {
-                deleted_set.insert(persisted);
+            if db_path.as_deref() != store.db_path() {
+                for persisted in read_persisted_deleted_sessions(db_path.as_deref(), req.client_global_lsn) {
+                    deleted_set.insert(persisted);
+                }
             }
             let session_deletes: Vec<String> = deleted_set.into_iter().collect();
 
-            let health_json = Some(serde_json::to_vec(&store.health()?)?);
+            let health_json = Some(store.health_json_bytes()?.to_vec());
             let reply = WireEnvelope {
                 body: Some(wire_envelope::Body::SyncDelta(SyncDeltaBatch {
                     server_global_lsn: snapshot_lsn,

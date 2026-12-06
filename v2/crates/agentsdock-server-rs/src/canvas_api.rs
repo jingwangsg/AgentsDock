@@ -221,21 +221,56 @@ pub fn restore_session_canvases(state_dir: &Path, session_id: &str, kept_run_ids
 
 fn mtime_ns(path: &Path) -> std::io::Result<u128> { Ok(fs::metadata(path)?.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()) }
 fn format_mtime(st: SystemTime) -> String { DateTime::<Utc>::from(st).format("%Y-%m-%dT%H:%M:%SZ").to_string() }
-fn node_available() -> bool { Command::new("node").arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) }
+
+const CAPABILITY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn node_available() -> bool {
+    static NODE_CACHE: std::sync::OnceLock<parking_lot::RwLock<Option<(std::time::Instant, bool)>>> = std::sync::OnceLock::new();
+    let lock = NODE_CACHE.get_or_init(|| parking_lot::RwLock::new(None));
+    if let Some((at, ok)) = *lock.read() {
+        if at.elapsed() < CAPABILITY_CACHE_TTL {
+            return ok;
+        }
+    }
+    let ok = Command::new("node").arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    *lock.write() = Some((std::time::Instant::now(), ok));
+    ok
+}
 
 pub fn runtime_version(runtime_dir: Option<&Path>) -> Option<String> {
     let rd = runtime_dir?;
-    let mut h = Sha256::new();
-    for &name in RUNTIME_FILES { h.update(name.as_bytes()); h.update(&fs::read(rd.join(name)).ok()?); }
-    Some(hex::encode(h.finalize()))
+    static VER_CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<PathBuf, (std::time::Instant, Option<String>)>>> = std::sync::OnceLock::new();
+    let lock = VER_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+    if let Some((at, ver)) = lock.read().get(rd) {
+        if at.elapsed() < CAPABILITY_CACHE_TTL {
+            return ver.clone();
+        }
+    }
+    let computed = (|| -> Option<String> {
+        let mut h = Sha256::new();
+        for &name in RUNTIME_FILES { h.update(name.as_bytes()); h.update(&fs::read(rd.join(name)).ok()?); }
+        Some(hex::encode(h.finalize()))
+    })();
+    lock.write().insert(rd.to_path_buf(), (std::time::Instant::now(), computed.clone()));
+    computed
 }
 
 pub fn capability(runtime_dir: Option<&Path>) -> CanvasCapability {
+    static CAP_CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<Option<PathBuf>, (std::time::Instant, CanvasCapability)>>> = std::sync::OnceLock::new();
+    let key = runtime_dir.map(Path::to_path_buf);
+    let lock = CAP_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+    if let Some((at, cap)) = lock.read().get(&key) {
+        if at.elapsed() < CAPABILITY_CACHE_TTL {
+            return cap.clone();
+        }
+    }
     let ver = runtime_version(runtime_dir);
     let reason = if runtime_dir.is_none_or(|rd| !rd.join("compile.cjs").is_file()) || ver.is_none() { Some("The Canvas runtime is missing from this AgentsServer install.") }
         else if !node_available() { Some("Canvas needs `node` on the AgentsServer PATH to compile reports.") } else { None };
-    CanvasCapability { available: reason.is_none(), version: 1, runtime_version: ver, comments: true, source_edit: true,
-        message: reason.unwrap_or("Agents can author .canvas.tsx reports; clients render them beside the chat.").to_string() }
+    let cap = CanvasCapability { available: reason.is_none(), version: 1, runtime_version: ver, comments: true, source_edit: true,
+        message: reason.unwrap_or("Agents can author .canvas.tsx reports; clients render them beside the chat.").to_string() };
+    lock.write().insert(key, (std::time::Instant::now(), cap.clone()));
+    cap
 }
 
 fn compile_source(runtime_dir: Option<&Path>, source: &str) -> (String, Option<String>, bool) {

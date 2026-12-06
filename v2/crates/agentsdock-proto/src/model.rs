@@ -171,6 +171,14 @@ fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Session {
     pub id: String,
@@ -186,29 +194,29 @@ pub struct Session {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub backend_locked: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_from: Option<serde_json::Value>,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub memory_forked: bool,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub memory_seed_used: bool,
     #[serde(default, deserialize_with = "de_lossy_bool")]
     pub pinned: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<String>,
     #[serde(default, deserialize_with = "de_lossy_bool")]
     pub archived: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub handover_and_archive: bool,
     #[serde(default, deserialize_with = "de_lossy_i64")]
     pub sort_order: i64,
@@ -238,19 +246,19 @@ pub struct Session {
     pub manual_unread: bool,
     #[serde(default, deserialize_with = "de_lossy_bool")]
     pub running: bool,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub needs_user_action: bool,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub codex_needs_user_action: bool,
-    #[serde(default, deserialize_with = "de_lossy_usize")]
+    #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]
     pub codex_pending_interaction_count: usize,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub claude_needs_user_action: bool,
-    #[serde(default, deserialize_with = "de_lossy_usize")]
+    #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]
     pub claude_pending_interaction_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_alert: Option<EmergencyAlert>,
-    #[serde(default, deserialize_with = "de_lossy_usize")]
+    #[serde(default, deserialize_with = "de_lossy_usize", skip_serializing_if = "is_zero_usize")]
     pub unacknowledged_emergency_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalState>,
@@ -258,7 +266,7 @@ pub struct Session {
     pub codex_goal: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_goal_time_budget_seconds: Option<u64>,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub codex_goal_time_budget_exhausted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_goal: Option<serde_json::Value>,
@@ -270,7 +278,7 @@ pub struct Session {
     pub subagent_limit_control: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_transport: Option<String>,
-    #[serde(default, deserialize_with = "de_lossy_bool")]
+    #[serde(default, deserialize_with = "de_lossy_bool", skip_serializing_if = "is_false")]
     pub claude_stop_fence_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_provider: Option<String>,
@@ -282,7 +290,7 @@ pub struct Session {
     pub context_used_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_session_id: Option<String>,
     #[serde(default)]
     pub global_lsn: u64,

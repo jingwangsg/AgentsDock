@@ -1,7 +1,7 @@
 //! Dynamic `/api/runtime/catalog` discovery probing installed provider CLIs off-thread
 //! with bounded timeouts, durable `NativeModelStore` JSON cache, and live status tracking (`A-08`).
 
-use axum::{extract::Query, http::StatusCode, response::{IntoResponse, Response}, Json};
+use axum::{extract::Query, http::{header, HeaderValue, StatusCode}, response::{IntoResponse, Response}};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -135,7 +136,9 @@ pub struct RuntimeErrorState {
 }
 
 static NATIVE_STORE: LazyLock<NativeModelStore> = LazyLock::new(NativeModelStore::new);
-static CATALOG_CACHE: LazyLock<RwLock<Option<(Instant, Value)>>> = LazyLock::new(|| RwLock::new(None));
+static CATALOG_CACHE: LazyLock<RwLock<Option<(Instant, Value, axum::body::Bytes)>>> = LazyLock::new(|| RwLock::new(None));
+static CATALOG_REFRESH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+static CATALOG_BG_REFRESHING: AtomicBool = AtomicBool::new(false);
 static RUNTIME_STATUS: LazyLock<RwLock<HashMap<String, RuntimeErrorState>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
 pub fn configure_native_model_store(state_dir: &Path) { NATIVE_STORE.configure(state_dir); }
@@ -462,18 +465,26 @@ fn build_diagnostic(backend: &str, installed: bool, authenticated: bool, version
     })
 }
 
-fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[String]) -> Value {
-    let bin = resolve_catalog_binary(backend);
-    let version = bin.as_deref().and_then(|p| {
+fn probe_version(bin: Option<&str>) -> Option<String> {
+    bin.and_then(|p| {
         run_bounded_probe(p, &["--version"], PROBE_TIMEOUT)
             .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(120).collect()))
-    });
+    })
+}
+
+fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[String]) -> Value {
+    let bin = resolve_catalog_binary(backend);
     let installed = bin.is_some();
+    let bin_ref = bin.as_deref();
     // Public catalog intentionally omits `executable` path.
     match backend {
         "claude" => {
-            let (mut models, efforts) = bin.as_deref()
-                .and_then(|p| run_bounded_probe(p, &["--help"], PROBE_TIMEOUT))
+            let (version, help_raw) = std::thread::scope(|s| {
+                let h_ver = s.spawn(|| probe_version(bin_ref));
+                let h_help = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["--help"], PROBE_TIMEOUT)));
+                (h_ver.join().ok().flatten(), h_help.join().ok().flatten())
+            });
+            let (mut models, efforts) = help_raw
                 .map(|h| parse_claude_help_models_and_efforts(&h))
                 .unwrap_or_else(|| parse_claude_help_models_and_efforts(""));
             if let Some(native) = NATIVE_STORE.cached("claude").filter(|n| !n.is_empty()) { models = native; }
@@ -493,8 +504,12 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
                 .unwrap_or_else(|_| home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".codex"));
             let (cfg_model, cfg_effort) = fs::read_to_string(codex_home.join("config.toml"))
                 .map(|t| parse_codex_config_toml_defaults(&t)).unwrap_or((None, None));
-            let (mut models, model_efforts) = bin.as_deref()
-                .and_then(|p| run_bounded_probe(p, &["debug", "models"], PROBE_TIMEOUT))
+            let (version, debug_raw) = std::thread::scope(|s| {
+                let h_ver = s.spawn(|| probe_version(bin_ref));
+                let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["debug", "models"], PROBE_TIMEOUT)));
+                (h_ver.join().ok().flatten(), h_mod.join().ok().flatten())
+            });
+            let (mut models, model_efforts) = debug_raw
                 .map(|raw| parse_codex_debug_models(&raw)).unwrap_or_default();
             if models.is_empty() { if let Some(native) = NATIVE_STORE.cached("codex") { models = native; } }
             let diag = build_diagnostic("codex", installed, installed, version, checked_at);
@@ -507,12 +522,22 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
             })
         }
         "cursor" => {
-            let about = bin.as_deref().and_then(|p| run_bounded_probe(p, &["about"], PROBE_TIMEOUT));
-            let status_ok = bin.as_deref().and_then(|p| run_bounded_probe(p, &["status"], PROBE_TIMEOUT))
+            let (version, about, status_raw, list_raw) = std::thread::scope(|s| {
+                let h_ver = s.spawn(|| probe_version(bin_ref));
+                let h_about = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["about"], PROBE_TIMEOUT)));
+                let h_stat = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["status"], PROBE_TIMEOUT)));
+                let h_list = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["--list-models"], PROBE_TIMEOUT)));
+                (
+                    h_ver.join().ok().flatten(),
+                    h_about.join().ok().flatten(),
+                    h_stat.join().ok().flatten(),
+                    h_list.join().ok().flatten(),
+                )
+            });
+            let status_ok = status_raw
                 .map_or(installed, |s| !s.to_ascii_lowercase().contains("not logged in"));
             let is_free = about.as_deref().is_some_and(parse_cursor_is_free_tier);
-            let (models, default_model) = bin.as_deref()
-                .and_then(|p| run_bounded_probe(p, &["--list-models"], PROBE_TIMEOUT))
+            let (models, default_model) = list_raw
                 .map(|o| parse_cursor_models_list(&o, is_free)).unwrap_or_default();
             let diag = build_diagnostic("cursor", installed, installed && status_ok, version, checked_at);
             json!({
@@ -525,8 +550,12 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
         }
         "gemini" => {
             let hub_auth = crate::gemini_acp::is_hub_credential_configured();
-            let agy_raw = bin.as_deref().and_then(|p| run_bounded_probe(p, &["models"], PROBE_TIMEOUT))
-                .map(|o| parse_agy_models(&o)).unwrap_or_default();
+            let (version, agy_out) = std::thread::scope(|s| {
+                let h_ver = s.spawn(|| probe_version(bin_ref));
+                let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["models"], PROBE_TIMEOUT)));
+                (h_ver.join().ok().flatten(), h_mod.join().ok().flatten())
+            });
+            let agy_raw = agy_out.map(|o| parse_agy_models(&o)).unwrap_or_default();
             let families = intersect_agy_with_hub_models(agy_raw, hub_models);
             let (mut models, mut model_efforts) = (Vec::new(), Map::new());
             for (family, (display, mut levels)) in families {
@@ -545,10 +574,19 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
             })
         }
         _ => {
-            let help_ok = bin.as_deref().and_then(|p| run_bounded_probe(p, &["run", "--help"], PROBE_TIMEOUT)).is_some();
+            let (version, help_raw, models_raw) = std::thread::scope(|s| {
+                let h_ver = s.spawn(|| probe_version(bin_ref));
+                let h_help = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["run", "--help"], PROBE_TIMEOUT)));
+                let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["models"], PROBE_TIMEOUT)));
+                (
+                    h_ver.join().ok().flatten(),
+                    h_help.join().ok().flatten(),
+                    h_mod.join().ok().flatten(),
+                )
+            });
+            let help_ok = help_raw.is_some();
             let models = if help_ok {
-                bin.as_deref().and_then(|p| run_bounded_probe(p, &["models"], PROBE_TIMEOUT))
-                    .map(|o| parse_opencode_models_list(&o)).unwrap_or_default()
+                models_raw.map(|o| parse_opencode_models_list(&o)).unwrap_or_default()
             } else { Vec::new() };
             let diag = build_diagnostic("opencode", installed, installed && help_ok, version, checked_at);
             json!({
@@ -562,25 +600,115 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
     }
 }
 
-pub async fn get_runtime_catalog(refresh: bool, _handoff: bool) -> Value {
+async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
+    let checked_at = Utc::now().to_rfc3339();
+    let checked_non_gemini = checked_at.clone();
+    // Run blocking CLI probes on a detached OS thread (not Tokio's spawn_blocking pool) so
+    // graceful SIGTERM shutdown never stalls waiting on external CLI subprocess timeouts.
+    let (tx_non, rx_non) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let res = std::thread::scope(|s| {
+            let names = ["claude", "codex", "cursor", "opencode"];
+            let handles: Vec<_> = names
+                .iter()
+                .map(|&name| {
+                    let ts = checked_non_gemini.as_str();
+                    s.spawn(move || (name, discover_backend_blocking(name, ts, &[])))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect::<Vec<_>>()
+        });
+        let _ = tx_non.send(res);
+    });
+    let (hub_models, non_gemini_res) = tokio::join!(fetch_nvidia_hub_model_ids(), rx_non);
+    let checked_gemini = checked_at.clone();
+    let (tx_gem, rx_gem) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx_gem.send(discover_backend_blocking("gemini", &checked_gemini, &hub_models));
+    });
+    let gemini_val = rx_gem
+        .await
+        .unwrap_or_else(|_| json!({ "available": false, "models": [], "efforts": [] }));
+
+    let mut backends = Map::new();
+    if let Ok(results) = non_gemini_res {
+        for (name, val) in results {
+            backends.insert(name.into(), val);
+        }
+    }
+    backends.insert("gemini".into(), gemini_val);
+    let payload = json!({ "generated_at": checked_at, "backends": backends });
+    let bytes = axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()));
+    *CATALOG_CACHE.write() = Some((Instant::now(), payload.clone(), bytes.clone()));
+    (payload, bytes)
+}
+
+/// Non-blocking startup prewarm so the first `/api/runtime/catalog` request hits a warm cache.
+pub fn spawn_background_prewarm() {
+    if std::env::var("AGENTSDOCK_MOCK_PROVIDER").ok().as_deref() == Some("1") {
+        return;
+    }
+    if CATALOG_CACHE.read().is_some() {
+        return;
+    }
+    if CATALOG_BG_REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = CATALOG_REFRESH_LOCK.lock().await;
+        if CATALOG_CACHE.read().is_none() {
+            let _ = compute_and_store_catalog().await;
+        }
+        CATALOG_BG_REFRESHING.store(false, Ordering::Release);
+    });
+}
+
+pub async fn get_runtime_catalog_bytes(refresh: bool, _handoff: bool) -> axum::body::Bytes {
     if !refresh {
-        if let Some((at, ref payload)) = *CATALOG_CACHE.read() {
+        if let Some((at, _, ref bytes)) = *CATALOG_CACHE.read() {
+            if at.elapsed() < CATALOG_CACHE_TTL {
+                return bytes.clone();
+            }
+            // Stale-while-revalidate: serve immediately and refresh once in background.
+            let stale = bytes.clone();
+            if !CATALOG_BG_REFRESHING.swap(true, Ordering::AcqRel) {
+                tokio::spawn(async move {
+                    let _guard = CATALOG_REFRESH_LOCK.lock().await;
+                    let _ = compute_and_store_catalog().await;
+                    CATALOG_BG_REFRESHING.store(false, Ordering::Release);
+                });
+            }
+            return stale;
+        }
+    }
+    let _guard = CATALOG_REFRESH_LOCK.lock().await;
+    if !refresh {
+        if let Some((at, _, ref bytes)) = *CATALOG_CACHE.read() {
+            if at.elapsed() < CATALOG_CACHE_TTL {
+                return bytes.clone();
+            }
+        }
+    }
+    compute_and_store_catalog().await.1
+}
+
+pub async fn get_runtime_catalog(refresh: bool, handoff: bool) -> Value {
+    if !refresh {
+        if let Some((at, ref payload, _)) = *CATALOG_CACHE.read() {
             if at.elapsed() < CATALOG_CACHE_TTL { return payload.clone(); }
         }
     }
-    let hub_models = fetch_nvidia_hub_model_ids().await;
-    let payload = tokio::task::spawn_blocking(move || {
-        let checked_at = Utc::now().to_rfc3339();
-        let mut backends = Map::new();
-        for name in ["claude", "codex", "cursor", "gemini", "opencode"] {
-            backends.insert(name.into(), discover_backend_blocking(name, &checked_at, &hub_models));
+    let _guard = CATALOG_REFRESH_LOCK.lock().await;
+    if !refresh {
+        if let Some((at, ref payload, _)) = *CATALOG_CACHE.read() {
+            if at.elapsed() < CATALOG_CACHE_TTL { return payload.clone(); }
         }
-        json!({ "generated_at": checked_at, "backends": backends })
-    })
-    .await
-    .unwrap_or_else(|_| json!({ "generated_at": Utc::now().to_rfc3339(), "backends": {} }));
-    *CATALOG_CACHE.write() = Some((Instant::now(), payload.clone()));
-    payload
+    }
+    let _ = handoff;
+    compute_and_store_catalog().await.0
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -592,7 +720,13 @@ pub struct RuntimeCatalogQuery {
 }
 
 pub async fn runtime_catalog_handler(Query(q): Query<RuntimeCatalogQuery>) -> Response {
-    (StatusCode::OK, Json(get_runtime_catalog(q.refresh, q.handoff).await)).into_response()
+    let bytes = get_runtime_catalog_bytes(q.refresh, q.handoff).await;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        bytes,
+    )
+        .into_response()
 }
 
 #[cfg(test)]
