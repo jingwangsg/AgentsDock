@@ -17,6 +17,8 @@ pub mod providers;
 pub mod pty;
 pub mod queue_ops;
 pub mod quic_api;
+pub mod remote_proxy;
+pub mod remote_servers_api;
 pub mod runtime_catalog;
 mod runtime_update;
 pub mod search_export;
