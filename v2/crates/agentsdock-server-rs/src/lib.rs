@@ -1,5 +1,7 @@
+pub mod claude_runner;
 pub mod gemini_acp;
 pub mod http_compat;
+pub mod process_guard;
 pub mod providers;
 pub mod pty;
 pub mod quic_api;
