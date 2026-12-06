@@ -1,8 +1,9 @@
 import AgentsDockCoreSwift
+import AppKit
 import SwiftUI
 
 /// Pixel-matched right Inspector Dock (`350px`, `--surface`, `1px` left `--border`):
-/// Workspace Git Review, Scheduled Jobs, Side Chats, Team Network & Secure Peers, Live QUIC/Zstd Perf.
+/// Workspace Git Review & Files, Scheduled Jobs, Side Chats, Team Network & Secure Peers, Live QUIC/Zstd Perf.
 public struct InspectorPanelView: View {
     @Bindable var vm: AppViewModel
     @State private var jobTitle = ""
@@ -12,8 +13,7 @@ public struct InspectorPanelView: View {
     @State private var mailRecipient = "@@bulletin"
     @State private var mailSubject = ""
     @State private var mailBody = ""
-    @State private var gitRepoPath = FileManager.default.currentDirectoryPath
-    @State private var gitStatusOutput = ""
+    @State private var gitRepoPath = ""
 
     public var body: some View {
         let p = vm.palette
@@ -68,6 +68,13 @@ public struct InspectorPanelView: View {
         .frame(width: ZedMetrics.inspectorWidth)
         .background(p.surface)
         .overlay(alignment: .leading) { Rectangle().fill(p.border).frame(width: 1) }
+        .onAppear { syncDefaultGitPath() }
+        .onChange(of: vm.snapshot.active_session_id) { _, _ in syncDefaultGitPath() }
+        .onChange(of: vm.snapshot.active_profile_id) { _, _ in syncDefaultGitPath() }
+    }
+
+    private func syncDefaultGitPath() {
+        gitRepoPath = vm.activeSession?.cwd ?? vm.snapshot.health?.default_cwd ?? ""
     }
 
     private func gitSection(_ p: ZedPalette) -> some View {
@@ -75,33 +82,68 @@ public struct InspectorPanelView: View {
             Text("WORKSPACE GIT (STALENESS-FENCED)")
                 .font(ZedFonts.ui(10.5, weight: .semibold))
                 .foregroundColor(p.faint)
-            TextField("Repository path", text: $gitRepoPath)
+            TextField("Server session CWD or repo path", text: $gitRepoPath)
                 .textFieldStyle(.plain)
                 .font(ZedFonts.mono(11.5))
                 .padding(7)
                 .background(p.bg, in: RoundedRectangle(cornerRadius: 4))
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(p.border, lineWidth: 1))
-            Button("Refresh Git Snapshot") {
-                if let res = try? vm.core.dispatchRaw(["type": "git_snapshot", "repo_path": gitRepoPath]),
-                   let data = res["data"],
-                   let raw = try? JSONSerialization.data(withJSONObject: data, options: .prettyPrinted),
-                   let str = String(data: raw, encoding: .utf8) {
-                    gitStatusOutput = str
+            HStack(spacing: 8) {
+                Button(vm.gitLoading ? "Loading..." : "Refresh Git Snapshot") {
+                    vm.refreshGitSnapshot(repoPath: gitRepoPath)
+                }
+                .disabled(vm.gitLoading)
+                .buttonStyle(.plain)
+                .font(ZedFonts.ui(12, weight: .medium))
+                .foregroundColor(p.textOnAccent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(p.accent, in: RoundedRectangle(cornerRadius: 4))
+
+                if let sid = vm.activeSession?.id {
+                    Text(sid)
+                        .font(ZedFonts.mono(10))
+                        .foregroundColor(p.faint)
+                        .lineLimit(1)
                 }
             }
-            .buttonStyle(.plain)
-            .font(ZedFonts.ui(12, weight: .medium))
-            .foregroundColor(p.textOnAccent)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(p.accent, in: RoundedRectangle(cornerRadius: 4))
-            if !gitStatusOutput.isEmpty {
-                Text(gitStatusOutput)
+            if let err = vm.gitError {
+                Text(err)
+                    .font(ZedFonts.ui(11.5))
+                    .foregroundColor(p.danger)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(p.dangerSurface, in: RoundedRectangle(cornerRadius: 4))
+            }
+            if !vm.gitStatusOutput.isEmpty {
+                Text(vm.gitStatusOutput)
                     .font(ZedFonts.mono(11))
                     .foregroundColor(p.muted)
                     .textSelection(.enabled)
                     .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(p.bg, in: RoundedRectangle(cornerRadius: 4))
+            }
+
+            if !vm.snapshot.files.isEmpty {
+                Divider()
+                Text("SESSION FILES (\(vm.snapshot.files.count))")
+                    .font(ZedFonts.ui(10.5, weight: .semibold))
+                    .foregroundColor(p.faint)
+                ForEach(vm.snapshot.files) { f in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(f.filename.isEmpty ? (f.path ?? f.id) : f.filename)
+                            .font(ZedFonts.mono(11.5))
+                            .foregroundColor(p.text)
+                            .lineLimit(1)
+                        Text("\(f.content_type) · \(f.size) B")
+                            .font(ZedFonts.mono(10))
+                            .foregroundColor(p.faint)
+                    }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(p.bg, in: RoundedRectangle(cornerRadius: 4))
+                }
             }
         }
     }
@@ -139,7 +181,7 @@ public struct InspectorPanelView: View {
                 .padding(6).background(p.bg, in: RoundedRectangle(cornerRadius: 4))
             Button("Create Scheduled Job") {
                 guard let sid = vm.snapshot.active_session_id, !jobTitle.isEmpty else { return }
-                vm.dispatch([
+                let outcome = vm.dispatch([
                     "type": "create_job",
                     "session_id": sid,
                     "title": jobTitle,
@@ -147,8 +189,10 @@ public struct InspectorPanelView: View {
                     "cron_expression": jobCron,
                     "context_mode": "chat",
                 ])
-                jobTitle = ""
-                jobPrompt = ""
+                if outcome.ok {
+                    jobTitle = ""
+                    jobPrompt = ""
+                }
             }
             .buttonStyle(.plain)
             .font(ZedFonts.ui(12, weight: .medium))
@@ -177,12 +221,14 @@ public struct InspectorPanelView: View {
                 .padding(6).background(p.bg, in: RoundedRectangle(cornerRadius: 4))
             Button("Ask Side Chat") {
                 guard let sid = vm.snapshot.active_session_id, !sideQuestion.isEmpty else { return }
-                vm.dispatch([
+                let outcome = vm.dispatch([
                     "type": "create_side_chat",
                     "parent_session_id": sid,
                     "question": sideQuestion,
                 ])
-                sideQuestion = ""
+                if outcome.ok {
+                    sideQuestion = ""
+                }
             }
             .buttonStyle(.plain)
             .font(ZedFonts.ui(12, weight: .medium)).foregroundColor(p.textOnAccent)
@@ -197,12 +243,44 @@ public struct InspectorPanelView: View {
                 .font(ZedFonts.ui(10.5, weight: .semibold)).foregroundColor(p.faint)
             Button("Generate Signed Peer Invite") {
                 let ep = vm.activeProfile?.quic_addr ?? "127.0.0.1:7852"
-                vm.dispatch(["type": "secure_peer_generate_invite", "endpoint": "quic://\(ep)"])
+                let outcome = vm.dispatch(["type": "secure_peer_generate_invite", "endpoint": "quic://\(ep)"])
+                if outcome.ok, let payload = outcome.data,
+                   JSONSerialization.isValidJSONObject(payload),
+                   let data = try? JSONSerialization.data(withJSONObject: payload, options: .prettyPrinted),
+                   let str = String(data: data, encoding: .utf8) {
+                    vm.lastGeneratedInvite = str
+                }
             }
             .buttonStyle(.plain)
             .font(ZedFonts.ui(12, weight: .medium)).foregroundColor(p.textOnAccent)
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(p.accent, in: RoundedRectangle(cornerRadius: 4))
+
+            if let invite = vm.lastGeneratedInvite {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Signed Invite Payload")
+                            .font(ZedFonts.ui(11, weight: .semibold))
+                            .foregroundColor(p.green)
+                        Spacer()
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(invite, forType: .string)
+                        }
+                        .buttonStyle(.plain)
+                        .font(ZedFonts.ui(11))
+                        .foregroundColor(p.accent)
+                    }
+                    Text(invite)
+                        .font(ZedFonts.mono(10))
+                        .foregroundColor(p.muted)
+                        .textSelection(.enabled)
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(p.bg, in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(p.greenBorder, lineWidth: 1))
+            }
 
             ForEach(vm.snapshot.secure_peers) { peer in
                 VStack(alignment: .leading, spacing: 2) {
@@ -222,15 +300,17 @@ public struct InspectorPanelView: View {
                 .padding(6).background(p.bg, in: RoundedRectangle(cornerRadius: 4))
             Button("Send Team Mail") {
                 guard !mailSubject.isEmpty else { return }
-                vm.dispatch([
+                let outcome = vm.dispatch([
                     "type": "send_team_mail",
                     "team_id": "default",
                     "recipient": mailRecipient,
                     "subject": mailSubject,
                     "body": mailBody,
                 ])
-                mailSubject = ""
-                mailBody = ""
+                if outcome.ok {
+                    mailSubject = ""
+                    mailBody = ""
+                }
             }
             .buttonStyle(.plain)
             .font(ZedFonts.ui(12, weight: .medium)).foregroundColor(p.textOnAccent)

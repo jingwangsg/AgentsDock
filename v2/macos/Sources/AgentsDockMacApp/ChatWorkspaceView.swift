@@ -2,57 +2,148 @@ import AgentsDockCoreSwift
 import SwiftUI
 import WebKit
 
+public enum CanvasRenderSource: Equatable {
+    case url(URL)
+    case html(key: String, body: String)
+}
+
 /// On-demand WKWebView mounted ONLY when user explicitly opens the Canvas or Browser tab,
 /// keeping 95% of the desktop app pure native SwiftUI/AppKit with zero Chromium overhead.
+/// Separates validated `http`/`https` URL mode from Canvas HTML mode, fences navigation via
+/// `WKNavigationDelegate`, and avoids reloading on unrelated SwiftUI `updateNSView` passes.
 public struct CanvasWebView: NSViewRepresentable {
-    public let htmlOrUrl: String
+    public let source: CanvasRenderSource
+
+    public final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastLoadedSource: CanvasRenderSource?
+        var isHTMLMode: Bool = true
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            let allowed = URLSchemeValidator.shouldAllowWebKitNavigation(
+                to: navigationAction.request.url,
+                isHTMLMode: isHTMLMode
+            )
+            decisionHandler(allowed ? .allow : .cancel)
+        }
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     public func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
-        load(in: webView)
+        webView.navigationDelegate = context.coordinator
+        loadIfChanged(in: webView, coordinator: context.coordinator)
         return webView
     }
 
     public func updateNSView(_ webView: WKWebView, context: Context) {
-        load(in: webView)
+        webView.navigationDelegate = context.coordinator
+        loadIfChanged(in: webView, coordinator: context.coordinator)
     }
 
-    private func load(in webView: WKWebView) {
-        if let url = URL(string: htmlOrUrl), (url.scheme == "http" || url.scheme == "https") {
-            if webView.url != url {
-                webView.load(URLRequest(url: url))
-            }
-        } else {
-            let fallback = htmlOrUrl.isEmpty
-                ? """
-                  <!doctype html><html><head><meta charset="utf-8"><style>
-                  body{margin:0;padding:28px;background:#2f343e;color:#dce0e5;font-family:-apple-system,sans-serif}
-                  .card{background:#282c33;border:1px solid #464b57;border-radius:6px;padding:18px;max-width:720px}
-                  h2{margin:0 0 8px;font-size:16px}p{color:#a9afbc;font-size:13px;line-height:1.5}
-                  </style></head><body><div class="card">
-                  <h2>On-Demand Canvas WebView</h2>
-                  <p>Mounted lazily only when viewing Canvas reports or browser surfaces. Main chat timeline, sidebar, terminal, and inspector run 100% natively in Swift + Rust.</p>
-                  </div></body></html>
-                  """
-                : htmlOrUrl
-            webView.loadHTMLString(fallback, baseURL: nil)
+    private func loadIfChanged(in webView: WKWebView, coordinator: Coordinator) {
+        guard coordinator.lastLoadedSource != source else { return }
+        coordinator.lastLoadedSource = source
+        switch source {
+        case .url(let url):
+            coordinator.isHTMLMode = false
+            webView.load(URLRequest(url: url))
+        case .html(_, let body):
+            coordinator.isHTMLMode = true
+            webView.loadHTMLString(body, baseURL: nil)
         }
     }
 }
 
-/// Main Conversation Pane matching Zed layout: Header -> Sub-bar tabs -> Emergency dock ->
+/// Main Conversation Pane matching Zed layout: Header -> Sub-bar tabs -> Status/Notifications/Emergency dock ->
 /// Native Timeline / Pinned / Native Terminal / On-Demand Canvas -> Queue Shelf -> Composer.
 public struct ChatWorkspaceView: View {
     @Bindable var vm: AppViewModel
     @State private var composerFocused: Bool = false
+    @State private var urlInputError: String? = nil
 
     public var body: some View {
         let p = vm.palette
         VStack(spacing: 0) {
             chatHeader(p)
             subTabBar(p)
+
+            // Status / last_error banner
+            if let banner = vm.effectiveBannerMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 12))
+                        .foregroundColor(p.amber)
+                    Text(banner)
+                        .font(ZedFonts.ui(12))
+                        .foregroundColor(p.text)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Retry Sync") {
+                        vm.syncAsync()
+                    }
+                    .buttonStyle(.plain)
+                    .font(ZedFonts.ui(11, weight: .semibold))
+                    .foregroundColor(p.accent)
+                    Button {
+                        vm.statusMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                            .foregroundColor(p.muted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(p.amberSurface)
+                .overlay(alignment: .bottom) { Rectangle().fill(p.borderSoft).frame(height: 1) }
+            }
+
+            // Live engine notifications strip (turn finished, emergency, outbox dead-letter, identity mismatch)
+            if let latestNote = vm.notifications.last {
+                HStack(spacing: 8) {
+                    Image(systemName: latestNote.kind == "emergency" || latestNote.kind == "server_identity_mismatch"
+                          ? "bell.badge.fill" : "bell")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(latestNote.kind == "emergency" || latestNote.kind == "server_identity_mismatch"
+                                         ? p.danger : p.accent)
+                    Text("\(latestNote.title): \(latestNote.message)")
+                        .font(ZedFonts.ui(11.5))
+                        .foregroundColor(p.text)
+                        .lineLimit(1)
+                    Spacer()
+                    if let sid = latestNote.sessionId, sid != vm.snapshot.active_session_id {
+                        Button("Open") {
+                            vm.selectSession(sid)
+                            vm.dismissNotification(latestNote.id)
+                        }
+                        .buttonStyle(.plain)
+                        .font(ZedFonts.ui(11, weight: .semibold))
+                        .foregroundColor(p.accent)
+                    }
+                    Button {
+                        vm.dismissNotification(latestNote.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                            .foregroundColor(p.muted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 5)
+                .background(p.surface2)
+                .overlay(alignment: .bottom) { Rectangle().fill(p.borderSoft).frame(height: 1) }
+            }
 
             // Active emergency alert dock (never auto-cleared by reading!)
             if let sess = vm.activeSession, let em = sess.emergency_alert, em.status == "active" {
@@ -88,7 +179,7 @@ public struct ChatWorkspaceView: View {
             case .terminal:
                 NativeTerminalView(vm: vm)
             case .canvas:
-                CanvasWebView(htmlOrUrl: vm.canvasURLString)
+                canvasTabView(p)
             }
 
             // Queued turns shelf above composer
@@ -96,9 +187,13 @@ public struct ChatWorkspaceView: View {
                 queuedShelf(p)
             }
 
-            // Composer (bottom)
+            // Composer or read-only archived banner (bottom)
             if vm.centerTab == .chat {
-                composerView(p)
+                if let sess = vm.activeSession, sess.archived {
+                    archivedReadOnlyBar(sess, p: p)
+                } else {
+                    composerView(p)
+                }
             }
         }
         .background(p.surface)
@@ -168,8 +263,14 @@ public struct ChatWorkspaceView: View {
                     Button(sess.pinned ? "Unpin chat" : "Pin chat") {
                         vm.dispatch(["type": "patch_session", "session_id": sess.id, "pinned": !sess.pinned])
                     }
-                    Button("Archive chat") {
-                        vm.dispatch(["type": "patch_session", "session_id": sess.id, "archived": true])
+                    if sess.archived {
+                        Button("Unarchive chat") {
+                            vm.unarchiveSession(sess.id)
+                        }
+                    } else {
+                        Button("Archive chat") {
+                            vm.archiveSession(sess.id)
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -391,7 +492,7 @@ public struct ChatWorkspaceView: View {
                     .padding(.top, 10)
                     .padding(.bottom, 8)
                     .onSubmit {
-                        vm.sendDraft()
+                        vm.sendDraft(mode: sess?.running == true ? "queue" : "start")
                     }
 
                 HStack(spacing: 8) {
@@ -476,5 +577,183 @@ public struct ChatWorkspaceView: View {
         .padding(.bottom, 12)
         .padding(.top, 4)
         .frame(maxWidth: .infinity)
+    }
+
+    private func archivedReadOnlyBar(_ sess: SessionModel, p: ZedPalette) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "archivebox")
+                .font(.system(size: 12))
+                .foregroundColor(p.muted)
+            Text("This chat is archived (read-only). Unarchive it to send new turns.")
+                .font(ZedFonts.ui(12.5))
+                .foregroundColor(p.muted)
+            Spacer()
+            Button("Unarchive chat") {
+                vm.unarchiveSession(sess.id)
+            }
+            .buttonStyle(.plain)
+            .font(ZedFonts.ui(12, weight: .semibold))
+            .foregroundColor(p.textOnAccent)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(p.accent, in: RoundedRectangle(cornerRadius: 4))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(p.bg)
+        .overlay(alignment: .top) { Rectangle().fill(p.border).frame(height: 1) }
+    }
+
+    private func canvasTabView(_ p: ZedPalette) -> some View {
+        let canvases = vm.snapshot.canvases
+        let activeCanvas = canvases.first { $0.id == vm.selectedCanvasId } ?? canvases.first
+        let renderSource = resolvedCanvasSource(activeCanvas: activeCanvas)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if !canvases.isEmpty {
+                    ForEach(canvases) { c in
+                        let selected = vm.canvasURLString.isEmpty && (activeCanvas?.id == c.id)
+                        Button {
+                            vm.canvasURLString = ""
+                            urlInputError = nil
+                            vm.selectedCanvasId = c.id
+                            if let sha = c.compiled_blob_sha256 ?? c.source_blob_sha256, !sha.isEmpty {
+                                vm.expandBlob(sha)
+                            }
+                        } label: {
+                            Text(c.displayTitle)
+                                .font(ZedFonts.ui(11.5, weight: selected ? .semibold : .regular))
+                                .foregroundColor(selected ? p.textOnAccent : p.text)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(selected ? p.accent : p.surface2, in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                TextField("https://... (Browser URL)", text: $vm.canvasURLString)
+                    .textFieldStyle(.plain)
+                    .font(ZedFonts.mono(11.5))
+                    .foregroundColor(p.text)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(p.bg, in: RoundedRectangle(cornerRadius: 4))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(p.border, lineWidth: 1))
+                    .onSubmit {
+                        let trimmed = vm.canvasURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty {
+                            urlInputError = nil
+                        } else if URLSchemeValidator.validatedHTTPURL(trimmed) == nil {
+                            urlInputError = "Only http:// and https:// URLs are allowed."
+                        } else {
+                            urlInputError = nil
+                        }
+                    }
+                if !vm.canvasURLString.isEmpty {
+                    Button("Clear") {
+                        vm.canvasURLString = ""
+                        urlInputError = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(ZedFonts.ui(11))
+                    .foregroundColor(p.muted)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(p.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(p.borderSoft).frame(height: 1) }
+
+            if let urlInputError {
+                HStack {
+                    Text(urlInputError)
+                        .font(ZedFonts.ui(11.5))
+                        .foregroundColor(p.danger)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(p.dangerSurface)
+            }
+
+            CanvasWebView(source: renderSource)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear {
+            if vm.canvasURLString.isEmpty,
+               let c = activeCanvas,
+               let sha = c.compiled_blob_sha256 ?? c.source_blob_sha256,
+               !sha.isEmpty {
+                vm.expandBlob(sha)
+            }
+        }
+    }
+
+    private func resolvedCanvasSource(activeCanvas: CanvasSummaryModel?) -> CanvasRenderSource {
+        let trimmed = vm.canvasURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            if let validURL = URLSchemeValidator.validatedHTTPURL(trimmed) {
+                return .url(validURL)
+            }
+            let escaped = escapeHTML(trimmed)
+            return .html(
+                key: "blocked:\(trimmed)",
+                body: """
+                <!doctype html><html><head><meta charset="utf-8"><style>
+                body{margin:0;padding:28px;background:#2f343e;color:#dce0e5;font-family:-apple-system,sans-serif}
+                .card{background:#43333a;border:1px solid #d07277;border-radius:6px;padding:18px;max-width:720px}
+                </style></head><body><div class="card">
+                <h3>Navigation blocked</h3>
+                <p>Only http:// and https:// URLs are allowed in Browser mode. Blocked: <code>\(escaped)</code></p>
+                </div></body></html>
+                """
+            )
+        }
+
+        if let c = activeCanvas {
+            if let sha = c.compiled_blob_sha256 ?? c.source_blob_sha256, !sha.isEmpty,
+               let html = vm.expandedBlobs[sha], !html.isEmpty {
+                return .html(key: "canvas:\(c.id):\(c.revision):\(sha)", body: html)
+            }
+            let title = escapeHTML(c.displayTitle)
+            let path = escapeHTML(c.path)
+            let updated = escapeHTML(c.updated_at)
+            return .html(
+                key: "canvas-meta:\(c.id):\(c.revision)",
+                body: """
+                <!doctype html><html><head><meta charset="utf-8"><style>
+                body{margin:0;padding:28px;background:#2f343e;color:#dce0e5;font-family:-apple-system,sans-serif}
+                .card{background:#282c33;border:1px solid #464b57;border-radius:6px;padding:18px;max-width:720px}
+                h2{margin:0 0 8px;font-size:16px}p{color:#a9afbc;font-size:13px;line-height:1.5}
+                </style></head><body><div class="card">
+                <h2>\(title)</h2>
+                <p>Path: <code>\(path)</code> · Revision #\(c.revision) · Size: \(c.size) B</p>
+                <p>Updated: \(updated)</p>
+                </div></body></html>
+                """
+            )
+        }
+
+        return .html(
+            key: "empty",
+            body: """
+            <!doctype html><html><head><meta charset="utf-8"><style>
+            body{margin:0;padding:28px;background:#2f343e;color:#dce0e5;font-family:-apple-system,sans-serif}
+            .card{background:#282c33;border:1px solid #464b57;border-radius:6px;padding:18px;max-width:720px}
+            h2{margin:0 0 8px;font-size:16px}p{color:#a9afbc;font-size:13px;line-height:1.5}
+            </style></head><body><div class="card">
+            <h2>On-Demand Canvas WebView</h2>
+            <p>No canvases attached to this session yet. Enter an http:// or https:// URL above or open a Browser surface from the sidebar.</p>
+            </div></body></html>
+            """
+        )
+    }
+
+    private func escapeHTML(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 }

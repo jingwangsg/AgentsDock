@@ -1,8 +1,24 @@
+import org.gradle.api.GradleException
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val releaseStoreFilePath = (project.findProperty("AGENTSDOCK_RELEASE_STORE_FILE") as String?)
+    ?: System.getenv("AGENTSDOCK_RELEASE_STORE_FILE")
+val releaseStorePassword = (project.findProperty("AGENTSDOCK_RELEASE_STORE_PASSWORD") as String?)
+    ?: System.getenv("AGENTSDOCK_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = (project.findProperty("AGENTSDOCK_RELEASE_KEY_ALIAS") as String?)
+    ?: System.getenv("AGENTSDOCK_RELEASE_KEY_ALIAS")
+val releaseKeyPassword = (project.findProperty("AGENTSDOCK_RELEASE_KEY_PASSWORD") as String?)
+    ?: System.getenv("AGENTSDOCK_RELEASE_KEY_PASSWORD")
+
+val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.agentsdock.v2"
@@ -20,10 +36,24 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            // Fail closed: never sign release artifacts with the debug keystore.
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isMinifyEnabled = false
@@ -42,6 +72,23 @@ android {
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val requestsReleaseArtifact = allTasks.any { task ->
+        task.project.path == project.path &&
+            (task.name.contains("Release") &&
+                (task.name.startsWith("assemble") ||
+                    task.name.startsWith("bundle") ||
+                    task.name.startsWith("package")))
+    }
+    if (requestsReleaseArtifact && !hasReleaseSigning) {
+        throw GradleException(
+            "Release builds require explicit release signing credentials " +
+                "(AGENTSDOCK_RELEASE_STORE_FILE, AGENTSDOCK_RELEASE_STORE_PASSWORD, " +
+                "AGENTSDOCK_RELEASE_KEY_ALIAS, AGENTSDOCK_RELEASE_KEY_PASSWORD); refusing unsigned or debug-signed release."
+        )
     }
 }
 

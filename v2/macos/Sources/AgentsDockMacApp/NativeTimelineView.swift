@@ -9,22 +9,53 @@ import SwiftUI
 /// - Reasoning / Tool rows: `24px` muted row, 14px icon left, hover-only chevron right, `1px` left-rail expanded body
 public struct NativeTimelineView: View {
     @Bindable var vm: AppViewModel
+    public let isSecondary: Bool
     @State private var expandedRows: Set<String> = []
     @State private var hoveredRowId: String? = nil
 
+    public init(vm: AppViewModel, isSecondary: Bool = false) {
+        self.vm = vm
+        self.isSecondary = isSecondary
+    }
+
+    private var targetSessionId: String? {
+        isSecondary ? vm.snapshot.secondary_session_id : vm.snapshot.active_session_id
+    }
+
+    private var targetSession: SessionModel? {
+        isSecondary ? vm.secondarySession : vm.activeSession
+    }
+
+    private var targetTimeline: SemanticTimelineModel {
+        isSecondary ? vm.snapshot.secondary_timeline : vm.snapshot.timeline
+    }
+
+    private var targetMarkdownBySeq: [String: [CachedMarkdownBlockModel]] {
+        isSecondary ? vm.snapshot.secondary_rendered_markdown_by_seq : vm.snapshot.rendered_markdown_by_seq
+    }
+
+    private var rowScopeKey: String {
+        "\(vm.snapshot.active_profile_id ?? "")::\(targetSessionId ?? "")"
+    }
+
+    private func scopedRowKey(_ row: TimelineRowModel) -> String {
+        "\(rowScopeKey)::\(row.id)"
+    }
+
     public var body: some View {
         let p = vm.palette
+        let timeline = targetTimeline
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    if vm.snapshot.timeline.rows.isEmpty {
+                    if timeline.rows.isEmpty {
                         emptyStateView(p)
                     } else {
-                        ForEach(vm.snapshot.timeline.rows) { row in
+                        ForEach(timeline.rows) { row in
                             timelineRowView(row, p: p)
-                                .id(row.id)
+                                .id(scopedRowKey(row))
                         }
-                        if vm.activeSession?.running == true {
+                        if targetSession?.running == true {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.mini)
@@ -45,7 +76,11 @@ public struct NativeTimelineView: View {
                 .frame(maxWidth: .infinity)
             }
             .background(p.surface)
-            .onChange(of: vm.snapshot.timeline.latest_seq) { _, _ in
+            .onChange(of: rowScopeKey) { _, _ in
+                expandedRows.removeAll()
+                hoveredRowId = nil
+            }
+            .onChange(of: timeline.latest_seq) { _, _ in
                 withAnimation(.easeOut(duration: 0.12)) {
                     proxy.scrollTo("timeline-bottom", anchor: .bottom)
                 }
@@ -77,7 +112,8 @@ public struct NativeTimelineView: View {
 
     // Exact Zed user message: full-width --bg card, 1px --border, 6px radius, Lilex 13px
     private func userCard(_ row: TimelineRowModel, p: ZedPalette) -> some View {
-        let hovered = hoveredRowId == row.id
+        let rowKey = scopedRowKey(row)
+        let hovered = hoveredRowId == rowKey
         return ZStack(alignment: .topTrailing) {
             VStack(alignment: .leading, spacing: 6) {
                 if let refs = row.chat_refs, !refs.isEmpty {
@@ -115,7 +151,7 @@ public struct NativeTimelineView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(row.text ?? "", forType: .string)
                     }
-                    if let seq = row.seq, let sid = vm.snapshot.active_session_id {
+                    if let seq = row.seq, let sid = targetSessionId {
                         miniAction("pin", help: "Pin message") {
                             vm.dispatch([
                                 "type": "add_pin",
@@ -152,14 +188,15 @@ public struct NativeTimelineView: View {
         }
         .padding(.top, 8)
         .padding(.bottom, 10)
-        .onHover { inside in hoveredRowId = inside ? row.id : nil }
+        .onHover { inside in hoveredRowId = inside ? rowKey : nil }
     }
 
     // Exact Zed assistant message: plain markdown, no card box, Rust pre-parsed blocks
     private func assistantProse(_ row: TimelineRowModel, p: ZedPalette) -> some View {
         let seqKey = "\(row.seq ?? 0)"
-        let blocks = vm.snapshot.rendered_markdown_by_seq[seqKey] ?? []
-        let hovered = hoveredRowId == row.id
+        let blocks = targetMarkdownBySeq[seqKey] ?? []
+        let rowKey = scopedRowKey(row)
+        let hovered = hoveredRowId == rowKey
 
         return VStack(alignment: .leading, spacing: 8) {
             if blocks.isEmpty {
@@ -184,7 +221,7 @@ public struct NativeTimelineView: View {
                         .foregroundColor(p.muted)
                 }
                 .buttonStyle(.plain)
-                if let seq = row.seq, let sid = vm.snapshot.active_session_id {
+                if let seq = row.seq, let sid = targetSessionId {
                     Button {
                         vm.dispatch([
                             "type": "add_pin",
@@ -204,7 +241,7 @@ public struct NativeTimelineView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .onHover { inside in hoveredRowId = inside ? row.id : nil }
+        .onHover { inside in hoveredRowId = inside ? rowKey : nil }
     }
 
     @ViewBuilder
@@ -311,33 +348,64 @@ public struct NativeTimelineView: View {
     }
 
     private func inlineText(_ inlines: [RenderInlineModel], p: ZedPalette, baseFont: Font) -> Text {
-        var acc = Text("")
+        var result = AttributedString()
         for item in inlines {
             switch item.kind {
             case "bold":
-                acc = acc + Text(item.text ?? "").font(baseFont).bold().foregroundColor(p.text)
+                var seg = AttributedString(item.text ?? "")
+                seg.font = baseFont.bold()
+                seg.foregroundColor = p.text
+                result.append(seg)
             case "italic":
-                acc = acc + Text(item.text ?? "").font(baseFont).italic().foregroundColor(p.text)
+                var seg = AttributedString(item.text ?? "")
+                seg.font = baseFont.italic()
+                seg.foregroundColor = p.text
+                result.append(seg)
             case "code":
-                acc = acc + Text(" \(item.code ?? "") ").font(ZedFonts.mono(12.5)).foregroundColor(p.accent)
+                var seg = AttributedString(" \(item.code ?? "") ")
+                seg.font = ZedFonts.mono(12.5)
+                seg.foregroundColor = p.accent
+                result.append(seg)
+            case "math_inline":
+                var seg = AttributedString(item.latex ?? item.text ?? "")
+                seg.font = ZedFonts.mono(12.5)
+                seg.foregroundColor = p.accent
+                result.append(seg)
             case "mention":
-                acc = acc + Text("\(item.prefix ?? "@")\(item.target ?? "")").font(ZedFonts.mono(12.5, bold: true)).foregroundColor(p.accent)
+                var seg = AttributedString("\(item.prefix ?? "@")\(item.target ?? "")")
+                seg.font = ZedFonts.mono(12.5, bold: true)
+                seg.foregroundColor = p.accent
+                result.append(seg)
             case "link":
-                acc = acc + Text(item.label ?? item.url ?? "").font(baseFont).foregroundColor(p.accent).underline()
+                let labelText = (item.label?.isEmpty == false ? item.label! : (item.url ?? ""))
+                var seg = AttributedString(labelText)
+                seg.font = baseFont
+                if let validURL = URLSchemeValidator.validatedMarkdownLinkURL(item.url) {
+                    seg.link = validURL
+                    seg.foregroundColor = p.accent
+                    seg.underlineStyle = .single
+                } else {
+                    seg.foregroundColor = p.muted
+                }
+                result.append(seg)
             default:
-                acc = acc + Text(item.text ?? "").font(baseFont).foregroundColor(p.text)
+                var seg = AttributedString(item.text ?? "")
+                seg.font = baseFont
+                seg.foregroundColor = p.text
+                result.append(seg)
             }
         }
-        return acc
+        return Text(result)
     }
 
     // Exact Zed 24px muted row + 1px left-rail expanded body (no box)
     private func reasoningRow(_ row: TimelineRowModel, p: ZedPalette) -> some View {
-        let isOpen = expandedRows.contains(row.id)
-        let hovered = hoveredRowId == row.id
+        let rowKey = scopedRowKey(row)
+        let isOpen = expandedRows.contains(rowKey)
+        let hovered = hoveredRowId == rowKey
         return VStack(alignment: .leading, spacing: 2) {
             Button {
-                if isOpen { expandedRows.remove(row.id) } else { expandedRows.insert(row.id) }
+                if isOpen { expandedRows.remove(rowKey) } else { expandedRows.insert(rowKey) }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "brain")
@@ -363,7 +431,7 @@ public struct NativeTimelineView: View {
                 .background(hovered ? p.surface2.opacity(0.5) : Color.clear, in: RoundedRectangle(cornerRadius: 3))
             }
             .buttonStyle(.plain)
-            .onHover { inside in hoveredRowId = inside ? row.id : nil }
+            .onHover { inside in hoveredRowId = inside ? rowKey : nil }
 
             if isOpen {
                 Text(row.body ?? "")
@@ -382,11 +450,12 @@ public struct NativeTimelineView: View {
     }
 
     private func toolRow(_ row: TimelineRowModel, p: ZedPalette) -> some View {
-        let isOpen = expandedRows.contains(row.id)
-        let hovered = hoveredRowId == row.id
+        let rowKey = scopedRowKey(row)
+        let isOpen = expandedRows.contains(rowKey)
+        let hovered = hoveredRowId == rowKey
         return VStack(alignment: .leading, spacing: 2) {
             Button {
-                if isOpen { expandedRows.remove(row.id) } else { expandedRows.insert(row.id) }
+                if isOpen { expandedRows.remove(rowKey) } else { expandedRows.insert(rowKey) }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "terminal")
@@ -417,7 +486,7 @@ public struct NativeTimelineView: View {
                 .background(hovered ? p.surface2.opacity(0.5) : Color.clear, in: RoundedRectangle(cornerRadius: 3))
             }
             .buttonStyle(.plain)
-            .onHover { inside in hoveredRowId = inside ? row.id : nil }
+            .onHover { inside in hoveredRowId = inside ? rowKey : nil }
 
             if isOpen {
                 VStack(alignment: .leading, spacing: 6) {
@@ -431,12 +500,25 @@ public struct NativeTimelineView: View {
                             Text("\(blob.head_preview)\n... [\(blob.byte_size) bytes truncated for low bandwidth] ...\n\(blob.tail_preview)")
                                 .font(ZedFonts.mono(12))
                                 .foregroundColor(p.muted)
-                            Button("Expand full output (\(blob.byte_size) B via SHA-256 Blob)") {
-                                vm.expandBlob(blob.sha256)
+                            if let err = vm.blobErrors[blob.sha256] {
+                                Text("Blob unavailable: \(err)")
+                                    .font(ZedFonts.ui(11.5))
+                                    .foregroundColor(p.danger)
                             }
-                            .buttonStyle(.plain)
-                            .font(ZedFonts.ui(11.5, weight: .medium))
-                            .foregroundColor(p.accent)
+                            if vm.loadingBlobs.contains(blob.sha256) {
+                                Text("Fetching full output...")
+                                    .font(ZedFonts.ui(11.5))
+                                    .foregroundColor(p.muted)
+                            } else {
+                                Button(vm.blobErrors[blob.sha256] == nil
+                                       ? "Expand full output (\(blob.byte_size) B via SHA-256 Blob)"
+                                       : "Retry full output (\(blob.byte_size) B)") {
+                                    vm.expandBlob(blob.sha256)
+                                }
+                                .buttonStyle(.plain)
+                                .font(ZedFonts.ui(11.5, weight: .medium))
+                                .foregroundColor(p.accent)
+                            }
                         }
                     } else if let out = row.output_preview, !out.isEmpty {
                         Text(out)
@@ -477,17 +559,26 @@ public struct NativeTimelineView: View {
     }
 
     private func subagentRow(_ row: TimelineRowModel, p: ZedPalette) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "cpu")
-                .font(.system(size: 11.5))
-                .foregroundColor(p.accent)
-            Text("Subagent \(row.subagent_id ?? "") · \(row.step_count ?? 0) steps · \(row.status ?? "")")
-                .font(ZedFonts.ui(12))
-                .foregroundColor(p.muted)
-            Spacer()
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(p.accent)
+                Text("Subagent \(row.subagent_id ?? "") · \(row.step_count ?? 0) steps · \(row.status ?? "")")
+                    .font(ZedFonts.ui(12))
+                    .foregroundColor(p.muted)
+                Spacer()
+            }
+            if let latest = row.latest_text, !latest.isEmpty {
+                Text(latest)
+                    .font(ZedFonts.ui(11.5))
+                    .foregroundColor(p.faint)
+                    .lineLimit(2)
+                    .padding(.leading, 20)
+            }
         }
         .padding(.horizontal, 6)
-        .frame(height: 24)
+        .padding(.vertical, 3)
     }
 
     private func systemNoticeRow(_ row: TimelineRowModel, p: ZedPalette) -> some View {

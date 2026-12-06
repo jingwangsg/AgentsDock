@@ -1,6 +1,5 @@
 package com.agentsdock.v2.ui
 
-import android.webkit.WebView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,8 +22,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.agentsdock.v2.core.*
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 
 enum class MobileTab(val label: String) {
@@ -44,6 +43,9 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
     val snap by repo.snapshot.collectAsState()
     val searchHits by repo.searchHits.collectAsState()
     val expandedBlobs by repo.expandedBlobs.collectAsState()
+    val loadingBlobs by repo.loadingBlobs.collectAsState()
+    val blobErrors by repo.blobErrors.collectAsState()
+    val notifications by repo.notifications.collectAsState()
     val statusLine by repo.statusLine.collectAsState()
 
     val palette = if (snap.theme == "light") ZedOneLight else ZedOneDark
@@ -51,9 +53,34 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
     var showSettings by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
     var activeTab by remember { mutableStateOf(MobileTab.Chat) }
-    var searchQuery by remember { mutableStateOf("") }
-    var draftText by remember(snap.activeSessionId) { mutableStateOf(snap.draft) }
+    var searchQuery by remember(snap.activeProfileId) { mutableStateOf("") }
+    var draftText by remember(snap.activeProfileId, snap.activeSessionId) { mutableStateOf(snap.draft) }
+    var canvasUrl by remember(snap.activeProfileId) { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("all") }
+
+    // Debounced draft persistence via set_draft so unfinished input survives restarts/rotation.
+    LaunchedEffect(draftText, snap.activeSessionId) {
+        val sid = snap.activeSessionId ?: return@LaunchedEffect
+        if (draftText == snap.draft) return@LaunchedEffect
+        delay(350L)
+        repo.setDraft(sid, draftText)
+    }
+
+    val selectSessionWithDraft: (String) -> Unit = { sid ->
+        val prevSid = snap.activeSessionId
+        repo.selectSession(sid, previousSessionId = prevSid, draftToPersist = draftText)
+        activeTab = MobileTab.Chat
+    }
+
+    val openSurface: (SurfaceUi) -> Unit = { surf ->
+        if (surf.kind == "browser") {
+            canvasUrl = surf.url.orEmpty()
+            activeTab = MobileTab.Canvas
+        } else {
+            activeTab = MobileTab.Terminal
+        }
+        showChatScreen = true
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -79,10 +106,8 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                             searchQuery = it
                             repo.search(it)
                         },
-                        onSelectSession = { sid ->
-                            repo.selectSession(sid)
-                            activeTab = MobileTab.Chat
-                        },
+                        onSelectSession = selectSessionWithDraft,
+                        onSelectSurface = openSurface,
                         onSync = { repo.syncNow() },
                         onNewChat = { showNewChat = true },
                         onOpenSettings = { showSettings = true }
@@ -97,10 +122,16 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                         onTabChange = { activeTab = it },
                         draftText = draftText,
                         onDraftChange = { draftText = it },
+                        canvasUrl = canvasUrl,
+                        onCanvasUrlChange = { canvasUrl = it },
                         expandedBlobs = expandedBlobs,
+                        loadingBlobs = loadingBlobs,
+                        blobErrors = blobErrors,
+                        notifications = notifications,
                         statusLine = statusLine,
                         showBack = false,
                         onBack = {},
+                        onSelectSession = selectSessionWithDraft,
                         repo = repo
                     )
                 }
@@ -119,10 +150,10 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                         repo.search(it)
                     },
                     onSelectSession = { sid ->
-                        repo.selectSession(sid)
-                        activeTab = MobileTab.Chat
+                        selectSessionWithDraft(sid)
                         showChatScreen = true
                     },
+                    onSelectSurface = openSurface,
                     onSync = { repo.syncNow() },
                     onNewChat = { showNewChat = true },
                     onOpenSettings = { showSettings = true }
@@ -135,10 +166,19 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                     onTabChange = { activeTab = it },
                     draftText = draftText,
                     onDraftChange = { draftText = it },
+                    canvasUrl = canvasUrl,
+                    onCanvasUrlChange = { canvasUrl = it },
                     expandedBlobs = expandedBlobs,
+                    loadingBlobs = loadingBlobs,
+                    blobErrors = blobErrors,
+                    notifications = notifications,
                     statusLine = statusLine,
                     showBack = true,
-                    onBack = { showChatScreen = false },
+                    onBack = {
+                        snap.activeSessionId?.let { repo.setDraft(it, draftText) }
+                        showChatScreen = false
+                    },
+                    onSelectSession = selectSessionWithDraft,
                     repo = repo
                 )
             }
@@ -146,10 +186,12 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
 
         if (showNewChat) {
             NewChatModal(
+                snap = snap,
                 palette = palette,
                 onDismiss = { showNewChat = false },
-                onCreate = { title, backend, folder ->
-                    repo.createSession(title, backend, folder)
+                onCreate = { title, backend, folder, cwd, model, effort ->
+                    snap.activeSessionId?.let { repo.setDraft(it, draftText) }
+                    repo.createSession(title, backend, folder, cwd, model, effort)
                     showNewChat = false
                     showChatScreen = true
                 }
@@ -177,11 +219,13 @@ private fun SidebarScreen(
     onFilterChange: (String) -> Unit,
     onSearchChange: (String) -> Unit,
     onSelectSession: (String) -> Unit,
+    onSelectSurface: (SurfaceUi) -> Unit,
     onSync: () -> Unit,
     onNewChat: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val activeSessions = remember(snap.sessions, filterMode) {
+    val activeSessions = remember(snap.sessions, snap.folderOrder, filterMode) {
+        val folderRanks = snap.folderOrder.withIndex().associate { (i, name) -> name to i }
         snap.sessions.filter { s ->
             !s.archived && when (filterMode) {
                 "running" -> s.running
@@ -189,7 +233,10 @@ private fun SidebarScreen(
                 "emergency" -> s.emergency?.status == "active"
                 else -> true
             }
-        }
+        }.sortedWith(
+            compareByDescending<SessionUi> { it.pinned }
+                .thenBy { folderRanks[it.folder] ?: Int.MAX_VALUE }
+        )
     }
     val runningCount = snap.sessions.count { it.running && !it.archived }
     val unreadTotal = snap.sessions.count { it.unread }
@@ -241,7 +288,7 @@ private fun SidebarScreen(
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = snap.activeProfile?.name ?: "Rust Hub v2",
+                    text = snap.activeProfile?.name ?: "Local Hub",
                     color = palette.text,
                     fontFamily = IbmPlexSansFamily,
                     fontWeight = FontWeight.Medium,
@@ -250,7 +297,7 @@ private fun SidebarScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = (snap.activeProfile?.serverUrl ?: "10.0.2.2:7851")
+                    text = (snap.activeProfile?.serverUrl ?: "127.0.0.1:7850")
                         .removePrefix("http://").removePrefix("https://"),
                     color = palette.faint,
                     fontFamily = LilexMonoFamily,
@@ -406,6 +453,65 @@ private fun SidebarScreen(
                         }
                     }
                 }
+                if (snap.surfaces.isNotEmpty()) {
+                    item(key = "__section_surfaces__") {
+                        Text(
+                            text = "SURFACES (${snap.surfaces.size})",
+                            color = palette.faint,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp, start = 4.dp)
+                        )
+                    }
+                    items(snap.surfaces, key = { "surf:${it.id}" }) { surf ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(ZedRadii.compact))
+                                .clickable { onSelectSurface(surf) }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (surf.kind == "browser") "🌐" else ">_",
+                                color = palette.blue,
+                                fontFamily = LilexMonoFamily,
+                                fontSize = 12.sp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = surf.name ?: if (surf.kind == "browser") "Browser" else "Terminal",
+                                color = palette.text,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                if (snap.groupChats.isNotEmpty()) {
+                    item(key = "__section_group_chats__") {
+                        Text(
+                            text = "GROUP CHATS (${snap.groupChats.size})",
+                            color = palette.faint,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp, start = 4.dp)
+                        )
+                    }
+                    items(snap.groupChats, key = { "grp:${it.id}" }) { grp ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.surface, RoundedCornerShape(ZedRadii.compact))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(grp.title, color = palette.text, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+                            Text("#${grp.latestSeq}", color = palette.faint, fontFamily = LilexMonoFamily, fontSize = 10.5.sp)
+                        }
+                    }
+                }
             }
         }
 
@@ -456,14 +562,22 @@ private fun ChatDetailScreen(
     onTabChange: (MobileTab) -> Unit,
     draftText: String,
     onDraftChange: (String) -> Unit,
+    canvasUrl: String,
+    onCanvasUrlChange: (String) -> Unit,
     expandedBlobs: Map<String, String>,
+    loadingBlobs: Set<String>,
+    blobErrors: Map<String, String>,
+    notifications: List<EngineNotificationUi>,
     statusLine: String?,
     showBack: Boolean,
     onBack: () -> Unit,
+    onSelectSession: (String) -> Unit,
     repo: AgentsDockRepository
 ) {
     val sess = snap.activeSession
-    val expandedRows = remember { mutableStateMapOf<String, Boolean>() }
+    val expandedRows = remember(snap.activeProfileId, snap.activeSessionId) {
+        mutableStateMapOf<String, Boolean>()
+    }
 
     Column(Modifier.fillMaxSize().background(palette.background)) {
         // Header bar
@@ -526,6 +640,65 @@ private fun ChatDetailScreen(
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(palette.borderSoft))
+
+        // Error banner (last_error) & live notification banner
+        val bannerErr = snap.lastError?.takeIf { it.isNotBlank() }
+        if (bannerErr != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.amberSurface)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(bannerErr, color = palette.amber, fontSize = 11.5.sp, modifier = Modifier.weight(1f), maxLines = 2)
+                Text(
+                    text = "Retry",
+                    color = palette.blue,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { repo.syncNow() }.padding(start = 8.dp)
+                )
+            }
+        }
+        val latestNote = notifications.lastOrNull()
+        if (latestNote != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.raised)
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${latestNote.title}: ${latestNote.message}",
+                    color = if (latestNote.kind == "emergency" || latestNote.kind == "server_identity_mismatch") palette.red else palette.text,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (!latestNote.sessionId.isNullOrBlank() && latestNote.sessionId != snap.activeSessionId) {
+                    Text(
+                        text = "Open",
+                        color = palette.blue,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clickable {
+                                onSelectSession(latestNote.sessionId)
+                                repo.dismissNotification(latestNote.id)
+                            }
+                            .padding(horizontal = 6.dp)
+                    )
+                }
+                Text(
+                    text = "×",
+                    color = palette.muted,
+                    fontSize = 13.sp,
+                    modifier = Modifier.clickable { repo.dismissNotification(latestNote.id) }.padding(start = 4.dp)
+                )
+            }
+        }
 
         // Active Emergency Dock (explicit ack required)
         if (sess != null && sess.emergency?.status == "active") {
@@ -590,14 +763,11 @@ private fun ChatDetailScreen(
                                     }
                                 }
                                 "assistant_message" -> {
-                                    // Exact Zed assistant message: plain prose, no box
-                                    Text(
-                                        text = row.text,
-                                        color = palette.text,
-                                        fontFamily = IbmPlexSansFamily,
-                                        fontSize = 14.sp,
-                                        lineHeight = 21.sp,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                                    // Exact Zed assistant message: Rust pre-parsed markdown blocks, no box
+                                    RenderedMarkdownBlocks(
+                                        blocks = snap.renderedMarkdownBySeq[row.seq].orEmpty(),
+                                        fallbackText = row.text,
+                                        palette = palette
                                     )
                                 }
                                 "reasoning_trace" -> {
@@ -669,13 +839,27 @@ private fun ChatDetailScreen(
                                                             fontFamily = LilexMonoFamily,
                                                             fontSize = 11.5.sp
                                                         )
+                                                        val err = blobErrors[blob.sha256]
+                                                        if (err != null) {
+                                                            Text(
+                                                                text = "Blob error: $err",
+                                                                color = palette.red,
+                                                                fontSize = 11.5.sp,
+                                                                modifier = Modifier.padding(top = 4.dp)
+                                                            )
+                                                        }
+                                                        val isLoading = loadingBlobs.contains(blob.sha256)
                                                         Text(
-                                                            "Expand full output (SHA-256 Blob)",
-                                                            color = palette.blue,
+                                                            text = when {
+                                                                isLoading -> "Loading full output..."
+                                                                err != null -> "Retry full output (SHA-256 Blob)"
+                                                                else -> "Expand full output (SHA-256 Blob)"
+                                                            },
+                                                            color = if (isLoading) palette.muted else palette.blue,
                                                             fontSize = 12.sp,
                                                             modifier = Modifier
                                                                 .padding(top = 4.dp)
-                                                                .clickable { repo.expandBlob(blob.sha256) }
+                                                                .clickable(enabled = !isLoading) { repo.expandBlob(blob.sha256) }
                                                         )
                                                     }
                                                 } else if (row.outputPreview.isNotBlank()) {
@@ -685,14 +869,63 @@ private fun ChatDetailScreen(
                                         }
                                     }
                                 }
+                                "cross_chat_card" -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(palette.surface, RoundedCornerShape(ZedRadii.compact))
+                                            .border(1.dp, palette.border, RoundedCornerShape(ZedRadii.compact))
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Text(
+                                            text = "${if (row.direction == "incoming") "From" else "To"} @${row.peerTitle.ifBlank { "Peer" }} · ${row.status}",
+                                            color = palette.text,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                        if (row.preview.isNotBlank()) {
+                                            Text(
+                                                text = row.preview,
+                                                color = palette.muted,
+                                                fontSize = 12.5.sp,
+                                                maxLines = 4,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                                "subagent_summary_row" -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 4.dp, vertical = 3.dp)
+                                    ) {
+                                        Text(
+                                            text = "Subagent ${row.subagentId} · ${row.stepCount} steps · ${row.status}",
+                                            color = palette.blue,
+                                            fontSize = 12.sp
+                                        )
+                                        if (row.latestText.isNotBlank()) {
+                                            Text(
+                                                text = row.latestText,
+                                                color = palette.muted,
+                                                fontSize = 11.5.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
                                 "system_notice" -> {
+                                    val isErr = row.level == "error" || row.level == "emergency"
                                     Text(
-                                        text = row.text.ifBlank { row.summary },
-                                        color = if (row.level == "error" || row.level == "emergency") palette.red else palette.amber,
+                                        text = row.message.ifBlank { row.text.ifBlank { row.summary } },
+                                        color = if (isErr) palette.red else palette.amber,
                                         fontSize = 12.sp,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .background(palette.amberSurface, RoundedCornerShape(4.dp))
+                                            .background(if (isErr) palette.dangerSurface else palette.amberSurface, RoundedCornerShape(4.dp))
                                             .padding(8.dp)
                                     )
                                 }
@@ -702,7 +935,7 @@ private fun ChatDetailScreen(
                 }
                 MobileTab.Pinned -> {
                     LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(snap.pins, key = { it.id }) { pin ->
+                        items(snap.pins, key = { "pin:${it.id}" }) { pin ->
                             Column(
                                 Modifier
                                     .fillMaxWidth()
@@ -710,8 +943,60 @@ private fun ChatDetailScreen(
                                     .border(1.dp, palette.border, RoundedCornerShape(ZedRadii.compact))
                                     .padding(10.dp)
                             ) {
-                                Text(pin.label, color = palette.text, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                Text(pin.label.ifBlank { "Pinned item" }, color = palette.text, fontWeight = FontWeight.Medium, fontSize = 13.sp)
                                 Text("seq #${pin.eventSeq}", color = palette.faint, fontFamily = LilexMonoFamily, fontSize = 11.sp)
+                            }
+                        }
+                        if (snap.files.isNotEmpty()) {
+                            item(key = "__hdr_files__") {
+                                Text("FILES (${snap.files.size})", color = palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            items(snap.files, key = { "file:${it.id}" }) { f ->
+                                Column(
+                                    Modifier.fillMaxWidth().background(palette.surface, RoundedCornerShape(ZedRadii.compact)).padding(10.dp)
+                                ) {
+                                    Text(f.filename.ifBlank { f.path ?: f.id }, color = palette.text, fontFamily = LilexMonoFamily, fontSize = 12.sp)
+                                    Text("${f.contentType} · ${f.size} B", color = palette.faint, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                        if (snap.sideChats.isNotEmpty()) {
+                            item(key = "__hdr_side__") {
+                                Text("SIDE CHATS (${snap.sideChats.size})", color = palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            items(snap.sideChats, key = { "side:${it.id}" }) { sc ->
+                                Column(
+                                    Modifier.fillMaxWidth().background(palette.surface, RoundedCornerShape(ZedRadii.compact)).padding(10.dp)
+                                ) {
+                                    Text(sc.question, color = palette.text, fontWeight = FontWeight.Medium, fontSize = 12.5.sp)
+                                    Text(sc.answer ?: sc.status, color = palette.muted, fontSize = 11.5.sp)
+                                }
+                            }
+                        }
+                        if (snap.teamMail.isNotEmpty() || snap.securePeers.isNotEmpty()) {
+                            item(key = "__hdr_team__") {
+                                Text(
+                                    "TEAM MAIL (${snap.teamMail.size}) · PEERS (${snap.securePeers.size})",
+                                    color = palette.faint,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            items(snap.teamMail, key = { "mail:${it.id}" }) { mail ->
+                                Column(
+                                    Modifier.fillMaxWidth().background(palette.surface, RoundedCornerShape(ZedRadii.compact)).padding(10.dp)
+                                ) {
+                                    Text(mail.subject, color = palette.text, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    Text("${mail.recipient} · ${mail.body}", color = palette.muted, fontSize = 11.5.sp)
+                                }
+                            }
+                            items(snap.securePeers, key = { "peer:${it.peerId}" }) { peer ->
+                                Column(
+                                    Modifier.fillMaxWidth().background(palette.surface, RoundedCornerShape(ZedRadii.compact)).padding(10.dp)
+                                ) {
+                                    Text("${peer.name} (${peer.status})", color = palette.text, fontFamily = LilexMonoFamily, fontSize = 12.sp)
+                                    Text(peer.endpoint ?: peer.peerId, color = palette.faint, fontFamily = LilexMonoFamily, fontSize = 10.5.sp)
+                                }
                             }
                         }
                     }
@@ -723,32 +1008,82 @@ private fun ChatDetailScreen(
                         bandwidthMode = snap.bandwidthMode,
                         onSendInput = { txt ->
                             sess?.let { repo.feedTerminal(it.id, txt) }
+                        },
+                        onResize = { cols, rows ->
+                            sess?.let { repo.resizeTerminal(it.id, cols, rows) }
                         }
                     )
                 }
                 MobileTab.Canvas -> {
-                    // On-demand WebView mounted ONLY when Canvas tab is active
-                    AndroidView(
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                loadDataWithBaseURL(
-                                    null,
-                                    "<html><body style='background:#2f343e;color:#dce0e5;font-family:sans-serif;padding:20px'><h3>On-Demand Canvas WebView</h3><p>Mounted lazily only on Canvas tab. Chat, Sidebar, and VT100 Terminal run 100% natively in Compose + Rust JNI.</p></body></html>",
-                                    "text/html",
-                                    "utf-8",
-                                    null
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
+                    CanvasTabContent(
+                        snap = snap,
+                        palette = palette,
+                        expandedBlobs = expandedBlobs,
+                        initialUrl = canvasUrl,
+                        onUrlChange = onCanvasUrlChange,
+                        repo = repo
                     )
                 }
             }
         }
 
-        // Composer bar on Chat tab
+        // Queued turns shelf + Composer bar on Chat tab
         if (activeTab == MobileTab.Chat) {
+            if (snap.queuedTurns.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "QUEUED TURNS (${snap.queuedTurns.size})",
+                        color = palette.amber,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    snap.queuedTurns.forEachIndexed { idx, q ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.amberSurface, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("#${idx + 1} ", color = palette.faint, fontFamily = LilexMonoFamily, fontSize = 11.sp)
+                            Text(
+                                text = q.prompt,
+                                color = palette.text,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (idx > 0 && sess != null) {
+                                Text(
+                                    text = "↑",
+                                    color = palette.muted,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .clickable { repo.reorderQueue(sess.id, q.id, idx - 1) }
+                                        .padding(horizontal = 6.dp)
+                                )
+                            }
+                            if (sess != null) {
+                                Text(
+                                    text = "×",
+                                    color = palette.red,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .clickable { repo.deleteQueuedTurn(sess.id, q.id) }
+                                        .padding(start = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -771,7 +1106,8 @@ private fun ChatDetailScreen(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "${sess?.backend?.replaceFirstChar { it.uppercase() } ?: "Claude"} · ${snap.bandwidthMode.uppercase()}",
@@ -781,6 +1117,21 @@ private fun ChatDetailScreen(
                     )
                     Spacer(Modifier.weight(1f))
                     if (sess?.running == true) {
+                        Box(
+                            modifier = Modifier
+                                .background(palette.amberSurface, RoundedCornerShape(4.dp))
+                                .border(1.dp, palette.amber.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                                .clickable {
+                                    if (draftText.isNotBlank()) {
+                                        repo.sendTurn(sess.id, draftText, mode = "queue")
+                                        onDraftChange("")
+                                        repo.setDraft(sess.id, "")
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("Queue", color = palette.amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                         Box(
                             modifier = Modifier
                                 .background(palette.red, RoundedCornerShape(4.dp))
@@ -797,8 +1148,9 @@ private fun ChatDetailScreen(
                                     if (draftText.isNotBlank()) {
                                         val sid = sess?.id
                                         if (sid != null) {
-                                            repo.sendTurn(sid, draftText)
+                                            repo.sendTurn(sid, draftText, mode = "start")
                                             onDraftChange("")
+                                            repo.setDraft(sid, "")
                                         }
                                     }
                                 }
@@ -811,118 +1163,4 @@ private fun ChatDetailScreen(
             }
         }
     }
-}
-
-@Composable
-private fun NewChatModal(
-    palette: ZedPalette,
-    onDismiss: () -> Unit,
-    onCreate: (String, String, String) -> Unit
-) {
-    var title by remember { mutableStateOf("") }
-    var backend by remember { mutableStateOf("claude") }
-    var folder by remember { mutableStateOf("General") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.background,
-        title = { Text("New Agent Chat", color = palette.text, fontFamily = IbmPlexSansFamily) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("claude", "codex", "cursor", "gemini").forEach { b ->
-                        Box(
-                            modifier = Modifier
-                                .background(if (backend == b) palette.blue else palette.surface, RoundedCornerShape(4.dp))
-                                .clickable { backend = b }
-                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                        ) {
-                            Text(
-                                b.replaceFirstChar { it.uppercase() },
-                                color = if (backend == b) palette.textOnAccent else palette.text,
-                                fontSize = 11.5.sp
-                            )
-                        }
-                    }
-                }
-                OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") })
-                OutlinedTextField(value = folder, onValueChange = { folder = it }, label = { Text("Folder") })
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onCreate(title, backend, folder) }) {
-                Text("Create", color = palette.blue)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.muted) }
-        }
-    )
-}
-
-@Composable
-private fun SettingsModal(
-    snap: EngineSnapshotUi,
-    palette: ZedPalette,
-    onDismiss: () -> Unit,
-    repo: AgentsDockRepository
-) {
-    var url by remember { mutableStateOf(snap.activeProfile?.serverUrl ?: "http://10.0.2.2:7851") }
-    var quic by remember { mutableStateOf(snap.activeProfile?.quicAddr ?: "10.0.2.2:7852") }
-    var token by remember { mutableStateOf(snap.activeProfile?.accessToken ?: "") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = palette.background,
-        title = { Text("Settings · Hub & Bandwidth", color = palette.text) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("HTTP URL") })
-                OutlinedTextField(value = quic, onValueChange = { quic = it }, label = { Text("QUIC Addr") })
-                OutlinedTextField(value = token, onValueChange = { token = it }, label = { Text("Access Token") })
-                Text("Bandwidth Mode", color = palette.muted, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("auto", "full", "constrained", "extreme").forEach { m ->
-                        Box(
-                            modifier = Modifier
-                                .background(
-                                    if (snap.bandwidthMode == m) palette.blue else palette.surface,
-                                    RoundedCornerShape(4.dp)
-                                )
-                                .clickable { repo.setBandwidthMode(m) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                m.replaceFirstChar { it.uppercase() },
-                                color = if (snap.bandwidthMode == m) palette.textOnAccent else palette.text,
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val prof = JSONObject().apply {
-                    put("id", snap.activeProfileId ?: "default")
-                    put("name", "Rust Hub v2")
-                    put("server_url", url)
-                    if (quic.isNotBlank()) put("quic_addr", quic)
-                    put("access_token", token)
-                    put("hidden", false)
-                    put("preferred_transport", if (quic.isNotBlank()) "adk2quic" else "legacyhttpws")
-                    put("bandwidth_mode", snap.bandwidthMode)
-                }
-                repo.dispatchAsync(JSONObject().apply {
-                    put("type", "upsert_profile")
-                    put("profile", prof)
-                }, thenSync = true)
-                onDismiss()
-            }) { Text("Save & Sync", color = palette.blue) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close", color = palette.muted) }
-        }
-    )
 }

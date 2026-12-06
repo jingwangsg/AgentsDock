@@ -15,29 +15,60 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agentsdock.v2.core.TerminalAttrParser
+import com.agentsdock.v2.core.TerminalScreenBuffer
 import com.agentsdock.v2.core.TerminalSnapshotUi
+import kotlin.math.floor
 
 /**
  * Pure Native Jetpack Compose Canvas VT100 Terminal renderer (ZERO WebView/xterm.js overhead).
- * Renders Rust `TerminalSnapshotUi` dirty-row screen diffs directly on `--bg` (#282c33)
- * with a native mobile extra-key bar (Esc / Tab / Ctrl+C / Up / Down / Clear).
+ * Preserves unchanged rows across incremental (`fullRefresh == false`) Mosh diffs, renders ANSI
+ * `TerminalRowDiff.attrs` colors/bold, honors `cursorVisible`, and dispatches `terminal_resize`
+ * on viewport size changes.
  */
 @Composable
 fun NativeTerminalView(
     terminal: TerminalSnapshotUi?,
     palette: ZedPalette,
     bandwidthMode: String,
-    onSendInput: (String) -> Unit
+    onSendInput: (String) -> Unit,
+    onResize: (Int, Int) -> Unit = { _, _ -> }
 ) {
     var cmdText by remember { mutableStateOf("") }
-    val lines = terminal?.lines?.ifEmpty {
-        listOf("AgentsDock v2 Native Terminal (Rust VT100 Mosh-diff mode).")
-    } ?: listOf("AgentsDock v2 Native Terminal (Rust VT100 Mosh-diff mode).")
+    val buffer = remember { TerminalScreenBuffer() }
+    var lastReportedSize by remember { mutableStateOf(0 to 0) }
+    var bufferVersion by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(terminal) {
+        buffer.apply(terminal)
+        bufferVersion += 1
+    }
+
+    val lineHeightPx = 44f
+    val textSizePx = 32f
+    val regularPaint = remember(palette.isLight) {
+        android.graphics.Paint().apply {
+            color = if (palette.isLight) android.graphics.Color.rgb(0x24, 0x25, 0x29)
+            else android.graphics.Color.rgb(0xDC, 0xE0, 0xE5)
+            textSize = textSizePx
+            isAntiAlias = true
+            typeface = android.graphics.Typeface.MONOSPACE
+        }
+    }
+    val boldPaint = remember(palette.isLight) {
+        android.graphics.Paint(regularPaint).apply {
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+        }
+    }
+    val bgPaint = remember { android.graphics.Paint().apply { style = android.graphics.Paint.Style.FILL } }
+    val charWidthPx = remember(regularPaint) { regularPaint.measureText("M").coerceAtLeast(10f) }
 
     Column(
         modifier = Modifier
@@ -53,7 +84,7 @@ fun NativeTerminalView(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "VT100 Native · Mosh Diff",
+                text = "VT100 Native · Mosh Diff (${buffer.cols}x${buffer.rows})",
                 color = palette.green,
                 fontFamily = LilexMonoFamily,
                 fontSize = 11.sp
@@ -73,8 +104,8 @@ fun NativeTerminalView(
                 .background(palette.border)
         )
 
-        // Direct GPU Canvas text rendering
-        val fgArgb = if (palette.isLight) android.graphics.Color.rgb(0x24, 0x25, 0x29)
+        // Direct GPU Canvas text rendering with incremental diff buffer & ANSI attrs
+        val defaultFgArgb = if (palette.isLight) android.graphics.Color.rgb(0x24, 0x25, 0x29)
         else android.graphics.Color.rgb(0xDC, 0xE0, 0xE5)
 
         Canvas(
@@ -83,31 +114,75 @@ fun NativeTerminalView(
                 .weight(1f)
                 .background(palette.surface)
                 .padding(10.dp)
+                .onSizeChanged { sz ->
+                    if (sz.width > 40 && sz.height > 44) {
+                        val cols = floor(sz.width / charWidthPx).toInt().coerceIn(20, 400)
+                        val rows = floor(sz.height / lineHeightPx).toInt().coerceIn(6, 160)
+                        if (cols != lastReportedSize.first || rows != lastReportedSize.second) {
+                            lastReportedSize = cols to rows
+                            onResize(cols, rows)
+                        }
+                    }
+                }
         ) {
-            val paint = android.graphics.Paint().apply {
-                color = fgArgb
-                textSize = 32f
-                isAntiAlias = true
-                typeface = android.graphics.Typeface.MONOSPACE
-            }
-            val lineHeight = 44f
-            val charW = paint.measureText("M")
-            lines.forEachIndexed { idx, line ->
-                val y = (idx + 1) * lineHeight
-                if (y <= size.height + lineHeight && line.isNotEmpty()) {
-                    drawContext.canvas.nativeCanvas.drawText(line, 0f, y, paint)
+            // Read bufferVersion so Compose invalidates draw pass when buffer mutates in-place.
+            @Suppress("UNUSED_VARIABLE")
+            val v = bufferVersion
+            val renderedLines = buffer.lines
+            if (renderedLines.isEmpty()) {
+                regularPaint.color = defaultFgArgb
+                drawContext.canvas.nativeCanvas.drawText(
+                    "AgentsDock v2 Native Terminal (Rust VT100 Mosh-diff mode).",
+                    0f,
+                    lineHeightPx,
+                    regularPaint
+                )
+            } else {
+                val attrsList = buffer.rowAttrs
+                renderedLines.forEachIndexed { idx, line ->
+                    val baselineY = (idx + 1) * lineHeightPx
+                    val topY = idx * lineHeightPx
+                    if (baselineY <= size.height + lineHeightPx && line.isNotEmpty()) {
+                        val rowAttr = attrsList.getOrNull(idx).orEmpty()
+                        if (rowAttr.isEmpty()) {
+                            regularPaint.color = defaultFgArgb
+                            drawContext.canvas.nativeCanvas.drawText(line, 0f, baselineY, regularPaint)
+                        } else {
+                            val runs = TerminalAttrParser.parseRuns(rowAttr, line.length)
+                            for (run in runs) {
+                                val start = run.startCol.coerceIn(0, line.length)
+                                val end = run.endCol.coerceIn(start, line.length)
+                                if (end <= start) continue
+                                val x = start * charWidthPx
+                                val bgArgb = TerminalAttrParser.argbOrNull(run.bgCode, palette.isLight)
+                                if (bgArgb != null) {
+                                    bgPaint.color = bgArgb
+                                    drawContext.canvas.nativeCanvas.drawRect(
+                                        x,
+                                        topY + 4f,
+                                        x + (end - start) * charWidthPx,
+                                        topY + lineHeightPx + 4f,
+                                        bgPaint
+                                    )
+                                }
+                                val paint = if (run.bold) boldPaint else regularPaint
+                                paint.color = TerminalAttrParser.argbOrNull(run.fgCode, palette.isLight) ?: defaultFgArgb
+                                drawContext.canvas.nativeCanvas.drawText(line, start, end, x, baselineY, paint)
+                            }
+                        }
+                    }
+                }
+                if (buffer.cursorVisible) {
+                    drawRect(
+                        color = palette.blue.copy(alpha = 0.7f),
+                        topLeft = Offset(buffer.cursorCol * charWidthPx, buffer.cursorRow * lineHeightPx + 6f),
+                        size = Size(charWidthPx.coerceAtLeast(14f), lineHeightPx - 6f)
+                    )
                 }
             }
-            val cRow = terminal?.cursorRow ?: 0
-            val cCol = terminal?.cursorCol ?: 0
-            drawRect(
-                color = palette.blue.copy(alpha = 0.7f),
-                topLeft = Offset(cCol * charW, cRow * lineHeight + 6f),
-                size = Size(charW.coerceAtLeast(14f), lineHeight - 6f)
-            )
         }
 
-        // Extra-key toolbar (Esc / Tab / Ctrl+C / Up / Down)
+        // Extra-key toolbar (Esc / Tab / Ctrl+C ETX / Up / Down / Left / Right / LS without literal "$ ")
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -119,10 +194,12 @@ fun NativeTerminalView(
             listOf(
                 "ESC" to "\u001b",
                 "TAB" to "\t",
-                "CTRL+C" to "^C\r\n",
+                "CTRL+C" to "\u0003",
                 "UP" to "\u001b[A",
                 "DOWN" to "\u001b[B",
-                "LS" to "$ ls -la\r\n"
+                "LEFT" to "\u001b[D",
+                "RIGHT" to "\u001b[C",
+                "LS" to "ls -la\n"
             ).forEach { (label, seq) ->
                 Box(
                     modifier = Modifier
@@ -141,7 +218,7 @@ fun NativeTerminalView(
             }
         }
 
-        // Command input bar
+        // Command input bar (sends raw command without prepending literal "$ ")
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -171,7 +248,7 @@ fun NativeTerminalView(
                     .background(palette.blue, RoundedCornerShape(ZedRadii.compact))
                     .clickable {
                         if (cmdText.isNotBlank()) {
-                            onSendInput("$ $cmdText\r\n")
+                            onSendInput("$cmdText\n")
                             cmdText = ""
                         }
                     }

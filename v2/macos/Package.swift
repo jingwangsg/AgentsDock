@@ -20,7 +20,8 @@ let package = Package(
             dependencies: ["CAgentsDockCore"],
             path: "Sources/AgentsDockCoreSwift",
             linkerSettings: [
-                .unsafeFlags(["-L../target/release", "-L../target/debug", "-lagentsdock_core"]),
+                .unsafeFlags(["-L../target/debug", "-L../target/release", "-lagentsdock_core"], .when(configuration: .debug)),
+                .unsafeFlags(["-L../target/release", "-L../target/debug", "-lagentsdock_core"], .when(configuration: .release)),
                 .linkedLibrary("z"),
                 .linkedLibrary("iconv"),
                 .linkedFramework("Security"),
