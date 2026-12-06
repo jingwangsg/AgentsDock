@@ -1,5 +1,10 @@
+pub mod claude_runner;
+pub mod cursor_runner;
 pub mod gemini_acp;
 pub mod http_compat;
+pub mod opencode_runner;
+pub mod process_guard;
+pub mod provider_shared;
 pub mod providers;
 pub mod pty;
 pub mod quic_api;
