@@ -21,6 +21,7 @@ pub mod quic_api;
 pub mod runtime_catalog;
 mod runtime_update;
 pub mod search_export;
+pub mod side_chat;
 pub mod store;
 pub mod surfaces_folders;
 pub mod terminal_tmux;
