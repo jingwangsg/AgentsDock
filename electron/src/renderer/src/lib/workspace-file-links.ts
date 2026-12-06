@@ -122,7 +122,7 @@ export function parseWorkspaceCodeReference(value: string): WorkspaceCodeReferen
   let path = candidate
   let line: number | undefined
   let column: number | undefined
-  const fragment = /#L(\d+)(?:C(\d+))?$/i.exec(path)
+  const fragment = /#L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?$/i.exec(path)
   if (fragment) {
     line = positiveInteger(fragment[1])
     column = positiveInteger(fragment[2])

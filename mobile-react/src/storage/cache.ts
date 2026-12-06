@@ -485,7 +485,7 @@ export async function loadSnapshot(cacheNamespace: string, sessionId: string): P
     const visibleEvents = matchingEvents
       .filter(event => event.type !== 'raw_event')
       .map(sanitizeTimelineEvent)
-    const events = boundLiveTimelineEvents(visibleEvents).slice(-CACHE_SNAPSHOT_EVENT_LIMIT)
+    const events = boundLiveTimelineEvents(visibleEvents, CACHE_SNAPSHOT_EVENT_LIMIT)
     const eventsTruncated = visibleEvents.length > events.length
     const visibleTotal = typeof parsed.total === 'number' && Number.isFinite(parsed.total) ? parsed.total : null
     if (!events.length && latestSeq > 0) {
@@ -575,8 +575,7 @@ async function writeSnapshot(cacheNamespace: string, snapshot: Snapshot): Promis
   const matchingEvents = allMatchingEvents
     .filter(event => event.type !== 'raw_event')
     .map(sanitizeTimelineEvent)
-  const boundedEvents = boundLiveTimelineEvents(matchingEvents)
-  const events = boundedEvents.slice(-(trusted ? CACHE_SNAPSHOT_EVENT_LIMIT : CACHE_LEGACY_EVENT_LIMIT))
+  const events = boundLiveTimelineEvents(matchingEvents, trusted ? CACHE_SNAPSHOT_EVENT_LIMIT : CACHE_LEGACY_EVENT_LIMIT)
   const eventsTruncated = matchingEvents.length > events.length
   const queuedTurns = snapshot.queuedTurns
     .filter(turn => !turn.session_id || turn.session_id === snapshot.session.id)

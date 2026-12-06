@@ -10379,7 +10379,13 @@ function mergeEventsBySequence(...pages: Event[][]): Event[] {
   for (const event of pages.flat()) {
     const key = event.id || `seq:${event.seq}`
     const previous = byId.get(key)
-    byId.set(key, previous ? mergeProviderInterruptionEvent(previous, event) : event)
+    const merged = previous ? mergeProviderInterruptionEvent(previous, event) : event
+    byId.set(
+      key,
+      previous?.trace_counts && !merged.trace_counts
+        ? { ...merged, trace_counts: previous.trace_counts }
+        : merged
+    )
   }
   return [...byId.values()].sort((left, right) => left.seq - right.seq)
 }

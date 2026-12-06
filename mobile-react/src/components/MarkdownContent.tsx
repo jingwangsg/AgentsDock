@@ -9,7 +9,7 @@ import { SvgXml } from 'react-native-svg'
 
 import type { ChatReference } from '../types'
 import { showActionMenu } from '../lib/action-menu'
-import { createMarkdownStyle, installMarkdownTableSource, markdownTableColumnWidths, markdownTableSource } from '../lib/markdown'
+import { createMarkdownStyle, installChatMarkdownLinks, installMarkdownTableSource, markdownTableColumnWidths, markdownTableSource } from '../lib/markdown'
 import { installMathMarkdown } from '../lib/math-markdown'
 import {
   inlineRouteReferenceIsInteractive,
@@ -22,6 +22,7 @@ import {
 import { openCanvasLink } from '../lib/canvas-links'
 import { codexFollowupPrompt, rewriteCodexDirectives } from '../lib/codex-directives'
 import { openWorkspacePathLink } from '../lib/workspace-path-links'
+import { normalizeChatPathLink } from '../lib/file-viewer'
 import { highlightCode } from '../lib/code-highlight'
 import { texToSvg } from '../lib/tex-svg'
 import { scaleChatFont } from '../lib/typography'
@@ -37,7 +38,7 @@ import { IconButton } from './ui'
 // constantly. Same fix as the desktop's remark-cjk-friendly.
 // linkify: a bare URL in a reply is tappable like a Markdown link. Only addresses with a scheme,
 // like the desktop's autolinks: fuzzy matching would turn `setup.py` in prose into a web link.
-const chatMarkdown = installMarkdownTableSource(installMathMarkdown(new MarkdownIt({ typographer: true, linkify: true }).use(markdownItCjkFriendly)))
+const chatMarkdown = installChatMarkdownLinks(installMarkdownTableSource(installMathMarkdown(new MarkdownIt({ typographer: true, linkify: true }).use(markdownItCjkFriendly))))
 chatMarkdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
 const isWebLink = (href: string) => /^https?:\/\//i.test(href)
 const EMPTY_CHAT_REFERENCES: readonly ChatReference[] = []
@@ -156,10 +157,8 @@ export function MarkdownContent({
     ),
     link: (node, children, _parents, styles) => {
       const href = String(node.attributes.href ?? '')
-      // markdown-it percent-encodes hrefs; as on desktop, Copy path leaves out a `#L42` line.
-      let path = href
-      try { path = decodeURIComponent(href) } catch { /* keep the encoded text */ }
-      path = path.replace(/#L\d+(?:C\d+)?$/i, '')
+      // markdown-it percent-encodes hrefs; as on desktop, Copy path strips file:// and line/range fragments.
+      const path = normalizeChatPathLink(href)
       // An absolute path, such as a worktree the agent created, can be copied.
       return <SelectableText
         key={node.key}

@@ -22,6 +22,11 @@ describe('collectChatOutputs outputs', () => {
       { kind: 'canvas', label: 'Budget board', path: 'canvases/budget.canvas.tsx' },
       { kind: 'canvas', label: 'plain', path: 'canvases/plain.canvas.tsx' }
     ])
+    expect(collectChatOutputs([
+      event('assistant_text', { text: 'See [Q3 Report](file:///w/canvases/q3%2Dreport.canvas.tsx).' })
+    ], [canvas('q3-report')]).outputs).toEqual([
+      { kind: 'canvas', label: 'Q3 Report', path: 'canvases/q3-report.canvas.tsx' }
+    ])
   })
 
   it('keeps only the newest artifact published from each path, in the newest position', () => {
@@ -105,7 +110,7 @@ describe('collectChatOutputs sources', () => {
     ])
   })
 
-  it('counts web search and web fetch by tool leaf, including Antigravity search tools and MCP-hosted fetch tools', () => {
+  it('counts web search and web fetch by tool leaf, including Antigravity search and MCP tools', () => {
     const events = [
       tool('WebSearch', 'a'),
       tool('web_search', 'b'),
@@ -113,9 +118,11 @@ describe('collectChatOutputs sources', () => {
       tool('google_web_search', 'g'),
       tool('WebFetch', 'c'),
       tool('mcp__fetch__fetch', 'd'),
-      tool('browser/web_fetch', 'e')
+      tool('browser/web_fetch', 'e'),
+      tool('mcp_agentsdock_internal_provider_9f3a2c71_run', 'h')
     ]
     expect(collectChatOutputs(events, []).sources).toEqual([
+      { kind: 'mcp', label: 'Agentsdock Internal Provider 9f3a2c71', count: 1, eventId: 'e8' },
       { kind: 'web_search', count: 4, eventId: 'e1' },
       { kind: 'web_fetch', count: 3, eventId: 'e5' }
     ])

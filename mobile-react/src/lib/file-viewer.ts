@@ -104,9 +104,21 @@ export type WorkspacePathLinkTarget =
  * the server account's home. `outside` is left for links that name no file:
  * a climb above the root, or a climb out of a chat without a working directory.
  */
-export function workspacePathLinkTarget(href: string, cwd?: string | null): WorkspacePathLinkTarget {
+/** Strip a file:// scheme, percent-encoding, and trailing `#L10(-L20)` / `:10(:5)` location suffix. */
+export function normalizeChatPathLink(href: string): string {
   let path = href.trim()
+  if (/^file:\/\//i.test(path)) {
+    path = path.replace(/^file:\/\/(?:localhost)?/i, '')
+    if (/^\/[a-z]:\//i.test(path)) path = path.slice(1)
+  }
   try { path = decodeURIComponent(path) } catch { /* markdown-it encodes hrefs; keep text it could not decode */ }
+  path = path.replace(/#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, '')
+  path = path.replace(/:\d+(?::\d+)?$/, '')
+  return path.trim()
+}
+
+export function workspacePathLinkTarget(href: string, cwd?: string | null): WorkspacePathLinkTarget {
+  const path = normalizeChatPathLink(href)
   const absolute = normalizedAbsolutePath(path)
   if (absolute !== null) return absolutePathLinkTarget(absolute, cwd)
   if (path.startsWith('~')) {

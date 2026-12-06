@@ -6,6 +6,19 @@ The Rust hub now handles the desktop's native administrator requests to update C
 
 Verified all four Settings menu actions with desktop build 176, a Rust release binary, disposable CLI executables and fixture installer downloads. The HTTP regression covers successful updates, first installs, repeat updates, concurrent requests, failed commands and native administrator authorization. Live vendor installation and remote server redeployment were outside this check.
 
+## 2026-12-05 — Merge `fix/trace-counts-semantic-baseline`, Codex Side chat model/effort sync, and local builds 175 / 115
+
+- **Semantic `trace_counts` baseline, `file://` links, and Antigravity instruction/tool polish (`0027fc9d`):**
+  - Merged `fix/trace-counts-semantic-baseline` into `main`, bringing authoritative `trace_counts` semantic paging baselines across Server (`server/agent_server.py`), Desktop (`electron/`), and Mobile (`mobile-react/`), workspace `file://` Markdown link resolution on Mobile and Desktop, cached `gemini_provider_instructions` injection/hashing, and Antigravity `mcp_<server>_<tool>` / omitted-`Path` `edit_file` & `write_file` formatting while preserving per-attempt gateway/relay access recovery and `google_web_search` classification.
+- **Codex Side chat model & reasoning effort tracking (`bd35d4c1`, `0027fc9d`):**
+  - Synced `CodexSideChat` model, reasoning effort, service tier, and custom provider turn overrides with the main chat both on creation (`build_native`) and across warm `ask()` turns (binding live session `current` before updating warm overrides).
+- **Verification:**
+  - Server (`server/`): `py_compile` passed (`agent_server.py`, `gemini_gateway.py`); targeted unittest suites passed (`test_compact_timeline_paging` `62/62`, `test_gemini_gateway` `19/19`, `test_gemini_self_recovery` `8/8`, `test_hub_provider_auth` `20/20`, `test_side_chat_carriers` `9/9`, and `test_run_gemini` `64/65` excluding the pre-existing unrelated `on_step=None` kwarg assertion in `test_only_an_edit_request_goes_to_a_side_chat_that_can_write`).
+  - Desktop (`electron/`): `tsc --noEmit`, Vitest (`10/10` files, `1179/1179` tests), and `npm run build` + `verify_electron_compile_output.mjs` passed; packaged `AgentsDock-0.2.0-175-mac-arm64.pkg` (`0.2.0` build `175`).
+  - Mobile (`mobile-react/`): `tsc --noEmit`, `9/9` history/unit test suites, `awaiting-connection-notices.test.tsx` (`4/4`), and Android contract tests (`11/11`) passed; packaged `AgentsDock-0.1.1-115-sideload.apk` (`0.1.1` versionCode `115`).
+- **Untested boundaries:** Live production macOS `.pkg` and Android `.apk` installation; live Mac Hub restart and remote server redeploy.
+- **Availability:** committed and pushed on `main`; local macOS (`0.2.0-175`) and Android (`0.1.1-115`) installers built and published to chat (not installed or deployed).
+
 ## 2026-12-05 — Live Hub relay refresh, network-blip retry, and per-attempt access recovery for Antigravity
 
 - **Gateway (`server/gemini_gateway.py`, `server/tests/test_gemini_gateway.py`):**
