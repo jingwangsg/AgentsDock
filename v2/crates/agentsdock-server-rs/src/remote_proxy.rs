@@ -1,0 +1,573 @@
+//! `/api/remote/:remote_id/*path` HTTP & WebSocket Reverse Proxy, 4-Lane SSH Tunnel Pool,
+//! Credential Swap, Pre-Turn Skills Sync Hook, and Structured Proxy Errors (`G-01`).
+
+use crate::auth_middleware::{check_plain_http_auth, extract_ws_subprotocol_token, ApiError};
+use crate::remote_servers_api::{RemoteServerManager, RemoteServerRecord, PROXY_PREFIX};
+use crate::store::ServerStore;
+use crate::ws_close::{
+    close_ws_with_handshake, reject_ws_after_upgrade_owned, WS_CLOSE_POLICY_VIOLATION,
+    WS_CLOSE_UNAUTHORIZED,
+};
+use axum::body::{to_bytes, Body};
+use axum::extract::ws::{CloseFrame, Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::{Json, Router};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+pub const REMOTE_AUTH_MISMATCH_MESSAGE: &str =
+    "The remote server rejected the hub's credentials. Redeploy this server from the hub to resync.";
+pub const REMOTE_AUTH_MISMATCH_WS_REASON: &str = "remote rejected hub credentials";
+pub const TOKEN_SUBPROTOCOL_PREFIX: &str = "agentsdock-token.";
+pub const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_TUNNEL_BACKOFF_SECS: f64 = 2.0;
+pub const MAX_TUNNEL_BACKOFF_SECS: f64 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelLane { Main, Bulk, Stream, Surface }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelLaneStatus {
+    pub lane: TunnelLane,
+    pub local_port: u16,
+    pub state: String,
+    pub backoff_seconds: f64,
+    pub last_error: Option<String>,
+}
+
+/// Manages 4 dedicated SSH tunnel lanes (`main`, `bulk`, `stream`, `surface`) per remote server.
+#[derive(Debug, Default)]
+pub struct SshTunnelPool {
+    lanes: Mutex<HashMap<(String, TunnelLane), TunnelLaneStatus>>,
+}
+
+impl SshTunnelPool {
+    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+    pub fn register_lane(&self, remote_id: &str, lane: TunnelLane, local_port: u16) {
+        self.lanes.lock().insert((remote_id.to_string(), lane), TunnelLaneStatus {
+            lane, local_port, state: "connected".into(), backoff_seconds: MIN_TUNNEL_BACKOFF_SECS, last_error: None,
+        });
+    }
+    pub fn mark_down(&self, remote_id: &str, lane: TunnelLane, err: impl Into<String>) {
+        let mut map = self.lanes.lock();
+        let e = map.entry((remote_id.to_string(), lane)).or_insert_with(|| TunnelLaneStatus {
+            lane, local_port: 0, state: "down".into(), backoff_seconds: MIN_TUNNEL_BACKOFF_SECS, last_error: None,
+        });
+        e.state = "down".into();
+        e.backoff_seconds = (e.backoff_seconds * 2.0).clamp(MIN_TUNNEL_BACKOFF_SECS, MAX_TUNNEL_BACKOFF_SECS);
+        e.last_error = Some(err.into());
+    }
+    pub fn mark_connected(&self, remote_id: &str, lane: TunnelLane, local_port: u16) {
+        self.register_lane(remote_id, lane, local_port);
+    }
+    pub fn lane_down_error(&self, remote_id: &str, lane: TunnelLane) -> Option<String> {
+        let map = self.lanes.lock();
+        let st = map.get(&(remote_id.to_string(), lane))?;
+        (st.state == "down").then(|| st.last_error.clone().unwrap_or_else(|| "tunnel down".into()))
+    }
+    pub fn resolve_port(&self, server: &RemoteServerRecord, lane: TunnelLane) -> u16 {
+        if let Some(st) = self.lanes.lock().get(&(server.id.clone(), lane)) {
+            if st.state != "down" && st.local_port > 0 { return st.local_port; }
+        }
+        server.local_port
+    }
+    pub fn status_for(&self, remote_id: &str) -> Vec<TunnelLaneStatus> {
+        self.lanes.lock().iter().filter(|((r, _), _)| r == remote_id).map(|(_, v)| v.clone()).collect()
+    }
+}
+
+pub fn classify_http_lane(method: &Method, encoded_path: &str) -> TunnelLane {
+    let parts: Vec<&str> = encoded_path.trim_start_matches('/').split('/').collect();
+    if *method == Method::POST && parts.len() == 4 && parts[0] == "api" && parts[1] == "sessions" && parts[3] == "files" {
+        return TunnelLane::Bulk;
+    }
+    if *method == Method::GET {
+        if parts.len() == 3 && parts[0] == "api" && parts[1] == "files" { return TunnelLane::Bulk; }
+        if parts.len() >= 4 && parts[0] == "api" && parts[1] == "sessions" {
+            let tail = &parts[3..];
+            if matches!(tail, ["files", _] | ["links", "file"] | ["diffs", _] | ["export"]
+                | ["workspace", "preview" | "download" | "absolute-preview" | "absolute-download"])
+            {
+                return TunnelLane::Bulk;
+            }
+        }
+    }
+    TunnelLane::Main
+}
+
+pub fn classify_ws_lane(encoded_path: &str) -> TunnelLane {
+    let parts: Vec<&str> = encoded_path.trim_start_matches('/').split('/').collect();
+    if matches!(parts.as_slice(), ["api", "session-summaries", "events"] | ["api", "emergency-alerts", "events"])
+        || (parts.len() == 4 && parts[0] == "api" && parts[1] == "sessions" && parts[3] == "events")
+    {
+        return TunnelLane::Stream;
+    }
+    if parts.len() == 7 && parts[0] == "api" && parts[1] == "sessions" && parts[3] == "ports"
+        && !parts[4].is_empty() && parts[4].bytes().all(|b| b.is_ascii_digit()) && parts[5] == "tunnel" && parts[6] == "ws"
+    {
+        return TunnelLane::Surface;
+    }
+    TunnelLane::Main
+}
+
+pub fn should_sync_skills_pre_turn(method: &Method, encoded_path: &str) -> bool {
+    if *method != Method::POST { return false; }
+    let parts: Vec<&str> = encoded_path.trim_start_matches('/').split('/').collect();
+    if parts.len() == 4 && parts[0] == "api" && parts[1] == "jobs" && parts[3] == "run" { return true; }
+    parts.len() >= 4 && parts[0] == "api" && parts[1] == "sessions" && matches!(
+        &parts[3..],
+        ["turns" | "send-now" | "rewind" | "side-questions" | "side-chat"]
+            | ["side-chat", "rewind"] | ["queue", _, "run-now"]
+            | ["canvases", _, "comments"] | ["canvases", _, "comments", _, "messages"]
+    )
+}
+
+fn is_hop_by_hop(n: &str) -> bool {
+    matches!(n, "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "transfer-encoding" | "upgrade")
+}
+fn is_proxy_identity(n: &str) -> bool {
+    matches!(n, "forwarded" | "via" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto" | "x-real-ip") || n.starts_with("tailscale-user-")
+}
+fn is_ws_handshake_header(n: &str) -> bool {
+    matches!(n, "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-protocol" | "sec-websocket-extensions")
+}
+
+/// Swaps client hub credentials to `remote_token` in place while stripping cookies & proxy headers.
+pub fn build_upstream_headers(headers: &HeaderMap, remote_token: &str, drop_ws: bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut families: Vec<&'static str> = Vec::new();
+    for (name, val) in headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "host" || lower == "cookie" || is_hop_by_hop(&lower) || is_proxy_identity(&lower) || (drop_ws && is_ws_handshake_header(&lower)) {
+            continue;
+        }
+        if matches!(lower.as_str(), "authorization" | "x-agentsdock-token" | "x-zenithdock-token") {
+            let fam = match lower.as_str() { "authorization" => "authorization", "x-agentsdock-token" => "x-agentsdock-token", _ => "x-zenithdock-token" };
+            if !families.contains(&fam) { families.push(fam); }
+            continue;
+        }
+        if let Ok(s) = val.to_str() { out.push((name.as_str().to_string(), s.to_string())); }
+    }
+    for fam in families {
+        if fam == "authorization" { out.push(("Authorization".into(), format!("Bearer {remote_token}"))); }
+        else { out.push((fam.into(), remote_token.to_string())); }
+    }
+    out
+}
+
+pub fn swap_token_query(raw_query: &str, remote_token: &str) -> String {
+    if raw_query.is_empty() { return String::new(); }
+    let mut has_tok = false;
+    let pairs: Vec<(String, String)> = raw_query.split('&').filter(|s| !s.is_empty()).map(|part| match part.split_once('=') {
+        Some((k, _)) if k == "token" => { has_tok = true; (k.to_string(), remote_token.to_string()) }
+        Some((k, v)) => (k.to_string(), v.to_string()),
+        None => (part.to_string(), String::new()),
+    }).collect();
+    if !has_tok { return raw_query.to_string(); }
+    pairs.into_iter().map(|(k, v)| if v.is_empty() { k } else { format!("{k}={v}") }).collect::<Vec<_>>().join("&")
+}
+
+pub(crate) fn b64url_nopad(input: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+    for chunk in input.chunks(3) {
+        let n = ((chunk[0] as u32) << 16) | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8) | (chunk.get(2).copied().unwrap_or(0) as u32);
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 { out.push(TBL[((n >> 6) & 63) as usize] as char); }
+        if chunk.len() > 2 { out.push(TBL[(n & 63) as usize] as char); }
+    }
+    out
+}
+
+pub fn rewrite_ws_protocols(offered: &[String], remote_token: &str) -> (Vec<String>, Option<String>) {
+    let mut protocols = Vec::new();
+    let mut echo = None;
+    for proto in offered {
+        if proto.starts_with(TOKEN_SUBPROTOCOL_PREFIX) {
+            if echo.is_none() {
+                echo = Some(proto.clone());
+                protocols.push(format!("{TOKEN_SUBPROTOCOL_PREFIX}{}", b64url_nopad(remote_token.as_bytes())));
+            }
+        } else { protocols.push(proto.clone()); }
+    }
+    (protocols, echo)
+}
+
+fn has_upstream_credential(headers: &[(String, String)], query: &str) -> bool {
+    headers.iter().any(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "authorization" | "x-agentsdock-token" | "x-zenithdock-token"))
+        || query.split('&').any(|p| p.split('=').next() == Some("token"))
+}
+
+pub type SkillsSyncHook = Arc<dyn Fn(&RemoteServerRecord) + Send + Sync>;
+
+pub struct RemoteProxyState {
+    pub manager: Arc<RemoteServerManager>,
+    pub tunnels: Arc<SshTunnelPool>,
+    pub http: reqwest::Client,
+    pub skills_sync_hook: Option<SkillsSyncHook>,
+    pub request_timeout: Duration,
+}
+
+impl RemoteProxyState {
+    pub fn new(manager: Arc<RemoteServerManager>) -> Arc<Self> {
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        Arc::new(Self { manager, tunnels: SshTunnelPool::new(), http, skills_sync_hook: None, request_timeout: Duration::from_secs(30) })
+    }
+    pub fn with_skills_hook(manager: Arc<RemoteServerManager>, tunnels: Arc<SshTunnelPool>, hook: SkillsSyncHook, request_timeout: Duration) -> Arc<Self> {
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        Arc::new(Self { manager, tunnels, http, skills_sync_hook: Some(hook), request_timeout })
+    }
+    fn target_base_http(&self, s: &RemoteServerRecord, lane: TunnelLane) -> String {
+        if s.ssh_host.starts_with("http://") || s.ssh_host.starts_with("https://") { s.ssh_host.trim_end_matches('/').to_string() }
+        else { format!("http://127.0.0.1:{}", self.tunnels.resolve_port(s, lane)) }
+    }
+    fn target_tcp_addr(&self, s: &RemoteServerRecord, lane: TunnelLane) -> String {
+        if let Some(r) = s.ssh_host.strip_prefix("http://").or_else(|| s.ssh_host.strip_prefix("https://")) {
+            let auth = r.split('/').next().unwrap_or("127.0.0.1:80");
+            if auth.contains(':') { auth.to_string() } else { format!("{auth}:80") }
+        } else { format!("127.0.0.1:{}", self.tunnels.resolve_port(s, lane)) }
+    }
+}
+
+pub fn router(store: Arc<ServerStore>) -> Router { router_with_manager(RemoteServerManager::from_store(store)) }
+pub fn router_with_manager(manager: Arc<RemoteServerManager>) -> Router { router_with_state(RemoteProxyState::new(manager)) }
+pub fn router_with_state(state: Arc<RemoteProxyState>) -> Router {
+    Router::new().route(&format!("{PROXY_PREFIX}/:remote_id/*path"), any(proxy_dispatch)).with_state(state)
+}
+
+fn query_token(raw_query: Option<&str>) -> Option<String> {
+    raw_query?.split('&').find_map(|p| { let (k, v) = p.split_once('=')?; (k == "token" && !v.is_empty()).then(|| v.to_string()) })
+}
+
+fn check_hub_http_auth(store: &ServerStore, headers: &HeaderMap, raw_query: Option<&str>) -> Result<(), ApiError> {
+    if !store.has_auth_token() { return Ok(()); }
+    if headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| s.strip_prefix("Bearer "))
+        .is_some_and(|t| store.authorize_token(Some(t.trim()))) { return Ok(()); }
+    for name in ["x-agentsdock-token", "x-zenithdock-token"] {
+        if headers.get(name).and_then(|v| v.to_str().ok()).is_some_and(|t| store.authorize_token(Some(t.trim()))) { return Ok(()); }
+    }
+    if query_token(raw_query).as_deref().is_some_and(|t| store.authorize_token(Some(t))) { return Ok(()); }
+    check_plain_http_auth(Some("__never__"), headers, None).map_err(|_| ApiError::unauthorized())
+}
+
+fn check_hub_ws_auth(store: &ServerStore, headers: &HeaderMap, raw_query: Option<&str>) -> bool {
+    !store.has_auth_token()
+        || extract_ws_subprotocol_token(headers).is_some_and(|(_, tok)| store.authorize_token(Some(&tok)))
+        || check_hub_http_auth(store, headers, raw_query).is_ok()
+}
+
+fn proxy_err(status: StatusCode, code: &str, remote_id: &str, msg: impl Into<String>, retryable: bool, tunnel: Option<Value>) -> Response {
+    let mut detail = json!({ "code": code, "remote_id": remote_id, "message": msg.into(), "retryable": retryable });
+    if let Some(t) = tunnel { detail["tunnel"] = t; }
+    (status, Json(json!({ "detail": detail }))).into_response()
+}
+
+async fn proxy_dispatch(State(state): State<Arc<RemoteProxyState>>, Path((remote_id, path)): Path<(String, String)>, req: Request) -> Response {
+    let is_ws = *req.method() == Method::GET
+        && req.headers().get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let (mut parts, body) = req.into_parts();
+    if is_ws {
+        return match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            Ok(ws) => handle_ws_proxy(state, remote_id, path, parts, ws).await,
+            Err(err) => err.into_response(),
+        };
+    }
+    if !matches!(parts.method, Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+        return ApiError::detail(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response();
+    }
+    handle_http_proxy(state, remote_id, path, parts, body).await
+}
+
+async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path: String, parts: Parts, body: Body) -> Response {
+    let raw_query = parts.uri.query().unwrap_or("");
+    if let Err(err) = check_hub_http_auth(&state.manager.store, &parts.headers, (!raw_query.is_empty()).then_some(raw_query)) {
+        return err.into_response();
+    }
+    let Some(server) = state.manager.get(&remote_id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "detail": { "code": "remote_not_found", "remote_id": remote_id } }))).into_response();
+    };
+    let clean_path = path.trim_start_matches('/');
+    if should_sync_skills_pre_turn(&parts.method, clean_path) {
+        if let Some(ref hook) = state.skills_sync_hook { hook(&server); }
+    }
+    let up_headers = build_upstream_headers(&parts.headers, &server.token, false);
+    let up_query = swap_token_query(raw_query, &server.token);
+    let lane = classify_http_lane(&parts.method, clean_path);
+    if let Some(down_err) = state.tunnels.lane_down_error(&server.id, lane) {
+        if lane == TunnelLane::Main || state.tunnels.lane_down_error(&server.id, TunnelLane::Main).is_some() {
+            return proxy_err(StatusCode::BAD_GATEWAY, "remote_unreachable", &remote_id, down_err, true, state.manager.tunnel_status(&server.id));
+        }
+    }
+    let body_bytes = match to_bytes(body, MAX_PROXY_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return proxy_err(StatusCode::BAD_REQUEST, "remote_proxy_error", &remote_id, e.to_string(), false, None),
+    };
+    let send_once = |target_lane: TunnelLane| {
+        let base = state.target_base_http(&server, target_lane);
+        let url = if up_query.is_empty() { format!("{base}/{clean_path}") } else { format!("{base}/{clean_path}?{up_query}") };
+        let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+        let mut rb = state.http.request(method, url).timeout(state.request_timeout);
+        for (k, v) in &up_headers { rb = rb.header(k.as_str(), v.as_str()); }
+        if !body_bytes.is_empty() && !matches!(parts.method, Method::GET | Method::HEAD) { rb = rb.body(body_bytes.clone()); }
+        rb.send()
+    };
+    let upstream_res = match send_once(lane).await {
+        Ok(r) => Ok(r),
+        Err(e) if e.is_connect() && lane == TunnelLane::Bulk => send_once(TunnelLane::Main).await,
+        Err(e) => Err(e),
+    };
+    let upstream = match upstream_res {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => return proxy_err(StatusCode::GATEWAY_TIMEOUT, "remote_timeout", &remote_id, e.to_string(), true, None),
+        Err(e) if e.is_connect() => return proxy_err(StatusCode::BAD_GATEWAY, "remote_unreachable", &remote_id, e.to_string(), true, state.manager.tunnel_status(&server.id)),
+        Err(e) => return proxy_err(StatusCode::BAD_GATEWAY, "remote_proxy_error", &remote_id, e.to_string(), true, None),
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status == StatusCode::UNAUTHORIZED && has_upstream_credential(&up_headers, &up_query) {
+        let is_health = parts.method == Method::GET && clean_path == "api/health";
+        let rejected = is_health || state.http.get(format!("{}/api/health", state.target_base_http(&server, TunnelLane::Main)))
+            .header("X-AgentsDock-Token", &server.token).timeout(Duration::from_secs(5)).send().await
+            .is_ok_and(|r| r.status() == StatusCode::UNAUTHORIZED);
+        if rejected {
+            state.manager.mark_auth_mismatch(&server.id);
+            return proxy_err(StatusCode::BAD_GATEWAY, "remote_auth_mismatch", &remote_id, REMOTE_AUTH_MISMATCH_MESSAGE, false, None);
+        }
+    } else if status == StatusCode::OK && parts.method == Method::GET && clean_path == "api/health" {
+        state.manager.clear_auth_mismatch(&server.id);
+    }
+    let mut resp_headers = HeaderMap::new();
+    for (k, v) in upstream.headers() {
+        if !is_hop_by_hop(&k.as_str().to_ascii_lowercase()) {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_str().as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
+                resp_headers.append(hn, hv);
+            }
+        }
+    }
+    (status, resp_headers, upstream.bytes().await.unwrap_or_default()).into_response()
+}
+
+async fn handle_ws_proxy(state: Arc<RemoteProxyState>, remote_id: String, path: String, parts: Parts, ws: WebSocketUpgrade) -> Response {
+    let raw_query = parts.uri.query().unwrap_or("");
+    let clean_path = path.trim_start_matches('/');
+    let lane = classify_ws_lane(clean_path);
+    if !check_hub_ws_auth(&state.manager.store, &parts.headers, (!raw_query.is_empty()).then_some(raw_query)) {
+        let code = if lane == TunnelLane::Surface { WS_CLOSE_UNAUTHORIZED } else { WS_CLOSE_POLICY_VIOLATION };
+        return reject_ws_after_upgrade_owned(ws, code, "unauthorized".into(), None);
+    }
+    let Some(server) = state.manager.get(&remote_id) else {
+        return reject_ws_after_upgrade_owned(ws, WS_CLOSE_POLICY_VIOLATION, "unknown remote server".into(), None);
+    };
+    let offered: Vec<String> = parts.headers.get_all("sec-websocket-protocol").iter()
+        .filter_map(|v| v.to_str().ok()).flat_map(|s| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(ToString::to_string)).collect();
+    let (up_protos, echo_proto) = rewrite_ws_protocols(&offered, &server.token);
+    let up_headers = build_upstream_headers(&parts.headers, &server.token, true);
+    let mut up_query = swap_token_query(raw_query, &server.token);
+    if lane == TunnelLane::Surface { up_query = if up_query.is_empty() { "flow_control=1".into() } else { format!("{up_query}&flow_control=1") }; }
+    let sent_cred = has_upstream_credential(&up_headers, &up_query) || echo_proto.is_some();
+    if sent_cred && state.manager.is_auth_mismatched(&server.id) {
+        return reject_ws_after_upgrade_owned(ws, 1011, REMOTE_AUTH_MISMATCH_WS_REASON.into(), echo_proto);
+    }
+    if state.tunnels.lane_down_error(&server.id, lane).is_some() {
+        return reject_ws_after_upgrade_owned(ws, 1011, "remote server unreachable".into(), echo_proto);
+    }
+    let tcp_addr = state.target_tcp_addr(&server, lane);
+    let full_path = if up_query.is_empty() { format!("/{clean_path}") } else { format!("/{clean_path}?{up_query}") };
+    let ws = match echo_proto { Some(p) => ws.protocols([p]), None => ws };
+    ws.on_upgrade(move |client_ws| async move { relay_ws_over_tcp(client_ws, &tcp_addr, &full_path, &up_headers, &up_protos).await; })
+}
+
+async fn relay_ws_over_tcp(mut client: WebSocket, addr: &str, path: &str, headers: &[(String, String)], protos: &[String]) {
+    let Ok(Ok(mut up)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await else {
+        close_ws_with_handshake(client, 1011, "remote server unreachable").await;
+        return;
+    };
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n");
+    if !protos.is_empty() { req.push_str(&format!("Sec-WebSocket-Protocol: {}\r\n", protos.join(", "))); }
+    for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
+    req.push_str("\r\n");
+    if up.write_all(req.as_bytes()).await.is_err() { close_ws_with_handshake(client, 1011, "upstream write failed").await; return; }
+    let (mut hdr, mut b) = (Vec::new(), [0u8; 1]);
+    while !hdr.ends_with(b"\r\n\r\n") && hdr.len() < 16384 {
+        if up.read(&mut b).await.unwrap_or(0) == 0 { break; }
+        hdr.push(b[0]);
+    }
+    if !String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101") {
+        close_ws_with_handshake(client, 1011, "upstream websocket rejected").await;
+        return;
+    }
+    let (mut up_r, mut up_w) = up.into_split();
+    let mut fb = [0u8; 2];
+    loop {
+        tokio::select! {
+            msg = client.recv() => match msg {
+                Some(Ok(AxumWsMsg::Text(t))) => { if write_masked_ws(&mut up_w, 0x1, t.as_bytes()).await.is_err() { break; } }
+                Some(Ok(AxumWsMsg::Binary(d))) => { if write_masked_ws(&mut up_w, 0x2, &d).await.is_err() { break; } }
+                Some(Ok(AxumWsMsg::Ping(d))) => { if write_masked_ws(&mut up_w, 0x9, &d).await.is_err() { break; } }
+                Some(Ok(AxumWsMsg::Pong(d))) => { if write_masked_ws(&mut up_w, 0xa, &d).await.is_err() { break; } }
+                _ => { let _ = write_masked_ws(&mut up_w, 0x8, &1000u16.to_be_bytes()).await; break; }
+            },
+            res = up_r.read_exact(&mut fb) => {
+                if res.is_err() { break; }
+                let (op, masked) = (fb[0] & 0x0f, (fb[1] & 0x80) != 0);
+                let mut len = (fb[1] & 0x7f) as usize;
+                if len == 126 { let mut x = [0u8; 2]; if up_r.read_exact(&mut x).await.is_err() { break; } len = u16::from_be_bytes(x) as usize; }
+                else if len == 127 { let mut x = [0u8; 8]; if up_r.read_exact(&mut x).await.is_err() { break; } len = u64::from_be_bytes(x) as usize; }
+                let mut mask = [0u8; 4];
+                if masked && up_r.read_exact(&mut mask).await.is_err() { break; }
+                let mut p = vec![0u8; len.min(16 * 1024 * 1024)];
+                if up_r.read_exact(&mut p).await.is_err() { break; }
+                if masked { for (i, byte) in p.iter_mut().enumerate() { *byte ^= mask[i & 3]; } }
+                let send_res = match op {
+                    0x1 => client.send(AxumWsMsg::Text(String::from_utf8_lossy(&p).into_owned())).await,
+                    0x2 => client.send(AxumWsMsg::Binary(p)).await,
+                    0x9 => client.send(AxumWsMsg::Ping(p)).await,
+                    0xa => client.send(AxumWsMsg::Pong(p)).await,
+                    0x8 => {
+                        let code = if p.len() >= 2 { u16::from_be_bytes([p[0], p[1]]) } else { 1000 };
+                        let reason = if p.len() > 2 { String::from_utf8_lossy(&p[2..]).into_owned() } else { String::new() };
+                        let _ = client.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: Cow::Owned(reason) }))).await;
+                        break;
+                    }
+                    _ => Ok(()),
+                };
+                if send_res.is_err() { break; }
+            }
+        }
+    }
+}
+
+async fn write_masked_ws(w: &mut tokio::net::tcp::OwnedWriteHalf, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut hdr = vec![0x80 | (opcode & 0x0f)];
+    if payload.len() < 126 { hdr.push(0x80 | (payload.len() as u8)); }
+    else if payload.len() <= 65535 { hdr.push(0x80 | 126); hdr.extend_from_slice(&(payload.len() as u16).to_be_bytes()); }
+    else { hdr.push(0x80 | 127); hdr.extend_from_slice(&(payload.len() as u64).to_be_bytes()); }
+    hdr.extend_from_slice(&mask);
+    w.write_all(&hdr).await?;
+    let masked: Vec<u8> = payload.iter().enumerate().map(|(i, b)| b ^ mask[i & 3]).collect();
+    w.write_all(&masked).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_servers_api::{router_with_manager as admin_router, ADMIN_PATH};
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn classifies_4_lanes_swaps_credentials_and_triggers_skills_sync() {
+        assert_eq!(classify_http_lane(&Method::POST, "api/sessions/s1/files"), TunnelLane::Bulk);
+        assert_eq!(classify_http_lane(&Method::GET, "api/sessions/s1/diffs/r1"), TunnelLane::Bulk);
+        assert_eq!(classify_http_lane(&Method::GET, "api/sessions"), TunnelLane::Main);
+        assert_eq!(classify_ws_lane("api/sessions/s1/events"), TunnelLane::Stream);
+        assert_eq!(classify_ws_lane("api/sessions/s1/ports/8080/tunnel/ws"), TunnelLane::Surface);
+        assert_eq!(classify_ws_lane("api/sessions/s1/terminal/ws"), TunnelLane::Main);
+        assert!(should_sync_skills_pre_turn(&Method::POST, "api/sessions/s1/turns"));
+        assert!(should_sync_skills_pre_turn(&Method::POST, "api/jobs/j1/run"));
+        assert!(!should_sync_skills_pre_turn(&Method::GET, "api/sessions/s1/turns"));
+
+        let mut h = HeaderMap::new();
+        h.insert("x-agentsdock-token", HeaderValue::from_static("hub-tok"));
+        h.insert("cookie", HeaderValue::from_static("sid=1"));
+        h.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        let out = build_upstream_headers(&h, "remote-tok", false);
+        assert!(out.iter().any(|(k, v)| k == "x-agentsdock-token" && v == "remote-tok"));
+        assert!(!out.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("x-forwarded-for")));
+        assert_eq!(swap_token_query("a=1&token=old&b=2", "new"), "a=1&token=new&b=2");
+        let (protos, echo) = rewrite_ws_protocols(&["agentsdock-events-v1".into(), "agentsdock-token.aHVi".into()], "rem");
+        assert_eq!(echo.as_deref(), Some("agentsdock-token.aHVi"));
+        assert!(protos.iter().any(|p| p == "agentsdock-token.cmVt"));
+    }
+
+    #[tokio::test]
+    async fn end_to_end_http_credential_swap_auth_mismatch_timeout_and_ws_relay() {
+        let up_tok = "remote-secret-token-0123456789abcdef";
+        let up_app = Router::new()
+            .route("/api/health", get(|h: HeaderMap| async move {
+                if h.get("x-agentsdock-token").and_then(|v| v.to_str().ok()) == Some("remote-secret-token-0123456789abcdef") { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+            }))
+            .route("/api/sessions/s1/turns", post(|h: HeaderMap| async move {
+                Json(json!({ "seen_token": h.get("x-agentsdock-token").and_then(|v| v.to_str().ok()).unwrap_or("") }))
+            }))
+            .route("/api/slow", get(|| async { tokio::time::sleep(Duration::from_millis(300)).await; "slow" }))
+            .route("/api/ws/echo", get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut s| async move {
+                    if let Some(Ok(AxumWsMsg::Text(t))) = s.recv().await { let _ = s.send(AxumWsMsg::Text(format!("echo:{t}"))).await; }
+                })
+            }));
+        let up_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_l.local_addr().unwrap();
+        let up_srv = tokio::spawn(async move { let _ = axum::serve(up_l, up_app).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_tok = "hub-secret-token-0123456789abcdef0123";
+        let store = Arc::new(ServerStore::open(dir.path().join("s.sqlite3").to_str().unwrap(), "hub".into(), hub_tok.into()).unwrap());
+        let mgr = RemoteServerManager::new(store, dir.path().to_path_buf());
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cl = sync_hits.clone();
+        let tunnels = SshTunnelPool::new();
+        let pstate = RemoteProxyState::with_skills_hook(mgr.clone(), tunnels.clone(), Arc::new(move |_| { hits_cl.fetch_add(1, Ordering::SeqCst); }), Duration::from_millis(120));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(l, admin_router(mgr).merge(router_with_state(pstate))).await; });
+        let c = reqwest::Client::new();
+
+        let good: Value = c.post(format!("http://{addr}{ADMIN_PATH}")).header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{up_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": up_tok})).send().await.unwrap().json().await.unwrap();
+        let gid = good["id"].as_str().unwrap();
+        let bad: Value = c.post(format!("http://{addr}{ADMIN_PATH}")).header("X-AgentsDock-Token", hub_tok)
+            .json(&json!({"ssh_host": format!("http://{up_addr}"), "install_dir": "~/.agentsdock-server", "remote_port": 7850, "token": "wrong-secret-token-0123456789abcdef00"})).send().await.unwrap().json().await.unwrap();
+        let bid = bad["id"].as_str().unwrap();
+
+        let turn: Value = c.post(format!("http://{addr}{PROXY_PREFIX}/{gid}/api/sessions/s1/turns")).header("X-AgentsDock-Token", hub_tok).send().await.unwrap().json().await.unwrap();
+        assert_eq!(turn["seen_token"], up_tok);
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 1);
+
+        let mm = c.get(format!("http://{addr}{PROXY_PREFIX}/{bid}/api/health")).header("X-AgentsDock-Token", hub_tok).send().await.unwrap();
+        assert_eq!(mm.status(), 502);
+        assert_eq!(mm.json::<Value>().await.unwrap()["detail"]["code"], "remote_auth_mismatch");
+
+        let to = c.get(format!("http://{addr}{PROXY_PREFIX}/{gid}/api/slow")).header("X-AgentsDock-Token", hub_tok).send().await.unwrap();
+        assert_eq!(to.status(), 504);
+        assert_eq!(to.json::<Value>().await.unwrap()["detail"]["code"], "remote_timeout");
+
+        // Real WS echo relay through proxy
+        let mut ws_tcp = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {PROXY_PREFIX}/{gid}/api/ws/echo HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-AgentsDock-Token: {hub_tok}\r\n\r\n");
+        ws_tcp.write_all(req.as_bytes()).await.unwrap();
+        let (mut hdr, mut b) = (Vec::new(), [0u8; 1]);
+        while !hdr.ends_with(b"\r\n\r\n") { ws_tcp.read_exact(&mut b).await.unwrap(); hdr.push(b[0]); }
+        assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101"));
+        let mask = [1u8, 2, 3, 4];
+        let mut frame = vec![0x81, 0x82, mask[0], mask[1], mask[2], mask[3], b'h' ^ mask[0], b'i' ^ mask[1]];
+        ws_tcp.write_all(&frame).await.unwrap();
+        let mut rhdr = [0u8; 2];
+        ws_tcp.read_exact(&mut rhdr).await.unwrap();
+        frame = vec![0u8; (rhdr[1] & 0x7f) as usize];
+        ws_tcp.read_exact(&mut frame).await.unwrap();
+        assert_eq!(String::from_utf8(frame).unwrap(), "echo:hi");
+
+        tunnels.mark_down(gid, TunnelLane::Main, "ssh closed");
+        let unr = c.get(format!("http://{addr}{PROXY_PREFIX}/{gid}/api/health")).header("X-AgentsDock-Token", hub_tok).send().await.unwrap();
+        assert_eq!(unr.status(), 502);
+        assert_eq!(unr.json::<Value>().await.unwrap()["detail"]["code"], "remote_unreachable");
+
+        srv.abort();
+        up_srv.abort();
+    }
+}
