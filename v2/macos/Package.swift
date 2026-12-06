@@ -52,6 +52,7 @@ let package = Package(
                 .linkedLibrary("iconv"),
                 .linkedFramework("WebKit"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),

@@ -113,7 +113,25 @@ enum PreloadBridgeScript {
             `agentsdock-media://absolute/${enc(profileId)}/${profileGeneration}/${enc(sessionId)}/${enc(path)}`;
 
           // Polyfill Electron's <webview> tag cleanly in WebKit for BrowserSurface.tsx
-          // without violating CustomElementRegistry's hyphen requirement.
+          // without violating CustomElementRegistry's hyphen requirement. Remote loopback URLs
+          // are tunneled via /__bridge/browser-proxy/<surfaceId> when prepared.
+          const preparedBrowserSurfaces = new Map();
+          function rewriteProxiedUrl(partition, rawUrl) {
+            const urlStr = String(rawUrl || '');
+            const info = partition ? preparedBrowserSurfaces.get(partition) : null;
+            if (!info || !info.bridgeProxyPrefix) return urlStr;
+            try {
+              const u = new URL(urlStr);
+              const h = (u.hostname || '').toLowerCase();
+              const isLoop = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h.endsWith('.localhost');
+              if (isLoop) {
+                return BRIDGE_BASE + info.bridgeProxyPrefix
+                  + '?bridge_token=' + encodeURIComponent(BRIDGE_TOKEN)
+                  + '&target=' + encodeURIComponent(urlStr);
+              }
+            } catch (_) {}
+            return urlStr;
+          }
           function upgradeWebviewElement(el) {
             if (!el || el.__agentsDockWebviewUpgraded) return;
             el.__agentsDockWebviewUpgraded = true;
@@ -127,8 +145,12 @@ enum PreloadBridgeScript {
             f.style.flex = '1';
             f.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
             el.appendChild(f);
-            el.loadURL = async (url) => { el.__url = String(url || ''); f.src = el.__url; };
-            el.reload = () => { if (el.__url) f.src = el.__url; };
+            el.loadURL = async (url) => {
+              el.__url = String(url || '');
+              const part = el.getAttribute('partition') || '';
+              f.src = rewriteProxiedUrl(part, el.__url);
+            };
+            el.reload = () => { if (el.__url) void el.loadURL(el.__url); };
             el.stop = () => {};
             el.goBack = () => { try { f.contentWindow?.history.back(); } catch (_) {} };
             el.goForward = () => { try { f.contentWindow?.history.forward(); } catch (_) {} };
@@ -367,7 +389,13 @@ enum PreloadBridgeScript {
               export: (sessionId, format) => invoke('sessions:export', sessionId, format),
             },
             surfaces: {
-              prepareBrowser: (surfaceId, scope) => invoke('surfaces:browser:prepare', surfaceId, scope),
+              prepareBrowser: async (surfaceId, scope) => {
+                const res = await invoke('surfaces:browser:prepare', surfaceId, scope);
+                if (res && res.partition) {
+                  preparedBrowserSurfaces.set(res.partition, res);
+                }
+                return res;
+              },
               list: scope => invoke('surfaces:list', scope),
               create: (input, scope) => invoke('surfaces:create', input, scope),
               update: (surfaceId, patch, scope) => invoke('surfaces:update', surfaceId, patch, scope),
@@ -522,12 +550,34 @@ enum PreloadBridgeScript {
               findEvent: (sessionId, fileId) => invoke('files:event', sessionId, fileId),
               readText: (sessionId, file, requestId) => invoke('files:read-text', sessionId, file, requestId),
               cancelReadText: (sessionId, requestId) => invoke('files:read-text:cancel', sessionId, requestId),
-              save: (sessionId, file) => invokeNative('files:save', sessionId, file),
-              open: (sessionId, file) => invokeNative('files:open', sessionId, file),
+              save: async (sessionId, file) => {
+                const chosen = await invokeNative('files:save', sessionId, file);
+                if (!chosen) return null;
+                return invoke('files:download-to-path', sessionId, file, chosen);
+              },
+              open: async (sessionId, file) => {
+                const localPath = await invoke('files:download-to-path', sessionId, file);
+                if (localPath) await invokeNative('native:open-file-path', localPath);
+                return localPath;
+              },
               openLinked: (sessionId, target) => invokeNative('native:open-external', target),
-              openLocalPath: (_sessionId, target) => invokeNative('native:show-item', target),
-              reveal: (_sessionId, file) => invokeNative('native:show-item', (file && file.path) || ''),
-              beginDrag: async () => false,
+              openLocalPath: (_sessionId, target) => invokeNative('native:open-file-path', target),
+              reveal: async (sessionId, file) => {
+                const localPath = (file && file.path && String(file.path).startsWith('/'))
+                  ? String(file.path)
+                  : await invoke('files:download-to-path', sessionId, file);
+                if (localPath) await invokeNative('native:show-item', localPath);
+                return Boolean(localPath);
+              },
+              beginDrag: async (sessionId, file) => {
+                try {
+                  const localPath = await invoke('files:download-to-path', sessionId, file);
+                  if (!localPath) return false;
+                  return invokeNative('files:begin-drag', localPath);
+                } catch (_) {
+                  return false;
+                }
+              },
               mediaURL: buildMediaURL,
             },
             canvas: {
@@ -558,7 +608,11 @@ enum PreloadBridgeScript {
               previewAvailable: (scope, sessionId, path) => invoke('workspace:preview-available', scope, sessionId, path),
               mediaURL: buildWorkspaceMediaURL,
               absoluteMediaURL: buildAbsoluteMediaURL,
-              download: (sessionId, path) => invokeNative('files:save', sessionId, { path }),
+              download: async (sessionId, path) => {
+                const chosen = await invokeNative('files:save', sessionId, { path });
+                if (!chosen) return null;
+                return invoke('workspace:download-to-path', sessionId, path, chosen);
+              },
               create: (sessionId, path, kind) => invoke('workspace:create', sessionId, path, kind),
               write: (sessionId, path, content, expectedRevision) => invoke('workspace:write', sessionId, path, content, expectedRevision),
               overwrite: (sessionId, path, content) => invoke('workspace:overwrite', sessionId, path, content),
@@ -619,14 +673,14 @@ enum PreloadBridgeScript {
               openExternal: url => invokeNative('native:open-external', url),
               showItemInFolder: path => invokeNative('native:show-item', path),
               openInZed: input => invokeNative('native:open-in-zed', input),
-              zedWorkspaceFolders: () => Promise.resolve([]),
+              zedWorkspaceFolders: input => invoke('native:zed-workspace-folders', input),
               setBadge: count => invokeNative('native:set-badge', count),
               notify: payload => invokeNative('native:notify', payload),
               log: (scope, message, data) => invokeNative('native:log', scope, message, data),
               readClipboard: () => invokeNative('native:clipboard:read'),
               writeClipboard: text => invokeNative('native:clipboard:write', text),
-              getGlobalHotkey: () => Promise.resolve(null),
-              setGlobalHotkey: () => Promise.resolve(false),
+              getGlobalHotkey: () => invokeNative('native:global-hotkey:get'),
+              setGlobalHotkey: accelerator => invokeNative('native:global-hotkey:set', accelerator),
               readyForNotifications: () => invoke('native:notification:ready'),
               readyForSecurePeerInvite: () => invoke('native:secure-peer-invite:ready'),
               closeWindow: () => invokeNative('native:close-window'),

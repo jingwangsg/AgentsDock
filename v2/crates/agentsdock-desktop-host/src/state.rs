@@ -120,9 +120,13 @@ pub struct DesktopHostState {
     pub local_store: Mutex<LocalStore>,
     pub quic_client: DualTransportClient,
     pub event_tx: broadcast::Sender<HostEventEnvelope>,
+    pub updater: Arc<crate::updater::AppUpdater>,
+    pub browser_proxy: Arc<crate::browser_proxy::BrowserProxyManager>,
+    pub team_hub: Arc<crate::team_hub::TeamHubManager>,
 
     profiles: RwLock<Vec<StoredProfile>>,
     active_profile_id: RwLock<String>,
+    mirror_origin_profile_id: RwLock<Option<String>>,
     profile_generation: AtomicU64,
     runtimes: RwLock<HashMap<String, ProfileRuntime>>,
     preferences: RwLock<HashMap<String, Value>>,
@@ -186,6 +190,10 @@ impl DesktopHostState {
             );
         }
 
+        let updater = crate::updater::AppUpdater::new(user_data_dir.clone(), http.clone());
+        let browser_proxy = crate::browser_proxy::BrowserProxyManager::new();
+        let team_hub = crate::team_hub::TeamHubManager::new(user_data_dir.clone(), http.clone());
+
         let state = Arc::new(Self {
             user_data_dir,
             renderer_dir,
@@ -194,8 +202,12 @@ impl DesktopHostState {
             local_store: Mutex::new(local_store),
             quic_client: DualTransportClient::new()?,
             event_tx,
+            updater,
+            browser_proxy,
+            team_hub,
             profiles: RwLock::new(profiles),
             active_profile_id: RwLock::new(active_id),
+            mirror_origin_profile_id: RwLock::new(None),
             profile_generation: AtomicU64::new(1),
             runtimes: RwLock::new(runtimes),
             preferences: RwLock::new(preferences),
@@ -1352,7 +1364,151 @@ impl DesktopHostState {
         );
     }
 
+    pub fn server_supports_browser_tunnel_hosts(&self, profile_id: &str) -> bool {
+        let rt = self.runtimes.read();
+        rt.get(profile_id)
+            .and_then(|r| r.health.as_ref())
+            .and_then(|h| h.get("capabilities"))
+            .and_then(|c| c.get("browser_tunnel_hosts_v1"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn hub_local_token_files(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let hp = PathBuf::from(home);
+            for rel in [".agentsdock/env", ".agentsdock/token", ".agentsdock-v2-hub-7851/token"] {
+                let p = hp.join(rel);
+                if p.exists() {
+                    out.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn zed_workspace_folders(&self, _input: &Value) -> Vec<String> {
+        let mut folders = Vec::new();
+        let active_sid = self.selected_session_id.read().clone();
+        let pid = self.active_profile_id();
+        if let Some(rt) = self.runtimes.read().get(&pid) {
+            if let Some(sid) = active_sid {
+                if let Some(sess) = rt.sessions.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str())) {
+                    if let Some(cwd) = sess.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        folders.push(cwd.to_string());
+                    }
+                }
+            }
+            for sess in rt.sessions.iter().take(20) {
+                if let Some(cwd) = sess.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    if !folders.iter().any(|f| f == cwd) {
+                        folders.push(cwd.to_string());
+                    }
+                }
+            }
+        }
+        folders
+    }
+
+    pub fn start_mirror(&self, input: &Value) -> Result<Value> {
+        let url = input
+            .get("serverUrl")
+            .or_else(|| input.get("url"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("Mirror hub URL is required"))?;
+        let token = input
+            .get("accessToken")
+            .or_else(|| input.get("token"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Mirrored Hub");
+        let prev = self.active_profile_id();
+        *self.mirror_origin_profile_id.write() = Some(prev);
+        self.upsert_profile(
+            Some("mirror-hub"),
+            &json!({ "name": name, "serverUrl": url, "accessToken": token }),
+            true,
+        )
+    }
+
+    pub fn stop_mirror(self: &Arc<Self>) -> Result<Value> {
+        let origin = self.mirror_origin_profile_id.write().take();
+        let _ = self.remove_profile("mirror-hub");
+        if let Some(orig) = origin {
+            if self.profile_by_id(&orig).is_some() {
+                return self.switch_profile(&orig);
+            }
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Downloads a session attachment or workspace file from the active Hub into `dest_path`
+    /// (or a safe temporary file under `temp_dir()/AgentsDockFiles/` if `dest_path` is None).
+    pub async fn download_session_file_to_path(
+        &self,
+        session_id: &str,
+        file_obj: &Value,
+        dest_path: Option<&str>,
+    ) -> Result<String> {
+        let pid = self.active_profile_id();
+        let (hub_path, default_name) = if let Some(fid) = file_obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let fname = file_obj
+                .get("filename")
+                .or_else(|| file_obj.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("download.bin")
+                .to_string();
+            (
+                format!("/api/sessions/{}/files/{}", pct_encode(session_id), pct_encode(fid)),
+                fname,
+            )
+        } else if let Some(rel) = file_obj.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let fname = Path::new(rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            (
+                format!("/api/sessions/{}/workspace/download?path={}", pct_encode(session_id), pct_encode(rel)),
+                fname,
+            )
+        } else {
+            return Err(anyhow!("File descriptor missing id and path"));
+        };
+
+        let (status, _headers, bytes) = self.hub_raw_media(&pid, &hub_path, None).await?;
+        if status >= 400 {
+            return Err(anyhow!("Hub file download failed (HTTP {status})"));
+        }
+        let target = if let Some(d) = dest_path.filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(d);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            p
+        } else {
+            let safe_name: String = default_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+                .collect();
+            let dir = std::env::temp_dir()
+                .join("AgentsDockFiles")
+                .join(uuid::Uuid::new_v4().simple().to_string());
+            std::fs::create_dir_all(&dir)?;
+            dir.join(if safe_name.is_empty() { "file.bin".to_string() } else { safe_name })
+        };
+        std::fs::write(&target, &bytes)?;
+        Ok(target.to_string_lossy().into_owned())
+    }
+
     pub fn shutdown(&self) {
+        self.browser_proxy.dispose_all();
         if let Some(h) = self.hub_ws_abort.lock().take() {
             h.abort();
         }

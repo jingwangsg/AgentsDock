@@ -55,21 +55,47 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         "native:notification:ready" | "native:secure-peer-invite:ready" => Ok(json!(true)),
         "native:log" => Ok(Value::Null),
 
-        "updates:status" | "updates:check" | "updates:cancel" | "updates:retry-servers" => Ok(json!({
-            "state": "idle",
-            "channel": "direct",
-            "track": "beta",
-            "currentVersion": "2.0.0-webview",
-            "serverUpdates": [],
-        })),
-        "updates:set-track" => Ok(json!({
-            "state": "idle",
-            "channel": "direct",
-            "track": arg_opt_str(args, 0).unwrap_or("beta"),
-            "currentVersion": "2.0.0-webview",
-            "serverUpdates": [],
-        })),
-        "updates:install" => Ok(json!(false)),
+        "updates:status" => Ok(state.updater.status_json()),
+        "updates:check" => {
+            let status = state.updater.check(arg_opt_str(args, 0)).await;
+            state.emit("updates:status", status.clone());
+            Ok(status)
+        }
+        "updates:cancel" => {
+            let status = state.updater.cancel();
+            state.emit("updates:status", status.clone());
+            Ok(status)
+        }
+        "updates:set-track" => {
+            let track = arg_opt_str(args, 0).unwrap_or("beta");
+            let status = state.updater.set_track(track)?;
+            state.emit("updates:status", status.clone());
+            Ok(status)
+        }
+        "updates:install" => Ok(json!(state.updater.install()?)),
+        "updates:retry-servers" => {
+            let pid = arg_opt_str(args, 0);
+            match state
+                .hub_json(pid, Method::POST, "/api/admin/update/check", Some(json!({})), HubAuthMode::NativeAdmin)
+                .await
+            {
+                Ok(v) => {
+                    let list = v
+                        .get("server_updates")
+                        .or_else(|| v.get("updates"))
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    state.updater.set_server_updates(list, None);
+                }
+                Err(err) => {
+                    state.updater.set_server_updates(Vec::new(), Some(err.to_string()));
+                }
+            }
+            let status = state.updater.status_json();
+            state.emit("updates:status", status.clone());
+            Ok(status)
+        }
 
         "servers:list" => Ok(Value::Array(state.public_profiles())),
         "servers:get-active" => {
@@ -140,6 +166,12 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         }
         "server-setup:capabilities" => Ok(json!({ "available": false, "local": false, "ssh": false, "reason": "Use local Hub service manager" })),
         "server-setup:diagnostics" => Ok(json!({ "logPath": state.user_data_dir.join("webview.log").to_string_lossy() })),
+        "server-setup:run" => {
+            let _ = state
+                .hub_json(None, Method::GET, "/api/health", None, HubAuthMode::Bearer)
+                .await?;
+            Ok(json!({ "ok": true, "message": "Connected to local AgentsServer" }))
+        }
         "server-setup:cancel" | "server-setup:open-log" => Ok(json!(false)),
 
         // ── Hub & Remote Servers ────────────────────────────────────────────────────────────
@@ -147,7 +179,7 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             let p = state.active_profile()?;
             Ok(json!({ "url": p.server_url, "token": p.access_token }))
         }
-        "hub:local-token-files" => Ok(json!([])),
+        "hub:local-token-files" => Ok(json!(state.hub_local_token_files())),
         "hub:adopt-local-token" => {
             let tok = arg_str(args, 0);
             let pid = state.active_profile_id();
@@ -158,6 +190,33 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             state.hub_json(None, Method::POST, "/api/admin/restart", Some(json!({ "force": arg_bool(args, 0) })), HubAuthMode::NativeAdmin).await
         }
         "hub:copy-token" => Ok(json!(state.active_profile()?.access_token)),
+        "hub:start-mirror" => {
+            let res = state.start_mirror(&arg_val(args, 0))?;
+            let _ = state.bootstrap_active().await;
+            Ok(res)
+        }
+        "hub:stop-mirror" => {
+            let res = state.stop_mirror()?;
+            let _ = state.bootstrap_active().await;
+            Ok(res)
+        }
+        "files:download-to-path" => {
+            let sid = arg_str(args, 0);
+            let file_obj = arg_val(args, 1);
+            let dest = arg_opt_str(args, 2);
+            let saved = state.download_session_file_to_path(sid, &file_obj, dest).await?;
+            Ok(json!(saved))
+        }
+        "workspace:download-to-path" => {
+            let sid = arg_str(args, 0);
+            let rel_path = arg_str(args, 1);
+            let dest = arg_opt_str(args, 2);
+            let saved = state
+                .download_session_file_to_path(sid, &json!({ "path": rel_path }), dest)
+                .await?;
+            Ok(json!(saved))
+        }
+        "native:zed-workspace-folders" => Ok(json!(state.zed_workspace_folders(&arg_val(args, 0)))),
 
         "remote-servers:deploy" => {
             state.hub_json(None, Method::POST, "/api/admin/remote-servers/deploy", Some(arg_val(args, 0)), HubAuthMode::NativeAdmin).await
@@ -419,7 +478,23 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             let pid = scope_profile_id(args, 1);
             state.hub_json(pid, Method::DELETE, &format!("/api/surfaces/{}", pct_encode(arg_str(args, 0))), None, HubAuthMode::Bearer).await
         }
-        "surfaces:browser:prepare" => Ok(json!({ "partition": format!("webview:{}", arg_str(args, 0)), "proxyUrl": Value::Null })),
+        "surfaces:browser:prepare" => {
+            let surface_id = arg_str(args, 0);
+            let profile = match scope_profile_id(args, 1) {
+                Some(pid) => state.profile_by_id(pid).ok_or_else(|| anyhow!("Unknown profile {pid}"))?,
+                None => state.active_profile()?,
+            };
+            let all_hosts = state.server_supports_browser_tunnel_hosts(&profile.id);
+            let target = crate::browser_proxy::BrowserProxyTarget {
+                profile_id: profile.id,
+                hub_base_url: profile.server_url,
+                access_token: profile.access_token,
+                surface_id: surface_id.to_string(),
+                all_hosts,
+            };
+            let prepared = state.browser_proxy.prepare_surface(surface_id, target).await?;
+            Ok(serde_json::to_value(prepared)?)
+        }
 
         "folders:set-order" => {
             let pid = scope_profile_id(args, 0);
@@ -1057,22 +1132,9 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         "digest:send" => state.hub_json(None, Method::POST, "/api/digest/send", Some(arg_val(args, 0)), HubAuthMode::Bearer).await,
         "team:mail-hints:acknowledge-page" | "team:mail-hints:acknowledge-bulletin" => Ok(Value::Null),
 
-        // ── Team Hub & Secure Peer (direct Hub admin pass-through) ──────────────────────────
-        "team-hub:status" => Ok(json!({ "connected": false, "state": "disconnected", "binding": Value::Null })),
-        "team-hub:dispatch:availability" => Ok(json!({ "available": false })),
-        "team-hub:secure-peer:status" => {
-            state.hub_json(scope_profile_id(args, 0), Method::GET, "/api/admin/secure-peers/v1/status", None, HubAuthMode::NativeAdmin).await
-        }
-        "team-hub:secure-peer:host" => {
-            state.hub_json(scope_profile_id(args, 0), Method::PUT, "/api/admin/secure-peers/v1/host", Some(arg_val(args, 1)), HubAuthMode::NativeAdmin).await
-        }
-        "team-hub:secure-peer:list" => {
-            let pid = scope_profile_id(args, 0);
-            let q = build_query(&[("team_id", arg_opt_str(args, 1).map(String::from))]);
-            state.hub_json(pid, Method::GET, &format!("/api/admin/secure-peers/v1/peers{q}"), None, HubAuthMode::NativeAdmin).await
-        }
+        // ── Team Hub, Team Network & Secure Peer (all 75 channels) ──────────────────────────
         _ if channel.starts_with("team-hub:") => {
-            Err(anyhow!("Team Hub channel '{channel}' requires active Team Hub pairing"))
+            state.team_hub.dispatch(state, channel, args).await
         }
 
         _ => Err(anyhow!("Unsupported IPC channel: {channel}")),

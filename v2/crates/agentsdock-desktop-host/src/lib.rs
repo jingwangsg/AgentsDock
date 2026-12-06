@@ -1,8 +1,11 @@
 //! Loopback HTTP/SSE/WS desktop host + C-ABI entrypoints powering the macOS native
 //! `WKWebView` shell (`AgentsDockWebView.app`), eliminating Chromium & Node.js.
 
+pub mod browser_proxy;
 pub mod ipc;
 pub mod state;
+pub mod team_hub;
+pub mod updater;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -38,6 +41,7 @@ struct IpcCallRequest {
 struct BridgeQuery {
     bridge_token: Option<String>,
     theme: Option<String>,
+    target: Option<String>,
 }
 
 pub struct RunningDesktopHost {
@@ -66,6 +70,7 @@ pub fn build_router(state: Arc<DesktopHostState>) -> Router {
         .route("/__bridge/events", get(handle_sse_events))
         .route("/__bridge/media/*rest", get(handle_media_proxy))
         .route("/__bridge/canvas/:profile_id/:session_id/:name", get(handle_canvas_page))
+        .route("/__bridge/browser-proxy/:surface_id", get(handle_browser_proxy_http))
         .route("/", get(serve_index))
         .route("/*path", get(serve_renderer_asset))
         .with_state(state)
@@ -187,6 +192,22 @@ async fn handle_media_proxy(
         return (StatusCode::NOT_FOUND, "Invalid media path").into_response();
     }
     let kind = segs[0];
+    if kind == "team" && segs.len() >= 3 {
+        let team_id = pct_decode(segs[1]);
+        let att_id = pct_decode(segs[2]);
+        let safe_t: String = team_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let safe_a: String = att_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let path = state.user_data_dir.join("team-attachments").join(safe_t).join(safe_a);
+        return match std::fs::read(&path) {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => (StatusCode::NOT_FOUND, "Team attachment not cached").into_response(),
+        };
+    }
     let profile_id = pct_decode(segs[1]);
     let session_id = pct_decode(segs[3]);
     let item = pct_decode(&segs[4..].join("/"));
@@ -241,6 +262,80 @@ async fn handle_canvas_page(
         )
             .into_response(),
     }
+}
+
+/// Authenticated loopback HTTP bridge for WebKit `<webview>` iframes loading remote
+/// loopback URLs through a prepared BrowserProxy surface tunnel.
+async fn handle_browser_proxy_http(
+    State(state): State<Arc<DesktopHostState>>,
+    headers: HeaderMap,
+    Query(q): Query<BridgeQuery>,
+    AxumPath(surface_id): AxumPath<String>,
+) -> Response {
+    if !verify_bridge_token(&state, &headers, q.bridge_token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+    let Some(raw_target) = q.target.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "Missing target URL").into_response();
+    };
+    let parsed = match reqwest::Url::parse(raw_target) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+        _ => return (StatusCode::BAD_REQUEST, "Only http/https URLs are supported").into_response(),
+    };
+    let host = parsed.host_str().unwrap_or("");
+    if browser_proxy::is_non_canonical_numeric_host(host) {
+        return (StatusCode::FORBIDDEN, "Blocked non-canonical host").into_response();
+    }
+    let Some(target_cfg) = state.browser_proxy.lookup_target(&surface_id) else {
+        return (StatusCode::NOT_FOUND, "Browser surface not prepared").into_response();
+    };
+    let is_loop = browser_proxy::is_loopback_hostname(host);
+    if is_loop || target_cfg.all_hosts {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let ws_host = if is_loop { None } else { Some(host) };
+        // Open single-shot HTTP/1.1 request over the Hub WebSocket tunnel!
+        let Ok(mut ws) = browser_proxy::open_hub_browser_tunnel(&target_cfg, port, ws_host).await else {
+            return (StatusCode::BAD_GATEWAY, "Failed to open remote browser tunnel").into_response();
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let path_q = match parsed.query() {
+            Some(qs) => format!("{}?{qs}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        let req_bytes = format!(
+            "GET {path_q} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        );
+        if ws.send(WsMessage::Binary(req_bytes.into_bytes())).await.is_err() {
+            return (StatusCode::BAD_GATEWAY, "Tunnel write failed").into_response();
+        }
+        let mut raw = Vec::new();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let WsMessage::Binary(b) = msg {
+                raw.extend_from_slice(&b);
+                if raw.len() > 8 * 1024 * 1024 {
+                    break;
+                }
+            }
+        }
+        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..split]);
+            let body = raw[split + 4..].to_vec();
+            let mut ct = "text/html; charset=utf-8".to_string();
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-type") {
+                        ct = v.trim().to_string();
+                    }
+                }
+            }
+            let hv = HeaderValue::from_str(&ct)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            return (StatusCode::OK, [(header::CONTENT_TYPE, hv)], body).into_response();
+        }
+        return (StatusCode::BAD_GATEWAY, "Invalid upstream HTTP response").into_response();
+    }
+    (StatusCode::FORBIDDEN, "Direct host proxying not enabled for this surface").into_response()
 }
 
 async fn serve_index(State(state): State<Arc<DesktopHostState>>) -> Response {
@@ -549,6 +644,231 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pref["result"], "dark");
+
+        state.shutdown();
+        let _ = tx.send(());
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn updater_atom_semver_track_and_verified_download() {
+        let feed = r#"
+          <feed>
+            <entry><link href="https://github.com/ZhengyiLuo/AgentsDock/releases/tag/v2.0.1-beta.2"/></entry>
+            <entry><link href="https://github.com/ZhengyiLuo/AgentsDock/releases/tag/v2.0.1"/></entry>
+            <entry><link href="https://github.com/ZhengyiLuo/AgentsDock/releases/tag/v2.1.0-beta.1"/></entry>
+            <entry><link href="https://github.com/ZhengyiLuo/AgentsDock/releases/tag/v2.0.0"/></entry>
+          </feed>
+        "#;
+        // Stable promotion outranks same-core beta, while newer-core beta wins on beta track.
+        let beta_best = updater::newest_compatible_release_from_atom(feed).unwrap();
+        assert_eq!(beta_best.version, "2.1.0-beta.1");
+        assert_eq!(beta_best.track, "beta");
+
+        let stable_best = updater::newest_stable_release_from_atom(feed).unwrap();
+        assert_eq!(stable_best.version, "2.0.1");
+        assert_eq!(stable_best.track, "stable");
+
+        // Spin up local mock feed + package download server.
+        use sha2::{Digest, Sha256};
+        let pkg_bytes = b"mock-signed-pkg-payload-0123456789".to_vec();
+        let pkg_sha = hex::encode(Sha256::digest(&pkg_bytes));
+        let feed_owned = feed.to_string();
+        let pkg_clone = pkg_bytes.clone();
+        let mock_app = Router::new()
+            .route("/releases.atom", get(move || {
+                let f = feed_owned.clone();
+                async move { f }
+            }))
+            .route("/app.pkg", get(move || {
+                let p = pkg_clone.clone();
+                async move { p }
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move { let _ = axum::serve(listener, mock_app).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let up = updater::AppUpdater::new(dir.path().to_path_buf(), reqwest::Client::new());
+        let st = up.set_track("stable").unwrap();
+        assert_eq!(st["track"], "stable");
+        let checked = up.check(Some(&format!("http://{addr}/releases.atom"))).await;
+        assert_eq!(checked["state"], "available");
+        assert_eq!(checked["availableVersion"], "2.0.1");
+
+        // SHA-256 verification succeeds on matching hash and rejects corrupted hash.
+        let bad = up.download_package(&format!("http://{addr}/app.pkg"), Some("deadbeef")).await;
+        assert!(bad.is_err());
+        let good = up.download_package(&format!("http://{addr}/app.pkg"), Some(&pkg_sha)).await.unwrap();
+        assert!(good.exists());
+        assert_eq!(up.status_json()["state"], "downloaded");
+
+        let canceled = up.cancel();
+        assert_eq!(canceled["state"], "idle");
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_ssrf_guards_and_socks5_reject() {
+        assert!(browser_proxy::is_non_canonical_numeric_host("2130706433"));
+        assert!(browser_proxy::is_non_canonical_numeric_host("0177.0.0.1"));
+        assert!(!browser_proxy::is_non_canonical_numeric_host("127.0.0.1"));
+        assert!(browser_proxy::is_blocked_direct_dial_ip("169.254.169.254".parse().unwrap()));
+        assert!(browser_proxy::is_blocked_direct_dial_ip("fd00:ec2::254".parse().unwrap()));
+        assert!(browser_proxy::is_blocked_direct_dial_ip("0.0.0.0".parse().unwrap()));
+        assert!(!browser_proxy::is_blocked_direct_dial_ip("1.1.1.1".parse().unwrap()));
+
+        let mgr = browser_proxy::BrowserProxyManager::new();
+        let prep = mgr
+            .prepare_surface(
+                "surf-test",
+                browser_proxy::BrowserProxyTarget {
+                    profile_id: "p1".to_string(),
+                    hub_base_url: "http://127.0.0.1:1".to_string(),
+                    access_token: "tok".to_string(),
+                    surface_id: "surf-test".to_string(),
+                    all_hosts: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(prep.proxy_url.starts_with("socks5://127.0.0.1:"));
+
+        // Verify SOCKS5 rejects unspecified 0.0.0.0:80 with NOT_ALLOWED (0x02).
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", prep.socks_port)).await.unwrap();
+        s.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        s.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        s.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 80]).await.unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 2); // NOT_ALLOWED
+        mgr.dispose_all();
+    }
+
+    #[tokio::test]
+    async fn desktop_host_e2e_team_hub_secure_peer_and_media_range() {
+        let srv_dir = tempfile::tempdir().unwrap();
+        let server = RunningServer::start(agentsdock_server_rs::ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: srv_dir.path().to_path_buf(),
+            auth_token: "e2e-tok".to_string(),
+            server_name: "E2E Hub".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let ren_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ren_dir.path().join("index.html"), "<html>OK</html>").unwrap();
+
+        let (port, bridge_token, state, tx) = start_async(
+            data_dir.path().to_path_buf(),
+            ren_dir.path().to_path_buf(),
+            Some(format!("http://{}", server.http_addr)),
+            Some("e2e-tok".to_string()),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        let call = |channel: &str, args: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            let tok = bridge_token.clone();
+            let ch = channel.to_string();
+            async move {
+                client
+                    .post(format!("{base}/__bridge/ipc"))
+                    .header("X-AgentsDock-Bridge-Token", tok)
+                    .json(&json!({ "channel": ch, "args": args }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Bootstrap + create session in temp workspace containing a previewable media file
+        let ws_dir = tempfile::tempdir().unwrap();
+        let media_bytes: Vec<u8> = (0u8..64u8).collect();
+        std::fs::write(ws_dir.path().join("clip.pdf"), &media_bytes).unwrap();
+        assert_eq!(call("app:bootstrap", json!([])).await["ok"], true);
+        let sess = call(
+            "sessions:create",
+            json!([{ "title": "Media+Team", "backend": "codex", "cwd": ws_dir.path().to_string_lossy() }]),
+        )
+        .await;
+        assert_eq!(sess["ok"], true, "sess={sess}");
+        let sid = sess["result"]["id"].as_str().unwrap().to_string();
+
+        // 2. HTTP 206 Range seek through /__bridge/media/workspace/...
+        let range1 = client
+            .get(format!("{base}/__bridge/media/workspace/local-hub/1/{sid}/clip.pdf"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .header("Range", "bytes=0-15")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range1.status(), 206);
+        assert_eq!(range1.headers().get("accept-ranges").and_then(|v| v.to_str().ok()), Some("bytes"));
+        assert_eq!(range1.bytes().await.unwrap().as_ref(), &media_bytes[0..16]);
+
+        let range2 = client
+            .get(format!("{base}/__bridge/media/workspace/local-hub/1/{sid}/clip.pdf"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .header("Range", "bytes=16-31")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range2.status(), 206);
+        assert_eq!(range2.bytes().await.unwrap().as_ref(), &media_bytes[16..32]);
+
+        // 3. BrowserProxy surface preparation returns real local SOCKS5 port
+        let prep = call("surfaces:browser:prepare", json!(["surf-1", {}])).await;
+        assert_eq!(prep["ok"], true, "prep={prep}");
+        assert!(prep["result"]["proxyUrl"].as_str().unwrap().starts_with("socks5://127.0.0.1:"));
+
+        // 4. Secure Peer status via IPC -> Hub Realm 1 admin API
+        let sp = call("team-hub:secure-peer:status", json!([{}])).await;
+        assert_eq!(sp["ok"], true, "sp={sp}");
+
+        // 5. Team Hub host enable -> connect -> bootstrap -> workspace -> bulletin post/list!
+        let cfg = call(
+            "team-hub:server-role:configure",
+            json!([{}, { "role": "host", "serverName": "E2E Host", "networkName": "E2E Team" }]),
+        )
+        .await;
+        assert_eq!(cfg["ok"], true, "team-hub configure failed: {cfg}");
+        let boot = call(
+            "team-hub:bootstrap",
+            json!([{ "email": "owner@e2e.local", "displayName": "Owner", "deviceLabel": "WKWebView-Test" }]),
+        )
+        .await;
+        assert_eq!(boot["ok"], true, "team-hub bootstrap failed: {boot}");
+        assert_eq!(boot["result"]["status"]["authenticated"], true);
+        let teams = boot["result"]["teams"].as_array().unwrap();
+        assert!(!teams.is_empty());
+        let team_id = teams[0]["id"].as_str().unwrap().to_string();
+
+        let post = call(
+            "team-hub:network:bulletin:post",
+            json!([{}, { "teamId": team_id, "body": "Hello from WKWebView Rust host!" }]),
+        )
+        .await;
+        assert_eq!(post["ok"], true, "bulletin post failed: {post}");
+        let blt = call(
+            "team-hub:network:bulletin:list",
+            json!([{}, { "teamId": team_id, "afterSequence": 0, "limit": 20 }]),
+        )
+        .await;
+        assert_eq!(blt["ok"], true, "bulletin list failed: {blt}");
 
         state.shutdown();
         let _ = tx.send(());

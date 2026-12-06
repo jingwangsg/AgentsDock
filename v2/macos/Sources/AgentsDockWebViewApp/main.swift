@@ -16,6 +16,9 @@ private struct BridgeStartResponse: Decodable {
 final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
+    private var secondaryWindows: [NSWindow] = []
+    private var windowWebViews: [ObjectIdentifier: WKWebView] = [:]
+    private var hotkeyManager: GlobalHotkeyManager?
     private var hostHandle: UInt64 = 0
     private var bridgePort: UInt16 = 0
     private var bridgeToken: String = ""
@@ -55,6 +58,13 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
 
         setupMenuBar()
         setupWindowAndWebView()
+        if !isSmokeTest {
+            hotkeyManager = GlobalHotkeyManager(userDataDir: userDataDir) { [weak self] in
+                self?.bringToFront()
+            }
+        } else {
+            hotkeyManager = GlobalHotkeyManager(userDataDir: userDataDir) {}
+        }
 
         if let url = URL(string: "http://127.0.0.1:\(port)/") {
             webView.load(URLRequest(url: url))
@@ -66,9 +76,20 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hotkeyManager?.unregisterAll()
         if hostHandle != 0 {
             agentsdock_desktop_host_stop(hostHandle)
             hostHandle = 0
+        }
+    }
+
+    func bringToFront() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let target = NSApp.windows.first(where: { $0.isVisible }) ?? window {
+            if target.isMiniaturized {
+                target.deminiaturize(nil)
+            }
+            target.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -77,6 +98,11 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender !== window {
+            secondaryWindows.removeAll { $0 === sender }
+            windowWebViews.removeValue(forKey: ObjectIdentifier(sender))
+            return true
+        }
         if allowCloseNow || isSmokeTest {
             return true
         }
@@ -98,7 +124,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         return false
     }
 
-    private func setupWindowAndWebView() {
+    private func makeConfiguredWebView(frame: NSRect) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
@@ -123,6 +149,15 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             forURLScheme: "agentsdock-canvas"
         )
 
+        let wv = WKWebView(frame: frame, configuration: config)
+        wv.autoresizingMask = [.width, .height]
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.allowsBackForwardNavigationGestures = false
+        return wv
+    }
+
+    private func setupWindowAndWebView() {
         let frame = NSRect(x: 0, y: 0, width: 1360, height: 860)
         window = NSWindow(
             contentRect: frame,
@@ -140,18 +175,43 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             window.center()
         }
 
-        webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
-        webView.autoresizingMask = [.width, .height]
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = false
+        webView = makeConfiguredWebView(frame: window.contentView!.bounds)
         window.contentView?.addSubview(webView)
+        windowWebViews[ObjectIdentifier(window)] = webView
 
         if !isSmokeTest {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         } else {
             window.orderBack(nil)
+        }
+    }
+
+    @objc private func openNewWindow() {
+        let frame = NSRect(x: 0, y: 0, width: 1280, height: 820)
+        let win = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "AgentsDock"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.center()
+        let wv = makeConfiguredWebView(frame: win.contentView!.bounds)
+        win.contentView?.addSubview(wv)
+        secondaryWindows.append(win)
+        windowWebViews[ObjectIdentifier(win)] = wv
+        if let url = URL(string: "http://127.0.0.1:\(bridgePort)/") {
+            wv.load(URLRequest(url: url))
+        }
+        if !isSmokeTest {
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            win.orderBack(nil)
         }
     }
 
@@ -167,6 +227,16 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         appMenu.addItem(withTitle: "Quit AgentsDock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
+
+        // File menu (New Window Cmd+N, Close Window Cmd+W)
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        let newWinItem = NSMenuItem(title: "New Window", action: #selector(openNewWindow), keyEquivalent: "n")
+        newWinItem.target = self
+        fileMenu.addItem(newWinItem)
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
 
         // Edit menu (essential for Cmd+C/V/X/A/Z in WKWebView!)
         let editMenuItem = NSMenuItem()
@@ -194,7 +264,8 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     @objc private func reloadWebView() {
-        webView.reload()
+        let activeWv = NSApp.keyWindow.flatMap { windowWebViews[ObjectIdentifier($0)] } ?? webView
+        activeWv?.reload()
     }
 
     // Handle native macOS IPC calls from window.agentsDock.native / files.
@@ -203,17 +274,27 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
               let id = body["id"] as? Int,
               let channel = body["channel"] as? String else { return }
         let args = body["args"] as? [Any] ?? []
+        let targetWebView = message.webView ?? webView!
+        let targetWindow = targetWebView.window ?? window!
 
         switch channel {
         case "native:clipboard:read":
             let text = NSPasteboard.general.string(forType: .string) ?? ""
-            resolveNative(id: id, ok: true, result: text)
+            resolveNative(on: targetWebView, id: id, ok: true, result: text)
 
         case "native:clipboard:write":
             let text = (args.first as? String) ?? ""
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
-            resolveNative(id: id, ok: true, result: true)
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
+
+        case "native:global-hotkey:get":
+            let payload = hotkeyManager?.statePayload() ?? ["accelerator": NSNull(), "error": NSNull()]
+            resolveNative(on: targetWebView, id: id, ok: true, result: payload)
+
+        case "native:global-hotkey:set":
+            let payload = hotkeyManager?.setAccelerator(args.first) ?? ["accelerator": NSNull(), "error": "Hotkey manager unavailable"]
+            resolveNative(on: targetWebView, id: id, ok: true, result: payload)
 
         case "native:open-external":
             if let raw = args.first as? String,
@@ -221,17 +302,27 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                let scheme = url.scheme?.lowercased(),
                ["http", "https", "mailto"].contains(scheme) {
                 NSWorkspace.shared.open(url)
-                resolveNative(id: id, ok: true, result: true)
+                resolveNative(on: targetWebView, id: id, ok: true, result: true)
             } else {
-                resolveNative(id: id, ok: false, error: "Unsupported external URL")
+                resolveNative(on: targetWebView, id: id, ok: false, error: "Unsupported external URL")
+            }
+
+        case "native:open-file-path":
+            if let raw = args.first as? String, !raw.isEmpty {
+                let expanded = NSString(string: raw).expandingTildeInPath
+                NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+                resolveNative(on: targetWebView, id: id, ok: true, result: true)
+            } else {
+                resolveNative(on: targetWebView, id: id, ok: true, result: false)
             }
 
         case "native:show-item":
             if let path = args.first as? String, !path.isEmpty {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                resolveNative(id: id, ok: true, result: true)
+                let expanded = NSString(string: path).expandingTildeInPath
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
+                resolveNative(on: targetWebView, id: id, ok: true, result: true)
             } else {
-                resolveNative(id: id, ok: true, result: false)
+                resolveNative(on: targetWebView, id: id, ok: true, result: false)
             }
 
         case "native:open-in-zed":
@@ -241,12 +332,12 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 proc.arguments = ["zed", path]
                 try? proc.run()
             }
-            resolveNative(id: id, ok: true, result: true)
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "native:set-badge":
             let count = (args.first as? Int) ?? 0
             NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
-            resolveNative(id: id, ok: true, result: true)
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "native:notify":
             if let payload = args.first as? [String: Any] {
@@ -258,49 +349,66 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                 let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
                 UNUserNotificationCenter.current().add(req)
             }
-            resolveNative(id: id, ok: true, result: true)
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "native:log":
-            resolveNative(id: id, ok: true, result: true)
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "native:close-window":
-            allowCloseNow = true
-            window.close()
-            resolveNative(id: id, ok: true, result: true)
+            if targetWindow === window {
+                allowCloseNow = true
+            }
+            targetWindow.close()
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "native:close-flush-complete":
-            allowCloseNow = true
-            window.close()
-            resolveNative(id: id, ok: true, result: true)
+            if targetWindow === window {
+                allowCloseNow = true
+            }
+            targetWindow.close()
+            resolveNative(on: targetWebView, id: id, ok: true, result: true)
 
         case "files:choose":
             let panel = NSOpenPanel()
             panel.canChooseFiles = true
             panel.canChooseDirectories = false
             panel.allowsMultipleSelection = true
-            panel.beginSheetModal(for: window) { [weak self] resp in
+            panel.beginSheetModal(for: targetWindow) { [weak self] resp in
                 guard let self else { return }
                 let paths = resp == .OK ? panel.urls.map { $0.path } : []
-                self.resolveNative(id: id, ok: true, result: paths)
+                self.resolveNative(on: targetWebView, id: id, ok: true, result: paths)
             }
 
         case "files:save":
             let panel = NSSavePanel()
             if let file = args.count > 1 ? args[1] as? [String: Any] : nil,
-               let name = (file["name"] as? String) ?? (file["path"] as? String) {
+               let name = (file["name"] as? String) ?? (file["filename"] as? String) ?? (file["path"] as? String) {
                 panel.nameFieldStringValue = URL(fileURLWithPath: name).lastPathComponent
             }
-            panel.beginSheetModal(for: window) { [weak self] resp in
+            panel.beginSheetModal(for: targetWindow) { [weak self] resp in
                 guard let self else { return }
-                self.resolveNative(id: id, ok: true, result: resp == .OK ? (panel.url?.path ?? "") : NSNull())
+                self.resolveNative(on: targetWebView, id: id, ok: true, result: resp == .OK ? (panel.url?.path ?? "") : NSNull())
+            }
+
+        case "files:begin-drag":
+            if let path = args.first as? String, !path.isEmpty,
+               let event = NSApp.currentEvent {
+                let url = URL(fileURLWithPath: path) as NSURL
+                let item = NSDraggingItem(pasteboardWriter: url)
+                let icon = NSWorkspace.shared.icon(forFile: path)
+                item.setDraggingFrame(NSRect(x: 0, y: 0, width: 32, height: 32), contents: icon)
+                targetWebView.beginDraggingSession(with: [item], event: event, source: targetWebView as? NSDraggingSource ?? DummyDragSource.shared)
+                resolveNative(on: targetWebView, id: id, ok: true, result: true)
+            } else {
+                resolveNative(on: targetWebView, id: id, ok: true, result: false)
             }
 
         default:
-            resolveNative(id: id, ok: true, result: NSNull())
+            resolveNative(on: targetWebView, id: id, ok: true, result: NSNull())
         }
     }
 
-    private func resolveNative(id: Int, ok: Bool, result: Any = NSNull(), error: String? = nil) {
+    private func resolveNative(on wv: WKWebView, id: Int, ok: Bool, result: Any = NSNull(), error: String? = nil) {
         let resultJson: String
         if let data = try? JSONSerialization.data(withJSONObject: [result], options: []),
            let arrStr = String(data: data, encoding: .utf8),
@@ -317,7 +425,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             errJson = "null"
         }
         let js = "window.__agentsDockNativeResolve(\(id), \(ok ? "true" : "false"), \(resultJson), \(errJson));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        wv.evaluateJavaScript(js, completionHandler: nil)
     }
 
     // Open external target=_blank links in the user's default browser.
@@ -375,18 +483,36 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
                               gitBranch = g && (g.branch || (g.is_git_repo ? 'repo' : 'none'));
                             }
                           } catch (_) {}
+                          const hk0 = await window.agentsDock.native.getGlobalHotkey();
+                          const hk1 = await window.agentsDock.native.setGlobalHotkey('CommandOrControl+Shift+Option+K');
+                          await window.agentsDock.native.setGlobalHotkey(hk0 ? hk0.accelerator : null);
+                          const upd = await window.agentsDock.updates.status();
+                          const bp = await window.agentsDock.surfaces.prepareBrowser('smoke-browser', {});
+                          const th = await window.agentsDock.teamHub.status();
+                          const sp = await window.agentsDock.teamHub.securePeerStatus({});
+                          const zedFolders = await window.agentsDock.native.zedWorkspaceFolders({});
                           return JSON.stringify({
                             sessionCount: Array.isArray(sessions) ? sessions.length : 0,
                             timelineEvents: tl && Array.isArray(tl.events) ? tl.events.length : 0,
                             catalogOk: Boolean(catalog),
                             gitBranch,
+                            hotkeyOk: Boolean(hk1 && hk1.accelerator === 'CommandOrControl+Shift+Option+K' && !hk1.error),
+                            updaterTrack: upd && upd.track,
+                            browserProxyOk: Boolean(bp && typeof bp.proxyUrl === 'string' && bp.proxyUrl.startsWith('socks5://127.0.0.1:')),
+                            teamHubState: th && th.connectionState,
+                            securePeerOk: Boolean(sp),
+                            zedFoldersCount: Array.isArray(zedFolders) ? zedFolders.length : 0,
                           });
                         })()
                         """
+                        // Also exercise real multi-window creation & teardown in smoke test.
+                        self.openNewWindow()
+                        let multiWindowCount = 1 + self.secondaryWindows.count
+                        for w in self.secondaryWindows { w.close() }
                         self.webView.callAsyncJavaScript("return await " + verifyJs, arguments: [:], in: nil, in: .page) { result in
-                            var liveExtra = ""
+                            var liveExtra = " windows=\(multiWindowCount)"
                             if case .success(let val) = result, let s = val as? String {
-                                liveExtra = " live=" + s
+                                liveExtra += " live=" + s
                             }
                             let pid = ProcessInfo.processInfo.processIdentifier
                             let rssProc = Process()
@@ -486,6 +612,14 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             }
         }
         return "\(cwd)/electron/out/renderer"
+    }
+}
+
+@MainActor
+private final class DummyDragSource: NSObject, NSDraggingSource {
+    static let shared = DummyDragSource()
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
     }
 }
 
