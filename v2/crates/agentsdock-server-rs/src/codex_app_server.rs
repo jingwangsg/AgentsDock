@@ -1,0 +1,750 @@
+//! Persistent multiplexed `codex app-server` JSON-RPC 2.0 supervisor, thread LRU cache,
+//! canonical event projector, 7-method interactive approval/question RPC registry,
+//! binary & login hot process handoff (`RETIRED_MANAGERS`), and `codex_history_repair` /
+//! `exec` rollover recovery helpers (`D-02`, `A-10`).
+
+use agentsdock_proto::{Backend, Event};
+use anyhow::{anyhow, bail, Result};
+use chrono::Utc;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use uuid::Uuid;
+
+pub const CODEX_INTERACTION_METHODS: &[&str] = &[
+    "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+    "item/tool/requestUserInput", "item/permissions/requestApproval",
+    "mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval",
+];
+const SCRUBBED_ENV_KEYS: &[&str] = &[
+    "AGENTSDOCK_TOKEN", "AGENTSDOCK_AGENT_TOKEN", "AGENTSDOCK_PUBLISH_TOKEN",
+    "AGENTSDOCK_GEMINI_INFERENCE_KEY", "AGENTSDOCK_PROVIDER_AUTHORITY_FILE",
+    "ZENITHDOCK_TOKEN", "ZENITHDOCK_AGENT_TOKEN", "ZENITHBOT_TOKEN", "ZENITHBOT_AGENT_TOKEN",
+    "CLAUDECODE", "CLAUDECODE_ENTRYPOINT", "TMUX", "TMUX_PANE",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexBinaryIdentity { pub resolved_path: String, pub dev: u64, pub ino: u64, pub size: u64, pub mtime_ns: i128, pub version: String }
+impl CodexBinaryIdentity { pub fn as_tuple(&self) -> (&str, u64, u64, u64, i128, &str) { (&self.resolved_path, self.dev, self.ino, self.size, self.mtime_ns, &self.version) } }
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginRevision(Vec<u8>);
+impl std::fmt::Debug for LoginRevision { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LoginRevision(<redacted>)") } }
+
+fn revision_hmac_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| { let mut h = Sha256::new(); h.update(Uuid::new_v4().as_bytes()); h.update(Uuid::new_v4().as_bytes()); h.finalize().into() })
+}
+fn resolve_on_path(bin: &str) -> Option<PathBuf> {
+    let p = Path::new(bin);
+    if p.components().count() > 1 { return p.is_file().then(|| p.to_path_buf()); }
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|c| c.is_file())
+}
+/// Probe the Codex launcher and version (`(resolved_path, dev, ino, size, mtime_ns, version)`).
+pub fn codex_binary_identity(codex_bin: Option<&str>) -> Option<CodexBinaryIdentity> {
+    let exe = resolve_on_path(codex_bin.filter(|s| !s.trim().is_empty()).unwrap_or("codex"))?;
+    let resolved = std::fs::canonicalize(&exe).ok()?;
+    let meta = std::fs::metadata(&resolved).ok()?;
+    let out = std::process::Command::new(&exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().ok()?;
+    if !out.status.success() { return None; }
+    let text = String::from_utf8_lossy(if !out.stdout.is_empty() { &out.stdout } else { &out.stderr });
+    let version: String = text.lines().next().unwrap_or("").trim().chars().take(128).collect();
+    if version.is_empty() { return None; }
+    #[cfg(unix)]
+    let (dev, ino, size, mtime_ns) = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino(), meta.size(), (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128)) };
+    #[cfg(not(unix))]
+    let (dev, ino, size, mtime_ns) = (0u64, 0u64, meta.len(), 0i128);
+    Some(CodexBinaryIdentity { resolved_path: resolved.to_string_lossy().to_string(), dev, ino, size, mtime_ns, version })
+}
+fn read_bounded_private(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(nix::libc::O_NONBLOCK); }
+    let f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() as usize > max_bytes { return None; }
+    let mut buf = Vec::new();
+    f.take((max_bytes + 1) as u64).read_to_end(&mut buf).ok()?;
+    (buf.len() <= max_bytes).then_some(buf)
+}
+fn codex_home_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(d) = override_dir { return Some(d.to_path_buf()); }
+    if let Ok(loc) = std::env::var("CODEX_HOME") { if !loc.trim().is_empty() { return Some(PathBuf::from(loc.trim())); } }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
+}
+fn decode_b64url(input: &str) -> Option<Vec<u8>> {
+    let (mut out, mut buf, mut bits) = (Vec::with_capacity((input.len() * 3) / 4), 0u32, 0u32);
+    for b in input.bytes() {
+        let v = match b { b'A'..=b'Z' => b - b'A', b'a'..=b'z' => b - b'a' + 26, b'0'..=b'9' => b - b'0' + 52, b'-' | b'+' => 62, b'_' | b'/' => 63, b'=' => continue, _ => return None };
+        buf = (buf << 6) | (v as u32); bits += 6;
+        if bits >= 8 { bits -= 8; out.push(((buf >> bits) & 0xff) as u8); }
+    }
+    Some(out)
+}
+
+/// Conservative process-private login revision digest (never exposes secrets or account IDs).
+pub fn native_login_revision(codex_home: Option<&Path>) -> Option<LoginRevision> {
+    let root = codex_home_dir(codex_home)?;
+    if let Some(cfg) = read_bounded_private(&root.join("config.toml"), 128 * 1024) {
+        if String::from_utf8_lossy(&cfg).lines().any(|l| { let t = l.trim(); t.starts_with("cli_auth_credentials_store") && !t.contains("\"file\"") }) {
+            return None;
+        }
+    }
+    let data: serde_json::Value = serde_json::from_slice(&read_bounded_private(&root.join("auth.json"), 128 * 1024)?).ok()?;
+    let id_str = if let Some(k) = data.get("OPENAI_API_KEY").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        format!("apiKey:{k}")
+    } else {
+        let tokens = data.get("tokens")?.as_object()?;
+        let mut parts = tokens.get("id_token")?.as_str()?.split('.');
+        let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
+        let claims: serde_json::Value = serde_json::from_slice(&decode_b64url(payload)?).ok()?;
+        let sub = claims.get("sub")?.as_str()?;
+        let acct = tokens.get("account_id").and_then(|v| v.as_str())
+            .or_else(|| claims.pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id").and_then(|v| v.as_str()))?;
+        let auth_time = claims.get("auth_time").and_then(|v| v.as_i64()).unwrap_or(0);
+        format!("chatgpt:{acct}:{sub}:{auth_time}")
+    };
+    let canon = std::fs::canonicalize(&root).unwrap_or(root);
+    let mut h = Sha256::new();
+    h.update(revision_hmac_key());
+    h.update(canon.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    h.update(id_str.as_bytes());
+    Some(LoginRevision(h.finalize().to_vec()))
+}
+
+pub fn default_decline_response(method: &str) -> Result<serde_json::Value> {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => Ok(serde_json::json!({ "decision": "decline" })),
+        "applyPatchApproval" | "execCommandApproval" => Ok(serde_json::json!({ "decision": "denied" })),
+        "item/tool/requestUserInput" => Ok(serde_json::json!({ "answers": {} })),
+        "mcpServer/elicitation/request" => Ok(serde_json::json!({ "action": "decline" })),
+        "item/permissions/requestApproval" => Ok(serde_json::json!({ "permissions": {}, "scope": "turn", "strictAutoReview": false })),
+        _ => bail!("AgentsServer does not handle server request {method}"),
+    }
+}
+
+pub fn validate_interaction_response(method: &str, response: &serde_json::Value) -> Result<serde_json::Value> {
+    let Some(obj) = response.as_object() else { bail!("Codex interaction response must be a JSON object"); };
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => { if !obj.contains_key("decision") { bail!("Approval response requires decision"); } Ok(response.clone()) }
+        "applyPatchApproval" | "execCommandApproval" => {
+            let dec = obj.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(dec, "approved" | "approved_for_session" | "denied" | "abort") { bail!("Invalid legacy approval decision"); }
+            Ok(serde_json::json!({ "decision": dec }))
+        }
+        "item/tool/requestUserInput" => { if !obj.get("answers").map(|v| v.is_object()).unwrap_or(false) { bail!("User input response requires answers object"); } Ok(response.clone()) }
+        "item/permissions/requestApproval" => { if !obj.get("permissions").map(|v| v.is_object()).unwrap_or(false) { bail!("Permissions approval response requires permissions object"); } Ok(response.clone()) }
+        "mcpServer/elicitation/request" => {
+            let a = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(a, "accept" | "decline" | "cancel") { bail!("invalid MCP elicitation action"); }
+            if a == "accept" && !obj.contains_key("content") { bail!("accepted MCP elicitation requires content"); }
+            Ok(response.clone())
+        }
+        _ => bail!("Unsupported interaction method {method}"),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicCodexInteraction { pub interaction_id: String, pub session_id: String, pub thread_id: Option<String>, pub turn_id: Option<String>, pub method: String, pub params: serde_json::Value, pub created_at: String, pub resolved: bool }
+struct PendingInteractionEntry { public: PublicCodexInteraction, responder: Option<oneshot::Sender<serde_json::Value>> }
+#[derive(Default)]
+pub struct PendingInteractionRegistry { entries: Mutex<HashMap<String, PendingInteractionEntry>> }
+
+impl PendingInteractionRegistry {
+    pub fn register(&self, session_id: String, thread_id: Option<String>, turn_id: Option<String>, method: String, params: serde_json::Value) -> (PublicCodexInteraction, oneshot::Receiver<serde_json::Value>) {
+        let id = format!("cxi_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let public = PublicCodexInteraction { interaction_id: id.clone(), session_id, thread_id, turn_id, method, params, created_at: Utc::now().to_rfc3339(), resolved: false };
+        let (tx, rx) = oneshot::channel();
+        self.entries.lock().insert(id, PendingInteractionEntry { public: public.clone(), responder: Some(tx) });
+        (public, rx)
+    }
+
+    pub fn list_for_session(&self, session_id: &str) -> Vec<PublicCodexInteraction> {
+        self.entries.lock().values().filter(|e| e.public.session_id == session_id && !e.public.resolved).map(|e| e.public.clone()).collect()
+    }
+
+    pub fn pending_count(&self) -> usize { self.entries.lock().values().filter(|e| !e.public.resolved).count() }
+
+    pub fn resolve(&self, session_id: &str, interaction_id: &str, response: &serde_json::Value) -> Result<PublicCodexInteraction> {
+        let mut g = self.entries.lock();
+        let entry = g.get_mut(interaction_id).filter(|e| e.public.session_id == session_id).ok_or_else(|| anyhow!("interaction not found"))?;
+        if entry.public.resolved { bail!("interaction already resolved"); }
+        let validated = validate_interaction_response(&entry.public.method, response)?;
+        entry.public.resolved = true;
+        if let Some(tx) = entry.responder.take() { let _ = tx.send(validated); }
+        Ok(entry.public.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexNotification { pub seq: u64, pub method: String, pub params: serde_json::Value }
+
+#[derive(Debug, Clone, Default)]
+pub struct ThreadStartOptions { pub cwd: String, pub model: Option<String>, pub effort: Option<String>, pub service_tier: Option<String>, pub approval_policy: Option<String>, pub sandbox_mode: Option<String>, pub codex_permission_profile: Option<String>, pub codex_approvals_reviewer: Option<String>, pub developer_instructions: Option<String>, pub config: Option<serde_json::Value> }
+#[derive(Debug, Clone)]
+pub struct ActiveTurnHandle { pub thread_id: String, pub turn_id: String, pub generation: u64, pub provisional: bool }
+#[derive(Debug, Clone)]
+pub struct CodexRpcError { pub code: i64, pub message: String, pub safe_to_retry: bool }
+impl std::fmt::Display for CodexRpcError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Codex RPC error {}: {}", self.code, self.message) } }
+impl std::error::Error for CodexRpcError {}
+
+struct SupervisorInner { stdin_tx: Option<mpsc::UnboundedSender<String>>, child: Option<Child>, generation: u64, next_id: u64, pending: HashMap<u64, oneshot::Sender<std::result::Result<serde_json::Value, CodexRpcError>>>, loaded_threads: VecDeque<String>, thread_sessions: HashMap<String, String>, active_turns: HashMap<String, ActiveTurnHandle>, stderr_tail: VecDeque<String>, binary_identity: Option<CodexBinaryIdentity>, login_revision: Option<LoginRevision> }
+
+/// Persistent multiplexed `codex app-server` JSON-RPC 2.0 supervisor.
+pub struct CodexAppServerSupervisor { codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, interactive_mode: AtomicBool, request_timeout: Duration, notification_seq: AtomicU64, notif_tx: broadcast::Sender<CodexNotification>, pub interactions: Arc<PendingInteractionRegistry>, inner: Arc<Mutex<SupervisorInner>>, start_lock: tokio::sync::Mutex<()> }
+
+impl CodexAppServerSupervisor {
+    pub fn new(codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize) -> Arc<Self> {
+        let (notif_tx, _) = broadcast::channel(1024);
+        Arc::new(Self {
+            codex_bin, extra_args, cwd, max_loaded_threads: max_loaded_threads.max(1),
+            interactive_mode: AtomicBool::new(false), request_timeout: Duration::from_secs(30),
+            notification_seq: AtomicU64::new(0), notif_tx,
+            interactions: Arc::new(PendingInteractionRegistry::default()),
+            inner: Arc::new(Mutex::new(SupervisorInner {
+                stdin_tx: None, child: None, generation: 0, next_id: 0, pending: HashMap::new(),
+                loaded_threads: VecDeque::new(), thread_sessions: HashMap::new(),
+                active_turns: HashMap::new(), stderr_tail: VecDeque::new(),
+                binary_identity: None, login_revision: None,
+            })),
+            start_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn set_interactive(&self, enabled: bool) { self.interactive_mode.store(enabled, Ordering::Release); }
+    pub fn generation(&self) -> u64 { self.inner.lock().generation }
+    pub fn ready(&self) -> bool { self.inner.lock().stdin_tx.is_some() }
+    pub fn is_thread_loaded(&self, thread_id: &str) -> bool { self.inner.lock().loaded_threads.iter().any(|t| t == thread_id) }
+    pub fn active_turn_count(&self) -> usize { self.inner.lock().active_turns.len() }
+    pub fn pending_rpc_count(&self) -> usize { self.inner.lock().pending.len() }
+    pub fn loaded_threads(&self) -> Vec<String> { self.inner.lock().loaded_threads.iter().cloned().collect() }
+    pub fn bind_thread_session(&self, thread_id: &str, session_id: &str) { self.inner.lock().thread_sessions.insert(thread_id.to_string(), session_id.to_string()); }
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<CodexNotification> { self.notif_tx.subscribe() }
+    pub fn current_notification_seq(&self) -> u64 { self.notification_seq.load(Ordering::Acquire) }
+    pub fn stderr_tail(&self) -> Vec<String> { self.inner.lock().stderr_tail.iter().cloned().collect() }
+
+    fn touch_thread_lru(&self, thread_id: &str) -> Option<String> {
+        let mut g = self.inner.lock();
+        g.loaded_threads.retain(|t| t != thread_id);
+        g.loaded_threads.push_back(thread_id.to_string());
+        if g.loaded_threads.len() > self.max_loaded_threads {
+            let cand = g.loaded_threads.iter().find(|t| !g.active_turns.contains_key(*t)).cloned();
+            if let Some(evict) = cand { g.loaded_threads.retain(|t| t != &evict); return Some(evict); }
+        }
+        None
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<()> {
+        let _guard = self.start_lock.lock().await;
+        if self.ready() { return Ok(()); }
+        let mut cmd = Command::new(&self.codex_bin);
+        if self.extra_args.is_empty() { cmd.arg("app-server"); } else { cmd.args(&self.extra_args); }
+        cmd.current_dir(&self.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        for k in SCRUBBED_ENV_KEYS { cmd.env_remove(k); }
+        for (k, _) in std::env::vars() { if k.starts_with("ZENITHDOCK_") || k.starts_with("ZENITHBOT_") { cmd.env_remove(k); } }
+        let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to spawn codex app-server: {e}"))?;
+        let mut child_in = child.stdin.take().ok_or_else(|| anyhow!("missing codex stdin"))?;
+        let child_out = child.stdout.take().ok_or_else(|| anyhow!("missing codex stdout"))?;
+        let child_err = child.stderr.take();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let generation = {
+            let mut g = self.inner.lock();
+            g.generation += 1; g.stdin_tx = Some(tx); g.child = Some(child);
+            g.binary_identity = codex_binary_identity(Some(&self.codex_bin));
+            g.login_revision = native_login_revision(None);
+            g.generation
+        };
+        tokio::spawn(async move { while let Some(line) = rx.recv().await { if child_in.write_all(line.as_bytes()).await.is_err() || child_in.flush().await.is_err() { break; } } });
+        let err_inner = self.inner.clone();
+        tokio::spawn(async move {
+            if let Some(se) = child_err {
+                let mut rdr = BufReader::new(se).lines();
+                while let Ok(Some(line)) = rdr.next_line().await {
+                    let mut g = err_inner.lock();
+                    if g.stderr_tail.len() >= 64 { g.stderr_tail.pop_front(); }
+                    g.stderr_tail.push_back(line);
+                }
+            }
+        });
+        let sup = self.clone();
+        tokio::spawn(async move {
+            let mut rdr = BufReader::new(child_out).lines();
+            while let Ok(Some(line)) = rdr.next_line().await {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+                if val.get("method").is_none() {
+                    if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                        if let Some(w) = sup.inner.lock().pending.remove(&id) {
+                            let res = match val.get("error") {
+                                Some(err) => Err(CodexRpcError { code: err.get("code").and_then(|v| v.as_i64()).unwrap_or(-32000), message: err.get("message").and_then(|v| v.as_str()).unwrap_or("codex error").into(), safe_to_retry: false }),
+                                None => Ok(val.get("result").cloned().unwrap_or_else(|| serde_json::json!({}))),
+                            };
+                            let _ = w.send(res);
+                        }
+                    }
+                } else if let Some(req_id) = val.get("id").cloned() {
+                    let (method, params, sup_req) = (val.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string(), val.get("params").cloned().unwrap_or_else(|| serde_json::json!({})), sup.clone());
+                    tokio::spawn(async move {
+                        let reply = if sup_req.interactive_mode.load(Ordering::Acquire) && CODEX_INTERACTION_METHODS.contains(&method.as_str()) {
+                            let tid = params.get("threadId").and_then(|v| v.as_str()).map(ToString::to_string);
+                            let turn_id = params.get("turnId").and_then(|v| v.as_str()).map(ToString::to_string);
+                            let sid = tid.as_deref().and_then(|t| sup_req.inner.lock().thread_sessions.get(t).cloned()).unwrap_or_else(|| "unknown".into());
+                            let (_, rx) = sup_req.interactions.register(sid, tid, turn_id, method.clone(), params);
+                            match tokio::time::timeout(Duration::from_secs(600), rx).await { Ok(Ok(res)) => Ok(res), _ => default_decline_response(&method) }
+                        } else { default_decline_response(&method) };
+                        let env = match reply {
+                            Ok(result) => serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "result": result }),
+                            Err(e) => serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "error": { "code": -32601, "message": e.to_string() } }),
+                        };
+                        if let Some(tx) = sup_req.inner.lock().stdin_tx.clone() { let _ = tx.send(format!("{env}\n")); }
+                    });
+                } else {
+                    let (method, params) = (val.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string(), val.get("params").cloned().unwrap_or_else(|| serde_json::json!({})));
+                    let seq = sup.notification_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    if method == "turn/started" {
+                        if let (Some(tid), Some(turn_id)) = (params.get("threadId").and_then(|v| v.as_str()), params.pointer("/turn/id").or_else(|| params.get("turnId")).and_then(|v| v.as_str())) {
+                            if let Some(h) = sup.inner.lock().active_turns.get_mut(tid) { if h.turn_id.is_empty() { h.turn_id = turn_id.to_string(); h.provisional = false; } }
+                        }
+                    } else if method == "turn/completed" || method == "turn/failed" {
+                        if let Some(tid) = params.get("threadId").and_then(|v| v.as_str()) { sup.inner.lock().active_turns.remove(tid); }
+                    }
+                    let _ = sup.notif_tx.send(CodexNotification { seq, method, params });
+                }
+            }
+            let mut g = sup.inner.lock();
+            if g.generation == generation {
+                g.stdin_tx = None;
+                for (_, w) in g.pending.drain() { let _ = w.send(Err(CodexRpcError { code: -32000, message: "codex app-server disconnected".into(), safe_to_retry: false })); }
+                g.active_turns.clear();
+            }
+        });
+        let _ = self.request_raw("initialize", serde_json::json!({ "clientInfo": { "name": "AgentsServer", "version": "2.0.0" }, "capabilities": { "experimentalApi": true } }), Duration::from_secs(15)).await?;
+        let _ = self.notify("initialized", serde_json::json!({})).await;
+        Ok(())
+    }
+
+    pub async fn close(&self) {
+        let child = {
+            let mut g = self.inner.lock();
+            g.stdin_tx = None;
+            g.loaded_threads.clear();
+            g.active_turns.clear();
+            for (_, w) in g.pending.drain() { let _ = w.send(Err(CodexRpcError { code: -32000, message: "codex app-server closed".into(), safe_to_retry: false })); }
+            g.child.take()
+        };
+        if let Some(mut c) = child { let _ = c.kill().await; let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await; }
+    }
+
+    pub async fn retire_generation(&self, expected: u64) -> bool {
+        if self.generation() != expected { return false; }
+        self.close().await;
+        true
+    }
+
+    pub async fn notify(&self, method: &str, params: serde_json::Value) -> Result<()> {
+        let tx = self.inner.lock().stdin_tx.clone().ok_or_else(|| anyhow!("codex app-server not started"))?;
+        tx.send(format!("{}\n", serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params }))).map_err(|_| anyhow!("stdin closed"))
+    }
+
+    async fn request_raw(&self, method: &str, params: serde_json::Value, timeout: Duration) -> std::result::Result<serde_json::Value, CodexRpcError> {
+        let (req_id, tx, rx) = {
+            let mut g = self.inner.lock();
+            let Some(stdin_tx) = g.stdin_tx.clone() else { return Err(CodexRpcError { code: -32000, message: "not started".into(), safe_to_retry: true }); };
+            g.next_id += 1;
+            let id = g.next_id;
+            let (otx, orx) = oneshot::channel();
+            g.pending.insert(id, otx);
+            (id, stdin_tx, orx)
+        };
+        if tx.send(format!("{}\n", serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }))).is_err() {
+            self.inner.lock().pending.remove(&req_id);
+            return Err(CodexRpcError { code: -32000, message: "stdin closed".into(), safe_to_retry: true });
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(CodexRpcError { code: -32000, message: "disconnected".into(), safe_to_retry: false }),
+            Err(_) => { self.inner.lock().pending.remove(&req_id); Err(CodexRpcError { code: -32001, message: format!("timeout: {method}"), safe_to_retry: false }) }
+        }
+    }
+
+    pub async fn request(self: &Arc<Self>, method: &str, params: serde_json::Value) -> std::result::Result<serde_json::Value, CodexRpcError> {
+        if !self.ready() { self.start().await.map_err(|e| CodexRpcError { code: -32000, message: e.to_string(), safe_to_retry: true })?; }
+        self.request_raw(method, params, self.request_timeout).await
+    }
+
+    pub async fn start_thread(self: &Arc<Self>, opts: ThreadStartOptions) -> Result<String> {
+        let mut p = serde_json::Map::from_iter([("cwd".into(), serde_json::json!(opts.cwd))]);
+        for (k, v) in [
+            ("model", opts.model), ("effort", opts.effort), ("serviceTier", opts.service_tier),
+            ("approvalPolicy", opts.approval_policy), ("sandbox", opts.sandbox_mode),
+            ("permissionProfile", opts.codex_permission_profile), ("approvalsReviewer", opts.codex_approvals_reviewer),
+            ("developerInstructions", opts.developer_instructions),
+        ] { if let Some(val) = v { p.insert(k.into(), serde_json::json!(val)); } }
+        if let Some(cfg) = opts.config { p.insert("config".into(), cfg); }
+        let res = self.request("thread/start", serde_json::Value::Object(p)).await?;
+        let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing thread id"))?.to_string();
+        if let Some(evict) = self.touch_thread_lru(&tid) { let _ = self.unsubscribe_thread(&evict).await; }
+        Ok(tid)
+    }
+
+    pub async fn resume_thread(self: &Arc<Self>, thread_id: &str, overrides: serde_json::Value) -> Result<String> {
+        let mut p = overrides.as_object().cloned().unwrap_or_default();
+        p.insert("threadId".into(), serde_json::json!(thread_id));
+        let res = self.request("thread/resume", serde_json::Value::Object(p)).await?;
+        let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).unwrap_or(thread_id).to_string();
+        if let Some(evict) = self.touch_thread_lru(&tid) { let _ = self.unsubscribe_thread(&evict).await; }
+        Ok(tid)
+    }
+
+    pub async fn fork_thread(self: &Arc<Self>, source_thread_id: &str, overrides: serde_json::Value) -> Result<String> {
+        let mut p = overrides.as_object().cloned().unwrap_or_default();
+        p.insert("threadId".into(), serde_json::json!(source_thread_id));
+        let res = self.request("thread/fork", serde_json::Value::Object(p)).await?;
+        let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing fork thread id"))?.to_string();
+        if let Some(evict) = self.touch_thread_lru(&tid) { let _ = self.unsubscribe_thread(&evict).await; }
+        Ok(tid)
+    }
+
+    pub async fn rollback_thread(self: &Arc<Self>, thread_id: &str, num_turns: u32) -> Result<serde_json::Value> {
+        Ok(self.request("thread/rollback", serde_json::json!({ "threadId": thread_id, "numTurns": num_turns })).await?)
+    }
+
+    pub async fn compact_thread(self: &Arc<Self>, thread_id: &str) -> Result<()> {
+        let _ = self.request("thread/compact/start", serde_json::json!({ "threadId": thread_id })).await?;
+        Ok(())
+    }
+
+    pub async fn unsubscribe_thread(self: &Arc<Self>, thread_id: &str) -> Result<String> {
+        let res = self.request("thread/unsubscribe", serde_json::json!({ "threadId": thread_id })).await?;
+        self.inner.lock().loaded_threads.retain(|t| t != thread_id);
+        Ok(res.get("status").and_then(|v| v.as_str()).unwrap_or("unsubscribed").to_string())
+    }
+
+    /// Ambiguous-start reconciled `turn/start`: retains provisional ownership on non-retryable failures.
+    pub async fn start_turn(self: &Arc<Self>, thread_id: &str, input_items: Vec<serde_json::Value>, overrides: serde_json::Value) -> Result<ActiveTurnHandle> {
+        if !self.ready() { self.start().await?; }
+        let gen = self.generation();
+        {
+            let mut g = self.inner.lock();
+            if g.active_turns.contains_key(thread_id) { bail!("thread {thread_id} already has an active turn"); }
+            g.active_turns.insert(thread_id.to_string(), ActiveTurnHandle { thread_id: thread_id.to_string(), turn_id: String::new(), generation: gen, provisional: true });
+        }
+        let mut p = overrides.as_object().cloned().unwrap_or_default();
+        p.insert("threadId".into(), serde_json::json!(thread_id));
+        p.insert("input".into(), serde_json::json!(input_items));
+        match self.request_raw("turn/start", serde_json::Value::Object(p), self.request_timeout).await {
+            Ok(res) => {
+                let tid = res.pointer("/turn/id").or_else(|| res.get("turnId")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing turn id"))?.to_string();
+                let handle = ActiveTurnHandle { thread_id: thread_id.to_string(), turn_id: tid, generation: gen, provisional: false };
+                self.inner.lock().active_turns.insert(thread_id.to_string(), handle.clone());
+                Ok(handle)
+            }
+            Err(err) => {
+                if err.safe_to_retry { self.inner.lock().active_turns.remove(thread_id); }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Steer an active turn and capture exact receive-order notification watermark.
+    pub async fn steer_turn_with_watermark(self: &Arc<Self>, thread_id: &str, expected_turn_id: &str, input_items: Vec<serde_json::Value>) -> Result<(String, u64)> {
+        let res = self.request("turn/steer", serde_json::json!({ "threadId": thread_id, "expectedTurnId": expected_turn_id, "input": input_items })).await?;
+        let watermark = self.current_notification_seq();
+        let resolved = res.get("turnId").and_then(|v| v.as_str()).unwrap_or("");
+        if resolved != expected_turn_id { bail!("turn/steer returned unexpected turn id {resolved}"); }
+        Ok((resolved.to_string(), watermark))
+    }
+
+    pub async fn interrupt_turn(self: &Arc<Self>, thread_id: &str, turn_id: &str) -> Result<()> {
+        let _ = self.request("turn/interrupt", serde_json::json!({ "threadId": thread_id, "turnId": turn_id })).await?;
+        Ok(())
+    }
+
+    pub fn release_turn(&self, thread_id: &str) { self.inner.lock().active_turns.remove(thread_id); }
+}
+
+// ---------------------------------------------------------------------------
+// Global Manager Pool & Hot Binary / Login Handoff (`RETIRED_MANAGERS`)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ManagerPoolState { active: Option<Arc<CodexAppServerSupervisor>>, retired: Vec<Arc<CodexAppServerSupervisor>>, last_binary_identity: Option<CodexBinaryIdentity>, last_binary_checked_at: Option<Instant>, last_login_revision: Option<LoginRevision> }
+fn manager_pool() -> &'static Mutex<ManagerPoolState> { static POOL: OnceLock<Mutex<ManagerPoolState>> = OnceLock::new(); POOL.get_or_init(|| Mutex::new(ManagerPoolState::default())) }
+pub fn set_active_codex_manager(manager: Arc<CodexAppServerSupervisor>) { manager_pool().lock().active = Some(manager); }
+pub fn active_codex_manager() -> Option<Arc<CodexAppServerSupervisor>> { manager_pool().lock().active.clone() }
+pub fn retired_codex_manager_count() -> usize { manager_pool().lock().retired.len() }
+
+pub async fn refresh_codex_app_server_binary(force: bool) -> bool {
+    if !{ let g = manager_pool().lock(); force || g.last_binary_checked_at.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true) } { return false; }
+    let bin = active_codex_manager().map(|m| m.codex_bin.clone());
+    let Some(identity) = tokio::task::spawn_blocking(move || codex_binary_identity(bin.as_deref())).await.ok().flatten() else { return false; };
+    let rotated = {
+        let mut g = manager_pool().lock();
+        g.last_binary_checked_at = Some(Instant::now());
+        let prev = g.last_binary_identity.replace(identity.clone());
+        let superseded = g.active.as_ref().map(|m| m.inner.lock().binary_identity.clone().or(prev).map(|l| l != identity).unwrap_or(false)).unwrap_or(false);
+        if superseded { if let Some(old) = g.active.take() { g.retired.push(old); } true } else { false }
+    };
+    drain_retired_codex_managers().await;
+    rotated
+}
+
+pub async fn refresh_codex_app_server_login(request_handoff: bool) -> bool {
+    let rev = tokio::task::spawn_blocking(|| native_login_revision(None)).await.ok().flatten();
+    let rotated = {
+        let mut g = manager_pool().lock();
+        let prev = g.last_login_revision.clone();
+        g.last_login_revision = rev.clone();
+        let retire = (request_handoff && g.active.is_some())
+            || rev.as_ref().map(|cur| g.active.as_ref().map(|m| m.inner.lock().login_revision.clone().or(prev).as_ref() != Some(cur)).unwrap_or(false)).unwrap_or(false);
+        if retire { if let Some(old) = g.active.take() { g.retired.push(old); } true } else { false }
+    };
+    drain_retired_codex_managers().await;
+    rotated
+}
+
+pub async fn drain_retired_codex_managers() -> usize {
+    let mut drained = 0usize;
+    let retired = manager_pool().lock().retired.clone();
+    for mgr in retired {
+        if mgr.active_turn_count() > 0 || mgr.pending_rpc_count() > 0 || mgr.interactions.pending_count() > 0 { continue; }
+        for tid in mgr.loaded_threads() { let _ = tokio::time::timeout(Duration::from_secs(5), mgr.unsubscribe_thread(&tid)).await; }
+        if mgr.active_turn_count() > 0 || mgr.pending_rpc_count() > 0 || mgr.interactions.pending_count() > 0 { continue; }
+        mgr.close().await;
+        manager_pool().lock().retired.retain(|m| !Arc::ptr_eq(m, &mgr));
+        drained += 1;
+    }
+    drained
+}
+
+pub struct CodexEventProjector { run_id: String, reasoning_after_seq: HashMap<String, i64>, reasoning_buf: HashMap<String, String>, open_tools: HashMap<String, serde_json::Value> }
+impl CodexEventProjector {
+    pub fn new(run_id: String) -> Self { Self { run_id, reasoning_after_seq: HashMap::new(), reasoning_buf: HashMap::new(), open_tools: HashMap::new() } }
+
+    pub fn project(&mut self, notif: &CodexNotification, current_seq: i64) -> Vec<Event> {
+        let mut out = Vec::new();
+        match notif.method.as_str() {
+            "item/agentMessage/delta" => {
+                let delta = notif.params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                if !delta.is_empty() {
+                    let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("codex-msg").to_string();
+                    out.push(Event { event_type: "assistant_text".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), text: Some(delta.to_string()), item_id: Some(item_id), delta: Some(true), ..Default::default() });
+                }
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let delta = notif.params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                if !delta.is_empty() {
+                    let item_id = notif.params.get("itemId").and_then(|v| v.as_str()).unwrap_or("codex-reason").to_string();
+                    let after = *self.reasoning_after_seq.entry(item_id.clone()).or_insert(current_seq);
+                    self.reasoning_buf.entry(item_id.clone()).or_default().push_str(delta);
+                    out.push(Event { event_type: "reasoning_delta".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), text: Some(delta.to_string()), item_id: Some(item_id), reasoning_after_seq: Some(after), ..Default::default() });
+                }
+            }
+            "item/started" => {
+                let item = notif.params.get("item").unwrap_or(&notif.params);
+                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch") {
+                    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
+                    let name = item.get("tool").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or(kind).to_string();
+                    let input = item.get("arguments").or_else(|| item.get("input")).cloned().unwrap_or_else(|| serde_json::json!({ "command": item.get("command").cloned().unwrap_or(serde_json::Value::Null) }));
+                    let tool = serde_json::json!({ "id": id, "name": name, "title": name, "input": input });
+                    self.open_tools.insert(id.clone(), tool.clone());
+                    out.push(Event { event_type: "tool_started".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), tool_id: Some(id), tool_name: Some(name), tool_input: Some(input), tool: Some(tool), ..Default::default() });
+                }
+            }
+            "item/completed" => {
+                let item = notif.params.get("item").unwrap_or(&notif.params);
+                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if kind == "reasoning" {
+                    let after = self.reasoning_after_seq.remove(&id).unwrap_or(current_seq);
+                    let text = self.reasoning_buf.remove(&id).unwrap_or_else(|| {
+                        item.get("summary").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+                    });
+                    if !text.trim().is_empty() {
+                        out.push(Event { event_type: "reasoning_summary".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), phase: Some("summary".into()), text: Some(text), item_id: Some(id.clone()), reasoning_after_seq: Some(after), ..Default::default() });
+                    }
+                    out.push(Event { event_type: "reasoning_done".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), item_id: Some(id), reasoning_after_seq: Some(after), ..Default::default() });
+                } else if let Some(tool) = self.open_tools.remove(&id) {
+                    let exit_code = item.get("exitCode").and_then(|v| v.as_i64()).map(|c| c as i32)
+                        .or_else(|| Some(if item.get("status").and_then(|v| v.as_str()) == Some("failed") { 1 } else { 0 }));
+                    let output = item.get("aggregatedOutput").or_else(|| item.get("output")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    out.push(Event { event_type: "tool_finished".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), tool_id: Some(id), tool_name: tool.get("name").and_then(|v| v.as_str()).map(ToString::to_string), tool: Some(tool), output: Some(output), exit_code, is_error: exit_code.map(|c| c != 0), ..Default::default() });
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let usage = notif.params.get("tokenUsage").unwrap_or(&notif.params);
+                let mut ev = Event { event_type: "provider_runtime_changed".into(), run_id: Some(self.run_id.clone()), backend: Some(Backend::Codex), ..Default::default() };
+                ev.extra.insert("ephemeral".into(), serde_json::json!(true));
+                ev.extra.insert("runtime".into(), serde_json::json!("context_usage"));
+                if let Some(u) = usage.pointer("/last/totalTokens").or_else(|| usage.pointer("/total/totalTokens")).and_then(|v| v.as_u64()) {
+                    ev.extra.insert("context_used_tokens".into(), serde_json::json!(u));
+                }
+                if let Some(w) = usage.get("modelContextWindow").and_then(|v| v.as_u64()) {
+                    ev.extra.insert("context_window_tokens".into(), serde_json::json!(w));
+                }
+                ev.extra.insert("token_usage".into(), usage.clone());
+                out.push(ev);
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+const COMPACTION_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n";
+
+#[derive(Default)]
+pub struct CodexCompactionSummaryTracker { pending_text: Option<String>, pending_response_id: Option<String> }
+impl CodexCompactionSummaryTracker {
+    pub fn observe(&mut self, record: &serde_json::Value) -> bool {
+        let kind = record.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(payload) = record.get("payload").and_then(|v| v.as_object()) else { self.reset(); return false; };
+        match kind {
+            "response_item" => {
+                self.reset();
+                let is_final = payload.get("phase").and_then(|v| v.as_str()) == Some("final_answer");
+                let kinds_unknown = record.pointer("/payload/internal_chat_message_metadata_passthrough/content_item_kinds").and_then(|v| v.as_array()).map(|a| a.len() == 1 && a[0].as_str() == Some("unknown")).unwrap_or(false);
+                let text = payload.get("content").and_then(|v| v.as_array()).filter(|a| a.len() == 1).and_then(|a| a[0].as_object()).filter(|c| c.get("type").and_then(|v| v.as_str()) == Some("output_text")).and_then(|c| c.get("text").and_then(|v| v.as_str()));
+                if is_final && kinds_unknown { if let Some(t) = text.filter(|s| !s.is_empty()) { self.pending_text = Some(t.to_string()); } }
+                false
+            }
+            "event_msg" if payload.get("type").and_then(|v| v.as_str()) == Some("token_count") => false,
+            "token_usage_record" if self.pending_text.is_some() => {
+                if let Some(rid) = payload.get("response_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { self.pending_response_id = Some(rid.to_string()); return false; }
+                self.reset(); false
+            }
+            "compacted" => {
+                let proven = self.pending_text.as_ref().zip(self.pending_response_id.as_ref()).map(|(text, resp_id)| {
+                    payload.get("message").and_then(|v| v.as_str()) == Some(format!("{COMPACTION_PREFIX}{text}").as_str())
+                        && payload.get("compaction_response_id").and_then(|v| v.as_str()) == Some(resp_id.as_str())
+                        && payload.get("replacement_history").and_then(|v| v.as_array()).and_then(|a| a.last())
+                            .and_then(|s| s.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds"))
+                            .and_then(|v| v.as_array()).map(|a| a.len() == 1 && a[0].as_str() == Some("compaction.summary")).unwrap_or(false)
+                }).unwrap_or(false);
+                self.reset(); proven
+            }
+            _ => { self.reset(); false }
+        }
+    }
+    fn reset(&mut self) { self.pending_text = None; self.pending_response_id = None; }
+}
+
+pub fn detect_exec_rollover_recovery(stderr: &str, stdout: &str) -> Option<&'static str> {
+    let c = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    if c.contains("already has an active writer") { return Some("active_writer_lock"); }
+    if c.contains("corrupt") && c.contains("rollout") { return Some("corrupt_rollout"); }
+    if c.contains("context_length_exceeded") || c.contains("maximum context length") { return Some("context_length_exceeded"); }
+    None
+}
+
+pub fn build_exec_rollover_prompt(reason: &str, fork_memory: &str, user_prompt: &str) -> String {
+    format!("[AgentsDock Codex rollover recovery; reason={reason}]\n{fork_memory}\n[End rollover recovery]\n\n[Current user prompt]\n{user_prompt}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn supervisor_multiplexes_rpcs_interactions_watermark_and_retired_drain() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mock = dir.path().join("mock_codex.py");
+        std::fs::write(&mock, r#"#!/usr/bin/env python3
+import json, os, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.99.0"); sys.exit(0)
+assert "AGENTSDOCK_TOKEN" not in os.environ
+while True:
+    raw = sys.stdin.readline()
+    if not raw: break
+    msg = json.loads(raw)
+    if "method" not in msg: continue
+    rid, m, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if m == "initialize": print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"version":"0.99.0"}}}), flush=True)
+    elif m == "initialized": continue
+    elif m == "thread/start": print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_1"}}}), flush=True)
+    elif m == "thread/fork": print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_fork_2"}}}), flush=True)
+    elif m == "thread/unsubscribe": print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"status":"unsubscribed"}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"jsonrpc":"2.0","method":"item/reasoning/summaryTextDelta","params":{"itemId":"r1","delta":"plan"}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"turn":{"id":"turn_1"}}}), flush=True)
+    elif m == "turn/steer": print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"turnId":p["expectedTurnId"]}}), flush=True)
+    elif m == "trigger/approval":
+        print(json.dumps({"jsonrpc":"2.0","id":"srv_req_1","method":"item/commandExecution/requestApproval","params":{"threadId":"thr_1","turnId":"turn_1","command":"ls"}}), flush=True)
+        reply = {}
+        while True:
+            rline = sys.stdin.readline()
+            if not rline: break
+            cand = json.loads(rline)
+            if cand.get("id") == "srv_req_1":
+                reply = cand
+                break
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"echo":reply.get("result")}}), flush=True)
+    elif rid is not None: print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+"#).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(codex_binary_identity(Some(mock.to_str().unwrap())).unwrap().version, "codex-cli 0.99.0");
+
+        let sup = CodexAppServerSupervisor::new(mock.to_string_lossy().to_string(), vec!["app-server".into()], dir.path().to_path_buf(), 4);
+        sup.set_interactive(true);
+        sup.start().await.unwrap();
+        let tid = sup.start_thread(ThreadStartOptions { cwd: dir.path().to_string_lossy().to_string(), service_tier: Some("flex".into()), codex_permission_profile: Some("default".into()), codex_approvals_reviewer: Some("user".into()), developer_instructions: Some("concise".into()), ..Default::default() }).await.unwrap();
+        assert_eq!(tid, "thr_1");
+        sup.bind_thread_session(&tid, "sess_1");
+        assert_eq!(sup.fork_thread(&tid, serde_json::json!({})).await.unwrap(), "thr_fork_2");
+
+        let mut notif_rx = sup.subscribe_notifications();
+        let turn = sup.start_turn(&tid, vec![serde_json::json!({"type":"text","text":"hi"})], serde_json::json!({})).await.unwrap();
+        assert_eq!(turn.turn_id, "turn_1");
+        let (steered_id, wm) = sup.steer_turn_with_watermark(&tid, "turn_1", vec![serde_json::json!({"type":"text","text":"B"})]).await.unwrap();
+        assert!(steered_id == "turn_1" && wm >= 1);
+
+        let sup_c = sup.clone();
+        let trig = tokio::spawn(async move { sup_c.request("trigger/approval", serde_json::json!({})).await.unwrap() });
+        let mut iid = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(p) = sup.interactions.list_for_session("sess_1").into_iter().next() { iid = Some(p.interaction_id); break; }
+        }
+        sup.interactions.resolve("sess_1", &iid.unwrap(), &serde_json::json!({"decision": "accept"})).unwrap();
+        assert_eq!(trig.await.unwrap()["echo"]["decision"], "accept");
+
+        set_active_codex_manager(sup.clone());
+        assert!(refresh_codex_app_server_login(true).await);
+        assert_eq!(retired_codex_manager_count(), 1);
+        sup.release_turn(&tid);
+        assert_eq!(drain_retired_codex_managers().await, 1);
+        assert_eq!(retired_codex_manager_count(), 0);
+
+        let mut proj = CodexEventProjector::new("run_1".into());
+        let notif = tokio::time::timeout(Duration::from_secs(5), notif_rx.recv()).await.unwrap().unwrap();
+        let evs = proj.project(&notif, 10);
+        assert!(evs.iter().any(|e| e.event_type == "reasoning_delta" && e.reasoning_after_seq == Some(10)));
+        let usage = proj.project(&CodexNotification { seq: 99, method: "thread/tokenUsage/updated".into(), params: serde_json::json!({ "tokenUsage": { "last": { "totalTokens": 1200 }, "modelContextWindow": 200000 } }) }, 11);
+        assert!(usage[0].event_type == "provider_runtime_changed" && usage[0].extra.get("ephemeral") == Some(&serde_json::json!(true)) && usage[0].extra.get("runtime") == Some(&serde_json::json!("context_usage")));
+    }
+
+    #[test]
+    fn history_repair_tracker_and_exec_rollover() {
+        let mut tr = CodexCompactionSummaryTracker::default();
+        assert!(!tr.observe(&serde_json::json!({"type":"response_item","payload":{"phase":"final_answer","internal_chat_message_metadata_passthrough":{"turn_id":"t1","content_item_kinds":["unknown"]},"content":[{"type":"output_text","text":"summary"}]}})));
+        assert!(!tr.observe(&serde_json::json!({"type":"token_usage_record","payload":{"response_id":"r1"}})));
+        assert!(tr.observe(&serde_json::json!({"type":"compacted","payload":{"compaction_response_id":"r1","message":format!("{COMPACTION_PREFIX}summary"),"replacement_history":[{"internal_chat_message_metadata_passthrough":{"content_item_kinds":["compaction.summary"]}}]}})));
+        assert_eq!(detect_exec_rollover_recovery("thread already has an active writer", ""), Some("active_writer_lock"));
+    }
+}

@@ -513,7 +513,7 @@ impl GatewayState {
                 let has_fallback = idx + 1 < routes.len();
                 match self.fetch_models_from(route, has_fallback).await {
                     Ok(ids) => {
-                        if route.kind == UpstreamRouteKind::Direct {
+                        if route.kind == UpstreamRouteKind::Direct && has_fallback {
                             mark_direct_reachable();
                         }
                         return Ok(ids);
@@ -764,7 +764,7 @@ async fn gateway_generate_handler(
 
             match resp {
                 Ok(r) => {
-                    if route.kind == UpstreamRouteKind::Direct {
+                    if route.kind == UpstreamRouteKind::Direct && has_fallback {
                         mark_direct_reachable();
                     }
                     let status = r.status().as_u16();
