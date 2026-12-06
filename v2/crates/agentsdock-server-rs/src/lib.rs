@@ -1,6 +1,9 @@
+pub mod auth_middleware;
 pub mod claude_runner;
+pub mod config;
 pub mod cursor_runner;
 pub mod gemini_acp;
+pub mod host_monitor;
 pub mod http_compat;
 pub mod opencode_runner;
 pub mod process_guard;
@@ -8,8 +11,10 @@ pub mod provider_shared;
 pub mod providers;
 pub mod pty;
 pub mod quic_api;
+pub mod runtime_catalog;
 mod runtime_update;
 pub mod store;
+pub mod ws_close;
 
 use agentsdock_proto::{QuicServer, QuicServerConfig};
 use anyhow::Result;

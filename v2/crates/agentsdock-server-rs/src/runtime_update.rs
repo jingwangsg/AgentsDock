@@ -1,4 +1,4 @@
-use crate::{providers, store::ServerStore};
+use crate::{providers, runtime_catalog, store::ServerStore};
 use agentsdock_proto::Backend;
 use axum::{
     extract::{Path, RawQuery, State},
@@ -7,13 +7,163 @@ use axum::{
     Json,
 };
 use serde_json::json;
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Read,
+    path::{Path as StdPath, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex};
+
+pub const CLI_UPDATE_RUNNING_DETAIL: &str = "A CLI update is already running on this server.";
 
 static UPDATE: Mutex<()> = Mutex::const_new(());
 
 fn error(status: StatusCode, detail: impl ToString) -> Response {
     (status, Json(json!({ "detail": detail.to_string() }))).into_response()
+}
+
+/// Whether `executable` resolves inside the directory owned by the backend's official installer.
+pub fn runtime_cli_installer_owns(
+    backend: Backend,
+    env: &HashMap<String, String>,
+    executable: Option<&StdPath>,
+) -> bool {
+    let Some(exe) = executable else { return false };
+    let home = env
+        .get("HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let resolved_exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    if backend == Backend::Gemini {
+        let target = home.join(".local/bin/agy");
+        let resolved_target = target.canonicalize().unwrap_or(target);
+        return resolved_exe == resolved_target;
+    }
+    let root = match backend {
+        Backend::Cursor => home.join(".local/share/cursor-agent/versions"),
+        Backend::Codex => env
+            .get("CODEX_HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"))
+            .join("packages/standalone"),
+        Backend::Claude => env
+            .get("XDG_DATA_HOME")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("claude/versions"),
+        Backend::Gemini | Backend::OpenCode => return false,
+    };
+    let resolved_root = root.canonicalize().unwrap_or(root);
+    resolved_exe.starts_with(&resolved_root)
+}
+
+fn is_unmanaged_native_binary(
+    backend: Backend,
+    env: &HashMap<String, String>,
+    executable: &StdPath,
+) -> bool {
+    if !matches!(backend, Backend::Claude | Backend::Codex) {
+        return false;
+    }
+    if runtime_cli_installer_owns(backend, env, Some(executable)) {
+        return false;
+    }
+    let real = executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf());
+    if real
+        .components()
+        .any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "Caskroom")))
+    {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(&real) else { return false };
+    let mut magic = [0u8; 2];
+    match f.read_exact(&mut magic) {
+        Ok(()) => &magic != b"#!",
+        Err(_) => false,
+    }
+}
+
+fn should_scrub_update_env_key(key: &str) -> bool {
+    key.starts_with("ZENITH")
+        || key.starts_with("CLAUDECODE")
+        || matches!(
+            key,
+            "AGENTSDOCK_TOKEN"
+                | "AGENTSDOCK_AGENT_TOKEN"
+                | "AGENTSDOCK_PUBLISH_TOKEN"
+                | "AGENTSDOCK_PROVIDER_AUTHORITY_FILE"
+                | "AGENTSDOCK_GEMINI_INFERENCE_KEY"
+        )
+}
+
+fn scrub_update_command_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        if should_scrub_update_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+async fn cursor_about_identifies_cli(executable: &StdPath) -> bool {
+    let mut cmd = Command::new(executable);
+    cmd.arg("about")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    scrub_update_command_env(&mut cmd);
+    let Ok(output) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+        return false;
+    };
+    let Ok(out) = output else { return false };
+    if !out.status.success() {
+        return false;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    combined.to_ascii_lowercase().contains("about cursor cli")
+}
+
+fn resolve_update_binary(backend: Backend) -> Option<PathBuf> {
+    if backend == Backend::Gemini {
+        // Strictly AGY_BIN / agy — NEVER fall back to GEMINI_BIN!
+        return runtime_catalog::resolve_catalog_binary("gemini").map(PathBuf::from);
+    }
+    providers::resolve_provider_binary(backend).map(PathBuf::from)
+}
+
+struct MovedAsideLauncher {
+    original: PathBuf,
+    backup: PathBuf,
+}
+
+impl MovedAsideLauncher {
+    fn move_aside(launcher: &StdPath, bin_name: &str) -> std::io::Result<Self> {
+        let backup = launcher.with_file_name(format!(".{bin_name}.moved-aside-by-agentsdock"));
+        fs::rename(launcher, &backup)?;
+        Ok(Self {
+            original: launcher.to_path_buf(),
+            backup,
+        })
+    }
+
+    fn finish(self, installer_now_owns_binary: bool) {
+        if installer_now_owns_binary {
+            let _ = fs::remove_file(&self.backup);
+        } else {
+            let _ = fs::rename(&self.backup, &self.original);
+        }
+    }
 }
 
 pub(crate) async fn update(
@@ -54,10 +204,7 @@ pub(crate) async fn update(
         _ => return error(S::UNPROCESSABLE_ENTITY, "Unsupported CLI."),
     };
     let Ok(guard) = UPDATE.try_lock() else {
-        return error(
-            S::CONFLICT,
-            "A CLI update is already running on this server.",
-        );
+        return error(S::CONFLICT, CLI_UPDATE_RUNNING_DETAIL);
     };
     // An HTTP disconnect must not release the lock while the package manager is still writing.
     tokio::spawn(async move {
@@ -71,23 +218,22 @@ pub(crate) async fn update(
 
 async fn run(backend: Backend) -> Response {
     use StatusCode as S;
-    let (override_keys, installer): (&[&str], &str) = match backend {
-        Backend::Claude => (
-            &["CLAUDE_BIN"],
-            "curl -fsSL https://claude.ai/install.sh | bash",
-        ),
+    if backend == Backend::Gemini
+        && std::env::var("GEMINI_BIN").is_ok_and(|v| !v.trim().is_empty())
+    {
+        return error(
+            S::CONFLICT,
+            "GEMINI_BIN is no longer supported; use AGY_BIN for Antigravity CLI.",
+        );
+    }
+    let (override_key, installer): (&str, &str) = match backend {
+        Backend::Claude => ("CLAUDE_BIN", "curl -fsSL https://claude.ai/install.sh | bash"),
         Backend::Codex => (
-            &["CODEX_BIN"],
+            "CODEX_BIN",
             "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh",
         ),
-        Backend::Cursor => (
-            &["CURSOR_BIN"],
-            "curl -fsSL https://cursor.com/install | bash",
-        ),
-        Backend::Gemini => (
-            &["AGY_BIN", "GEMINI_BIN"],
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        ),
+        Backend::Cursor => ("CURSOR_BIN", "curl -fsSL https://cursor.com/install | bash"),
+        Backend::Gemini => ("AGY_BIN", "curl -fsSL https://antigravity.google/cli/install.sh | bash"),
         Backend::OpenCode => unreachable!(),
     };
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -96,10 +242,14 @@ async fn run(backend: Backend) -> Response {
             "The server has no home directory for CLI updates.",
         );
     };
-    let executable = providers::resolve_provider_binary(backend).map(PathBuf::from);
-    let explicit = override_keys
-        .iter()
-        .find(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()));
+    let env_map: HashMap<String, String> = std::env::vars()
+        .filter(|(k, _)| !should_scrub_update_env_key(k))
+        .collect();
+    let executable = resolve_update_binary(backend);
+    let explicit = std::env::var(override_key)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|_| override_key);
     if let Some(key) = explicit {
         // Chat discovery can fall back from a missing override. Updating that fallback would change the wrong CLI.
         let configured = providers::resolve_candidate_bins(key, &[]).map(PathBuf::from);
@@ -111,12 +261,10 @@ async fn run(backend: Backend) -> Response {
         }
     }
     if backend == Backend::Cursor {
-        let versions = home.join(".local/share/cursor-agent/versions");
-        let versions = versions.canonicalize().unwrap_or(versions);
         for name in ["agent", "cursor-agent"] {
             let path = home.join(".local/bin").join(name);
             if path.symlink_metadata().is_ok()
-                && !path.canonicalize().is_ok_and(|p| p.starts_with(&versions))
+                && !runtime_cli_installer_owns(Backend::Cursor, &env_map, Some(&path))
             {
                 return error(
                     S::CONFLICT,
@@ -128,14 +276,43 @@ async fn run(backend: Backend) -> Response {
             }
         }
         if let Some(path) = &executable {
-            if explicit.is_none() && !path.canonicalize().is_ok_and(|p| p.starts_with(&versions)) {
-                return error(S::CONFLICT, "Cannot identify the configured launcher as Cursor CLI. Set CURSOR_BIN to its executable.");
+            if explicit.is_none()
+                && !runtime_cli_installer_owns(Backend::Cursor, &env_map, Some(path))
+                && !cursor_about_identifies_cli(path).await
+            {
+                return error(
+                    S::CONFLICT,
+                    "Cannot identify the configured launcher as Cursor CLI. Set CURSOR_BIN to its executable.",
+                );
             }
         }
     }
+
+    let unmanaged = explicit.is_none()
+        && executable
+            .as_deref()
+            .is_some_and(|exe| is_unmanaged_native_binary(backend, &env_map, exe));
+
+    let mut moved_aside: Option<MovedAsideLauncher> = None;
+    if unmanaged && matches!(backend, Backend::Claude | Backend::Codex) {
+        let bin_name = backend.as_str();
+        let launcher = home.join(".local/bin").join(bin_name);
+        if executable.as_deref() == Some(launcher.as_path()) {
+            match MovedAsideLauncher::move_aside(&launcher, bin_name) {
+                Ok(m) => moved_aside = Some(m),
+                Err(e) => {
+                    return error(
+                        S::INTERNAL_SERVER_ERROR,
+                        format!("Could not prepare unmanaged {bin_name} launcher for replacement: {e}"),
+                    );
+                }
+            }
+        }
+    }
+
     let mut cmd = Command::new("bash");
     cmd.args(["-o", "pipefail", "-c"]);
-    let action = if let Some(ref exe) = executable {
+    let action = if let Some(ref exe) = executable.as_ref().filter(|_| !unmanaged) {
         cmd.args(["exec 2>&1; exec \"$1\" update", "agentsdock-update"])
             .arg(exe);
         "update"
@@ -143,11 +320,10 @@ async fn run(backend: Backend) -> Response {
         cmd.arg(format!("exec 2>&1; {installer}"));
         "install"
     };
-    cmd.current_dir(home)
+    cmd.current_dir(&home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    cmd.env_remove("AGENTSDOCK_TOKEN")
-        .env_remove("AGENTSDOCK_AGENT_TOKEN");
+    scrub_update_command_env(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -155,7 +331,12 @@ async fn run(backend: Backend) -> Response {
     }
     let mut child = match cmd.kill_on_drop(true).spawn() {
         Ok(child) => child,
-        Err(e) => return error(S::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            if let Some(m) = moved_aside {
+                m.finish(false);
+            }
+            return error(S::INTERNAL_SERVER_ERROR, e);
+        }
     };
     let mut stdout = child.stdout.take().unwrap();
     let mut tail = Vec::new();
@@ -186,6 +367,9 @@ async fn run(backend: Backend) -> Response {
                 let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
             }
             let _ = child.kill().await;
+            if let Some(m) = moved_aside {
+                m.finish(false);
+            }
             return error(
                 S::INTERNAL_SERVER_ERROR,
                 match other {
@@ -195,6 +379,13 @@ async fn run(backend: Backend) -> Response {
             );
         }
     };
+
+    let post_exe = resolve_update_binary(backend);
+    let post_owned = runtime_cli_installer_owns(backend, &env_map, post_exe.as_deref());
+    if let Some(m) = moved_aside {
+        m.finish(post_owned);
+    }
+
     let text = String::from_utf8_lossy(&tail);
     let mut lines: Vec<_> = text.trim().lines().rev().take(5).collect();
     lines.reverse();
@@ -205,6 +396,28 @@ async fn run(backend: Backend) -> Response {
             format!("{} {action} failed ({status}). {output}", backend.as_str()),
         );
     }
+    if action == "install" {
+        let Some(ref installed) = post_exe else {
+            return error(
+                S::INTERNAL_SERVER_ERROR,
+                format!(
+                    "{} install finished, but the server still cannot find the CLI on PATH.",
+                    backend.as_str()
+                ),
+            );
+        };
+        if !post_owned {
+            return error(
+                S::INTERNAL_SERVER_ERROR,
+                format!(
+                    "{} install finished, but the server still resolves {} instead of the CLI it installed.",
+                    backend.as_str(),
+                    installed.display()
+                ),
+            );
+        }
+    }
+    runtime_catalog::invalidate_catalog_cache();
     let diagnostic = tokio::task::spawn_blocking(move || {
         providers::refresh_provider(backend);
         providers::runtime_diagnostic_for(backend.as_str(), &chrono::Utc::now().to_rfc3339())
@@ -221,5 +434,129 @@ async fn run(backend: Backend) -> Response {
                 backend.as_str()
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[test]
+    fn runtime_cli_installer_owns_verifies_all_four_backends() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+
+        let claude_ok = home.join(".local/share/claude/versions/2.1.0");
+        let codex_ok = home.join(".codex/packages/standalone/current/bin/codex");
+        let cursor_ok = home.join(".local/share/cursor-agent/versions/2026/cursor-agent");
+        let agy_ok = home.join(".local/bin/agy");
+        let foreign = home.join("custom/bin/cli");
+        for p in [&claude_ok, &codex_ok, &cursor_ok, &agy_ok, &foreign] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"\x7fELF").unwrap();
+        }
+
+        assert!(runtime_cli_installer_owns(Backend::Claude, &env, Some(&claude_ok)));
+        assert!(!runtime_cli_installer_owns(Backend::Claude, &env, Some(&foreign)));
+        assert!(runtime_cli_installer_owns(Backend::Codex, &env, Some(&codex_ok)));
+        assert!(!runtime_cli_installer_owns(Backend::Codex, &env, Some(&foreign)));
+        assert!(runtime_cli_installer_owns(Backend::Cursor, &env, Some(&cursor_ok)));
+        assert!(!runtime_cli_installer_owns(Backend::Cursor, &env, Some(&foreign)));
+        assert!(runtime_cli_installer_owns(Backend::Gemini, &env, Some(&agy_ok)));
+        assert!(!runtime_cli_installer_owns(Backend::Gemini, &env, Some(&foreign)));
+    }
+
+    #[test]
+    fn unmanaged_native_binary_detection_and_swap_for_claude_and_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+
+        let local_bin = home.join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        for (backend, name) in [(Backend::Claude, "claude"), (Backend::Codex, "codex")] {
+            let native = local_bin.join(name);
+            fs::write(&native, b"\xcf\xfa\xed\xfe binary").unwrap();
+            assert!(is_unmanaged_native_binary(backend, &env, &native));
+
+            // Move aside & restore on failed install
+            let moved = MovedAsideLauncher::move_aside(&native, name).unwrap();
+            assert!(!native.exists());
+            moved.finish(false);
+            assert!(native.exists());
+
+            // Move aside & delete backup when installer owns new binary
+            let moved2 = MovedAsideLauncher::move_aside(&native, name).unwrap();
+            let backup_path = moved2.backup.clone();
+            moved2.finish(true);
+            assert!(!backup_path.exists());
+        }
+
+        // Script shim (#!) and node_modules are NOT unmanaged native binaries.
+        let shim = local_bin.join("claude-shim");
+        fs::write(&shim, b"#!/bin/sh\nexec claude\n").unwrap();
+        assert!(!is_unmanaged_native_binary(Backend::Claude, &env, &shim));
+    }
+
+    #[test]
+    fn scrub_env_keys_removes_legacy_zenith_publish_and_authority_tokens() {
+        for key in [
+            "AGENTSDOCK_TOKEN",
+            "AGENTSDOCK_AGENT_TOKEN",
+            "AGENTSDOCK_PUBLISH_TOKEN",
+            "AGENTSDOCK_PROVIDER_AUTHORITY_FILE",
+            "AGENTSDOCK_GEMINI_INFERENCE_KEY",
+            "ZENITHDOCK_TOKEN",
+            "ZENITHBOT_AGENT_TOKEN",
+            "CLAUDECODE_SESSION",
+        ] {
+            assert!(should_scrub_update_env_key(key), "{key} must be scrubbed");
+        }
+        assert!(!should_scrub_update_env_key("PATH"));
+        assert!(!should_scrub_update_env_key("HOME"));
+    }
+
+    #[tokio::test]
+    async fn gemini_bin_rejected_and_lock_contention_returns_exact_409_detail() {
+        std::env::set_var("GEMINI_BIN", "/usr/local/bin/gemini");
+        let resp = run(Backend::Gemini).await;
+        std::env::remove_var("GEMINI_BIN");
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        assert!(body["detail"].as_str().unwrap().contains("GEMINI_BIN"));
+
+        // Holding UPDATE lock must yield exact 409 detail.
+        let _hold = UPDATE.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("u.sqlite3");
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "srv".into(), "tok".into()).unwrap());
+        let mut h = HeaderMap::new();
+        h.insert("x-agentsdock-token", "tok".parse().unwrap());
+        let contended = update(State(store), Path("claude".into()), RawQuery(None), h).await;
+        assert_eq!(contended.status(), StatusCode::CONFLICT);
+        let cbody: serde_json::Value =
+            serde_json::from_slice(&to_bytes(contended.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        assert_eq!(cbody["detail"], CLI_UPDATE_RUNNING_DETAIL);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cursor_about_fallback_recognizes_cursor_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good-cursor");
+        fs::write(&good, "#!/bin/sh\necho 'About Cursor CLI'\n").unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(cursor_about_identifies_cli(&good).await);
+
+        let bad = dir.path().join("other-tool");
+        fs::write(&bad, "#!/bin/sh\necho 'Something else'\n").unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!cursor_about_identifies_cli(&bad).await);
     }
 }
