@@ -1,7 +1,9 @@
+pub mod agent_authority;
 pub mod auth_middleware;
 pub mod claude_runner;
 pub mod config;
 pub mod cursor_runner;
+pub mod emergency_api;
 pub mod files_api;
 pub mod gemini_acp;
 pub mod host_monitor;
