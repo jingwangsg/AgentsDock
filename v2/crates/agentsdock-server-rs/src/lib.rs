@@ -20,6 +20,7 @@ pub mod group_chats_api;
 pub mod helper_cli;
 pub mod host_monitor;
 pub mod http_compat;
+pub mod hub_provider_auth;
 pub mod interactive_shares;
 pub mod jobs_daemon;
 pub mod local_sessions;

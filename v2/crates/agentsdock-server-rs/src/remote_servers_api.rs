@@ -341,6 +341,34 @@ pub struct DelegatedHubUpdateReq { pub remote_id: String, #[serde(default)] pub 
 #[derive(Debug, Deserialize, Default)]
 pub struct DelegatedHubSyncAuthReq { #[serde(default)] pub remote_id: Option<String>, #[serde(default = "default_true")] pub promote_standalone_hub: bool }
 
+#[cfg(unix)]
+pub(crate) struct SshWorker {
+    client: reqwest::Client,
+    registry: PathBuf,
+    cached: Mutex<(Option<std::time::SystemTime>, Arc<Vec<RemoteServerRecord>>)>,
+}
+
+#[cfg(unix)]
+impl SshWorker {
+    pub(crate) fn from_env() -> Option<Self> {
+        let dir = PathBuf::from(std::env::var_os("AGENTSDOCK_SSH_WORKER_DIR")?);
+        let client = reqwest::Client::builder().unix_socket(dir.join("manager.sock"))
+            .no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(60))
+            .build().expect("configure local SSH worker client");
+        Some(Self { client, registry: dir.join("remote-servers.json"), cached: Mutex::new((None, Arc::default())) })
+    }
+
+    pub(crate) fn records(&self) -> Arc<Vec<RemoteServerRecord>> {
+        // The SSH worker atomically replaces its registry. Health and the data proxy must see the same snapshot.
+        let mut cache = self.cached.lock();
+        let mtime = fs::metadata(&self.registry).and_then(|m| m.modified()).ok();
+        if cache.0 != mtime {
+            *cache = (mtime, Arc::new(load_registry(&self.registry)));
+        }
+        Arc::clone(&cache.1)
+    }
+}
+
 pub struct RemoteServerManager {
     pub store: Arc<ServerStore>,
     state_dir: PathBuf,
@@ -391,6 +419,10 @@ impl RemoteServerManager {
             .ok_or_else(|| ApiError::detail(StatusCode::CONFLICT, "No free local tunnel ports available."))
     }
     pub fn get(&self, remote_id: &str) -> Option<RemoteServerRecord> {
+        #[cfg(unix)]
+        if let Some(worker) = &self.store.ssh_worker {
+            return worker.records().iter().find(|s| s.id == remote_id).cloned();
+        }
         self.servers.read().iter().find(|s| s.id == remote_id).cloned()
     }
     pub fn list_public(&self) -> Vec<Value> {
@@ -556,14 +588,10 @@ impl RemoteServerManager {
             return Ok(job);
         }
         let body = req.ok_or_else(|| ApiError::detail(StatusCode::BAD_REQUEST, "Deploy target required."))?;
-        let parsed = parse_remote_target(&body.ssh_host)?;
+        parse_remote_target(&body.ssh_host)?;
         if body.port != 0 { validate_port(body.port)?; }
-        let install_dir = match body.install_dir { Some(d) => validate_remote_dir(&d)?, None => parsed.default_install_dir.clone() };
-        let label = body.name.as_deref().unwrap_or(&parsed.target);
-        let mut job = DeployJob::new("connect");
-        job.progress("connect", format!("Connecting to {label} ({}, {:?}) -> {install_dir}", parsed.raw, parsed.kind));
-        self.jobs.lock().insert(job.job_id.clone(), job.clone());
-        Ok(job)
+        if let Some(dir) = body.install_dir { validate_remote_dir(&dir)?; }
+        Err(ApiError::detail(StatusCode::SERVICE_UNAVAILABLE, "This hub has no SSH deployment worker configured."))
     }
     pub fn start_update_all(&self, force: bool, hub_first: bool) -> Result<DeployJob, ApiError> {
         if self.drain.hub_restart_pending.load(Ordering::Acquire) {
@@ -667,6 +695,13 @@ pub(crate) fn write_private_json(path: &StdPath, value: &Value) -> Result<(), Ap
 pub fn router(store: Arc<ServerStore>) -> Router { router_with_manager(RemoteServerManager::from_store(store)) }
 
 pub fn router_with_manager(mgr: Arc<RemoteServerManager>) -> Router {
+    #[cfg(unix)]
+    if mgr.store.ssh_worker.is_some() {
+        return Router::new()
+            .route(ADMIN_PATH, axum::routing::any(ssh_worker_admin))
+            .route(&format!("{ADMIN_PATH}/*operation"), axum::routing::any(ssh_worker_admin))
+            .with_state(mgr);
+    }
     Router::new()
         .route(ADMIN_PATH, get(h_list).post(h_add))
         .route(&format!("{ADMIN_PATH}/order"), put(h_reorder))
@@ -682,6 +717,34 @@ pub fn router_with_manager(mgr: Arc<RemoteServerManager>) -> Router {
         .route(&format!("{ADMIN_PATH}/:remote_id/status"), get(h_status))
         .route(&format!("{ADMIN_PATH}/:remote_id/redeploy"), post(h_redeploy))
         .with_state(mgr)
+}
+
+#[cfg(unix)]
+async fn ssh_worker_admin(
+    State(m): State<Arc<RemoteServerManager>>, req: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    let (parts, body) = req.into_parts();
+    auth(&m, &parts.method, &parts.headers, parts.uri.query())?;
+    let suffix = parts.uri.path().strip_prefix(ADMIN_PATH).unwrap_or("");
+    // Never let URL normalization escape the authenticated remote management namespace.
+    if !suffix.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-')) {
+        return Err(err422("Invalid remote management path."));
+    }
+    let worker = m.store.ssh_worker.as_ref().expect("worker router requires a local worker");
+    let mut url = format!("http://localhost{ADMIN_PATH}{suffix}");
+    if let Some(query) = parts.uri.query() { url.push('?'); url.push_str(query); }
+    let mut upstream = worker.client.request(parts.method, url);
+    for key in ["x-agentsdock-token", "x-zenithdock-token", "content-type"] {
+        if let Some(value) = parts.headers.get(key) { upstream = upstream.header(key, value); }
+    }
+    let bytes = axum::body::to_bytes(body, 1024 * 1024).await
+        .map_err(|_| ApiError::detail(StatusCode::PAYLOAD_TOO_LARGE, "Remote management request is too large."))?;
+    let result = upstream.body(bytes).send().await
+        .map_err(|_| ApiError::detail(StatusCode::SERVICE_UNAVAILABLE, "The local SSH deployment worker is unavailable."))?;
+    let status = result.status();
+    let mut response = Response::builder().status(status).header("cache-control", "no-store");
+    if let Some(ct) = result.headers().get("content-type") { response = response.header("content-type", ct); }
+    Ok(response.body(axum::body::Body::from_stream(result.bytes_stream())).expect("worker response headers validated by HTTP client"))
 }
 
 fn auth(m: &RemoteServerManager, method: &Method, h: &HeaderMap, q: Option<&str>) -> Result<(), ApiError> {
@@ -825,11 +888,10 @@ mod tests {
             .json(&json!({"remote_id": rid, "reverse_port": 17850})).send().await.unwrap().json().await.unwrap();
         assert_eq!(dh["delegated_hub"]["active"], true);
         assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/delegated-hub/sync-auth")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), 200);
-        let dep: Value = c.post(format!("http://{addr}{ADMIN_PATH}/deploy")).header("X-AgentsDock-Token", tok)
-            .json(&json!({"ssh_host": "aws@dev1", "name": "Dev"})).send().await.unwrap().json().await.unwrap();
-        let jid = dep["job_id"].as_str().unwrap();
-        assert_eq!(c.get(format!("http://{addr}{ADMIN_PATH}/deploy/{jid}")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), 200);
-        assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/deploy/{jid}/cancel")).header("X-AgentsDock-Token", tok).send().await.unwrap().json::<Value>().await.unwrap()["cancelled"], true);
+        let dep = c.post(format!("http://{addr}{ADMIN_PATH}/deploy")).header("X-AgentsDock-Token", tok)
+            .json(&json!({"ssh_host": "aws@dev1", "name": "Dev"})).send().await.unwrap();
+        assert_eq!(dep.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(dep.json::<Value>().await.unwrap()["detail"].as_str().unwrap().contains("SSH deployment worker"));
         assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/{rid}/redeploy")).header("X-AgentsDock-Token", tok).json(&json!({"force": false})).send().await.unwrap().status(), 202);
         assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/update-all")).header("X-AgentsDock-Token", tok).json(&json!({"force": true})).send().await.unwrap().status(), 202);
         assert_eq!(c.post(format!("http://{addr}{ADMIN_PATH}/hub/restart")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), 202);

@@ -743,3 +743,32 @@ class GeminiHubDirectKeyCacheTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(auth.HubTransportError):
                 await asyncio.to_thread(server.resolve_hub_gemini_route)
 
+    async def test_proof_rotation_makes_older_relay_yield_lock(self):
+        old_relay = await self.start_relay()
+        issue_old = AsyncMock(return_value={"accessToken": "old-tok"})
+        forward_old = asyncio.create_task(auth.forward_requests(old_relay, "d" * 64, issue_old))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            # Rotate .hub-provider-proof on disk (as happens on redeploy from a new hub).
+            proof = self.install / ".hub-provider-proof"
+            proof.write_text("e" * 64)
+            proof.chmod(0o600)
+            # Trigger a PROBE via a second relay attempt -> old relay notices proof changed and exits.
+            blocked = await self.start_relay()
+            self.assertEqual(await asyncio.wait_for(blocked.wait(), 5), 1)
+            self.assertEqual(await asyncio.wait_for(old_relay.wait(), 5), 0)
+        finally:
+            forward_old.cancel()
+            await asyncio.gather(forward_old, return_exceptions=True)
+
+        # Now the new hub's relay acquires the lock and authenticates with the rotated proof.
+        new_relay = await self.start_relay()
+        issue_new = AsyncMock(return_value={"accessToken": "new-tok"})
+        forward_new = asyncio.create_task(auth.forward_requests(new_relay, "e" * 64, issue_new))
+        try:
+            await wait_until(lambda: self.path.is_socket(), 5)
+            self.assertEqual(await asyncio.to_thread(auth.request, self.install, "cursor"), {"accessToken": "new-tok"})
+        finally:
+            await self.end_relay(new_relay)
+            await asyncio.wait_for(forward_new, 3)
+

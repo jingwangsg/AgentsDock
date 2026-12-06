@@ -14,6 +14,8 @@ import asyncio
 import base64
 import contextlib
 import fnmatch
+import gzip
+import hashlib
 import io
 import json
 import logging
@@ -1446,7 +1448,12 @@ class Tunnel:
 
     async def _serve_provider_auth(self, route: SSHRoute) -> None:
         directory = validate_remote_dir(self.server.install_dir)
-        command = f'cd {directory} && exec server/.venv/bin/python -I server/hub_provider_auth.py "$PWD"'
+        # Prefer the standalone stdlib relay deployed alongside Rust binaries; fall back to legacy Python venv installs.
+        command = (
+            f'cd {directory} && if [ -f hub_provider_auth.py ]; then '
+            'exec python3 -I hub_provider_auth.py "$PWD"; '
+            'else exec server/.venv/bin/python -I server/hub_provider_auth.py "$PWD"; fi'
+        )
         config_dir = Path(os.environ.get("AGENTS_SERVER_CONFIG_DIR") or Path.home() / ".config/agents-server")
         delay = MIN_BACKOFF
         while True:
@@ -1812,6 +1819,28 @@ def parse_setup_result(lines: list[str]) -> dict[str, Any]:
                 raise RuntimeError("The remote bootstrap returned an unexpected result.")
             return data
     raise RuntimeError("The remote bootstrap did not report its result.")
+
+
+def _hub_claude_account_profile() -> bytes:
+    """Read non-secret Claude account routing/entitlement metadata from the hub's ~/.claude.json.
+
+    Never reads email, names, tokens, or credentials: only the org/account/tier IDs
+    Claude Code uses to evaluate model picker entitlements on hub-authenticated remotes.
+    """
+    allowed = (
+        "accountUuid", "organizationUuid", "organizationType", "billingType",
+        "seatTier", "organizationRateLimitTier", "userRateLimitTier", "hasExtraUsageEnabled",
+    )
+    path = Path.home() / ".claude.json"
+    with suppress(OSError, ValueError):
+        if path.is_file() and path.stat().st_size <= 2 * 1024 * 1024:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            oa = data.get("oauthAccount") if isinstance(data, dict) else None
+            if isinstance(oa, dict):
+                profile = {k: oa[k] for k in allowed if k in oa and oa[k] is not None}
+                if profile.get("accountUuid"):
+                    return json.dumps(profile, separators=(",", ":")).encode("utf-8")
+    return b""
 
 
 def setup_log_message(line: str) -> str | None:
@@ -2961,8 +2990,9 @@ class RemoteServerManager:
                 self._save_update_all(job, "remotes", force, restart_requested_at, targets)
             # One archive for every remote. If it cannot be built, each deploy builds its own and fails with the
             # reason, as it did before: the job still goes on to the hub's CLIs and, hub last, to its restart.
-            with suppress(Exception):
-                tarball = await asyncio.to_thread(build_source_tarball, self.source_dir)
+            if not os.environ.get("AGENTSDOCK_REMOTE_RUST_RELEASE_DIR"):
+                with suppress(Exception):
+                    tarball = await asyncio.to_thread(build_source_tarball, self.source_dir)
             # Remotes that can write the same home run one after another, redeploy and CLI updates both: the
             # CLIs and their installers work in $HOME/.local, where only a lock inside one server process
             # keeps two updates apart, and a first install unpacks Node there. Two remotes are taken to
@@ -3132,9 +3162,23 @@ class RemoteServerManager:
 
             if not probe.get("tmux"):
                 job.progress("connect", "tmux is not installed on the host; setup will try to install it.")
-            job.progress("download", f"Uploading AgentsServer source to {ssh_host}…")
-            # update-all passes the one archive it built for all its remotes.
-            tarball = tarball or await asyncio.to_thread(build_source_tarball, self.source_dir)
+            rust_dir = os.environ.get("AGENTSDOCK_REMOTE_RUST_RELEASE_DIR")
+            rust_digest = None
+            if rust_dir:
+                system, arch = str(probe.get("os", "")).lower(), str(probe.get("arch", "")).lower()
+                if system != "linux" or arch not in ("x86_64", "aarch64"):
+                    raise RuntimeError(f"No Rust remote package for {system}/{arch}.")
+                binary = Path(rust_dir) / f"agentsdock-server-rs-linux-{arch}"
+                if not binary.is_file():
+                    raise RuntimeError(f"The hub has no Rust remote package for {system}/{arch}.")
+                job.progress("download", f"Uploading the Rust AgentsServer for {system}/{arch} to {ssh_host}…")
+                payload = await asyncio.to_thread(binary.read_bytes)
+                rust_digest = hashlib.sha256(payload).hexdigest()
+                tarball = await asyncio.to_thread(gzip.compress, payload, 3)
+            else:
+                job.progress("download", f"Uploading AgentsServer source to {ssh_host}…")
+                # update-all passes the one archive it built for all its remotes.
+                tarball = tarball or await asyncio.to_thread(build_source_tarball, self.source_dir)
             await self._upload(job, route, install_dir, tarball)
             job.progress("install", f"Installing AgentsServer on {ssh_host}…")
             args = [*remote_shell_args(route.destination), install_dir, str(remote_port), probe["home"]]
@@ -3142,7 +3186,22 @@ class RemoteServerManager:
                 args.append("restart")
             # The hub's own long-lived Claude token (`claude setup-token`) rides at the head of the
             # script on stdin: never in argv, ps output or the job log.
-            token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+            # When AGENTS_SERVER_CONFIG_DIR is configured (e.g. Rust hub's delegated SSH worker),
+            # read the latest token from its env file so live token updates propagate without restarting the worker.
+            token = ""
+            cfg_dir_env = os.environ.get("AGENTS_SERVER_CONFIG_DIR", "").strip()
+            if cfg_dir_env:
+                env_file = Path(cfg_dir_env).expanduser() / "env"
+                with suppress(OSError):
+                    if env_file.is_file():
+                        for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                            m = re.match(r"^\s*(?:export\s+)?CLAUDE_CODE_OAUTH_TOKEN\s*=\s*(.*)$", raw_line)
+                            if m:
+                                vals = shlex.split(m[1], comments=True)
+                                if len(vals) == 1 and vals[0]:
+                                    token = vals[0]
+            if not token:
+                token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
             prelude = f"AGENTSDOCK_CLAUDE_TOKEN={shlex.quote(token)}\n".encode() if token else b""
             provider_auth_key = secrets.token_hex(32)
             prelude += f"AGENTSDOCK_HUB_PROOF={provider_auth_key}\n".encode()
@@ -3150,15 +3209,37 @@ class RemoteServerManager:
                 # The user confirmed that this server's running chats stop: remote_deploy_drain.py then signals
                 # the running server without waiting for them. Unset, it waits, at most its IDLE_WAIT_SECONDS.
                 prelude += b"AGENTSDOCK_DEPLOY_FORCE=1\n"
+            if rust_digest:
+                relay_b64 = base64.b64encode((SERVER_DIR / "hub_provider_auth.py").read_bytes()).decode("ascii")
+                prelude = (
+                    f"export AGENTSDOCK_HUB_PROOF={provider_auth_key} "
+                    f"AGENTSDOCK_RUST_SHA256={rust_digest} "
+                    f"AGENTSDOCK_HUB_AUTH_RELAY_B64={relay_b64}\n"
+                ).encode()
+                if token:
+                    prelude += f"export AGENTSDOCK_CLAUDE_TOKEN={shlex.quote(token)}\n".encode()
+                    claude_acct = _hub_claude_account_profile()
+                    if claude_acct:
+                        acct_b64 = base64.b64encode(claude_acct).decode("ascii")
+                        prelude += f"export AGENTSDOCK_CLAUDE_ACCOUNT_B64={acct_b64}\n".encode()
+                if force:
+                    prelude += b"export AGENTSDOCK_DEPLOY_FORCE=1\n"
+                bootstrap = b'exec python3 - "$@" <<\'AGENTSDOCK_RUST_INSTALLER\'\n' + (
+                    SERVER_DIR / "remote_rust_bootstrap.py"
+                ).read_bytes() + b"\nAGENTSDOCK_RUST_INSTALLER\n"
+            else:
+                bootstrap = BOOTSTRAP_SCRIPT.read_bytes()
             self._bootstrapping.append(ssh_host)
             try:
                 result_lines = await self._run_ssh(
-                    job, route, args, stdin=prelude + BOOTSTRAP_SCRIPT.read_bytes(), idle_timeout=180,
+                    job, route, args, stdin=prelude + bootstrap, idle_timeout=180,
                     on_line=lambda line: job.progress("install", setup_log_message(line) or "") if setup_log_message(line) else None,
                 )
             finally:
                 self._bootstrapping.remove(ssh_host)
             result = parse_setup_result(result_lines)
+            if rust_digest and not str(result.get("server_version", "")).startswith("2."):
+                raise RuntimeError("The remote installer did not report a Rust 2.x server.")
 
             job.progress("service", "Opening the SSH tunnel…")
             if existing is not None:
@@ -3191,6 +3272,8 @@ class RemoteServerManager:
 
             job.progress("health", "Waiting for the server behind the tunnel…")
             health = await self._wait_health(server)
+            if rust_digest and health.get("server_version") != result["server_version"]:
+                raise RuntimeError("The server behind the SSH tunnel differs from the installed Rust release.")
             job.server = server
             self._antigravity_skills_digests.pop(server.id, None)
             self._antigravity_skills_unsupported.discard(server.id)

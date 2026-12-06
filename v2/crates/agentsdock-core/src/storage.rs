@@ -2286,7 +2286,13 @@ fn search_role_for_event_type(event_type: &str) -> &'static str {
 }
 
 fn deserialize_legacy_session(sid: &str, val: &serde_json::Value) -> Session {
-    if let Ok(mut sess) = serde_json::from_value::<Session>(val.clone()) {
+    let mut normalized = val.clone();
+    // Python persisted the native Codex status object. The Rust summary stores its type;
+    // one mismatched field must not discard the rest of the typed session metadata.
+    if let Some(status) = val.pointer("/codex_thread_status/type").and_then(|s| s.as_str()) {
+        normalized["codex_thread_status"] = serde_json::json!(status);
+    }
+    if let Ok(mut sess) = serde_json::from_value::<Session>(normalized) {
         if sess.id.is_empty() {
             sess.id = sid.to_string();
         }
@@ -3249,6 +3255,19 @@ mod tests {
         // Self-merge is a safe no-op.
         let self_summary = store.merge_namespace("p2", "p2").unwrap();
         assert_eq!(self_summary.session_count, 2);
+    }
+
+    #[test]
+    fn python_codex_thread_status_keeps_the_provider_and_read_cursor() {
+        let value = serde_json::json!({
+            "id": "sess_import", "backend": "codex", "codex_provider": "openai",
+            "last_read_agent_event_at": "2026-01-01T01:02:03Z",
+            "codex_thread_status": { "type": "idle" }
+        });
+        let s = deserialize_legacy_session("sess_import", &value);
+        assert_eq!(s.codex_thread_status.as_deref(), Some("idle"));
+        assert_eq!(s.codex_provider.as_deref(), Some("openai"));
+        assert_eq!(s.last_read_agent_event_at.as_deref(), Some("2026-01-01T01:02:03Z"));
     }
 
     #[test]

@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -137,6 +139,7 @@ pub struct RuntimeErrorState {
 
 static NATIVE_STORE: LazyLock<NativeModelStore> = LazyLock::new(NativeModelStore::new);
 static CATALOG_CACHE: LazyLock<RwLock<Option<(Instant, Value, axum::body::Bytes)>>> = LazyLock::new(|| RwLock::new(None));
+static CATALOG_HUB_SOCKET_SIG: LazyLock<RwLock<Option<(u64, i128)>>> = LazyLock::new(|| RwLock::new(None));
 static CATALOG_REFRESH_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 static CATALOG_BG_REFRESHING: AtomicBool = AtomicBool::new(false);
 static RUNTIME_STATUS: LazyLock<RwLock<HashMap<String, RuntimeErrorState>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -219,7 +222,36 @@ pub fn resolve_catalog_binary(backend: &str) -> Option<String> {
 
 fn run_bounded_probe(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args);
+    capture_probe(cmd, None, timeout)
+}
+
+fn run_bounded_probe_with_env(
+    program: &str,
+    args: &[&str],
+    env_map: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    cmd.env_clear();
+    cmd.envs(env_map);
+    capture_probe(cmd, None, timeout)
+}
+
+async fn read_probe_pipe(pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    pipe.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("CLI catalog output exceeded the limit"));
+    }
+    Ok(bytes)
+}
+
+fn capture_probe(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Option<String> {
+    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     for (k, _) in std::env::vars() {
         if k.starts_with("ZENITH") || k.starts_with("CLAUDECODE")
             || matches!(k.as_str(), "AGENTSDOCK_TOKEN" | "AGENTSDOCK_AGENT_TOKEN" | "AGENTSDOCK_PUBLISH_TOKEN"
@@ -228,20 +260,140 @@ fn run_bounded_probe(program: &str, args: &[&str], timeout: Duration) -> Option<
             cmd.env_remove(&k);
         }
     }
-    let mut child = cmd.spawn().ok()?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() >= timeout => { let _ = child.kill(); let _ = child.wait(); return None; }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return None,
+    let rt = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().ok()?;
+    rt.block_on(async {
+        let mut child = cmd.spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
+        let capture = async {
+            if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), input) {
+                stdin.write_all(bytes).await?;
+            }
+            // A real Codex catalog exceeds the pipe buffer. Drain both streams while waiting for exit.
+            tokio::try_join!(child.wait(), read_probe_pipe(stdout), read_probe_pipe(stderr))
+        };
+        match tokio::time::timeout(timeout, capture).await {
+            Ok(Ok((status, stdout, stderr))) if status.success() => {
+                let text = String::from_utf8_lossy(&stdout);
+                Some(if text.trim().is_empty() { String::from_utf8_lossy(&stderr).into_owned() } else { text.into_owned() })
+            }
+            Ok(Ok(_)) => None,
+            _ => { let _ = child.kill().await; None }
+        }
+    })
+}
+
+fn load_claude_hub_account(install: &Path) -> Option<Value> {
+    let path = install.join("claude-hub-account.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 16384 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o077) != 0 || meta.uid() != unsafe { nix::libc::getuid() } {
+            return None;
         }
     }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() { return None; }
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    Some(if !stdout.trim().is_empty() { stdout } else { String::from_utf8_lossy(&out.stderr).to_string() })
+    let val: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    val.is_object().then_some(val)
+}
+
+fn probe_claude_picker_with_hub(program: &str, hub_install: Option<&Path>) -> Option<Vec<ModelOption>> {
+    let cwd = tempfile::tempdir().ok()?;
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd.path()).args(["-p", "--input-format", "stream-json", "--output-format",
+        "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config"]);
+    let _scratch_home = if let Some(install) = hub_install {
+        // Hub-authenticated remotes run with the hub's CLAUDE_CODE_OAUTH_TOKEN; isolate HOME from any
+        // unrelated user's ~/.claude.json on shared hosts and seed the hub's non-secret account profile.
+        let home = tempfile::tempdir().ok()?;
+        if let Some(account) = load_claude_hub_account(install) {
+            let cfg_path = home.path().join(".claude.json");
+            let bytes = serde_json::to_vec(&json!({ "oauthAccount": account })).ok()?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(&cfg_path) {
+                let _ = f.write_all(&bytes);
+            }
+        }
+        cmd.env("HOME", home.path());
+        cmd.env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+        Some(home)
+    } else {
+        None
+    };
+    let initialize = b"{\"type\":\"control_request\",\"request_id\":\"catalog\",\"request\":{\"subtype\":\"initialize\"}}\n";
+    let output = capture_probe(cmd, Some(initialize), Duration::from_secs(15))?;
+    parse_claude_picker(&output)
+}
+
+fn probe_claude_picker(program: &str) -> Option<Vec<ModelOption>> {
+    let hub = crate::hub_provider_auth::hub_provider_install();
+    probe_claude_picker_with_hub(program, hub.as_deref())
+}
+
+fn format_claude_resolved_label(resolved: &str, value: &str, display: &str) -> String {
+    // Match `server/claude_model_catalog.py::_model_label`: format `claude-<family>-<ver>(-YYYYMMDD)?([ctx])?`.
+    let rest = match resolved.strip_prefix("claude-") {
+        Some(r) => r,
+        None => return display.to_owned(),
+    };
+    let (core, ctx) = if let Some(idx) = rest.find('[') {
+        if rest.ends_with(']') { (&rest[..idx], Some(&rest[idx + 1..rest.len() - 1])) } else { (rest, None) }
+    } else {
+        (rest, None)
+    };
+    let mut parts = core.split('-');
+    let Some(family) = parts.next().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())) else {
+        return display.to_owned();
+    };
+    let rem: Vec<&str> = parts.collect();
+    let version_parts: &[&str] = match rem.last() {
+        Some(last) if last.len() == 8 && last.bytes().all(|b| b.is_ascii_digit()) => &rem[..rem.len() - 1],
+        _ => &rem[..],
+    };
+    if version_parts.is_empty() || !version_parts.iter().all(|p| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit())) {
+        return display.to_owned();
+    }
+    let mut fam_chars = family.chars();
+    let fam_title = fam_chars.next().map_or_else(String::new, |c| c.to_uppercase().collect::<String>() + fam_chars.as_str());
+    let mut label = format!("{} {}", fam_title, version_parts.join("."));
+    let suffix_ctx = ctx.or_else(|| value.ends_with("[1m]").then_some("1m"));
+    if let Some(c) = suffix_ctx {
+        label.push_str(&format!(" ({} context)", c.to_ascii_uppercase()));
+    }
+    if value == "default" && label != display {
+        format!("Default — {label}")
+    } else {
+        label
+    }
+}
+
+fn parse_claude_picker(output: &str) -> Option<Vec<ModelOption>> {
+    let response = output.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|v|
+        v["type"] == "control_response" && v["response"]["request_id"] == "catalog" && v["response"]["subtype"] == "success")?;
+    let rows = response.pointer("/response/response/models")?.as_array()?;
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for row in rows {
+        let Some(value) = row["value"].as_str().filter(|s| is_valid_slug(s)) else { continue };
+        if row["disabled"] == true || !seen.insert(value) { continue; }
+        let display = row["displayName"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(value);
+        let label = match row["resolvedModel"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256) {
+            Some(resolved) => format_claude_resolved_label(resolved, value, display),
+            None => display.to_owned(),
+        };
+        let description = row["description"].as_str().filter(|s| !s.trim().is_empty()).map(|s| s.chars().take(200).collect());
+        models.push(ModelOption { value: value.to_owned(), label, description, locked: None, locked_reason: None });
+    }
+    (!models.is_empty()).then_some(models)
 }
 
 pub fn parse_claude_help_models_and_efforts(help_text: &str) -> (Vec<ModelOption>, Vec<ModelOption>) {
@@ -384,16 +536,30 @@ pub fn parse_cursor_is_free_tier(about_output: &str) -> bool {
     })
 }
 
+fn agy_model_line(line: &str) -> Option<(&str, &str, String, &str)> {
+    let (slug, name) = line.split_once('\t')?;
+    let (display, label) = name.trim().strip_suffix(')')?.rsplit_once(" (")?;
+    let level = label.to_ascii_lowercase();
+    let family = slug.trim().strip_suffix(&format!("-{level}"))?;
+    Some((family, display.trim(), level, label))
+}
+
+fn probe_agy_models(program: &str) -> Option<String> {
+    let home = tempfile::tempdir().ok()?;
+    let config = home.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&config).ok()?;
+    // agy models selects its account catalog from settings even when GEMINI_API_KEY is present.
+    fs::write(config.join("settings.json"), br#"{"modelProvider":"gemini"}"#).ok()?;
+    let mut cmd = Command::new(program);
+    cmd.arg("models").current_dir(home.path()).env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path()).env("GEMINI_API_KEY", "catalog");
+    capture_probe(cmd, None, PROBE_TIMEOUT)
+}
+
 pub fn parse_agy_models(output: &str) -> BTreeMap<String, (String, Vec<(String, String)>)> {
     let mut families: BTreeMap<String, (String, Vec<(String, String)>)> = BTreeMap::new();
-    for line in output.lines() {
-        let Some((slug, name)) = line.split_once('\t') else { continue };
-        let (slug, name) = (slug.trim(), name.trim());
-        let Some(open) = name.rfind(" (") else { continue };
-        if !name.ends_with(')') { continue; }
-        let (display, level_label) = (name[..open].trim(), &name[open + 2..name.len() - 1]);
-        let level = level_label.to_ascii_lowercase();
-        let Some(family) = slug.strip_suffix(&format!("-{level}")) else { continue };
+    for (family, display, level, level_label) in output.lines().filter_map(agy_model_line) {
         let entry = families.entry(family.to_string()).or_insert_with(|| (display.to_string(), Vec::new()));
         if !entry.1.iter().any(|(l, _)| l == &level) {
             entry.1.push((level, level_label.to_string()));
@@ -406,7 +572,6 @@ pub fn intersect_agy_with_hub_models(
     agy: BTreeMap<String, (String, Vec<(String, String)>)>,
     hub_ids: &[String],
 ) -> BTreeMap<String, (String, Vec<(String, String)>)> {
-    if hub_ids.is_empty() { return agy; }
     let normalized: HashSet<String> = hub_ids.iter().map(|id| {
         let stripped = id.strip_prefix(HUB_MODEL_PREFIX).unwrap_or(id);
         stripped.strip_suffix("-preview").unwrap_or(stripped).to_string()
@@ -441,15 +606,48 @@ fn effort_rank(level: &str) -> usize {
     EFFORT_ORDER.iter().position(|&e| e == level).unwrap_or(EFFORT_ORDER.len())
 }
 
-async fn fetch_nvidia_hub_model_ids() -> Vec<String> {
-    let Ok(key) = crate::gemini_acp::load_hub_credential_from(None) else { return Vec::new() };
-    let Ok(client) = reqwest::Client::builder().timeout(PROBE_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build() else { return Vec::new() };
-    let Ok(resp) = client.get(HUB_MODELS_URL).bearer_auth(&key).send().await else { return Vec::new() };
-    if !resp.status().is_success() { return Vec::new(); }
-    resp.json::<Value>().await.ok()
+async fn fetch_nvidia_hub_model_ids() -> (Vec<String>, Option<String>) {
+    if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
+        let route = match tokio::task::spawn_blocking(move || {
+            crate::hub_provider_auth::resolve_hub_gemini_route(&install, true)
+        })
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return (Vec::new(), Some(e.to_string())),
+            Err(_) => return (Vec::new(), Some(crate::hub_provider_auth::FAILURE.into())),
+        };
+        return match crate::gemini_acp::fetch_hub_model_ids_with_route(&route).await {
+            Ok(ids) => (ids, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+    }
+    let Ok(key) = crate::gemini_acp::load_hub_credential_from(None) else {
+        return (Vec::new(), None);
+    };
+    let Ok(client) = reqwest::Client::builder().timeout(PROBE_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build() else {
+        return (Vec::new(), None);
+    };
+    let Ok(resp) = client.get(HUB_MODELS_URL).bearer_auth(&key).send().await else {
+        return (Vec::new(), None);
+    };
+    if !resp.status().is_success() {
+        return (Vec::new(), None);
+    }
+    let ids = resp.json::<Value>().await.ok()
         .and_then(|b| b.get("data")?.as_array().cloned())
         .map(|arr| arr.iter().filter_map(|i| i.get("id").and_then(|v| v.as_str()).map(ToString::to_string)).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (ids, None)
+}
+
+fn hub_socket_changed_since_cache() -> bool {
+    let Some(install) = crate::hub_provider_auth::hub_provider_install() else {
+        return false;
+    };
+    let current = crate::hub_provider_auth::socket_signature(&install);
+    let cached = *CATALOG_HUB_SOCKET_SIG.read();
+    current.is_some() && current != cached
 }
 
 fn build_diagnostic(backend: &str, installed: bool, authenticated: bool, version: Option<String>, checked_at: &str) -> Value {
@@ -472,28 +670,42 @@ fn probe_version(bin: Option<&str>) -> Option<String> {
     })
 }
 
-fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[String]) -> Value {
+fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[String], hub_gemini_err: Option<&str>) -> Value {
     let bin = resolve_catalog_binary(backend);
     let installed = bin.is_some();
     let bin_ref = bin.as_deref();
+    let hub_install = crate::hub_provider_auth::hub_provider_install();
     // Public catalog intentionally omits `executable` path.
     match backend {
         "claude" => {
-            let (version, help_raw) = std::thread::scope(|s| {
+            let oauth_ok = crate::claude_runner::ensure_claude_oauth_token().is_ok();
+            let (version, help_raw, picker) = std::thread::scope(|s| {
                 let h_ver = s.spawn(|| probe_version(bin_ref));
                 let h_help = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["--help"], PROBE_TIMEOUT)));
-                (h_ver.join().ok().flatten(), h_help.join().ok().flatten())
+                let picker = s.spawn(|| if oauth_ok { bin_ref.and_then(probe_claude_picker) } else { None });
+                (h_ver.join().ok().flatten(), h_help.join().ok().flatten(), picker.join().ok().flatten())
             });
             let (mut models, efforts) = help_raw
                 .map(|h| parse_claude_help_models_and_efforts(&h))
                 .unwrap_or_else(|| parse_claude_help_models_and_efforts(""));
-            if let Some(native) = NATIVE_STORE.cached("claude").filter(|n| !n.is_empty()) { models = native; }
+            let mut source = if installed { "claude --help" } else { "Claude runtime unavailable" };
+            if let Some(native) = picker {
+                NATIVE_STORE.remember("claude", native.clone());
+                models = native;
+                source = "Claude CLI initialize";
+            } else if let Some(cached) = NATIVE_STORE.cached("claude").filter(|n| !n.is_empty()) {
+                models = cached;
+                source = "Cached Claude picker";
+            }
             let default_model = std::env::var("CLAUDE_MODEL").or_else(|_| std::env::var("ANTHROPIC_MODEL")).ok()
-                .filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sonnet".into());
-            let diag = build_diagnostic("claude", installed, installed, version, checked_at);
+                .filter(|s| !s.trim().is_empty()).unwrap_or_else(|| if models.iter().any(|m| m.value == "default") { "default".into() } else { "sonnet".into() });
+            let mut diag = build_diagnostic("claude", installed, installed && oauth_ok, version, checked_at);
+            if installed && !oauth_ok {
+                diag["message"] = json!("Claude is not authenticated on this server: CLAUDE_CODE_OAUTH_TOKEN is not set.");
+            }
             json!({
                 "available": diag["available"], "models": models, "efforts": efforts,
-                "model_source": if installed { "claude --help" } else { "Claude runtime unavailable" },
+                "model_source": source,
                 "effort_source": if installed { "claude --help" } else { "none" },
                 "default_model": default_model, "default_effort": std::env::var("CLAUDE_EFFORT").ok().filter(|s| !s.trim().is_empty()),
                 "diagnostic": diag,
@@ -504,15 +716,41 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
                 .unwrap_or_else(|_| home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".codex"));
             let (cfg_model, cfg_effort) = fs::read_to_string(codex_home.join("config.toml"))
                 .map(|t| parse_codex_config_toml_defaults(&t)).unwrap_or((None, None));
-            let (version, debug_raw) = std::thread::scope(|s| {
+            let (version, debug_raw, hub_grant) = std::thread::scope(|s| {
                 let h_ver = s.spawn(|| probe_version(bin_ref));
                 let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["debug", "models"], PROBE_TIMEOUT)));
-                (h_ver.join().ok().flatten(), h_mod.join().ok().flatten())
+                let h_auth = s.spawn(|| {
+                    if installed {
+                        hub_install.as_deref().map(|inst| crate::hub_provider_auth::request_codex_grant(inst, "", false))
+                    } else {
+                        None
+                    }
+                });
+                (h_ver.join().ok().flatten(), h_mod.join().ok().flatten(), h_auth.join().ok().flatten())
             });
             let (mut models, model_efforts) = debug_raw
                 .map(|raw| parse_codex_debug_models(&raw)).unwrap_or_default();
             if models.is_empty() { if let Some(native) = NATIVE_STORE.cached("codex") { models = native; } }
-            let diag = build_diagnostic("codex", installed, installed, version, checked_at);
+            let mut diag = match hub_grant {
+                Some(Ok(_)) => {
+                    let mut d = build_diagnostic("codex", installed, true, version, checked_at);
+                    d["message"] = json!("Signed in through the hub.");
+                    d
+                }
+                Some(Err(err)) => {
+                    let mut d = build_diagnostic("codex", installed, false, version, checked_at);
+                    d["status"] = json!("error");
+                    d["available"] = json!(false);
+                    d["authenticated"] = Value::Null;
+                    d["message"] = json!(err.to_string());
+                    d["action"] = json!(crate::hub_provider_auth::HUB_PROVIDER_AUTH_ACTION);
+                    d
+                }
+                None => build_diagnostic("codex", installed, installed, version, checked_at),
+            };
+            if diag["status"] == "ready" && hub_install.is_some() {
+                diag["message"] = json!("Signed in through the hub.");
+            }
             json!({
                 "available": diag["available"], "models": models, "efforts": [], "model_efforts": model_efforts,
                 "model_source": if installed { "codex debug models" } else { "Codex runtime unavailable" },
@@ -522,53 +760,135 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
             })
         }
         "cursor" => {
-            let (version, about, status_raw, list_raw) = std::thread::scope(|s| {
-                let h_ver = s.spawn(|| probe_version(bin_ref));
-                let h_about = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["about"], PROBE_TIMEOUT)));
-                let h_stat = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["status"], PROBE_TIMEOUT)));
-                let h_list = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["--list-models"], PROBE_TIMEOUT)));
-                (
-                    h_ver.join().ok().flatten(),
-                    h_about.join().ok().flatten(),
-                    h_stat.join().ok().flatten(),
-                    h_list.join().ok().flatten(),
-                )
-            });
-            let status_ok = status_raw
-                .map_or(installed, |s| !s.to_ascii_lowercase().contains("not logged in"));
-            let is_free = about.as_deref().is_some_and(parse_cursor_is_free_tier);
-            let (models, default_model) = list_raw
-                .map(|o| parse_cursor_models_list(&o, is_free)).unwrap_or_default();
-            let diag = build_diagnostic("cursor", installed, installed && status_ok, version, checked_at);
-            json!({
-                "available": diag["available"], "models": models, "efforts": [],
-                "model_source": if installed { "cursor-agent --list-models" } else { "Cursor runtime unavailable" },
-                "effort_source": "none", "default_model": default_model, "default_effort": Value::Null,
-                "permission_modes": ["default", "full_access", "plan"], "default_permission_mode": "full_access",
-                "diagnostic": diag,
-            })
+            if let Some(ref install) = hub_install {
+                let version = probe_version(bin_ref);
+                if !installed {
+                    let diag = build_diagnostic("cursor", false, false, version, checked_at);
+                    return json!({
+                        "available": diag["available"], "models": [], "efforts": [],
+                        "model_source": "Cursor runtime unavailable",
+                        "effort_source": "none", "default_model": Value::Null, "default_effort": Value::Null,
+                        "permission_modes": ["default", "full_access", "plan"], "default_permission_mode": "full_access",
+                        "diagnostic": diag,
+                    });
+                }
+                let mut cursor_env = crate::process_guard::build_scrubbed_env(std::env::vars());
+                match crate::hub_provider_auth::apply_cursor_hub_env(install, &mut cursor_env) {
+                    Err(err) => {
+                        let mut diag = build_diagnostic("cursor", true, false, version, checked_at);
+                        diag["status"] = json!("error");
+                        diag["available"] = json!(false);
+                        diag["authenticated"] = Value::Null;
+                        diag["message"] = json!(err.to_string());
+                        diag["action"] = json!(crate::hub_provider_auth::HUB_PROVIDER_AUTH_ACTION);
+                        json!({
+                            "available": false, "models": [], "efforts": [],
+                            "model_source": "cursor-agent --list-models",
+                            "effort_source": "none", "default_model": Value::Null, "default_effort": Value::Null,
+                            "permission_modes": ["default", "full_access", "plan"], "default_permission_mode": "full_access",
+                            "diagnostic": diag,
+                        })
+                    }
+                    Ok(()) => {
+                        let env_ref = &cursor_env;
+                        let (about, list_raw) = std::thread::scope(|s| {
+                            let h_about = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe_with_env(p, &["about"], env_ref, Duration::from_secs(8))));
+                            let h_list = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe_with_env(p, &["--list-models"], env_ref, Duration::from_secs(12))));
+                            (h_about.join().ok().flatten(), h_list.join().ok().flatten())
+                        });
+                        let is_free = about.as_deref().is_some_and(parse_cursor_is_free_tier);
+                        let list_ok = list_raw.is_some();
+                        let (models, default_model) = list_raw
+                            .map(|o| parse_cursor_models_list(&o, is_free)).unwrap_or_default();
+                        let mut diag = build_diagnostic("cursor", true, list_ok, version, checked_at);
+                        if list_ok {
+                            diag["message"] = json!("Signed in through the hub.");
+                        } else {
+                            diag["status"] = json!("error");
+                            diag["available"] = json!(false);
+                            diag["authenticated"] = Value::Null;
+                        }
+                        json!({
+                            "available": diag["available"], "models": models, "efforts": [],
+                            "model_source": "cursor-agent --list-models",
+                            "effort_source": "none", "default_model": default_model, "default_effort": Value::Null,
+                            "permission_modes": ["default", "full_access", "plan"], "default_permission_mode": "full_access",
+                            "diagnostic": diag,
+                        })
+                    }
+                }
+            } else {
+                let (version, about, status_raw, list_raw) = std::thread::scope(|s| {
+                    let h_ver = s.spawn(|| probe_version(bin_ref));
+                    let h_about = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["about"], PROBE_TIMEOUT)));
+                    let h_stat = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["status"], PROBE_TIMEOUT)));
+                    let h_list = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["--list-models"], Duration::from_secs(10))));
+                    (
+                        h_ver.join().ok().flatten(),
+                        h_about.join().ok().flatten(),
+                        h_stat.join().ok().flatten(),
+                        h_list.join().ok().flatten(),
+                    )
+                });
+                let status_ok = status_raw
+                    .map_or(installed, |s| !s.to_ascii_lowercase().contains("not logged in"));
+                let is_free = about.as_deref().is_some_and(parse_cursor_is_free_tier);
+                let (models, default_model) = list_raw
+                    .map(|o| parse_cursor_models_list(&o, is_free)).unwrap_or_default();
+                let diag = build_diagnostic("cursor", installed, installed && status_ok, version, checked_at);
+                json!({
+                    "available": diag["available"], "models": models, "efforts": [],
+                    "model_source": if installed { "cursor-agent --list-models" } else { "Cursor runtime unavailable" },
+                    "effort_source": "none", "default_model": default_model, "default_effort": Value::Null,
+                    "permission_modes": ["default", "full_access", "plan"], "default_permission_mode": "full_access",
+                    "diagnostic": diag,
+                })
+            }
         }
         "gemini" => {
-            let hub_auth = crate::gemini_acp::is_hub_credential_configured();
+            let hub_auth = if hub_install.is_some() {
+                hub_gemini_err.is_none() && !hub_models.is_empty()
+            } else {
+                crate::gemini_acp::is_hub_credential_configured()
+            };
             let (version, agy_out) = std::thread::scope(|s| {
                 let h_ver = s.spawn(|| probe_version(bin_ref));
-                let h_mod = s.spawn(|| bin_ref.and_then(|p| run_bounded_probe(p, &["models"], PROBE_TIMEOUT)));
+                let h_mod = s.spawn(|| bin_ref.and_then(probe_agy_models));
                 (h_ver.join().ok().flatten(), h_mod.join().ok().flatten())
             });
-            let agy_raw = agy_out.map(|o| parse_agy_models(&o)).unwrap_or_default();
-            let families = intersect_agy_with_hub_models(agy_raw, hub_models);
+            let output = agy_out.as_deref().unwrap_or_default();
+            let mut families = intersect_agy_with_hub_models(parse_agy_models(output), hub_models);
             let (mut models, mut model_efforts) = (Vec::new(), Map::new());
-            for (family, (display, mut levels)) in families {
+            // Preserve native picker order; each family appears once per supported thinking level.
+            for (family, _, _, _) in output.lines().filter_map(agy_model_line) {
+                let Some((display, mut levels)) = families.remove(family) else { continue };
                 levels.sort_by_key(|(lvl, _)| effort_rank(lvl));
                 let effs: Vec<ModelOption> = levels.into_iter().map(|(v, l)| ModelOption::new(v, l)).collect();
-                model_efforts.insert(family.clone(), json!(effs));
+                model_efforts.insert(family.to_owned(), json!(effs));
                 models.push(ModelOption::new(family, display));
             }
-            let diag = build_diagnostic("gemini", installed, installed && hub_auth, version, checked_at);
+            let default_model = [crate::gemini_acp::DEFAULT_GEMINI_MODEL, "gemini-4-argon"].into_iter()
+                .find(|family| model_efforts.contains_key(*family))
+                .or_else(|| models.first().map(|m| m.value.as_str()));
+            let default_effort = default_model.and_then(|model| model_efforts[model].as_array())
+                .filter(|levels| levels.iter().any(|e| e["value"] == crate::gemini_acp::DEFAULT_GEMINI_EFFORT))
+                .map(|_| crate::gemini_acp::DEFAULT_GEMINI_EFFORT);
+            let mut diag = build_diagnostic("gemini", installed, installed && hub_auth, version, checked_at);
+            if installed && hub_install.is_some() {
+                if hub_auth {
+                    diag["message"] = json!("Signed in through the hub.");
+                } else if let Some(msg) = hub_gemini_err {
+                    diag["status"] = json!("error");
+                    diag["available"] = json!(false);
+                    diag["authenticated"] = Value::Null;
+                    diag["message"] = json!(msg);
+                    diag["action"] = json!(crate::hub_provider_auth::HUB_PROVIDER_AUTH_ACTION);
+                }
+            }
             json!({
                 "available": diag["available"], "models": models, "efforts": [], "model_efforts": model_efforts,
                 "model_source": "NVIDIA Inference Hub", "effort_source": "agy models",
-                "default_model": models.first().map(|m| m.value.clone()), "default_effort": Value::Null,
+                "default_model": default_model, "default_effort": default_effort,
                 "permission_modes": ["default", "accept_edits", "plan", "full_access"], "default_permission_mode": "full_access",
                 "diagnostic": diag,
             })
@@ -602,6 +922,8 @@ fn discover_backend_blocking(backend: &str, checked_at: &str, hub_models: &[Stri
 
 async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
     let checked_at = Utc::now().to_rfc3339();
+    let hub_sig = crate::hub_provider_auth::hub_provider_install()
+        .and_then(|inst| crate::hub_provider_auth::socket_signature(&inst));
     let checked_non_gemini = checked_at.clone();
     // Run blocking CLI probes on a detached OS thread (not Tokio's spawn_blocking pool) so
     // graceful SIGTERM shutdown never stalls waiting on external CLI subprocess timeouts.
@@ -613,7 +935,7 @@ async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
                 .iter()
                 .map(|&name| {
                     let ts = checked_non_gemini.as_str();
-                    s.spawn(move || (name, discover_backend_blocking(name, ts, &[])))
+                    s.spawn(move || (name, discover_backend_blocking(name, ts, &[], None)))
                 })
                 .collect();
             handles
@@ -623,11 +945,16 @@ async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
         });
         let _ = tx_non.send(res);
     });
-    let (hub_models, non_gemini_res) = tokio::join!(fetch_nvidia_hub_model_ids(), rx_non);
+    let ((hub_models, hub_gemini_err), non_gemini_res) = tokio::join!(fetch_nvidia_hub_model_ids(), rx_non);
     let checked_gemini = checked_at.clone();
     let (tx_gem, rx_gem) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx_gem.send(discover_backend_blocking("gemini", &checked_gemini, &hub_models));
+        let _ = tx_gem.send(discover_backend_blocking(
+            "gemini",
+            &checked_gemini,
+            &hub_models,
+            hub_gemini_err.as_deref(),
+        ));
     });
     let gemini_val = rx_gem
         .await
@@ -642,6 +969,7 @@ async fn compute_and_store_catalog() -> (Value, axum::body::Bytes) {
     backends.insert("gemini".into(), gemini_val);
     let payload = json!({ "generated_at": checked_at, "backends": backends });
     let bytes = axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()));
+    *CATALOG_HUB_SOCKET_SIG.write() = hub_sig;
     *CATALOG_CACHE.write() = Some((Instant::now(), payload.clone(), bytes.clone()));
     (payload, bytes)
 }
@@ -667,7 +995,8 @@ pub fn spawn_background_prewarm() {
 }
 
 pub async fn get_runtime_catalog_bytes(refresh: bool, _handoff: bool) -> axum::body::Bytes {
-    if !refresh {
+    let effective_refresh = refresh || hub_socket_changed_since_cache();
+    if !effective_refresh {
         if let Some((at, _, ref bytes)) = *CATALOG_CACHE.read() {
             if at.elapsed() < CATALOG_CACHE_TTL {
                 return bytes.clone();
@@ -685,7 +1014,7 @@ pub async fn get_runtime_catalog_bytes(refresh: bool, _handoff: bool) -> axum::b
         }
     }
     let _guard = CATALOG_REFRESH_LOCK.lock().await;
-    if !refresh {
+    if !effective_refresh {
         if let Some((at, _, ref bytes)) = *CATALOG_CACHE.read() {
             if at.elapsed() < CATALOG_CACHE_TTL {
                 return bytes.clone();
@@ -696,13 +1025,14 @@ pub async fn get_runtime_catalog_bytes(refresh: bool, _handoff: bool) -> axum::b
 }
 
 pub async fn get_runtime_catalog(refresh: bool, handoff: bool) -> Value {
-    if !refresh {
+    let effective_refresh = refresh || hub_socket_changed_since_cache();
+    if !effective_refresh {
         if let Some((at, ref payload, _)) = *CATALOG_CACHE.read() {
             if at.elapsed() < CATALOG_CACHE_TTL { return payload.clone(); }
         }
     }
     let _guard = CATALOG_REFRESH_LOCK.lock().await;
-    if !refresh {
+    if !effective_refresh {
         if let Some((at, ref payload, _)) = *CATALOG_CACHE.read() {
             if at.elapsed() < CATALOG_CACHE_TTL { return payload.clone(); }
         }
@@ -732,6 +1062,53 @@ pub async fn runtime_catalog_handler(Query(q): Query<RuntimeCatalogQuery>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_picker_keeps_native_selection_values_labels_and_order() {
+        let response = json!({"type":"control_response","response":{"subtype":"success","request_id":"catalog",
+            "response":{"models":[{"value":"default","displayName":"Default (recommended)"},
+                {"value":"opus","displayName":"Opus 5.5","resolvedModel":"claude-opus-5-5"},
+                {"value":"fable","displayName":"Fable","resolvedModel":"claude-fable-5-2"},
+                {"value":"claude-haiku-4-5-20251001","displayName":"Haiku","resolvedModel":"claude-haiku-4-5-20251001"},
+                {"value":"blocked","disabled":true},{"value":"opus","displayName":"Duplicate"}]}}});
+        let options = parse_claude_picker(&response.to_string()).unwrap();
+        assert_eq!(options.iter().map(|v| (v.value.as_str(), v.label.as_str())).collect::<Vec<_>>(),
+            vec![("default","Default (recommended)"),("opus","Opus 5.5"),("fable","Fable 5.2"),("claude-haiku-4-5-20251001","Haiku 4.5")]);
+        let default_resolved = json!({"type":"control_response","response":{"subtype":"success","request_id":"catalog",
+            "response":{"models":[{"value":"default","displayName":"Default (recommended)","resolvedModel":"claude-sonnet-5-5"}]}}});
+        assert_eq!(parse_claude_picker(&default_resolved.to_string()).unwrap()[0].label, "Default — Sonnet 5.5");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_hub_probe_isolates_home_and_seeds_hub_oauth_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let install = tempfile::tempdir().unwrap();
+        let acct = install.path().join("claude-hub-account.json");
+        fs::write(&acct, br#"{"accountUuid":"acct-hub-1","organizationUuid":"org-1"}"#).unwrap();
+        fs::set_permissions(&acct, fs::Permissions::from_mode(0o600)).unwrap();
+        let cli = install.path().join("fake-claude");
+        fs::write(&cli, r#"#!/bin/sh
+set -eu
+read _line
+grep -q '"accountUuid":"acct-hub-1"' "$HOME/.claude.json"
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"catalog","response":{"models":[{"value":"fable","displayName":"Fable","resolvedModel":"claude-fable-5-2"}]}}}\n'
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let models = probe_claude_picker_with_hub(cli.to_str().unwrap(), Some(install.path())).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].value, "fable");
+        assert_eq!(models[0].label, "Fable 5.2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_large_catalog_output_before_waiting_for_exit() {
+        let output = run_bounded_probe("/bin/sh", &["-c",
+            "dd if=/dev/zero bs=1024 count=800 2>/dev/null; printf complete"
+        ], Duration::from_secs(2)).expect("probe must drain stdout while the CLI is running");
+        assert!(output.ends_with("complete"));
+    }
 
     #[test]
     fn parsers_reject_invalid_hardcoded_slugs_and_apply_provider_rules() {
@@ -764,6 +1141,27 @@ mod tests {
         assert_eq!(parse_opencode_models_list("opencode/big-pickle\nanthropic/claude-3\ninvalid\n").len(), 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn agy_catalog_uses_a_disposable_gemini_provider_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("agy");
+        fs::write(&cli, r#"#!/bin/sh
+set -eu
+test "$1" = models
+test "$HOME" = "$PWD" || test "$(cd "$HOME" && pwd -P)" = "$(pwd -P)"
+test "$GEMINI_API_KEY" = catalog
+test "$(cat "$HOME/.gemini/antigravity-cli/settings.json")" = '{"modelProvider":"gemini"}'
+printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = probe_agy_models(cli.to_str().unwrap()).unwrap();
+        let models = parse_agy_models(&output);
+        assert!(models.contains_key("gemini-4-neon"));
+        assert!(intersect_agy_with_hub_models(models, &[]).is_empty());
+    }
+
     #[test]
     fn native_model_store_persists_and_runtime_status_tracks_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -787,7 +1185,7 @@ mod tests {
 
     #[test]
     fn public_catalog_omits_executable_path_and_never_uses_gemini_bin() {
-        let diag = discover_backend_blocking("claude", "2026-01-01T00:00:00Z", &[]);
+        let diag = discover_backend_blocking("claude", "2026-01-01T00:00:00Z", &[], None);
         assert!(diag.get("executable").is_none() && diag["diagnostic"].get("_executable").is_none());
         let dir = tempfile::tempdir().unwrap();
         let fake_gemini = dir.path().join("fake-gemini");

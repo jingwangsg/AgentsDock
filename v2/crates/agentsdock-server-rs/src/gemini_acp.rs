@@ -316,6 +316,74 @@ pub fn mark_direct_reachable() {
     *direct_cooldown_until().lock() = None;
 }
 
+/// Fetch available model IDs from NVIDIA Inference Hub using direct-first with optional Hub relay fallback.
+pub async fn fetch_hub_model_ids_with_route(route: &GatewayRouteUpdate) -> Result<Vec<String>, String> {
+    let routes = build_upstream_routes(DEFAULT_UPSTREAM_HUB, &route.direct_key, route.relay.as_ref());
+    if routes.is_empty() {
+        return Err("NVIDIA Inference Hub credential is not configured.".into());
+    }
+    let has_fallback = routes.len() > 1;
+    let client_direct_fallback = reqwest::Client::builder()
+        .connect_timeout(DIRECT_CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let client_default = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut last_err = "NVIDIA Inference Hub is unavailable.".to_string();
+    for (idx, r) in routes.iter().enumerate() {
+        let client = if r.kind == UpstreamRouteKind::Direct && has_fallback {
+            &client_direct_fallback
+        } else {
+            &client_default
+        };
+        let url = format!("{}/v1/models", r.base.trim_end_matches('/'));
+        match client.get(&url).bearer_auth(&r.token).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if r.kind == UpstreamRouteKind::Direct {
+                    mark_direct_reachable();
+                }
+                let ids: Vec<String> = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|b| b.get("data")?.as_array().cloned())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|i| i.get("id").and_then(|v| v.as_str()).map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(ids);
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                last_err = gateway_error_message(code, false).to_string();
+                let should_fallback = idx + 1 < routes.len() && (code >= 500 || code == 429);
+                if r.kind == UpstreamRouteKind::Direct && should_fallback {
+                    mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
+                    continue;
+                }
+                if !should_fallback {
+                    return Err(last_err);
+                }
+            }
+            Err(_) => {
+                last_err = "NVIDIA Inference Hub is unavailable.".to_string();
+                if r.kind == UpstreamRouteKind::Direct && idx + 1 < routes.len() {
+                    mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
+                    continue;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayRouteUpdate {
     pub direct_key: String,
@@ -1979,29 +2047,83 @@ pub async fn run_gemini_acp_turn(
             stopped = true;
             break;
         }
-        let hub_key = match hub_key_override.clone() {
-            Some(k) => k,
-            None => match load_hub_credential_from(None) {
+        let mut gateway = if let Some(k) = hub_key_override.clone() {
+            match GeminiGateway::start(k, upstream_base.clone()).await {
+                Ok(g) => g,
+                Err(e) => {
+                    emit_terminal_error(
+                        &store,
+                        &session_id,
+                        &run_id,
+                        &format!("Failed to start local NVIDIA Inference Hub gateway: {e}"),
+                    );
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
+                }
+            }
+        } else if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
+            let install_req = install.clone();
+            let route = match tokio::task::spawn_blocking(move || {
+                crate::hub_provider_auth::resolve_hub_gemini_route(&install_req, false)
+            })
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    emit_terminal_error(&store, &session_id, &run_id, &e.to_string());
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
+                }
+                Err(_) => {
+                    emit_terminal_error(&store, &session_id, &run_id, crate::hub_provider_auth::FAILURE);
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
+                }
+            };
+            let refresh_cb: RefreshRouteCallback = Arc::new(move || {
+                crate::hub_provider_auth::resolve_hub_gemini_route(&install, false).ok()
+            });
+            match GeminiGateway::start_with_routes(
+                route.direct_key,
+                upstream_base.clone(),
+                route.relay,
+                Some(refresh_cb),
+            )
+            .await
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    emit_terminal_error(
+                        &store,
+                        &session_id,
+                        &run_id,
+                        &format!("Failed to start local NVIDIA Inference Hub gateway: {e}"),
+                    );
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
+                }
+            }
+        } else {
+            let hub_key = match load_hub_credential_from(None) {
                 Ok(k) => k,
                 Err(msg) => {
                     emit_terminal_error(&store, &session_id, &run_id, msg);
                     store.finish_active_run(&session_id, &run_id);
                     return;
                 }
-            },
-        };
-
-        let mut gateway = match GeminiGateway::start(hub_key, upstream_base.clone()).await {
-            Ok(g) => g,
-            Err(e) => {
-                emit_terminal_error(
-                    &store,
-                    &session_id,
-                    &run_id,
-                    &format!("Failed to start local NVIDIA Inference Hub gateway: {e}"),
-                );
-                store.finish_active_run(&session_id, &run_id);
-                return;
+            };
+            match GeminiGateway::start(hub_key, upstream_base.clone()).await {
+                Ok(g) => g,
+                Err(e) => {
+                    emit_terminal_error(
+                        &store,
+                        &session_id,
+                        &run_id,
+                        &format!("Failed to start local NVIDIA Inference Hub gateway: {e}"),
+                    );
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
+                }
             }
         };
 

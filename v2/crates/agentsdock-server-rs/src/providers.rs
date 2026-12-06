@@ -590,7 +590,7 @@ fn build_provider_command_with_cwd(
     let resume_id = existing_resume_id(sess);
     let mut args = Vec::new();
     let mut stdin_prompt = None;
-    let mut env_overrides = Vec::new();
+    let env_overrides = Vec::new();
 
     let perm_mode = resolve_permission_mode(sess);
 
@@ -617,7 +617,6 @@ fn build_provider_command_with_cwd(
             });
             args.extend(full_cmd.into_iter().skip(1));
             stdin_prompt = Some(prompt.to_string());
-            env_overrides.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
         }
         Backend::Codex => {
             args.push("exec".into());
@@ -1627,28 +1626,61 @@ fn spawn_provider_turn_inner(
         }
 
         if backend == Backend::Codex && program_override.is_none() && codex_app_server_enabled() {
-            if run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &mut cancel_rx).await.is_ok() {
-                if let Some(base) = git_baseline {
-                    let st_d = store.clone();
-                    let sid_d = session_id.clone();
-                    let rid_d = run_id.clone();
-                    let cwd_d = effective_cwd.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Codex, &cwd_d, &base, &[])
-                    })
-                    .await;
+            match run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &mut cancel_rx).await {
+                Ok(()) => {
+                    if let Some(base) = git_baseline {
+                        let st_d = store.clone();
+                        let sid_d = session_id.clone();
+                        let rid_d = run_id.clone();
+                        let cwd_d = effective_cwd.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Codex, &cwd_d, &base, &[])
+                        })
+                        .await;
+                    }
+                    {
+                        let sd = store.state_dir().to_path_buf();
+                        let sid_c = session_id.clone();
+                        let rid_c = run_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
+                        })
+                        .await;
+                    }
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
                 }
-                {
-                    let sd = store.state_dir().to_path_buf();
-                    let sid_c = session_id.clone();
-                    let rid_c = run_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
-                    })
-                    .await;
+                Err(err) if crate::hub_provider_auth::hub_provider_install().is_some() => {
+                    // Hub-authenticated remotes cannot fall back to `codex exec`, which cannot accept external chatgptAuthTokens.
+                    let msg = err.to_string();
+                    record_runtime_failure("codex", &msg, false, None);
+                    let _ = store.append_event(
+                        &session_id,
+                        Event {
+                            event_type: "error".into(),
+                            run_id: Some(run_id.clone()),
+                            backend: Some(Backend::Codex),
+                            message: Some(msg),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    let _ = store.append_event(
+                        &session_id,
+                        Event {
+                            event_type: "turn_finished".into(),
+                            run_id: Some(run_id.clone()),
+                            backend: Some(Backend::Codex),
+                            is_error: Some(true),
+                            exit_code: Some(1),
+                            ..Default::default()
+                        },
+                        4096,
+                    );
+                    store.finish_active_run(&session_id, &run_id);
+                    return;
                 }
-                store.finish_active_run(&session_id, &run_id);
-                return;
+                Err(_) => {}
             }
         }
 
@@ -1725,8 +1757,55 @@ fn spawn_provider_turn_inner(
             configure_process_group(&mut cmd);
             match backend {
                 Backend::Cursor => {
+                    let mut cursor_env = build_cursor_subprocess_env(std::env::vars(), store.state_dir());
+                    if program_override.is_none() {
+                        if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
+                            let hub_res = tokio::task::spawn_blocking(move || {
+                                crate::hub_provider_auth::apply_cursor_hub_env(&install, &mut cursor_env)
+                                    .map(|()| cursor_env)
+                            })
+                            .await;
+                            match hub_res {
+                                Ok(Ok(updated)) => cursor_env = updated,
+                                Ok(Err(e)) => {
+                                    let msg = e.to_string();
+                                    record_runtime_failure("cursor", &msg, false, None);
+                                    let _ = store.append_event(
+                                        &session_id,
+                                        Event {
+                                            event_type: "error".into(),
+                                            run_id: Some(run_id.clone()),
+                                            backend: Some(Backend::Cursor),
+                                            message: Some(msg),
+                                            ..Default::default()
+                                        },
+                                        4096,
+                                    );
+                                    had_error = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    let msg = crate::hub_provider_auth::FAILURE.to_string();
+                                    record_runtime_failure("cursor", &msg, false, None);
+                                    let _ = store.append_event(
+                                        &session_id,
+                                        Event {
+                                            event_type: "error".into(),
+                                            run_id: Some(run_id.clone()),
+                                            backend: Some(Backend::Cursor),
+                                            message: Some(msg),
+                                            ..Default::default()
+                                        },
+                                        4096,
+                                    );
+                                    had_error = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     cmd.env_clear();
-                    cmd.envs(build_cursor_subprocess_env(std::env::vars(), store.state_dir()));
+                    cmd.envs(cursor_env);
                 }
                 Backend::OpenCode => {
                     let perm_mode = resolve_permission_mode(&current_sess);

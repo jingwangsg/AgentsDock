@@ -1,5 +1,31 @@
 # Public development log
 
+## 2026-12-07 — Hub-delegated provider auth on Rust remotes, complete remote Claude model discovery, and `AgentsDockV2` packaging
+
+- **Hub-delegated provider auth on Rust remotes (`AGENTS` v2):**
+  - Added `v2/crates/agentsdock-server-rs/src/hub_provider_auth.rs` implementing the `AGENTSDOCK_HUB_PROVIDER_AUTH=1` Unix-socket client matching `server/hub_provider_auth.py` (strict socket-directory owner/mode checks, Codex `chatgptAuthTokens` login + refresh + `CODEX_CONFIG` verification, Cursor memory-store `CURSOR_AUTH_TOKEN` injection with in-memory fallback cache, and Gemini/Antigravity direct-first + Hub SSH relay fallback).
+  - Fixed `server/remote_rust_bootstrap.py` and `server/remote_servers.py` to write exact 64-byte `.hub-provider-proof` files, sync `AGENTSDOCK_HUB_PROVIDER_AUTH=1`, `AGENTS_SERVER_CONFIG_DIR`, `CLAUDE_CODE_OAUTH_TOKEN`, the stdlib `hub_provider_auth.py` relay, and non-secret Claude account entitlement metadata (`claude-hub-account.json`), and yield stale relay locks on proof rotation.
+  - Updated Rust `runtime_catalog.rs` so Hub-authenticated remotes probe Claude's initialize model picker inside an isolated home seeded with `claude-hub-account.json`, format versioned `resolvedModel` labels matching `claude_model_catalog.py`, and invalidate cached catalog entries when the Hub auth socket changes; removed `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` from `providers.rs`.
+- **`AgentsDockV2` macOS and Android v2 packages:**
+  - Renamed the native macOS WKWebView app/installer (`v2/scripts/build_macos_webview.sh`, `v2/macos/Sources/AgentsDockWebViewApp/main.swift`) and native Android Kotlin/Compose APK (`v2/android/app/src/main/AndroidManifest.xml`, `v2/scripts/build_android_v2_apk.sh`) to `AgentsDockV2` and repacked after merging `main` (`0d8573f3`) and `exp/rust-native-v2` (`1842d6ae`).
+- **Verification:**
+  - Focused regressions: Rust `agentsdock-server-rs` unit tests (`19/19` covering `hub_provider_auth`, `codex_app_server`, `runtime_catalog`, `providers`), `gemini_acp` (`14/14`), Python `test_hub_provider_auth` (`21/21`) and Rust-deploy `test_remote_servers` (`2/2`), Android Gradle `testDebugUnitTest` passed.
+  - Real client/server checks: deployed Linux `x86_64-unknown-linux-musl` Rust `2.0.0-beta.1` to a managed SSH remote through the Hub API; verified `/api/runtime/catalog?refresh=true` reported all 4 providers ready with full model pickers (`claude`: 9 models, `codex`: 8, `cursor`: 34, `gemini`: 7) and completed live disposable turns across Claude, Codex, Cursor, and Antigravity via Hub auth.
+  - Packaged candidates verified: expanded and verified `AgentsDockV2-2.0.0-mac-arm64.pkg` (`codesign --verify --deep --strict`, `privacy_hits=0`, isolated `AgentsDockV2 --smoke-test` `errors=0`); audited `AgentsDockV2-2.0.0-android-arm64.apk` (`7.2 MB`, 16 KB ELF alignment, `privacy_hits=0`, `aapt2` label `AgentsDockV2`).
+  - Untested boundaries: installing the `.pkg` into `/Applications` and sideloading the `.apk` onto a physical Android device; changes remain uncommitted in the local checkout.
+
+## 2026-12-06 — Antigravity model discovery and SSH-managed Rust releases
+
+Antigravity model discovery now runs the CLI in a disposable home configured for the Gemini API-key provider. It filters the CLI’s model families and thinking levels against NVIDIA Inference Hub and keeps the CLI’s order. Verified seven selectable model families through the installed desktop composer. Also verified the Cursor composer against its CLI catalog with the existing provider filters.
+
+The Rust hub can use the existing SSH deployment worker over a private Unix socket. The worker installs an explicitly selected Linux Rust binary, checks the incumbent’s identity and compares chat history in a canary before cutover. The Rust legacy importer accepts native Codex thread-status objects while preserving provider and read-position metadata.
+
+## 2026-12-06 — Native Codex and Claude model pickers on the Rust hub
+
+The Rust hub drains CLI output during catalog discovery and reads Claude's model choices from its initialize response. Each picker retains the provider's model IDs, order and display names. The hub also returns the version 1 Team Messages fields expected by desktop health validation so the client can connect and replace its saved catalog.
+
+Verified the desktop composer against the native Codex and Claude pickers in an isolated profile, including duplicate and disabled Claude entries in the parser regression and CLI output larger than the pipe buffer in the process regression. The live hub returned both native catalogs after restart. The client package is unchanged.
+
 ## 2026-12-05 — CLI updates from the desktop on a Rust hub
 
 The Rust hub now handles the desktop's native administrator requests to update Claude, Codex, Cursor and Antigravity. It can run the vendor installer for a missing CLI, returns the updater's result as JSON, and refreshes the runtime version reported by health and catalog requests.

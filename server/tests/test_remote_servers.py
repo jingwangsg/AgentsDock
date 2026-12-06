@@ -1033,6 +1033,46 @@ time.sleep(30)
 
         return manager, asyncio.run(main())
 
+    def test_rust_deploy_requires_the_target_binary_and_a_matching_installer_receipt(self) -> None:
+        self.fake_host(existing_port=7851)
+        self.enterContext(mock.patch.dict(os.environ, {"AGENTSDOCK_REMOTE_RUST_RELEASE_DIR": str(self.tmp_path)}))
+        upload = self.enterContext(mock.patch.object(rs.RemoteServerManager, "_upload", mock.AsyncMock()))
+        request = rs.RemoteDeployRequest(ssh_host="dev@build-host")
+        _, missing = self.run_job(request)
+        self.assertIn("no Rust remote package", missing.error or "")
+        upload.assert_not_awaited()
+        blob = b"\x7fELFremote-test"
+        (self.tmp_path / "agentsdock-server-rs-linux-x86_64").write_bytes(blob)
+        _, wrong_version = self.run_job(request)
+        self.assertIn("did not report a Rust 2.x server", wrong_version.error or "")
+        self.assertEqual(rs.gzip.decompress(upload.await_args.args[-1]), blob)
+
+    def test_rust_bootstrap_syncs_hub_auth_env_and_exact_64_byte_proof(self) -> None:
+        import remote_rust_bootstrap as rrb
+
+        install = self.tmp_path / "rust-install"
+        install.mkdir()
+        env_path = install / "env"
+        claude_tok = "sk-ant-oat01-" + "x" * 40
+        changed = rrb.sync_env_file(env_path, install, 7851, REMOTE_TOKEN, claude_tok)
+        self.assertTrue(changed)
+        text = env_path.read_text()
+        self.assertIn(f"export AGENTSDOCK_AGENT_TOKEN={REMOTE_TOKEN}\n", text)
+        self.assertIn("export AGENTSDOCK_AGENT_PORT=7851\n", text)
+        self.assertIn(f"export AGENTS_SERVER_CONFIG_DIR={install}\n", text)
+        self.assertIn("export AGENTSDOCK_HUB_PROVIDER_AUTH=1\n", text)
+        self.assertIn(f"export CLAUDE_CODE_OAUTH_TOKEN={claude_tok}\n", text)
+        # Idempotent on repeat calls with same values.
+        self.assertFalse(rrb.sync_env_file(env_path, install, 7851, REMOTE_TOKEN, claude_tok))
+        # Preserves explicit AGENTSDOCK_HUB_PROVIDER_AUTH=0 on promoted standalone hubs.
+        env_path.write_text(text.replace("AGENTSDOCK_HUB_PROVIDER_AUTH=1", "AGENTSDOCK_HUB_PROVIDER_AUTH=0"))
+        rrb.sync_env_file(env_path, install, 7851, REMOTE_TOKEN, claude_tok)
+        self.assertIn("export AGENTSDOCK_HUB_PROVIDER_AUTH=0\n", env_path.read_text())
+        self.assertNotIn("AGENTSDOCK_HUB_PROVIDER_AUTH=1", env_path.read_text())
+        # Verify exact 64-byte proof write contract (no trailing newline).
+        src = (rs.SERVER_DIR / "remote_rust_bootstrap.py").read_text()
+        self.assertIn('replace(directory / ".hub-provider-proof", proof.encode())', src)
+
     def test_a_password_installs_the_hubs_key_once_before_the_probe(self) -> None:
         calls = self.fake_host(existing_port=None)
         self.enterContext(mock.patch.object(rs, "hub_public_key", mock.AsyncMock(return_value="ssh-ed25519 AAAAtest hub")))

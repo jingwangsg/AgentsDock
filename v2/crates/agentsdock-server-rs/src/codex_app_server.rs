@@ -200,16 +200,20 @@ pub struct CodexRpcError { pub code: i64, pub message: String, pub safe_to_retry
 impl std::fmt::Display for CodexRpcError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Codex RPC error {}: {}", self.code, self.message) } }
 impl std::error::Error for CodexRpcError {}
 
-struct SupervisorInner { stdin_tx: Option<mpsc::UnboundedSender<String>>, child: Option<Child>, generation: u64, next_id: u64, pending: HashMap<u64, oneshot::Sender<std::result::Result<serde_json::Value, CodexRpcError>>>, loaded_threads: VecDeque<String>, thread_sessions: HashMap<String, String>, active_turns: HashMap<String, ActiveTurnHandle>, stderr_tail: VecDeque<String>, binary_identity: Option<CodexBinaryIdentity>, login_revision: Option<LoginRevision> }
+struct SupervisorInner { stdin_tx: Option<mpsc::UnboundedSender<String>>, child: Option<Child>, generation: u64, next_id: u64, pending: HashMap<u64, oneshot::Sender<std::result::Result<serde_json::Value, CodexRpcError>>>, loaded_threads: VecDeque<String>, thread_sessions: HashMap<String, String>, active_turns: HashMap<String, ActiveTurnHandle>, stderr_tail: VecDeque<String>, binary_identity: Option<CodexBinaryIdentity>, login_revision: Option<LoginRevision>, external_identity: Option<String>, external_account: Option<String> }
 
 /// Persistent multiplexed `codex app-server` JSON-RPC 2.0 supervisor.
-pub struct CodexAppServerSupervisor { codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, interactive_mode: AtomicBool, request_timeout: Duration, notification_seq: AtomicU64, notif_tx: broadcast::Sender<CodexNotification>, pub interactions: Arc<PendingInteractionRegistry>, inner: Arc<Mutex<SupervisorInner>>, start_lock: tokio::sync::Mutex<()> }
+pub struct CodexAppServerSupervisor { codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, hub_auth_install: Option<PathBuf>, interactive_mode: AtomicBool, request_timeout: Duration, notification_seq: AtomicU64, notif_tx: broadcast::Sender<CodexNotification>, pub interactions: Arc<PendingInteractionRegistry>, inner: Arc<Mutex<SupervisorInner>>, start_lock: tokio::sync::Mutex<()> }
 
 impl CodexAppServerSupervisor {
     pub fn new(codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize) -> Arc<Self> {
+        Self::new_with_hub_auth(codex_bin, extra_args, cwd, max_loaded_threads, crate::hub_provider_auth::hub_provider_install())
+    }
+
+    pub fn new_with_hub_auth(codex_bin: String, extra_args: Vec<String>, cwd: PathBuf, max_loaded_threads: usize, hub_auth_install: Option<PathBuf>) -> Arc<Self> {
         let (notif_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
-            codex_bin, extra_args, cwd, max_loaded_threads: max_loaded_threads.max(1),
+            codex_bin, extra_args, cwd, max_loaded_threads: max_loaded_threads.max(1), hub_auth_install,
             interactive_mode: AtomicBool::new(false), request_timeout: Duration::from_secs(30),
             notification_seq: AtomicU64::new(0), notif_tx,
             interactions: Arc::new(PendingInteractionRegistry::default()),
@@ -218,6 +222,7 @@ impl CodexAppServerSupervisor {
                 loaded_threads: VecDeque::new(), thread_sessions: HashMap::new(),
                 active_turns: HashMap::new(), stderr_tail: VecDeque::new(),
                 binary_identity: None, login_revision: None,
+                external_identity: None, external_account: None,
             })),
             start_lock: tokio::sync::Mutex::new(()),
         })
@@ -251,11 +256,24 @@ impl CodexAppServerSupervisor {
         if self.ready() { return Ok(()); }
         let mut cmd = Command::new(&self.codex_bin);
         if self.extra_args.is_empty() { cmd.arg("app-server"); } else { cmd.args(&self.extra_args); }
+        if self.hub_auth_install.is_some() {
+            cmd.args(crate::hub_provider_auth::codex_config_args());
+            cmd.args(["--listen", "stdio://"]);
+        }
         cmd.current_dir(&self.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
         for k in SCRUBBED_ENV_KEYS { cmd.env_remove(k); }
-        for (k, _) in std::env::vars() { if k.starts_with("ZENITHDOCK_") || k.starts_with("ZENITHBOT_") { cmd.env_remove(k); } }
+        for (k, _) in std::env::vars() {
+            if k.starts_with("ZENITHDOCK_") || k.starts_with("ZENITHBOT_")
+                || (self.hub_auth_install.is_some()
+                    && crate::hub_provider_auth::CODEX_HUB_SCRUB_ENV_KEYS
+                        .iter()
+                        .any(|scrub| k.eq_ignore_ascii_case(scrub)))
+            {
+                cmd.env_remove(k);
+            }
+        }
         let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to spawn codex app-server: {e}"))?;
         let mut child_in = child.stdin.take().ok_or_else(|| anyhow!("missing codex stdin"))?;
         let child_out = child.stdout.take().ok_or_else(|| anyhow!("missing codex stdout"))?;
@@ -298,7 +316,37 @@ impl CodexAppServerSupervisor {
                 } else if let Some(req_id) = val.get("id").cloned() {
                     let (method, params, sup_req) = (val.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string(), val.get("params").cloned().unwrap_or_else(|| serde_json::json!({})), sup.clone());
                     tokio::spawn(async move {
-                        let reply = if sup_req.interactive_mode.load(Ordering::Acquire) && CODEX_INTERACTION_METHODS.contains(&method.as_str()) {
+                        let reply = if method == "account/chatgptAuthTokens/refresh" {
+                            if let Some(install) = sup_req.hub_auth_install.clone() {
+                                let (ext_id, ext_acct) = {
+                                    let g = sup_req.inner.lock();
+                                    (g.external_identity.clone(), g.external_account.clone())
+                                };
+                                let prev_acct = params.get("previousAccountId").and_then(|v| v.as_str());
+                                let acct_ok = prev_acct.is_none() || prev_acct == ext_acct.as_deref();
+                                if let (Some(id), true) = (ext_id, acct_ok) {
+                                    let id_req = id.clone();
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::hub_provider_auth::request_codex_grant(&install, &id_req, true)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(grant)) => match crate::hub_provider_auth::codex_identity(&grant.access_token) {
+                                            Ok(new_id) if new_id == id => Ok(serde_json::json!({
+                                                "accessToken": grant.access_token,
+                                                "chatgptAccountId": grant.chatgpt_account_id,
+                                            })),
+                                            _ => Err(anyhow!("{}", crate::hub_provider_auth::FAILURE)),
+                                        },
+                                        _ => Err(anyhow!("{}", crate::hub_provider_auth::FAILURE)),
+                                    }
+                                } else {
+                                    Err(anyhow!("{}", crate::hub_provider_auth::FAILURE))
+                                }
+                            } else {
+                                default_decline_response(&method)
+                            }
+                        } else if sup_req.interactive_mode.load(Ordering::Acquire) && CODEX_INTERACTION_METHODS.contains(&method.as_str()) {
                             let tid = params.get("threadId").and_then(|v| v.as_str()).map(ToString::to_string);
                             let turn_id = params.get("turnId").and_then(|v| v.as_str()).map(ToString::to_string);
                             let sid = tid.as_deref().and_then(|t| sup_req.inner.lock().thread_sessions.get(t).cloned()).unwrap_or_else(|| "unknown".into());
@@ -331,8 +379,49 @@ impl CodexAppServerSupervisor {
                 g.active_turns.clear();
             }
         });
-        let _ = self.request_raw("initialize", serde_json::json!({ "clientInfo": { "name": "AgentsServer", "version": "2.0.0" }, "capabilities": { "experimentalApi": true } }), Duration::from_secs(15)).await?;
-        let _ = self.notify("initialized", serde_json::json!({})).await;
+        if let Err(e) = async {
+            let _ = self.request_raw("initialize", serde_json::json!({ "clientInfo": { "name": "AgentsServer", "version": "2.0.0" }, "capabilities": { "experimentalApi": true } }), Duration::from_secs(30)).await?;
+            let _ = self.notify("initialized", serde_json::json!({})).await?;
+            if let Some(install) = self.hub_auth_install.clone() {
+                // Verify managed settings have not redirected the native endpoint or credential store before submitting a Hub token.
+                let cfg_reply = self.request_raw("config/read", serde_json::json!({ "includeLayers": false }), Duration::from_secs(15)).await?;
+                let effective = cfg_reply.get("config").and_then(|v| v.as_object())
+                    .ok_or_else(|| anyhow!("{}", crate::hub_provider_auth::FAILURE))?;
+                for (k, expected) in crate::hub_provider_auth::CODEX_CONFIG {
+                    if effective.get(*k).and_then(|v| v.as_str()) != Some(*expected) {
+                        bail!("{}", crate::hub_provider_auth::FAILURE);
+                    }
+                }
+                let prev = self.inner.lock().external_identity.clone().unwrap_or_default();
+                let grant = tokio::task::spawn_blocking(move || {
+                    crate::hub_provider_auth::request_codex_grant(&install, &prev, false)
+                })
+                .await
+                .map_err(|_| anyhow!("{}", crate::hub_provider_auth::FAILURE))?
+                .map_err(|e| anyhow!("{e}"))?;
+                let identity = crate::hub_provider_auth::codex_identity(&grant.access_token)
+                    .map_err(|e| anyhow!("{e}"))?;
+                {
+                    let mut g = self.inner.lock();
+                    g.external_account = Some(grant.chatgpt_account_id.clone());
+                    g.external_identity = Some(identity.clone());
+                    g.login_revision = Some(LoginRevision(identity.into_bytes()));
+                }
+                let _ = self.request_raw(
+                    "account/login/start",
+                    serde_json::json!({
+                        "type": "chatgptAuthTokens",
+                        "accessToken": grant.access_token,
+                        "chatgptAccountId": grant.chatgpt_account_id,
+                    }),
+                    Duration::from_secs(15),
+                ).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }.await {
+            self.close().await;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -393,7 +482,15 @@ impl CodexAppServerSupervisor {
             ("permissionProfile", opts.codex_permission_profile), ("approvalsReviewer", opts.codex_approvals_reviewer),
             ("developerInstructions", opts.developer_instructions),
         ] { if let Some(val) = v { p.insert(k.into(), serde_json::json!(val)); } }
-        if let Some(cfg) = opts.config { p.insert("config".into(), cfg); }
+        if self.hub_auth_install.is_some() {
+            let mut merged = opts.config.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            for (k, v) in crate::hub_provider_auth::codex_config_json() {
+                merged.insert(k, v);
+            }
+            p.insert("config".into(), serde_json::Value::Object(merged));
+        } else if let Some(cfg) = opts.config {
+            p.insert("config".into(), cfg);
+        }
         let res = self.request("thread/start", serde_json::Value::Object(p)).await?;
         let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing thread id"))?.to_string();
         if let Some(evict) = self.touch_thread_lru(&tid) { let _ = self.unsubscribe_thread(&evict).await; }
@@ -403,6 +500,13 @@ impl CodexAppServerSupervisor {
     pub async fn resume_thread(self: &Arc<Self>, thread_id: &str, overrides: serde_json::Value) -> Result<String> {
         let mut p = overrides.as_object().cloned().unwrap_or_default();
         p.insert("threadId".into(), serde_json::json!(thread_id));
+        if self.hub_auth_install.is_some() {
+            let mut merged = p.get("config").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            for (k, v) in crate::hub_provider_auth::codex_config_json() {
+                merged.insert(k, v);
+            }
+            p.insert("config".into(), serde_json::Value::Object(merged));
+        }
         let res = self.request("thread/resume", serde_json::Value::Object(p)).await?;
         let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).unwrap_or(thread_id).to_string();
         if let Some(evict) = self.touch_thread_lru(&tid) { let _ = self.unsubscribe_thread(&evict).await; }
@@ -412,6 +516,13 @@ impl CodexAppServerSupervisor {
     pub async fn fork_thread(self: &Arc<Self>, source_thread_id: &str, overrides: serde_json::Value) -> Result<String> {
         let mut p = overrides.as_object().cloned().unwrap_or_default();
         p.insert("threadId".into(), serde_json::json!(source_thread_id));
+        if self.hub_auth_install.is_some() {
+            let mut merged = p.get("config").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            for (k, v) in crate::hub_provider_auth::codex_config_json() {
+                merged.insert(k, v);
+            }
+            p.insert("config".into(), serde_json::Value::Object(merged));
+        }
         let res = self.request("thread/fork", serde_json::Value::Object(p)).await?;
         let tid = res.pointer("/thread/id").or_else(|| res.get("threadId")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("missing fork thread id"))?.to_string();
         if let Some(evict) = self.touch_thread_lru(&tid) { let _ = self.unsubscribe_thread(&evict).await; }
@@ -503,7 +614,18 @@ pub async fn refresh_codex_app_server_binary(force: bool) -> bool {
 }
 
 pub async fn refresh_codex_app_server_login(request_handoff: bool) -> bool {
-    let rev = tokio::task::spawn_blocking(|| native_login_revision(None)).await.ok().flatten();
+    let rev = if let Some(install) = crate::hub_provider_auth::hub_provider_install() {
+        tokio::task::spawn_blocking(move || {
+            let grant = crate::hub_provider_auth::request_codex_grant(&install, "", false).ok()?;
+            let id = crate::hub_provider_auth::codex_identity(&grant.access_token).ok()?;
+            Some(LoginRevision(id.into_bytes()))
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        tokio::task::spawn_blocking(|| native_login_revision(None)).await.ok().flatten()
+    };
     let rotated = {
         let mut g = manager_pool().lock();
         let prev = g.last_login_revision.clone();
@@ -746,5 +868,129 @@ while True:
         assert!(!tr.observe(&serde_json::json!({"type":"token_usage_record","payload":{"response_id":"r1"}})));
         assert!(tr.observe(&serde_json::json!({"type":"compacted","payload":{"compaction_response_id":"r1","message":format!("{COMPACTION_PREFIX}summary"),"replacement_history":[{"internal_chat_message_metadata_passthrough":{"content_item_kinds":["compaction.summary"]}}]}})));
         assert_eq!(detect_exec_rollover_recovery("thread already has an active writer", ""), Some("active_writer_lock"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_hub_provider_auth_handshakes_and_refreshes_tokens() {
+        use std::io::{BufRead, BufReader as StdBufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        fn b64url(data: &[u8]) -> String {
+            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let (mut out, mut i) = (String::new(), 0);
+            while i < data.len() {
+                let b0 = data[i];
+                let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+                let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+                out.push(T[(b0 >> 2) as usize] as char);
+                out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+                if i + 1 < data.len() { out.push(T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char); }
+                if i + 2 < data.len() { out.push(T[(b2 & 63) as usize] as char); }
+                i += 3;
+            }
+            out
+        }
+
+        let install = tempfile::tempdir().unwrap();
+        let tok1 = format!(
+            "{}.{}.s1",
+            b64url(b"{\"alg\":\"none\"}"),
+            b64url(br#"{"sub":"u1","exp":4102444800,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_hub"}}"#)
+        );
+        let tok2 = format!(
+            "{}.{}.s2",
+            b64url(b"{\"alg\":\"none\"}"),
+            b64url(br#"{"sub":"u1","exp":4102448400,"https://api.openai.com/auth":{"chatgpt_account_id":"acct_hub"}}"#)
+        );
+        let expected_id = crate::hub_provider_auth::codex_identity(&tok1).unwrap();
+
+        let sock = crate::hub_provider_auth::socket_path(install.path());
+        let sock_dir = sock.parent().unwrap().to_path_buf();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (t1, t2, exp_id) = (tok1.clone(), tok2.clone(), expected_id.clone());
+        let relay = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut conn) = stream else { break };
+                let mut rdr = StdBufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                if rdr.read_line(&mut line).is_err() { break; }
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let resp = if req[2] == true {
+                    assert_eq!(req[1].as_str(), Some(exp_id.as_str()));
+                    serde_json::json!({"accessToken": t2, "chatgptAccountId": "acct_hub"})
+                } else {
+                    serde_json::json!({"accessToken": t1, "chatgptAccountId": "acct_hub"})
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = conn.write_all(&out);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = dir.path().join("mock_codex_hub.py");
+        std::fs::write(&mock, r#"#!/usr/bin/env python3
+import json, os, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.99.0"); sys.exit(0)
+assert "OPENAI_API_KEY" not in os.environ
+assert 'cli_auth_credentials_store="ephemeral"' in sys.argv
+login_seen = None
+while True:
+    raw = sys.stdin.readline()
+    if not raw: break
+    msg = json.loads(raw)
+    if "method" not in msg: continue
+    rid, m, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"version":"0.99.0"}}}), flush=True)
+    elif m == "initialized":
+        continue
+    elif m == "config/read":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"config":{
+            "cli_auth_credentials_store":"ephemeral",
+            "model_provider":"openai",
+            "chatgpt_base_url":"https://chatgpt.com/backend-api/",
+            "openai_base_url":"https://chatgpt.com/backend-api/codex"
+        }}}), flush=True)
+    elif m == "account/login/start":
+        login_seen = p
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"type":"chatgptAuthTokens"}}), flush=True)
+    elif m == "thread/start":
+        assert p["config"]["cli_auth_credentials_store"] == "ephemeral"
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_hub_1"}}}), flush=True)
+    elif m == "trigger/refresh":
+        print(json.dumps({"jsonrpc":"2.0","id":"ref_1","method":"account/chatgptAuthTokens/refresh","params":{"previousAccountId":"acct_hub"}}), flush=True)
+        while True:
+            rline = sys.stdin.readline()
+            cand = json.loads(rline)
+            if cand.get("id") == "ref_1":
+                print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"login":login_seen,"refreshed":cand.get("result")}}), flush=True)
+                break
+"#).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sup = CodexAppServerSupervisor::new_with_hub_auth(
+            mock.to_string_lossy().to_string(),
+            vec!["app-server".into()],
+            dir.path().to_path_buf(),
+            4,
+            Some(install.path().to_path_buf()),
+        );
+        sup.start().await.unwrap();
+        let tid = sup.start_thread(ThreadStartOptions { cwd: dir.path().to_string_lossy().to_string(), ..Default::default() }).await.unwrap();
+        assert_eq!(tid, "thr_hub_1");
+        let check = sup.request("trigger/refresh", serde_json::json!({})).await.unwrap();
+        assert_eq!(check["login"]["accessToken"], tok1);
+        assert_eq!(check["refreshed"]["accessToken"], tok2);
+        assert_eq!(check["refreshed"]["chatgptAccountId"], "acct_hub");
+        sup.close().await;
+        let _ = relay.join();
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }

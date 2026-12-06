@@ -122,6 +122,18 @@ def request(install, backend, previous="", refresh=False, *, timeout=18):
     return {"accessToken": result["accessToken"]}
 
 
+def _read_proof(install):
+    fd = os.open(Path(install) / ".hub-provider-proof", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as proof:
+        info = os.fstat(proof.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise HubLoginError(FAILURE)
+        key = proof.read(65)
+        if len(key) != 64:
+            raise HubLoginError(FAILURE)
+        return key
+
+
 def remote_relay(install):
     """The deployed user's CLI clients are the only local consumers."""
     path = socket_path(install)
@@ -144,14 +156,7 @@ def remote_relay(install):
         challenge = sys.stdin.buffer.readline(128).strip()
         if len(challenge) != 64:
             return
-        fd = os.open(Path(install) / ".hub-provider-proof", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as proof:
-            info = os.fstat(proof.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise HubLoginError(FAILURE)
-            key = proof.read(65)
-            if len(key) != 64:
-                raise HubLoginError(FAILURE)
+        key = _read_proof(install)
         path.unlink(missing_ok=True)
         listener.bind(str(path))
         listener.listen(32)
@@ -160,6 +165,12 @@ def remote_relay(install):
             while True:
                 ready, _, _ = select.select([listener, sys.stdin.buffer], [], [])
                 if sys.stdin.buffer in ready:
+                    return
+                # If a newer deployment rotated .hub-provider-proof, yield the lock to the deploying hub's relay.
+                try:
+                    if _read_proof(install) != key:
+                        return
+                except (OSError, HubLoginError):
                     return
                 conn, _ = listener.accept()
                 with conn:

@@ -149,6 +149,8 @@ pub fn resume_interrupted_turns_from_env() -> bool {
 }
 
 pub struct ServerStore {
+    #[cfg(unix)]
+    pub(crate) ssh_worker: Option<crate::remote_servers_api::SshWorker>,
     local: LocalStore,
     db_path: Option<PathBuf>,
     state_dir: PathBuf,
@@ -380,6 +382,8 @@ impl ServerStore {
         }
 
         Ok(Self {
+            #[cfg(unix)]
+            ssh_worker: crate::remote_servers_api::SshWorker::from_env(),
             local,
             db_path: db_path_opt,
             state_dir,
@@ -992,7 +996,7 @@ impl ServerStore {
                 "max_body_bytes": crate::team_mail_hints::TEAM_MAIL_BODY_MAX_BYTES
             }),
         );
-        let agent_team_cap = serde_json::json!({
+        let mut agent_team_cap = serde_json::json!({
             "available": self.has_auth_token(),
             "version": 2,
             "helper": "team",
@@ -1004,17 +1008,23 @@ impl ServerStore {
             "max_body_bytes": crate::team_mail_hints::TEAM_BODY_MAX_BYTES
         });
         caps.insert("agent_team_v2".into(), agent_team_cap.clone());
+        // The desktop validates the v1 fields before accepting the entire health response.
+        agent_team_cap["version"] = serde_json::json!(1);
+        agent_team_cap["recipient_kinds"] = serde_json::json!(["server", "human", "all"]);
+        agent_team_cap["reference_kinds"] = serde_json::json!(["recipient", "skill"]);
         caps.insert("agent_team_messages_v1".into(), agent_team_cap);
-        caps.insert(
-            "remote_servers_v1".into(),
-            serde_json::json!({
-                "available": self.has_auth_token(),
-                "version": 1,
-                "admin_path": crate::remote_servers_api::ADMIN_PATH,
-                "proxy_prefix": crate::remote_servers_api::PROXY_PREFIX,
-                "delegated_hub": true
-            }),
-        );
+        let mut remotes = serde_json::json!({
+            "available": self.has_auth_token(), "version": 1, "admin_path": crate::remote_servers_api::ADMIN_PATH,
+            "proxy_prefix": crate::remote_servers_api::PROXY_PREFIX, "delegated_hub": true
+        });
+        #[cfg(unix)]
+        if let Some(worker) = &self.ssh_worker {
+            let records = worker.records();
+            remotes["ids"] = serde_json::json!(records.iter().map(|r| &r.id).collect::<Vec<_>>());
+            remotes["hidden"] = serde_json::json!(records.iter().filter(|r| r.hidden).map(|r| &r.id).collect::<Vec<_>>());
+            remotes["names"] = serde_json::json!(records.iter().map(|r| &r.name).collect::<Vec<_>>());
+        }
+        caps.insert("remote_servers_v1".into(), remotes);
         caps.insert(
             "team_hub_v1".into(),
             serde_json::json!({
@@ -2514,6 +2524,11 @@ mod tests {
             ServerStore::open_with_resume_interrupted(db.to_str().unwrap(), "test".into(), "".into(), false)
                 .unwrap();
         let h_off = store_off.health().unwrap();
+        assert_eq!(h_off.capabilities["agent_team_v2"]["version"], 2);
+        let v1 = &h_off.capabilities["agent_team_messages_v1"];
+        assert_eq!(v1["version"], 1);
+        assert_eq!(v1["recipient_kinds"], serde_json::json!(["server", "human", "all"]));
+        assert_eq!(v1["reference_kinds"], serde_json::json!(["recipient", "skill"]));
         assert_eq!(
             h_off.capabilities.get("local_interrupted_turn_resume_v1"),
             Some(&serde_json::Value::Bool(false))

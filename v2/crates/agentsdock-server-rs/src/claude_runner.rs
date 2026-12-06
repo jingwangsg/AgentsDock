@@ -485,11 +485,19 @@ async fn post_provider_auth_import(State(st): State<ClaudeRouterState>, headers:
             synced.push(name);
         } else { skipped.push(name); }
     }
-    if req.promote_standalone_hub { env_updates.push(("AGENTSDOCK_HUB_PROVIDER_AUTH".into(), "0".into())); }
+    if req.promote_standalone_hub {
+        env_updates.push(("AGENTSDOCK_HUB_PROVIDER_AUTH".into(), "0".into()));
+        if st.control.sync_process_env {
+            std::env::set_var("AGENTSDOCK_HUB_PROVIDER_AUTH", "0");
+        }
+        crate::hub_provider_auth::clear_caches();
+        crate::gemini_acp::mark_direct_reachable();
+    }
     if !env_updates.is_empty() {
         let refs: Vec<(&str, &str)> = env_updates.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         if let Err(e) = persist_config_env_vars(&st.control.config_env_file, &refs) { return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()); }
     }
+    crate::runtime_catalog::invalidate_catalog_cache();
     no_store_json(json!({ "synced": synced, "skipped": skipped, "promoted_standalone_hub": req.promote_standalone_hub,
         "provider_auth_mode": if req.promote_standalone_hub { "standalone" } else { "remote" } }))
 }

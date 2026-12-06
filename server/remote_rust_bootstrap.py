@@ -1,0 +1,402 @@
+"""Install the hub-selected Linux Rust binary into a managed SSH installation."""
+import base64
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import closing
+from pathlib import Path
+
+
+def log(message):
+    print(f"[AgentsDock setup] {message}", flush=True)
+
+
+def replace(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        stream.write(data)
+    try:
+        pending.chmod(mode)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def request(port, token, resource="health"):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/{resource}", headers={"X-AgentsDock-Token": token})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=6) as response:
+        return json.load(response)
+
+
+def unit_action(*args):
+    subprocess.run(["systemctl", "--user", *args], check=True, timeout=160, stdout=subprocess.DEVNULL)
+
+
+def sync_env_file(env_path, directory, port, token, claude_token):
+    """Ensure managed hub-auth settings and hub Claude token are present in env without clobbering user entries."""
+    existing_text = env_path.read_text(encoding="utf-8", errors="replace") if env_path.is_file() else ""
+    lines = existing_text.splitlines()
+    if not existing_text:
+        lines = [
+            f"export AGENTSDOCK_AGENT_TOKEN={token}",
+            f"export AGENTSDOCK_AGENT_PORT={port}",
+        ]
+    out = []
+    hub_auth_val = "1"
+    for line in lines:
+        if re.match(r"^\s*(?:export\s+)?AGENTS_SERVER_CONFIG_DIR\s*=", line):
+            continue
+        if claude_token and re.match(r"^\s*(?:export\s+)?CLAUDE_CODE_OAUTH_TOKEN\s*=", line):
+            continue
+        m_hub = re.match(r"^\s*(?:export\s+)?AGENTSDOCK_HUB_PROVIDER_AUTH\s*=\s*['\"]?([01])['\"]?\s*$", line)
+        if m_hub:
+            hub_auth_val = m_hub.group(1)
+            continue
+        out.append(line)
+    out.append(f"export AGENTS_SERVER_CONFIG_DIR={directory}")
+    out.append(f"export AGENTSDOCK_HUB_PROVIDER_AUTH={hub_auth_val}")
+    if claude_token:
+        out.append(f"export CLAUDE_CODE_OAUTH_TOKEN={claude_token}")
+    new_text = "\n".join(out) + "\n"
+    if new_text == existing_text:
+        return False
+    replace(env_path, new_text.encode("utf-8"), 0o600)
+    return True
+
+
+def retire_stale_auth_relays(directory):
+    """Signal any older hub_provider_auth.py relay holding the lock for this install so the deploying hub can bind."""
+    uid = os.getuid()
+    me = os.getpid()
+    resolved = str(directory.resolve())
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == me:
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+            args = [a.decode("utf-8", errors="replace") for a in argv if a]
+            if not any(Path(a).name == "hub_provider_auth.py" for a in args):
+                continue
+            if args and str(Path(args[-1]).resolve()) == resolved:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+
+
+def check_import(state, port, token):
+    manifest = state / "sessions.json"
+    sessions = json.loads(manifest.read_bytes()) if manifest.exists() else {}
+    actual = request(port, token, "sessions?summary=true")["sessions"]
+    if {s["id"] for s in actual} != set(sessions):
+        raise RuntimeError("Rust and legacy chat IDs differ")
+    total = 0
+    with closing(sqlite3.connect((state / "agentsdock_v2.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise RuntimeError("Rust SQLite integrity check failed")
+        for sid in sessions:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
+                raise RuntimeError("Invalid session ID in the legacy inventory")
+            session_row = db.execute("SELECT json FROM sessions WHERE id=?", (sid,)).fetchone()
+            stored_session = json.loads(session_row[0])
+            for key, value in sessions[sid].items():
+                if value is None or key == "running":
+                    continue
+                if key == "codex_thread_status" and isinstance(value, dict):
+                    value = value.get("type")
+                if key not in stored_session and (value is False or value == 0):
+                    continue
+                if stored_session.get(key) != value:
+                    raise RuntimeError(f"Rust session metadata mismatch for {sid} ({key})")
+            event_file = state / "sessions" / sid / "events.jsonl"
+            if not event_file.exists():
+                event_file = state / "events" / f"{sid}.jsonl"
+            rows = dict(db.execute("SELECT seq,json FROM events WHERE session_id=?", (sid,)))
+            if event_file.exists():
+                with event_file.open() as events:
+                    for line in events:
+                        if not line.strip():
+                            continue
+                        original = json.loads(line)
+                        stored = json.loads(rows.pop(original["seq"], "null"))
+                        if not isinstance(stored, dict):
+                            raise RuntimeError(f"Rust history missing a row in {sid} at sequence {original['seq']}")
+                        # Legacy tool outputs may be objects. Rust stores those as JSON strings.
+                        if isinstance(original.get("output"), (dict, list)) and isinstance(stored.get("output"), str):
+                            stored["output"] = json.loads(stored["output"])
+                        for key, value in original.items():
+                            if value is not None and stored.get(key) != value:
+                                raise RuntimeError(f"Rust history mismatch in {sid} at sequence {original['seq']} ({key})")
+                        total += 1
+            if rows:
+                raise RuntimeError(f"Unexpected additional Rust events for {sid}")
+    log(f"Verified {len(sessions)} chat IDs and {total} history events")
+    return set(sessions)
+
+
+def copy_state_file(source, dest):
+    if Path(source).suffix in (".db", ".sqlite", ".sqlite3") and Path(source).stat().st_size:
+        with open(source, "rb") as f:
+            sqlite_file = f.read(16) == b"SQLite format 3\x00"
+        if sqlite_file:
+            with closing(sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+                with closing(sqlite3.connect(dest)) as writer:
+                    reader.backup(writer)
+            shutil.copymode(source, dest)
+            return dest
+    return shutil.copy2(source, dest)
+
+
+def stage(binary, legacy, state, token, migrate):
+    # The canary may open SQLite databases and reap orphaned providers. It must own an isolated snapshot and home.
+    if legacy.is_dir():
+        shutil.copytree(legacy, state, symlinks=True, copy_function=copy_state_file, ignore=shutil.ignore_patterns(
+            "helper.sock", "provider-children.json", "provider-children.lock", "*.sock", "*-wal", "*-shm",
+        ))
+    else:
+        state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    with tempfile.TemporaryDirectory(prefix=".canary-", dir=state.parent) as tmp:
+        output = Path(tmp) / "startup.log"
+        with output.open("wb") as log_file:
+            env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "AGENTSDOCK_AGENT_TOKEN": token, "AGENTSDOCK_STATE_DIR": str(state)}
+            proc = subprocess.Popen([binary, "--http", "127.0.0.1:0", "--quic", "127.0.0.1:0", "--state-dir", state],
+                                    cwd=tmp, env=env, stdout=log_file, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(600):
+                match = re.search(rb"http=127\.0\.0\.1:(\d+)", output.read_bytes())
+                if match:
+                    break
+                if proc.poll() is not None:
+                    raise RuntimeError("Rust canary exited before becoming ready")
+                time.sleep(.1)
+            else:
+                raise RuntimeError("Rust canary startup timed out")
+            port = int(match[1])
+            health = request(port, token)
+            if not health.get("ok") or not health.get("auth_required") or not health["server_version"].startswith("2."):
+                raise RuntimeError("Rust canary version or authentication check failed")
+            ids = check_import(state, port, token) if migrate else {s["id"] for s in request(port, token, "sessions")["sessions"]}
+            return health, ids
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def install():
+    os.umask(0o077)
+    directory = Path(sys.argv[1]).expanduser().resolve()
+    port = int(sys.argv[2])
+    if not (0 < port < 65536 and directory.is_dir() and directory.stat().st_uid == os.getuid()):
+        raise RuntimeError("Invalid remote installation directory or port")
+    directory.chmod(stat.S_IMODE(directory.stat().st_mode) & ~0o022)
+    os.chdir(directory)
+    lock = open(".rust-install.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    sha = os.environ["AGENTSDOCK_RUST_SHA256"]
+    proof = os.environ["AGENTSDOCK_HUB_PROOF"]
+    claude_token = os.environ.get("AGENTSDOCK_CLAUDE_TOKEN", "").strip()
+    relay_b64 = os.environ.get("AGENTSDOCK_HUB_AUTH_RELAY_B64", "").strip()
+    claude_acct_b64 = os.environ.get("AGENTSDOCK_CLAUDE_ACCOUNT_B64", "").strip()
+    if not all(re.fullmatch("[a-f0-9]{64}", v) for v in (sha, proof)):
+        raise RuntimeError("Invalid release digest or hub proof")
+    if relay_b64:
+        relay_bytes = base64.b64decode(relay_b64.encode("ascii"))
+        replace(directory / "hub_provider_auth.py", relay_bytes, 0o600)
+    if claude_acct_b64:
+        acct_bytes = base64.b64decode(claude_acct_b64.encode("ascii"))
+        if len(acct_bytes) <= 16384:
+            parsed_acct = json.loads(acct_bytes.decode("utf-8"))
+            if isinstance(parsed_acct, dict):
+                replace(directory / "claude-hub-account.json", acct_bytes, 0o600)
+    releases = directory / "rust-releases"
+    release = releases / sha
+    release.mkdir(mode=0o700, parents=True, exist_ok=True)
+    binary = release / "agentsdock-server-rs"
+    with gzip.open("upload.tgz", "rb") as src:
+        data = src.read(256 * 1024 * 1024 + 1)
+    if len(data) > 256 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != sha or not data.startswith(b"\x7fELF"):
+        raise RuntimeError("Uploaded Linux executable failed verification")
+    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != sha:
+        replace(binary, data, 0o700)
+    del data
+    name = "agentsdock-rust-" + hashlib.sha256(os.fsencode(directory)).hexdigest()[:12] + ".service"
+    unit_path = Path.home() / ".config/systemd/user" / name
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
+    state = directory / "rust-state"
+    legacy = directory / "state"
+    was_rust = (directory / "rust-current").is_symlink()
+    if was_rust != state.is_dir():
+        raise RuntimeError("Incomplete Rust installation; inspect state and current release before retrying")
+    env_path = directory / "env"
+    had_env = env_path.is_file()
+    # The existing bootstrap writes either shell exports or plain assignments.
+    token = ""
+    if had_env:
+        for line in env_path.read_text().splitlines():
+            m = re.match(r"^\s*(?:export\s+)?AGENTSDOCK_AGENT_TOKEN\s*=\s*(.*)$", line)
+            if m:
+                values = shlex.split(m[1], comments=True)
+                token = values[0] if len(values) == 1 else ""
+        if not token:
+            raise RuntimeError("Existing installation has no valid server token")
+    else:
+        token = secrets.token_urlsafe(32)
+    saved = Path(tempfile.mkdtemp(prefix="rollback-", dir=releases))
+    originals = [env_path, directory / "run.sh", directory / "start.sh", directory / ".hub-provider-proof", unit_path]
+    for path in originals:
+        if path.is_file():
+            shutil.copy2(path, saved / path.name)
+    old_link = os.readlink("rust-current") if was_rust else None
+    previous = request(port, token) if had_env else None
+    old_ids = {s["id"] for s in request(port, token, "sessions?summary=true")["sessions"]} if previous else set()
+    if previous and (previous.get("active") or previous.get("queued")) and not os.environ.get("AGENTSDOCK_DEPLOY_FORCE"):
+        raise RuntimeError("Remote has running or queued turns; retry once idle")
+    if was_rust and previous and Path(old_link).resolve() == release and previous["server_version"].startswith("2."):
+        env_changed = sync_env_file(env_path, directory, port, token, claude_token)
+        if env_changed:
+            unit_action("restart", name)
+            for _ in range(160):
+                try:
+                    new = request(port, token)
+                    if (new.get("ok") and new.get("auth_required") and new["server_version"] == previous["server_version"]
+                            and new["server_identity"] == previous["server_identity"]):
+                        break
+                except OSError:
+                    pass
+                time.sleep(.25)
+            else:
+                raise RuntimeError("The production Rust service did not become healthy after updating env")
+            log("Updated managed Rust environment and retained live state")
+        else:
+            log("Verified the current Rust release and retained its live state")
+            new = previous
+    else:
+        with tempfile.TemporaryDirectory(prefix=".rust-stage-", dir=directory) as temp:
+            pre, ids = stage(binary, state if was_rust else legacy, Path(temp) / "state", token, not was_rust)
+            if ids != old_ids or (previous and previous["server_identity"] != pre["server_identity"]):
+                raise RuntimeError("Canary identity or sessions differ from the incumbent; no cutover performed")
+        log("Rust canary passed; switching the managed service")
+        stopped = False
+        new_unit = False
+        try:
+            if was_rust:
+                unit_action("stop", name)
+                stopped = True
+                shutil.copytree(state, saved / "rust-state", symlinks=True, ignore=shutil.ignore_patterns("*.sock"))
+            elif previous:
+                # Uses the existing bootstrap's verified state owner, idle check, and pidfd drain.
+                cmd = [str(directory / "server/.venv/bin/python"), str(directory / "server/remote_deploy_drain.py"), str(port), str(port)]
+                if os.environ.get("AGENTSDOCK_DEPLOY_FORCE"):
+                    cmd.append("force")
+                subprocess.run(cmd, env=os.environ | {"AGENTSDOCK_STATE_DIR": str(legacy), "AGENTSDOCK_AGENT_TOKEN": token}, check=True)
+                stopped = True
+            if not was_rust:
+                # Recopy offline so turns saved between preflight and the drain are included.
+                with tempfile.TemporaryDirectory(prefix=".rust-import-", dir=directory) as temp:
+                    fresh = Path(temp) / "state"
+                    pre, ids = stage(binary, legacy, fresh, token, True)
+                    if previous and pre["server_identity"] != previous["server_identity"]:
+                        raise RuntimeError("Server identity changed while draining")
+                    fresh.rename(state)
+            sync_env_file(env_path, directory, port, token, claude_token)
+            pending = directory / ".next-rust"
+            pending.unlink(missing_ok=True)
+            pending.symlink_to(release)
+            pending.replace("rust-current")
+            wrapper = """#!/bin/bash
+set -e
+cd "$(dirname "$0")"
+set -a
+. ./env
+set +a
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+export AGENTSDOCK_STATE_DIR="$PWD/rust-state" AGENTS_SERVER_CONFIG_DIR="$PWD"
+unset AGENTSDOCK_SSH_WORKER_DIR
+echo $$ > server.pid
+exec "$PWD/rust-current/agentsdock-server-rs" --state-dir "$PWD/rust-state" --http "127.0.0.1:$AGENTSDOCK_AGENT_PORT" --quic "127.0.0.1:0"
+"""
+            replace(directory / "run.sh", wrapper.encode(), 0o700)
+            replace(directory / "start.sh", f"#!/bin/sh\nexec systemctl --user start {name}\n".encode(), 0o700)
+            replace(unit_path, f"[Unit]\nDescription=AgentsDock managed Rust server\n[Service]\nExecStart=/bin/bash {directory}/run.sh\nRestart=on-failure\nUMask=0077\nTimeoutStopSec=145\n[Install]\nWantedBy=default.target\n".encode())
+            unit_action("daemon-reload")
+            new_unit = True
+            unit_action("enable", "--now", name)
+            for _ in range(160):
+                try:
+                    new = request(port, token)
+                    if (new.get("ok") and new.get("auth_required") and new["server_version"] == pre["server_version"]
+                            and new["server_identity"] == pre["server_identity"]):
+                        break
+                except OSError:
+                    pass
+                time.sleep(.25)
+            else:
+                raise RuntimeError("The production Rust service did not become healthy")
+            pid = int(subprocess.check_output(["systemctl", "--user", "show", "-p", "MainPID", "--value", name], text=True))
+            if pid <= 0 or Path(f"/proc/{pid}/exe").resolve() != binary:
+                raise RuntimeError("systemd did not start the selected release")
+            if ids != {s["id"] for s in request(port, token, "sessions?summary=true")["sessions"]}:
+                raise RuntimeError("Post-cutover chat inventory differs")
+        except BaseException:
+            if new_unit:
+                unit_action("stop", name)
+                if not was_rust:
+                    subprocess.run(["systemctl", "--user", "disable", name], stdout=subprocess.DEVNULL)
+            for path in originals:
+                backup = saved / path.name
+                if backup.is_file():
+                    replace(path, backup.read_bytes(), stat.S_IMODE(backup.stat().st_mode))
+                elif path.exists():
+                    path.unlink()
+            if stopped or not had_env:
+                link = directory / "rust-current"
+                link.unlink(missing_ok=True)
+                if was_rust:
+                    link.symlink_to(old_link)
+                if state.exists() and (not was_rust or (saved / "rust-state").is_dir()):
+                    state.rename(saved / "failed-state")
+                    if was_rust:
+                        shutil.copytree(saved / "rust-state", state, symlinks=True)
+                unit_action("daemon-reload")
+                if had_env:
+                    subprocess.run(["bash", str(directory / "start.sh")], check=True)
+            raise
+    replace(directory / ".hub-provider-proof", proof.encode())
+    retire_stale_auth_relays(directory)
+    (directory / "upload.tgz").unlink(missing_ok=True)
+    log(f"Rust {new['server_version']} is serving port {port}")
+    # The authenticated SSH worker consumes this private receipt and omits it from the public job log.
+    print("AGENTSDOCK_SETUP_RESULT=" + json.dumps({"server_url": f"http://127.0.0.1:{port}", "access_token": token,
+          "service": "ssh-tunnel", "server_version": new["server_version"], "remote_port": port, "install_dir": str(directory)}))
+
+
+if __name__ == "__main__":
+    install()

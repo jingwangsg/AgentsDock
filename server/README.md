@@ -122,6 +122,13 @@ After deploying a managed remote, the CLI runs with its workspace, tools, skills
 
 The SSH forward registry is separate from `remote-servers.json`: a forwarded service is never treated as an AgentsServer install or started by its tunnel manager. When a remote cluster is recreated under another SSH host name, update that entry's host in the private registry and restart the SSH forward service. There is no admin API or desktop UI for these forwards yet.
 
+
+### SSH deployments managed by the Rust hub
+
+On Unix, set `AGENTSDOCK_SSH_WORKER_DIR` on the Rust hub to a private directory owned by its service account. The SSH worker runs the maintained Python server application from this directory’s deployment configuration. Set its `AGENTSDOCK_STATE_DIR` to that directory, give it the hub’s native admin token, and run `python -m uvicorn agent_server:app --uds "$AGENTSDOCK_STATE_DIR/manager.sock" --no-access-log` from the installed Python server source. The worker owns the remote registry and SSH tunnels. The Rust hub authenticates the desktop’s management requests and serves the remote data path through those tunnels.
+
+For Rust targets, set `AGENTSDOCK_REMOTE_RUST_RELEASE_DIR` in the worker environment. Place the selected Linux release binary there as `agentsdock-server-rs-linux-x86_64` or `agentsdock-server-rs-linux-aarch64`. Deploy and Redeploy verify the SHA-256 digest, start a canary and check its identity and histories before replacing the service. The remote needs a working systemd user manager. The Python state remains in `state/`, the Rust service uses `rust-state/`, and `rust-releases/rollback-*` retains the launch configuration. A reinstall of the same running Rust release retains its state.
+
 ## Updating
 
 For the default server installed from a checkout:
