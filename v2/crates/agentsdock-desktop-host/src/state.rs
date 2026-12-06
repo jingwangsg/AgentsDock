@@ -1128,6 +1128,10 @@ impl DesktopHostState {
             let path = format!("/api/sessions/{}/events{qs}", pct_encode(&sid));
             let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
             let Ok(mut req) = ws_url.into_client_request() else { return };
+            req.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                HeaderValue::from_static("agentsdock-events-v1"),
+            );
             if !profile.access_token.trim().is_empty() {
                 if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", profile.access_token.trim())) {
                     req.headers_mut().insert("Authorization", hv);
@@ -1177,6 +1181,10 @@ impl DesktopHostState {
             let path = format!("/api/group-chats/{}/events{qs}", pct_encode(&gid));
             let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
             let Ok(mut req) = ws_url.into_client_request() else { return };
+            req.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                HeaderValue::from_static("agentsdock-events-v1"),
+            );
             if !profile.access_token.trim().is_empty() {
                 if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", profile.access_token.trim())) {
                     req.headers_mut().insert("Authorization", hv);

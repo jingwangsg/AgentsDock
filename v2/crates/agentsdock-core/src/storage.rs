@@ -625,6 +625,104 @@ impl LocalStore {
         }
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+
+        // Collect closed `[from_seq, through_seq]` ranges from incoming `history_rewound`
+        // tombstones so synced rewinds delete covered rows instead of appending alongside them.
+        let mut rewind_ranges: std::collections::HashMap<&str, Vec<(i64, i64, i64)>> =
+            std::collections::HashMap::new();
+        for ev in events {
+            if ev.event_type == "history_rewound" {
+                let from = ev.extra.get("from_seq").and_then(|v| v.as_i64());
+                let through = ev.extra.get("through_seq").and_then(|v| v.as_i64());
+                if let (Some(f), Some(t)) = (from, through) {
+                    if f > 0 && t >= f {
+                        rewind_ranges
+                            .entry(ev.session_id.as_str())
+                            .or_default()
+                            .push((f, t, ev.seq));
+                    }
+                }
+            }
+        }
+        if !rewind_ranges.is_empty() {
+            // Delete FTS5 entries by indexed `events.rowid` BEFORE removing `events` (O(K log N)).
+            let mut del_fts_range = tx.prepare_cached(
+                "DELETE FROM events_fts
+                 WHERE rowid IN (
+                     SELECT rowid FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND seq >= ?3 AND seq <= ?4 AND seq != ?5
+                       AND event_type != '_event_sequence_checkpoint'
+                 )",
+            )?;
+            let mut del_ev_range = tx.prepare_cached(
+                "DELETE FROM events
+                 WHERE profile_id = ?1 AND session_id = ?2
+                   AND seq >= ?3 AND seq <= ?4 AND seq != ?5
+                   AND event_type != '_event_sequence_checkpoint'",
+            )?;
+            for (sid, ranges) in &rewind_ranges {
+                for &(from_seq, through_seq, tombstone_seq) in ranges {
+                    del_fts_range.execute(params![
+                        profile_id,
+                        *sid,
+                        from_seq,
+                        through_seq,
+                        tombstone_seq
+                    ])?;
+                    del_ev_range.execute(params![
+                        profile_id,
+                        *sid,
+                        from_seq,
+                        through_seq,
+                        tombstone_seq
+                    ])?;
+                }
+            }
+        }
+
+        // Also guard against stale older pages resurrecting rows covered by already-stored
+        // `history_rewound` tombstones when any incoming event lands below a session's stored max.
+        let mut session_min_seq: std::collections::HashMap<&str, i64> =
+            std::collections::HashMap::new();
+        for ev in events {
+            session_min_seq
+                .entry(ev.session_id.as_str())
+                .and_modify(|m| *m = (*m).min(ev.seq))
+                .or_insert(ev.seq);
+        }
+        {
+            let mut max_stmt = tx.prepare_cached(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE profile_id = ?1 AND session_id = ?2",
+            )?;
+            let mut tomb_stmt = tx.prepare_cached(
+                "SELECT seq, json FROM events
+                 WHERE profile_id = ?1 AND session_id = ?2 AND event_type = 'history_rewound'",
+            )?;
+            for (sid, min_seq) in session_min_seq {
+                let stored_max: i64 = max_stmt
+                    .query_row(params![profile_id, sid], |r| r.get(0))
+                    .unwrap_or(0);
+                if stored_max > 0 && min_seq <= stored_max {
+                    let rows = tomb_stmt.query_map(params![profile_id, sid], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (tseq, raw) = row?;
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            let f = val.get("from_seq").and_then(|v| v.as_i64());
+                            let t = val.get("through_seq").and_then(|v| v.as_i64());
+                            if let (Some(f), Some(t)) = (f, t) {
+                                if f > 0 && t >= f {
+                                    rewind_ranges.entry(sid).or_default().push((f, t, tseq));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut written = 0usize;
         {
             let mut exists_evt = tx.prepare_cached(
@@ -646,6 +744,14 @@ impl LocalStore {
             )?;
 
             for ev in events {
+                if let Some(ranges) = rewind_ranges.get(ev.session_id.as_str()) {
+                    if ranges
+                        .iter()
+                        .any(|&(f, t, tseq)| ev.seq >= f && ev.seq <= t && ev.seq != tseq)
+                    {
+                        continue;
+                    }
+                }
                 let searchable = extract_searchable_text(ev);
                 let json = serde_json::to_string(ev)?;
                 // Lookup existing rowid in O(log N) via PK so updates delete by exact FTS5 rowid.
@@ -3239,6 +3345,94 @@ mod tests {
         assert_eq!(hits[0].ts, "2026-12-05T12:34:56Z");
         assert_eq!(hits[0].role, "assistant");
         assert_eq!(hits[0].match_count, 1);
+    }
+
+    #[test]
+    fn upsert_events_prunes_rows_and_fts_covered_by_history_rewound_tombstone() {
+        let store = LocalStore::open(":memory:").unwrap();
+        store
+            .upsert_session(
+                "p1",
+                &Session {
+                    id: "s1".into(),
+                    title: "Rewind Sync".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_events(
+                "p1",
+                &[
+                    Event {
+                        seq: 1,
+                        id: "e1".into(),
+                        session_id: "s1".into(),
+                        event_type: "turn_started".into(),
+                        prompt: Some("keep_prompt_alpha".into()),
+                        ..Default::default()
+                    },
+                    Event {
+                        seq: 2,
+                        id: "e2".into(),
+                        session_id: "s1".into(),
+                        event_type: "turn_started".into(),
+                        prompt: Some("reverted_prompt_beta".into()),
+                        ..Default::default()
+                    },
+                    Event {
+                        seq: 3,
+                        id: "e3".into(),
+                        session_id: "s1".into(),
+                        event_type: "assistant_text".into(),
+                        text: Some("reverted_reply_beta".into()),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut tomb = Event {
+            seq: 4,
+            id: "e4".into(),
+            session_id: "s1".into(),
+            event_type: "history_rewound".into(),
+            ..Default::default()
+        };
+        tomb.extra.insert("from_seq".into(), serde_json::json!(2));
+        tomb.extra.insert("through_seq".into(), serde_json::json!(3));
+        let replacement = Event {
+            seq: 5,
+            id: "e5".into(),
+            session_id: "s1".into(),
+            event_type: "turn_started".into(),
+            prompt: Some("replacement_prompt_gamma".into()),
+            ..Default::default()
+        };
+        store.upsert_events("p1", &[tomb, replacement]).unwrap();
+
+        let page = store.load_events_range_asc("p1", "s1", None).unwrap();
+        let seqs: Vec<i64> = page.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 4, 5], "reverted seqs 2..=3 must be deleted on sync");
+        assert!(store.search_fts("p1", "reverted_prompt_beta", Some("s1"), 10).unwrap().is_empty());
+        assert_eq!(store.search_fts("p1", "replacement_prompt_gamma", Some("s1"), 10).unwrap().len(), 1);
+
+        // A stale backfill page carrying seq 2 must not resurrect the rewound turn.
+        store
+            .upsert_events(
+                "p1",
+                &[Event {
+                    seq: 2,
+                    id: "e2_stale".into(),
+                    session_id: "s1".into(),
+                    event_type: "turn_started".into(),
+                    prompt: Some("reverted_prompt_beta".into()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        let page2 = store.load_events_range_asc("p1", "s1", None).unwrap();
+        assert_eq!(page2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 4, 5]);
     }
 
     #[test]

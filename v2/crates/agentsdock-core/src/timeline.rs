@@ -446,10 +446,31 @@ pub fn project_semantic_timeline(events: &[Event], session_backend: Backend) -> 
     // Track open running tool rows keyed by tool_id for exact parallel tool pairing.
     let mut open_tools_by_id: HashMap<String, usize> = HashMap::new();
 
+    // Collect closed `[from_seq, through_seq]` ranges from any `history_rewound` tombstones so
+    // stale or unpruned rows inside a rewound range are never projected alongside replacement turns.
+    let rewound_ranges: Vec<(i64, i64, i64)> = events
+        .iter()
+        .filter_map(|ev| {
+            if ev.event_type != "history_rewound" {
+                return None;
+            }
+            let from = ev.extra.get("from_seq").and_then(|v| v.as_i64())?;
+            let through = ev.extra.get("through_seq").and_then(|v| v.as_i64())?;
+            (from > 0 && through >= from).then_some((from, through, ev.seq))
+        })
+        .collect();
+
     for ev in events {
         latest_seq = latest_seq.max(ev.seq);
 
         if is_internal_hidden_event(ev) {
+            continue;
+        }
+        if !rewound_ranges.is_empty()
+            && rewound_ranges
+                .iter()
+                .any(|&(f, t, tseq)| ev.seq >= f && ev.seq <= t && ev.seq != tseq)
+        {
             continue;
         }
 
@@ -2249,5 +2270,67 @@ mod tests {
         assert!(parsed.get("restart_resume_binding").is_none());
         assert_eq!(parsed["local_resume_enrolled"], serde_json::json!(true));
         assert_eq!(parsed["job"]["prompt"], serde_json::json!(""));
+    }
+
+    #[test]
+    fn project_semantic_timeline_omits_rows_inside_history_rewound_range() {
+        let mut tomb = Event {
+            seq: 4,
+            id: "e4".into(),
+            session_id: "s1".into(),
+            event_type: "history_rewound".into(),
+            ..Default::default()
+        };
+        tomb.extra.insert("from_seq".into(), serde_json::json!(2));
+        tomb.extra.insert("through_seq".into(), serde_json::json!(3));
+        let events = vec![
+            Event {
+                seq: 1,
+                id: "e1".into(),
+                session_id: "s1".into(),
+                event_type: "turn_started".into(),
+                run_id: Some("r1".into()),
+                prompt: Some("first".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 2,
+                id: "e2".into(),
+                session_id: "s1".into(),
+                event_type: "turn_started".into(),
+                run_id: Some("r2".into()),
+                prompt: Some("reverted".into()),
+                ..Default::default()
+            },
+            Event {
+                seq: 3,
+                id: "e3".into(),
+                session_id: "s1".into(),
+                event_type: "assistant_text".into(),
+                run_id: Some("r2".into()),
+                text: Some("reverted reply".into()),
+                ..Default::default()
+            },
+            tomb,
+            Event {
+                seq: 5,
+                id: "e5".into(),
+                session_id: "s1".into(),
+                event_type: "turn_started".into(),
+                run_id: Some("r3".into()),
+                prompt: Some("replacement".into()),
+                ..Default::default()
+            },
+        ];
+        let projected = project_semantic_timeline(&events, Backend::Claude);
+        let user_texts: Vec<&str> = projected
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_texts, vec!["first", "replacement"]);
     }
 }

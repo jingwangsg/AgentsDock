@@ -164,7 +164,7 @@ public struct NativeTimelineView: View {
                             vm.dispatch([
                                 "type": "rewind_session",
                                 "session_id": sid,
-                                "through_seq": seq,
+                                "through_seq": max(0, seq - 1),
                             ])
                         }
                         miniAction("bubble.left.and.bubble.right", help: "Side chat") {

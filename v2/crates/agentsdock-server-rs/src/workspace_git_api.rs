@@ -55,7 +55,11 @@ pub fn router(store: Arc<ServerStore>) -> Router {
 }
 
 #[derive(Debug)]
-pub(crate) struct GitErr { status: StatusCode, detail: serde_json::Value, headers: Vec<(header::HeaderName, String)> }
+pub(crate) struct GitErr {
+    pub(crate) status: StatusCode,
+    pub(crate) detail: serde_json::Value,
+    headers: Vec<(header::HeaderName, String)>,
+}
 impl GitErr {
     fn fail(status: StatusCode, code: &str, msg: impl Into<String>) -> Self {
         Self { status, detail: serde_json::json!({ "code": code, "message": msg.into() }), headers: Vec::new() }
@@ -1254,8 +1258,11 @@ pub struct TurnGitBaseline { pub repo_root: PathBuf, pub tree: String, pub objec
 fn safe_name(s: &str) -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect() }
 
 pub fn code_diffs_dir(store: &ServerStore, sid: &str) -> PathBuf {
-    let base = std::env::var("AGENTSDOCK_STATE_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("agentsdock-state-{}", store.server_identity())));
+    let base = std::env::var("AGENTSDOCK_STATE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| store.state_dir().to_path_buf());
     base.join("code_diffs").join(safe_name(sid))
 }
 
@@ -1635,7 +1642,7 @@ pub(crate) fn restore_checkpoint_inner(
     session_id: &str,
     run_id: &str,
     expected_revision: Option<&str>,
-) -> Result<serde_json::Value, GitErr> {
+) -> Result<(serde_json::Value, String), GitErr> {
     let cp_dir = code_diffs_dir(store, session_id).join("checkpoints");
     let commit = fs::read_to_string(cp_dir.join(safe_name(run_id)))
         .map_err(|_| GitErr::fail(StatusCode::NOT_FOUND, "git_checkpoint_not_found", "Checkpoint not found."))?
@@ -1690,7 +1697,7 @@ pub(crate) fn restore_checkpoint_inner(
         }
 
         if candidates.is_empty() {
-            return Ok(before);
+            return Ok((before, commit));
         }
 
         // 2. Partition `candidates` into `to_checkout` (exists in checkpoint) vs `to_delete`.
@@ -1764,7 +1771,7 @@ pub(crate) fn restore_checkpoint_inner(
         }
 
         repo.refresh_gix();
-        return repo.status();
+        return Ok((repo.status()?, commit));
     }
 
     // Unborn repository fallback (0 commits in HEAD).
@@ -1789,17 +1796,28 @@ pub(crate) fn restore_checkpoint_inner(
         }
     }
     repo.refresh_gix();
-    repo.status()
+    Ok((repo.status()?, commit))
 }
 
 async fn git_checkpoint_restore_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>, Json(req): Json<CheckpointRestoreBody>) -> Result<Json<serde_json::Value>, GitErr> {
     require_native_admin(&store, &h, q.keys().any(|k| k.eq_ignore_ascii_case("token")))?;
     if !req.confirmed { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_checkpoint_confirmation_required", "Confirm checkpoint restore.")); }
-    let status = tokio::task::spawn_blocking(move || {
-        restore_checkpoint_inner(&store, &id, &req.run_id, Some(&req.expected_revision))
+    let st_clone = store.clone();
+    let id_clone = id.clone();
+    let run_id_clone = req.run_id.clone();
+    let exp_rev = req.expected_revision.clone();
+    let (status, commit) = tokio::task::spawn_blocking(move || {
+        restore_checkpoint_inner(&st_clone, &id_clone, &run_id_clone, Some(&exp_rev))
     })
     .await
     .map_err(|e| GitErr::plain(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if let Ok(ev) = serde_json::from_value::<Event>(serde_json::json!({
+        "type": "workspace_checkpoint_restored",
+        "run_id": req.run_id,
+        "checkpoint_commit": commit,
+    })) {
+        let _ = store.append_event(&id, ev, 0);
+    }
     Ok(Json(status))
 }
 

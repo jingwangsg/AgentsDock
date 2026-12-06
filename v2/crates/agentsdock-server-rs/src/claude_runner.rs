@@ -138,8 +138,14 @@ impl ClaudeStreamNormalizer {
         raw_ev.extra.insert("raw".into(), json!(trimmed));
         let mut out = vec![raw_ev];
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else { return out; };
-        if let Some(u) = v.get("uuid").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
-            self.last_uuid = Some(u.to_string());
+        // load-bearing: `--resume-session-at` requires a main-chain `assistant` transcript UUID;
+        // stream-json `result`/`system` frames carry synthetic UUIDs that do not exist in `.jsonl`.
+        if v.get("type").and_then(|t| t.as_str()) == Some("assistant")
+            && v.get("isSidechain").and_then(|b| b.as_bool()) != Some(true)
+        {
+            if let Some(u) = v.get("uuid").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                self.last_uuid = Some(u.to_string());
+            }
         }
         if let Some(psid) = v.get("session_id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
             if self.provider_session_id.as_deref() != Some(psid) {
@@ -667,6 +673,16 @@ mod tests {
         assert_eq!(r.iter().find(|e| e.event_type == "tool_finished").unwrap().extra["result_kind"], "advisor_tool_result");
         let f = n.normalize_line("s1", "r1", r#"{"type":"result","subtype":"success","is_error":false,"result":"Done","duration_ms":9}"#);
         assert!(f.iter().any(|e| e.event_type == "assistant_text" && e.text.as_deref() == Some("Done")) && !f.iter().any(|e| e.event_type == "assistant_message"));
+
+        // `claude_last_uuid` must record only main-chain `assistant` transcript UUIDs,
+        // never sidechains or synthetic `result`/`system` stream-json frame UUIDs.
+        let mut nu = ClaudeStreamNormalizer::default();
+        nu.normalize_line("s1", "r_u", r#"{"type":"system","subtype":"init","uuid":"sys-init-uuid","session_id":"ps_u"}"#);
+        nu.normalize_line("s1", "r_u", r#"{"type":"assistant","uuid":"asst-main-uuid","session_id":"ps_u","message":{"content":[{"type":"text","text":"Answer"}]}}"#);
+        nu.normalize_line("s1", "r_u", r#"{"type":"assistant","isSidechain":true,"uuid":"asst-side-uuid","session_id":"ps_u","message":{"content":[{"type":"text","text":"Side"}]}}"#);
+        let fin_u = nu.normalize_line("s1", "r_u", r#"{"type":"result","subtype":"success","uuid":"result-synthetic-uuid","is_error":false,"result":"Answer"}"#);
+        let tf_u = fin_u.iter().find(|e| e.event_type == "turn_finished").unwrap();
+        assert_eq!(tf_u.extra.get("claude_last_uuid").and_then(|v| v.as_str()), Some("asst-main-uuid"));
         let mut empty = ClaudeStreamNormalizer::default();
         empty.normalize_line("s1", "r2", r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#);
         assert!(empty.detect_silent_empty_turn("hi", false, false).is_some());

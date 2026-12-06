@@ -1533,7 +1533,6 @@ impl AgentsDockEngine {
                     "rewind_session",
                     serde_json::json!({
                         "through_seq": through_seq,
-                        "to_seq": through_seq,
                         "confirmed": true
                     }),
                 )?;
@@ -3859,6 +3858,14 @@ impl AgentsDockEngine {
                 }
             }
             events_synced += self.store.upsert_events(ns, &parsed_events)?;
+            for ev in &parsed_events {
+                if ev.event_type == "history_rewound" {
+                    let prefix = format!("{}:", ev.session_id);
+                    self.md_caches
+                        .lock()
+                        .retain(|(p, k), _| !(p == pid && k.starts_with(&prefix)));
+                }
+            }
 
             let prev_page_lsn = cur_lsn;
             cur_lsn = delta.server_global_lsn;
@@ -4064,6 +4071,12 @@ impl AgentsDockEngine {
                 }
             }
             events_synced += self.store.upsert_events(ns, &evs)?;
+            if evs.iter().any(|ev| ev.event_type == "history_rewound") {
+                let prefix = format!("{}:", sid);
+                self.md_caches
+                    .lock()
+                    .retain(|(p, k), _| !(p == pid && k.starts_with(&prefix)));
+            }
         }
 
         self.sync_auxiliary_state_http(ns, profile, fence, target_sid.as_deref())

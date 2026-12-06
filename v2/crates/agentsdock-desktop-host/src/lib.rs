@@ -608,8 +608,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(timeline["ok"], true, "timeline failed: {timeline}");
+        assert!(timeline["result"]["queuedTurns"].is_array(), "missing SessionSnapshot.queuedTurns: {timeline}");
+        assert_eq!(timeline["result"]["filesTotal"], 0);
+        assert_eq!(timeline["result"]["hasMoreEvents"], false);
+        assert_eq!(timeline["result"]["historyVerified"], true);
+        assert!(timeline["result"]["queuedAsOfSeq"].is_u64());
+        assert!(timeline["result"]["cachedAt"].is_i64());
 
         // 4b. Verify sessions:rewind IPC over real HTTP boundary (including stale_latest_seq auto-retry)
+        //     and live `history_rewound` WS fanout from `timeline:open`.
+        let mut ev_rx = state.event_tx.subscribe();
         let _r1 = server.store.append_event(
             &sid,
             agentsdock_proto::Event {
@@ -651,6 +659,9 @@ mod tests {
             4096,
         ).unwrap();
 
+        // Give timeline:open's session WS subscription a moment to connect before rewinding.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
         // Pass stale expected_latest_seq=1 to exercise automatic 409 stale_latest_seq retry + confirmed=true.
         let rewound: Value = client
             .post(format!("{base}/__bridge/ipc"))
@@ -666,6 +677,24 @@ mod tests {
         assert_eq!(rewound["result"]["from_seq"], r3.seq);
         assert_eq!(rewound["result"]["through_seq"], r4.seq);
         assert_eq!(rewound["result"]["removed_events"], 2);
+
+        // Confirm `timeline:open`'s WS subscription forwarded the live `history_rewound` tombstone!
+        let mut saw_rewound_ws = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(250), ev_rx.recv()).await {
+                Ok(Ok(env))
+                    if env.name == "server:event"
+                        && env.payload.pointer("/event/type").and_then(|v| v.as_str()) == Some("history_rewound") =>
+                {
+                    saw_rewound_ws = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_rewound_ws, "timeline:open must subscribe session WS and emit live history_rewound");
 
         let after_rewind: Value = client
             .post(format!("{base}/__bridge/ipc"))
@@ -684,6 +713,120 @@ mod tests {
             .filter_map(|e| e.get("prompt").and_then(|p| p.as_str()))
             .collect();
         assert_eq!(kept_prompts, vec!["keep me"], "reverted prompt must be gone, not appended");
+
+        // 4c. Verify `turns:send` normalizes camelCase `fileIds` + `clientRequestId` (dedup).
+        // Mark session busy so admission enqueues deterministically without spawning a live CLI.
+        let (busy_tx, _busy_rx) = tokio::sync::oneshot::channel();
+        server.store.register_active_run(&sid, "run-busy-test", busy_tx);
+        let send1: Value = client
+            .post(format!("{base}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({
+                "channel": "turns:send",
+                "args": [{
+                    "sessionId": sid,
+                    "prompt": "edited prompt",
+                    "fileIds": ["file_1"],
+                    "clientRequestId": "req_camel_dedup_1"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(send1["ok"], true, "turns:send failed: {send1}");
+        assert_eq!(send1["result"]["event"]["file_ids"], json!(["file_1"]));
+        let send2: Value = client
+            .post(format!("{base}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({
+                "channel": "turns:send",
+                "args": [{
+                    "sessionId": sid,
+                    "prompt": "edited prompt",
+                    "fileIds": ["file_1"],
+                    "clientRequestId": "req_camel_dedup_1"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(send2["ok"], true);
+        assert_eq!(send2["result"]["event"]["id"], send1["result"]["event"]["id"], "clientRequestId must deduplicate");
+        server.store.stop_active_run(&sid);
+
+        // 4d. Verify `sessions:restore-checkpoint` sends `confirmed: true`, restores files,
+        //     and emits `workspace_checkpoint_restored`.
+        let cp_repo = tempfile::tempdir().unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(cp_repo.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git_ok(&["init", "-b", "main"]);
+        git_ok(&["config", "user.name", "Test"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        std::fs::write(cp_repo.path().join("note.txt"), "before\n").unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "init"]);
+        let cp_sess: Value = client
+            .post(format!("{base}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({
+                "channel": "sessions:create",
+                "args": [{ "title": "CP Test", "backend": "claude", "cwd": cp_repo.path().to_string_lossy() }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cp_sid = cp_sess["result"]["id"].as_str().unwrap().to_string();
+        let snap = agentsdock_server_rs::workspace_git_api::capture_turn_git_baseline(&server.store, &cp_sid, "run-cp-1", cp_repo.path()).unwrap();
+        std::fs::write(cp_repo.path().join("note.txt"), "mutated\n").unwrap();
+        let _ = agentsdock_server_rs::workspace_git_api::record_turn_code_diff(
+            &server.store,
+            &cp_sid,
+            "run-cp-1",
+            agentsdock_proto::Backend::Claude,
+            cp_repo.path(),
+            &snap,
+            &[],
+        )
+        .unwrap();
+        let git_st: Value = client
+            .post(format!("{base}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({ "channel": "workspace-git:status", "args": [{}, cp_sid] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rev = git_st["result"]["revision"].as_str().unwrap().to_string();
+        let cp_restored: Value = client
+            .post(format!("{base}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({ "channel": "sessions:restore-checkpoint", "args": [cp_sid, "run-cp-1", rev] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cp_restored["ok"], true, "restore-checkpoint IPC failed: {cp_restored}");
+        assert_eq!(std::fs::read_to_string(cp_repo.path().join("note.txt")).unwrap(), "before\n");
+        let cp_events = server.store.load_all_events_asc(&cp_sid).unwrap();
+        assert!(
+            cp_events.iter().any(|e| e.event_type == "workspace_checkpoint_restored" && e.run_id.as_deref() == Some("run-cp-1")),
+            "expected workspace_checkpoint_restored event"
+        );
 
         // 5. Preferences round-trip
         let _: Value = client

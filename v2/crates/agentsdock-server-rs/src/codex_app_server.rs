@@ -533,6 +533,67 @@ impl CodexAppServerSupervisor {
         Ok(self.request("thread/rollback", serde_json::json!({ "threadId": thread_id, "numTurns": num_turns })).await?)
     }
 
+    /// Revert a Codex thread in place before `before_turn_id` (`codex-cli >= 0.174`).
+    pub async fn revert_thread(self: &Arc<Self>, thread_id: &str, before_turn_id: &str) -> Result<serde_json::Value> {
+        Ok(self.request("thread/revert", serde_json::json!({ "threadId": thread_id, "beforeTurnId": before_turn_id })).await?)
+    }
+
+    /// List turn IDs in chronological (ascending) order for `thread_id`.
+    /// Uses `thread/turns/list` (paginated) and falls back to `thread/read` (`includeTurns: true`).
+    pub async fn list_thread_turns(self: &Arc<Self>, thread_id: &str) -> Result<Vec<String>> {
+        let mut turn_ids = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut list_ok = false;
+        for _ in 0..50 {
+            let mut params = serde_json::json!({
+                "threadId": thread_id,
+                "sortDirection": "asc",
+                "itemsView": "summary",
+            });
+            if let Some(ref c) = cursor {
+                params["cursor"] = serde_json::json!(c);
+            }
+            match self.request("thread/turns/list", params).await {
+                Ok(res) => {
+                    list_ok = true;
+                    if let Some(arr) = res.get("data").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                turn_ids.push(id.to_string());
+                            }
+                        }
+                    }
+                    cursor = res
+                        .get("nextCursor")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if list_ok {
+            return Ok(turn_ids);
+        }
+        let read = self
+            .request(
+                "thread/read",
+                serde_json::json!({ "threadId": thread_id, "includeTurns": true }),
+            )
+            .await?;
+        if let Some(arr) = read.pointer("/thread/turns").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    turn_ids.push(id.to_string());
+                }
+            }
+        }
+        Ok(turn_ids)
+    }
+
     pub async fn compact_thread(self: &Arc<Self>, thread_id: &str) -> Result<()> {
         let _ = self.request("thread/compact/start", serde_json::json!({ "threadId": thread_id })).await?;
         Ok(())

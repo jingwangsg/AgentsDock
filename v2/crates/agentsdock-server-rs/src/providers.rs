@@ -1458,12 +1458,18 @@ async fn run_codex_app_server_turn(
         }
     }
     manager.release_turn(&thread_id);
+    let mut turn_extra = BTreeMap::new();
+    if !handle.turn_id.trim().is_empty() {
+        turn_extra.insert("provider_turn_id".into(), serde_json::json!(handle.turn_id));
+    }
+    turn_extra.insert("provider_thread_id".into(), serde_json::json!(thread_id));
     if stopped {
         let _ = store.append_event(&sess.id, Event {
             event_type: "turn_stopped".into(),
             run_id: Some(run_id.to_string()),
             backend: Some(Backend::Codex),
             message: Some("Stopped by user".into()),
+            extra: turn_extra,
             ..Default::default()
         }, 4096);
     } else {
@@ -1479,6 +1485,7 @@ async fn run_codex_app_server_turn(
             result_text: (!acc_text.is_empty()).then_some(acc_text),
             is_error: Some(had_error),
             exit_code: Some(if had_error { 1 } else { 0 }),
+            extra: turn_extra,
             ..Default::default()
         }, 4096);
     }
@@ -1892,6 +1899,23 @@ fn spawn_provider_turn_inner(
                 cmd.env(k, v);
             }
 
+            // Capture Cursor's pre-turn root blob BEFORE spawning `cursor-agent` so the
+            // subprocess cannot race and mutate `store.db` before our rewind anchor is recorded.
+            let pre_spawn_cursor_root_blob = if backend == Backend::Cursor {
+                match existing_resume_id(&current_sess) {
+                    Some(ref cur_id) => crate::cursor_runner::cursor_config_root().and_then(|root| {
+                        crate::cursor_runner::cursor_latest_root_blob_id(
+                            &root,
+                            &spec.cwd.to_string_lossy(),
+                            cur_id,
+                        )
+                    }),
+                    None => Some(String::new()),
+                }
+            } else {
+                None
+            };
+
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
@@ -1931,12 +1955,7 @@ fn spawn_provider_turn_inner(
                     };
                     ps.extra.insert("pid".into(), serde_json::json!(child_pid));
                     ps.extra.insert("cwd".into(), serde_json::json!(spec.cwd.to_string_lossy()));
-                    let root_blob = match existing_resume_id(&current_sess) {
-                        Some(ref cur_id) => crate::cursor_runner::cursor_config_root()
-                            .and_then(|root| crate::cursor_runner::cursor_latest_root_blob_id(&root, &spec.cwd.to_string_lossy(), cur_id)),
-                        None => Some(String::new()),
-                    };
-                    if let Some(rb) = root_blob {
+                    if let Some(rb) = pre_spawn_cursor_root_blob {
                         ps.extra.insert("cursor_root_blob_id".into(), serde_json::json!(rb));
                     }
                     let _ = store.append_event(&session_id, ps, 4096);

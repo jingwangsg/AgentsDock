@@ -795,7 +795,7 @@ impl ServerStore {
                 "version": 1,
                 "supported_backends": ["claude", "codex", "cursor", "gemini", "opencode"],
                 "checkpoint_restore": true,
-                "steer_backends": ["codex", "gemini"]
+                "steer_backends": ["claude"]
             }),
         );
         caps.insert("workspace_v6".into(), serde_json::json!({ "available": true, "version": 6 }));
@@ -2127,7 +2127,8 @@ impl ServerStore {
             .join("sessions")
             .join(crate::surfaces_folders::sanitize_segment(session_id))
             .join("code_diffs/canvases");
-        let canvas_run_split = if canvas_snap_dir.is_dir() {
+        let code_diff_dir = crate::workspace_git_api::code_diffs_dir(self, session_id);
+        let run_split = if canvas_snap_dir.is_dir() || code_diff_dir.is_dir() {
             self.local
                 .load_event_run_ids_split(PROFILE_LOCAL, session_id, keep_through_seq)
                 .ok()
@@ -2153,6 +2154,11 @@ impl ServerStore {
                     sess.provider_session_id = None;
                     sess.fork_from = None;
                     sess.extra.remove("fork_resume_session_at");
+                    sess.extra.remove("gemini_session_cwd");
+                    sess.extra.remove("cursor_session_cwd");
+                    sess.extra.remove("codex_instruction_hash");
+                    sess.extra.remove("gemini_instruction_hash");
+                    sess.extra.remove("cursor_instruction_hash");
                     sess.extra.insert(extra_key.into(), serde_json::Value::Null);
                     sess.extra.insert("session_id".into(), serde_json::Value::Null);
                 }
@@ -2238,13 +2244,32 @@ impl ServerStore {
 
         let had_emergencies = self.emergency_alert_counts.lock().contains_key(session_id);
         drop(_guard);
-        if let Some((kept_runs, removed_runs)) = canvas_run_split {
-            let _ = crate::canvas_api::restore_session_canvases(
-                &self.state_dir,
-                session_id,
-                &kept_runs,
-                &removed_runs,
-            );
+        if let Some((kept_runs, removed_runs)) = run_split {
+            if canvas_snap_dir.is_dir() {
+                let _ = crate::canvas_api::restore_session_canvases(
+                    &self.state_dir,
+                    session_id,
+                    &kept_runs,
+                    &removed_runs,
+                );
+            }
+            if code_diff_dir.is_dir() {
+                for rid in &removed_runs {
+                    let safe_rid: String = rid
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let _ = std::fs::remove_file(code_diff_dir.join(format!("{safe_rid}.patch")));
+                    let _ = std::fs::remove_file(code_diff_dir.join(format!("{safe_rid}.json")));
+                    let _ = std::fs::remove_file(code_diff_dir.join("checkpoints").join(&safe_rid));
+                }
+            }
         }
         if had_emergencies {
             let count = crate::emergency_api::unacknowledged_emergency_count(self, session_id);

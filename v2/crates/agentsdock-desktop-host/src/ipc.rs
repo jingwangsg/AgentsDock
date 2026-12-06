@@ -343,7 +343,11 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         }
         "sessions:restore-checkpoint" => {
             let sid = arg_str(args, 0);
-            let body = json!({ "run_id": arg_val(args, 1), "expected_revision": arg_val(args, 2) });
+            let body = json!({
+                "run_id": arg_val(args, 1),
+                "expected_revision": arg_val(args, 2),
+                "confirmed": true,
+            });
             state.hub_json(None, Method::POST, &format!("/api/sessions/{}/workspace/git/checkpoint/restore", pct_encode(sid)), Some(body), HubAuthMode::NativeAdmin).await
         }
         "sessions:reorder" => {
@@ -409,10 +413,60 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         // ── Timeline, Turns & Diffs ─────────────────────────────────────────────────────────
         "timeline:cached" | "timeline:open" => {
             let sid = arg_str(args, 0);
-            state.set_selected_session(Some(sid.to_string()));
-            let snap = state
+            if channel == "timeline:open" {
+                state.set_selected_session(Some(sid.to_string()));
+            }
+            let mut snap = state
                 .hub_json(None, Method::GET, &format!("/api/sessions/{}?limit=120", pct_encode(sid)), None, HubAuthMode::Bearer)
                 .await?;
+            let latest_seq = snap
+                .get("latest_seq")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    snap.get("events")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.last())
+                        .and_then(|e| e.get("seq"))
+                        .and_then(|s| s.as_u64())
+                })
+                .unwrap_or(0);
+            if let Some(obj) = snap.as_object_mut() {
+                let queued = obj
+                    .get("queuedTurns")
+                    .or_else(|| obj.get("queued_turns"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let files = obj
+                    .get("files")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let files_total = files.as_array().map(|a| a.len()).unwrap_or(0);
+                let has_more = obj
+                    .get("hasMoreEvents")
+                    .or_else(|| obj.get("has_more"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let events_total = obj
+                    .get("eventsTotal")
+                    .or_else(|| obj.get("event_count"))
+                    .or_else(|| obj.get("total"))
+                    .cloned();
+                obj.entry("queuedTurns".to_string()).or_insert(queued);
+                obj.entry("files".to_string()).or_insert(files);
+                obj.entry("filesTotal".to_string()).or_insert_with(|| json!(files_total));
+                obj.entry("hasMoreEvents".to_string()).or_insert_with(|| json!(has_more));
+                obj.entry("historyVerified".to_string()).or_insert_with(|| json!(true));
+                obj.entry("queuedAsOfSeq".to_string()).or_insert_with(|| json!(latest_seq));
+                obj.entry("cachedAt".to_string()).or_insert_with(|| json!(chrono::Utc::now().timestamp_millis()));
+                if let Some(total) = events_total {
+                    obj.entry("eventsTotal".to_string()).or_insert(total);
+                }
+            }
+            if channel == "timeline:open" {
+                // load-bearing: Electron renderer's `app-store.ts` assumes `timeline:open` activates
+                // the live session event stream (needed for `history_rewound` & live turn updates).
+                state.subscribe_session_ws(sid.to_string(), Some(latest_seq));
+            }
             Ok(snap)
         }
         "timeline:older" | "timeline:historical-older" => {
@@ -457,6 +511,7 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         "timeline:subscribe" => {
             let sid = arg_str(args, 0).to_string();
             let after = arg_u64(args, 1);
+            state.set_selected_session(Some(sid.clone()));
             state.subscribe_session_ws(sid, after);
             Ok(json!(true))
         }
@@ -485,9 +540,33 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             Ok(Value::String(text))
         }
         "turns:send" => {
-            let input = arg_val(args, 0);
-            let sid = input.get("sessionId").or_else(|| input.get("session_id")).and_then(|v| v.as_str()).unwrap_or("");
-            state.hub_json(None, Method::POST, &format!("/api/sessions/{}/turns", pct_encode(sid)), Some(input), HubAuthMode::Bearer).await
+            let mut input = arg_val(args, 0);
+            let sid = input
+                .get("sessionId")
+                .or_else(|| input.get("session_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(obj) = input.as_object_mut() {
+                for (camel, snake) in [
+                    ("fileIds", "file_ids"),
+                    ("clientRequestId", "client_request_id"),
+                    ("chatReferences", "chat_references"),
+                    ("teamReferences", "team_references"),
+                    ("skillSelection", "skill_selection"),
+                    ("clientCapabilities", "client_capabilities"),
+                    ("displayPrompt", "display_prompt"),
+                ] {
+                    if !obj.contains_key(snake) {
+                        if let Some(val) = obj.get(camel).cloned() {
+                            if !val.is_null() {
+                                obj.insert(snake.to_string(), val);
+                            }
+                        }
+                    }
+                }
+            }
+            state.hub_json(None, Method::POST, &format!("/api/sessions/{}/turns", pct_encode(&sid)), Some(input), HubAuthMode::Bearer).await
         }
         "turns:stop" => {
             let sid = arg_str(args, 0);

@@ -831,22 +831,22 @@ async fn delete_session(
     }
 }
 
-#[derive(Deserialize)]
-struct RewindBody {
+#[derive(Deserialize, Default)]
+pub(crate) struct RewindBody {
     #[serde(default)]
-    to_run_id: Option<String>,
+    pub(crate) to_run_id: Option<String>,
     #[serde(default)]
-    through_seq: Option<i64>,
+    pub(crate) through_seq: Option<i64>,
     #[serde(default)]
-    to_seq: Option<i64>,
+    pub(crate) to_seq: Option<i64>,
     #[serde(default)]
-    expected_latest_seq: Option<i64>,
+    pub(crate) expected_latest_seq: Option<i64>,
     #[serde(default)]
-    confirmed: Option<bool>,
+    pub(crate) confirmed: Option<bool>,
     #[serde(default)]
-    restore_checkpoint: Option<bool>,
+    pub(crate) restore_checkpoint: Option<bool>,
     #[serde(default)]
-    expected_git_revision: Option<String>,
+    pub(crate) expected_git_revision: Option<String>,
 }
 
 fn rewind_is_internal_purpose(ev: &agentsdock_proto::Event) -> bool {
@@ -876,7 +876,7 @@ fn find_claude_transcript_path(claude_session_id: &str) -> Option<std::path::Pat
     None
 }
 
-fn extract_claude_user_text(row: &serde_json::Value) -> String {
+fn claude_user_prompt_text(row: &serde_json::Value) -> String {
     match row.pointer("/message/content") {
         Some(serde_json::Value::String(s)) => s.trim().to_string(),
         Some(serde_json::Value::Array(arr)) => arr
@@ -905,140 +905,240 @@ fn find_prior_claude_uuid(lines: &[&str], before_idx: usize) -> Option<String> {
     None
 }
 
+fn claude_cutoff_behind_compaction_lines(lines: &[&str], cutoff_uuid: &str) -> bool {
+    let mut seen = false;
+    for line in lines {
+        if !seen {
+            if line.contains(cutoff_uuid) {
+                if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
+                    if row.get("uuid").and_then(|v| v.as_str()) == Some(cutoff_uuid) {
+                        seen = true;
+                    }
+                }
+            }
+        } else if line.contains("\"compact_boundary\"") {
+            if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
+                if row.get("type").and_then(|v| v.as_str()) == Some("system")
+                    && row.get("subtype").and_then(|v| v.as_str()) == Some("compact_boundary")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+const CLAUDE_COMPACTION_REFUSAL_MSG: &str = "Claude compacted this session's context after the point it would resume from, so it cannot resume there. The chat was left unchanged.";
+
+/// Verify a cached `claude_last_uuid` exists in the transcript and is not behind a
+/// `compact_boundary`. Returns `Ok(true)` if valid, `Ok(false)` if missing (caller should fall
+/// back to full transcript matching), or `Err(...)` if behind compaction.
+fn claude_verify_cached_cutoff(
+    claude_session_id: &str,
+    cutoff_uuid: &str,
+) -> Result<bool, &'static str> {
+    let Some(path) = find_claude_transcript_path(claude_session_id) else {
+        return Ok(false);
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    if !raw.contains(cutoff_uuid) {
+        return Ok(false);
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut found = false;
+    for line in &lines {
+        if !found {
+            if line.contains(cutoff_uuid) {
+                if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
+                    if row.get("uuid").and_then(|v| v.as_str()) == Some(cutoff_uuid) {
+                        found = true;
+                        if !raw.contains("\"compact_boundary\"") {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        } else if line.contains("\"compact_boundary\"") {
+            if let Ok(row) = serde_json::from_str::<serde_json::Value>(line) {
+                if row.get("type").and_then(|v| v.as_str()) == Some("system")
+                    && row.get("subtype").and_then(|v| v.as_str()) == Some("compact_boundary")
+                {
+                    return Err(CLAUDE_COMPACTION_REFUSAL_MSG);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn claude_rewind_cutoff_uuid(
     claude_session_id: &str,
     target_prompt: Option<&str>,
+    prefix_user_turns: usize,
     prefix_completed_turns: usize,
-) -> Option<String> {
-    let path = find_claude_transcript_path(claude_session_id)?;
-    let raw = std::fs::read_to_string(&path).ok()?;
+) -> Result<Option<String>, &'static str> {
+    let Some(path) = find_claude_transcript_path(claude_session_id) else {
+        return Ok(None);
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
     let lines: Vec<&str> = raw.lines().collect();
     let trimmed_target = target_prompt.map(str::trim).filter(|s| !s.is_empty());
 
-    // Fast path: reverse-scan from tail with byte pre-filtering so multi-MB assistant/tool lines
-    // are skipped without JSON deserialization!
-    if let Some(needle) = trimmed_target {
-        for (idx, line) in lines.iter().enumerate().rev() {
-            if !line.contains("\"user\"") || line.contains("\"isMeta\":true") || line.contains("\"isMeta\": true") {
-                continue;
-            }
-            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
+    // Enumerate real main-chain user prompt rows in transcript order using byte pre-filtering so
+    // large assistant/tool_result frames are skipped without JSON deserialization.
+    let mut real_users: Vec<(usize, String, Option<String>)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.contains("\"user\"")
+            || line.contains("\"isMeta\":true")
+            || line.contains("\"isMeta\": true")
+            || line.contains("\"isSidechain\":true")
+            || line.contains("\"isSidechain\": true")
+            || line.contains("\"isCompactSummary\":true")
+            || line.contains("\"isCompactSummary\": true")
+            || line.contains("\"tool_result\"")
+        {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if row.get("type").and_then(|v| v.as_str()) != Some("user")
+            || row.get("isSidechain").and_then(|v| v.as_bool()) == Some(true)
+            || row.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
+            || row.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let has_tool_result = row
+            .pointer("/message/content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+            });
+        if has_tool_result {
+            continue;
+        }
+        let text = claude_user_prompt_text(&row);
+        let parent = row
+            .get("parentUuid")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        real_users.push((idx, text, parent));
+    }
+
+    let resolve_parent = |row_idx: usize, parent: Option<&str>| -> Option<String> {
+        if let Some(p) = parent {
+            return Some(p.to_string());
+        }
+        find_prior_claude_uuid(&lines, row_idx)
+    };
+
+    // 1. Prefer the exact `prefix_user_turns`-th real user prompt (0-based) so repeated prompts
+    //    (e.g. "continue" in turns 2 and 3) rewind to the exact selected turn, not the last copy.
+    let mut chosen: Option<String> = None;
+    if let Some((row_idx, text, parent)) = real_users.get(prefix_user_turns) {
+        let prompt_ok = trimmed_target
+            .map(|needle| text == needle || text.starts_with(needle))
+            .unwrap_or(true);
+        if prompt_ok {
+            chosen = resolve_parent(*row_idx, parent.as_deref());
+        }
+    }
+
+    // 2. If transcript turn index diverged (e.g. imported/restarted turns), match prompt text
+    //    closest to `prefix_user_turns` rather than blindly taking the final occurrence.
+    if chosen.is_none() {
+        if let Some(needle) = trimmed_target {
+            let exact: Vec<usize> = real_users
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, text, _))| text == needle)
+                .map(|(u_idx, _)| u_idx)
+                .collect();
+            let candidates = if !exact.is_empty() {
+                exact
+            } else {
+                real_users
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, text, _))| text.starts_with(needle))
+                    .map(|(u_idx, _)| u_idx)
+                    .collect()
             };
-            if row.get("type").and_then(|v| v.as_str()) != Some("user")
-                || row.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
+            if let Some(&best_u_idx) = candidates
+                .iter()
+                .min_by_key(|&&u_idx| u_idx.abs_diff(prefix_user_turns))
             {
-                continue;
-            }
-            if extract_claude_user_text(&row) == needle {
-                if let Some(p) = row
-                    .get("parentUuid")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(p.to_string());
-                }
-                return find_prior_claude_uuid(&lines, idx);
+                let (row_idx, _, parent) = &real_users[best_u_idx];
+                chosen = resolve_parent(*row_idx, parent.as_deref());
             }
         }
     }
 
-    // Fallback: locate the `(prefix_completed_turns + 1)`-th real user prompt boundary using
-    // the same byte pre-filter so tool_result and assistant output lines are never parsed.
-    if prefix_completed_turns > 0 {
-        let mut seen_users = 0usize;
-        for (idx, line) in lines.iter().enumerate() {
-            if !line.contains("\"user\"")
-                || line.contains("\"isMeta\":true")
-                || line.contains("\"isMeta\": true")
-                || line.contains("\"tool_result\"")
-            {
-                continue;
-            }
-            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if row.get("type").and_then(|v| v.as_str()) != Some("user")
-                || row.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
-            {
-                continue;
-            }
-            let has_tool_result = row
-                .pointer("/message/content")
-                .and_then(|c| c.as_array())
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
-                });
-            if has_tool_result {
-                continue;
-            }
-            seen_users += 1;
-            if seen_users == prefix_completed_turns + 1 {
-                if let Some(p) = row
-                    .get("parentUuid")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(p.to_string());
-                }
-                return find_prior_claude_uuid(&lines, idx);
-            }
+    // 3. Positional fallback using completed turns before the target.
+    if chosen.is_none() && prefix_completed_turns > 0 {
+        if let Some((row_idx, _, parent)) = real_users.get(prefix_completed_turns) {
+            chosen = resolve_parent(*row_idx, parent.as_deref());
         }
     }
 
-    None
+    if let Some(ref cutoff) = chosen {
+        if raw.contains("\"compact_boundary\"") && claude_cutoff_behind_compaction_lines(&lines, cutoff) {
+            return Err(CLAUDE_COMPACTION_REFUSAL_MSG);
+        }
+    }
+
+    Ok(chosen)
 }
 
-async fn rewind_session(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Json(body): Json<RewindBody>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
+pub(crate) async fn execute_session_rewind(
+    store: &Arc<ServerStore>,
+    session_id: &str,
+    body: RewindBody,
+) -> Result<serde_json::Value, ApiError> {
     if body.confirmed == Some(false) {
-        return ApiError::detail_value(
+        return Err(ApiError::detail_value(
             StatusCode::BAD_REQUEST,
             serde_json::json!({
                 "code": "rewind_confirmation_required",
                 "message": "Rewinding permanently removes chat history and requires explicit confirmed=true.",
             }),
-        )
-        .into_response();
+        ));
     }
-    let Ok(Some(sess)) = store.get_session(&session_id) else {
-        return ApiError::not_found().into_response();
+    let Ok(Some(sess)) = store.get_session(session_id) else {
+        return Err(ApiError::not_found());
     };
     if sess.running {
-        return ApiError::rewind_provider_busy(
+        return Err(ApiError::rewind_provider_busy(
             2,
             "Wait for the active turn to finish before rewinding or restoring this chat.",
-        )
-        .into_response();
+        ));
     }
-    if !store.list_queued(&session_id).unwrap_or_default().is_empty() {
-        return ApiError::rewind_provider_busy(
+    if !store.list_queued(session_id).unwrap_or_default().is_empty() {
+        return Err(ApiError::rewind_provider_busy(
             2,
             "Remove queued turns before rewinding or restoring this chat.",
-        )
-        .into_response();
+        ));
     }
     let durable_latest = sess
         .latest_event_seq
-        .max(store.max_event_seq(&session_id).unwrap_or(0));
+        .max(store.max_event_seq(session_id).unwrap_or(0));
     if let Some(expected) = body.expected_latest_seq {
         if expected != durable_latest {
-            return ApiError::stale_latest_seq(expected, durable_latest).into_response();
+            return Err(ApiError::stale_latest_seq(expected, durable_latest));
         }
     }
 
-    let events = match store.load_all_events_asc(&session_id) {
-        Ok(ev) => ev,
-        Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let events = store
+        .load_all_events_asc(session_id)
+        .map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let req_run_id = body
         .to_run_id
@@ -1056,14 +1156,13 @@ async fn rewind_session(
         match found {
             Some(idx) => {
                 if events[idx].event_type == "turn_steered" && sess.backend != Backend::Claude {
-                    return ApiError::detail_value(
+                    return Err(ApiError::detail_value(
                         StatusCode::CONFLICT,
                         serde_json::json!({
                             "code": "rewind_steer_unsupported",
                             "message": "This chat cannot rewind to a message sent while the agent worked; edit the message that started that turn.",
                         }),
-                    )
-                    .into_response();
+                    ));
                 }
                 (idx, events[idx].seq, Some(run_id.clone()))
             }
@@ -1084,31 +1183,26 @@ async fn rewind_session(
                         let t = ev.extra.get("through_seq").and_then(|v| v.as_i64()).unwrap_or(0);
                         let rem = ev.extra.get("removed_events").and_then(|v| v.as_u64()).unwrap_or(0);
                         let pr = ev.extra.get("provider_rewind").cloned().unwrap_or(serde_json::Value::Null);
-                        return (
-                            StatusCode::OK,
-                            Json(serde_json::json!({
-                                "ok": true,
-                                "from_seq": f,
-                                "through_seq": t,
-                                "removed_events": rem,
-                                "deleted": rem,
-                                "provider_rewind": pr,
-                                "history_revision": sess.history_revision,
-                                "session": sess,
-                                "replayed": true,
-                            })),
-                        )
-                            .into_response();
+                        return Ok(serde_json::json!({
+                            "ok": true,
+                            "from_seq": f,
+                            "through_seq": t,
+                            "removed_events": rem,
+                            "deleted": rem,
+                            "provider_rewind": pr,
+                            "history_revision": sess.history_revision,
+                            "session": sess,
+                            "replayed": true,
+                        }));
                     }
                 }
-                return ApiError::detail_value(
+                return Err(ApiError::detail_value(
                     StatusCode::CONFLICT,
                     serde_json::json!({
                         "code": "rewind_target_not_found",
                         "message": "That turn is no longer in this chat's history.",
                     }),
-                )
-                .into_response();
+                ));
             }
         }
     } else if let Some(to_seq) = body.to_seq {
@@ -1129,11 +1223,10 @@ async fn rewind_session(
         let rid = events.get(idx).and_then(|ev| ev.run_id.clone());
         (idx, cut_from, rid)
     } else {
-        return ApiError::detail(
+        return Err(ApiError::detail(
             StatusCode::UNPROCESSABLE_ENTITY,
             "to_run_id, to_seq, or through_seq is required",
-        )
-        .into_response();
+        ));
     };
 
     let prefix = &events[..target_index.min(events.len())];
@@ -1232,24 +1325,22 @@ async fn rewind_session(
                 match copy_outcome {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(msg)) => {
-                        return ApiError::detail_value(
+                        return Err(ApiError::detail_value(
                             StatusCode::CONFLICT,
                             serde_json::json!({
                                 "code": "rewind_provider_unavailable",
                                 "message": msg,
                             }),
-                        )
-                        .into_response();
+                        ));
                     }
                     Err(_) => {
-                        return ApiError::detail_value(
+                        return Err(ApiError::detail_value(
                             StatusCode::CONFLICT,
                             serde_json::json!({
                                 "code": "rewind_provider_unavailable",
                                 "message": "The Antigravity conversation could not be rewound. The chat was left unchanged.",
                             }),
-                        )
-                        .into_response();
+                        ));
                     }
                 }
             }
@@ -1263,7 +1354,8 @@ async fn rewind_session(
                 )
             } else {
                 let csid = claude_sid.unwrap();
-                // O(1) fast path: check cached `claude_last_uuid` persisted on the last kept turn.
+                // O(1) fast path: check cached `claude_last_uuid` persisted on the last kept turn,
+                // verifying it exists in the transcript and is not behind a `compact_boundary`.
                 let cached_uuid = events[..target_index].iter().rev().find_map(|ev| {
                     ev.extra
                         .get("claude_last_uuid")
@@ -1271,41 +1363,50 @@ async fn rewind_session(
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                 });
-                let cutoff = if cached_uuid.is_some() {
-                    cached_uuid
-                } else {
-                    let target_prompt = events
-                        .get(target_index)
-                        .and_then(|ev| ev.prompt.clone());
-                    let csid_clone = csid.clone();
-                    tokio::task::spawn_blocking(move || {
-                        claude_rewind_cutoff_uuid(
-                            &csid_clone,
-                            target_prompt.as_deref(),
-                            prefix_completed_turns,
-                        )
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                };
-                match cutoff {
-                    Some(uuid) => (
+                let target_prompt = events
+                    .get(target_index)
+                    .and_then(|ev| ev.prompt.clone());
+                let csid_clone = csid.clone();
+                let cutoff_res = tokio::task::spawn_blocking(move || {
+                    if let Some(uuid) = cached_uuid {
+                        if claude_verify_cached_cutoff(&csid_clone, &uuid)? {
+                            return Ok(Some(uuid));
+                        }
+                    }
+                    claude_rewind_cutoff_uuid(
+                        &csid_clone,
+                        target_prompt.as_deref(),
+                        prefix_user_turns,
+                        prefix_completed_turns,
+                    )
+                })
+                .await
+                .unwrap_or(Ok(None));
+                match cutoff_res {
+                    Ok(Some(uuid)) => (
                         Some("claude_fork".to_string()),
                         crate::store::ProviderRewindUpdate::ClaudeFork {
                             fork_from: csid,
                             resume_session_at: uuid,
                         },
                     ),
-                    None => {
-                        return ApiError::detail_value(
+                    Err(msg) => {
+                        return Err(ApiError::detail_value(
+                            StatusCode::CONFLICT,
+                            serde_json::json!({
+                                "code": "rewind_provider_unavailable",
+                                "message": msg,
+                            }),
+                        ));
+                    }
+                    Ok(None) => {
+                        return Err(ApiError::detail_value(
                             StatusCode::CONFLICT,
                             serde_json::json!({
                                 "code": "rewind_provider_unavailable",
                                 "message": "The Claude transcript snapshot before that turn is unavailable. The chat was left unchanged.",
                             }),
-                        )
-                        .into_response();
+                        ));
                     }
                 }
             }
@@ -1335,6 +1436,25 @@ async fn rewind_session(
                 (None, crate::store::ProviderRewindUpdate::Keep)
             } else {
                 let tid = codex_tid.unwrap();
+                let mut last_turn_id = prefix.iter().rev().find_map(|ev| {
+                    if !rewind_is_completed_turn(ev) {
+                        return None;
+                    }
+                    ev.extra
+                        .get("provider_turn_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+                let mut before_turn_id = removed.iter().find_map(|ev| {
+                    ev.extra
+                        .get("provider_turn_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
                 let mgr_opt = match crate::codex_app_server::active_codex_manager() {
                     Some(m) => Some(m),
                     None => crate::providers::resolve_provider_binary(Backend::Codex).map(|bin| {
@@ -1349,43 +1469,109 @@ async fn rewind_session(
                     }),
                 };
                 if let Some(mgr) = mgr_opt {
-                    let rb_res = async {
+                    let codex_outcome: anyhow::Result<(Option<String>, crate::store::ProviderRewindUpdate)> = async {
                         mgr.start().await?;
                         let already_loaded = mgr.is_thread_loaded(&tid);
                         if !already_loaded {
                             let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
                         }
-                        match mgr.rollback_thread(&tid, removed_reached as u32).await {
-                            Ok(v) => Ok(v),
-                            Err(_) if already_loaded => {
-                                let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
-                                mgr.rollback_thread(&tid, removed_reached as u32).await
+                        if last_turn_id.is_none() || before_turn_id.is_none() {
+                            let turns_res = match mgr.list_thread_turns(&tid).await {
+                                Ok(t) => Ok(t),
+                                Err(_) if already_loaded => {
+                                    let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
+                                    mgr.list_thread_turns(&tid).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            if let Ok(turns) = turns_res {
+                                if turns.len() > removed_reached {
+                                    let keep_count = turns.len() - removed_reached;
+                                    if last_turn_id.is_none() && keep_count > 0 {
+                                        last_turn_id = Some(turns[keep_count - 1].clone());
+                                    }
+                                    if before_turn_id.is_none() {
+                                        before_turn_id = Some(turns[keep_count].clone());
+                                    }
+                                }
                             }
-                            Err(e) => Err(e),
+                        }
+                        // Prefer native `thread/fork` at `lastTurnId` (`excludeTurns: true`),
+                        // matching Python server parity on codex-cli >= 0.174 where `thread/rollback`
+                        // is absent. Fall back to `thread/revert` (`beforeTurnId`), then legacy `thread/rollback`.
+                        let mut last_err: Option<anyhow::Error> = None;
+                        if let Some(ref cutoff) = last_turn_id {
+                            let fork_params = serde_json::json!({
+                                "lastTurnId": cutoff,
+                                "excludeTurns": true,
+                            });
+                            let fork_res = match mgr.fork_thread(&tid, fork_params.clone()).await {
+                                Ok(v) => Ok(v),
+                                Err(_) if already_loaded => {
+                                    let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
+                                    mgr.fork_thread(&tid, fork_params).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            match fork_res {
+                                Ok(forked_tid) if !forked_tid.is_empty() && forked_tid != tid => {
+                                    let _ = mgr.unsubscribe_thread(&tid).await;
+                                    return Ok((
+                                        Some("codex_fork".to_string()),
+                                        crate::store::ProviderRewindUpdate::Replace(forked_tid),
+                                    ));
+                                }
+                                Ok(_) => {
+                                    last_err = Some(anyhow::anyhow!("thread/fork returned source thread id"));
+                                }
+                                Err(err) => {
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
+                        if let Some(ref before_tid) = before_turn_id {
+                            match mgr.revert_thread(&tid, before_tid).await {
+                                Ok(_) => {
+                                    return Ok((
+                                        Some("codex_revert".to_string()),
+                                        crate::store::ProviderRewindUpdate::Keep,
+                                    ));
+                                }
+                                Err(err) => {
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
+                        match mgr.rollback_thread(&tid, removed_reached as u32).await {
+                            Ok(_) => Ok((
+                                Some("codex_rollback".to_string()),
+                                crate::store::ProviderRewindUpdate::Keep,
+                            )),
+                            Err(err) => Err(last_err.unwrap_or(err)),
                         }
                     }
                     .await;
-                    if let Err(err) = rb_res {
-                        tracing::warn!(session = %session_id, thread = %tid, error = %err, "codex rewind rollback failed");
-                        return ApiError::detail_value(
-                            StatusCode::CONFLICT,
-                            serde_json::json!({
-                                "code": "rewind_provider_unavailable",
-                                "message": "Codex could not roll back the thread to before that turn. The chat was left unchanged.",
-                            }),
-                        )
-                        .into_response();
+                    match codex_outcome {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!(session = %session_id, thread = %tid, error = %err, "codex rewind failed");
+                            return Err(ApiError::detail_value(
+                                StatusCode::CONFLICT,
+                                serde_json::json!({
+                                    "code": "rewind_provider_unavailable",
+                                    "message": "Codex could not rewind the thread to before that turn. The chat was left unchanged.",
+                                }),
+                            ));
+                        }
                     }
-                    (Some("codex_rollback".to_string()), crate::store::ProviderRewindUpdate::Keep)
                 } else {
-                    return ApiError::detail_value(
+                    return Err(ApiError::detail_value(
                         StatusCode::CONFLICT,
                         serde_json::json!({
                             "code": "rewind_provider_unavailable",
                             "message": "Codex is not available to rewind this thread. The chat was left unchanged.",
                         }),
-                    )
-                    .into_response();
+                    ));
                 }
             }
         }
@@ -1417,14 +1603,13 @@ async fn rewind_session(
                     ),
                     Some(rb) => {
                         let Some(config_root) = crate::cursor_runner::cursor_config_root() else {
-                            return ApiError::detail_value(
+                            return Err(ApiError::detail_value(
                                 StatusCode::CONFLICT,
                                 serde_json::json!({
                                     "code": "rewind_provider_unavailable",
                                     "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
                                 }),
-                            )
-                            .into_response();
+                            ));
                         };
                         let copy_id = uuid::Uuid::new_v4().hyphenated().to_string();
                         let cwd = sess
@@ -1451,26 +1636,24 @@ async fn rewind_session(
                                 crate::store::ProviderRewindUpdate::Replace(copy_id),
                             ),
                             _ => {
-                                return ApiError::detail_value(
+                                return Err(ApiError::detail_value(
                                     StatusCode::CONFLICT,
                                     serde_json::json!({
                                         "code": "rewind_provider_unavailable",
                                         "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
                                     }),
-                                )
-                                .into_response();
+                                ));
                             }
                         }
                     }
                     None => {
-                        return ApiError::detail_value(
+                        return Err(ApiError::detail_value(
                             StatusCode::CONFLICT,
                             serde_json::json!({
                                 "code": "rewind_provider_unavailable",
                                 "message": "The Cursor conversation from before that turn is no longer available. The chat was left unchanged.",
                             }),
-                        )
-                        .into_response();
+                        ));
                     }
                 }
             }
@@ -1482,14 +1665,13 @@ async fn rewind_session(
                     crate::store::ProviderRewindUpdate::Clear,
                 )
             } else {
-                return ApiError::detail_value(
+                return Err(ApiError::detail_value(
                     StatusCode::CONFLICT,
                     serde_json::json!({
                         "code": "rewind_unsupported_backend",
                         "message": "This backend cannot rewind its provider conversation; the chat was left unchanged.",
                     }),
-                )
-                .into_response();
+                ));
             }
         }
     };
@@ -1497,17 +1679,16 @@ async fn rewind_session(
     // Optional combined atomic workspace checkpoint restore (1 RTT instead of 3 serial RTTs).
     let restored_git_status = if body.restore_checkpoint == Some(true) {
         let Some(ref cp_run_id) = resolved_run_id else {
-            return ApiError::detail_value(
+            return Err(ApiError::detail_value(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({
                     "code": "git_checkpoint_not_found",
                     "message": "to_run_id is required when restore_checkpoint=true.",
                 }),
-            )
-            .into_response();
+            ));
         };
         let st_clone = store.clone();
-        let sid_clone = session_id.clone();
+        let sid_clone = session_id.to_string();
         let rid_clone = cp_run_id.clone();
         let exp_rev = body.expected_git_revision.clone();
         match tokio::task::spawn_blocking(move || {
@@ -1520,16 +1701,16 @@ async fn rewind_session(
         })
         .await
         {
-            Ok(Ok(git_status)) => Some(git_status),
-            Ok(Err(git_err)) => return git_err.into_response(),
-            Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Ok(Ok((git_status, _commit))) => Some(git_status),
+            Ok(Err(git_err)) => return Err(ApiError::detail_value(git_err.status, git_err.detail)),
+            Err(e) => return Err(ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
         }
     } else {
         None
     };
 
     match store.rewind_session_detailed(
-        &session_id,
+        session_id,
         from_seq,
         resolved_run_id.as_deref(),
         provider_rewind.as_deref(),
@@ -1550,9 +1731,24 @@ async fn rewind_session(
             if let Some(git_st) = restored_git_status {
                 resp_json["git_status"] = git_st;
             }
-            (StatusCode::OK, Json(resp_json)).into_response()
+            Ok(resp_json)
         }
-        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => Err(ApiError::detail(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
+async fn rewind_session(
+    State(store): State<Arc<ServerStore>>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(body): Json<RewindBody>,
+) -> Response {
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
+    }
+    match execute_session_rewind(&store, &session_id, body).await {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -2569,6 +2765,222 @@ mod tests {
         assert!(reset_body["session"]["provider_session_id"].is_null());
 
         if let Some(prev) = prev_home { std::env::set_var("HOME", prev); } else { std::env::remove_var("HOME"); }
+
+        // 2. `/api/health` advertises `steer_backends == ["claude"]`.
+        let health: serde_json::Value = client
+            .get(format!("{base}/api/health"))
+            .header("Authorization", &auth_hdr)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(
+            health["capabilities"]["session_rewind_v1"]["steer_backends"],
+            serde_json::json!(["claude"])
+        );
+
+        // 3. Codex rewind on codex-cli >= 0.174 (NO `thread/rollback`): prefers `thread/fork`
+        //    with `lastTurnId` + `excludeTurns: true`, and falls back to `thread/revert` (`beforeTurnId`).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mock_log = dir.path().join("codex_rpc.jsonl");
+            let fail_fork_flag = dir.path().join("fail_fork.flag");
+            let mock_codex = dir.path().join("mock_codex_rewind.py");
+            std::fs::write(&mock_codex, format!(r#"#!/usr/bin/env python3
+import json, os, sys
+log_path = {log:?}
+flag_path = {flag:?}
+def record(entry):
+    with open(log_path, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    rid, m, p = msg.get("id"), msg.get("method"), msg.get("params") or {{}}
+    if not m:
+        continue
+    record({{"method": m, "params": p}})
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"serverInfo":{{"version":"0.174.0"}}}}}}), flush=True)
+    elif m == "initialized":
+        continue
+    elif m == "thread/resume":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":p.get("threadId","")}}}}}}), flush=True)
+    elif m == "thread/turns/list":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"data":[{{"id":"turn_1"}},{{"id":"turn_2"}}],"nextCursor":None}}}}), flush=True)
+    elif m == "thread/fork":
+        if os.path.exists(flag_path):
+            print(json.dumps({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32603,"message":"fork disabled"}}}}), flush=True)
+        else:
+            print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":"thr_forked_1"}}}}}}), flush=True)
+    elif m == "thread/revert":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{"thread":{{"id":p.get("threadId","")}}}}}}), flush=True)
+    elif m == "thread/rollback":
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"error":{{"code":-32601,"message":"Method not found: thread/rollback"}}}}), flush=True)
+    elif rid is not None:
+        print(json.dumps({{"jsonrpc":"2.0","id":rid,"result":{{}}}}), flush=True)
+"#, log = mock_log.to_string_lossy(), flag = fail_fork_flag.to_string_lossy())).unwrap();
+            std::fs::set_permissions(&mock_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let sup = crate::codex_app_server::CodexAppServerSupervisor::new(
+                mock_codex.to_string_lossy().to_string(),
+                vec!["app-server".into()],
+                dir.path().to_path_buf(),
+                4,
+            );
+            crate::codex_app_server::set_active_codex_manager(sup.clone());
+
+            // 3a. Fork path (`thread/fork` with `lastTurnId` + `excludeTurns: true`)
+            let cs1 = store
+                .create_session(None, "Rewind Codex Fork".into(), Backend::Codex, None, Some(dir.path().to_string_lossy().into()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&cs1.id, Backend::Codex, "thr_orig_1").unwrap();
+            let _ = store.append_event(&cs1.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("crun-1".into()), prompt: Some("one".into()), ..Default::default() }, 4096).unwrap();
+            let mut cf1 = agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("crun-1".into()), exit_code: Some(0), ..Default::default() };
+            cf1.extra.insert("provider_turn_id".into(), serde_json::json!("turn_1"));
+            let _ = store.append_event(&cs1.id, cf1, 4096).unwrap();
+            let ce3 = store.append_event(&cs1.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("crun-2".into()), prompt: Some("two".into()), ..Default::default() }, 4096).unwrap();
+            let mut cf2 = agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("crun-2".into()), exit_code: Some(0), ..Default::default() };
+            cf2.extra.insert("provider_turn_id".into(), serde_json::json!("turn_2"));
+            let ce4 = store.append_event(&cs1.id, cf2, 4096).unwrap();
+
+            let r_fork = client
+                .post(format!("{base}/api/sessions/{}/rewind", cs1.id))
+                .header("Authorization", &auth_hdr)
+                .json(&serde_json::json!({ "to_run_id": "crun-2", "to_seq": ce3.seq, "expected_latest_seq": ce4.seq, "confirmed": true }))
+                .send().await.unwrap();
+            assert_eq!(r_fork.status(), StatusCode::OK);
+            let fork_body: serde_json::Value = r_fork.json().await.unwrap();
+            assert_eq!(fork_body["provider_rewind"], "codex_fork");
+            assert_eq!(fork_body["session"]["provider_session_id"], "thr_forked_1");
+
+            // 3b. Fallback path (`thread/revert` with `beforeTurnId` when `thread/fork` fails, resolving turn IDs via `thread/turns/list`)
+            std::fs::write(&fail_fork_flag, b"1").unwrap();
+            let cs2 = store
+                .create_session(None, "Rewind Codex Revert".into(), Backend::Codex, None, Some(dir.path().to_string_lossy().into()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&cs2.id, Backend::Codex, "thr_orig_2").unwrap();
+            let _ = store.append_event(&cs2.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("crun-a".into()), prompt: Some("a".into()), ..Default::default() }, 4096).unwrap();
+            let _ = store.append_event(&cs2.id, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("crun-a".into()), exit_code: Some(0), ..Default::default() }, 4096).unwrap();
+            let cr3 = store.append_event(&cs2.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("crun-b".into()), prompt: Some("b".into()), ..Default::default() }, 4096).unwrap();
+            let cr4 = store.append_event(&cs2.id, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("crun-b".into()), exit_code: Some(0), ..Default::default() }, 4096).unwrap();
+
+            let r_rev = client
+                .post(format!("{base}/api/sessions/{}/rewind", cs2.id))
+                .header("Authorization", &auth_hdr)
+                .json(&serde_json::json!({ "to_run_id": "crun-b", "to_seq": cr3.seq, "expected_latest_seq": cr4.seq, "confirmed": true }))
+                .send().await.unwrap();
+            assert_eq!(r_rev.status(), StatusCode::OK);
+            let rev_body: serde_json::Value = r_rev.json().await.unwrap();
+            assert_eq!(rev_body["provider_rewind"], "codex_revert");
+
+            let rpc_lines: Vec<serde_json::Value> = std::fs::read_to_string(&mock_log)
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            assert!(
+                rpc_lines.iter().any(|e| e["method"] == "thread/fork"
+                    && e["params"]["lastTurnId"] == "turn_1"
+                    && e["params"]["excludeTurns"] == true),
+                "expected thread/fork with lastTurnId=turn_1 & excludeTurns=true: {rpc_lines:?}"
+            );
+            assert!(
+                rpc_lines.iter().any(|e| e["method"] == "thread/revert"
+                    && e["params"]["beforeTurnId"] == "turn_2"),
+                "expected thread/revert with beforeTurnId=turn_2: {rpc_lines:?}"
+            );
+            assert!(
+                !rpc_lines.iter().any(|e| e["method"] == "thread/rollback"),
+                "should not call removed thread/rollback when fork/revert succeed"
+            );
+            sup.close().await;
+        }
+
+        // 4. Claude rewind: duplicate prompts resolve exact turn index (not last copy), bogus cached
+        //    result UUID falls back cleanly, and compaction boundary after cutoff returns 409.
+        {
+            let claude_home = dir.path().join("claude_home");
+            let proj_dir = claude_home.join(".claude/projects/test-proj");
+            std::fs::create_dir_all(&proj_dir).unwrap();
+            let csid = "22222222-3333-4444-8555-666666666666";
+            let transcript = proj_dir.join(format!("{csid}.jsonl"));
+            std::fs::write(
+                &transcript,
+                [
+                    r#"{"type":"user","uuid":"u-1","parentUuid":null,"message":{"role":"user","content":"start"}}"#,
+                    r#"{"type":"assistant","uuid":"asst-1","parentUuid":"u-1","message":{"role":"assistant","content":[{"type":"text","text":"r1"}]}}"#,
+                    r#"{"type":"user","uuid":"u-2","parentUuid":"asst-1","message":{"role":"user","content":"continue"}}"#,
+                    r#"{"type":"assistant","uuid":"asst-2","parentUuid":"u-2","message":{"role":"assistant","content":[{"type":"text","text":"r2"}]}}"#,
+                    r#"{"type":"user","uuid":"u-3","parentUuid":"asst-2","message":{"role":"user","content":"continue"}}"#,
+                    r#"{"type":"assistant","uuid":"asst-3","parentUuid":"u-3","message":{"role":"assistant","content":[{"type":"text","text":"r3"}]}}"#,
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let prev_home2 = std::env::var_os("HOME");
+            std::env::set_var("HOME", &claude_home);
+
+            let cl_sess = store
+                .create_session(None, "Rewind Claude Dup".into(), Backend::Claude, None, Some(dir.path().to_string_lossy().into()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&cl_sess.id, Backend::Claude, csid).unwrap();
+            let _ = store.append_event(&cl_sess.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("cl-1".into()), prompt: Some("start".into()), ..Default::default() }, 4096).unwrap();
+            let mut cl_f1 = agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("cl-1".into()), exit_code: Some(0), ..Default::default() };
+            // Seed a bogus non-transcript cached UUID to prove verification falls back cleanly.
+            cl_f1.extra.insert("claude_last_uuid".into(), serde_json::json!("bogus-result-uuid-not-in-jsonl"));
+            let _ = store.append_event(&cl_sess.id, cl_f1, 4096).unwrap();
+            let cl_s2 = store.append_event(&cl_sess.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("cl-2".into()), prompt: Some("continue".into()), ..Default::default() }, 4096).unwrap();
+            let _ = store.append_event(&cl_sess.id, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("cl-2".into()), exit_code: Some(0), ..Default::default() }, 4096).unwrap();
+            let _ = store.append_event(&cl_sess.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("cl-3".into()), prompt: Some("continue".into()), ..Default::default() }, 4096).unwrap();
+            let cl_f3 = store.append_event(&cl_sess.id, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("cl-3".into()), exit_code: Some(0), ..Default::default() }, 4096).unwrap();
+
+            // Rewind to turn 2 ("continue"): MUST pick parentUuid "asst-1", NOT turn 3's "asst-2"!
+            let r_cl = client
+                .post(format!("{base}/api/sessions/{}/rewind", cl_sess.id))
+                .header("Authorization", &auth_hdr)
+                .json(&serde_json::json!({ "to_run_id": "cl-2", "to_seq": cl_s2.seq, "expected_latest_seq": cl_f3.seq, "confirmed": true }))
+                .send().await.unwrap();
+            assert_eq!(r_cl.status(), StatusCode::OK);
+            let cl_body: serde_json::Value = r_cl.json().await.unwrap();
+            assert_eq!(cl_body["provider_rewind"], "claude_fork");
+            assert_eq!(cl_body["session"]["fork_resume_session_at"], "asst-1");
+
+            // Compaction boundary after cutoff MUST refuse with 409 and leave chat unchanged.
+            let csid_comp = "33333333-4444-4555-8666-777777777777";
+            std::fs::write(
+                proj_dir.join(format!("{csid_comp}.jsonl")),
+                [
+                    r#"{"type":"user","uuid":"cu-1","parentUuid":null,"message":{"role":"user","content":"start"}}"#,
+                    r#"{"type":"assistant","uuid":"casst-1","parentUuid":"cu-1","message":{"role":"assistant","content":[{"type":"text","text":"r1"}]}}"#,
+                    r#"{"type":"system","subtype":"compact_boundary","uuid":"cb-1","parentUuid":null}"#,
+                    r#"{"type":"user","uuid":"cu-2","parentUuid":"cb-1","message":{"role":"user","content":"after compact"}}"#,
+                    r#"{"type":"assistant","uuid":"casst-2","parentUuid":"cu-2","message":{"role":"assistant","content":[{"type":"text","text":"r2"}]}}"#,
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let comp_sess = store
+                .create_session(None, "Rewind Claude Compact".into(), Backend::Claude, None, Some(dir.path().to_string_lossy().into()), None, None)
+                .unwrap();
+            store.record_provider_session_id(&comp_sess.id, Backend::Claude, csid_comp).unwrap();
+            let _ = store.append_event(&comp_sess.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("cp-1".into()), prompt: Some("start".into()), ..Default::default() }, 4096).unwrap();
+            let mut cp_f1 = agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("cp-1".into()), exit_code: Some(0), ..Default::default() };
+            cp_f1.extra.insert("claude_last_uuid".into(), serde_json::json!("casst-1"));
+            let _ = store.append_event(&comp_sess.id, cp_f1, 4096).unwrap();
+            let cp_s2 = store.append_event(&comp_sess.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("cp-2".into()), prompt: Some("after compact".into()), ..Default::default() }, 4096).unwrap();
+            let cp_f2 = store.append_event(&comp_sess.id, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("cp-2".into()), exit_code: Some(0), ..Default::default() }, 4096).unwrap();
+
+            let r_comp = client
+                .post(format!("{base}/api/sessions/{}/rewind", comp_sess.id))
+                .header("Authorization", &auth_hdr)
+                .json(&serde_json::json!({ "to_run_id": "cp-2", "to_seq": cp_s2.seq, "expected_latest_seq": cp_f2.seq, "confirmed": true }))
+                .send().await.unwrap();
+            assert_eq!(r_comp.status(), StatusCode::CONFLICT);
+            let comp_err: serde_json::Value = r_comp.json().await.unwrap();
+            assert_eq!(comp_err["detail"]["code"], "rewind_provider_unavailable");
+            assert_eq!(store.load_all_events_asc(&comp_sess.id).unwrap().len(), 4);
+
+            if let Some(prev) = prev_home2 { std::env::set_var("HOME", prev); } else { std::env::remove_var("HOME"); }
+        }
         srv.abort();
     }
 }

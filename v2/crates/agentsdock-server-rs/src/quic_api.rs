@@ -332,7 +332,7 @@ async fn handle_quic_stream(
                     body_json: Vec::new(),
                 }
             } else {
-                execute_control_cmd(&store, db_path.as_deref(), cmd)
+                execute_control_cmd(&store, db_path.as_deref(), cmd).await
             };
             send_control_reply(&mut writer, reply).await?;
         }
@@ -563,7 +563,7 @@ async fn send_terminal_diff(
     Ok(())
 }
 
-fn execute_control_cmd(
+async fn execute_control_cmd(
     store: &Arc<ServerStore>,
     db_path: Option<&Path>,
     cmd: ControlCommand,
@@ -571,7 +571,8 @@ fn execute_control_cmd(
     let parsed: serde_json::Value =
         serde_json::from_slice(&cmd.body_json).unwrap_or(serde_json::Value::Null);
 
-    let res: std::result::Result<Vec<u8>, (u32, String)> = (|| match cmd.action.as_str() {
+    let res: std::result::Result<Vec<u8>, (u32, String)> = async {
+        match cmd.action.as_str() {
         "create_session" => {
             let requested_id = parsed
                 .get("id")
@@ -662,28 +663,27 @@ fn execute_control_cmd(
             serde_json::to_vec(&updated).map_err(|e| (500, e.to_string()))
         }
         "rewind_session" => {
-            let Some(sess) = store
-                .get_session(&cmd.session_id)
-                .map_err(|e| (500, e.to_string()))?
-            else {
-                return Err((404, format!("session not found: {}", cmd.session_id)));
-            };
-            if let Some(expected) = parsed.get("expected_latest_seq").and_then(|v| v.as_i64()) {
-                if expected != sess.latest_event_seq {
-                    return Err((409, "stale_latest_seq".into()));
+            let mut body: crate::http_compat::RewindBody =
+                serde_json::from_value(parsed).unwrap_or_default();
+            if body.to_run_id.is_none() && body.to_seq.is_none() && body.through_seq.is_none() {
+                body.through_seq = Some(0);
+            }
+            match crate::http_compat::execute_session_rewind(store, &cmd.session_id, body).await {
+                Ok(payload) => serde_json::to_vec(&payload).map_err(|e| (500, e.to_string())),
+                Err(api_err) => {
+                    let msg = api_err
+                        .body
+                        .get("detail")
+                        .and_then(|d| {
+                            d.as_str()
+                                .map(ToString::to_string)
+                                .or_else(|| d.get("code").and_then(|c| c.as_str()).map(ToString::to_string))
+                                .or_else(|| d.get("message").and_then(|m| m.as_str()).map(ToString::to_string))
+                        })
+                        .unwrap_or_else(|| api_err.body.to_string());
+                    Err((api_err.status.as_u16() as u32, msg))
                 }
             }
-            let through = parsed
-                .get("through_seq")
-                .or_else(|| parsed.get("to_seq"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let deleted = store
-                .rewind_session(&cmd.session_id, through)
-                .map_err(|e| (400, e.to_string()))?;
-            let _ = store.patch_session(&cmd.session_id, &serde_json::json!({}));
-            serde_json::to_vec(&serde_json::json!({ "deleted": deleted }))
-                .map_err(|e| (500, e.to_string()))
         }
         "fork_session" => {
             if store
@@ -828,7 +828,9 @@ fn execute_control_cmd(
             .map_err(|e| (500, e.to_string()))
         }
         other => Err((400, format!("unknown control action: {other}"))),
-    })();
+        }
+    }
+    .await;
 
     match res {
         Ok(body_json) => ControlReply {
@@ -1106,6 +1108,60 @@ mod tests {
         assert_eq!(snap.session_id, "fixed_id_1");
         let _ = tw.finish().await;
         let _ = db_path;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_rewind_session_deletes_range_and_emits_history_rewound_tombstone() {
+        let (store, _db, addr, fp, srv) = spawn_quic_fixture("tok_rw").await;
+        let sess = store
+            .create_session(None, "QUIC Rewind".into(), Backend::OpenCode, None, None, None, None)
+            .unwrap();
+        let e1 = store
+            .append_event(&sess.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("r1".into()), prompt: Some("keep".into()), ..Default::default() }, 4096)
+            .unwrap();
+        let e2 = store
+            .append_event(&sess.id, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("r1".into()), result_text: Some("ok".into()), ..Default::default() }, 4096)
+            .unwrap();
+        let e3 = store
+            .append_event(&sess.id, agentsdock_proto::Event { event_type: "turn_started".into(), run_id: Some("r2".into()), prompt: Some("revert".into()), ..Default::default() }, 4096)
+            .unwrap();
+        let e4 = store
+            .append_event(&sess.id, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("r2".into()), result_text: Some("bad".into()), ..Default::default() }, 4096)
+            .unwrap();
+
+        let client = QuicClient::new_pinned(&fp).unwrap();
+        let conn = client.connect(addr, "agentsdock.local").await.unwrap();
+        let rw_cmd = WireEnvelope {
+            body: Some(wire_envelope::Body::ControlCmd(ControlCommand {
+                client_request_id: "req_rw_1".into(),
+                action: "rewind_session".into(),
+                session_id: sess.id.clone(),
+                body_json: serde_json::to_vec(&serde_json::json!({
+                    "through_seq": e2.seq,
+                    "confirmed": true,
+                }))
+                .unwrap(),
+                auth_token: "tok_rw".into(),
+            })),
+        };
+        let WireEnvelope { body: Some(wire_envelope::Body::ControlReply(rep)) } = send_envelope(&conn, &rw_cmd).await.unwrap() else {
+            panic!("expected ControlReply");
+        };
+        assert!(rep.ok && rep.status_code == 200, "quic rewind failed: {}", rep.error);
+        let payload: serde_json::Value = serde_json::from_slice(&rep.body_json).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["from_seq"], e3.seq);
+        assert_eq!(payload["through_seq"], e4.seq);
+        assert_eq!(payload["removed_events"], 2);
+
+        let kept = store.load_all_events_asc(&sess.id).unwrap();
+        let types: Vec<&str> = kept.iter().map(|e| e.event_type.as_str()).collect();
+        assert_eq!(types, vec!["turn_started", "turn_finished", "history_rewound"]);
+        assert_eq!(kept[0].seq, e1.seq);
+        assert_eq!(kept[2].extra["from_seq"], e3.seq);
+        assert_eq!(kept[2].extra["through_seq"], e4.seq);
+
         srv.abort();
     }
 }

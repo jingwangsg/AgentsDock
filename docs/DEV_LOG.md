@@ -1,5 +1,20 @@
 # Public development log
 
+## 2026-12-07 — Complete Rust/v2 session revert parity across Codex, Claude, QUIC, desktop host, and local cache sync
+
+- **Native Codex & Claude rewind correctness (`agentsdock-server-rs`):**
+  - Updated `v2/crates/agentsdock-server-rs/src/codex_app_server.rs`, `providers.rs`, and `http_compat.rs` to persist `provider_turn_id`/`provider_thread_id` on Codex terminal events and rewind Codex threads via `thread/fork` (`lastTurnId` + `excludeTurns: true`, resolving turn IDs via `thread/turns/list` ascending pagination or `thread/read`) with fallback to `thread/revert` (`beforeTurnId`) and legacy `thread/rollback` (`codex-cli >= 0.174` removed `thread/rollback`).
+  - Updated `claude_runner.rs` and `http_compat.rs` so `claude_last_uuid` only captures main-chain `assistant` transcript UUIDs (never sidechain or synthetic stream-json `result`/`system` UUIDs), validates cached UUIDs against the transcript and `compact_boundary` markers, and resolves repeated identical prompts by `prefix_user_turns` index rather than matching the last occurrence.
+  - Captured Cursor's pre-turn `cursor_root_blob_id` before spawning `cursor-agent`, fixed `/api/health` `session_rewind_v1.steer_backends` to `["claude"]`, moved `code_diffs_dir` default from system temp to `store.state_dir()`, emitted `workspace_checkpoint_restored` on standalone checkpoint restore, cleaned up removed runs' patch/checkpoint artifacts on rewind, and cleared provider cwd/instruction-hash keys on reset.
+- **QUIC, `agentsdock-core` cache sync, native SwiftUI, and desktop host (`agentsdock-core`, `agentsdock-desktop-host`, `v2/macos`):**
+  - Wired QUIC `rewind_session` in `quic_api.rs` through shared `http_compat::execute_session_rewind` so QUIC rewinds execute provider rewind, emit `history_rewound` tombstones, and return `from_seq`/`through_seq`/`removed_events`/`session`.
+  - Updated `LocalStore::upsert_events` (`storage.rs`) to delete `[from_seq..=through_seq]` from `events_fts` (via indexed `events.rowid`) and `events` when ingesting `history_rewound` tombstones and block stale older pages from resurrecting rewound rows; filtered rewound ranges in `project_semantic_timeline` (`timeline.rs`) and invalidated markdown caches in `engine.rs`.
+  - Fixed off-by-one rewind cuts in `engine.rs` (removed conflicting `to_seq` alongside `through_seq`) and `NativeTimelineView.swift` (`through_seq: max(0, seq - 1)`).
+  - Updated `agentsdock-desktop-host` (`ipc.rs`, `state.rs`) so `sessions:restore-checkpoint` sends `confirmed: true`, `timeline:open`/`timeline:cached` normalize `SessionSnapshot` camelCase fields (`queuedTurns`, `filesTotal`, `hasMoreEvents`, `historyVerified`, `queuedAsOfSeq`, `cachedAt`), `timeline:open` subscribes the session WebSocket with `Sec-WebSocket-Protocol: agentsdock-events-v1`, and `turns:send` normalizes camelCase `SendTurnInput` keys (`fileIds`, `clientRequestId`, etc.).
+- **Verification:**
+  - Focused and suite Rust tests passed on `fix/rust-revert` (rebased onto `c0446d10`): `agentsdock-core` `54/54` (including tombstone deletion + FTS pruning + semantic timeline omission), `agentsdock-server-rs` `155/155` (including mock `codex-cli 0.174` `thread/fork`/`thread/revert` without `thread/rollback`, Claude duplicate-prompt/compaction/assistant-UUID tests, QUIC `rewind_session`, Gemini SQLite fork/reset, and incremental atomic checkpoint rewind), `agentsdock-desktop-host` `5/5` (including live HTTP/WS/IPC `timeline:open` + `sessions:rewind` + `turns:send` + `sessions:restore-checkpoint`), and `cargo build` for `agentsdock-core`, `agentsdock-desktop-host`, and `agentsdock-server-rs`.
+  - Untested / handed off: native macOS/Android app packaging, live desktop app UI walkthrough, and live server restart/deployment were deferred per user instruction to the packaging/merge workflow.
+
 ## 2026-12-07 — Delay model readiness warnings until >10s sustained failure and fix Rust/v2 session rewind
 
 - **10s sustained-failure model warning gate (all models):**
