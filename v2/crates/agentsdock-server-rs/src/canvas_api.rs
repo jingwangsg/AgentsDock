@@ -1,0 +1,680 @@
+//! Agent Canvas API (`E-01`): per-session `.canvas.tsx` storage, Node/esbuild compilation
+//! with content-hash caching, optimistic source editing, 4 MiB UI state, comment threads
+//! with side-chat trigger hook, turn-rewind snapshotting, and bundled runtime asset serving.
+
+use crate::store::ServerStore;
+use crate::surfaces_folders::{check_auth, default_state_dir, json_error, load_all_events_asc, sanitize_segment};
+use axum::{
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
+    Json, Router,
+};
+use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use uuid::Uuid;
+
+pub const CANVAS_SUFFIX: &str = ".canvas.tsx";
+pub const STATE_SUFFIX: &str = ".canvas.data.json";
+pub const COMMENTS_SUFFIX: &str = ".canvas.comments.json";
+pub const BUILD_CACHE_PREFIX: &str = ".";
+pub const BUILD_CACHE_SUFFIX: &str = ".canvas.build.json";
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_COMMENTS_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_COMMENT_CHARS: usize = 8_000;
+pub const MAX_REPLY_CHARS: usize = 20_000;
+const MAX_CHECKPOINTS_PER_SESSION: usize = 64;
+
+const RUNTIME_FILES: &[&str] = &[
+    "AUTHORING.md", "compile.cjs", "katex.js", "markdown.js",
+    "modules.json", "sdk.d.ts", "shell.html", "usage-bar.js", "vendor.js",
+];
+const VENDOR_SCRIPTS: &[&str] = &["vendor.js", "usage-bar.js", "katex.js", "markdown.js"];
+const AGENT_FILES: &[&str] = &["AUTHORING.md", "sdk.d.ts"];
+const FALLBACK_AUTHORING_MD: &str = "# Agent Canvas Authoring\n\nExport a default React component in `<name>.canvas.tsx` importing only from `@zed/canvas`.\n";
+const FALLBACK_SDK_DTS: &str = "declare module '@zed/canvas' { export const Markdown: any; export const Card: any; }\n";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CanvasSummary { pub name: String, pub path: String, pub revision: u64, pub size: u64, pub updated_at: String }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CanvasCapability { pub available: bool, pub version: u32, pub runtime_version: Option<String>, pub comments: bool, pub source_edit: bool, pub message: String }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasRecord {
+    pub name: String, pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub javascript: String, pub diagnostics: Option<String>, pub runtime_version: Option<String>,
+    pub revision: u64, pub size: u64, pub updated_at: String, pub state: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CanvasRestoreReport { pub restored: Vec<String>, pub removed: Vec<String> }
+
+pub type SideChatCommentHook = Arc<dyn Fn(&str, &str, &str, &str) -> Result<Value, (StatusCode, String)> + Send + Sync>;
+
+pub struct CanvasService {
+    pub store: Arc<ServerStore>, pub state_dir: PathBuf, pub runtime_dir: Option<PathBuf>,
+    comment_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
+    broadcast_tx: broadcast::Sender<Value>, side_chat_hook: Mutex<Option<SideChatCommentHook>>,
+}
+
+impl CanvasService {
+    pub fn new(store: Arc<ServerStore>, state_dir: PathBuf, runtime_dir: Option<PathBuf>) -> Self {
+        let (broadcast_tx, _) = broadcast::channel(256);
+        Self { store, state_dir, runtime_dir, comment_locks: Mutex::new(HashMap::new()), broadcast_tx, side_chat_hook: Mutex::new(None) }
+    }
+    pub fn from_store(store: Arc<ServerStore>) -> Self { let d = default_state_dir(&store); Self::new(store, d, discover_runtime_dir()) }
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> { self.broadcast_tx.subscribe() }
+    pub fn set_side_chat_hook(&self, hook: Option<SideChatCommentHook>) { *self.side_chat_hook.lock() = hook; }
+    fn emit_comments_updated(&self, session_id: &str) { let _ = self.broadcast_tx.send(json!({ "type": "canvas_comments_updated", "session_id": session_id })); }
+    fn comment_lock(&self, path: &Path) -> Arc<AsyncMutex<()>> { self.comment_locks.lock().entry(path.to_path_buf()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone() }
+    fn auth_session_dir(&self, headers: &HeaderMap, session_id: &str) -> Result<PathBuf, Response> {
+        check_auth(&self.store, headers)?;
+        match self.store.get_session(session_id) {
+            Ok(Some(_)) => canvas_dir_for_session(&self.state_dir, session_id).map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string())),
+            Ok(None) => Err(json_error(StatusCode::NOT_FOUND, "session not found")),
+            Err(e) => Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        }
+    }
+    fn auth_canvas(&self, headers: &HeaderMap, session_id: &str, name: &str) -> Result<PathBuf, Response> {
+        let dir = self.auth_session_dir(headers, session_id)?;
+        let path = canvas_file_path(&dir, name).map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if !path.is_file() { return Err(json_error(StatusCode::NOT_FOUND, "canvas not found")); }
+        Ok(path)
+    }
+}
+
+pub fn discover_runtime_dir() -> Option<PathBuf> {
+    let mut c = Vec::new();
+    if let Ok(e) = std::env::var("AGENTSDOCK_CANVAS_RUNTIME_DIR") { c.push(PathBuf::from(e.trim())); }
+    if let Ok(d) = std::env::current_dir() { c.push(d.join("server/canvas_runtime")); c.push(d.join("canvas_runtime")); }
+    if let Some(p) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        c.push(p.join("canvas_runtime")); c.push(p.join("../server/canvas_runtime"));
+    }
+    if let Some(m) = option_env!("CARGO_MANIFEST_DIR") {
+        let mp = Path::new(m);
+        c.push(mp.join("../../../server/canvas_runtime")); c.push(mp.join("../../../../AgentsDock/server/canvas_runtime"));
+    }
+    c.into_iter().find(|p| p.is_dir())
+}
+
+fn valid_session_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_canvas_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= 120 && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')) && !s.contains("..")
+}
+
+fn valid_tag(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= 40 && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+pub fn canvas_dir_for_session(state_dir: &Path, session_id: &str) -> anyhow::Result<PathBuf> {
+    if !valid_session_id(session_id) { anyhow::bail!("invalid session id"); }
+    Ok(state_dir.join("canvases").join(session_id))
+}
+
+fn canvas_file_path(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    if !valid_canvas_name(name) { anyhow::bail!("invalid canvas name"); }
+    Ok(dir.join(format!("{name}{CANVAS_SUFFIX}")))
+}
+
+fn strip_canvas_name(path: &Path) -> String {
+    let f = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    f.strip_suffix(CANVAS_SUFFIX).unwrap_or(f).to_string()
+}
+
+fn sidecar_path(canvas_path: &Path, prefix: &str, suffix: &str) -> PathBuf {
+    canvas_path.with_file_name(format!("{prefix}{}{suffix}", strip_canvas_name(canvas_path)))
+}
+
+fn atomic_replace(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+    let tmp = target.with_file_name(format!(".{}.tmp-{}", target.file_name().and_then(|s| s.to_str()).unwrap_or("file"), Uuid::new_v4().simple()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, target)
+}
+
+pub fn provision_session_canvas_dir(state_dir: &Path, session_id: &str) -> anyhow::Result<PathBuf> {
+    provision_session_canvas_dir_with_runtime(state_dir, session_id, discover_runtime_dir().as_deref())
+}
+
+pub fn provision_session_canvas_dir_with_runtime(state_dir: &Path, session_id: &str, runtime_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+    let dir = canvas_dir_for_session(state_dir, session_id)?;
+    fs::create_dir_all(&dir)?;
+    for &fname in AGENT_FILES {
+        let data = runtime_dir.and_then(|rd| fs::read(rd.join(fname)).ok()).unwrap_or_else(|| {
+            if fname == "AUTHORING.md" { FALLBACK_AUTHORING_MD.as_bytes().to_vec() } else { FALLBACK_SDK_DTS.as_bytes().to_vec() }
+        });
+        let target = dir.join(fname);
+        if fs::read(&target).ok().as_deref() != Some(data.as_slice()) { atomic_replace(&target, &data)?; }
+    }
+    Ok(dir)
+}
+
+fn checkpoints_root(state_dir: &Path, session_id: &str) -> PathBuf { state_dir.join("sessions").join(sanitize_segment(session_id)).join("code_diffs/canvases") }
+
+pub fn snapshot_session_canvases(state_dir: &Path, session_id: &str, run_id: &str) -> anyhow::Result<()> {
+    let Ok(src_dir) = canvas_dir_for_session(state_dir, session_id) else { return Ok(()); };
+    let sources: Vec<PathBuf> = fs::read_dir(&src_dir).ok().into_iter().flatten().filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.ends_with(CANVAS_SUFFIX))).collect();
+    let root = checkpoints_root(state_dir, session_id);
+    if sources.is_empty() && !root.is_dir() { return Ok(()); }
+    fs::create_dir_all(&root)?;
+    let (target, staging) = (root.join(sanitize_segment(run_id)), root.join(format!(".{}-{}.tmp", sanitize_segment(run_id), Uuid::new_v4().simple())));
+    fs::create_dir_all(&staging)?;
+    for src in &sources { if let Some(name) = src.file_name() { fs::copy(src, staging.join(name))?; } }
+    if target.is_dir() { let _ = fs::remove_dir_all(&target); }
+    fs::rename(&staging, &target)?;
+    let mut snaps: Vec<(u128, PathBuf)> = fs::read_dir(&root)?.filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.file_name().and_then(|s| s.to_str()).unwrap_or("").starts_with('.'))
+        .map(|p| (mtime_ns(&p).unwrap_or(0), p)).collect();
+    snaps.sort_by_key(|(ts, _)| *ts);
+    for (_, stale) in snaps.iter().take(snaps.len().saturating_sub(MAX_CHECKPOINTS_PER_SESSION)) { let _ = fs::remove_dir_all(stale); }
+    Ok(())
+}
+
+pub fn restore_session_canvases(state_dir: &Path, session_id: &str, kept_run_ids: &[String], removed_run_ids: &[String]) -> anyhow::Result<CanvasRestoreReport> {
+    let root = checkpoints_root(state_dir, session_id);
+    let snapshot = kept_run_ids.iter().rev().map(|id| root.join(sanitize_segment(id))).find(|p| p.is_dir());
+    if snapshot.is_none() && !removed_run_ids.iter().any(|id| root.join(sanitize_segment(id)).is_dir()) { return Ok(CanvasRestoreReport::default()); }
+    let mut wanted: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(snap_dir) = &snapshot {
+        for p in fs::read_dir(snap_dir)?.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_file()) {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()).filter(|n| n.ends_with(CANVAS_SUFFIX)) { wanted.insert(name.to_string(), p); }
+        }
+    }
+    let dir = canvas_dir_for_session(state_dir, session_id)?;
+    let mut report = CanvasRestoreReport::default();
+    if dir.is_dir() {
+        for p in fs::read_dir(&dir)?.filter_map(Result::ok).map(|e| e.path()) {
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else { continue };
+            if !p.is_file() || !fname.ends_with(CANVAS_SUFFIX) || wanted.contains_key(fname) { continue; }
+            for stale in [p.clone(), sidecar_path(&p, "", STATE_SUFFIX), sidecar_path(&p, BUILD_CACHE_PREFIX, BUILD_CACHE_SUFFIX), sidecar_path(&p, "", COMMENTS_SUFFIX)] { let _ = fs::remove_file(stale); }
+            report.removed.push(strip_canvas_name(&p));
+        }
+    }
+    for (fname, src) in wanted {
+        let (target, data) = (dir.join(&fname), fs::read(&src)?);
+        if fs::read(&target).ok().as_deref() != Some(data.as_slice()) { atomic_replace(&target, &data)?; report.restored.push(strip_canvas_name(&target)); }
+    }
+    Ok(report)
+}
+
+fn mtime_ns(path: &Path) -> std::io::Result<u128> { Ok(fs::metadata(path)?.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()) }
+fn format_mtime(st: SystemTime) -> String { DateTime::<Utc>::from(st).format("%Y-%m-%dT%H:%M:%SZ").to_string() }
+fn node_available() -> bool { Command::new("node").arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) }
+
+pub fn runtime_version(runtime_dir: Option<&Path>) -> Option<String> {
+    let rd = runtime_dir?;
+    let mut h = Sha256::new();
+    for &name in RUNTIME_FILES { h.update(name.as_bytes()); h.update(&fs::read(rd.join(name)).ok()?); }
+    Some(hex::encode(h.finalize()))
+}
+
+pub fn capability(runtime_dir: Option<&Path>) -> CanvasCapability {
+    let ver = runtime_version(runtime_dir);
+    let reason = if runtime_dir.is_none_or(|rd| !rd.join("compile.cjs").is_file()) || ver.is_none() { Some("The Canvas runtime is missing from this AgentsServer install.") }
+        else if !node_available() { Some("Canvas needs `node` on the AgentsServer PATH to compile reports.") } else { None };
+    CanvasCapability { available: reason.is_none(), version: 1, runtime_version: ver, comments: true, source_edit: true,
+        message: reason.unwrap_or("Agents can author .canvas.tsx reports; clients render them beside the chat.").to_string() }
+}
+
+fn compile_source(runtime_dir: Option<&Path>, source: &str) -> (String, Option<String>, bool) {
+    let Some(compiler) = runtime_dir.map(|rd| rd.join("compile.cjs")).filter(|p| p.is_file()) else {
+        return (String::new(), Some("The Canvas runtime is missing from this AgentsServer install.".into()), false);
+    };
+    let tmp_path = std::env::temp_dir().join(format!("canvas-src-{}.tsx", Uuid::new_v4().simple()));
+    if let Err(e) = fs::write(&tmp_path, source.as_bytes()) { return (String::new(), Some(format!("Canvas compiler could not write source: {e}")), false); }
+    let Ok(stdin_file) = fs::File::open(&tmp_path) else { let _ = fs::remove_file(&tmp_path); return (String::new(), Some("Canvas compiler could not read source.".into()), false); };
+    let out = Command::new("node").arg(&compiler).env_remove("NODE_OPTIONS").env_remove("NODE_PATH").stdin(Stdio::from(stdin_file)).output();
+    let _ = fs::remove_file(&tmp_path);
+    match out {
+        Err(e) => (String::new(), Some(format!("Canvas compiler could not run: {e}")), false),
+        Ok(o) if o.status.success() => (String::from_utf8_lossy(&o.stdout).into_owned(), None, true),
+        Ok(o) => { let msg = String::from_utf8_lossy(&o.stderr).trim().to_string(); (String::new(), Some(if msg.is_empty() { "Canvas compiler failed.".into() } else { msg }), o.status.code() == Some(1)) }
+    }
+}
+
+fn read_state_sync(path: &Path) -> Value {
+    let Ok(raw) = fs::read(sidecar_path(path, "", STATE_SUFFIX)) else { return json!({}); };
+    if raw.len() > MAX_STATE_BYTES { return json!({}); }
+    match serde_json::from_slice::<Value>(&raw) { Ok(v) if v.is_object() => v, _ => json!({}) }
+}
+
+fn write_state_sync(path: &Path, state: &Value) -> Result<(), (StatusCode, String)> {
+    if !state.is_object() { return Err((StatusCode::BAD_REQUEST, "state must be a JSON object".into())); }
+    let payload = serde_json::to_string_pretty(state).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if payload.len() > MAX_STATE_BYTES { return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas state is larger than 4 MiB".into())); }
+    atomic_replace(&sidecar_path(path, "", STATE_SUFFIX), format!("{payload}\n").as_bytes())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn read_comments_sync(path: &Path) -> Vec<Value> {
+    let Ok(raw) = fs::read(sidecar_path(path, "", COMMENTS_SUFFIX)) else { return Vec::new(); };
+    if raw.len() > MAX_COMMENTS_BYTES { return Vec::new(); }
+    serde_json::from_slice::<Value>(&raw).ok()
+        .and_then(|v| v.get("threads").and_then(Value::as_array).cloned())
+        .unwrap_or_default().into_iter().filter(Value::is_object).collect()
+}
+
+fn write_comments_sync(path: &Path, threads: &[Value]) -> Result<(), (StatusCode, String)> {
+    let payload = serde_json::to_string_pretty(&json!({ "threads": threads }))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if payload.len() > MAX_COMMENTS_BYTES { return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas comments are larger than 4 MiB".into())); }
+    atomic_replace(&sidecar_path(path, "", COMMENTS_SUFFIX), format!("{payload}\n").as_bytes())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn build_canvas_sync(path: &Path, runtime_dir: Option<&Path>) -> Result<CanvasRecord, (StatusCode, String)> {
+    let meta = fs::metadata(path).map_err(|_| (StatusCode::NOT_FOUND, "canvas not found".into()))?;
+    if meta.len() as usize > MAX_SOURCE_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas source is larger than 8 MiB".into()));
+    }
+    let source = fs::read_to_string(path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let digest = hex::encode(Sha256::digest(source.as_bytes()));
+    let ver = runtime_version(runtime_dir);
+    let cache_file = sidecar_path(path, BUILD_CACHE_PREFIX, BUILD_CACHE_SUFFIX);
+    let cached = fs::read_to_string(&cache_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.get("source_sha256").and_then(Value::as_str) == Some(digest.as_str())
+            && v.get("runtime_version").and_then(Value::as_str) == ver.as_deref());
+    let (javascript, diagnostics) = if let Some(c) = cached {
+        (c.get("javascript").and_then(Value::as_str).unwrap_or("").to_string(),
+         c.get("diagnostics").and_then(Value::as_str).map(ToString::to_string))
+    } else {
+        let (js, diag, ran) = compile_source(runtime_dir, &source);
+        if ran {
+            let entry = json!({
+                "source_sha256": digest, "runtime_version": ver, "javascript": js,
+                "diagnostics": diag, "compiled_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            });
+            let _ = atomic_replace(&cache_file, serde_json::to_string(&entry).unwrap_or_default().as_bytes());
+        }
+        (js, diag)
+    };
+    let rev = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let updated_at = meta.modified().map(format_mtime).unwrap_or_else(|_| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    Ok(CanvasRecord {
+        name: strip_canvas_name(path), path: path.to_string_lossy().into_owned(),
+        source: Some(source), javascript, diagnostics, runtime_version: ver,
+        revision: rev, size: meta.len(), updated_at, state: read_state_sync(path),
+    })
+}
+
+fn list_canvases_sync(dir: &Path) -> Vec<CanvasSummary> {
+    let mut items = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else { return items; };
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        if !fname.ends_with(CANVAS_SUFFIX) || fname.starts_with('.') { continue; }
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        if !meta.is_file() { continue; }
+        let rev = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let updated_at = meta.modified().map(format_mtime).unwrap_or_else(|_| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        items.push(CanvasSummary { name: strip_canvas_name(&path), path: path.to_string_lossy().into_owned(), revision: rev, size: meta.len(), updated_at });
+    }
+    items.sort_by(|a, b| b.revision.cmp(&a.revision));
+    items
+}
+
+fn parse_anchor(val: Option<&Value>) -> Result<Value, String> {
+    let obj = val.and_then(Value::as_object).ok_or("anchor must be an object")?;
+    let canvas_id = match obj.get("canvas_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 200 => Some(s.clone()),
+        _ => return Err("anchor.canvas_id must be a short string or null".into()),
+    };
+    let tag = obj.get("tag").and_then(Value::as_str).filter(|s| valid_tag(s)).ok_or("anchor.tag must be an element tag name")?;
+    let text: String = obj.get("text").and_then(Value::as_str).unwrap_or("").chars().take(400).collect();
+    let html: String = obj.get("html").and_then(Value::as_str).unwrap_or("").chars().take(2000).collect();
+    Ok(json!({ "canvas_id": canvas_id, "tag": tag, "text": text, "html": html }))
+}
+
+fn parse_comment_msg(body: &Value) -> Result<(String, String, u64), String> {
+    let mode = body.get("mode").and_then(Value::as_str).filter(|m| matches!(*m, "ask" | "edit")).ok_or("mode must be 'ask' or 'edit'")?;
+    let raw = body.get("body").and_then(Value::as_str).ok_or("body must be non-empty text")?;
+    if raw.trim().is_empty() { return Err("body must be non-empty text".into()); }
+    if raw.chars().count() > MAX_COMMENT_CHARS { return Err(format!("a comment is limited to {MAX_COMMENT_CHARS} characters")); }
+    let rev = body.get("revision").and_then(Value::as_u64).ok_or("revision must be the canvas revision the comment was written against")?;
+    Ok((mode.to_string(), raw.trim().to_string(), rev))
+}
+
+fn resolve_turn_replies(threads: &mut [Value], store: &ServerStore, session_id: &str) -> bool {
+    let final_set: HashSet<&str> = ["done", "failed", "stopped", "cancelled"].into_iter().collect();
+    let has_pending = threads.iter().any(|t| t.get("messages").and_then(Value::as_array).is_some_and(|ms| ms.iter().any(|m| {
+        m.get("turn").is_some_and(Value::is_object) && !final_set.contains(m.pointer("/reply/status").and_then(Value::as_str).unwrap_or(""))
+    })));
+    if !has_pending { return false; }
+    let Ok(events) = load_all_events_asc(store, session_id) else { return false; };
+    let mut finished_by_run: HashMap<String, Value> = HashMap::new();
+    for ev in events {
+        let Some(run_id) = ev.run_id.as_deref().filter(|s| !s.is_empty()) else { continue };
+        if !matches!(ev.event_type.as_str(), "turn_finished" | "turn_stopped") { continue; }
+        let stopped = ev.event_type == "turn_stopped" || ev.extra.get("stopped").and_then(Value::as_bool) == Some(true);
+        let ok = ev.exit_code.is_none_or(|c| c == 0);
+        let text: String = ev.result_text.as_deref().or(ev.message.as_deref()).unwrap_or("").chars().take(MAX_REPLY_CHARS).collect();
+        finished_by_run.insert(run_id.to_string(), json!({
+            "status": if stopped { "stopped" } else if ok { "done" } else { "failed" },
+            "text": text, "finished_at": ev.ts,
+        }));
+    }
+    let mut changed = false;
+    for t in threads.iter_mut() {
+        if let Some(ms) = t.get_mut("messages").and_then(Value::as_array_mut) {
+            for m in ms.iter_mut() {
+                if let Some(rid) = m.pointer("/turn/run_id").and_then(Value::as_str) {
+                    if let Some(rep) = finished_by_run.get(rid) { m["reply"] = rep.clone(); changed = true; }
+                }
+            }
+        }
+    }
+    changed
+}
+
+pub fn router(store: Arc<ServerStore>) -> Router { router_with_state(Arc::new(CanvasService::from_store(store))) }
+
+pub fn router_with_state(state: Arc<CanvasService>) -> Router {
+    Router::new()
+        .route("/api/sessions/:id/canvases", get(list_canvases_handler))
+        .route("/api/sessions/:id/canvases/:name", get(get_canvas_handler).delete(delete_canvas_handler))
+        .route("/api/sessions/:id/canvases/:name/source", get(get_source_handler).put(put_source_handler))
+        .route("/api/sessions/:id/canvases/:name/state", get(get_state_handler).put(put_state_handler))
+        .route("/api/sessions/:id/canvases/:name/comments", get(list_comments_handler).post(create_comment_handler))
+        .route("/api/sessions/:id/canvases/:name/comments/:comment_id", patch(patch_comment_handler).delete(delete_comment_handler))
+        .route("/api/sessions/:id/canvases/:name/comments/:comment_id/messages", post(reply_comment_handler))
+        .route("/api/sessions/:id/canvases/:name/comments/:comment_id/reply", post(reply_comment_handler))
+        .route("/api/canvas-runtime/:asset", get(get_runtime_asset_handler))
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct GetCanvasQuery { source: Option<bool> }
+
+async fn list_canvases_handler(State(svc): State<Arc<CanvasService>>, AxumPath(id): AxumPath<String>, headers: HeaderMap) -> Response {
+    let dir = match svc.auth_session_dir(&headers, &id) { Ok(d) => d, Err(r) => return r };
+    let rd = svc.runtime_dir.clone();
+    let payload = tokio::task::spawn_blocking(move || json!({ "canvases": list_canvases_sync(&dir), "capability": capability(rd.as_deref()) }))
+        .await.unwrap_or_else(|_| json!({ "canvases": [], "capability": capability(None) }));
+    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    let etag = format!("W/\"{}\"", hex::encode(&Sha256::digest(&body)[..16]));
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::trim) == Some(etag.as_str()) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, HeaderValue::from_str(&etag).unwrap())]).into_response();
+    }
+    (StatusCode::OK, [(header::CONTENT_TYPE, HeaderValue::from_static("application/json")), (header::ETAG, HeaderValue::from_str(&etag).unwrap())], body).into_response()
+}
+
+async fn get_canvas_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, Query(q): Query<GetCanvasQuery>, headers: HeaderMap) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let (rd, include_src) = (svc.runtime_dir.clone(), q.source.unwrap_or(true));
+    match tokio::task::spawn_blocking(move || build_canvas_sync(&path, rd.as_deref())).await {
+        Ok(Ok(mut rec)) => { if !include_src { rec.source = None; } (StatusCode::OK, [(header::VARY, HeaderValue::from_static("Accept-Encoding"))], Json(rec)).into_response() }
+        Ok(Err((st, msg))) => json_error(st, msg),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    match tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let meta = fs::metadata(&path).map_err(|_| (StatusCode::NOT_FOUND, "canvas not found".into()))?;
+        if meta.len() as usize > MAX_SOURCE_BYTES { return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas source is larger than 8 MiB".into())); }
+        let src = fs::read_to_string(&path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let rev = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        Ok(json!({ "source": src, "revision": rev }))
+    }).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err((st, msg))) => json_error(st, msg),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn put_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let Some(source) = body.get("source").and_then(Value::as_str).map(ToString::to_string) else { return json_error(StatusCode::BAD_REQUEST, "source must be text and base_revision the revision it was edited from"); };
+    let Some(base_rev) = body.get("base_revision").and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64))) else { return json_error(StatusCode::BAD_REQUEST, "source must be text and base_revision the revision it was edited from"); };
+    if source.len() > MAX_SOURCE_BYTES { return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Canvas source is larger than 8 MiB"); }
+    let rd = svc.runtime_dir.clone();
+    match tokio::task::spawn_blocking(move || -> Result<CanvasRecord, (StatusCode, Value)> {
+        let cur = mtime_ns(&path).map_err(|_| (StatusCode::NOT_FOUND, json!("canvas not found")))? as u64;
+        if (cur as f64) != (base_rev as f64) {
+            return Err((StatusCode::CONFLICT, json!({ "code": "canvas_revision_conflict", "message": format!("The canvas changed since it was opened (now revision {cur})."), "current_revision": cur })));
+        }
+        atomic_replace(&path, source.as_bytes()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!(e.to_string())))?;
+        build_canvas_sync(&path, rd.as_deref()).map_err(|(st, msg)| (st, json!(msg)))
+    }).await {
+        Ok(Ok(rec)) => Json(rec).into_response(),
+        Ok(Err((st, detail))) => json_error(st, detail),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_canvas_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    for p in [path.clone(), sidecar_path(&path, "", STATE_SUFFIX), sidecar_path(&path, BUILD_CACHE_PREFIX, BUILD_CACHE_SUFFIX), sidecar_path(&path, "", COMMENTS_SUFFIX)] { let _ = fs::remove_file(p); }
+    Json(json!({ "deleted": name })).into_response()
+}
+
+async fn get_state_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    Json(json!({ "state": read_state_sync(&path) })).into_response()
+}
+
+async fn put_state_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let Some(state) = body.get("state") else { return json_error(StatusCode::BAD_REQUEST, "state must be a JSON object"); };
+    match write_state_sync(&path, state) { Ok(()) => Json(json!({ "state": state })).into_response(), Err((st, msg)) => json_error(st, msg) }
+}
+
+async fn list_comments_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let lock = svc.comment_lock(&path);
+    let _g = lock.lock().await;
+    let mut threads = read_comments_sync(&path);
+    if resolve_turn_replies(&mut threads, &svc.store, &id) { let _ = write_comments_sync(&path, &threads); }
+    Json(json!({ "threads": threads })).into_response()
+}
+
+fn build_comment_message(svc: &CanvasService, session_id: &str, thread_id: &str, path: &Path, body: &Value) -> Result<Value, Response> {
+    let (mode, text, rev) = parse_comment_msg(body).map_err(|e| json_error(StatusCode::BAD_REQUEST, e))?;
+    let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    if body.get("side_chat").and_then(Value::as_bool) == Some(true) {
+        if let Some(hook) = svc.side_chat_hook.lock().clone() {
+            let prompt = format!("Canvas comment ({}) on {} at revision {}.\n\n{}", if mode == "ask" { "question" } else { "edit request" }, path.display(), rev, text);
+            hook(session_id, thread_id, &msg_id, &prompt).map_err(|(st, msg)| json_error(st, msg))?;
+        }
+        return Ok(json!({ "id": msg_id, "mode": mode, "body": text, "revision": rev, "created_at": now, "turn": Value::Null, "side_chat": true, "reply": { "status": "running" } }));
+    }
+    let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    Ok(json!({ "id": msg_id, "mode": mode, "body": text, "revision": rev, "created_at": now, "turn": { "run_id": run_id, "queued_id": Value::Null }, "reply": { "status": "running" } }))
+}
+
+async fn create_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let anchor = match parse_anchor(body.get("anchor")) { Ok(a) => a, Err(e) => return json_error(StatusCode::BAD_REQUEST, e) };
+    let thread_id = format!("cmt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let msg = match build_comment_message(&svc, &id, &thread_id, &path, &body) { Ok(m) => m, Err(r) => return r };
+    let now = msg["created_at"].clone();
+    let thread = json!({ "id": thread_id, "anchor": anchor, "status": "open", "created_at": now, "updated_at": now, "messages": [msg] });
+    let lock = svc.comment_lock(&path); let _g = lock.lock().await;
+    let mut threads = read_comments_sync(&path); threads.push(thread.clone());
+    if let Err((st, m)) = write_comments_sync(&path, &threads) { return json_error(st, m); }
+    svc.emit_comments_updated(&id);
+    Json(json!({ "thread": thread })).into_response()
+}
+
+async fn reply_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name, cid)): AxumPath<(String, String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let lock = svc.comment_lock(&path); let _g = lock.lock().await;
+    let mut threads = read_comments_sync(&path);
+    let Some(idx) = threads.iter().position(|t| t.get("id").and_then(Value::as_str) == Some(cid.as_str())) else { return json_error(StatusCode::NOT_FOUND, "comment thread not found"); };
+    let msg = match build_comment_message(&svc, &id, &cid, &path, &body) { Ok(m) => m, Err(r) => return r };
+    let now = msg["created_at"].clone();
+    if let Some(arr) = threads[idx].get_mut("messages").and_then(Value::as_array_mut) { arr.push(msg); }
+    threads[idx]["status"] = json!("open"); threads[idx]["updated_at"] = now;
+    let updated = threads[idx].clone();
+    if let Err((st, m)) = write_comments_sync(&path, &threads) { return json_error(st, m); }
+    svc.emit_comments_updated(&id);
+    Json(json!({ "thread": updated })).into_response()
+}
+
+async fn patch_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name, cid)): AxumPath<(String, String, String)>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let Some(status) = body.get("status").and_then(Value::as_str).filter(|s| matches!(*s, "open" | "resolved")) else { return json_error(StatusCode::BAD_REQUEST, "status must be 'open' or 'resolved'"); };
+    let lock = svc.comment_lock(&path); let _g = lock.lock().await;
+    let mut threads = read_comments_sync(&path);
+    let Some(idx) = threads.iter().position(|t| t.get("id").and_then(Value::as_str) == Some(cid.as_str())) else { return json_error(StatusCode::NOT_FOUND, "comment thread not found"); };
+    threads[idx]["status"] = json!(status); threads[idx]["updated_at"] = json!(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    let updated = threads[idx].clone();
+    if let Err((st, m)) = write_comments_sync(&path, &threads) { return json_error(st, m); }
+    svc.emit_comments_updated(&id);
+    Json(json!({ "thread": updated })).into_response()
+}
+
+async fn delete_comment_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name, cid)): AxumPath<(String, String, String)>, headers: HeaderMap) -> Response {
+    let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
+    let lock = svc.comment_lock(&path); let _g = lock.lock().await;
+    let threads = read_comments_sync(&path);
+    let before = threads.len();
+    let kept: Vec<Value> = threads.into_iter().filter(|t| t.get("id").and_then(Value::as_str) != Some(cid.as_str())).collect();
+    if kept.len() == before { return json_error(StatusCode::NOT_FOUND, "comment thread not found"); }
+    if let Err((st, m)) = write_comments_sync(&path, &kept) { return json_error(st, m); }
+    svc.emit_comments_updated(&id);
+    Json(json!({ "deleted": cid })).into_response()
+}
+
+async fn get_runtime_asset_handler(State(svc): State<Arc<CanvasService>>, AxumPath(asset): AxumPath<String>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&svc.store, &headers) { return r; }
+    if asset.contains("..") || asset.contains('/') || asset.contains('\\') || asset.contains('\0') { return json_error(StatusCode::BAD_REQUEST, "invalid runtime asset"); }
+    let media_type = match asset.as_str() {
+        "vendor.js" => "application/javascript",
+        "vendor.js.LEGAL.txt" => "text/plain; charset=utf-8",
+        "shell.html" => "text/html; charset=utf-8",
+        _ => return json_error(StatusCode::NOT_FOUND, "unknown runtime asset"),
+    };
+    let Some(rd) = &svc.runtime_dir else { return json_error(StatusCode::NOT_FOUND, "runtime asset missing"); };
+    let data = if asset == "vendor.js" {
+        let mut combined = Vec::new();
+        for (i, part) in VENDOR_SCRIPTS.iter().enumerate() {
+            let Ok(b) = fs::read(rd.join(part)) else { return json_error(StatusCode::NOT_FOUND, "runtime asset missing"); };
+            if i > 0 { combined.push(b'\n'); }
+            combined.extend_from_slice(&b);
+        }
+        combined
+    } else { match fs::read(rd.join(&asset)) { Ok(b) => b, Err(_) => return json_error(StatusCode::NOT_FOUND, "runtime asset missing") } };
+    (StatusCode::OK, [
+        (header::CONTENT_TYPE, HeaderValue::from_static(media_type)),
+        (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+    ], data).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentsdock_proto::Backend;
+
+    fn test_env() -> (Arc<CanvasService>, tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.sqlite3");
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), String::new()).unwrap());
+        let sess = store.create_session(None, "s1".into(), Backend::Codex, None, Some(dir.path().to_string_lossy().into()), None, None).unwrap();
+        let svc = Arc::new(CanvasService::new(store, dir.path().to_path_buf(), discover_runtime_dir()));
+        (svc, dir, sess.id)
+    }
+
+    async fn spawn(app: Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn canvas_crud_concurrency_state_comments_runtime_and_rewind() {
+        let (svc, dir, sid) = test_env();
+        let mut rx = svc.subscribe();
+        let hook_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hh = hook_hits.clone();
+        svc.set_side_chat_hook(Some(Arc::new(move |s, t, m, _| { hh.lock().push(format!("{s}:{t}:{m}")); Ok(json!({"ok": true})) })));
+        let base = spawn(router_with_state(svc.clone())).await;
+        let client = reqwest::Client::new();
+
+        assert_eq!(client.get(format!("{base}/api/sessions/missing/canvases")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let cdir = provision_session_canvas_dir(dir.path(), &sid).unwrap();
+        assert!(cdir.join("AUTHORING.md").is_file() && cdir.join("sdk.d.ts").is_file());
+        let src = "import React from '@zed/canvas'; export default function Report() { return <div />; }\n";
+        fs::write(cdir.join("demo.canvas.tsx"), src).unwrap();
+
+        let list_res = client.get(format!("{base}/api/sessions/{sid}/canvases")).send().await.unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let etag = list_res.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let list_json: Value = list_res.json().await.unwrap();
+        assert_eq!(list_json["canvases"][0]["name"], "demo");
+        assert!(list_json["capability"].is_object());
+        assert_eq!(client.get(format!("{base}/api/sessions/{sid}/canvases")).header("if-none-match", etag).send().await.unwrap().status(), StatusCode::NOT_MODIFIED);
+
+        let rec_no_src: Value = client.get(format!("{base}/api/sessions/{sid}/canvases/demo?source=false")).send().await.unwrap().json().await.unwrap();
+        assert!(rec_no_src.get("source").is_none());
+        let rev = rec_no_src["revision"].as_u64().unwrap();
+
+        let conflict = client.put(format!("{base}/api/sessions/{sid}/canvases/demo/source")).json(&json!({ "source": src, "base_revision": 1 })).send().await.unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let ok_put = client.put(format!("{base}/api/sessions/{sid}/canvases/demo/source")).json(&json!({ "source": format!("{src}// v2\n"), "base_revision": rev })).send().await.unwrap();
+        assert_eq!(ok_put.status(), StatusCode::OK);
+
+        let too_big = "x".repeat(MAX_STATE_BYTES + 10);
+        assert_eq!(client.put(format!("{base}/api/sessions/{sid}/canvases/demo/state")).json(&json!({ "state": { "big": too_big } })).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(client.put(format!("{base}/api/sessions/{sid}/canvases/demo/state")).json(&json!({ "state": { "tab": 2 } })).send().await.unwrap().status(), StatusCode::OK);
+        let st: Value = client.get(format!("{base}/api/sessions/{sid}/canvases/demo/state")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(st["state"]["tab"], 2);
+
+        let created: Value = client.post(format!("{base}/api/sessions/{sid}/canvases/demo/comments"))
+            .json(&json!({ "anchor": { "canvas_id": "sec1", "tag": "div", "text": "Title" }, "mode": "ask", "body": "Why?", "revision": rev, "side_chat": true }))
+            .send().await.unwrap().json().await.unwrap();
+        let cid = created["thread"]["id"].as_str().unwrap().to_string();
+        assert_eq!(hook_hits.lock().len(), 1);
+        assert_eq!(rx.try_recv().unwrap()["type"], "canvas_comments_updated");
+        assert_eq!(client.post(format!("{base}/api/sessions/{sid}/canvases/demo/comments/{cid}/reply")).json(&json!({ "mode": "edit", "body": "Fix", "revision": rev })).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.patch(format!("{base}/api/sessions/{sid}/canvases/demo/comments/{cid}")).json(&json!({ "status": "resolved" })).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.delete(format!("{base}/api/sessions/{sid}/canvases/demo/comments/{cid}")).send().await.unwrap().status(), StatusCode::OK);
+
+        assert_eq!(client.get(format!("{base}/api/canvas-runtime/..%2Fsecret")).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(client.get(format!("{base}/api/canvas-runtime/unknown.js")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        if svc.runtime_dir.is_some() {
+            let asset = client.get(format!("{base}/api/canvas-runtime/shell.html")).send().await.unwrap();
+            assert_eq!(asset.status(), StatusCode::OK);
+            assert_eq!(asset.headers().get("x-content-type-options").unwrap(), "nosniff");
+        }
+
+        snapshot_session_canvases(dir.path(), &sid, "run1").unwrap();
+        fs::write(cdir.join("extra.canvas.tsx"), src).unwrap();
+        snapshot_session_canvases(dir.path(), &sid, "run2").unwrap();
+        let rep = restore_session_canvases(dir.path(), &sid, &["run1".into()], &["run2".into()]).unwrap();
+        assert_eq!(rep.removed, vec!["extra".to_string()]);
+
+        assert_eq!(client.delete(format!("{base}/api/sessions/{sid}/canvases/demo")).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.get(format!("{base}/api/sessions/{sid}/canvases/demo")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+}

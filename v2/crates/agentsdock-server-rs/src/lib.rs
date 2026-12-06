@@ -1,4 +1,5 @@
 pub mod auth_middleware;
+pub mod canvas_api;
 pub mod claude_runner;
 pub mod config;
 pub mod cursor_runner;
