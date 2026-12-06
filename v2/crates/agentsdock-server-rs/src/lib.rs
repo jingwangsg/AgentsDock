@@ -1,10 +1,13 @@
+pub mod config;
 pub mod gemini_acp;
+pub mod host_monitor;
 pub mod http_compat;
 pub mod providers;
 pub mod pty;
 pub mod quic_api;
 mod runtime_update;
 pub mod store;
+pub mod ws_close;
 
 use agentsdock_proto::{QuicServer, QuicServerConfig};
 use anyhow::Result;
