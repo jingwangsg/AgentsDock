@@ -103,11 +103,10 @@ pub fn discover_runtime_dir() -> Option<PathBuf> {
     if let Ok(e) = std::env::var("AGENTSDOCK_CANVAS_RUNTIME_DIR") { c.push(PathBuf::from(e.trim())); }
     if let Ok(d) = std::env::current_dir() { c.push(d.join("server/canvas_runtime")); c.push(d.join("canvas_runtime")); }
     if let Some(p) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-        c.push(p.join("canvas_runtime")); c.push(p.join("../server/canvas_runtime"));
-    }
-    if let Some(m) = option_env!("CARGO_MANIFEST_DIR") {
-        let mp = Path::new(m);
-        c.push(mp.join("../../../server/canvas_runtime")); c.push(mp.join("../../../../AgentsDock/server/canvas_runtime"));
+        for anc in p.ancestors().take(5) {
+            c.push(anc.join("canvas_runtime"));
+            c.push(anc.join("server/canvas_runtime"));
+        }
     }
     c.into_iter().find(|p| p.is_dir())
 }
