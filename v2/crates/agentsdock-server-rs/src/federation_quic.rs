@@ -29,6 +29,7 @@ pub const FEDERATION_STREAM_MAGIC: [u8; 4] = *b"ADKF";
 pub const FEDERATION_PROTO_VERSION: u8 = 1;
 pub const OP_FED_HTTP_PROXY: u8 = 0x01;
 pub const OP_FED_BLOB_RELAY: u8 = 0x02;
+pub const OP_FED_TUNNEL_STREAM: u8 = 0x03;
 
 /// Strict pre-authentication metadata ceiling (anti-OOM DoS before token verification).
 pub const MAX_FED_PRE_AUTH_META_BYTES: usize = 64 * 1024;
@@ -145,6 +146,70 @@ struct FedBlobReqMeta {
     #[serde(default)]
     mime_type: Option<String>,
     total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedTunnelReqMeta {
+    pub auth_token: String,
+    /// `"port_tunnel"` (validated session/browser port tunnel) or `"local_http_raw"` (authenticated local HTTP/WS upgrade stream).
+    pub mode: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub priority: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FedTunnelRespMeta {
+    pub ok: bool,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Adapts a QUIC `(RecvStream, SendStream)` pair into a single `tokio::io::AsyncRead + AsyncWrite`
+/// stream so `tokio-tungstenite` and `copy_bidirectional` operate natively over QUIC `MuxTunnel`.
+pub struct QuicBiStream {
+    pub recv: quinn::RecvStream,
+    pub send: quinn::SendStream,
+}
+
+impl tokio::io::AsyncRead for QuicBiStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.recv), cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for QuicBiStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.send), cx)
+    }
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -725,6 +790,186 @@ pub async fn handle_federation_stream(
             Ok(())
         }
 
+        OP_FED_TUNNEL_STREAM => {
+            let meta: FedTunnelReqMeta = match serde_json::from_slice(&meta_bytes) {
+                Ok(m) => m,
+                Err(e) => {
+                    write_meta_frame(
+                        &mut send,
+                        &FedTunnelRespMeta {
+                            ok: false,
+                            status: 400,
+                            error: Some(format!("invalid tunnel metadata: {e}")),
+                        },
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+            };
+
+            if !store.authorize_token(Some(&meta.auth_token)) {
+                write_meta_frame(
+                    &mut send,
+                    &FedTunnelRespMeta {
+                        ok: false,
+                        status: 401,
+                        error: Some("unauthorized".into()),
+                    },
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            }
+
+            match meta.mode.as_str() {
+                "port_tunnel" => {
+                    let Some(session_id) = meta.session_id.as_deref().filter(|s| !s.is_empty()) else {
+                        write_meta_frame(
+                            &mut send,
+                            &FedTunnelRespMeta {
+                                ok: false,
+                                status: 400,
+                                error: Some("session_id is required for port_tunnel".into()),
+                            },
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    };
+                    let Some(port) = meta.port else {
+                        write_meta_frame(
+                            &mut send,
+                            &FedTunnelRespMeta {
+                                ok: false,
+                                status: 400,
+                                error: Some("port is required for port_tunnel".into()),
+                            },
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    };
+                    let (mut tcp, _slot_guard, mut retire_rx) = match crate::port_tunnel::open_validated_port_tunnel(
+                        &store,
+                        session_id,
+                        &port.to_string(),
+                        meta.host.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(ok) => ok,
+                        Err((code, msg)) => {
+                            let status = match code {
+                                crate::port_tunnel::CLOSE_UNAUTHORIZED => 401,
+                                crate::port_tunnel::CLOSE_NOT_FOUND => 404,
+                                crate::port_tunnel::CLOSE_ARCHIVED => 409,
+                                crate::port_tunnel::CLOSE_LIMIT => 429,
+                                crate::port_tunnel::CLOSE_UNREACHABLE => 502,
+                                _ => 400,
+                            };
+                            write_meta_frame(
+                                &mut send,
+                                &FedTunnelRespMeta {
+                                    ok: false,
+                                    status,
+                                    error: Some(msg),
+                                },
+                            )
+                            .await?;
+                            let _ = send.finish();
+                            return Ok(());
+                        }
+                    };
+
+                    write_meta_frame(
+                        &mut send,
+                        &FedTunnelRespMeta {
+                            ok: true,
+                            status: 200,
+                            error: None,
+                        },
+                    )
+                    .await?;
+                    let mut quic_io = QuicBiStream { recv, send };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut quic_io, &mut tcp) => {}
+                        _ = retire_rx.changed() => {}
+                    }
+                    let _ = quic_io.send.finish();
+                    Ok(())
+                }
+
+                "local_http_raw" => {
+                    let http_port = store.http_port();
+                    if http_port == 0 {
+                        write_meta_frame(
+                            &mut send,
+                            &FedTunnelRespMeta {
+                                ok: false,
+                                status: 503,
+                                error: Some("local HTTP port is not bound".into()),
+                            },
+                        )
+                        .await?;
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                    let tcp_res = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(("127.0.0.1", http_port)),
+                    )
+                    .await;
+                    let mut tcp = match tcp_res {
+                        Ok(Ok(s)) => {
+                            let _ = s.set_nodelay(true);
+                            s
+                        }
+                        _ => {
+                            write_meta_frame(
+                                &mut send,
+                                &FedTunnelRespMeta {
+                                    ok: false,
+                                    status: 502,
+                                    error: Some("local HTTP listener unreachable".into()),
+                                },
+                            )
+                            .await?;
+                            let _ = send.finish();
+                            return Ok(());
+                        }
+                    };
+                    write_meta_frame(
+                        &mut send,
+                        &FedTunnelRespMeta {
+                            ok: true,
+                            status: 200,
+                            error: None,
+                        },
+                    )
+                    .await?;
+                    let mut quic_io = QuicBiStream { recv, send };
+                    let _ = tokio::io::copy_bidirectional(&mut quic_io, &mut tcp).await;
+                    let _ = quic_io.send.finish();
+                    Ok(())
+                }
+
+                other => {
+                    write_meta_frame(
+                        &mut send,
+                        &FedTunnelRespMeta {
+                            ok: false,
+                            status: 400,
+                            error: Some(format!("unsupported tunnel mode: {other}")),
+                        },
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    Ok(())
+                }
+            }
+        }
+
         other => bail!("unknown ADKF federation op: 0x{other:02x}"),
     }
 }
@@ -1046,6 +1291,43 @@ impl FederationQuicPool {
             );
         }
         Ok(resp.sha256)
+    }
+
+    /// Opens a raw bidirectional QUIC tunnel stream (`OP_FED_TUNNEL_STREAM = 0x03`) over the
+    /// pooled federation connection (native QUIC flow control, zero TCP-over-TCP or JSON ACK window).
+    pub async fn open_tunnel_stream(
+        &self,
+        target: &QuicFederationTarget,
+        meta: FedTunnelReqMeta,
+    ) -> Result<QuicBiStream> {
+        let (mut send, mut recv) = self.open_bi_with_retry(target).await?;
+        let _ = send.set_priority(Priority::from_u8(meta.priority).quic_priority());
+
+        let mut prefix = [0u8; 6];
+        prefix[0..4].copy_from_slice(&FEDERATION_STREAM_MAGIC);
+        prefix[4] = FEDERATION_PROTO_VERSION;
+        prefix[5] = OP_FED_TUNNEL_STREAM;
+        let header_wire = write_prefix_and_meta(&mut send, Some(&prefix), &meta).await?;
+        self.streams_sent.fetch_add(1, Ordering::Relaxed);
+        self.bytes_transferred
+            .fetch_add(header_wire as u64, Ordering::Relaxed);
+
+        let resp_bytes = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_meta_bytes(&mut recv, MAX_FED_PRE_AUTH_META_BYTES),
+        )
+        .await
+        .map_err(|_| anyhow!("QUIC tunnel handshake timed out"))??;
+        let resp: FedTunnelRespMeta = serde_json::from_slice(&resp_bytes)?;
+        if !resp.ok {
+            let _ = send.reset(0u32.into());
+            bail!(
+                "QUIC tunnel rejected (status {}): {}",
+                resp.status,
+                resp.error.unwrap_or_else(|| "unknown error".into())
+            );
+        }
+        Ok(QuicBiStream { recv, send })
     }
 
     /// Tries QUIC `MuxTunnel` first when `quic_target` is present; transparently falls back
@@ -1483,5 +1765,132 @@ mod tests {
         quic_srv.close();
         quic_task.abort();
         http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_tunnel_stream_pipes_port_tunnel_and_local_ws_with_auth_and_ssrf_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as TungMsg;
+        use futures_util::StreamExt;
+
+        let tok = "tunnel-secret-token-0123456789abcdef";
+        let hub = TestHub::start("Tunnel Hub", tok).await;
+        let sess = hub
+            .store
+            .create_session(None, "Tunnel Sess".into(), agentsdock_proto::Backend::Claude, None, None, None, None)
+            .unwrap();
+
+        // Start a real loopback echo server behind the Hub.
+        let echo_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_l.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_l.accept().await {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let pool = FederationQuicPool::new();
+        let target = QuicFederationTarget::new(hub.quic_addr.to_string(), hub.quic_fp.clone());
+
+        // 1. Unauthorized token is rejected before opening any TCP socket.
+        let bad_auth = pool
+            .open_tunnel_stream(
+                &target,
+                FedTunnelReqMeta {
+                    auth_token: "wrong-token".into(),
+                    mode: "port_tunnel".into(),
+                    session_id: Some(sess.id.clone()),
+                    port: Some(echo_port),
+                    host: None,
+                    priority: Priority::P2Metadata as u8,
+                },
+            )
+            .await;
+        assert!(bad_auth.is_err());
+
+        // 2. SSRF metadata IP (169.254.169.254) is rejected on QUIC port_tunnel just like WS.
+        let ssrf = pool
+            .open_tunnel_stream(
+                &target,
+                FedTunnelReqMeta {
+                    auth_token: tok.into(),
+                    mode: "port_tunnel".into(),
+                    session_id: Some(sess.id.clone()),
+                    port: Some(echo_port),
+                    host: Some("169.254.169.254".into()),
+                    priority: Priority::P2Metadata as u8,
+                },
+            )
+            .await;
+        assert!(ssrf.is_err());
+
+        // 3. Valid QUIC port_tunnel streams raw TCP payload bidirectionally with zero WS overhead.
+        let mut tun = pool
+            .open_tunnel_stream(
+                &target,
+                FedTunnelReqMeta {
+                    auth_token: tok.into(),
+                    mode: "port_tunnel".into(),
+                    session_id: Some(sess.id.clone()),
+                    port: Some(echo_port),
+                    host: None,
+                    priority: Priority::P2Metadata as u8,
+                },
+            )
+            .await
+            .unwrap();
+        let payload = vec![0xABu8; 128 * 1024];
+        tun.write_all(&payload).await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        tun.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        drop(tun);
+
+        // 4. `local_http_raw` carries a live RFC-6455 WebSocket upgrade over QUIC MuxTunnel!
+        let ws_quic = pool
+            .open_tunnel_stream(
+                &target,
+                FedTunnelReqMeta {
+                    auth_token: tok.into(),
+                    mode: "local_http_raw".into(),
+                    session_id: None,
+                    port: None,
+                    host: None,
+                    priority: Priority::P1ActiveStream as u8,
+                },
+            )
+            .await
+            .unwrap();
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://127.0.0.1/api/session-summaries/events?token={tok}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("X-AgentsDock-Token", tok.parse().unwrap());
+        let (mut ws, resp) = tokio_tungstenite::client_async(req, ws_quic).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 101);
+        // Trigger a live summary mutation on the Hub and verify it streams over QUIC WS immediately.
+        let live_sess = hub
+            .store
+            .create_session(None, "Live QUIC WS Event".into(), agentsdock_proto::Backend::Claude, None, None, None, None)
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match first {
+            TungMsg::Text(txt) => assert!(txt.contains(&live_sess.id), "unexpected frame: {txt}"),
+            other => panic!("expected text frame, got {other:?}"),
+        }
+        let _ = ws.close(None).await;
+
+        pool.close_all();
+        echo_task.abort();
+        hub.shutdown();
     }
 }

@@ -2,10 +2,11 @@
 //! `electron/src/main/browser-proxy.ts` (IPv4/IPv6/FQDN classification, SSRF blocking
 //! for unspecified/link-local/IMDS/non-canonical numeric hosts, and Hub WS tunneling).
 
-use anyhow::{anyhow, Result};
+use agentsdock_proto::QuicClient;
+use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +16,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+const FEDERATION_STREAM_MAGIC: [u8; 4] = *b"ADKF";
+const FEDERATION_PROTO_VERSION: u8 = 1;
+const OP_FED_TUNNEL_STREAM: u8 = 0x03;
+const MAX_TUNNEL_META_BYTES: usize = 64 * 1024;
+const PORT_TUNNEL_PROTOCOL: &str = "agentsdock-port-tunnel-v1";
+const TOKEN_SUBPROTOCOL_PREFIX: &str = "agentsdock-token.";
 
 const MAX_SOCKETS_PER_PROXY: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -132,11 +140,14 @@ pub struct BrowserProxyTarget {
     pub access_token: String,
     pub surface_id: String,
     pub all_hosts: bool,
+    pub quic_addr: Option<String>,
+    pub cert_fingerprint_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedBrowserSurface {
+    pub surface_id: String,
     pub partition: String,
     pub proxy_url: String,
     pub socks_port: u16,
@@ -149,14 +160,25 @@ struct RunningBrowserProxy {
     abort: tokio::task::AbortHandle,
 }
 
+struct RunningOriginProxy {
+    local_port: u16,
+    abort: tokio::task::AbortHandle,
+}
+
+type QuicTunnelCache = Mutex<HashMap<(String, String), (Arc<QuicClient>, quinn::Connection)>>;
+
 pub struct BrowserProxyManager {
     proxies: Mutex<HashMap<String, RunningBrowserProxy>>,
+    origins: Mutex<HashMap<(String, String, u16), RunningOriginProxy>>,
+    quic_conns: Arc<QuicTunnelCache>,
 }
 
 impl BrowserProxyManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             proxies: Mutex::new(HashMap::new()),
+            origins: Mutex::new(HashMap::new()),
+            quic_conns: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -169,8 +191,12 @@ impl BrowserProxyManager {
         if let Some(existing) = self.proxies.lock().get(&key) {
             if existing.target.hub_base_url == target.hub_base_url
                 && existing.target.all_hosts == target.all_hosts
+                && existing.target.access_token == target.access_token
+                && existing.target.quic_addr == target.quic_addr
+                && existing.target.cert_fingerprint_sha256 == target.cert_fingerprint_sha256
             {
                 return Ok(PreparedBrowserSurface {
+                    surface_id: surface_id.to_string(),
                     partition: format!("persist:agentsdock-browser-{}", sanitize_partition(surface_id)),
                     proxy_url: format!("socks5://127.0.0.1:{}", existing.socks_port),
                     socks_port: existing.socks_port,
@@ -181,11 +207,24 @@ impl BrowserProxyManager {
         if let Some(old) = self.proxies.lock().remove(&key) {
             old.abort.abort();
         }
+        // Retire any cached per-origin loopback listeners for this surface when target config changed.
+        {
+            let mut origins = self.origins.lock();
+            origins.retain(|(sid, _, _), running| {
+                if sid == surface_id {
+                    running.abort.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
 
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let socks_port = listener.local_addr()?.port();
         let active_sockets = Arc::new(AtomicUsize::new(0));
         let task_target = target.clone();
+        let quic_cache = Arc::clone(&self.quic_conns);
 
         let handle = tokio::spawn(async move {
             loop {
@@ -198,9 +237,10 @@ impl BrowserProxyManager {
                 }
                 let counter = Arc::clone(&active_sockets);
                 let tgt = task_target.clone();
+                let qc = Arc::clone(&quic_cache);
                 counter.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(async move {
-                    let _ = handle_socks5_client(socket, &tgt).await;
+                    let _ = handle_socks5_client(socket, &tgt, &qc).await;
                     counter.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -216,11 +256,98 @@ impl BrowserProxyManager {
         );
 
         Ok(PreparedBrowserSurface {
+            surface_id: surface_id.to_string(),
             partition: format!("persist:agentsdock-browser-{}", sanitize_partition(surface_id)),
             proxy_url: format!("socks5://127.0.0.1:{socks_port}"),
             socks_port,
             bridge_proxy_prefix: format!("/__bridge/browser-proxy/{surface_id}"),
         })
+    }
+
+    /// Binds (or reuses) a dedicated loopback `127.0.0.1:<local_port>` L4 reverse proxy for
+    /// `(surface_id, remote_host, remote_port)` so WebKit `<webview>` iframes load remote apps
+    /// same-origin natively with full HTTP methods, Cookies, SSE, WebSocket HMR, and root-relative paths.
+    pub async fn resolve_origin_port(
+        &self,
+        surface_id: &str,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<u16> {
+        if remote_port == 0 {
+            bail!("remote port must be between 1 and 65535");
+        }
+        let target = self
+            .lookup_target(surface_id)
+            .ok_or_else(|| anyhow!("Browser surface not prepared"))?;
+
+        let normalized = remote_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let unwrapped = normalized.trim_start_matches('[').trim_end_matches(']');
+        if unwrapped.is_empty() || unwrapped.contains('%') || is_non_canonical_numeric_host(unwrapped) {
+            bail!("Blocked non-canonical host");
+        }
+        let ip_class = unwrapped.parse::<IpAddr>().ok().map(classify_ip);
+        if matches!(
+            ip_class,
+            Some(IpClassification::Unspecified | IpClassification::LinkLocal)
+        ) {
+            bail!("Blocked destination IP");
+        }
+        let is_loopback = ip_class == Some(IpClassification::Loopback) || is_loopback_hostname(unwrapped);
+        if !is_loopback && !target.all_hosts {
+            bail!("Direct host proxying not enabled for this surface");
+        }
+
+        let canonical_host = if is_loopback {
+            "127.0.0.1".to_string()
+        } else {
+            unwrapped.to_string()
+        };
+        let cache_key = (surface_id.to_string(), canonical_host.clone(), remote_port);
+        if let Some(existing) = self.origins.lock().get(&cache_key) {
+            return Ok(existing.local_port);
+        }
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let local_port = listener.local_addr()?.port();
+        let active_sockets = Arc::new(AtomicUsize::new(0));
+        let ws_host = if is_loopback { None } else { Some(canonical_host) };
+        let quic_cache = Arc::clone(&self.quic_conns);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                if active_sockets.load(Ordering::Relaxed) >= MAX_SOCKETS_PER_PROXY {
+                    drop(socket);
+                    continue;
+                }
+                let _ = socket.set_nodelay(true);
+                let counter = Arc::clone(&active_sockets);
+                let tgt = target.clone();
+                let host_opt = ws_host.clone();
+                let qc = Arc::clone(&quic_cache);
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _ = bridge_tcp_to_hub(socket, &tgt, remote_port, host_opt.as_deref(), &qc).await;
+                    counter.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        });
+
+        let mut origins = self.origins.lock();
+        if let Some(existing) = origins.get(&cache_key) {
+            handle.abort();
+            return Ok(existing.local_port);
+        }
+        origins.insert(
+            cache_key,
+            RunningOriginProxy {
+                local_port,
+                abort: handle.abort_handle(),
+            },
+        );
+        Ok(local_port)
     }
 
     pub fn lookup_target(&self, surface_id: &str) -> Option<BrowserProxyTarget> {
@@ -232,9 +359,15 @@ impl BrowserProxyManager {
     }
 
     pub fn dispose_all(&self) {
-        let mut guard = self.proxies.lock();
-        for (_, p) in guard.drain() {
+        for (_, p) in self.proxies.lock().drain() {
             p.abort.abort();
+        }
+        for (_, o) in self.origins.lock().drain() {
+            o.abort.abort();
+        }
+        for (_, (client, conn)) in self.quic_conns.lock().drain() {
+            conn.close(0u32.into(), b"dispose");
+            client.close();
         }
     }
 }
@@ -251,7 +384,11 @@ fn sanitize_partition(s: &str) -> String {
     }
 }
 
-async fn handle_socks5_client(mut sock: TcpStream, target: &BrowserProxyTarget) -> Result<()> {
+async fn handle_socks5_client(
+    mut sock: TcpStream,
+    target: &BrowserProxyTarget,
+    quic_cache: &QuicTunnelCache,
+) -> Result<()> {
     let mut header = [0u8; 2];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, sock.read_exact(&mut header)).await??;
     if header[0] != 5 {
@@ -328,10 +465,10 @@ async fn handle_socks5_client(mut sock: TcpStream, target: &BrowserProxyTarget) 
     let is_loopback = ip_class == Some(IpClassification::Loopback) || is_loopback_hostname(unwrapped);
     if is_loopback || target.all_hosts {
         let ws_host = if is_loopback { None } else { Some(unwrapped) };
-        match open_hub_browser_tunnel(target, port, ws_host).await {
-            Ok(ws) => {
+        match open_hub_tunnel_endpoint(target, port, ws_host, quic_cache).await {
+            Ok(endpoint) => {
                 sock.write_all(&REPLY_CONNECTED).await?;
-                bridge_tcp_and_ws(sock, ws).await;
+                bridge_tcp_and_endpoint(sock, endpoint).await;
                 Ok(())
             }
             Err(_) => {
@@ -369,6 +506,190 @@ async fn handle_socks5_client(mut sock: TcpStream, target: &BrowserProxyTarget) 
     }
 }
 
+pub fn encode_canonical_b64url(raw: &str) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TBL[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TBL[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TBL[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct QuicPortTunnelMeta<'a> {
+    auth_token: &'a str,
+    mode: &'static str,
+    session_id: &'a str,
+    port: u16,
+    host: Option<&'a str>,
+    priority: u8,
+}
+
+#[derive(Deserialize)]
+struct QuicTunnelRespMeta {
+    ok: bool,
+    status: u16,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+enum HubTunnelEndpoint {
+    Quic(quinn::SendStream, quinn::RecvStream),
+    WebSocket(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>),
+}
+
+async fn get_or_connect_quic_tunnel(
+    quic_cache: &QuicTunnelCache,
+    quic_addr: &str,
+    cert_fp: &str,
+) -> Result<quinn::Connection> {
+    let key = (quic_addr.to_string(), cert_fp.to_string());
+    if let Some((_, conn)) = quic_cache.lock().get(&key) {
+        if conn.close_reason().is_none() {
+            return Ok(conn.clone());
+        }
+    }
+    let sock_addr: SocketAddr = if let Ok(sa) = quic_addr.parse() {
+        sa
+    } else {
+        tokio::net::lookup_host(quic_addr)
+            .await?
+            .next()
+            .ok_or_else(|| anyhow!("failed to resolve QUIC address {quic_addr}"))?
+    };
+    let client = Arc::new(QuicClient::new_pinned(cert_fp)?);
+    let conn = client.connect(sock_addr, "agentsdock.local").await?;
+    let evicted = quic_cache.lock().insert(key, (client, conn.clone()));
+    if let Some((old_c, old_conn)) = evicted {
+        old_conn.close(0u32.into(), b"replaced");
+        old_c.close();
+    }
+    Ok(conn)
+}
+
+async fn open_hub_quic_port_tunnel(
+    target: &BrowserProxyTarget,
+    port: u16,
+    host: Option<&str>,
+    quic_cache: &QuicTunnelCache,
+) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+    let Some(qaddr) = target.quic_addr.as_deref().filter(|s| !s.trim().is_empty()) else {
+        bail!("QUIC address unavailable");
+    };
+    let Some(fp) = target
+        .cert_fingerprint_sha256
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        bail!("QUIC certificate fingerprint unavailable");
+    };
+
+    let conn = get_or_connect_quic_tunnel(quic_cache, qaddr, fp).await?;
+    let (mut send, mut recv) = match conn.open_bi().await {
+        Ok(pair) => pair,
+        Err(_) => {
+            quic_cache.lock().remove(&(qaddr.to_string(), fp.to_string()));
+            let fresh = get_or_connect_quic_tunnel(quic_cache, qaddr, fp).await?;
+            fresh.open_bi().await?
+        }
+    };
+
+    let meta = QuicPortTunnelMeta {
+        auth_token: &target.access_token,
+        mode: "port_tunnel",
+        session_id: &target.surface_id,
+        port,
+        host,
+        priority: 2,
+    };
+    let json = serde_json::to_vec(&meta)?;
+    let mut frame = Vec::with_capacity(6 + 4 + json.len());
+    frame.extend_from_slice(&FEDERATION_STREAM_MAGIC);
+    frame.push(FEDERATION_PROTO_VERSION);
+    frame.push(OP_FED_TUNNEL_STREAM);
+    frame.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&json);
+    send.write_all(&frame).await?;
+
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, recv.read_exact(&mut len_buf)).await??;
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    if resp_len > MAX_TUNNEL_META_BYTES {
+        bail!("QUIC tunnel response metadata too large");
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    if resp_len > 0 {
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, recv.read_exact(&mut resp_buf)).await??;
+    }
+    let resp: QuicTunnelRespMeta = serde_json::from_slice(&resp_buf)?;
+    if !resp.ok {
+        let _ = send.reset(0u32.into());
+        bail!(
+            "QUIC port tunnel rejected ({}): {}",
+            resp.status,
+            resp.error.unwrap_or_else(|| "denied".into())
+        );
+    }
+    Ok((send, recv))
+}
+
+async fn open_hub_tunnel_endpoint(
+    target: &BrowserProxyTarget,
+    port: u16,
+    host: Option<&str>,
+    quic_cache: &QuicTunnelCache,
+) -> Result<HubTunnelEndpoint> {
+    if let Ok((send, recv)) = open_hub_quic_port_tunnel(target, port, host, quic_cache).await {
+        return Ok(HubTunnelEndpoint::Quic(send, recv));
+    }
+    let ws = open_hub_browser_tunnel(target, port, host).await?;
+    Ok(HubTunnelEndpoint::WebSocket(ws))
+}
+
+async fn bridge_tcp_to_hub(
+    sock: TcpStream,
+    target: &BrowserProxyTarget,
+    port: u16,
+    host: Option<&str>,
+    quic_cache: &QuicTunnelCache,
+) -> Result<()> {
+    let endpoint = open_hub_tunnel_endpoint(target, port, host, quic_cache).await?;
+    bridge_tcp_and_endpoint(sock, endpoint).await;
+    Ok(())
+}
+
+async fn bridge_tcp_and_endpoint(sock: TcpStream, endpoint: HubTunnelEndpoint) {
+    match endpoint {
+        HubTunnelEndpoint::Quic(mut q_send, mut q_recv) => {
+            let (mut tcp_r, mut tcp_w) = sock.into_split();
+            let t1 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut tcp_r, &mut q_send).await;
+                let _ = q_send.finish();
+            });
+            let t2 = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut q_recv, &mut tcp_w).await;
+                let _ = tcp_w.shutdown().await;
+            });
+            let _ = tokio::join!(t1, t2);
+        }
+        HubTunnelEndpoint::WebSocket(ws) => {
+            bridge_tcp_and_ws(sock, ws).await;
+        }
+    }
+}
+
 pub async fn open_hub_browser_tunnel(
     target: &BrowserProxyTarget,
     port: u16,
@@ -382,23 +703,27 @@ pub async fn open_hub_browser_tunnel(
     } else {
         format!("ws://{base}")
     };
+    // Matches `agentsdock-server-rs/src/port_tunnel.rs` and `server/agent_server.py`:
+    // `/api/sessions/:id/ports/:port/tunnel/ws` with subprotocol-only token auth (Authorization header is forbidden).
     let mut url = format!(
-        "{ws_base}/api/surfaces/{}/browser-tunnel?port={port}",
+        "{ws_base}/api/sessions/{}/ports/{port}/tunnel/ws",
         crate::state::pct_encode(&target.surface_id)
     );
     if let Some(h) = host {
-        url.push_str("&host=");
+        url.push_str("?host=");
         url.push_str(&crate::state::pct_encode(h));
     }
     let mut req = url.into_client_request()?;
-    if !target.access_token.is_empty() {
-        req.headers_mut().insert(
-            "Authorization",
-            format!("Bearer {}", target.access_token).parse()?,
-        );
-    }
+    let protos = if !target.access_token.is_empty() {
+        format!(
+            "{PORT_TUNNEL_PROTOCOL}, {TOKEN_SUBPROTOCOL_PREFIX}{}",
+            encode_canonical_b64url(&target.access_token)
+        )
+    } else {
+        PORT_TUNNEL_PROTOCOL.to_string()
+    };
     req.headers_mut()
-        .insert("Sec-WebSocket-Protocol", "agentsdock-port-tunnel-v1".parse()?);
+        .insert("Sec-WebSocket-Protocol", protos.parse()?);
     let (ws, _) = tokio_tungstenite::connect_async(req)
         .await
         .map_err(|e| anyhow!("browser tunnel connect failed: {e}"))?;
@@ -412,7 +737,7 @@ async fn bridge_tcp_and_ws(
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (mut r, mut w) = sock.into_split();
     let t1 = tokio::spawn(async move {
-        let mut buf = vec![0u8; 16384];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
             match r.read(&mut buf).await {
                 Ok(0) | Err(_) => break,

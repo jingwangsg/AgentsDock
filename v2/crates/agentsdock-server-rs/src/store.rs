@@ -446,6 +446,10 @@ impl ServerStore {
         self.http_port.store(port, Ordering::Release);
     }
 
+    pub fn http_port(&self) -> u16 {
+        self.http_port.load(Ordering::Acquire)
+    }
+
     pub fn http_origin(&self) -> String {
         let port = self.http_port.load(Ordering::Acquire);
         if port > 0 {

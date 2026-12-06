@@ -1486,6 +1486,13 @@ impl DesktopHostState {
             .unwrap_or(false)
     }
 
+    pub fn profile_quic_target(&self, profile_id: &str) -> (Option<String>, Option<String>) {
+        let rt = self.runtimes.read();
+        rt.get(profile_id)
+            .map(|r| (r.quic_addr.clone(), r.cert_fingerprint_sha256.clone()))
+            .unwrap_or((None, None))
+    }
+
     pub fn hub_local_token_files(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(home) = std::env::var("HOME") {

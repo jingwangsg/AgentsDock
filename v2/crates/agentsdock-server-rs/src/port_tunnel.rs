@@ -25,8 +25,8 @@ const MAX_GLOBAL_DEFAULT: usize = 256;
 const MAX_PER_SESSION_DEFAULT: usize = 64;
 const MAX_CLIENT_FRAME_BYTES: usize = 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
-const FLOW_CHUNK_BYTES: usize = 16 * 1024;
-const FLOW_WINDOW_BYTES: usize = 256 * 1024;
+const FLOW_CHUNK_BYTES: usize = 64 * 1024;
+const FLOW_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const ERROR_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -113,7 +113,7 @@ impl TunnelRegistry {
     }
 }
 
-struct SlotGuard {
+pub struct SlotGuard {
     registry: Arc<TunnelRegistry>,
     session_id: String,
     tunnel_id: u64,
@@ -314,6 +314,89 @@ struct TunnelQuery {
     #[serde(default)] flow_control: bool,
 }
 
+/// Validates session/surface admission, port rules, DNS/IP SSRF policy, and slot limits,
+/// then opens a TCP connection to the target destination. Shared by WebSocket port tunnels
+/// and native QUIC `OP_FED_TUNNEL_STREAM` tunnels so both transports enforce identical guards.
+pub async fn open_validated_port_tunnel(
+    store: &ServerStore,
+    session_id: &str,
+    port_str: &str,
+    host: Option<&str>,
+) -> Result<(TcpStream, SlotGuard, watch::Receiver<Option<(u16, String)>>), (u16, String)> {
+    let is_browser = session_id.starts_with("browser_");
+    let target_port = parse_tunnel_port(port_str, is_browser)
+        .map_err(|e| (CLOSE_INVALID_REQUEST, e.to_string()))?;
+    let target_host = validate_host_input(host, is_browser)
+        .map_err(|e| (CLOSE_INVALID_REQUEST, e.to_string()))?;
+
+    let reg = registry_for(store.server_identity());
+    let (slot_guard, retire_rx) = reg.reserve(session_id).map_err(|err| match err {
+        "shutdown" => (CLOSE_SHUTDOWN, "AgentsServer is shutting down".to_string()),
+        limit => (CLOSE_LIMIT, format!("Port tunnel {limit} connection limit reached")),
+    })?;
+
+    if let Some((code, msg)) = verify_session_active(store, session_id, is_browser) {
+        return Err((code, msg.to_string()));
+    }
+
+    // Resolve DNS (or parse IP literal) and validate EVERY resolved IP against SSRF policy.
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = target_host.parse::<IpAddr>() {
+        validate_tunnel_ip(ip, is_browser)
+            .map_err(|e| (CLOSE_INVALID_REQUEST, e.to_string()))?;
+        vec![SocketAddr::new(ip, target_port)]
+    } else {
+        let lookup = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((target_host.as_str(), target_port)),
+        )
+        .await;
+        match lookup {
+            Ok(Ok(iter)) => {
+                let mut list = Vec::new();
+                for sa in iter {
+                    validate_tunnel_ip(sa.ip(), is_browser)
+                        .map_err(|e| (CLOSE_INVALID_REQUEST, e.to_string()))?;
+                    if !list.contains(&sa) {
+                        list.push(sa);
+                    }
+                }
+                if list.is_empty() {
+                    return Err((CLOSE_UNREACHABLE, "No service is reachable at the destination".to_string()));
+                }
+                list
+            }
+            Ok(Err(_)) | Err(_) => {
+                return Err((CLOSE_UNREACHABLE, "Destination host resolution failed or timed out".to_string()));
+            }
+        }
+    };
+
+    let mut stream = None;
+    for sa in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
+            Ok(Ok(s)) => {
+                stream = Some(s);
+                break;
+            }
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                return Err((CLOSE_UNREACHABLE, "Destination connection timed out".to_string()));
+            }
+        }
+    }
+    let Some(stream) = stream else {
+        return Err((CLOSE_UNREACHABLE, "No service is reachable at the destination".to_string()));
+    };
+
+    // Re-verify session was not archived/deleted while TCP connect was in flight.
+    if let Some((code, msg)) = verify_session_active(store, session_id, is_browser) {
+        drop(stream);
+        return Err((code, msg.to_string()));
+    }
+    let _ = stream.set_nodelay(true);
+    Ok((stream, slot_guard, retire_rx))
+}
+
 async fn port_tunnel_ws(
     ws: WebSocketUpgrade,
     State(store): State<Arc<ServerStore>>,
@@ -325,7 +408,6 @@ async fn port_tunnel_ws(
     let protos = requested_protocols(&headers);
     let proto_ok = protos.iter().filter(|p| p.as_str() == PORT_TUNNEL_PROTOCOL).count() == 1;
     let authorized = port_tunnel_authorized(&store, &headers, raw_query.as_deref(), &protos);
-    let is_browser = session_id.starts_with("browser_");
 
     // NEVER acquire a slot before on_upgrade! Slot acquisition happens exclusively inside on_upgrade with RAII Drop guard.
     let ws = ws.max_message_size(MAX_CLIENT_FRAME_BYTES);
@@ -339,82 +421,20 @@ async fn port_tunnel_ws(
             send_close_and_drain(&mut socket, CLOSE_PROTOCOL_REQUIRED, "WebSocket protocol agentsdock-port-tunnel-v1 is required", ERROR_CLOSE_TIMEOUT).await;
             return;
         }
-        let target_port = match parse_tunnel_port(&port_str, is_browser) {
-            Ok(p) => p,
-            Err(e) => { send_close_and_drain(&mut socket, CLOSE_INVALID_REQUEST, e, ERROR_CLOSE_TIMEOUT).await; return; }
-        };
-        let target_host = match validate_host_input(q.host.as_deref(), is_browser) {
-            Ok(h) => h,
-            Err(e) => { send_close_and_drain(&mut socket, CLOSE_INVALID_REQUEST, e, ERROR_CLOSE_TIMEOUT).await; return; }
-        };
-
-        let reg = registry_for(store.server_identity());
-        let (_slot_guard, mut retire_rx) = match reg.reserve(&session_id) {
-            Ok(pair) => pair,
-            Err("shutdown") => { send_close_and_drain(&mut socket, CLOSE_SHUTDOWN, "AgentsServer is shutting down", ERROR_CLOSE_TIMEOUT).await; return; }
-            Err(limit) => { send_close_and_drain(&mut socket, CLOSE_LIMIT, &format!("Port tunnel {limit} connection limit reached"), ERROR_CLOSE_TIMEOUT).await; return; }
-        };
-
-        if let Some((code, msg)) = verify_session_active(&store, &session_id, is_browser) {
-            send_close_and_drain(&mut socket, code, msg, ERROR_CLOSE_TIMEOUT).await;
-            return;
-        }
-
-        // Resolve DNS (or parse IP literal) and validate EVERY resolved IP against SSRF policy
-        let addrs: Vec<SocketAddr> = if let Ok(ip) = target_host.parse::<IpAddr>() {
-            if let Err(e) = validate_tunnel_ip(ip, is_browser) {
-                send_close_and_drain(&mut socket, CLOSE_INVALID_REQUEST, e, ERROR_CLOSE_TIMEOUT).await;
+        let (stream, _slot_guard, mut retire_rx) = match open_validated_port_tunnel(
+            &store,
+            &session_id,
+            &port_str,
+            q.host.as_deref(),
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err((code, msg)) => {
+                send_close_and_drain(&mut socket, code, &msg, ERROR_CLOSE_TIMEOUT).await;
                 return;
             }
-            vec![SocketAddr::new(ip, target_port)]
-        } else {
-            let lookup = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((target_host.as_str(), target_port))).await;
-            match lookup {
-                Ok(Ok(iter)) => {
-                    let mut list = Vec::new();
-                    for sa in iter {
-                        if let Err(e) = validate_tunnel_ip(sa.ip(), is_browser) {
-                            send_close_and_drain(&mut socket, CLOSE_INVALID_REQUEST, e, ERROR_CLOSE_TIMEOUT).await;
-                            return;
-                        }
-                        if !list.contains(&sa) { list.push(sa); }
-                    }
-                    if list.is_empty() {
-                        send_close_and_drain(&mut socket, CLOSE_UNREACHABLE, "No service is reachable at the destination", ERROR_CLOSE_TIMEOUT).await;
-                        return;
-                    }
-                    list
-                }
-                Ok(Err(_)) | Err(_) => {
-                    send_close_and_drain(&mut socket, CLOSE_UNREACHABLE, "Destination host resolution failed or timed out", ERROR_CLOSE_TIMEOUT).await;
-                    return;
-                }
-            }
         };
-
-        let mut stream = None;
-        for sa in addrs {
-            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
-                Ok(Ok(s)) => { stream = Some(s); break; }
-                Ok(Err(_)) => continue,
-                Err(_) => {
-                    send_close_and_drain(&mut socket, CLOSE_UNREACHABLE, "Destination connection timed out", ERROR_CLOSE_TIMEOUT).await;
-                    return;
-                }
-            }
-        }
-        let Some(stream) = stream else {
-            send_close_and_drain(&mut socket, CLOSE_UNREACHABLE, "No service is reachable at the destination", ERROR_CLOSE_TIMEOUT).await;
-            return;
-        };
-
-        // Re-verify session was not archived/deleted while TCP connect was in flight
-        if let Some((code, msg)) = verify_session_active(&store, &session_id, is_browser) {
-            drop(stream);
-            send_close_and_drain(&mut socket, code, msg, ERROR_CLOSE_TIMEOUT).await;
-            return;
-        }
-        let _ = stream.set_nodelay(true);
         if q.flow_control {
             if socket.send(Message::Text(r#"{"type": "flow_control"}"#.into())).await.is_err() { return; }
         }

@@ -113,18 +113,29 @@ enum PreloadBridgeScript {
             `agentsdock-media://absolute/${enc(profileId)}/${profileGeneration}/${enc(sessionId)}/${enc(path)}`;
 
           // Polyfill Electron's <webview> tag cleanly in WebKit for BrowserSurface.tsx
-          // without violating CustomElementRegistry's hyphen requirement. Remote loopback URLs
-          // are tunneled via /__bridge/browser-proxy/<surfaceId> when prepared.
+          // without violating CustomElementRegistry's hyphen requirement. Remote URLs are
+          // bound to a per-surface dedicated loopback origin (`127.0.0.1:<port>`) backed by
+          // QUIC MuxTunnel / Hub port-tunnel so POST/Cookies/SSE/WebSocket HMR/relative assets work natively.
           const preparedBrowserSurfaces = new Map();
-          function rewriteProxiedUrl(partition, rawUrl) {
+          async function resolveProxiedUrl(partition, rawUrl) {
             const urlStr = String(rawUrl || '');
             const info = partition ? preparedBrowserSurfaces.get(partition) : null;
-            if (!info || !info.bridgeProxyPrefix) return urlStr;
+            if (!info) return urlStr;
             try {
               const u = new URL(urlStr);
+              if (u.protocol !== 'http:' && u.protocol !== 'https:') return urlStr;
               const h = (u.hostname || '').toLowerCase();
               const isLoop = h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h.endsWith('.localhost');
-              if (isLoop) {
+              if (isLoop && info.surfaceId && u.protocol === 'http:') {
+                const port = Number(u.port || 80);
+                try {
+                  const origin = await invoke('surfaces:browser:resolve-origin', info.surfaceId, h, port);
+                  if (origin && origin.origin) {
+                    return origin.origin + u.pathname + u.search + u.hash;
+                  }
+                } catch (_) {}
+              }
+              if (isLoop && info.bridgeProxyPrefix) {
                 return BRIDGE_BASE + info.bridgeProxyPrefix
                   + '?bridge_token=' + encodeURIComponent(BRIDGE_TOKEN)
                   + '&target=' + encodeURIComponent(urlStr);
@@ -148,7 +159,7 @@ enum PreloadBridgeScript {
             el.loadURL = async (url) => {
               el.__url = String(url || '');
               const part = el.getAttribute('partition') || '';
-              f.src = rewriteProxiedUrl(part, el.__url);
+              f.src = await resolveProxiedUrl(part, el.__url);
             };
             el.reload = () => { if (el.__url) void el.loadURL(el.__url); };
             el.stop = () => {};

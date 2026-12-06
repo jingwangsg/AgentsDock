@@ -265,7 +265,7 @@ async fn handle_canvas_page(
 }
 
 /// Authenticated loopback HTTP bridge for WebKit `<webview>` iframes loading remote
-/// loopback URLs through a prepared BrowserProxy surface tunnel.
+/// URLs through a prepared BrowserProxy surface's dedicated loopback origin listener.
 async fn handle_browser_proxy_http(
     State(state): State<Arc<DesktopHostState>>,
     headers: HeaderMap,
@@ -283,59 +283,46 @@ async fn handle_browser_proxy_http(
         _ => return (StatusCode::BAD_REQUEST, "Only http/https URLs are supported").into_response(),
     };
     let host = parsed.host_str().unwrap_or("");
-    if browser_proxy::is_non_canonical_numeric_host(host) {
-        return (StatusCode::FORBIDDEN, "Blocked non-canonical host").into_response();
-    }
-    let Some(target_cfg) = state.browser_proxy.lookup_target(&surface_id) else {
-        return (StatusCode::NOT_FOUND, "Browser surface not prepared").into_response();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let local_port = match state
+        .browser_proxy
+        .resolve_origin_port(&surface_id, host, port)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("not prepared") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return (status, msg).into_response();
+        }
     };
-    let is_loop = browser_proxy::is_loopback_hostname(host);
-    if is_loop || target_cfg.all_hosts {
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let ws_host = if is_loop { None } else { Some(host) };
-        // Open single-shot HTTP/1.1 request over the Hub WebSocket tunnel!
-        let Ok(mut ws) = browser_proxy::open_hub_browser_tunnel(&target_cfg, port, ws_host).await else {
-            return (StatusCode::BAD_GATEWAY, "Failed to open remote browser tunnel").into_response();
-        };
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message as WsMessage;
-        let path_q = match parsed.query() {
-            Some(qs) => format!("{}?{qs}", parsed.path()),
-            None => parsed.path().to_string(),
-        };
-        let req_bytes = format!(
-            "GET {path_q} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
-        );
-        if ws.send(WsMessage::Binary(req_bytes.into_bytes())).await.is_err() {
-            return (StatusCode::BAD_GATEWAY, "Tunnel write failed").into_response();
-        }
-        let mut raw = Vec::new();
-        while let Some(Ok(msg)) = ws.next().await {
-            if let WsMessage::Binary(b) = msg {
-                raw.extend_from_slice(&b);
-                if raw.len() > 8 * 1024 * 1024 {
-                    break;
-                }
+    let path_q = match parsed.query() {
+        Some(qs) => format!("{}?{qs}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    let scheme = parsed.scheme();
+    let local_url = format!("{scheme}://127.0.0.1:{local_port}{path_q}");
+    match state
+        .http
+        .get(&local_url)
+        .header(header::HOST, format!("{host}:{port}"))
+        .send()
+        .await
+    {
+        Ok(upstream) => {
+            let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut resp_headers = HeaderMap::new();
+            if let Some(ct) = upstream.headers().get(header::CONTENT_TYPE) {
+                resp_headers.insert(header::CONTENT_TYPE, ct.clone());
             }
+            (status, resp_headers, Body::from_stream(upstream.bytes_stream())).into_response()
         }
-        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&raw[..split]);
-            let body = raw[split + 4..].to_vec();
-            let mut ct = "text/html; charset=utf-8".to_string();
-            for line in head.lines().skip(1) {
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.eq_ignore_ascii_case("content-type") {
-                        ct = v.trim().to_string();
-                    }
-                }
-            }
-            let hv = HeaderValue::from_str(&ct)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            return (StatusCode::OK, [(header::CONTENT_TYPE, hv)], body).into_response();
-        }
-        return (StatusCode::BAD_GATEWAY, "Invalid upstream HTTP response").into_response();
+        Err(_) => (StatusCode::BAD_GATEWAY, "Failed to proxy through remote browser tunnel").into_response(),
     }
-    (StatusCode::FORBIDDEN, "Direct host proxying not enabled for this surface").into_response()
 }
 
 async fn serve_index(State(state): State<Arc<DesktopHostState>>) -> Response {
@@ -804,6 +791,8 @@ mod tests {
                     access_token: "tok".to_string(),
                     surface_id: "surf-test".to_string(),
                     all_hosts: false,
+                    quic_addr: None,
+                    cert_fingerprint_sha256: None,
                 },
             )
             .await
@@ -948,6 +937,115 @@ mod tests {
 
         state.shutdown();
         let _ = tx.send(());
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_e2e_quic_and_ws_fallback_with_dedicated_origin_post_and_websocket() {
+        use axum::extract::ws::{Message as AxMsg, WebSocketUpgrade};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+        // 1. Start an upstream local dev app behind the Hub supporting GET, POST, and WebSocket HMR.
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = app_listener.local_addr().unwrap().port();
+        let dev_app = Router::new()
+            .route("/", get(|| async { "<html><script src=\"/assets/app.js\"></script></html>" }))
+            .route("/assets/app.js", get(|| async { "console.log('root-relative-ok');" }))
+            .route("/api/echo", post(|body: String| async move { format!("posted:{body}") }))
+            .route("/hmr", get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut s| async move {
+                    if let Some(Ok(AxMsg::Text(t))) = s.recv().await {
+                        let _ = s.send(AxMsg::Text(format!("hmr:{t}"))).await;
+                    }
+                })
+            }));
+        let app_task = tokio::spawn(async move {
+            let _ = axum::serve(app_listener, dev_app).await;
+        });
+
+        // 2. Start a real Rust Hub (HTTP + ADK2/ADKF QUIC) and create a browser surface.
+        let srv_dir = tempfile::tempdir().unwrap();
+        let tok = "browser-e2e-token-0123456789abcdef";
+        let server = RunningServer::start(agentsdock_server_rs::ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: srv_dir.path().to_path_buf(),
+            auth_token: tok.to_string(),
+            server_name: "Browser E2E Hub".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let surf_resp: Value = client
+            .post(format!("http://{}/api/surfaces", server.http_addr))
+            .header("X-AgentsDock-Token", tok)
+            .json(&json!({ "kind": "browser", "title": "Vite App", "url": format!("http://127.0.0.1:{app_port}/") }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let surf_id = surf_resp["surface"]["id"].as_str().unwrap().to_string();
+        assert!(surf_id.starts_with("browser_"), "unexpected surface id: {surf_resp}");
+
+        // 3. Test Mode A: Native QUIC OP_FED_TUNNEL_STREAM dedicated loopback origin (GET + root-relative asset + POST + WS HMR!)
+        let mgr = browser_proxy::BrowserProxyManager::new();
+        mgr.prepare_surface(
+            &surf_id,
+            browser_proxy::BrowserProxyTarget {
+                profile_id: "p1".into(),
+                hub_base_url: format!("http://{}", server.http_addr),
+                access_token: tok.into(),
+                surface_id: surf_id.clone(),
+                all_hosts: false,
+                quic_addr: Some(server.quic_addr.to_string()),
+                cert_fingerprint_sha256: Some(server.quic_cert_fingerprint.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let origin_port_quic = mgr.resolve_origin_port(&surf_id, "localhost", app_port).await.unwrap();
+        let html = client.get(format!("http://127.0.0.1:{origin_port_quic}/")).send().await.unwrap().text().await.unwrap();
+        assert!(html.contains("/assets/app.js"));
+        let asset = client.get(format!("http://127.0.0.1:{origin_port_quic}/assets/app.js")).send().await.unwrap().text().await.unwrap();
+        assert_eq!(asset, "console.log('root-relative-ok');");
+        let posted = client.post(format!("http://127.0.0.1:{origin_port_quic}/api/echo")).body("hello-quic").send().await.unwrap().text().await.unwrap();
+        assert_eq!(posted, "posted:hello-quic");
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{origin_port_quic}/hmr")).await.unwrap();
+        ws.send(TungMsg::Text("reload".into())).await.unwrap();
+        let ws_reply = ws.next().await.unwrap().unwrap();
+        assert_eq!(ws_reply, TungMsg::Text("hmr:reload".into()));
+        let _ = ws.close(None).await;
+
+        // 4. Test Mode B: WS fallback (/api/sessions/:id/ports/:port/tunnel/ws + subprotocol token auth, NO QUIC)
+        mgr.prepare_surface(
+            &surf_id,
+            browser_proxy::BrowserProxyTarget {
+                profile_id: "p1".into(),
+                hub_base_url: format!("http://{}", server.http_addr),
+                access_token: tok.into(),
+                surface_id: surf_id.clone(),
+                all_hosts: false,
+                quic_addr: None,
+                cert_fingerprint_sha256: None,
+            },
+        )
+        .await
+        .unwrap();
+        let origin_port_ws = mgr.resolve_origin_port(&surf_id, "127.0.0.1", app_port).await.unwrap();
+        let posted_ws = client.post(format!("http://127.0.0.1:{origin_port_ws}/api/echo")).body("hello-ws").send().await.unwrap().text().await.unwrap();
+        assert_eq!(posted_ws, "posted:hello-ws");
+
+        // 5. SSRF guard blocks metadata IP on resolve_origin_port.
+        assert!(mgr.resolve_origin_port(&surf_id, "169.254.169.254", 80).await.is_err());
+
+        mgr.dispose_all();
+        app_task.abort();
         server.shutdown();
     }
 }

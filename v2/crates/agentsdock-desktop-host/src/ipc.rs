@@ -514,15 +514,31 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
                 None => state.active_profile()?,
             };
             let all_hosts = state.server_supports_browser_tunnel_hosts(&profile.id);
+            let (quic_addr, cert_fingerprint_sha256) = state.profile_quic_target(&profile.id);
             let target = crate::browser_proxy::BrowserProxyTarget {
                 profile_id: profile.id,
                 hub_base_url: profile.server_url,
                 access_token: profile.access_token,
                 surface_id: surface_id.to_string(),
                 all_hosts,
+                quic_addr,
+                cert_fingerprint_sha256,
             };
             let prepared = state.browser_proxy.prepare_surface(surface_id, target).await?;
             Ok(serde_json::to_value(prepared)?)
+        }
+        "surfaces:browser:resolve-origin" => {
+            let surface_id = arg_str(args, 0);
+            let remote_host = arg_str(args, 1);
+            let remote_port = arg_val(args, 2).as_u64().unwrap_or(0) as u16;
+            let local_port = state
+                .browser_proxy
+                .resolve_origin_port(surface_id, remote_host, remote_port)
+                .await?;
+            Ok(json!({
+                "localPort": local_port,
+                "origin": format!("http://127.0.0.1:{local_port}"),
+            }))
         }
 
         "folders:set-order" => {
