@@ -622,6 +622,82 @@ mod tests {
             .unwrap();
         assert_eq!(timeline["ok"], true, "timeline failed: {timeline}");
 
+        // 4b. Verify sessions:rewind IPC over real HTTP boundary (including stale_latest_seq auto-retry)
+        let _r1 = server.store.append_event(
+            &sid,
+            agentsdock_proto::Event {
+                event_type: "turn_started".into(),
+                run_id: Some("run-1".into()),
+                prompt: Some("keep me".into()),
+                ..Default::default()
+            },
+            4096,
+        ).unwrap();
+        let _r2 = server.store.append_event(
+            &sid,
+            agentsdock_proto::Event {
+                event_type: "turn_finished".into(),
+                run_id: Some("run-1".into()),
+                result_text: Some("ok 1".into()),
+                ..Default::default()
+            },
+            4096,
+        ).unwrap();
+        let r3 = server.store.append_event(
+            &sid,
+            agentsdock_proto::Event {
+                event_type: "turn_started".into(),
+                run_id: Some("run-2".into()),
+                prompt: Some("revert me".into()),
+                ..Default::default()
+            },
+            4096,
+        ).unwrap();
+        let r4 = server.store.append_event(
+            &sid,
+            agentsdock_proto::Event {
+                event_type: "turn_finished".into(),
+                run_id: Some("run-2".into()),
+                result_text: Some("bad reply".into()),
+                ..Default::default()
+            },
+            4096,
+        ).unwrap();
+
+        // Pass stale expected_latest_seq=1 to exercise automatic 409 stale_latest_seq retry + confirmed=true.
+        let rewound: Value = client
+            .post(format!("{base}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({ "channel": "sessions:rewind", "args": [sid, "run-2", 1, r3.seq] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rewound["ok"], true, "rewind IPC failed: {rewound}");
+        assert_eq!(rewound["result"]["from_seq"], r3.seq);
+        assert_eq!(rewound["result"]["through_seq"], r4.seq);
+        assert_eq!(rewound["result"]["removed_events"], 2);
+
+        let after_rewind: Value = client
+            .post(format!("{base}/__bridge/ipc"))
+            .header("X-AgentsDock-Bridge-Token", &bridge_token)
+            .json(&json!({ "channel": "timeline:open", "args": [sid] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let kept_prompts: Vec<&str> = after_rewind["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("prompt").and_then(|p| p.as_str()))
+            .collect();
+        assert_eq!(kept_prompts, vec!["keep me"], "reverted prompt must be gone, not appended");
+
         // 5. Preferences round-trip
         let _: Value = client
             .post(format!("{base}/__bridge/ipc"))

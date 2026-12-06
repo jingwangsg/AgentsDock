@@ -12,7 +12,7 @@ import { effectiveFileContentType } from '@shared/file-content-type'
 import { localSessionImportSupported } from '@shared/local-session-import'
 import type { AgentCrossChatRoute, AgentTeamMailRoute, AgentTeamMailRoutesSnapshot, AgentFile, Backend, ChatReference, ChatReferenceAction, ChatSearchTarget, CrossServerChats, Event as AgentEvent, Health, NativeFileRef, NewAgentSettings, ProviderCommand, ProviderCommandSelection, ProviderCommandsSnapshot, QueuedTurn, RuntimeCatalog, Session, TeamReference } from '@shared/types'
 import { teamAllServersAliasAvailable, teamBulletinAliasAvailable, type TeamNetworkServer } from '@shared/team-network'
-import { chatBackendChoice, chatBackendSelection, codexCustomProviderAvailable, cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeDiagnosticFor, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeSelectionError, selectableChatBackendChoices, selectableChatBackends } from '@shared/runtime-catalog'
+import { chatBackendChoice, chatBackendSelection, codexCustomProviderAvailable, cursorBackendAvailable, cursorBackendUnavailableReason, runtimeCatalogOptions, runtimeDiagnosticFor, runtimeEffortAfterModelChange, runtimeEffortOptions, runtimeModelLockReason, runtimeSelectionError, selectableChatBackendChoices, selectableChatBackends } from '@shared/runtime-catalog'
 import { trackEvent } from '../lib/analytics'
 import { backendLabel, formatBytes, runtimeLabel } from '../lib/format'
 import { CodexModelDiscovery } from './CodexModelDiscovery'
@@ -124,6 +124,7 @@ import { CursorGoalControls, useCursorGoalsAvailable } from './CursorGoalControl
 import { openCodeProviderCommandsAvailable } from '@shared/opencode'
 import { opencodeBackendAvailable, opencodeBackendUnavailableReason } from '@shared/runtime-catalog'
 import { RuntimeHealthNotice } from './RuntimeHealth'
+import { useSustainedRuntimeFailure } from '../lib/runtime-warning-delay'
 import { MediaPreviewDialog } from './MediaGrid'
 import { useNoHealthConnectionLabel } from './ServerSelector'
 import { ShortcutTooltip } from './ShortcutTooltip'
@@ -859,6 +860,24 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
   const composerTeamReferencesSupported = (teamReferences.length === 0 || teamMentionsSupported) && !unsupportedAllServersReference
   const referencesSupported = chatReferencesSupported && composerTeamReferencesSupported
   const selectedRuntimeError = sessionRuntimeAdmissionError(session, health, catalog)
+  const lockedModelError = session ? runtimeModelLockReason(catalog, session.backend, session.model) : null
+  const runtimeWarningScopeKey = JSON.stringify([
+    activeProfileId,
+    profileGeneration,
+    serverIdentity,
+    session?.backend ?? '',
+    session?.codex_provider ?? 'default',
+    session?.model ?? '',
+  ])
+  const sustainedRuntimeError = useSustainedRuntimeFailure(
+    runtimeWarningScopeKey,
+    Boolean(selectedRuntimeError && !lockedModelError),
+  )
+  const visibleRuntimeError = lockedModelError
+    ? selectedRuntimeError
+    : sustainedRuntimeError
+      ? selectedRuntimeError
+      : null
   const canSend = !writeDisabled && !selectedRuntimeError && !admitting && uploadPaths.length === 0 && referencesSupported && (Boolean(draft.trim()) || uploads.length > 0)
   const codexControls = health?.capabilities?.codex_controls
   const claudeControls = health?.capabilities?.claude_controls
@@ -2137,7 +2156,7 @@ export const Composer = memo(function Composer({ dropActive = false, sessionId, 
       {(uploads.length > 0 || uploadPaths.length > 0) && <AttachmentShelf sessionId={session.id} profileId={activeProfileId} profileGeneration={profileGeneration} files={uploads} pending={uploadPaths} />}
       <RuntimeHealthNotice backend={session.backend} codexProvider={session.codex_provider} sessionId={session.id} />
       {editingTurn && <span className="composer-sync-status composer-editing-turn" role="status">{t('composer.rewind.editingTurn')} <button type="button" className="quiet-button" onClick={cancelEditingTurn}>{t('composer.rewind.cancel')}</button></span>}
-      {selectedRuntimeError && <span className="chat-reference-warning">{selectedRuntimeError}</span>}
+      {visibleRuntimeError && <span className="chat-reference-warning">{visibleRuntimeError}</span>}
       {activeInboundDeliveryKind && <span className={activeInboundDeliveryKind === 'unknown' ? 'composer-sync-status' : 'chat-reference-warning'} role="status">{activeInboundDeliveryKind === 'unknown'
         ? t("ui.Composer.Composer.an_active_turn_is_running_while_chat_sync__2265ac1")
         : activeInboundDeliveryKind === 'secure_peer'

@@ -138,6 +138,7 @@ pub struct DesktopHostState {
     terminals: Mutex<HashMap<String, ActiveTerminal>>,
     ports: Mutex<HashMap<String, ActivePortTunnel>>,
     hub_ws_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    runtime_retry_abort: Mutex<Option<tokio::task::AbortHandle>>,
     session_ws_aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     group_ws_aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
@@ -219,6 +220,7 @@ impl DesktopHostState {
             terminals: Mutex::new(HashMap::new()),
             ports: Mutex::new(HashMap::new()),
             hub_ws_abort: Mutex::new(None),
+            runtime_retry_abort: Mutex::new(None),
             session_ws_aborts: Mutex::new(HashMap::new()),
             group_ws_aborts: Mutex::new(HashMap::new()),
         });
@@ -368,6 +370,9 @@ impl DesktopHostState {
         }
         *self.active_profile_id.write() = profile_id.to_string();
         self.profile_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(old) = self.runtime_retry_abort.lock().take() {
+            old.abort();
+        }
         self.persist_profiles();
         self.emit_profiles_snapshot();
         self.spawn_hub_event_stream();
@@ -506,14 +511,14 @@ impl DesktopHostState {
     }
 
     /// Perform an authenticated JSON HTTP request against the active (or specified) Hub profile.
-    pub async fn hub_json(
+    pub async fn hub_json_with_status(
         &self,
         profile_override: Option<&str>,
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
         auth_mode: HubAuthMode,
-    ) -> Result<Value> {
+    ) -> Result<(u16, Value)> {
         let profile = match profile_override {
             Some(pid) => self
                 .profile_by_id(pid)
@@ -538,28 +543,46 @@ impl DesktopHostState {
         let resp = req.send().await.with_context(|| format!("HTTP request failed: {url}"))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let detail = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    v.get("detail")
-                        .or_else(|| v.get("error"))
-                        .or_else(|| v.get("message"))
-                        .and_then(|d| d.as_str().map(String::from))
-                })
-                .unwrap_or_else(|| {
-                    if text.is_empty() {
-                        format!("HTTP {}", status.as_u16())
-                    } else {
-                        text.chars().take(240).collect()
-                    }
-                });
-            return Err(anyhow!("{detail}"));
+        let parsed = if text.trim().is_empty() || status == reqwest::StatusCode::NO_CONTENT {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text))
+        };
+        Ok((status.as_u16(), parsed))
+    }
+
+    pub fn format_hub_error(status: u16, parsed: &Value) -> String {
+        let from_field = parsed
+            .get("detail")
+            .or_else(|| parsed.get("error"))
+            .or_else(|| parsed.get("message"))
+            .and_then(|d| {
+                d.as_str()
+                    .map(String::from)
+                    .or_else(|| d.get("message").and_then(|m| m.as_str()).map(String::from))
+            });
+        from_field.unwrap_or_else(|| match parsed {
+            Value::String(s) if !s.is_empty() => s.chars().take(240).collect(),
+            Value::Null => format!("HTTP {status}"),
+            other => other.to_string().chars().take(240).collect(),
+        })
+    }
+
+    pub async fn hub_json(
+        &self,
+        profile_override: Option<&str>,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        auth_mode: HubAuthMode,
+    ) -> Result<Value> {
+        let (status, parsed) = self
+            .hub_json_with_status(profile_override, method, path, body, auth_mode)
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(anyhow!("{}", Self::format_hub_error(status, &parsed)));
         }
-        if text.trim().is_empty() || status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str::<Value>(&text).or_else(|_| Ok(Value::String(text)))
+        Ok(parsed)
     }
 
     pub async fn hub_text(
@@ -878,6 +901,7 @@ impl DesktopHostState {
         );
         self.emit_profiles_snapshot();
         self.spawn_hub_event_stream();
+        self.schedule_single_degraded_runtime_recheck(&pid, gen, server_identity.clone(), health.is_some(), runtime_catalog.as_ref());
 
         let collapsed = self.get_preference(&format!("collapsedFolders:{pid}"), json!([]));
         let selected = self.selected_session_id.read().clone();
@@ -1001,6 +1025,94 @@ impl DesktopHostState {
             }
         });
         *self.hub_ws_abort.lock() = Some(handle.abort_handle());
+    }
+
+    /// If initial bootstrap returned no runtime catalog or an installed backend
+    /// had a non-ready status (e.g. cold startup or transient Hub relay delay),
+    /// schedule a single one-shot refresh after 5.5s (well inside the renderer's
+    /// 10s warning grace window) so transient probe failures clear silently
+    /// without idle polling loops.
+    fn schedule_single_degraded_runtime_recheck(
+        self: &Arc<Self>,
+        profile_id: &str,
+        profile_gen: u64,
+        server_identity: Option<String>,
+        connected: bool,
+        runtime_catalog: Option<&Value>,
+    ) {
+        if let Some(old) = self.runtime_retry_abort.lock().take() {
+            old.abort();
+        }
+        if !connected {
+            return;
+        }
+        let needs_recheck = match runtime_catalog {
+            None => true,
+            Some(cat) => cat
+                .get("backends")
+                .and_then(|v| v.as_object())
+                .is_some_and(|backends| {
+                    backends.values().any(|entry| {
+                        let Some(diag) = entry.get("diagnostic").and_then(|d| d.as_object()) else {
+                            return false;
+                        };
+                        let installed = diag.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let status = diag.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        installed && status != "ready"
+                    })
+                }),
+        };
+        if !needs_recheck {
+            return;
+        }
+        let state = Arc::clone(self);
+        let pid = profile_id.to_string();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5500)).await;
+            if state.profile_generation() != profile_gen || state.active_profile_id() != pid {
+                return;
+            }
+            let (health_res, cat_res) = tokio::join!(
+                state.hub_json(Some(&pid), reqwest::Method::GET, "/api/health", None, HubAuthMode::Bearer),
+                state.hub_json(Some(&pid), reqwest::Method::GET, "/api/runtime/catalog", None, HubAuthMode::Bearer),
+            );
+            if state.profile_generation() != profile_gen || state.active_profile_id() != pid {
+                return;
+            }
+            if let Ok(cat) = cat_res {
+                {
+                    let mut rts = state.runtimes.write();
+                    let rt = rts.entry(pid.clone()).or_default();
+                    rt.runtime_catalog = Some(cat.clone());
+                    if let Ok(ref h) = health_res {
+                        rt.health = Some(h.clone());
+                    }
+                }
+                if let Ok(h) = health_res {
+                    state.emit(
+                        "server:connection",
+                        json!({
+                            "profileId": pid,
+                            "profileGeneration": profile_gen,
+                            "serverIdentity": server_identity,
+                            "connected": true,
+                            "connectionState": "online",
+                            "health": h,
+                        }),
+                    );
+                }
+                state.emit(
+                    "server:runtime",
+                    json!({
+                        "profileId": pid,
+                        "profileGeneration": profile_gen,
+                        "serverIdentity": server_identity,
+                        "runtimeCatalog": cat,
+                    }),
+                );
+            }
+        });
+        *self.runtime_retry_abort.lock() = Some(handle.abort_handle());
     }
 
     pub fn subscribe_session_ws(self: &Arc<Self>, session_id: String, after: Option<u64>) {

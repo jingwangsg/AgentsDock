@@ -197,6 +197,27 @@ pub struct ServerStore {
     summary_tx: broadcast::Sender<Session>,
 }
 
+#[derive(Debug, Clone)]
+pub enum ProviderRewindUpdate {
+    Keep,
+    Clear,
+    Replace(String),
+    ClaudeFork {
+        fork_from: String,
+        resume_session_at: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RewindOutcome {
+    pub from_seq: i64,
+    pub through_seq: i64,
+    pub removed_events: usize,
+    pub provider_rewind: Option<String>,
+    pub history_revision: i64,
+    pub session: Session,
+}
+
 impl ServerStore {
     pub fn open(db_path: &str, server_name: String, auth_token: String) -> Result<Self> {
         Self::open_with_resume_interrupted(
@@ -1862,6 +1883,12 @@ impl ServerStore {
                 Backend::OpenCode => "opencode_session_id",
             };
             let lsn = self.allocate_lsn();
+            if backend == Backend::Claude {
+                if sess.fork_from.as_ref().and_then(|v| v.as_str()) != Some(provider_id) {
+                    sess.fork_from = None;
+                    sess.extra.remove("fork_resume_session_at");
+                }
+            }
             sess.provider_session_id = Some(provider_id.to_string());
             sess.extra
                 .insert(extra_key.into(), serde_json::json!(provider_id));
@@ -2043,14 +2070,45 @@ impl ServerStore {
         self.local.max_local_event_seq(PROFILE_LOCAL, session_id)
     }
 
+    pub fn load_all_events_asc(&self, session_id: &str) -> Result<Vec<Event>> {
+        self.local
+            .load_events_range_asc(PROFILE_LOCAL, session_id, None)
+    }
+
     pub fn rewind_session(&self, session_id: &str, through_seq: i64) -> Result<usize> {
+        let outcome = self.rewind_session_detailed(
+            session_id,
+            through_seq.saturating_add(1),
+            None,
+            None,
+            ProviderRewindUpdate::Keep,
+            false,
+        )?;
+        Ok(outcome.removed_events)
+    }
+
+    pub fn rewind_session_detailed(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+        to_run_id: Option<&str>,
+        provider_rewind: Option<&str>,
+        provider_update: ProviderRewindUpdate,
+        emit_tombstone: bool,
+    ) -> Result<RewindOutcome> {
+        let keep_through_seq = from_seq.saturating_sub(1).max(0);
         let _guard = self.append_lock.lock();
         if self.deleting_sessions.lock().contains(session_id) {
             return Err(anyhow!("session not found: {}", session_id));
         }
-        if self.local.get_session(PROFILE_LOCAL, session_id)?.is_none() {
+        let Some(existing_sess) = self.local.get_session(PROFILE_LOCAL, session_id)? else {
             return Err(anyhow!("session not found: {}", session_id));
-        }
+        };
+        let old_max_seq = existing_sess
+            .latest_event_seq
+            .max(self.local.max_local_event_seq(PROFILE_LOCAL, session_id)?);
+        let through_seq = old_max_seq.max(from_seq);
+
         let canvas_snap_dir = self
             .state_dir
             .join("sessions")
@@ -2067,7 +2125,7 @@ impl ServerStore {
                         let Some(rid) = ev.run_id.filter(|r| !r.is_empty()) else {
                             continue;
                         };
-                        if ev.seq <= through_seq {
+                        if ev.seq <= keep_through_seq {
                             if !kept.contains(&rid) {
                                 kept.push(rid);
                             }
@@ -2080,17 +2138,108 @@ impl ServerStore {
         } else {
             None
         };
-        let deleted = self.local.apply_rewind(PROFILE_LOCAL, session_id, through_seq)?;
-        let lsn = self.allocate_lsn();
-        if let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? {
+
+        let deleted = self
+            .local
+            .apply_rewind(PROFILE_LOCAL, session_id, keep_through_seq)?;
+
+        let apply_provider_update = |sess: &mut Session| {
+            let extra_key = match sess.backend {
+                Backend::Claude => "claude_session_id",
+                Backend::Codex => "codex_thread_id",
+                Backend::Cursor => "cursor_session_id",
+                Backend::Gemini => "gemini_session_id",
+                Backend::OpenCode => "opencode_session_id",
+            };
+            match &provider_update {
+                ProviderRewindUpdate::Keep => {}
+                ProviderRewindUpdate::Clear => {
+                    sess.provider_session_id = None;
+                    sess.fork_from = None;
+                    sess.extra.remove("fork_resume_session_at");
+                    sess.extra.insert(extra_key.into(), serde_json::Value::Null);
+                    sess.extra.insert("session_id".into(), serde_json::Value::Null);
+                }
+                ProviderRewindUpdate::Replace(new_id) => {
+                    sess.provider_session_id = Some(new_id.clone());
+                    sess.fork_from = None;
+                    sess.extra.remove("fork_resume_session_at");
+                    sess.extra.insert(extra_key.into(), serde_json::json!(new_id));
+                    sess.extra.insert("session_id".into(), serde_json::json!(new_id));
+                }
+                ProviderRewindUpdate::ClaudeFork {
+                    fork_from,
+                    resume_session_at,
+                } => {
+                    sess.fork_from = Some(serde_json::json!(fork_from));
+                    sess.extra.insert(
+                        "fork_resume_session_at".into(),
+                        serde_json::json!(resume_session_at),
+                    );
+                }
+            }
+            if keep_through_seq == 0 {
+                sess.backend_locked = false;
+            }
+        };
+
+        let updated_sess = if emit_tombstone {
+            let post_rewind = self
+                .local
+                .get_session(PROFILE_LOCAL, session_id)?
+                .unwrap_or_else(|| existing_sess.clone());
+            let mut tombstone = Event {
+                session_id: session_id.to_string(),
+                event_type: "history_rewound".into(),
+                backend: Some(post_rewind.backend),
+                history_revision: Some(post_rewind.history_revision),
+                ..Default::default()
+            };
+            tombstone.extra.insert("from_seq".into(), serde_json::json!(from_seq));
+            tombstone.extra.insert("through_seq".into(), serde_json::json!(through_seq));
+            tombstone.extra.insert("removed_events".into(), serde_json::json!(deleted));
+            if let Some(rid) = to_run_id.filter(|s| !s.is_empty()) {
+                tombstone.extra.insert("to_run_id".into(), serde_json::json!(rid));
+            }
+            if let Some(pr) = provider_rewind {
+                tombstone.extra.insert("provider_rewind".into(), serde_json::json!(pr));
+            }
+            let next_lsn = self.allocate_lsn();
+            let (written_ev, sess) = self.local.append_event_tx(
+                PROFILE_LOCAL,
+                session_id,
+                tombstone,
+                next_lsn,
+                |sess, _written| {
+                    apply_provider_update(sess);
+                    sess.running = false;
+                },
+            )?;
+            self.invalidate_cache_and_persist_lsn(next_lsn);
+            let tx = self.session_channel(session_id);
+            let _ = tx.send(written_ev.clone());
+            if self.event_bus.receiver_count() > 0 {
+                self.event_bus.publish_event(session_id, &written_ev);
+            }
+            let _ = self.summary_tx.send(sess.clone());
+            self.event_bus.state().bump_summary();
+            self.event_bus.state().bump_health();
+            sess
+        } else {
+            let lsn = self.allocate_lsn();
+            let mut sess = self
+                .local
+                .get_session(PROFILE_LOCAL, session_id)?
+                .unwrap_or(existing_sess);
+            apply_provider_update(&mut sess);
             sess.global_lsn = lsn;
             sess.updated_at = Some(Utc::now().to_rfc3339());
             self.local.upsert_session(PROFILE_LOCAL, &sess)?;
             self.invalidate_cache_and_persist_lsn(lsn);
-            let _ = self.summary_tx.send(sess);
-        } else {
-            self.invalidate_cache_and_persist_lsn(lsn);
-        }
+            let _ = self.summary_tx.send(sess.clone());
+            sess
+        };
+
         let had_emergencies = self.emergency_alert_counts.lock().contains_key(session_id);
         drop(_guard);
         if let Some((kept_runs, removed_runs)) = canvas_run_split {
@@ -2110,7 +2259,15 @@ impl ServerStore {
                 counts.remove(session_id);
             }
         }
-        Ok(deleted)
+        let history_revision = updated_sess.history_revision;
+        Ok(RewindOutcome {
+            from_seq,
+            through_seq,
+            removed_events: deleted,
+            provider_rewind: provider_rewind.map(ToString::to_string),
+            history_revision,
+            session: updated_sess,
+        })
     }
 
     pub fn fork_session(

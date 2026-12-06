@@ -20,6 +20,7 @@ import {
 import { memo, useState } from 'react'
 import { useAppStore } from '../store/app-store'
 import { eventErrorText, isTimelineError } from '../lib/timeline'
+import { useSustainedRuntimeFailure } from '../lib/runtime-warning-delay'
 
 export const RuntimeHealthNotice = memo(function RuntimeHealthNotice({ backend, sessionId, codexProvider }: { backend: Backend; sessionId: string; codexProvider?: CodexProvider }) {
   useLocale()
@@ -131,6 +132,9 @@ function RuntimeStatus({
   onRecheck?: () => Promise<void>
 }) {
   useLocale()
+  const activeProfileId = useAppStore(state => state.activeProfileId)
+  const profileGeneration = useAppStore(state => state.profileGeneration)
+  const serverIdentity = useAppStore(state => state.profiles.find(profile => profile.id === state.activeProfileId)?.serverIdentity ?? null)
   const health = useAppStore(state => state.health)
   const catalog = useAppStore(state => state.runtimeCatalog)
   const optionalCapability = backend === 'opencode' ? health?.capabilities?.opencode_backend : backend === 'cursor' ? health?.capabilities?.cursor_backend : null
@@ -163,7 +167,16 @@ function RuntimeStatus({
     && diagnostic?.oauth_token_configured !== undefined
     && ((passiveClaudeAuth && !diagnostic.oauth_token_configured)
       || /authentication_(?:failed|error)|failed to authenticate|not authenticated/i.test(chatError))
-  if (compact && !chatError && !providerNeedsAttention && !needsClaudeToken) return null
+  const warningScopeKey = JSON.stringify([
+    activeProfileId,
+    profileGeneration,
+    serverIdentity,
+    backend,
+    codexProvider ?? 'default',
+  ])
+  const proactiveWarningNeeded = compact && !chatError && (providerNeedsAttention || needsClaudeToken)
+  const sustainedProactiveWarning = useSustainedRuntimeFailure(warningScopeKey, proactiveWarningNeeded)
+  if (compact && !chatError && !sustainedProactiveWarning) return null
   const tone = chatError || needsClaudeToken ? 'warning' : optionalUnavailable ? 'error' : runtimeDiagnosticTone(diagnostic)
   const Icon = tone === 'ready' ? CheckCircle2 : tone === 'error' ? XCircle : tone === 'warning' ? AlertTriangle : CircleHelp
   const provider = backend === 'gemini' ? 'Antigravity CLI' : backend === 'claude' ? 'Claude Code' : backend === 'cursor' ? 'Cursor' : backend === 'opencode' ? 'OpenCode' : codexProvider === 'custom' ? t('codexProvider.label') : 'Codex'

@@ -2687,10 +2687,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const result = await window.agentsDock.sessions.rewind(sessionId, runId, expectedLatestSeq, toSeq)
       if (!profileScopeMatches(scope, get())) return false
+      if (!Number.isSafeInteger(result?.from_seq) || !Number.isSafeInteger(result?.through_seq)) {
+        set({ error: 'This server returned an incomplete rewind response. Update or restart AgentsServer, then retry.' })
+        return false
+      }
       set(state => {
         const previous = state.snapshots[sessionId]
         const rewound = previous ? ingestTimeline(previous, { rewound: [[result.from_seq, result.through_seq]] }) : undefined
+        const nextSessions = result.session
+          ? state.sessions.map(item => (item.id === sessionId ? { ...item, ...result.session } : item))
+          : state.sessions
         return {
+          ...(result.session ? { sessions: nextSessions } : {}),
           ...(rewound && rewound !== previous ? { snapshots: { ...state.snapshots, [sessionId]: rewound } } : {}),
           ...(state.editingTurn[sessionId] ? { editingTurn: { ...state.editingTurn, [sessionId]: null } } : {})
         }

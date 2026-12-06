@@ -228,11 +228,31 @@ pub(crate) fn refresh_provider(backend: Backend) {
 }
 
 pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Value {
+    let err_state = runtime_error_state(backend);
+    // Prefer the deep cached catalog diagnostic (which includes Hub-authenticated probes)
+    // and preserve its authentic checked_at so shallow /api/health snapshots do not
+    // overwrite a verified catalog diagnostic with a newer timestamp.
+    if let Some(mut cached) = crate::runtime_catalog::cached_backend_diagnostic(backend) {
+        if let Some(obj) = cached.as_object_mut() {
+            if let Some(ref override_status) = err_state.status_override {
+                obj.insert("status".into(), serde_json::json!(override_status));
+                obj.insert("available".into(), serde_json::json!(override_status == "ready"));
+                if override_status == "unauthenticated" {
+                    obj.insert("authenticated".into(), serde_json::json!(false));
+                }
+            }
+            if err_state.last_error.is_some() {
+                obj.insert("last_error".into(), serde_json::json!(err_state.last_error));
+                obj.insert("last_error_at".into(), serde_json::json!(err_state.last_error_at));
+            }
+            return cached;
+        }
+    }
+
     let discovered = discover_installed_providers();
     let probe = discovered.get(backend);
     let available_bin = probe.map(|p| p.available).unwrap_or(false);
     let version = probe.and_then(|p| p.version.clone());
-    let err_state = runtime_error_state(backend);
 
     if backend == "claude" {
         let oauth_tok = std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok();
@@ -248,6 +268,35 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
             obj.insert("last_error_at".into(), serde_json::json!(err_state.last_error_at));
         }
         return diag;
+    }
+
+    let label = match backend {
+        "codex" => "Codex",
+        "cursor" => "Cursor",
+        "gemini" => "Antigravity CLI",
+        _ => "OpenCode",
+    };
+
+    // On Hub-authenticated remotes, provider credentials live on the Hub rather than
+    // local disk; before the catalog probe finishes, report "unknown" rather than a
+    // false "unauthenticated" error.
+    if available_bin
+        && matches!(backend, "gemini" | "codex" | "cursor")
+        && crate::hub_provider_auth::hub_provider_install().is_some()
+    {
+        return serde_json::json!({
+            "backend": backend,
+            "status": "unknown",
+            "available": false,
+            "installed": true,
+            "authenticated": serde_json::Value::Null,
+            "version": version,
+            "message": format!("{label} is installed; checking Hub provider login."),
+            "action": serde_json::Value::Null,
+            "checked_at": checked_at,
+            "last_error": err_state.last_error,
+            "last_error_at": err_state.last_error_at,
+        });
     }
 
     let authenticated = if backend == "gemini" {
@@ -266,12 +315,6 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
         "unauthenticated"
     } else {
         "ready"
-    };
-    let label = match backend {
-        "codex" => "Codex",
-        "cursor" => "Cursor",
-        "gemini" => "Antigravity CLI",
-        _ => "OpenCode",
     };
     serde_json::json!({
         "backend": backend,
@@ -602,14 +645,33 @@ fn build_provider_command_with_cwd(
                 "default" => Some("default".to_string()),
                 _ => Some("bypassPermissions".to_string()),
             };
+            let fork_from_id = sess
+                .fork_from
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let fork_resume_at = sess
+                .extra
+                .get("fork_resume_session_at")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let (effective_resume, fork_session, resume_session_at) = if let Some(ff) = fork_from_id {
+                (Some(ff), true, fork_resume_at)
+            } else {
+                (resume_id, false, None)
+            };
             let full_cmd = build_claude_command(&ClaudeCommandOptions {
                 claude_bin: program.clone(),
                 model: sess.model.clone(),
                 effort: sess.effort.clone(),
                 permission_mode: claude_perm,
-                resume_session_id: resume_id,
-                fork_session: false,
-                resume_session_at: None,
+                resume_session_id: effective_resume,
+                fork_session,
+                resume_session_at,
                 disallowed_tools: Vec::new(),
                 system_prompt_snapshot_off: true,
                 append_system_prompt: sess.system_prompt.clone(),
@@ -1859,6 +1921,25 @@ fn spawn_provider_turn_inner(
                         ClaudeStreamNormalizer::process_started_event(&session_id, &run_id, child_pid, "cli"),
                         4096,
                     );
+                } else if backend == Backend::Cursor {
+                    let mut ps = Event {
+                        session_id: session_id.clone(),
+                        event_type: "process_started".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(Backend::Cursor),
+                        ..Default::default()
+                    };
+                    ps.extra.insert("pid".into(), serde_json::json!(child_pid));
+                    ps.extra.insert("cwd".into(), serde_json::json!(spec.cwd.to_string_lossy()));
+                    let root_blob = match existing_resume_id(&current_sess) {
+                        Some(ref cur_id) => crate::cursor_runner::cursor_config_root()
+                            .and_then(|root| crate::cursor_runner::cursor_latest_root_blob_id(&root, &spec.cwd.to_string_lossy(), cur_id)),
+                        None => Some(String::new()),
+                    };
+                    if let Some(rb) = root_blob {
+                        ps.extra.insert("cursor_root_blob_id".into(), serde_json::json!(rb));
+                    }
+                    let _ = store.append_event(&session_id, ps, 4096);
                 }
             }
 

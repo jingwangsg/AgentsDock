@@ -1914,6 +1914,7 @@ pub async fn run_gemini_acp_turn(
     }
 
     let raw_resume = existing_resume_id(&sess);
+    let initial_resume_id = raw_resume.clone();
     if raw_resume.is_some() {
         if let Some(expected_cwd) = sess.extra.get("gemini_session_cwd").and_then(|v| v.as_str()) {
             let expected_canon = std::fs::canonicalize(expected_cwd).ok();
@@ -2534,6 +2535,25 @@ pub async fn run_gemini_acp_turn(
                 native_id = Some(open_id.clone());
                 current_resume = Some(open_id.clone());
                 let _ = store.record_provider_session_id(&session_id, Backend::Gemini, &open_id);
+                if consecutive_retries == 0 {
+                    let mut ps = Event {
+                        session_id: session_id.clone(),
+                        event_type: "process_started".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(Backend::Gemini),
+                        ..Default::default()
+                    };
+                    ps.extra.insert("cwd".into(), serde_json::json!(&cwd_str));
+                    ps.extra.insert(
+                        "gemini_conversation".into(),
+                        serde_json::json!(initial_resume_id.as_deref().unwrap_or("")),
+                    );
+                    ps.extra.insert(
+                        "gemini_prompt_count".into(),
+                        serde_json::json!(prompts_before_turn),
+                    );
+                    let _ = store.append_event(&session_id, ps, 4096);
+                }
 
                 // 4. session/set_config_option (model + thought_level) & session/set_mode
                 rpc_call(

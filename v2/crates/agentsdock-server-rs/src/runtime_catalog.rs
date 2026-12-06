@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+const CATALOG_DEGRADED_CACHE_TTL: Duration = Duration::from_secs(5);
 const NATIVE_STORE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const NATIVE_STORE_MAX_ENTRIES: usize = 16;
 const HUB_MODELS_URL: &str = "https://inference-api.nvidia.com/v1/models";
@@ -994,29 +995,61 @@ pub fn spawn_background_prewarm() {
     });
 }
 
+pub fn cached_backend_diagnostic(backend: &str) -> Option<Value> {
+    if hub_socket_changed_since_cache() {
+        return None;
+    }
+    let guard = CATALOG_CACHE.read();
+    let (_, payload, _) = guard.as_ref()?;
+    payload.get("backends")?.get(backend)?.get("diagnostic").cloned()
+}
+
+fn catalog_is_degraded(payload: &Value) -> bool {
+    payload
+        .get("backends")
+        .and_then(|v| v.as_object())
+        .is_some_and(|backends| {
+            backends.values().any(|entry| {
+                let Some(diag) = entry.get("diagnostic").and_then(|d| d.as_object()) else {
+                    return false;
+                };
+                let installed = diag.get("installed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let status = diag.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                installed && status != "ready"
+            })
+        })
+}
+
+fn catalog_cache_ttl(payload: &Value) -> Duration {
+    if catalog_is_degraded(payload) { CATALOG_DEGRADED_CACHE_TTL } else { CATALOG_CACHE_TTL }
+}
+
 pub async fn get_runtime_catalog_bytes(refresh: bool, _handoff: bool) -> axum::body::Bytes {
     let effective_refresh = refresh || hub_socket_changed_since_cache();
     if !effective_refresh {
-        if let Some((at, _, ref bytes)) = *CATALOG_CACHE.read() {
-            if at.elapsed() < CATALOG_CACHE_TTL {
+        if let Some((at, ref payload, ref bytes)) = *CATALOG_CACHE.read() {
+            let degraded = catalog_is_degraded(payload);
+            if at.elapsed() < if degraded { CATALOG_DEGRADED_CACHE_TTL } else { CATALOG_CACHE_TTL } {
                 return bytes.clone();
             }
-            // Stale-while-revalidate: serve immediately and refresh once in background.
-            let stale = bytes.clone();
-            if !CATALOG_BG_REFRESHING.swap(true, Ordering::AcqRel) {
-                tokio::spawn(async move {
-                    let _guard = CATALOG_REFRESH_LOCK.lock().await;
-                    let _ = compute_and_store_catalog().await;
-                    CATALOG_BG_REFRESHING.store(false, Ordering::Release);
-                });
+            if !degraded {
+                // Stale-while-revalidate for healthy catalogs: serve immediately and refresh once in background.
+                let stale = bytes.clone();
+                if !CATALOG_BG_REFRESHING.swap(true, Ordering::AcqRel) {
+                    tokio::spawn(async move {
+                        let _guard = CATALOG_REFRESH_LOCK.lock().await;
+                        let _ = compute_and_store_catalog().await;
+                        CATALOG_BG_REFRESHING.store(false, Ordering::Release);
+                    });
+                }
+                return stale;
             }
-            return stale;
         }
     }
     let _guard = CATALOG_REFRESH_LOCK.lock().await;
     if !effective_refresh {
-        if let Some((at, _, ref bytes)) = *CATALOG_CACHE.read() {
-            if at.elapsed() < CATALOG_CACHE_TTL {
+        if let Some((at, ref payload, ref bytes)) = *CATALOG_CACHE.read() {
+            if at.elapsed() < catalog_cache_ttl(payload) {
                 return bytes.clone();
             }
         }
@@ -1028,13 +1061,13 @@ pub async fn get_runtime_catalog(refresh: bool, handoff: bool) -> Value {
     let effective_refresh = refresh || hub_socket_changed_since_cache();
     if !effective_refresh {
         if let Some((at, ref payload, _)) = *CATALOG_CACHE.read() {
-            if at.elapsed() < CATALOG_CACHE_TTL { return payload.clone(); }
+            if at.elapsed() < catalog_cache_ttl(payload) { return payload.clone(); }
         }
     }
     let _guard = CATALOG_REFRESH_LOCK.lock().await;
     if !effective_refresh {
         if let Some((at, ref payload, _)) = *CATALOG_CACHE.read() {
-            if at.elapsed() < CATALOG_CACHE_TTL { return payload.clone(); }
+            if at.elapsed() < catalog_cache_ttl(payload) { return payload.clone(); }
         }
     }
     let _ = handoff;
@@ -1194,5 +1227,57 @@ printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
         let resolved = resolve_catalog_binary("gemini");
         std::env::remove_var("GEMINI_BIN");
         assert_ne!(resolved.as_deref(), fake_gemini.to_str());
+    }
+
+    #[test]
+    fn degraded_catalog_uses_short_ttl_and_cached_diagnostic_serves_health() {
+        let healthy = json!({
+            "generated_at": "2026-12-07T00:00:00Z",
+            "backends": {
+                "gemini": {
+                    "available": true,
+                    "diagnostic": {
+                        "backend": "gemini",
+                        "status": "ready",
+                        "available": true,
+                        "installed": true,
+                        "authenticated": true,
+                        "message": "Signed in through the hub.",
+                        "checked_at": "2026-12-07T00:00:00Z"
+                    }
+                }
+            }
+        });
+        assert!(!catalog_is_degraded(&healthy));
+        assert_eq!(catalog_cache_ttl(&healthy), CATALOG_CACHE_TTL);
+
+        let degraded = json!({
+            "generated_at": "2026-12-07T00:00:00Z",
+            "backends": {
+                "cursor": {
+                    "available": false,
+                    "diagnostic": {
+                        "backend": "cursor",
+                        "status": "error",
+                        "available": false,
+                        "installed": true,
+                        "authenticated": null,
+                        "message": "Probe timed out."
+                    }
+                }
+            }
+        });
+        assert!(catalog_is_degraded(&degraded));
+        assert_eq!(catalog_cache_ttl(&degraded), CATALOG_DEGRADED_CACHE_TTL);
+
+        // Verify /api/health diagnostic prefers the cached catalog diagnostic and preserves its checked_at.
+        let bytes = axum::body::Bytes::from(serde_json::to_vec(&healthy).unwrap());
+        *CATALOG_HUB_SOCKET_SIG.write() = None;
+        *CATALOG_CACHE.write() = Some((Instant::now(), healthy.clone(), bytes));
+        let health_diag = crate::providers::runtime_diagnostic_for("gemini", "2026-12-07T00:05:00Z");
+        assert_eq!(health_diag["status"], "ready");
+        assert_eq!(health_diag["message"], "Signed in through the hub.");
+        assert_eq!(health_diag["checked_at"], "2026-12-07T00:00:00Z");
+        invalidate_catalog_cache();
     }
 }

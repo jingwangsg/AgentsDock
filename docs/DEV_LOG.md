@@ -1,5 +1,24 @@
 # Public development log
 
+## 2026-12-07 — Delay model readiness warnings until >10s sustained failure and fix Rust/v2 session rewind
+
+- **10s sustained-failure model warning gate (all models):**
+  - Added `electron/src/renderer/src/lib/runtime-warning-delay.ts` (`useSustainedRuntimeFailure`, 10s threshold) and wired it into `RuntimeHealth.tsx` and `Composer.tsx` so proactive model/runtime readiness warnings never appear by default on open, server switch, or transient check blips across Claude, Codex, Custom Codex, Cursor, Antigravity, and OpenCode, surfacing only after failing continuously for >10s (while keeping actual send-run errors and explicit locked-model messages immediate).
+  - Updated `v2/crates/agentsdock-server-rs/src/providers.rs` and `runtime_catalog.rs` so `/api/health` prefers cached catalog diagnostics (preserving their authentic `checked_at` and Hub-authenticated readiness instead of overwriting with shallow checks), uses a 5s degraded cache TTL for failing installed backends, and reports `unknown` instead of false `unauthenticated` on cold Hub-authenticated remotes.
+  - Added a single non-looping 5.5s follow-up catalog refresh in `v2/crates/agentsdock-desktop-host/src/state.rs` when initial bootstrap sees a missing or degraded runtime catalog so transient startup probes clear silently before the 10s warning threshold.
+- **Session rewind/revert parity on Rust server and v2 desktop host:**
+  - Fixed `POST /api/sessions/{id}/rewind` in `v2/crates/agentsdock-server-rs/src/http_compat.rs` and `store.rs` to resolve `to_run_id` and inclusive `to_seq` without the off-by-one cut, perform native provider conversation rewind (Antigravity SQLite conversation copy/reset, Claude JSONL cutoff fork/reset, Codex `thread/rollback`/reset, Cursor `store.db` root-blob fork/reset, OpenCode reset), persist and live-broadcast the `history_rewound` tombstone with `from_seq`/`through_seq`, and support `stale_latest_seq` (409) and idempotent replays.
+  - Recorded `gemini_prompt_count`/`gemini_conversation` in `gemini_acp.rs`, `cursor_root_blob_id` in `providers.rs`/`cursor_runner.rs`, and wired one-shot Claude `--fork-session --resume-session-at` in `providers.rs` + `store.rs`.
+  - Updated `v2/crates/agentsdock-desktop-host/src/ipc.rs` and `state.rs` to send `confirmed: true`, retry once on `409 stale_latest_seq`, and extract nested structured `detail.message` errors; guarded `electron/src/renderer/src/store/app-store.ts` to fail closed if a server returns an incomplete rewind response without `from_seq`/`through_seq`.
+- **Verification:**
+  - Change and expected user behavior: proactive model warnings stay hidden by default and only appear after >10s of continuous failure across all backends; editing/reverting a turn removes the reverted turn and rewinds provider context rather than appending.
+  - Source / build / server version: `exp/rust-native-v2`, `AgentsDockV2` `2.0.0`, Rust `agentsdock-server-rs` `2.0.0-beta.1`.
+  - Test surface: isolated native packaged app (`AgentsDockV2-2.0.0-mac-arm64.pkg` expanded + isolated `agentsdock-server-rs`), real HTTP/IPC E2E harnesses, and component fixtures.
+  - Focused regressions / typecheck / build: `tsc --noEmit` passed; Vitest passed (`RuntimeHealth.test.tsx` `42/42`, `Composer.test.tsx` `240/240`, `app-store.test.ts` `276/276`); Rust tests passed (`agentsdock-desktop-host` `4/4` including live IPC `sessions:rewind` with `stale_latest_seq` auto-retry, `agentsdock-server-rs` `150/150` including HTTP rewind + Antigravity SQLite fork/reset + live tombstone broadcast + degraded catalog TTL); `electron-vite build`, macOS `.pkg` (`8.9 MB`, `codesign --verify --deep --strict`, `privacy_hits=0`), and Android v2 `.apk` (`7.2 MB`, Gradle `testDebugUnitTest`, 16 KB ELF align, `privacy_hits=0`) passed.
+  - Real boundaries exercised: ran an isolated `agentsdock-server-rs` process (`AGENTSDOCK_MOCK_PROVIDER=1`), verified `/api/health`, 409 `stale_latest_seq`, `POST /api/sessions/{id}/rewind` removing turn 2 + emitting `history_rewound`, replacement turn replacing rather than appending, and launched the expanded `.pkg` `AgentsDockV2 --smoke-test` (`WEBVIEW_SMOKE_OK`, `errors=0`) against that server.
+  - Remaining limitations: installing the `.pkg`/`.apk` on end-user devices and updating/restarting running Hub and remote server instances (required for server-side rewind and `/api/health` changes to take effect on live servers) were not performed.
+  - Availability: committed & pushed on `exp/rust-native-v2`; local macOS `.pkg` and Android `.apk` packaged (not installed or deployed).
+
 ## 2026-12-07 — Hub-delegated provider auth on Rust remotes, complete remote Claude model discovery, and `AgentsDockV2` packaging
 
 - **Hub-delegated provider auth on Rust remotes (`AGENTS` v2):**

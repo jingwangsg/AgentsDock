@@ -626,6 +626,19 @@ describe('turn editing and history rewind', () => {
     expect(useAppStore.getState().snapshots['chat-1'].events).toHaveLength(5)
   })
 
+  it('refuses an incomplete rewind response without from_seq/through_seq so edit-turn never appends silently', async () => {
+    seeded()
+    const rewind = vi.fn().mockResolvedValue({ ok: true, deleted: 3, session: sessionFor('chat-1') })
+    Object.defineProperty(window, 'agentsDock', { configurable: true, value: { sessions: { rewind } } as unknown as AgentsDockAPI })
+    useAppStore.getState().beginEditingTurn('chat-1', 'run-3', 'Original third prompt')
+
+    await expect(useAppStore.getState().rewindSession('chat-1', 'run-3')).resolves.toBe(false)
+
+    expect(useAppStore.getState().error).toMatch(/incomplete rewind response/i)
+    expect(useAppStore.getState().editingTurn['chat-1']).toMatchObject({ runId: 'run-3' })
+    expect(useAppStore.getState().snapshots['chat-1'].events).toHaveLength(5)
+  })
+
   it('restores the checkpoint against the current git revision, refreshes the changes panel, then rewinds', async () => {
     seeded()
     const calls: string[] = []

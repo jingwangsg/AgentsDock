@@ -465,6 +465,36 @@ pub fn cursor_session_dir(config_root: &StdPath, cwd: &str, provider_id: &str) -
     config_root.join("chats").join(cursor_workspace_bucket(cwd)).join(provider_id)
 }
 
+pub fn cursor_config_root() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CURSOR_CONFIG_DIR") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cursor"))
+}
+
+pub fn cursor_latest_root_blob_id(config_root: &StdPath, cwd: &str, provider_id: &str) -> Option<String> {
+    if !valid_cursor_id(provider_id) {
+        return None;
+    }
+    let db_path = cursor_session_dir(config_root, cwd, provider_id).join("store.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+    let hex_meta: String = conn.query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0)).ok()?;
+    let metadata: Value = serde_json::from_slice(&hex::decode(hex_meta.trim()).ok()?).ok()?;
+    metadata
+        .get("latestRootBlobId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 /// Migrate a Cursor session directory across MD5 workspace buckets and update sidecar `meta.json`.
 pub fn migrate_cursor_workspace_bucket(config_root: &StdPath, old_cwd: &str, new_cwd: &str, provider_id: &str) -> Result<PathBuf> {
     if !valid_cursor_id(provider_id) { bail!("Invalid Cursor session identifier"); }

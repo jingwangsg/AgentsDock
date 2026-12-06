@@ -1,12 +1,22 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentsDockAPI } from '@shared/ipc'
-import type { Event, RuntimeCatalog, RuntimeDiagnosticStatus, SessionSnapshot } from '@shared/types'
+import type { Backend, Event, RuntimeCatalog, RuntimeDiagnosticStatus, SessionSnapshot } from '@shared/types'
 import { useAppStore } from '../store/app-store'
+import { RUNTIME_WARNING_DELAY_MS } from '../lib/runtime-warning-delay'
 import { RuntimeHealthNotice, RuntimeHealthPanel } from './RuntimeHealth'
 
-afterEach(cleanup)
+afterEach(() => {
+  vi.useRealTimers()
+  cleanup()
+})
+
+function revealSustainedWarning() {
+  act(() => {
+    vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS)
+  })
+}
 
 const readyCatalog: RuntimeCatalog = {
   generated_at: '2026-07-30T20:01:00Z',
@@ -139,12 +149,17 @@ describe('passive Claude authentication in the composer', () => {
     expect(window.agentsDock.runtime.catalog).not.toHaveBeenCalled()
   })
 
-  it('still warns when Claude is actually missing', () => {
+  it('still warns when Claude is actually missing after failing for more than 10s', () => {
+    vi.useFakeTimers()
     useAppStore.setState({ health: { ok: true, runtimes: { claude: {
       backend: 'claude', status: 'missing', installed: false, available: false,
       message: 'Claude Code is not installed.',
     } } }, runtimeCatalog: null, snapshots: {} })
-    render(<RuntimeHealthNotice backend="claude" sessionId="claude-chat" />)
+    const { container } = render(<RuntimeHealthNotice backend="claude" sessionId="claude-chat" />)
+    expect(container).toBeEmptyDOMElement()
+    act(() => { vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS - 1) })
+    expect(container).toBeEmptyDOMElement()
+    act(() => { vi.advanceTimersByTime(1) })
     expect(screen.getByText('Claude Code is not installed.')).toBeInTheDocument()
   })
 })
@@ -186,17 +201,21 @@ describe('Claude token in the composer', () => {
     })
   }
 
-  it('asks for a token before any send when the server has none, then saves it to this profile and rechecks', async () => {
+  it('asks for a token before any send after failing for more than 10s, then saves it to this profile and rechecks', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     const setToken = vi.fn().mockResolvedValue(undefined)
     withAgentsDock({ claude: { setToken } })
     setup(false)
     const { container } = render(<RuntimeHealthNotice backend="claude" sessionId="claude-chat" />)
+    expect(container).toBeEmptyDOMElement()
+    revealSustainedWarning()
     expect(screen.getByText('Token required')).toBeInTheDocument()
     expect(screen.getByText('This server has no Claude token.')).toBeInTheDocument()
     const input = screen.getByLabelText('Claude token')
     expect(input).toHaveAttribute('type', 'password')
-    await userEvent.type(input, `  ${token}  `)
-    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    await user.type(input, `  ${token}  `)
+    await user.click(screen.getByRole('button', { name: 'Save' }))
     // The recheck reports the token, so the whole notice goes away.
     await waitFor(() => expect(container).toBeEmptyDOMElement())
     expect(setToken).toHaveBeenCalledExactlyOnceWith({ profileId: 'profile-a', profileGeneration: 3 }, token)
@@ -243,11 +262,14 @@ describe('Claude token in the composer', () => {
   })
 
   it('shows a short error without the token when the server rejects it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     withAgentsDock({ claude: { setToken: vi.fn().mockRejectedValue(new Error("Error invoking remote method 'claude:token:set': Error: CLAUDE_TOKEN_INVALID")) } })
     setup(false)
     render(<RuntimeHealthNotice backend="claude" sessionId="claude-chat" />)
-    await userEvent.type(screen.getByLabelText('Claude token'), token)
-    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    revealSustainedWarning()
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    await user.type(screen.getByLabelText('Claude token'), token)
+    await user.click(screen.getByRole('button', { name: 'Save' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('The server rejected this value.')
     expect(screen.getByRole('alert')).not.toHaveTextContent(token)
     expect(window.agentsDock.runtime.catalog).not.toHaveBeenCalled()
@@ -327,14 +349,17 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
     expect(screen.queryByText('Cursor')).not.toBeInTheDocument()
   })
 
-  it('keeps an existing Cursor chat readable with an explicit legacy-server diagnostic', () => {
+  it('keeps an existing Cursor chat readable with an explicit legacy-server diagnostic after failing for more than 10s', () => {
+    vi.useFakeTimers()
     useAppStore.setState({
       health: { ok: true },
       runtimeCatalog: readyCatalog,
       snapshots: {}
     })
 
-    render(<RuntimeHealthNotice backend="cursor" sessionId="cursor-chat" />)
+    const { container } = render(<RuntimeHealthNotice backend="cursor" sessionId="cursor-chat" />)
+    expect(container).toBeEmptyDOMElement()
+    revealSustainedWarning()
 
     expect(screen.getByRole('alert')).toHaveTextContent('Cursor Unavailable')
     expect(screen.getByRole('alert')).toHaveTextContent(
@@ -342,7 +367,8 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
     )
   })
 
-  it('shows catalog loading instead of contradictory setup guidance while a catalog lacks the entry of a ready Cursor', () => {
+  it('shows catalog loading instead of contradictory setup guidance after failing for more than 10s', () => {
+    vi.useFakeTimers()
     useAppStore.setState({
       health: {
         ok: true,
@@ -371,7 +397,9 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
       snapshots: {}
     })
 
-    render(<RuntimeHealthNotice backend="cursor" sessionId="cursor-chat" />)
+    const { container } = render(<RuntimeHealthNotice backend="cursor" sessionId="cursor-chat" />)
+    expect(container).toBeEmptyDOMElement()
+    revealSustainedWarning()
 
     expect(screen.getByRole('alert')).toHaveTextContent('Cursor Unavailable')
     expect(screen.getByRole('alert')).toHaveTextContent(/model choices are still loading/i)
@@ -420,7 +448,8 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
     expect(screen.queryByText('Codex is not available.')).not.toBeInTheDocument()
   })
 
-  it('lets a user recheck an unavailable CLI directly from the composer warning', async () => {
+  it('lets a user recheck an unavailable CLI directly from the composer warning after 10s', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     useAppStore.setState({
       health: {
         ok: true,
@@ -437,8 +466,10 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
       runtimeCatalog: null,
       snapshots: {},
     })
-    const user = userEvent.setup()
-    render(<RuntimeHealthNotice backend="codex" sessionId="chat-1" />)
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const { container } = render(<RuntimeHealthNotice backend="codex" sessionId="chat-1" />)
+    expect(container).toBeEmptyDOMElement()
+    revealSustainedWarning()
 
     await user.click(screen.getByRole('button', { name: 'Recheck Codex CLI status' }))
 
@@ -448,6 +479,7 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
   })
 
   it('keeps the warning actionable when a CLI recheck fails and allows retry', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     vi.mocked(window.agentsDock.runtime.catalog)
       .mockRejectedValueOnce(new Error('CLI probe timed out'))
       .mockResolvedValueOnce(readyCatalog)
@@ -467,8 +499,9 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
       runtimeCatalog: null,
       snapshots: {},
     })
-    const user = userEvent.setup()
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
     render(<RuntimeHealthNotice backend="codex" sessionId="chat-1" />)
+    revealSustainedWarning()
 
     const recheck = screen.getByRole('button', { name: 'Recheck Codex CLI status' })
     await user.click(recheck)
@@ -613,5 +646,120 @@ describe('RuntimeHealthPanel tmux prerequisite', () => {
     render(<RuntimeHealthNotice backend="cursor" sessionId="cursor-chat" />)
 
     expect(screen.getByRole('status')).toHaveTextContent('Cursor completed with unfinished tool calls.')
+  })
+})
+
+describe('10-second sustained failure delay across all models', () => {
+  it.each([
+    ['claude', undefined, 'Claude Code is not installed.'],
+    ['codex', undefined, 'Codex check failed.'],
+    ['codex', 'custom' as const, 'Custom endpoint'],
+    ['cursor', undefined, 'Cursor is unavailable.'],
+    ['gemini', undefined, 'Antigravity CLI check failed.'],
+    ['opencode', undefined, 'OpenCode'],
+  ] as const)('hides proactive warning by default for %s (%s) and reveals only after 10s of continuous failure', (backend, codexProvider, expectedMatch) => {
+    vi.useFakeTimers()
+    useAppStore.setState({
+      activeProfileId: 'profile-a',
+      profileGeneration: 1,
+      health: {
+        ok: true,
+        capabilities: {
+          cursor_backend: { available: true, required: false, message: 'ok', action: null, version: 2 },
+          gemini_backend: { available: true, version: 1 },
+          opencode_backend: { available: true, required: false, message: 'ok', action: null, version: 1 },
+          codex_provider_v1: { available: true, per_chat: true, per_chat_models: true },
+        },
+        runtimes: {
+          claude: { backend: 'claude', status: 'missing', available: false, installed: false, message: 'Claude Code is not installed.' },
+          codex: { backend: 'codex', status: 'error', available: false, installed: true, message: 'Codex check failed.' },
+          cursor: { backend: 'cursor', status: 'error', available: false, installed: true, message: 'Cursor check failed.' },
+          gemini: { backend: 'gemini', status: 'error', available: false, installed: true, message: 'Antigravity CLI check failed.' },
+          opencode: { backend: 'opencode', status: 'error', available: false, installed: true, message: 'OpenCode check failed.' },
+        },
+      },
+      runtimeCatalog: { backends: {} },
+      snapshots: {},
+    })
+
+    const { container } = render(<RuntimeHealthNotice backend={backend as Backend} codexProvider={codexProvider} sessionId="chat-1" />)
+    expect(container).toBeEmptyDOMElement()
+
+    act(() => { vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS - 1) })
+    expect(container).toBeEmptyDOMElement()
+
+    act(() => { vi.advanceTimersByTime(1) })
+    expect(container.textContent).toContain(expectedMatch)
+  })
+
+  it('never shows a warning if the runtime recovers before 10 seconds', () => {
+    vi.useFakeTimers()
+    useAppStore.setState({
+      activeProfileId: 'profile-a',
+      profileGeneration: 1,
+      health: {
+        ok: true,
+        capabilities: { gemini_backend: { available: true, version: 1 } },
+        runtimes: {
+          gemini: { backend: 'gemini', status: 'unauthenticated', available: false, installed: true, message: 'Antigravity auth pending.' },
+        },
+      },
+      runtimeCatalog: null,
+      snapshots: {},
+    })
+    const { container } = render(<RuntimeHealthNotice backend="gemini" sessionId="gemini-chat" />)
+    act(() => { vi.advanceTimersByTime(5_000) })
+    expect(container).toBeEmptyDOMElement()
+
+    act(() => {
+      useAppStore.setState({
+        health: {
+          ok: true,
+          capabilities: { gemini_backend: { available: true, version: 1 } },
+          runtimes: {
+            gemini: { backend: 'gemini', status: 'ready', available: true, installed: true, authenticated: true, message: 'Antigravity CLI is ready.' },
+          },
+        },
+      })
+    })
+    act(() => { vi.advanceTimersByTime(15_000) })
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('resets the 10-second timer on server switch without leaking another server failure', () => {
+    vi.useFakeTimers()
+    useAppStore.setState({
+      activeProfileId: 'profile-a',
+      profileGeneration: 1,
+      health: {
+        ok: true,
+        runtimes: {
+          codex: { backend: 'codex', status: 'error', available: false, installed: true, message: 'Server A Codex error.' },
+        },
+      },
+      runtimeCatalog: null,
+      snapshots: {},
+    })
+    const { container } = render(<RuntimeHealthNotice backend="codex" sessionId="chat-1" />)
+    act(() => { vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS) })
+    expect(screen.getByText('Server A Codex error.')).toBeInTheDocument()
+
+    act(() => {
+      useAppStore.setState({
+        activeProfileId: 'profile-b',
+        profileGeneration: 2,
+        health: {
+          ok: true,
+          runtimes: {
+            codex: { backend: 'codex', status: 'error', available: false, installed: true, message: 'Server B Codex error.' },
+          },
+        },
+      })
+    })
+    expect(container).toBeEmptyDOMElement()
+    act(() => { vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS - 1) })
+    expect(container).toBeEmptyDOMElement()
+    act(() => { vi.advanceTimersByTime(1) })
+    expect(screen.getByText('Server B Codex error.')).toBeInTheDocument()
   })
 })

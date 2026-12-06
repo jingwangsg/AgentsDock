@@ -11,6 +11,7 @@ import { loadTeamNetworkCore, loadTeamNetworkWorkspace, resetTeamNetworkSnapshot
 import { flushActiveWorkspace, useAppStore } from '../store/app-store'
 import { teamMessageLinkURL } from '../lib/team-message-links'
 import { projectTeamMessageComposer } from '../lib/team-message-composer'
+import { RUNTIME_WARNING_DELAY_MS } from '../lib/runtime-warning-delay'
 import { Composer, TeamMentionPalette } from './Composer'
 import { ClaudeRuntimeProvider } from './ClaudeRuntimeContext'
 import { CursorRuntimeProvider } from './CursorRuntimeContext'
@@ -1573,18 +1574,22 @@ describe('Composer', () => {
   })
 
   it('keeps OpenCode visible but fails closed on an old server without fetching skills', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     const list = vi.fn()
     window.agentsDock.providerCommands = { list }
     useAppStore.setState({ connected: true, profileGeneration: 819, sessions: [{ id: 'chat-1', title: 'OpenCode', backend: 'opencode' }], health: { ok: true } })
-    const user = userEvent.setup()
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
     render(<Composer />)
+    expect(screen.queryByText(/Update the server, then reconnect/)).not.toBeInTheDocument()
     await user.click(screen.getByTitle('Change backend'))
     expect(screen.getByRole('menuitem', { name: /OpenCode.*Unavailable/ })).toHaveAttribute('aria-disabled', 'true')
     await user.keyboard('{Escape}')
     await user.type(screen.getByPlaceholderText('Message'), '/')
     expect(list).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled()
+    act(() => { vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS) })
     expect(screen.getAllByText(/Update the server, then reconnect/).length).toBeGreaterThan(0)
+    vi.useRealTimers()
   })
 
   it('offers ready Cursor backend switching when its runtime catalog is available', async () => {
@@ -2438,7 +2443,8 @@ describe('Composer', () => {
     expect(catalog).not.toHaveBeenCalled()
   })
 
-  it('shows an actionable provider warning and preserves the draft when the CLI is unavailable', async () => {
+  it('shows an actionable provider warning after 10s and preserves the draft when the CLI is unavailable', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
     useAppStore.setState({
       health: {
         ok: true,
@@ -2450,14 +2456,17 @@ describe('Composer', () => {
         },
       },
     })
-    const user = userEvent.setup()
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
     render(<Composer />)
+    expect(screen.queryByText('Codex is not installed on the server.')).not.toBeInTheDocument()
+    act(() => { vi.advanceTimersByTime(RUNTIME_WARNING_DELAY_MS) })
     expect(screen.getByText('Codex is not installed on the server.')).toBeInTheDocument()
     const editor = screen.getByPlaceholderText('Message')
     await user.type(editor, 'Keep this draft')
     await user.click(screen.getByRole('button', { name: 'Send message' }))
     expect(editor).toHaveValue('Keep this draft')
     expect(useAppStore.getState().error).toContain('Install Codex')
+    vi.useRealTimers()
   })
 
   it.each(['missing', 'error'] as const)('does not bypass a %s Claude executable when retrying', async status => {

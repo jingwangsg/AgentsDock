@@ -298,12 +298,41 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         }
         "sessions:rewind" => {
             let sid = arg_str(args, 0);
-            let body = json!({
-                "to_run_id": arg_val(args, 1),
-                "expected_latest_seq": arg_val(args, 2),
-                "to_seq": arg_val(args, 3),
-            });
-            state.hub_json(None, Method::POST, &format!("/api/sessions/{}/rewind", pct_encode(sid)), Some(body), HubAuthMode::Bearer).await
+            let to_run_id = arg_val(args, 1);
+            let expected_latest_seq = arg_val(args, 2);
+            let to_seq = arg_val(args, 3);
+            let path = format!("/api/sessions/{}/rewind", pct_encode(sid));
+            let build_body = |latest_seq: Value| {
+                let mut map = serde_json::Map::new();
+                map.insert("to_run_id".into(), to_run_id.clone());
+                map.insert("expected_latest_seq".into(), latest_seq);
+                if !to_seq.is_null() {
+                    map.insert("to_seq".into(), to_seq.clone());
+                }
+                map.insert("confirmed".into(), json!(true));
+                Value::Object(map)
+            };
+            let (status, parsed) = state
+                .hub_json_with_status(None, Method::POST, &path, Some(build_body(expected_latest_seq)), HubAuthMode::Bearer)
+                .await?;
+            if status == 409 {
+                let detail = parsed.get("detail");
+                let code = detail.and_then(|d| d.get("code")).and_then(|c| c.as_str());
+                let latest = detail
+                    .and_then(|d| d.get("latest_seq").or_else(|| d.get("latest_event_seq")))
+                    .and_then(|v| v.as_i64());
+                if code == Some("stale_latest_seq") {
+                    if let Some(latest_seq) = latest {
+                        return state
+                            .hub_json(None, Method::POST, &path, Some(build_body(json!(latest_seq))), HubAuthMode::Bearer)
+                            .await;
+                    }
+                }
+            }
+            if !(200..300).contains(&status) {
+                return Err(anyhow!("{}", DesktopHostState::format_hub_error(status, &parsed)));
+            }
+            Ok(parsed)
         }
         "sessions:restore-checkpoint" => {
             let sid = arg_str(args, 0);
