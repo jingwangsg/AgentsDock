@@ -1,9 +1,13 @@
 pub mod auth_middleware;
 pub mod claude_runner;
+pub mod codex_app_server;
+pub mod codex_routes;
 pub mod config;
 pub mod cursor_runner;
 pub mod files_api;
 pub mod gemini_acp;
+pub mod gemini_history;
+pub mod gemini_skills;
 pub mod host_monitor;
 pub mod http_compat;
 pub mod jobs_daemon;

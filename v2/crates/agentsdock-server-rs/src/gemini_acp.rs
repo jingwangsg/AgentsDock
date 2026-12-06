@@ -2,6 +2,9 @@
 //! JSON-RPC 2.0 driver, matching `server/gemini_gateway.py`, `server/gemini_agent_client.py`,
 //! `server/gemini_history.py`, and `server/agent_server.py::run_gemini`.
 
+use crate::gemini_history::{
+    self, build_fork_memory, build_memory_augmented_prompt, CONTEXT_LABEL,
+};
 use crate::providers::{
     existing_resume_id, gemini_retry_waits, gemini_transient_error_label,
     gemini_turn_timeout_seconds, resolve_permission_mode, resolve_provider_binary,
@@ -15,29 +18,53 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use futures_util::TryStreamExt;
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 pub const DEFAULT_UPSTREAM_HUB: &str = "https://inference-api.nvidia.com";
 pub const HUB_MODEL_PREFIX: &str = "gcp/google/";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-4-neon";
 pub const DEFAULT_GEMINI_EFFORT: &str = "xhigh";
+pub const MCP_SERVER_NAME: &str = "agentsdock_internal_provider_9f3a2c71";
 const ARGON_MODEL: &str = "gcp/google/gemini-4-argon";
 const EFFORT_HEADER: &str = "x-agentsdock-gemini-effort";
 const MAX_GATEWAY_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TURN_OUTPUT_BYTES: usize = 4_000_000;
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const DIRECT_UNREACHABLE_COOLDOWN_SECS: u64 = 300;
 const GATEWAY_RETRY_WAITS_MS: [u64; 3] = [500, 1500, 3000];
 const NETWORK_RETRY_WAITS_MS: [u64; 2] = [250, 750];
 const MODELS_RETRY_WAITS_MS: [u64; 2] = [500, 1500];
+const GOAL_MARKERS: &[(&str, &str)] = &[
+    ("<!-- GOAL_COMPLETE -->", "achieved"),
+    ("<!-- GOAL_CANCELLED -->", "cleared"),
+];
+const SCRUBBED_CHILD_ENV_KEYS: &[&str] = &[
+    "AGENTSDOCK_GEMINI_INFERENCE_KEY",
+    "AGENTSDOCK_TOKEN",
+    "AGENTSDOCK_AGENT_TOKEN",
+    "AGENTSDOCK_PUBLISH_TOKEN",
+    "AGENTSDOCK_PROVIDER_AUTHORITY_FILE",
+    "ZENITHDOCK_TOKEN",
+    "ZENITHDOCK_AGENT_TOKEN",
+    "ZENITHBOT_TOKEN",
+    "ZENITHBOT_AGENT_TOKEN",
+    "CLAUDECODE",
+    "CLAUDECODE_ENTRYPOINT",
+    "TMUX",
+    "TMUX_PANE",
+];
 
 const ISOLATED_SHARED_ENTRIES: &[&str] = &[
     "brain",
@@ -73,7 +100,7 @@ pub fn default_config_dir() -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(dir) = std::env::var("AGENTSDOCK_CONFIG_DIR") {
+    if let Ok(dir) = std::env::var("AGENTS_SERVER_CONFIG_DIR") {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed));
@@ -89,15 +116,17 @@ fn is_valid_credential(key: &str) -> bool {
 }
 
 /// Read the NVIDIA Inference Hub key from `AGENTSDOCK_GEMINI_INFERENCE_KEY` or
-/// `<config_dir>/gemini-inference-key` (enforcing private permissions & non-symlink checks).
+/// `<config_dir>/gemini-inference-key` using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat` + `getuid()`.
 pub fn load_hub_credential_from(config_dir: Option<&Path>) -> Result<String, &'static str> {
-    if let Ok(env_key) = std::env::var("AGENTSDOCK_GEMINI_INFERENCE_KEY") {
-        let trimmed = env_key.trim();
-        if !trimmed.is_empty() {
-            if is_valid_credential(trimmed) {
-                return Ok(trimmed.to_string());
+    if config_dir.is_none() {
+        if let Ok(env_key) = std::env::var("AGENTSDOCK_GEMINI_INFERENCE_KEY") {
+            let trimmed = env_key.trim();
+            if !trimmed.is_empty() {
+                if is_valid_credential(trimmed) {
+                    return Ok(trimmed.to_string());
+                }
+                return Err("NVIDIA Inference Hub requires a valid Hub credential.");
             }
-            return Err("NVIDIA Inference Hub requires a valid Hub credential.");
         }
     }
     let dir = match config_dir {
@@ -106,13 +135,24 @@ pub fn load_hub_credential_from(config_dir: Option<&Path>) -> Result<String, &'s
             .ok_or("NVIDIA Inference Hub requires a valid Hub credential.")?,
     };
     let path = dir.join("gemini-inference-key");
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("NVIDIA Inference Hub credential (gemini-inference-key) is not configured.");
         }
         Err(_) => return Err("NVIDIA Inference Hub requires a valid Hub credential."),
     };
+    // fstat on the already-opened file descriptor (eliminates symlink/swap TOCTOU).
+    let meta = file
+        .metadata()
+        .map_err(|_| "NVIDIA Inference Hub requires a valid Hub credential.")?;
     if !meta.file_type().is_file() {
         return Err("NVIDIA Inference Hub requires a valid Hub credential.");
     }
@@ -122,17 +162,18 @@ pub fn load_hub_credential_from(config_dir: Option<&Path>) -> Result<String, &'s
         if (meta.mode() & 0o077) != 0 {
             return Err("NVIDIA Inference Hub key file permissions must not be group/world readable.");
         }
-        if let Some(home_meta) = home_dir().and_then(|h| std::fs::metadata(h).ok()) {
-            if meta.uid() != home_meta.uid() {
-                return Err("NVIDIA Inference Hub key file owner does not match current user.");
-            }
+        let current_uid = unsafe { nix::libc::getuid() };
+        if meta.uid() != current_uid {
+            return Err("NVIDIA Inference Hub key file owner does not match current user.");
         }
     }
-    if meta.len() > 16385 {
+    let mut raw = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut raw)
+        .map_err(|_| "NVIDIA Inference Hub requires a valid Hub credential.")?;
+    if raw.len() > 16384 {
         return Err("NVIDIA Inference Hub requires a valid Hub credential.");
     }
-    let raw = std::fs::read(&path)
-        .map_err(|_| "NVIDIA Inference Hub requires a valid Hub credential.")?;
     let text = std::str::from_utf8(&raw)
         .map_err(|_| "NVIDIA Inference Hub requires a valid Hub credential.")?
         .trim();
@@ -251,11 +292,101 @@ fn json_error_response(status: u16, kind: &str, message: &str) -> Response {
         .into_response()
 }
 
+fn direct_cooldown_until() -> &'static Mutex<Option<Instant>> {
+    static UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    UNTIL.get_or_init(|| Mutex::new(None))
+}
+
+pub fn direct_in_cooldown() -> bool {
+    direct_cooldown_until()
+        .lock()
+        .map(|deadline| Instant::now() < deadline)
+        .unwrap_or(false)
+}
+
+pub fn mark_direct_unreachable(cooldown: Duration) {
+    let deadline = Instant::now() + cooldown;
+    let mut guard = direct_cooldown_until().lock();
+    if guard.map(|prev| deadline > prev).unwrap_or(true) {
+        *guard = Some(deadline);
+    }
+}
+
+pub fn mark_direct_reachable() {
+    *direct_cooldown_until().lock() = None;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayRouteUpdate {
+    pub direct_key: String,
+    pub relay: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamRouteKind {
+    Direct,
+    Relay,
+}
+
+#[derive(Debug, Clone)]
+struct UpstreamRoute {
+    kind: UpstreamRouteKind,
+    base: String,
+    token: String,
+}
+
+fn build_upstream_routes(
+    direct_base: &str,
+    direct_key: &str,
+    relay: Option<&(String, String)>,
+) -> Vec<UpstreamRoute> {
+    let has_direct = is_valid_credential(direct_key);
+    let clean_relay = relay.filter(|(b, t)| !b.trim().is_empty() && !t.trim().is_empty());
+    let mut routes = Vec::new();
+    match (has_direct, clean_relay) {
+        (true, Some((rbase, rtok))) => {
+            let d = UpstreamRoute {
+                kind: UpstreamRouteKind::Direct,
+                base: direct_base.to_string(),
+                token: direct_key.to_string(),
+            };
+            let r = UpstreamRoute {
+                kind: UpstreamRouteKind::Relay,
+                base: rbase.clone(),
+                token: rtok.clone(),
+            };
+            if direct_in_cooldown() {
+                routes.push(r);
+                routes.push(d);
+            } else {
+                routes.push(d);
+                routes.push(r);
+            }
+        }
+        (true, None) => routes.push(UpstreamRoute {
+            kind: UpstreamRouteKind::Direct,
+            base: direct_base.to_string(),
+            token: direct_key.to_string(),
+        }),
+        (false, Some((rbase, rtok))) => routes.push(UpstreamRoute {
+            kind: UpstreamRouteKind::Relay,
+            base: rbase.clone(),
+            token: rtok.clone(),
+        }),
+        (false, None) => {}
+    }
+    routes
+}
+
+type RefreshRouteCallback = Arc<dyn Fn() -> Option<GatewayRouteUpdate> + Send + Sync>;
+
 struct GatewayState {
     token: String,
-    hub_key: String,
     upstream_base: String,
-    client: reqwest::Client,
+    route_state: Mutex<GatewayRouteUpdate>,
+    refresh_route: Option<RefreshRouteCallback>,
+    client_direct_fallback: reqwest::Client,
+    client_default: reqwest::Client,
     offered: Mutex<Vec<String>>,
     revoked: AtomicBool,
 }
@@ -279,16 +410,48 @@ impl GatewayState {
         auth_ok || key_ok
     }
 
-    async fn fetch_models(&self) -> Result<Vec<String>, (u16, bool)> {
-        let url = format!("{}/v1/models", self.upstream_base.trim_end_matches('/'));
+    fn snapshot_routes(&self) -> Vec<UpstreamRoute> {
+        let guard = self.route_state.lock();
+        build_upstream_routes(&self.upstream_base, &guard.direct_key, guard.relay.as_ref())
+    }
+
+    fn try_refresh_route(&self) -> bool {
+        let Some(ref cb) = self.refresh_route else {
+            return false;
+        };
+        if self.revoked.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(updated) = cb() else {
+            return false;
+        };
+        if !is_valid_credential(&updated.direct_key) && updated.relay.is_none() {
+            return false;
+        }
+        let mut guard = self.route_state.lock();
+        let changed = *guard != updated;
+        *guard = updated;
+        changed
+    }
+
+    fn client_for(&self, route: &UpstreamRoute, has_fallback: bool) -> &reqwest::Client {
+        if route.kind == UpstreamRouteKind::Direct && has_fallback {
+            &self.client_direct_fallback
+        } else {
+            &self.client_default
+        }
+    }
+
+    async fn fetch_models_from(&self, route: &UpstreamRoute, has_fallback: bool) -> Result<Vec<String>, (u16, bool, bool)> {
+        let url = format!("{}/v1/models", route.base.trim_end_matches('/'));
         for attempt in 0..=MODELS_RETRY_WAITS_MS.len() {
             if self.revoked.load(Ordering::Acquire) {
-                return Err((502, false));
+                return Err((502, false, false));
             }
             let resp = self
-                .client
+                .client_for(route, has_fallback)
                 .get(&url)
-                .header(header::AUTHORIZATION, format!("Bearer {}", self.hub_key))
+                .header(header::AUTHORIZATION, format!("Bearer {}", route.token))
                 .timeout(Duration::from_secs(10))
                 .send()
                 .await;
@@ -296,11 +459,11 @@ impl GatewayState {
                 Ok(r) => {
                     let status = r.status().as_u16();
                     if status == 200 {
-                        let body = r.json::<serde_json::Value>().await.map_err(|_| (502, false))?;
+                        let body = r.json::<serde_json::Value>().await.map_err(|_| (502, false, false))?;
                         let rows = body
                             .get("data")
                             .and_then(|v| v.as_array())
-                            .ok_or((502, false))?;
+                            .ok_or((502, false, false))?;
                         let mut ids: Vec<String> = rows
                             .iter()
                             .filter_map(|row| row.get("id").and_then(|v| v.as_str()))
@@ -321,19 +484,68 @@ impl GatewayState {
                             .await;
                         continue;
                     }
-                    return Err((status, budget));
+                    return Err((status, budget, is_transient_http_status(status)));
                 }
-                Err(_) => {
-                    if attempt < MODELS_RETRY_WAITS_MS.len() {
+                Err(err) => {
+                    let unreachable = err.is_connect() || err.is_timeout();
+                    if !unreachable && attempt < MODELS_RETRY_WAITS_MS.len() {
                         tokio::time::sleep(Duration::from_millis(MODELS_RETRY_WAITS_MS[attempt]))
                             .await;
                         continue;
                     }
-                    return Err((502, false));
+                    return Err((502, false, unreachable));
                 }
             }
         }
-        Err((502, false))
+        Err((502, false, true))
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<String>, (u16, bool)> {
+        let mut refreshed = false;
+        loop {
+            let routes = self.snapshot_routes();
+            if routes.is_empty() {
+                return Err((401, false));
+            }
+            let mut last_err = (502, false);
+            let mut try_again = false;
+            for (idx, route) in routes.iter().enumerate() {
+                let has_fallback = idx + 1 < routes.len();
+                match self.fetch_models_from(route, has_fallback).await {
+                    Ok(ids) => {
+                        if route.kind == UpstreamRouteKind::Direct && has_fallback {
+                            mark_direct_reachable();
+                        }
+                        return Ok(ids);
+                    }
+                    Err((status, budget, unreachable_or_retryable)) => {
+                        last_err = (status, budget);
+                        if route.kind == UpstreamRouteKind::Direct && unreachable_or_retryable && status == 502 {
+                            mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
+                        }
+                        if route.kind == UpstreamRouteKind::Relay
+                            && (unreachable_or_retryable || status == 403)
+                            && !refreshed
+                            && self.try_refresh_route()
+                        {
+                            refreshed = true;
+                            try_again = true;
+                            break;
+                        }
+                        if (unreachable_or_retryable || (route.kind == UpstreamRouteKind::Relay && status == 403))
+                            && has_fallback
+                        {
+                            continue;
+                        }
+                        return Err((status, budget));
+                    }
+                }
+            }
+            if try_again {
+                continue;
+            }
+            return Err(last_err);
+        }
     }
 }
 
@@ -355,6 +567,39 @@ async fn detect_budget_exceeded(resp: reqwest::Response) -> bool {
         err.get("code").and_then(|v| v.as_str()),
         Some("budget_exceeded")
     )
+}
+
+fn validate_gateway_request_framing(headers: &HeaderMap) -> Result<(), Response> {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err(json_error_response(
+            413,
+            "gateway_error",
+            "Invalid Gemini request size.",
+        ));
+    }
+    let lengths: Vec<&HeaderValue> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
+    if lengths.len() > 1 {
+        return Err(json_error_response(
+            413,
+            "gateway_error",
+            "Invalid Gemini request size.",
+        ));
+    }
+    if let Some(val) = lengths.first() {
+        let Ok(s) = val.to_str() else {
+            return Err(json_error_response(413, "gateway_error", "Invalid Gemini request size."));
+        };
+        if s.is_empty() || s.len() > 9 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(json_error_response(413, "gateway_error", "Invalid Gemini request size."));
+        }
+        let Ok(len) = s.parse::<usize>() else {
+            return Err(json_error_response(413, "gateway_error", "Invalid Gemini request size."));
+        };
+        if len > MAX_GATEWAY_BODY_BYTES {
+            return Err(json_error_response(413, "gateway_error", "Invalid Gemini request size."));
+        }
+    }
+    Ok(())
 }
 
 async fn gateway_models_handler(
@@ -404,6 +649,9 @@ async fn gateway_generate_handler(
             return json_error_response(404, "gateway_error", "Unsupported Gemini operation.");
         }
     };
+    if let Err(resp) = validate_gateway_request_framing(req.headers()) {
+        return resp;
+    }
     let effort_hdr = req
         .headers()
         .get(EFFORT_HEADER)
@@ -442,112 +690,208 @@ async fn gateway_generate_handler(
         }
     }
 
-    let resolved_model = if raw_model.starts_with(HUB_MODEL_PREFIX) {
-        raw_model.to_string()
-    } else {
-        let cached = state.offered.lock().clone();
-        let offered = if cached.is_empty() {
-            match state.fetch_models().await {
-                Ok(ids) => {
-                    *state.offered.lock() = ids.clone();
-                    ids
-                }
-                Err((status, budget)) => {
+    let mut http_retries = 0usize;
+    let mut network_retries = 0usize;
+    let mut route_refreshed = false;
+    loop {
+        if state.revoked.load(Ordering::Acquire) {
+            return json_error_response(403, "gateway_error", "Invalid Gemini gateway session.");
+        }
+        let routes = state.snapshot_routes();
+        if routes.is_empty() {
+            return json_error_response(401, "gateway_error", gateway_error_message(401, false));
+        }
+
+        let mut last_err: Option<(u16, bool, bool)> = None; // (status, budget, unreachable)
+        let mut refreshed_this_pass = false;
+
+        for (idx, route) in routes.iter().enumerate() {
+            if state.revoked.load(Ordering::Acquire) {
+                return json_error_response(403, "gateway_error", "Invalid Gemini gateway session.");
+            }
+            let has_fallback = idx + 1 < routes.len();
+            let target_model = if route.kind == UpstreamRouteKind::Relay || raw_model.starts_with(HUB_MODEL_PREFIX) {
+                raw_model.to_string()
+            } else {
+                let cached = state.offered.lock().clone();
+                let offered = if cached.is_empty() {
+                    match state.fetch_models_from(route, has_fallback).await {
+                        Ok(ids) => {
+                            *state.offered.lock() = ids.clone();
+                            ids
+                        }
+                        Err((status, budget, unreachable)) => {
+                            if unreachable && status == 502 {
+                                mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
+                            }
+                            last_err = Some((status, budget, unreachable));
+                            if (unreachable || is_transient_http_status(status)) && has_fallback {
+                                continue;
+                            }
+                            if !is_transient_http_status(status) && !unreachable {
+                                return json_error_response(
+                                    status,
+                                    if budget { "budget_exceeded" } else { "gateway_error" },
+                                    gateway_error_message(status, budget),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    cached
+                };
+                resolve_hub_model(raw_model, &offered)
+            };
+
+            let upstream_url = format!(
+                "{}/v1beta/models/{}:{}{}",
+                route.base.trim_end_matches('/'),
+                target_model,
+                method,
+                query_suffix
+            );
+
+            let resp = state
+                .client_for(route, has_fallback)
+                .post(&upstream_url)
+                .header(header::AUTHORIZATION, format!("Bearer {}", route.token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "text/event-stream, application/json")
+                .body(payload.clone())
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) => {
+                    if route.kind == UpstreamRouteKind::Direct && has_fallback {
+                        mark_direct_reachable();
+                    }
+                    let status = r.status().as_u16();
+                    if status == 200 {
+                        let is_sse = r
+                            .headers()
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|ct| {
+                                ct.split(';')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .eq_ignore_ascii_case("text/event-stream")
+                            })
+                            .unwrap_or(false);
+                        let ct = if is_sse {
+                            HeaderValue::from_static("text/event-stream")
+                        } else {
+                            HeaderValue::from_static("application/json")
+                        };
+                        let st_clone = state.clone();
+                        // Returning Err from the stream instructs Hyper to abort chunked transfer
+                        // without writing the terminating `0\r\n\r\n` chunk, signaling truncation.
+                        let stream = r.bytes_stream().map(move |item| {
+                            if st_clone.revoked.load(Ordering::Acquire) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionAborted,
+                                    "gateway session revoked mid-stream",
+                                ));
+                            }
+                            item.map_err(|e| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    format!("upstream stream truncated: {e}"),
+                                )
+                            })
+                        });
+                        return (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, ct),
+                                (header::CONNECTION, HeaderValue::from_static("close")),
+                            ],
+                            Body::from_stream(stream),
+                        )
+                            .into_response();
+                    }
+                    let budget = if (400..500).contains(&status) {
+                        detect_budget_exceeded(r).await
+                    } else {
+                        false
+                    };
+                    if route.kind == UpstreamRouteKind::Relay
+                        && (is_transient_http_status(status) || status == 403)
+                    {
+                        if !route_refreshed && state.try_refresh_route() {
+                            route_refreshed = true;
+                            refreshed_this_pass = true;
+                            break;
+                        }
+                        if status == 403 {
+                            last_err = Some((502, false, true));
+                            if has_fallback {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    if is_transient_http_status(status) {
+                        last_err = Some((status, budget, false));
+                        if has_fallback {
+                            continue;
+                        }
+                        break;
+                    }
                     return json_error_response(
                         status,
                         if budget { "budget_exceeded" } else { "gateway_error" },
                         gateway_error_message(status, budget),
                     );
                 }
-            }
-        } else {
-            cached
-        };
-        resolve_hub_model(raw_model, &offered)
-    };
-
-    let upstream_url = format!(
-        "{}/v1beta/models/{}:{}{}",
-        state.upstream_base.trim_end_matches('/'),
-        resolved_model,
-        method,
-        query_suffix
-    );
-
-    let mut http_retries = 0usize;
-    let mut network_retries = 0usize;
-    loop {
-        if state.revoked.load(Ordering::Acquire) {
-            return json_error_response(403, "gateway_error", "Invalid Gemini gateway session.");
-        }
-        let resp = state
-            .client
-            .post(&upstream_url)
-            .header(header::AUTHORIZATION, format!("Bearer {}", state.hub_key))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "text/event-stream, application/json")
-            .body(payload.clone())
-            .send()
-            .await;
-
-        match resp {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                if status == 200 {
-                    let is_sse = r
-                        .headers()
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|ct| {
-                            ct.split(';')
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .eq_ignore_ascii_case("text/event-stream")
-                        })
-                        .unwrap_or(false);
-                    let ct = if is_sse {
-                        HeaderValue::from_static("text/event-stream")
-                    } else {
-                        HeaderValue::from_static("application/json")
-                    };
-                    let stream = r
-                        .bytes_stream()
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
-                    return (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, ct)],
-                        Body::from_stream(stream),
-                    )
-                        .into_response();
+                Err(err) => {
+                    let unreachable = err.is_connect() || err.is_timeout();
+                    if route.kind == UpstreamRouteKind::Direct && unreachable {
+                        mark_direct_unreachable(Duration::from_secs(DIRECT_UNREACHABLE_COOLDOWN_SECS));
+                    }
+                    if route.kind == UpstreamRouteKind::Relay
+                        && !route_refreshed
+                        && state.try_refresh_route()
+                    {
+                        route_refreshed = true;
+                        refreshed_this_pass = true;
+                        break;
+                    }
+                    last_err = Some((502, false, unreachable || route.kind == UpstreamRouteKind::Relay));
+                    if has_fallback {
+                        continue;
+                    }
+                    break;
                 }
-                let budget = if (400..500).contains(&status) {
-                    detect_budget_exceeded(r).await
-                } else {
-                    false
-                };
-                if is_transient_http_status(status) && http_retries < GATEWAY_RETRY_WAITS_MS.len() {
-                    let wait = GATEWAY_RETRY_WAITS_MS[http_retries];
-                    http_retries += 1;
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                    continue;
-                }
-                return json_error_response(
-                    status,
-                    if budget { "budget_exceeded" } else { "gateway_error" },
-                    gateway_error_message(status, budget),
-                );
-            }
-            Err(_) => {
-                if network_retries < NETWORK_RETRY_WAITS_MS.len() {
-                    let wait = NETWORK_RETRY_WAITS_MS[network_retries];
-                    network_retries += 1;
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                    continue;
-                }
-                return json_error_response(502, "gateway_error", gateway_error_message(502, false));
             }
         }
+
+        if refreshed_this_pass {
+            continue;
+        }
+        if let Some((status, budget, unreachable)) = last_err {
+            if unreachable && network_retries < NETWORK_RETRY_WAITS_MS.len() {
+                let wait = NETWORK_RETRY_WAITS_MS[network_retries];
+                network_retries += 1;
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                continue;
+            }
+            if !unreachable && is_transient_http_status(status) && http_retries < GATEWAY_RETRY_WAITS_MS.len() {
+                let wait = GATEWAY_RETRY_WAITS_MS[http_retries];
+                http_retries += 1;
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                continue;
+            }
+            return json_error_response(
+                status,
+                if budget { "budget_exceeded" } else { "gateway_error" },
+                gateway_error_message(status, budget),
+            );
+        }
+        return json_error_response(502, "gateway_error", gateway_error_message(502, false));
     }
 }
 
@@ -570,17 +914,38 @@ pub struct GeminiGateway {
 
 impl GeminiGateway {
     pub async fn start(hub_key: String, upstream_base: String) -> anyhow::Result<Self> {
+        Self::start_with_routes(hub_key, upstream_base, None, None).await
+    }
+
+    pub async fn start_with_routes(
+        hub_key: String,
+        upstream_base: String,
+        relay: Option<(String, String)>,
+        refresh_route: Option<RefreshRouteCallback>,
+    ) -> anyhow::Result<Self> {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let client = reqwest::Client::builder()
+        // load-bearing: use per-read `read_timeout(240s)` instead of total `.timeout(240s)` so
+        // long-running >4-minute SSE generation streams are never forcibly aborted mid-response.
+        let client_default = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(240))
+            .read_timeout(Duration::from_secs(240))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let client_direct_fallback = reqwest::Client::builder()
+            .connect_timeout(DIRECT_CONNECT_TIMEOUT)
+            .read_timeout(Duration::from_secs(240))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let state = Arc::new(GatewayState {
             token: token.clone(),
-            hub_key,
             upstream_base,
-            client,
+            route_state: Mutex::new(GatewayRouteUpdate {
+                direct_key: hub_key,
+                relay,
+            }),
+            refresh_route,
+            client_direct_fallback,
+            client_default,
             offered: Mutex::new(Vec::new()),
             revoked: AtomicBool::new(false),
         });
@@ -650,29 +1015,35 @@ fn clear_revival_state(app_dir: &Path) {
 }
 
 fn checkpoint_and_copy_sqlite(source: &Path, target: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if let Ok(conn) = rusqlite::Connection::open(source) {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    }
-    let tmp = target.with_file_name(format!(
-        ".{}.{}.tmp",
-        target.file_name().and_then(|n| n.to_str()).unwrap_or("conv"),
-        Uuid::new_v4().simple()
-    ));
-    std::fs::copy(source, &tmp)?;
-    #[cfg(unix)]
+    gemini_history::backup_conversation_file(source, target)
+}
+
+/// Sanitize a single path segment strictly: rejects empty strings, `.`, `..`, control chars,
+/// and path separators so a crafted `session_id` can never traverse out of `.agentsdock-sessions/`.
+pub fn sanitize_path_segment(id: &str) -> anyhow::Result<String> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || id.contains('/')
+        || id.contains('\\')
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        anyhow::bail!("Invalid isolated Antigravity path segment.");
     }
-    std::fs::rename(&tmp, target)?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = PathBuf::from(format!("{}{}", target.display(), suffix));
-        let _ = std::fs::remove_file(sidecar);
+    let clean: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." || clean.starts_with('.') {
+        anyhow::bail!("Invalid isolated Antigravity path segment.");
     }
-    Ok(())
+    Ok(clean)
 }
 
 fn prepare_isolated_app_data(
@@ -680,18 +1051,47 @@ fn prepare_isolated_app_data(
     rel_app_data: &str,
     resume_id: Option<&str>,
 ) -> anyhow::Result<PathBuf> {
+    let rel_path = Path::new(rel_app_data);
+    let mut comps = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(s) => comps.push(s.to_string_lossy().to_string()),
+            _ => anyhow::bail!("Isolated app-data path must be relative without traversal."),
+        }
+    }
+    if comps.len() != 3
+        || comps[0] != "antigravity-cli"
+        || !matches!(comps[1].as_str(), ".agentsdock-sessions" | ".agentsdock-runs")
+    {
+        anyhow::bail!("Isolated app-data path outside .agentsdock-sessions.");
+    }
+    sanitize_path_segment(&comps[2])?;
+
     let canonical = canonical_gemini_store(home);
-    let app_dir = home.join(".gemini").join(rel_app_data);
+    let container_root = canonical.join(&comps[1]);
+    std::fs::create_dir_all(&container_root)?;
+    let canon_root = std::fs::canonicalize(&container_root)?;
+    let app_dir = canon_root.join(&comps[2]);
+    // Verify canonical containment BEFORE touching or deleting ANY directory.
+    if let Ok(meta) = std::fs::symlink_metadata(&app_dir) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("Isolated app-data directory must not be a symlink.");
+        }
+    }
     std::fs::create_dir_all(&app_dir)?;
+    let canon_app_dir = std::fs::canonicalize(&app_dir)?;
+    if !canon_app_dir.starts_with(&canon_root) || canon_app_dir == canon_root {
+        anyhow::bail!("Isolated app-data directory escaped .agentsdock-sessions root.");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&canon_app_dir, std::fs::Permissions::from_mode(0o700));
     }
-    clear_revival_state(&app_dir);
+    clear_revival_state(&canon_app_dir);
     for name in ISOLATED_SHARED_ENTRIES {
         let src = canonical.join(name);
-        let dst = app_dir.join(name);
+        let dst = canon_app_dir.join(name);
         if src.exists() && std::fs::symlink_metadata(&dst).is_err() {
             #[cfg(unix)]
             {
@@ -699,14 +1099,18 @@ fn prepare_isolated_app_data(
             }
         }
     }
-    let conv_dir = app_dir.join("conversations");
+    let conv_dir = canon_app_dir.join("conversations");
     if let Ok(meta) = std::fs::symlink_metadata(&conv_dir) {
         if meta.file_type().is_symlink() {
             let _ = std::fs::remove_file(&conv_dir);
         }
     }
     std::fs::create_dir_all(&conv_dir)?;
-    if let Ok(rd) = std::fs::read_dir(&conv_dir) {
+    let canon_conv = std::fs::canonicalize(&conv_dir)?;
+    if !canon_conv.starts_with(&canon_app_dir) {
+        anyhow::bail!("Isolated conversations directory escaped session root.");
+    }
+    if let Ok(rd) = std::fs::read_dir(&canon_conv) {
         for entry in rd.flatten() {
             let p = entry.path();
             if p.is_dir() && !p.is_symlink() {
@@ -719,11 +1123,11 @@ fn prepare_isolated_app_data(
     if let Some(rid) = resume_id {
         if let Some(src) = conversation_db_path(home, rid) {
             if src.is_file() {
-                let _ = checkpoint_and_copy_sqlite(&src, &conv_dir.join(format!("{rid}.db")));
+                let _ = checkpoint_and_copy_sqlite(&src, &canon_conv.join(format!("{rid}.db")));
             }
         }
     }
-    Ok(app_dir)
+    Ok(canon_app_dir)
 }
 
 fn sync_conversation_back(home: &Path, app_dir: &Path, native_id: &str) {
@@ -737,28 +1141,38 @@ fn sync_conversation_back(home: &Path, app_dir: &Path, native_id: &str) {
     }
 }
 
-fn supports_isolated_app_data(executable: &str) -> bool {
+async fn supports_isolated_app_data_async(executable: String) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&v) = cache.lock().get(executable) {
+    if let Some(&v) = cache.lock().get(&executable) {
         return v;
     }
-    let ok = std::process::Command::new(executable)
-        .args(["acp", "--help"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map(|o| {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            combined.contains("--gemini-dir") && combined.contains("--app-data-dir")
-        })
-        .unwrap_or(false);
-    cache.lock().insert(executable.to_string(), ok);
+    let exe_clone = executable.clone();
+    let ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(&exe_clone)
+                .args(["acp", "--help"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map(|o| {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                    combined.contains("--gemini-dir") && combined.contains("--app-data-dir")
+                })
+                .unwrap_or(false)
+        }),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or(false);
+    cache.lock().insert(executable, ok);
     ok
 }
 
@@ -776,37 +1190,40 @@ fn append_no_proxy_entry(existing: Option<String>, host: &str) -> String {
     format!("{trimmed},{host}")
 }
 
-fn sanitize_path_segment(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn strip_goal_markers(text: &str) -> String {
-    text.replace("<!-- GOAL_COMPLETE -->", "")
-        .replace("<!-- GOAL_CANCELLED -->", "")
-}
-
-fn redact_secret(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        return text.to_string();
+fn strip_goal_markers(text: &str) -> (String, Option<&'static str>) {
+    let mut out = text.to_string();
+    let mut status = None;
+    for &(marker, outcome) in GOAL_MARKERS {
+        if out.contains(marker) {
+            status = Some(outcome);
+            out = out.replace(marker, "");
+        }
     }
-    text.replace(secret, "[redacted]")
+    (out, status)
+}
+
+fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret.as_str(), "[redacted]");
+        }
+    }
+    out
 }
 
 struct AcpTurnProjector {
     run_id: String,
-    secret: String,
+    secrets: Vec<String>,
     block: usize,
     text_open: bool,
     thought_id: Option<String>,
+    thought_after_seq: Option<i64>,
     thought_buf: String,
+    text_suffix: String,
+    thought_suffix: String,
+    total_output_bytes: usize,
+    goal_status: Option<&'static str>,
     calls: HashMap<String, serde_json::Value>,
     seen: HashSet<String>,
     attempt_text_acc: String,
@@ -814,14 +1231,19 @@ struct AcpTurnProjector {
 }
 
 impl AcpTurnProjector {
-    fn new(run_id: String, secret: String) -> Self {
+    fn new(run_id: String, secrets: Vec<String>, block_offset: usize) -> Self {
         Self {
             run_id,
-            secret,
-            block: 0,
+            secrets: secrets.into_iter().filter(|s| !s.is_empty()).collect(),
+            block: block_offset,
             text_open: false,
             thought_id: None,
+            thought_after_seq: None,
             thought_buf: String::new(),
+            text_suffix: String::new(),
+            thought_suffix: String::new(),
+            total_output_bytes: 0,
+            goal_status: None,
             calls: HashMap::new(),
             seen: HashSet::new(),
             attempt_text_acc: String::new(),
@@ -829,29 +1251,151 @@ impl AcpTurnProjector {
         }
     }
 
-    fn flush(&mut self) -> Vec<Event> {
+    /// Release sanitized text for a stream, holding back any suffix that could be the prefix of a
+    /// secret or (on the text stream) a `GOAL_MARKERS` sentinel so cross-chunk splits never leak.
+    fn release(&mut self, is_text: bool, delta: &str, end: bool) -> String {
+        let mut combined = if is_text {
+            std::mem::take(&mut self.text_suffix)
+        } else {
+            std::mem::take(&mut self.thought_suffix)
+        };
+        combined.push_str(delta);
+
+        let mut held: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        if is_text {
+            let (stripped, status) = strip_goal_markers(&combined);
+            combined = stripped;
+            if status.is_some() {
+                self.goal_status = status;
+            }
+            for &(marker, _) in GOAL_MARKERS {
+                held.push(marker);
+            }
+        }
+        combined = redact_secrets(&combined, &self.secrets);
+
+        if !end && !combined.is_empty() {
+            let mut max_tail = 0usize;
+            for pattern in &held {
+                let pbytes = pattern.as_bytes();
+                let cbytes = combined.as_bytes();
+                let max_n = cbytes.len().min(pbytes.len().saturating_sub(1));
+                for n in 1..=max_n {
+                    if cbytes.ends_with(&pbytes[..n])
+                        && combined.is_char_boundary(cbytes.len() - n)
+                        && n > max_tail
+                    {
+                        max_tail = n;
+                    }
+                }
+            }
+            if max_tail > 0 {
+                let split_at = combined.len() - max_tail;
+                let tail = combined[split_at..].to_string();
+                combined.truncate(split_at);
+                if is_text {
+                    self.text_suffix = tail;
+                } else {
+                    self.thought_suffix = tail;
+                }
+            }
+        }
+        combined
+    }
+
+    fn emit_text_event(&mut self, clean: String) -> Event {
+        if !self.attempt_text_acc.is_empty()
+            && !self.attempt_text_acc.ends_with('\n')
+            && clean.trim_start().starts_with('⚠')
+        {
+            self.attempt_text_acc.push('\n');
+        }
+        self.attempt_text_acc.push_str(&clean);
+        let item_id = format!("gemini-text-{}", self.block);
+        Event {
+            event_type: "assistant_text".into(),
+            run_id: Some(self.run_id.clone()),
+            backend: Some(Backend::Gemini),
+            text: Some(clean),
+            item_id: Some(item_id),
+            delta: Some(true),
+            ..Default::default()
+        }
+    }
+
+    fn flush(&mut self, keep_partial_thought: bool) -> Vec<Event> {
         let mut out = Vec::new();
+        let rest_text = self.release(true, "", true);
+        if !rest_text.is_empty() {
+            out.push(self.emit_text_event(rest_text));
+        }
         self.text_open = false;
         if let Some(tid) = self.thought_id.take() {
-            let cleaned = redact_secret(&self.thought_buf, &self.secret);
-            self.thought_buf.clear();
+            let after_seq = self.thought_after_seq.take();
+            let rest_thought = self.release(false, "", true);
+            if !rest_thought.is_empty() {
+                self.thought_buf.push_str(&rest_thought);
+                let delta_ev = Event {
+                    event_type: "reasoning_delta".into(),
+                    run_id: Some(self.run_id.clone()),
+                    backend: Some(Backend::Gemini),
+                    text: Some(rest_thought),
+                    item_id: Some(tid.clone()),
+                    reasoning_after_seq: after_seq,
+                    ..Default::default()
+                };
+                out.push(delta_ev);
+            }
+            let cleaned = std::mem::take(&mut self.thought_buf);
             if !cleaned.trim().is_empty() {
-                let mut ev = Event {
+                let summary = Event {
                     event_type: "reasoning_summary".into(),
                     run_id: Some(self.run_id.clone()),
                     backend: Some(Backend::Gemini),
                     phase: Some("summary".into()),
                     text: Some(cleaned),
+                    item_id: Some(tid.clone()),
+                    reasoning_after_seq: after_seq,
+                    partial: keep_partial_thought,
                     ..Default::default()
                 };
-                ev.extra.insert("item_id".into(), serde_json::json!(tid));
-                out.push(ev);
+                out.push(summary);
+            }
+            if !keep_partial_thought {
+                let done_ev = Event {
+                    event_type: "reasoning_done".into(),
+                    run_id: Some(self.run_id.clone()),
+                    backend: Some(Backend::Gemini),
+                    item_id: Some(tid),
+                    reasoning_after_seq: after_seq,
+                    ..Default::default()
+                };
+                out.push(done_ev);
             }
         }
         out
     }
 
-    fn handle_update(&mut self, update: &serde_json::Value) -> Vec<Event> {
+    fn close_open_tools(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        for (call_id, tool) in self.calls.drain() {
+            let mut ev = Event {
+                event_type: "tool_finished".into(),
+                run_id: Some(self.run_id.clone()),
+                backend: Some(Backend::Gemini),
+                tool_id: Some(call_id),
+                tool_name: tool.get("name").and_then(|v| v.as_str()).map(ToString::to_string),
+                tool: Some(tool),
+                output: Some("Antigravity CLI stopped before reporting the tool result.".into()),
+                ..Default::default()
+            };
+            ev.extra.insert("exit_code".into(), serde_json::Value::Null);
+            out.push(ev);
+        }
+        out
+    }
+
+    fn handle_update(&mut self, update: &serde_json::Value, current_seq: i64) -> Result<Vec<Event>, String> {
         let kind = update.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
             "agent_thought_chunk" => {
@@ -862,21 +1406,38 @@ impl AcpTurnProjector {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if text.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
+                }
+                self.total_output_bytes = self.total_output_bytes.saturating_add(text.len());
+                if self.total_output_bytes > MAX_TURN_OUTPUT_BYTES {
+                    return Err("Antigravity response exceeds the output limit.".into());
                 }
                 let mut out = if self.thought_id.is_some() {
                     Vec::new()
                 } else {
-                    self.flush()
+                    self.flush(false)
                 };
                 if self.thought_id.is_none() {
                     self.block += 1;
                     self.thought_id = Some(format!("gemini-thought-{}", self.block));
+                    self.thought_after_seq = Some(current_seq);
                 }
-                self.thought_buf.push_str(text);
-                // Keep live thinking updates non-empty once buffered at flush boundaries
-                out.shrink_to_fit();
-                out
+                let clean_delta = self.release(false, text, false);
+                if !clean_delta.is_empty() {
+                    self.thought_buf.push_str(&clean_delta);
+                    let tid = self.thought_id.clone().unwrap_or_default();
+                    let ev = Event {
+                        event_type: "reasoning_delta".into(),
+                        run_id: Some(self.run_id.clone()),
+                        backend: Some(Backend::Gemini),
+                        text: Some(clean_delta),
+                        item_id: Some(tid),
+                        reasoning_after_seq: self.thought_after_seq,
+                        ..Default::default()
+                    };
+                    out.push(ev);
+                }
+                Ok(out)
             }
             "agent_message_chunk" => {
                 let content = update.get("content");
@@ -886,52 +1447,42 @@ impl AcpTurnProjector {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if text.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
+                }
+                self.total_output_bytes = self.total_output_bytes.saturating_add(text.len());
+                if self.total_output_bytes > MAX_TURN_OUTPUT_BYTES {
+                    return Err("Antigravity response exceeds the output limit.".into());
                 }
                 let mut out = if self.text_open {
                     Vec::new()
                 } else {
-                    self.flush()
+                    self.flush(false)
                 };
                 if !self.text_open {
                     self.block += 1;
                     self.text_open = true;
                 }
-                let clean = redact_secret(&strip_goal_markers(text), &self.secret);
+                let clean = self.release(true, text, false);
                 if !clean.is_empty() {
-                    if !self.attempt_text_acc.is_empty()
-                        && !self.attempt_text_acc.ends_with('\n')
-                        && clean.trim_start().starts_with('⚠')
-                    {
-                        self.attempt_text_acc.push('\n');
-                    }
-                    self.attempt_text_acc.push_str(&clean);
-                    let mut ev = Event {
-                        event_type: "assistant_text".into(),
-                        run_id: Some(self.run_id.clone()),
-                        backend: Some(Backend::Gemini),
-                        text: Some(clean),
-                        ..Default::default()
-                    };
-                    ev.extra.insert("delta".into(), serde_json::json!(true));
-                    ev.extra.insert(
-                        "item_id".into(),
-                        serde_json::json!(format!("gemini-text-{}", self.block)),
-                    );
-                    out.push(ev);
+                    out.push(self.emit_text_event(clean));
                 }
-                out
+                Ok(out)
             }
             "tool_call" | "tool_call_update" => {
                 let Some(call_id) = update
                     .get("toolCallId")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 256
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+                    })
                 else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
-                let mut out = self.flush();
-                let redacted_str = redact_secret(&update.to_string(), &self.secret);
+                let mut out = self.flush(false);
+                let redacted_str = redact_secrets(&update.to_string(), &self.secrets);
                 let safe_update: serde_json::Value =
                     serde_json::from_str(&redacted_str).unwrap_or_else(|_| update.clone());
 
@@ -965,16 +1516,16 @@ impl AcpTurnProjector {
                     }
                     self.seen.insert(call_id.to_string());
                     self.calls.insert(call_id.to_string(), tool.clone());
-                    let mut ev = Event {
+                    let ev = Event {
                         event_type: "tool_started".into(),
                         run_id: Some(self.run_id.clone()),
                         backend: Some(Backend::Gemini),
+                        tool_id: Some(call_id.to_string()),
+                        tool: Some(tool),
                         tool_name: Some(name),
                         tool_input: Some(raw_input),
                         ..Default::default()
                     };
-                    ev.extra.insert("tool_id".into(), serde_json::json!(call_id));
-                    ev.extra.insert("tool".into(), tool);
                     out.push(ev);
                 }
 
@@ -1015,26 +1566,26 @@ impl AcpTurnProjector {
                             .and_then(|v| v.as_i64())
                             .unwrap_or(if status == "failed" { 1 } else { 0 });
                         let truncated: String = output_str.chars().take(12000).collect();
-                        let mut ev = Event {
+                        let ev = Event {
                             event_type: "tool_finished".into(),
                             run_id: Some(self.run_id.clone()),
                             backend: Some(Backend::Gemini),
+                            tool_id: Some(call_id.to_string()),
                             tool_name: tool
                                 .get("name")
                                 .and_then(|v| v.as_str())
                                 .map(ToString::to_string),
+                            tool: Some(tool),
                             output: Some(truncated),
+                            exit_code: Some(exit_code as i32),
                             ..Default::default()
                         };
-                        ev.extra.insert("tool_id".into(), serde_json::json!(call_id));
-                        ev.extra.insert("tool".into(), tool);
-                        ev.extra.insert("exit_code".into(), serde_json::json!(exit_code));
                         out.push(ev);
                     }
                 }
-                out
+                Ok(out)
             }
-            _ => Vec::new(),
+            _ => Ok(Vec::new()),
         }
     }
 }
@@ -1060,7 +1611,8 @@ fn build_decline_permission_reply(params: &serde_json::Value) -> serde_json::Val
     }
 }
 
-fn map_public_acp_failure(raw: &str) -> String {
+/// Return only known, public, credential/prompt-free failure messages (never leak raw prompts).
+pub fn map_public_acp_failure(raw: &str) -> String {
     if raw.contains("Authentication required") {
         return "Antigravity CLI could not sign in with the gateway's Gemini API key.".into();
     }
@@ -1076,46 +1628,191 @@ fn map_public_acp_failure(raw: &str) -> String {
         gateway_error_message(403, false),
         gateway_error_message(429, false),
         gateway_error_message(502, false),
+        "Antigravity response exceeds the output limit.",
+        "The model declined to answer.",
+        "Antigravity CLI timed out.",
+        "The original Antigravity workspace is unavailable.",
     ] {
         if raw.contains(known) {
             return known.to_string();
         }
     }
-    raw.to_string()
+    if raw.starts_with("Antigravity kept failing with ") {
+        return raw.to_string();
+    }
+    "Antigravity CLI could not complete the turn.".into()
 }
 
+/// Build an ACP `mcpServers` entry for run-bound provider tools (redacting `secret` in projector).
+pub fn build_run_bound_mcp_server(port: u16, secret: &str, script_path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "name": MCP_SERVER_NAME,
+        "command": "python3",
+        "args": [script_path.to_string_lossy().to_string(), "--mcp"],
+        "env": [
+            { "name": "AGENTSDOCK_CURSOR_MCP_PORT", "value": port.to_string() },
+            { "name": "AGENTSDOCK_CURSOR_MCP_SECRET", "value": secret },
+        ],
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct GeminiSteerInput {
+    pub queued_id: Option<String>,
+    pub prompt: String,
+    pub display_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GeminiSteerResult {
+    pub ok: bool,
+    pub queued_id: Option<String>,
+    pub run_id: String,
+    pub native_steer: bool,
+}
+
+struct GeminiSteerRequest {
+    input: GeminiSteerInput,
+    reply: oneshot::Sender<Result<GeminiSteerResult, String>>,
+}
+
+fn active_steer_queues() -> &'static Mutex<HashMap<String, (String, mpsc::Sender<GeminiSteerRequest>)>> {
+    static QUEUES: OnceLock<Mutex<HashMap<String, (String, mpsc::Sender<GeminiSteerRequest>)>>> =
+        OnceLock::new();
+    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Deliver a native mid-turn ACP steering message to a live Gemini turn.
+pub async fn steer_gemini_turn(
+    session_id: &str,
+    input: GeminiSteerInput,
+) -> Result<GeminiSteerResult, String> {
+    let tx = {
+        active_steer_queues()
+            .lock()
+            .get(session_id)
+            .map(|(_, tx)| tx.clone())
+    }
+    .ok_or_else(|| "No active steerable Antigravity turn for this session.".to_string())?;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(GeminiSteerRequest { input, reply: reply_tx })
+        .await
+        .map_err(|_| "The active Antigravity turn finished before steering delivery.".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "The active Antigravity turn closed before acknowledging steer.".to_string())?
+}
+
+fn effective_gemini_turn_timeout_seconds(override_secs: Option<u64>) -> u64 {
+    if let Some(s) = override_secs {
+        return s;
+    }
+    if let Ok(raw) = std::env::var("AGENTSDOCK_GEMINI_TURN_TIMEOUT_SECONDS") {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            return parsed;
+        }
+    }
+    gemini_turn_timeout_seconds()
+}
+
+fn default_state_dir() -> PathBuf {
+    for key in ["AGENTSDOCK_STATE_DIR", "ZENITHDOCK_STATE_DIR"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                return PathBuf::from(v.trim());
+            }
+        }
+    }
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".agentsdock")
+}
+
+#[derive(Default)]
 pub struct GeminiRunOverrides {
     pub program: Option<String>,
     pub hub_key: Option<String>,
     pub upstream_base: Option<String>,
     pub retry_waits: Option<Vec<Duration>>,
     pub isolate_app_data: Option<bool>,
+    pub mcp_servers: Vec<serde_json::Value>,
+    pub extra_secrets: Vec<String>,
+    pub additional_directories: Vec<String>,
+    pub runtime_context: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub turn_timeout_secs: Option<u64>,
+    pub home_dir: Option<PathBuf>,
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn collect_additional_directories(
+    state_dir: &Path,
+    session_id: &str,
+    extra: &[String],
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Ok(safe_sid) = sanitize_path_segment(session_id) {
+        let canvas_dir = state_dir.join("canvases").join(safe_sid);
+        if canvas_dir.is_dir() {
+            if let Ok(canon) = std::fs::canonicalize(&canvas_dir) {
+                dirs.push(canon.to_string_lossy().to_string());
+            }
+        }
+    }
+    dirs.extend(crate::gemini_skills::runtime_skill_directories(state_dir));
+    for d in extra {
+        if !d.trim().is_empty() && !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
+    dirs
 }
 
 /// Run one Antigravity (`Backend::Gemini`) turn through the NVIDIA Inference Hub loopback gateway
 /// and `agy acp` JSON-RPC 2.0 protocol (`initialize` -> `authenticate: gemini-api-key` ->
 /// `session/new|resume` -> `session/set_config_option` -> `session/set_mode` -> `session/prompt`),
-/// with bounded-backoff auto-recovery on transient provider/gateway errors and warning banners.
+/// with bounded-backoff auto-recovery, fuseable cancellation, env secret scrubbing, native mid-turn
+/// steering, context envelopes, and `additionalDirectories` / `mcpServers` support.
 pub async fn run_gemini_acp_turn(
     store: Arc<ServerStore>,
     sess: Session,
     run_id: String,
     prompt: String,
-    mut cancel_rx: oneshot::Receiver<()>,
+    cancel_rx: oneshot::Receiver<()>,
     overrides: Option<GeminiRunOverrides>,
 ) {
+    // Bridge the one-shot cancellation signal to a fuseable watch channel so polling cancellation
+    // across multiple RPC calls and retry waits can NEVER double-poll panic!
+    let (cancel_watch_tx, mut cancel_watch_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = cancel_rx.await;
+        let _ = cancel_watch_tx.send(true);
+    });
+
     let session_id = sess.id.clone();
-    let program_override = overrides.as_ref().and_then(|o| o.program.clone());
-    let hub_key_override = overrides.as_ref().and_then(|o| o.hub_key.clone());
-    let upstream_base = overrides
-        .as_ref()
-        .and_then(|o| o.upstream_base.clone())
-        .unwrap_or_else(|| DEFAULT_UPSTREAM_HUB.to_string());
-    let retry_waits = overrides
-        .as_ref()
-        .and_then(|o| o.retry_waits.clone())
-        .unwrap_or_else(gemini_retry_waits);
-    let isolate_override = overrides.as_ref().and_then(|o| o.isolate_app_data);
+    let ov = overrides.unwrap_or_default();
+    let program_override = ov.program;
+    let hub_key_override = ov.hub_key;
+    let upstream_base = ov.upstream_base.unwrap_or_else(|| DEFAULT_UPSTREAM_HUB.to_string());
+    let retry_waits = ov.retry_waits.unwrap_or_else(gemini_retry_waits);
+    let isolate_override = ov.isolate_app_data;
+    let mcp_servers = ov.mcp_servers;
+    let extra_secrets = ov.extra_secrets;
+    let extra_dirs = ov.additional_directories;
+    let runtime_context = ov.runtime_context.unwrap_or_default();
+    let state_dir = ov.state_dir.unwrap_or_else(default_state_dir);
+    let timeout_secs = effective_gemini_turn_timeout_seconds(ov.turn_timeout_secs);
+    let home = ov.home_dir.or_else(home_dir);
 
     let executable = match program_override {
         Some(p) if !p.is_empty() => p,
@@ -1129,12 +1826,41 @@ pub async fn run_gemini_acp_turn(
         },
     };
 
-    let cwd = sess
+    // Fail-closed `gemini_session_cwd` guard: reject missing workspaces or mismatched resume cwd.
+    let raw_cwd = sess
         .cwd
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_dir())
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp")));
+    let Ok(cwd) = std::fs::canonicalize(&raw_cwd) else {
+        emit_terminal_error(&store, &session_id, &run_id, "The original Antigravity workspace is unavailable.");
+        store.finish_active_run(&session_id, &run_id);
+        return;
+    };
+    if !cwd.is_dir() {
+        emit_terminal_error(&store, &session_id, &run_id, "The original Antigravity workspace is unavailable.");
+        store.finish_active_run(&session_id, &run_id);
+        return;
+    }
+
+    let raw_resume = existing_resume_id(&sess);
+    if raw_resume.is_some() {
+        if let Some(expected_cwd) = sess.extra.get("gemini_session_cwd").and_then(|v| v.as_str()) {
+            let expected_canon = std::fs::canonicalize(expected_cwd).ok();
+            if expected_canon.as_deref() != Some(cwd.as_path()) {
+                emit_terminal_error(
+                    &store,
+                    &session_id,
+                    &run_id,
+                    "The original Antigravity workspace is unavailable.",
+                );
+                store.finish_active_run(&session_id, &run_id);
+                return;
+            }
+        }
+    }
 
     let perm_mode = resolve_permission_mode(&sess);
     let acp_mode = match perm_mode {
@@ -1151,35 +1877,108 @@ pub async fn run_gemini_acp_turn(
         .unwrap_or(DEFAULT_GEMINI_EFFORT)
         .to_string();
 
-    let timeout_secs = gemini_turn_timeout_seconds();
-    let deadline = (timeout_secs > 0)
-        .then(|| tokio::time::Instant::now() + Duration::from_secs(timeout_secs));
-    let isolate = isolate_override.unwrap_or_else(|| supports_isolated_app_data(&executable));
-    let home = home_dir();
-    let rel_app_data = format!(
-        "antigravity-cli/.agentsdock-sessions/{}",
-        sanitize_path_segment(&session_id)
-    );
+    let isolate = match isolate_override {
+        Some(v) => v,
+        None => supports_isolated_app_data_async(executable.clone()).await,
+    };
+    let rel_app_data = sanitize_path_segment(&session_id)
+        .ok()
+        .map(|safe| format!("antigravity-cli/.agentsdock-sessions/{safe}"));
 
-    let mut current_resume: Option<String> = existing_resume_id(&sess).filter(|id| {
-        if !is_valid_uuid_session_id(id) {
-            return false;
-        }
-        if isolate_override == Some(false) {
-            return true;
-        }
-        home.as_deref()
-            .and_then(|h| conversation_db_path(h, id))
-            .map(|p| p.is_file())
-            .unwrap_or(false)
-    });
+    // Determine whether native conversation DB exists; if absent, fall back to `build_fork_memory`.
+    let mut synthesized_memory: Option<String> = sess
+        .extra
+        .get("memory_seed")
+        .and_then(|v| v.as_str())
+        .filter(|_| !sess.memory_seed_used)
+        .map(ToString::to_string);
 
-    let mut attempt_prompt = prompt;
+    let mut current_resume: Option<String> = match raw_resume {
+        Some(id) if is_valid_uuid_session_id(&id) => {
+            if isolate_override == Some(false) {
+                Some(id)
+            } else {
+                let exists = home
+                    .as_deref()
+                    .and_then(|h| conversation_db_path(h, &id))
+                    .map(|p| p.is_file())
+                    .unwrap_or(false);
+                if exists {
+                    Some(id)
+                } else {
+                    if let Ok(events) = store.load_events_page(&session_id, 0, None, 1000) {
+                        synthesized_memory = Some(build_fork_memory(
+                            &sess,
+                            &events,
+                            Some("The chat's earlier conversation is not available to the Antigravity CLI."),
+                            Some(&run_id),
+                        ));
+                    }
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let prompts_before_turn: usize = match (&home, &current_resume) {
+        (Some(h), Some(rid)) => gemini_history::prompt_count(h, rid).unwrap_or(0),
+        _ => 0,
+    };
+
+    let context_parts: Vec<&str> = [
+        sess.system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        synthesized_memory.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        (!runtime_context.trim().is_empty()).then_some(runtime_context.trim()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let full_context = context_parts.join("\n\n");
+    let initial_prompt = if full_context.is_empty() {
+        prompt.clone()
+    } else {
+        build_memory_augmented_prompt(CONTEXT_LABEL, &full_context, &prompt)
+    };
+    let retry_prompt = if runtime_context.trim().is_empty() {
+        GEMINI_PROVIDER_RETRY_PROMPT.to_string()
+    } else {
+        build_memory_augmented_prompt(
+            CONTEXT_LABEL,
+            runtime_context.trim(),
+            GEMINI_PROVIDER_RETRY_PROMPT,
+        )
+    };
+
+    let additional_dirs = collect_additional_directories(&state_dir, &session_id, &extra_dirs);
+    let goal_objective = gemini_history::gemini_goal_objective(&prompt);
+    if let Some(ref obj) = goal_objective {
+        let _ = gemini_history::set_goal(
+            &store,
+            &session_id,
+            Some(gemini_history::GeminiGoalRecord {
+                objective: obj.clone(),
+                status: "active".into(),
+                set_at: chrono::Utc::now().to_rfc3339(),
+                ended_at: None,
+            }),
+        );
+    }
+
+    let mut attempt_prompt = initial_prompt;
     let mut consecutive_retries = 0usize;
+    let mut block_offset = 0usize;
     let mut all_clean_parts: Vec<String> = Vec::new();
+    let mut last_usage: Option<serde_json::Value> = None;
+    let mut last_stop_reason: Option<String> = None;
+    let mut final_goal_status: Option<&'static str> = None;
     let mut stopped = false;
 
     loop {
+        if *cancel_watch_rx.borrow() {
+            stopped = true;
+            break;
+        }
         let hub_key = match hub_key_override.clone() {
             Some(k) => k,
             None => match load_hub_credential_from(None) {
@@ -1212,13 +2011,13 @@ pub async fn run_gemini_acp_turn(
             args.push("--dangerously-skip-permissions".to_string());
         }
         if isolate {
-            if let Some(ref h) = home {
-                match prepare_isolated_app_data(h, &rel_app_data, current_resume.as_deref()) {
+            if let (Some(ref h), Some(ref rel)) = (&home, &rel_app_data) {
+                match prepare_isolated_app_data(h, rel, current_resume.as_deref()) {
                     Ok(dir) => {
                         args.push("--gemini-dir".to_string());
                         args.push(h.join(".gemini").to_string_lossy().to_string());
                         args.push("--app-data-dir".to_string());
-                        args.push(rel_app_data.clone());
+                        args.push(rel.clone());
                         isolated_app_dir = Some(dir);
                     }
                     Err(e) => {
@@ -1234,8 +2033,19 @@ pub async fn run_gemini_acp_turn(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .env("GEMINI_API_KEY", &gateway.token)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        // Scrub server/provider secret env vars from child `agy` environment.
+        for key in SCRUBBED_CHILD_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+        for (k, _) in std::env::vars() {
+            if k.starts_with("ZENITHDOCK_") || k.starts_with("ZENITHBOT_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("GEMINI_API_KEY", &gateway.token)
             .env("GOOGLE_GEMINI_BASE_URL", format!("http://127.0.0.1:{}", gateway.port))
             .env(
                 "NO_PROXY",
@@ -1265,31 +2075,35 @@ pub async fn run_gemini_acp_turn(
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stderr_task = tokio::spawn(async move {
-            let mut acc = String::new();
+            let mut lines_buf: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+            let mut total_bytes = 0usize;
             if let Some(se) = stderr {
                 let mut rdr = BufReader::new(se).lines();
                 while let Ok(Some(line)) = rdr.next_line().await {
-                    if acc.len() < 8192 {
-                        if !acc.is_empty() {
-                            acc.push('\n');
+                    total_bytes += line.len() + 1;
+                    lines_buf.push_back(line);
+                    while total_bytes > 65536 && lines_buf.len() > 1 {
+                        if let Some(dropped) = lines_buf.pop_front() {
+                            total_bytes = total_bytes.saturating_sub(dropped.len() + 1);
                         }
-                        acc.push_str(&line);
                     }
                 }
             }
-            acc
+            lines_buf.into_iter().collect::<Vec<_>>().join("\n")
         });
 
-        let mut projector = AcpTurnProjector::new(run_id.clone(), gateway.token.clone());
+        let mut turn_secrets = vec![gateway.token.clone()];
+        turn_secrets.extend(extra_secrets.iter().cloned());
+        let mut projector = AcpTurnProjector::new(run_id.clone(), turn_secrets.clone(), block_offset);
         let mut next_rpc_id: u64 = 0;
         let mut native_id = current_resume.clone();
         let mut attempt_error: Option<String> = None;
+        let mut startup_phase = true;
+        let mut startup_timed_out = false;
 
         if let (Some(mut child_in), Some(child_out)) = (stdin.take(), stdout) {
             let mut lines = BufReader::new(child_out).lines();
 
-            // Helper macro for one JSON-RPC request/response roundtrip while handling live
-            // `session/update` notifications, incoming permission requests, stop cancel, and timeouts.
             async fn rpc_call(
                 child_in: &mut tokio::process::ChildStdin,
                 lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
@@ -1297,24 +2111,26 @@ pub async fn run_gemini_acp_turn(
                 method: &str,
                 params: serde_json::Value,
                 timeout: Option<Duration>,
-                cancel_rx: &mut oneshot::Receiver<()>,
+                cancel_rx: &mut watch::Receiver<bool>,
                 native_id: Option<&str>,
                 projector: &mut AcpTurnProjector,
                 store: &Arc<ServerStore>,
                 session_id: &str,
                 stopped: &mut bool,
+                mut steer_rx: Option<&mut mpsc::Receiver<GeminiSteerRequest>>,
+                run_id: &str,
+                per_attempt_timeout_secs: u64,
             ) -> Result<serde_json::Value, String> {
                 *next_rpc_id += 1;
-                let req_id = *next_rpc_id;
+                let mut active_req_id = *next_rpc_id;
                 let msg = serde_json::json!({
                     "jsonrpc": "2.0",
-                    "id": req_id,
+                    "id": active_req_id,
                     "method": method,
                     "params": params,
                 });
-                let encoded = format!("{msg}\n");
                 child_in
-                    .write_all(encoded.as_bytes())
+                    .write_all(format!("{msg}\n").as_bytes())
                     .await
                     .map_err(|e| format!("Failed to write ACP request {method}: {e}"))?;
                 child_in
@@ -1322,7 +2138,7 @@ pub async fn run_gemini_acp_turn(
                     .await
                     .map_err(|e| format!("Failed to flush ACP request {method}: {e}"))?;
 
-                let step_deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+                let mut step_deadline = timeout.map(|d| tokio::time::Instant::now() + d);
                 loop {
                     let remaining = step_deadline
                         .map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
@@ -1331,7 +2147,7 @@ pub async fn run_gemini_acp_turn(
                     }
                     tokio::select! {
                         biased;
-                        _ = &mut *cancel_rx => {
+                        _ = wait_cancelled(cancel_rx) => {
                             *stopped = true;
                             if let Some(nid) = native_id {
                                 let cancel_msg = serde_json::json!({
@@ -1343,6 +2159,70 @@ pub async fn run_gemini_acp_turn(
                                 let _ = child_in.flush().await;
                             }
                             return Err("Stopped by user".into());
+                        }
+                        steer_opt = async {
+                            match steer_rx.as_deref_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(req) = steer_opt {
+                                if let Some(nid) = native_id {
+                                    *next_rpc_id += 1;
+                                    let steer_req_id = *next_rpc_id;
+                                    let steer_msg = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": steer_req_id,
+                                        "method": "session/prompt",
+                                        "params": {
+                                            "sessionId": nid,
+                                            "prompt": [{ "type": "text", "text": req.input.prompt }],
+                                        },
+                                    });
+                                    match child_in.write_all(format!("{steer_msg}\n").as_bytes()).await {
+                                        Ok(()) => {
+                                            let _ = child_in.flush().await;
+                                            active_req_id = steer_req_id;
+                                            if per_attempt_timeout_secs > 0 {
+                                                step_deadline = Some(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_secs(per_attempt_timeout_secs),
+                                                );
+                                            }
+                                            for ev in projector.flush(false) {
+                                                let _ = store.append_event(session_id, ev, 4096);
+                                            }
+                                            let mut steered_ev = Event {
+                                                event_type: "turn_steered".into(),
+                                                run_id: Some(run_id.to_string()),
+                                                queued_id: req.input.queued_id.clone(),
+                                                backend: Some(Backend::Gemini),
+                                                prompt: Some(
+                                                    req.input
+                                                        .display_prompt
+                                                        .clone()
+                                                        .unwrap_or_else(|| req.input.prompt.clone()),
+                                                ),
+                                                ..Default::default()
+                                            };
+                                            steered_ev.extra.insert("native_steer".into(), serde_json::json!(true));
+                                            steered_ev.extra.insert("provider_user_authored".into(), serde_json::json!(true));
+                                            let _ = store.append_event(session_id, steered_ev, 4096);
+                                            let _ = req.reply.send(Ok(GeminiSteerResult {
+                                                ok: true,
+                                                queued_id: req.input.queued_id,
+                                                run_id: run_id.to_string(),
+                                                native_steer: true,
+                                            }));
+                                        }
+                                        Err(e) => {
+                                            let _ = req.reply.send(Err(format!("Failed to write ACP steer: {e}")));
+                                        }
+                                    }
+                                } else {
+                                    let _ = req.reply.send(Err("Antigravity session is not ready for steering.".into()));
+                                }
+                            }
                         }
                         _ = async {
                             match remaining {
@@ -1363,7 +2243,7 @@ pub async fn run_gemini_acp_turn(
                                         continue;
                                     };
                                     if val.get("method").is_none() {
-                                        if val.get("id").and_then(|v| v.as_u64()) == Some(req_id) {
+                                        if val.get("id").and_then(|v| v.as_u64()) == Some(active_req_id) {
                                             if let Some(err) = val.get("error") {
                                                 let msg = err
                                                     .get("message")
@@ -1403,8 +2283,14 @@ pub async fn run_gemini_acp_turn(
                                         };
                                         if sid_matches {
                                             if let Some(upd) = params.get("update") {
-                                                for ev in projector.handle_update(upd) {
-                                                    let _ = store.append_event(session_id, ev, 4096);
+                                                let cur_seq = store.max_event_seq(session_id).unwrap_or(0);
+                                                match projector.handle_update(upd, cur_seq) {
+                                                    Ok(events) => {
+                                                        for ev in events {
+                                                            let _ = store.append_event(session_id, ev, 4096);
+                                                        }
+                                                    }
+                                                    Err(limit_err) => return Err(limit_err),
                                                 }
                                             }
                                         }
@@ -1418,7 +2304,7 @@ pub async fn run_gemini_acp_turn(
                 }
             }
 
-            let step_result: Result<(), String> = async {
+            let step_result: Result<serde_json::Value, String> = async {
                 // 1. initialize
                 rpc_call(
                     &mut child_in,
@@ -1434,16 +2320,19 @@ pub async fn run_gemini_acp_turn(
                         }
                     }),
                     Some(Duration::from_secs(60)),
-                    &mut cancel_rx,
+                    &mut cancel_watch_rx,
                     None,
                     &mut projector,
                     &store,
                     &session_id,
                     &mut stopped,
+                    None,
+                    &run_id,
+                    timeout_secs,
                 )
                 .await?;
 
-                // 2. authenticate with loopback NVIDIA Inference Hub gateway token (NEVER Google OAuth!)
+                // 2. authenticate with loopback NVIDIA Inference Hub gateway token
                 rpc_call(
                     &mut child_in,
                     &mut lines,
@@ -1451,16 +2340,19 @@ pub async fn run_gemini_acp_turn(
                     "authenticate",
                     serde_json::json!({ "methodId": "gemini-api-key" }),
                     Some(Duration::from_secs(60)),
-                    &mut cancel_rx,
+                    &mut cancel_watch_rx,
                     None,
                     &mut projector,
                     &store,
                     &session_id,
                     &mut stopped,
+                    None,
+                    &run_id,
+                    timeout_secs,
                 )
                 .await?;
 
-                // 3. session/resume or session/new
+                // 3. session/resume or session/new (with additionalDirectories + run-bound mcpServers)
                 let cwd_str = cwd.to_string_lossy().to_string();
                 let open_id = if let Some(ref rid) = native_id {
                     rpc_call(
@@ -1471,16 +2363,19 @@ pub async fn run_gemini_acp_turn(
                         serde_json::json!({
                             "sessionId": rid,
                             "cwd": cwd_str,
-                            "mcpServers": [],
-                            "additionalDirectories": [],
+                            "mcpServers": mcp_servers,
+                            "additionalDirectories": additional_dirs,
                         }),
                         Some(Duration::from_secs(60)),
-                        &mut cancel_rx,
+                        &mut cancel_watch_rx,
                         Some(rid.as_str()),
                         &mut projector,
                         &store,
                         &session_id,
                         &mut stopped,
+                        None,
+                        &run_id,
+                        timeout_secs,
                     )
                     .await?;
                     rid.clone()
@@ -1492,25 +2387,27 @@ pub async fn run_gemini_acp_turn(
                         "session/new",
                         serde_json::json!({
                             "cwd": cwd_str,
-                            "mcpServers": [],
-                            "additionalDirectories": [],
+                            "mcpServers": mcp_servers,
+                            "additionalDirectories": additional_dirs,
                         }),
                         Some(Duration::from_secs(60)),
-                        &mut cancel_rx,
+                        &mut cancel_watch_rx,
                         None,
                         &mut projector,
                         &store,
                         &session_id,
                         &mut stopped,
+                        None,
+                        &run_id,
+                        timeout_secs,
                     )
                     .await?;
-                    let sid = created
+                    created
                         .get("sessionId")
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| "Antigravity CLI returned an invalid conversation id.".to_string())?
-                        .to_string();
-                    sid
+                        .to_string()
                 };
                 native_id = Some(open_id.clone());
                 current_resume = Some(open_id.clone());
@@ -1528,17 +2425,21 @@ pub async fn run_gemini_acp_turn(
                         "value": active_model,
                     }),
                     Some(Duration::from_secs(30)),
-                    &mut cancel_rx,
+                    &mut cancel_watch_rx,
                     Some(open_id.as_str()),
                     &mut projector,
                     &store,
                     &session_id,
                     &mut stopped,
+                    None,
+                    &run_id,
+                    timeout_secs,
                 )
                 .await?;
 
                 if !active_effort.is_empty() {
-                    let _ = rpc_call(
+                    // Propagate cancellation and ACP errors (never swallow `thought_level` errors!).
+                    rpc_call(
                         &mut child_in,
                         &mut lines,
                         &mut next_rpc_id,
@@ -1549,14 +2450,17 @@ pub async fn run_gemini_acp_turn(
                             "value": active_effort,
                         }),
                         Some(Duration::from_secs(30)),
-                        &mut cancel_rx,
+                        &mut cancel_watch_rx,
                         Some(open_id.as_str()),
                         &mut projector,
                         &store,
                         &session_id,
                         &mut stopped,
+                        None,
+                        &run_id,
+                        timeout_secs,
                     )
-                    .await;
+                    .await?;
                 }
 
                 rpc_call(
@@ -1569,19 +2473,27 @@ pub async fn run_gemini_acp_turn(
                         "modeId": acp_mode,
                     }),
                     Some(Duration::from_secs(30)),
-                    &mut cancel_rx,
+                    &mut cancel_watch_rx,
                     Some(open_id.as_str()),
                     &mut projector,
                     &store,
                     &session_id,
                     &mut stopped,
+                    None,
+                    &run_id,
+                    timeout_secs,
                 )
                 .await?;
 
-                // 5. session/prompt
-                let prompt_timeout = deadline
-                    .map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
-                rpc_call(
+                startup_phase = false;
+
+                // 5. session/prompt with per-attempt timeout & live mid-turn steering
+                let (steer_tx, mut steer_rx) = mpsc::channel::<GeminiSteerRequest>(1);
+                active_steer_queues()
+                    .lock()
+                    .insert(session_id.clone(), (run_id.clone(), steer_tx));
+                let prompt_timeout = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
+                let prompt_res = rpc_call(
                     &mut child_in,
                     &mut lines,
                     &mut next_rpc_id,
@@ -1591,25 +2503,58 @@ pub async fn run_gemini_acp_turn(
                         "prompt": [{ "type": "text", "text": attempt_prompt }],
                     }),
                     prompt_timeout,
-                    &mut cancel_rx,
+                    &mut cancel_watch_rx,
                     Some(open_id.as_str()),
                     &mut projector,
                     &store,
                     &session_id,
                     &mut stopped,
+                    Some(&mut steer_rx),
+                    &run_id,
+                    timeout_secs,
                 )
-                .await?;
-
-                Ok(())
+                .await;
+                let mut queues = active_steer_queues().lock();
+                if queues.get(&session_id).map(|(r, _)| r == &run_id).unwrap_or(false) {
+                    queues.remove(&session_id);
+                }
+                drop(queues);
+                prompt_res
             }
             .await;
 
-            if let Err(err) = step_result {
-                attempt_error = Some(err);
+            match step_result {
+                Ok(res) => {
+                    if let Some(u) = res.get("usage").filter(|v| v.is_object()) {
+                        last_usage = Some(u.clone());
+                    }
+                    if let Some(sr) = res.get("stopReason").and_then(|v| v.as_str()) {
+                        last_stop_reason = Some(sr.to_string());
+                        if sr == "cancelled" {
+                            stopped = true;
+                        } else if sr == "refusal" {
+                            attempt_error = Some("The model declined to answer.".into());
+                        }
+                    }
+                }
+                Err(err) => {
+                    if startup_phase && err.contains("timed out during") {
+                        startup_timed_out = true;
+                    }
+                    attempt_error = Some(err);
+                }
             }
 
-            // Flush any buffered thought block and close stdin so `agy acp` persists its SQLite DB cleanly.
-            for ev in projector.flush() {
+            if projector.goal_status.is_some() {
+                final_goal_status = projector.goal_status;
+            }
+            block_offset = projector.block;
+
+            let keep_partial = stopped || attempt_error.is_some();
+            for ev in projector.flush(keep_partial) {
+                let _ = store.append_event(&session_id, ev, 4096);
+            }
+            for ev in projector.close_open_tools() {
                 let _ = store.append_event(&session_id, ev, 4096);
             }
             drop(child_in);
@@ -1624,7 +2569,7 @@ pub async fn run_gemini_acp_turn(
             }
         };
         let stderr_text = match tokio::time::timeout(Duration::from_secs(1), stderr_task).await {
-            Ok(Ok(s)) => redact_secret(&s, &gateway.token),
+            Ok(Ok(s)) => redact_secrets(&s, &turn_secrets),
             _ => String::new(),
         };
         gateway.revoke();
@@ -1635,19 +2580,7 @@ pub async fn run_gemini_acp_turn(
         }
 
         if stopped {
-            let _ = store.append_event(
-                &session_id,
-                Event {
-                    event_type: "turn_stopped".into(),
-                    run_id: Some(run_id.clone()),
-                    backend: Some(Backend::Gemini),
-                    message: Some("Stopped by user".into()),
-                    ..Default::default()
-                },
-                4096,
-            );
-            store.finish_active_run(&session_id, &run_id);
-            return;
+            break;
         }
 
         let attempt_clean = projector
@@ -1663,25 +2596,33 @@ pub async fn run_gemini_acp_turn(
         }
 
         let exit_ok = exit_status.map(|s| s.success()).unwrap_or(false);
-        let retry_reason = gemini_transient_error_label(&projector.attempt_text_acc, true)
-            .or_else(|| {
-                attempt_error
-                    .as_deref()
-                    .and_then(|msg| gemini_transient_error_label(msg, false))
-            })
-            .or_else(|| {
-                if !exit_ok || attempt_error.is_some() {
-                    gemini_transient_error_label(&stderr_text, false)
-                } else {
-                    None
-                }
-            });
+        let retry_reason = if startup_timed_out {
+            Some("an Antigravity CLI startup timeout")
+        } else {
+            gemini_transient_error_label(&projector.attempt_text_acc, true)
+                .or_else(|| {
+                    attempt_error
+                        .as_deref()
+                        .and_then(|msg| gemini_transient_error_label(msg, false))
+                })
+                .or_else(|| {
+                    if !exit_ok || attempt_error.is_some() {
+                        gemini_transient_error_label(&stderr_text, false)
+                    } else {
+                        None
+                    }
+                })
+        };
 
         if let Some(label) = retry_reason {
             if projector.attempt_tool_finished || !attempt_clean.is_empty() {
                 consecutive_retries = 0;
             }
-            if consecutive_retries < retry_waits.len() {
+            if consecutive_retries >= retry_waits.len() {
+                attempt_error = Some(format!(
+                    "Antigravity kept failing with {label}: {consecutive_retries} retries in a row made no progress."
+                ));
+            } else {
                 let wait = retry_waits[consecutive_retries];
                 consecutive_retries += 1;
                 let _ = store.append_event(
@@ -1690,6 +2631,7 @@ pub async fn run_gemini_acp_turn(
                         event_type: "reasoning_summary".into(),
                         run_id: Some(run_id.clone()),
                         backend: Some(Backend::Gemini),
+                        phase: Some("commentary".into()),
                         text: Some(format!(
                             "Antigravity hit {label}; retrying automatically (attempt {consecutive_retries}/{}) in {:.1}s.",
                             retry_waits.len(),
@@ -1701,25 +2643,34 @@ pub async fn run_gemini_acp_turn(
                 );
                 tokio::select! {
                     biased;
-                    _ = &mut cancel_rx => {
-                        let _ = store.append_event(
-                            &session_id,
-                            Event {
-                                event_type: "turn_stopped".into(),
-                                run_id: Some(run_id.clone()),
-                                backend: Some(Backend::Gemini),
-                                message: Some("Stopped by user".into()),
-                                ..Default::default()
-                            },
-                            4096,
-                        );
-                        store.finish_active_run(&session_id, &run_id);
-                        return;
+                    _ = wait_cancelled(&mut cancel_watch_rx) => {
+                        stopped = true;
+                        break;
                     }
                     _ = tokio::time::sleep(wait) => {}
                 }
-                if native_id.is_some() {
-                    attempt_prompt = GEMINI_PROVIDER_RETRY_PROMPT.to_string();
+                // Check `prompt_count` before switching retry prompt to `"go on"` so we never lose
+                // the original prompt if the CLI failed before persisting it to SQLite.
+                if let Some(ref nid) = native_id {
+                    let db_exists = home
+                        .as_deref()
+                        .and_then(|h| conversation_db_path(h, nid))
+                        .map(|p| p.is_file())
+                        .unwrap_or(false);
+                    let prompt_saved = if db_exists {
+                        projector.attempt_tool_finished
+                            || !attempt_clean.is_empty()
+                            || home
+                                .as_deref()
+                                .and_then(|h| gemini_history::prompt_count(h, nid).ok())
+                                .map(|cnt| cnt > prompts_before_turn)
+                                .unwrap_or(false)
+                    } else {
+                        isolate_override == Some(false)
+                    };
+                    if prompt_saved {
+                        attempt_prompt = retry_prompt.clone();
+                    }
                 }
                 continue;
             }
@@ -1751,19 +2702,27 @@ pub async fn run_gemini_acp_turn(
                 4096,
             );
         }
+        break;
+    }
 
-        let final_text = if all_clean_parts.is_empty() {
-            None
-        } else {
-            Some(all_clean_parts.join("\n"))
-        };
+    if let Some(status) = final_goal_status {
+        if let Some(mut g) = gemini_history::get_cached_gemini_goal(&session_id) {
+            if g.status == "active" {
+                g.status = status.to_string();
+                g.ended_at = Some(chrono::Utc::now().to_rfc3339());
+                let _ = gemini_history::set_goal(&store, &session_id, Some(g));
+            }
+        }
+    }
+
+    if stopped {
         let _ = store.append_event(
             &session_id,
             Event {
-                event_type: "turn_finished".into(),
+                event_type: "turn_stopped".into(),
                 run_id: Some(run_id.clone()),
                 backend: Some(Backend::Gemini),
-                result_text: final_text,
+                message: Some("Stopped by user".into()),
                 ..Default::default()
             },
             4096,
@@ -1771,6 +2730,27 @@ pub async fn run_gemini_acp_turn(
         store.finish_active_run(&session_id, &run_id);
         return;
     }
+
+    let final_text = if all_clean_parts.is_empty() {
+        None
+    } else {
+        Some(all_clean_parts.join("\n"))
+    };
+    let mut finished_ev = Event {
+        event_type: "turn_finished".into(),
+        run_id: Some(run_id.clone()),
+        backend: Some(Backend::Gemini),
+        result_text: final_text,
+        ..Default::default()
+    };
+    if let Some(usage) = last_usage {
+        finished_ev.extra.insert("usage".into(), usage);
+    }
+    if let Some(sr) = last_stop_reason {
+        finished_ev.extra.insert("stopReason".into(), serde_json::json!(sr));
+    }
+    let _ = store.append_event(&session_id, finished_ev, 4096);
+    store.finish_active_run(&session_id, &run_id);
 }
 
 fn emit_terminal_error(store: &ServerStore, session_id: &str, run_id: &str, msg: &str) {
@@ -2046,6 +3026,7 @@ for raw in sys.stdin:
                 upstream_base: Some("http://127.0.0.1:9".into()),
                 retry_waits: Some(vec![Duration::from_millis(15)]),
                 isolate_app_data: Some(false),
+                ..Default::default()
             }),
         )
         .await;
@@ -2067,5 +3048,309 @@ for raw in sys.stdin:
         assert!(trace.contains(r#""method": "session/resume""#));
         assert!(trace.contains(r#""text": "go on""#));
         assert!(trace.contains("http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn isolated_app_data_rejects_dotdot_and_preserves_canonical_conversations() {
+        let home = tempfile::tempdir().unwrap();
+        let canonical_convs = home.path().join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&canonical_convs).unwrap();
+        let victim = canonical_convs.join("important.db");
+        std::fs::write(&victim, b"precious").unwrap();
+
+        assert!(sanitize_path_segment("..").is_err());
+        assert!(sanitize_path_segment(".").is_err());
+        assert!(sanitize_path_segment("").is_err());
+        assert!(sanitize_path_segment("bad\x00id").is_err());
+        assert!(prepare_isolated_app_data(
+            home.path(),
+            "antigravity-cli/.agentsdock-sessions/..",
+            None
+        )
+        .is_err());
+        assert!(victim.is_file(), "canonical conversation DB must never be wiped");
+    }
+
+    #[test]
+    fn credential_loader_uses_nofollow_and_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-key");
+        std::fs::write(&target, "nvapi-secret-value\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let key_path = dir.path().join("gemini-inference-key");
+        std::os::unix::fs::symlink(&target, &key_path).unwrap();
+        assert!(load_hub_credential_from(Some(dir.path())).is_err(), "symlink must be rejected via O_NOFOLLOW");
+
+        std::fs::remove_file(&key_path).unwrap();
+        std::fs::write(&key_path, "nvapi-secret-value\n").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_hub_credential_from(Some(dir.path())).is_err(), "world-readable key must be rejected");
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_hub_credential_from(Some(dir.path())).unwrap(), "nvapi-secret-value");
+    }
+
+    #[test]
+    fn projector_handles_cross_chunk_redaction_goal_markers_reasoning_and_4mb_cap() {
+        let mut proj = AcpTurnProjector::new("r1".into(), vec!["SECRET_TOKEN_99".into()], 0);
+        let evs1 = proj
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Thinking about SECRET_" }
+                }),
+                42,
+            )
+            .unwrap();
+        assert!(evs1.iter().any(|e| e.event_type == "reasoning_delta" && e.reasoning_after_seq == Some(42)));
+        let _evs2 = proj
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "TOKEN_99 done" }
+                }),
+                42,
+            )
+            .unwrap();
+        let flushed = proj.flush(true);
+        let summary = flushed.iter().find(|e| e.event_type == "reasoning_summary").unwrap();
+        assert!(summary.partial);
+        assert_eq!(summary.reasoning_after_seq, Some(42));
+        assert_eq!(summary.text.as_deref(), Some("Thinking about [redacted] done"));
+        assert!(!flushed.iter().any(|e| e.event_type == "reasoning_done"));
+
+        // Split GOAL_COMPLETE marker across two message chunks.
+        let m1 = proj
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "All done <!-- GOAL_" }
+                }),
+                43,
+            )
+            .unwrap();
+        let m2 = proj
+            .handle_update(
+                &serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "COMPLETE -->" }
+                }),
+                43,
+            )
+            .unwrap();
+        let m3 = proj.flush(false);
+        let combined: String = m1
+            .into_iter()
+            .chain(m2)
+            .chain(m3)
+            .filter_map(|e| e.text)
+            .collect();
+        assert_eq!(combined, "All done ");
+        assert_eq!(proj.goal_status, Some("achieved"));
+
+        // Safe failure mapper never leaks raw prompt text.
+        let msg = map_public_acp_failure("RPC error echoing SECRET PROMPT DATA");
+        assert_eq!(msg, "Antigravity CLI could not complete the turn.");
+
+        // 4 MB cap enforced.
+        let huge = "a".repeat(MAX_TURN_OUTPUT_BYTES + 10);
+        let err = proj.handle_update(
+            &serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": huge }
+            }),
+            44,
+        );
+        assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_transfer_encoding_and_falls_back_to_relay() {
+        mark_direct_reachable();
+        let relay_app = Router::new().route(
+            "/v1beta/models/*rest",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                    r#"{"candidates":[{"content":{"parts":[{"text":"RELAY_OK"}]}}]}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { let _ = axum::serve(listener, relay_app).await; });
+
+        let gw = GeminiGateway::start_with_routes(
+            "nvapi-direct-key".into(),
+            "http://127.0.0.1:1".into(), // unreachable direct port
+            Some((format!("http://127.0.0.1:{relay_port}"), "relay-tok".into())),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let cli = reqwest::Client::new();
+        let gw_url = format!(
+            "http://127.0.0.1:{}/v1beta/models/gemini-4-neon:generateContent",
+            gw.port
+        );
+        // Transfer-Encoding rejected with 413
+        let resp_te = cli
+            .post(&gw_url)
+            .header("x-goog-api-key", &gw.token)
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(r#"{"contents":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_te.status(), 413);
+
+        // Unreachable direct falls back to relay and marks direct cooldown
+        let resp_ok = cli
+            .post(&gw_url)
+            .header("x-goog-api-key", &gw.token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"contents":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), 200);
+        assert!(resp_ok.text().await.unwrap().contains("RELAY_OK"));
+        assert!(direct_in_cooldown());
+        mark_direct_reachable();
+    }
+
+    #[tokio::test]
+    async fn stop_during_thought_level_does_not_panic_and_steering_emits_turn_steered() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            ServerStore::open(dir.path().join("s.sqlite3").to_str().unwrap(), "test".into(), "".into())
+                .unwrap(),
+        );
+        let sess = store
+            .create_session(
+                Some("s_stop_steer".into()),
+                "StopSteer".into(),
+                Backend::Gemini,
+                None,
+                Some(dir.path().to_string_lossy().to_string()),
+                Some("gemini-4-neon".into()),
+                Some("high".into()),
+            )
+            .unwrap();
+
+        let fake_agy = dir.path().join("fake_agy_steer.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+sid = "11111111-2222-4333-8444-555555555555"
+assert "AGENTSDOCK_GEMINI_INFERENCE_KEY" not in os.environ
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    rid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "authenticate":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}}), flush=True)
+    elif method == "session/set_config_option":
+        if params.get("configId") == "thought_level" and os.environ.get("TEST_HANG_THOUGHT") == "1":
+            time.sleep(5)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/set_mode":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        txt = params["prompt"][0]["text"]
+        if "STEER_ME" in txt:
+            # Wait for steered second prompt
+            raw2 = sys.stdin.readline()
+            msg2 = json.loads(raw2)
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "STEERED_DONE"}}
+            }}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": msg2["id"], "result": {"stopReason": "end_turn", "usage": {"inputTokens": 7, "outputTokens": 3}}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#;
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Cancellation during session/prompt (fuseable watch channel never double-poll panics)
+        let (tx1, rx1) = oneshot::channel();
+        let _ = tx1.send(());
+        run_gemini_acp_turn(
+            store.clone(),
+            sess.clone(),
+            "run_cancel_1".into(),
+            "Cancel immediately".into(),
+            rx1,
+            Some(GeminiRunOverrides {
+                program: Some(fake_agy.to_string_lossy().to_string()),
+                hub_key: Some("nvapi-test".into()),
+                upstream_base: Some("http://127.0.0.1:9".into()),
+                isolate_app_data: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let evs = store.load_events_page(&sess.id, 0, None, 20).unwrap();
+        assert!(evs.iter().any(|e| e.event_type == "turn_stopped" && e.run_id.as_deref() == Some("run_cancel_1")));
+
+        // 2. Mid-turn native ACP steering + usage/stopReason propagation
+        let (_tx2, rx2) = oneshot::channel();
+        let store_c = store.clone();
+        let sess_c = sess.clone();
+        let prog = fake_agy.to_string_lossy().to_string();
+        let handle = tokio::spawn(async move {
+            run_gemini_acp_turn(
+                store_c,
+                sess_c,
+                "run_steer_1".into(),
+                "STEER_ME".into(),
+                rx2,
+                Some(GeminiRunOverrides {
+                    program: Some(prog),
+                    hub_key: Some("nvapi-test".into()),
+                    upstream_base: Some("http://127.0.0.1:9".into()),
+                    isolate_app_data: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        });
+        let mut steered = None;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if let Ok(res) = steer_gemini_turn(
+                &sess.id,
+                GeminiSteerInput {
+                    queued_id: Some("q_1".into()),
+                    prompt: "Focus on B".into(),
+                    display_prompt: None,
+                },
+            )
+            .await
+            {
+                steered = Some(res);
+                break;
+            }
+        }
+        assert!(steered.expect("expected native steer to succeed").native_steer);
+        handle.await.unwrap();
+        let evs2 = store.load_events_page(&sess.id, 0, None, 50).unwrap();
+        assert!(evs2.iter().any(|e| e.event_type == "turn_steered" && e.queued_id.as_deref() == Some("q_1")));
+        let fin = evs2
+            .iter()
+            .find(|e| e.event_type == "turn_finished" && e.run_id.as_deref() == Some("run_steer_1"))
+            .unwrap();
+        assert_eq!(fin.result_text.as_deref(), Some("STEERED_DONE"));
+        assert_eq!(fin.extra.get("stopReason").and_then(|v| v.as_str()), Some("end_turn"));
+        assert_eq!(fin.extra.get("usage").and_then(|u| u.get("inputTokens")).and_then(|v| v.as_u64()), Some(7));
     }
 }
