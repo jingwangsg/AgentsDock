@@ -761,11 +761,14 @@ impl DesktopHostState {
         let pid = profile.id.clone();
         let gen = self.profile_generation();
 
-        // 1. Fetch live /api/health
-        let health = self
+        // 1. Fetch live /api/health (preserving HTTP 401/403 vs unreachable errors for UI status).
+        let (health, health_err) = match self
             .hub_json(Some(&pid), reqwest::Method::GET, "/api/health", None, HubAuthMode::Bearer)
             .await
-            .ok();
+        {
+            Ok(h) => (Some(h), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
 
         let mut quic_addr: Option<String> = None;
         let mut cert_fp: Option<String> = None;
@@ -885,7 +888,11 @@ impl DesktopHostState {
             let mut rts = self.runtimes.write();
             let rt = rts.entry(pid.clone()).or_default();
             rt.connection_state = conn_state.clone();
-            rt.last_connection_error = if health.is_some() { None } else { Some("Server unreachable".to_string()) };
+            rt.last_connection_error = if health.is_some() {
+                None
+            } else {
+                Some(health_err.unwrap_or_else(|| "Server unreachable".to_string()))
+            };
             rt.server_version = server_version;
             rt.health = health.clone();
             rt.quic_addr = quic_addr;

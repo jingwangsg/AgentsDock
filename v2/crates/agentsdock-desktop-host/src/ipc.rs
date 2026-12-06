@@ -116,10 +116,8 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             Ok(res)
         }
         "servers:update-and-switch" => {
-            let res = state.upsert_profile(arg_opt_str(args, 0), &arg_val(args, 1), true)?;
-            let _ = state.bootstrap_active().await;
-            state.spawn_hub_event_stream();
-            Ok(res)
+            let _ = state.upsert_profile(arg_opt_str(args, 0), &arg_val(args, 1), true)?;
+            state.bootstrap_active().await
         }
         "servers:remove" => Ok(json!(state.remove_profile(arg_str(args, 0))?)),
         "servers:reorder" => {
@@ -131,9 +129,8 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             Ok(Value::Array(state.reorder_profiles(&ids)))
         }
         "servers:switch" => {
-            let res = state.switch_profile(arg_str(args, 0))?;
-            let _ = state.bootstrap_active().await;
-            Ok(res)
+            let _ = state.switch_profile(arg_str(args, 0))?;
+            state.bootstrap_active().await
         }
         "servers:refresh" => state.bootstrap_active().await,
         "servers:restart-status" => {
@@ -189,8 +186,12 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
 
         // ── Hub & Remote Servers ────────────────────────────────────────────────────────────
         "hub:pairing-url" => {
-            let p = state.active_profile()?;
-            Ok(json!({ "url": p.server_url, "token": p.access_token }))
+            let url = state
+                .active_profile()
+                .ok()
+                .map(|p| p.server_url.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok(url.map(Value::String).unwrap_or(Value::Null))
         }
         "hub:local-token-files" => Ok(json!(state.hub_local_token_files())),
         "hub:adopt-local-token" => {
@@ -202,7 +203,34 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
         "hub:start-local-server" | "hub:restart-local-server" => {
             state.hub_json(None, Method::POST, "/api/admin/restart", Some(json!({ "force": arg_bool(args, 0) })), HubAuthMode::NativeAdmin).await
         }
-        "hub:copy-token" => Ok(json!(state.active_profile()?.access_token)),
+        "hub:copy-token" => {
+            let tok = state
+                .active_profile()
+                .ok()
+                .map(|p| p.access_token.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(tok) = tok else {
+                return Ok(Value::Bool(false));
+            };
+            #[cfg(target_os = "macos")]
+            {
+                use std::io::Write;
+                use std::process::{Command, Stdio};
+                if let Ok(mut child) = Command::new("pbcopy")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(tok.as_bytes());
+                    }
+                    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                    return Ok(Value::Bool(ok));
+                }
+            }
+            Ok(Value::Bool(false))
+        }
         "hub:start-mirror" => {
             let res = state.start_mirror(&arg_val(args, 0))?;
             let _ = state.bootstrap_active().await;
@@ -253,7 +281,47 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             state.hub_json(None, Method::POST, "/api/admin/remote-servers/update-all", Some(json!({ "force": arg_bool(args, 0), "hub_first": true })), HubAuthMode::NativeAdmin).await
         }
         "remote-servers:delegated-hub:get" => {
-            state.hub_json(None, Method::GET, "/api/admin/remote-servers/delegated-hub", None, HubAuthMode::NativeAdmin).await
+            let listing = state
+                .hub_json(None, Method::GET, "/api/admin/remote-servers", None, HubAuthMode::NativeAdmin)
+                .await
+                .ok();
+            let status = listing
+                .as_ref()
+                .and_then(|l| l.get("delegated_hub"))
+                .filter(|v| !v.is_null())
+                .cloned()
+                .or_else(|| None);
+            let status = match status {
+                Some(s) => Some(s),
+                None => state
+                    .hub_json(None, Method::GET, "/api/admin/remote-servers/delegated-hub", None, HubAuthMode::NativeAdmin)
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("delegated_hub").cloned())
+                    .filter(|v| !v.is_null()),
+            };
+            let Some(status) = status else {
+                return Ok(Value::Null);
+            };
+            let mut direct_remote_ids: Vec<String> = Vec::new();
+            let mut delegated_remote_ids: Vec<String> = Vec::new();
+            if let Some(servers) = listing.as_ref().and_then(|l| l.get("servers")).and_then(|v| v.as_array()) {
+                for s in servers {
+                    let Some(id) = s.get("id").and_then(|v| v.as_str()).filter(|id| !id.is_empty()) else { continue };
+                    let delegated_via = s.get("delegated_via").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+                    let transport = s.get("transport").and_then(|v| v.as_str()).unwrap_or("");
+                    if delegated_via.is_some() {
+                        delegated_remote_ids.push(id.to_string());
+                    } else if transport != "loopback" {
+                        direct_remote_ids.push(id.to_string());
+                    }
+                }
+            }
+            Ok(json!({
+                "status": status,
+                "directRemoteIds": direct_remote_ids,
+                "delegatedRemoteIds": delegated_remote_ids,
+            }))
         }
         "remote-servers:delegated-hub:set" => {
             let mut body = arg_val(args, 1);

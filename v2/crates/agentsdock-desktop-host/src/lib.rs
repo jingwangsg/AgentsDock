@@ -1191,4 +1191,83 @@ mod tests {
         app_task.abort();
         server.shutdown();
     }
+
+    #[tokio::test]
+    async fn server_settings_ipc_contracts_return_bootstrap_string_pairing_url_and_delegated_hub_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_dir = dir.path().join("hub");
+        let user_dir = dir.path().join("user");
+        let renderer_dir = dir.path().join("renderer");
+        std::fs::create_dir_all(&renderer_dir).unwrap();
+        std::fs::write(renderer_dir.join("index.html"), "<html></html>").unwrap();
+
+        let tok = "tok_settings_ipc_contract";
+        let server = RunningServer::start(agentsdock_server_rs::ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: hub_dir,
+            auth_token: tok.into(),
+            server_name: "Settings IPC Hub".into(),
+        })
+        .await
+        .unwrap();
+        let hub_url = format!("http://{}", server.http_addr);
+
+        let state = DesktopHostState::new(
+            user_dir,
+            renderer_dir,
+            "bridge-test-tok".into(),
+            Some("http://127.0.0.1:1".into()),
+            Some("stale-tok".into()),
+        )
+        .unwrap();
+        let pid = state.active_profile_id();
+
+        // 1. servers:update-and-switch MUST return full ProfileBootstrapPayload (with sessions & profiles arrays).
+        let updated = ipc::dispatch_ipc(
+            &state,
+            "servers:update-and-switch",
+            &[
+                serde_json::json!(pid),
+                serde_json::json!({
+                    "name": "Local Hub",
+                    "serverUrl": hub_url,
+                    "accessToken": tok,
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(updated["profiles"].is_array(), "expected profiles array: {updated}");
+        assert!(updated["sessions"].is_array(), "expected sessions array: {updated}");
+        assert_eq!(updated["activeProfileId"], pid);
+        assert_eq!(updated["settings"]["serverUrl"], hub_url);
+        assert!(updated["profileGeneration"].as_u64().unwrap_or(0) >= 2);
+        assert!(updated["health"].is_object(), "expected live health after editing URL+token");
+
+        // 2. servers:switch MUST also return full ProfileBootstrapPayload.
+        let switched = ipc::dispatch_ipc(&state, "servers:switch", &[serde_json::json!(pid)])
+            .await
+            .unwrap();
+        assert!(switched["profiles"].is_array());
+        assert!(switched["sessions"].is_array());
+
+        // 3. hub:pairing-url MUST return a plain string (not an object `{url, token}`) to prevent React Error #31.
+        let pairing = ipc::dispatch_ipc(&state, "hub:pairing-url", &[]).await.unwrap();
+        assert_eq!(pairing.as_str(), Some(hub_url.as_str()), "pairing-url must be a plain string: {pairing}");
+
+        // 4. remote-servers:delegated-hub:get MUST return null or {status, directRemoteIds, delegatedRemoteIds}.
+        let delegated = ipc::dispatch_ipc(&state, "remote-servers:delegated-hub:get", &[])
+            .await
+            .unwrap();
+        assert!(
+            delegated.is_null()
+                || (delegated["status"].is_object()
+                    && delegated["directRemoteIds"].is_array()
+                    && delegated["delegatedRemoteIds"].is_array()),
+            "unexpected delegated-hub shape: {delegated}"
+        );
+
+        server.shutdown();
+    }
 }
