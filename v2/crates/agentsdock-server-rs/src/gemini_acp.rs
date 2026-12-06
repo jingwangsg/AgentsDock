@@ -3325,7 +3325,7 @@ for raw in sys.stdin:
             .await;
         });
         let mut steered = None;
-        for _ in 0..50 {
+        for _ in 0..200 {
             tokio::time::sleep(Duration::from_millis(30)).await;
             if let Ok(res) = steer_gemini_turn(
                 &sess.id,
