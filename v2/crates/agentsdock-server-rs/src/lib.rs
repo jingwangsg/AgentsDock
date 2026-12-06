@@ -1,5 +1,6 @@
 pub mod auth_middleware;
 pub mod canvas_api;
+pub mod chat_shares;
 pub mod claude_runner;
 pub mod config;
 pub mod cursor_runner;
@@ -21,6 +22,7 @@ pub mod quic_api;
 pub mod runtime_catalog;
 mod runtime_update;
 pub mod search_export;
+pub mod shared_media;
 pub mod side_chat;
 pub mod store;
 pub mod surfaces_folders;
