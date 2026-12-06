@@ -6,6 +6,7 @@ pub mod gemini_acp;
 pub mod host_monitor;
 pub mod http_compat;
 pub mod opencode_runner;
+pub mod port_tunnel;
 pub mod process_guard;
 pub mod provider_shared;
 pub mod providers;
@@ -14,6 +15,9 @@ pub mod quic_api;
 pub mod runtime_catalog;
 mod runtime_update;
 pub mod store;
+pub mod terminal_tmux;
+pub mod workspace_api;
+pub mod workspace_git_api;
 pub mod ws_close;
 
 use agentsdock_proto::{QuicServer, QuicServerConfig};

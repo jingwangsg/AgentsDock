@@ -1,0 +1,830 @@
+use crate::store::ServerStore;
+use agentsdock_proto::{Backend, Event};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+const MAX_OUTPUT: usize = 2 * 1024 * 1024;
+const MAX_TEXT: usize = 2 * 1024 * 1024;
+const MAX_COMPARE_FILES: usize = 5000;
+const POINT_WORKTREE: &str = "WORKTREE";
+const POINT_INDEX: &str = "INDEX";
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW_FLAG: i32 = 0x10000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const O_NOFOLLOW_FLAG: i32 = 0x20000;
+
+static REPO_LOCKS: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+fn repo_lock(root: &Path) -> parking_lot::MutexGuard<'static, ()> {
+    let locks = REPO_LOCKS.get_or_init(|| (0..64).map(|_| Mutex::new(())).collect());
+    let d = Sha256::digest(root.to_string_lossy().as_bytes());
+    locks[u16::from_be_bytes([d[0], d[1]]) as usize % locks.len()].lock()
+}
+
+pub fn router(store: Arc<ServerStore>) -> Router {
+    Router::new()
+        .route("/api/sessions/:id/workspace/git", get(git_status_route))
+        .route("/api/sessions/:id/workspace/git/status", get(git_status_route))
+        .route("/api/sessions/:id/workspace/git/diff", get(git_diff_route))
+        .route("/api/sessions/:id/workspace/git/conflict", get(git_conflict_route))
+        .route("/api/sessions/:id/workspace/git/refs", get(git_refs_route))
+        .route("/api/sessions/:id/workspace/git/compare", get(git_compare_route))
+        .route("/api/sessions/:id/workspace/git/compare/diff", get(git_compare_diff_route))
+        .route("/api/sessions/:id/workspace/git/action", post(git_action_route))
+        .route("/api/sessions/:id/workspace/git/checkpoint/restore", post(git_checkpoint_restore_route))
+        .route("/api/sessions/:id/diffs/:run_id", get(get_turn_diff_route).head(get_turn_diff_route))
+        .with_state(store)
+}
+
+#[derive(Debug)]
+struct GitErr { status: StatusCode, detail: serde_json::Value, headers: Vec<(header::HeaderName, String)> }
+impl GitErr {
+    fn fail(status: StatusCode, code: &str, msg: impl Into<String>) -> Self {
+        Self { status, detail: serde_json::json!({ "code": code, "message": msg.into() }), headers: Vec::new() }
+    }
+    fn plain(status: StatusCode, msg: impl Into<String>) -> Self {
+        Self { status, detail: serde_json::Value::String(msg.into()), headers: Vec::new() }
+    }
+}
+impl IntoResponse for GitErr {
+    fn into_response(self) -> Response {
+        let mut r = (self.status, Json(serde_json::json!({ "detail": self.detail }))).into_response();
+        for (k, v) in self.headers { if let Ok(hv) = HeaderValue::from_str(&v) { r.headers_mut().insert(k, hv); } }
+        r
+    }
+}
+
+fn require_native_admin(store: &ServerStore, headers: &HeaderMap, query_has_token: bool) -> Result<(), GitErr> {
+    if headers.contains_key(header::ORIGIN) || headers.contains_key(header::COOKIE)
+        || headers.keys().any(|k| k.as_str().starts_with("sec-fetch-"))
+    {
+        return Err(GitErr::plain(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    if !store.has_auth_token() {
+        return Err(GitErr::plain(StatusCode::SERVICE_UNAVAILABLE, "This administrative control requires authenticated AgentsServer mode"));
+    }
+    if query_has_token || headers.contains_key(header::AUTHORIZATION) || headers.contains_key("sec-websocket-protocol") {
+        return Err(GitErr::plain(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let a: Vec<_> = headers.get_all("x-agentsdock-token").iter().collect();
+    let z: Vec<_> = headers.get_all("x-zenithdock-token").iter().collect();
+    if a.len() + z.len() != 1 { return Err(GitErr::plain(StatusCode::UNAUTHORIZED, "unauthorized")); }
+    let tok = a.first().or_else(|| z.first()).and_then(|v| v.to_str().ok());
+    if store.authorize_token(tok) { Ok(()) } else { Err(GitErr::plain(StatusCode::UNAUTHORIZED, "unauthorized")) }
+}
+
+fn check_diff_auth(store: &ServerStore, headers: &HeaderMap) -> Result<(), GitErr> {
+    if !store.has_auth_token() { return Ok(()); }
+    if headers.contains_key("sec-websocket-protocol") { return Err(GitErr::plain(StatusCode::UNAUTHORIZED, "Unauthorized")); }
+    let tok = headers.get("x-agentsdock-token").or_else(|| headers.get("x-zenithdock-token")).and_then(|v| v.to_str().ok())
+        .or_else(|| headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| s.strip_prefix("Bearer ")));
+    if store.authorize_token(tok) { Ok(()) } else { Err(GitErr::plain(StatusCode::UNAUTHORIZED, "Unauthorized")) }
+}
+
+fn is_hex(s: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+fn valid_rev(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.contains("..") && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/@{}^~-".contains(&b))
+}
+
+struct Repo { root: PathBuf, gitdir: PathBuf, index: PathBuf, index_override: Option<PathBuf> }
+
+impl Repo {
+    fn open(store: &ServerStore, sid: &str, for_write: bool) -> Result<Self, GitErr> {
+        let sess = store.get_session(sid).ok().flatten()
+            .ok_or_else(|| GitErr::fail(StatusCode::NOT_FOUND, "session_not_found", "Chat not found."))?;
+        if for_write && sess.archived {
+            return Err(GitErr::fail(StatusCode::CONFLICT, "workspace_read_only", "Archived chats have read-only workspaces."));
+        }
+        let cwd = sess.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .ok_or_else(|| GitErr::fail(StatusCode::CONFLICT, "workspace_unavailable", "Chat has no working directory."))?;
+        let ws = fs::canonicalize(cwd).map_err(|_| GitErr::fail(StatusCode::CONFLICT, "workspace_unavailable", "Working directory unavailable."))?;
+        Self::from_path(&ws)
+    }
+
+    fn from_path(workspace: &Path) -> Result<Self, GitErr> {
+        let mut r = Self { root: workspace.to_path_buf(), gitdir: PathBuf::new(), index: PathBuf::new(), index_override: None };
+        let (top, code, _) = r.git(&["rev-parse", "--show-toplevel"], false, None, MAX_OUTPUT, false, &[])?;
+        let top_s = String::from_utf8_lossy(&top).trim().to_string();
+        if code != 0 || top_s.is_empty() {
+            return Err(GitErr::fail(StatusCode::UNPROCESSABLE_ENTITY, "workspace_not_git", "Working directory is not inside a Git worktree."));
+        }
+        r.root = fs::canonicalize(&top_s).unwrap_or_else(|_| PathBuf::from(top_s));
+        let (gd, _, _) = r.git(&["rev-parse", "--absolute-git-dir"], true, None, MAX_OUTPUT, false, &[])?;
+        let gd_s = String::from_utf8_lossy(&gd).trim().to_string();
+        r.gitdir = fs::canonicalize(&gd_s).unwrap_or_else(|_| PathBuf::from(gd_s));
+        let (idx, _, _) = r.git(&["rev-parse", "--git-path", "index"], true, None, MAX_OUTPUT, false, &[])?;
+        let idx_p = PathBuf::from(String::from_utf8_lossy(&idx).trim());
+        r.index = if idx_p.is_absolute() { idx_p } else { r.root.join(idx_p) };
+        if fs::symlink_metadata(&r.index).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return Err(GitErr::fail(StatusCode::CONFLICT, "git_unsafe_index", "Git index is a symlink."));
+        }
+        Ok(r)
+    }
+
+    fn git(&self, args: &[&str], check: bool, input: Option<&[u8]>, limit: usize, trunc: bool, extra_env: &[(&str, String)]) -> Result<(Vec<u8>, i32, bool), GitErr> {
+        self.git_raw(args, check, input, limit, trunc, extra_env, true)
+    }
+
+    fn git_raw(&self, args: &[&str], check: bool, input: Option<&[u8]>, limit: usize, trunc: bool, extra_env: &[(&str, String)], no_hooks: bool) -> Result<(Vec<u8>, i32, bool), GitErr> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.root);
+        for (k, _) in std::env::vars() {
+            if k.starts_with("GIT_") && !matches!(k.as_str(), "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM") { cmd.env_remove(&k); }
+        }
+        cmd.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_NO_LAZY_FETCH", "1"), ("LC_ALL", "C")]);
+        if let Some(ref idx) = self.index_override { cmd.env("GIT_INDEX_FILE", idx); }
+        for (k, v) in extra_env { cmd.env(k, v); }
+        cmd.args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.interactive=false", "-c", "core.pager=cat"]);
+        if no_hooks { cmd.args(["-c", "core.hooksPath=/dev/null"]); }
+        cmd.args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { GitErr::fail(StatusCode::NOT_IMPLEMENTED, "git_unavailable", "Git not installed.") } else { GitErr::fail(StatusCode::INTERNAL_SERVER_ERROR, "git_command_failed", e.to_string()) })?;
+        if let Some(b) = input { if let Some(mut s) = child.stdin.take() { let _ = s.write_all(b); } }
+        let out = child.wait_with_output().map_err(|e| GitErr::fail(StatusCode::INTERNAL_SERVER_ERROR, "git_command_failed", e.to_string()))?;
+        let code = out.status.code().unwrap_or(1);
+        if check && code != 0 {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(GitErr::fail(StatusCode::CONFLICT, "git_command_failed", if err.is_empty() { "Git operation failed.".into() } else { err }));
+        }
+        let clipped = out.stdout.len() > limit;
+        if clipped && !trunc { return Err(GitErr::fail(StatusCode::PAYLOAD_TOO_LARGE, "git_result_too_large", "Result exceeds limit.")); }
+        let mut data = out.stdout;
+        if clipped { data.truncate(limit); }
+        Ok((data, code, clipped))
+    }
+
+    fn validate_path(&self, val: &str) -> Result<String, GitErr> {
+        if val.is_empty() || val.len() > 4096 || val.starts_with('/') || val.contains('\\') || val.contains('\0') {
+            return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_path", "Invalid repository path."));
+        }
+        let parts: Vec<&str> = val.split('/').collect();
+        if parts.iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.eq_ignore_ascii_case(".git")) {
+            return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_path", "Path outside .git without dot segments required."));
+        }
+        let mut cur = self.root.clone();
+        for p in &parts[..parts.len().saturating_sub(1)] {
+            cur.push(p);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_unsafe_path", "Cannot traverse symlinks.")),
+                Err(_) => break,
+            }
+        }
+        Ok(val.to_string())
+    }
+
+    fn read_worktree(&self, path: &str) -> Result<Option<Vec<u8>>, GitErr> {
+        let full = self.root.join(self.validate_path(path)?);
+        let m = match fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(GitErr::fail(StatusCode::CONFLICT, "git_unsafe_path", e.to_string())),
+        };
+        if m.file_type().is_symlink() {
+            return Ok(Some(fs::read_link(&full).map_err(|e| GitErr::fail(StatusCode::CONFLICT, "git_unsafe_path", e.to_string()))?.to_string_lossy().as_bytes().to_vec()));
+        }
+        if !m.is_file() { return Err(GitErr::fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "git_not_regular_file", "Not a regular file.")); }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)] opts.custom_flags(O_NOFOLLOW_FLAG);
+        let f = opts.open(&full).map_err(|e| GitErr::fail(StatusCode::CONFLICT, "git_unsafe_path", e.to_string()))?;
+        let mut buf = Vec::new();
+        std::io::Read::take(f, (MAX_TEXT + 1) as u64).read_to_end(&mut buf).map_err(|e| GitErr::fail(StatusCode::CONFLICT, "git_unsafe_path", e.to_string()))?;
+        if buf.len() > MAX_TEXT { return Err(GitErr::fail(StatusCode::PAYLOAD_TOO_LARGE, "git_file_too_large", "File exceeds 2 MiB.")); }
+        Ok(Some(buf))
+    }
+
+    fn operation(&self) -> Option<&'static str> {
+        [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")]
+            .into_iter().find(|(m, _)| self.gitdir.join(m).exists()).map(|(_, op)| op)
+    }
+
+    fn status(&self) -> Result<serde_json::Value, GitErr> {
+        let (raw, _, _) = self.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], true, None, MAX_OUTPUT, false, &[])?;
+        let mut files = Vec::new();
+        let mut it = raw.split(|&b| b == 0);
+        while let Some(e) = it.next() {
+            if e.len() < 4 { continue; }
+            let (x, y) = (e[0] as char, e[1] as char);
+            let xy = format!("{x}{y}");
+            let path = String::from_utf8_lossy(&e[3..]).to_string();
+            let orig = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') { it.next().map(|b| String::from_utf8_lossy(b).to_string()) } else { None };
+            let mut item = serde_json::json!({
+                "path": path, "index_status": x.to_string(), "worktree_status": y.to_string(),
+                "staged": x != ' ' && x != '?', "unstaged": y != ' ', "untracked": xy == "??",
+                "conflicted": matches!(xy.as_str(), "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU"),
+            });
+            if let Some(op) = orig { item["original_path"] = serde_json::json!(op); }
+            files.push(item);
+        }
+        let (head_raw, hcode, _) = self.git(&["rev-parse", "--verify", "HEAD"], false, None, 256, false, &[])?;
+        let (branch_raw, _, _) = self.git(&["symbolic-ref", "--quiet", "--short", "HEAD"], false, None, 512, false, &[])?;
+        let head = if hcode == 0 { Some(String::from_utf8_lossy(&head_raw).trim().to_string()) } else { None };
+        let bs = String::from_utf8_lossy(&branch_raw).trim().to_string();
+        let branch = if bs.is_empty() { None } else { Some(bs) };
+        let (ab_raw, ab_code, _) = self.git(&["rev-list", "--left-right", "--count", "@{upstream}...HEAD"], false, None, 128, false, &[])?;
+        let (behind, ahead) = if ab_code == 0 {
+            let s = String::from_utf8_lossy(&ab_raw);
+            let mut p = s.split_whitespace();
+            (p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0), p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0))
+        } else { (0, 0) };
+
+        let mut h = Sha256::new();
+        h.update(self.root.to_string_lossy().as_bytes());
+        h.update(self.gitdir.to_string_lossy().as_bytes());
+        h.update(&raw);
+        h.update(&head_raw);
+        h.update(&branch_raw);
+        match fs::read(&self.index) { Ok(b) => h.update(&b), Err(_) => h.update(b"unborn-index") }
+        for f in &files {
+            for k in ["path", "original_path"] {
+                if let Some(p) = f.get(k).and_then(|v| v.as_str()) {
+                    self.validate_path(p)?;
+                    match fs::symlink_metadata(self.root.join(p)) {
+                        Ok(m) => {
+                            #[cfg(unix)] h.update(format!("{}:{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.mode(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime_nsec()).as_bytes());
+                            #[cfg(not(unix))] h.update(format!("{}", m.len()).as_bytes());
+                        }
+                        Err(_) => h.update(b"missing"),
+                    }
+                }
+            }
+        }
+        for mk in ["HEAD", "MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "ORIG_HEAD", "rebase-merge/head-name", "rebase-merge/onto", "rebase-merge/git-rebase-todo", "rebase-merge/done", "rebase-apply/next", "rebase-apply/last", "sequencer/todo"] {
+            let p = self.gitdir.join(mk);
+            if fs::symlink_metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
+                h.update(mk.as_bytes());
+                if let Ok(b) = fs::read(&p) { h.update(&b[..b.len().min(MAX_OUTPUT)]); }
+            }
+        }
+        let staged_count = files.iter().filter(|f| f["staged"] == true && f["conflicted"] != true).count();
+        let conflict_count = files.iter().filter(|f| f["conflicted"] == true).count();
+        Ok(serde_json::json!({
+            "is_repo": true, "root": self.root.to_string_lossy(), "branch": branch, "head": head, "head_oid": head,
+            "revision": hex::encode(h.finalize()), "operation": self.operation(), "files": files,
+            "staged_count": staged_count, "conflict_count": conflict_count, "ahead": ahead, "behind": behind,
+        }))
+    }
+
+    fn checked_status(&self, exp: &str) -> Result<serde_json::Value, GitErr> {
+        let cur = self.status()?;
+        if !is_hex(exp, 64, 64) || cur["revision"].as_str() != Some(exp) {
+            return Err(GitErr::fail(StatusCode::CONFLICT, "git_stale_revision", "Repository changed since review. Refresh and try again."));
+        }
+        Ok(cur)
+    }
+
+    fn decode_text(data: Option<Vec<u8>>) -> (Option<String>, bool) {
+        let Some(b) = data else { return (None, false); };
+        if b.contains(&0) { return (Some(String::new()), true); }
+        match String::from_utf8(b) { Ok(s) => (Some(s), false), Err(_) => (Some(String::new()), true) }
+    }
+
+    fn untracked_diff(path: &str, text: &str) -> (String, bool) {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut out = if lines.is_empty() { String::new() } else {
+            let mut s = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n", lines.len());
+            for l in &lines { s.push('+'); s.push_str(l); if !l.ends_with('\n') { s.push_str("\n\\ No newline at end of file\n"); } }
+            s
+        };
+        let trunc = out.len() > MAX_OUTPUT;
+        if trunc { let mut e = MAX_OUTPUT; while !out.is_char_boundary(e) { e -= 1; } out.truncate(e); }
+        (out, trunc)
+    }
+
+    fn safe_git_config(&self, action: &str, paths: &[String]) -> Result<(), GitErr> {
+        if matches!(action, "stage" | "discard" | "resolve" | "continue" | "abort") && !paths.is_empty() {
+            let mut a = vec!["check-attr", "-z", "filter", "merge", "--"];
+            for p in paths { a.push(p.as_str()); }
+            let (out, _, _) = self.git(&a, true, None, MAX_OUTPUT, false, &[])?;
+            let parts: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+            for chunk in parts.chunks_exact(3) {
+                if chunk[2] == b"unspecified" || chunk[2] == b"unset" { continue; }
+                if chunk[1] == b"merge" && (matches!(action, "stage" | "discard" | "resolve") || matches!(chunk[2], b"set" | b"text" | b"binary" | b"union")) { continue; }
+                return Err(GitErr::fail(StatusCode::CONFLICT, "git_custom_driver", "Custom Git filter or merge driver blocked."));
+            }
+        }
+        if matches!(action, "commit" | "continue" | "abort") {
+            let (hp, _, _) = self.git_raw(&["rev-parse", "--git-path", "hooks"], true, None, 4096, false, &[], false)?;
+            let dir = PathBuf::from(String::from_utf8_lossy(&hp).trim());
+            let dir = if dir.is_absolute() { dir } else { self.root.join(dir) };
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().ends_with(".sample") { continue; }
+                    #[cfg(unix)]
+                    if fs::metadata(e.path()).map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0).unwrap_or(false) {
+                        return Err(GitErr::fail(StatusCode::CONFLICT, "git_hooks_require_terminal", "Executable Git hooks require terminal."));
+                    }
+                }
+            }
+        }
+        if action == "continue" && self.operation() == Some("rebase") {
+            if let Ok(txt) = fs::read_to_string(self.gitdir.join("rebase-merge/git-rebase-todo")) {
+                if txt.lines().any(|l| { let t = l.trim_start(); t.starts_with("exec ") || t.starts_with("x ") }) {
+                    return Err(GitErr::fail(StatusCode::CONFLICT, "git_rebase_exec", "Rebase has executable todo commands."));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_point(&self, val: &str) -> Result<(serde_json::Value, Option<String>), GitErr> {
+        if val == POINT_WORKTREE || val == POINT_INDEX { return Ok((serde_json::json!({ "ref": val, "resolved": null }), None)); }
+        if !valid_rev(val) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_revision", "Invalid revision.")); }
+        let spec = format!("{val}^{{commit}}");
+        let (out, code, _) = self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &spec], false, None, 256, false, &[])?;
+        let oid = String::from_utf8_lossy(&out).trim().to_string();
+        if code != 0 || oid.is_empty() { return Err(GitErr::fail(StatusCode::NOT_FOUND, "git_unknown_revision", format!("{val} not found."))); }
+        Ok((serde_json::json!({ "ref": val, "resolved": oid }), Some(oid)))
+    }
+
+    fn compare_sel(&self, base: &str, target: &str) -> Result<(serde_json::Value, serde_json::Value, Vec<String>, bool), GitErr> {
+        let ((bp, b_oid), (tp, t_oid)) = (self.resolve_point(base)?, self.resolve_point(target)?);
+        if base == POINT_WORKTREE { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_compare", "WORKTREE must be target.")); }
+        if base == target { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_compare", "Points must differ.")); }
+        let sel = if target == POINT_WORKTREE { if base == POINT_INDEX { vec![] } else { vec![b_oid.unwrap()] } }
+            else if target == POINT_INDEX { vec!["--cached".into(), b_oid.unwrap()] }
+            else if base == POINT_INDEX { vec!["--cached".into(), "-R".into(), t_oid.unwrap()] }
+            else { vec![b_oid.unwrap(), t_oid.unwrap()] };
+        Ok((bp, tp, sel, target == POINT_WORKTREE))
+    }
+}
+
+// --- Turn code diffs & checkpoints ---
+
+pub struct TurnGitBaseline { pub repo_root: PathBuf, pub tree: String, pub object_dir: PathBuf, pub alternate_object_dir: PathBuf }
+
+fn safe_name(s: &str) -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect() }
+
+pub fn code_diffs_dir(store: &ServerStore, sid: &str) -> PathBuf {
+    let base = std::env::var("AGENTSDOCK_STATE_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("agentsdock-state-{}", store.server_identity())));
+    base.join("code_diffs").join(safe_name(sid))
+}
+
+fn capture_tree(repo: &Repo, obj: &Path, alt: &Path, tmp_idx: &Path) -> Option<String> {
+    let _ = fs::create_dir_all(obj);
+    let r = Repo { root: repo.root.clone(), gitdir: repo.gitdir.clone(), index: repo.index.clone(), index_override: Some(tmp_idx.to_path_buf()) };
+    let env = [("GIT_OBJECT_DIRECTORY", obj.to_string_lossy().to_string()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt.to_string_lossy().to_string())];
+    let _ = r.git(&["add", "-A", "--", "."], false, None, 1024, true, &env);
+    let (out, code, _) = r.git(&["write-tree"], false, None, 256, false, &env).ok()?;
+    let _ = fs::remove_file(tmp_idx);
+    let tree = String::from_utf8_lossy(&out).trim().to_string();
+    if code == 0 && is_hex(&tree, 40, 64) { Some(tree) } else { None }
+}
+
+pub fn capture_turn_git_baseline(store: &ServerStore, sid: &str, run_id: &str, cwd: &Path) -> Option<TurnGitBaseline> {
+    let repo = Repo::from_path(cwd).ok()?;
+    let root = code_diffs_dir(store, sid);
+    let (obj, alt) = (root.join("checkpoints/objects"), repo.gitdir.join("objects"));
+    let _ = fs::create_dir_all(&obj);
+    let tmp = root.join(format!(".base-{}-{}.idx", safe_name(run_id), uuid::Uuid::new_v4().simple()));
+    let tree = capture_tree(&repo, &obj, &alt, &tmp)?;
+    Some(TurnGitBaseline { repo_root: repo.root, tree, object_dir: obj, alternate_object_dir: alt })
+}
+
+pub fn record_turn_code_diff(store: &ServerStore, sid: &str, run_id: &str, backend: Backend, cwd: &Path, base: &TurnGitBaseline, changed: &[String]) -> Option<(serde_json::Value, Option<serde_json::Value>)> {
+    let repo = Repo::from_path(cwd).ok()?;
+    if repo.root != base.repo_root { return None; }
+    let root = code_diffs_dir(store, sid);
+    let cp_dir = root.join("checkpoints");
+    let _ = fs::create_dir_all(&cp_dir);
+    let tmp = root.join(format!(".cur-{}-{}.idx", safe_name(run_id), uuid::Uuid::new_v4().simple()));
+    let cur = capture_tree(&repo, &base.object_dir, &base.alternate_object_dir, &tmp)?;
+    if cur == base.tree { return None; }
+    let env = [
+        ("GIT_OBJECT_DIRECTORY", base.object_dir.to_string_lossy().to_string()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", base.alternate_object_dir.to_string_lossy().to_string()),
+        ("GIT_AUTHOR_NAME", "AgentsDock".into()), ("GIT_AUTHOR_EMAIL", "checkpoint@agentsdock.invalid".into()),
+        ("GIT_COMMITTER_NAME", "AgentsDock".into()), ("GIT_COMMITTER_EMAIL", "checkpoint@agentsdock.invalid".into()),
+    ];
+    let (co, cc, _) = repo.git(&["commit-tree", &base.tree, "-m", &format!("AgentsDock checkpoint {run_id}")], false, None, 256, false, &env).ok()?;
+    let commit = String::from_utf8_lossy(&co).trim().to_string();
+    let (no, _, _) = repo.git(&["diff", "--name-only", "-z", &base.tree, &cur], false, None, MAX_OUTPUT, true, &env).ok()?;
+    let files: Vec<String> = no.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).to_string()).collect();
+    if cc != 0 || !is_hex(&commit, 40, 64) { return None; }
+    let _ = fs::write(cp_dir.join(safe_name(run_id)), format!("{commit}\n"));
+    let cp = serde_json::json!({ "run_id": run_id, "checkpoint_commit": commit, "changed_files": files });
+    if let Ok(ev) = serde_json::from_value::<Event>(serde_json::json!({ "type": "turn_checkpoint", "run_id": run_id, "backend": backend, "checkpoint_commit": commit, "changed_files": files })) {
+        let _ = store.append_event(sid, ev, 0);
+    }
+    let clean: Vec<String> = changed.iter().filter(|p| repo.validate_path(p).is_ok()).cloned().collect();
+    let mut da: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv", "--find-renames", "--unified=3", &base.tree, &cur];
+    if !clean.is_empty() { da.push("--"); for p in &clean { da.push(p.as_str()); } }
+    let (pb, pc, _) = repo.git(&da, false, None, 16 * 1024 * 1024, true, &env).ok()?;
+    let cd = if pc == 0 && !pb.is_empty() {
+        let _ = fs::write(root.join(format!("{}.patch", safe_name(run_id))), &pb);
+        if let Ok(ev) = serde_json::from_value::<Event>(serde_json::json!({ "type": "code_diff", "run_id": run_id, "backend": backend, "bytes": pb.len() })) {
+            let _ = store.append_event(sid, ev, 0);
+        }
+        Some(serde_json::json!({ "run_id": run_id, "backend": backend, "bytes": pb.len(), "files": if clean.is_empty() { files } else { clean } }))
+    } else { None };
+    Some((cp, cd))
+}
+
+// --- Route handlers ---
+
+async fn git_status_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.keys().any(|k| k.eq_ignore_ascii_case("token")))?;
+    Ok(Json(Repo::open(&store, &id, false)?.status()?))
+}
+
+#[derive(Deserialize)]
+struct DiffQ { path: String, #[serde(default = "d_unstaged")] view: String, #[serde(default)] token: Option<String> }
+fn d_unstaged() -> String { "unstaged".into() }
+
+async fn git_diff_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<DiffQ>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.token.is_some())?;
+    let repo = Repo::open(&store, &id, false)?;
+    let path = repo.validate_path(&q.path)?;
+    if q.view != "staged" && q.view != "unstaged" { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_view", "View must be staged or unstaged.")); }
+    let before = repo.status()?;
+    let item = before["files"].as_array().and_then(|a| a.iter().find(|f| f["path"] == path))
+        .ok_or_else(|| GitErr::fail(StatusCode::NOT_FOUND, "git_file_not_changed", "File has no changes."))?;
+    let (diff, bin, trunc) = if item["untracked"] == true && q.view == "unstaged" {
+        let (txt, b) = Repo::decode_text(repo.read_worktree(&path)?);
+        if b { (String::new(), true, false) } else { let (d, t) = Repo::untracked_diff(&path, txt.as_deref().unwrap_or("")); (d, false, t) }
+    } else {
+        let mut a = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
+        if q.view == "staged" { a.push("--cached"); }
+        a.extend(["--", &path]);
+        let orig = item.get("original_path").and_then(|v| v.as_str()).map(|s| repo.validate_path(s)).transpose()?;
+        if let Some(ref o) = orig { a.push(o.as_str()); }
+        let (out, _, tr) = repo.git(&a, true, None, MAX_OUTPUT, true, &[])?;
+        let b = out.windows(13).any(|w| w == b"Binary files ") || out.windows(16).any(|w| w == b"GIT binary patch");
+        (String::from_utf8_lossy(&out).to_string(), b, tr)
+    };
+    let rev = before["revision"].as_str().unwrap_or("");
+    repo.checked_status(rev)?;
+    Ok(Json(serde_json::json!({ "path": path, "view": q.view, "diff": diff, "binary": bin, "truncated": trunc, "revision": rev })))
+}
+
+#[derive(Deserialize)]
+struct PathTokenQ { path: String, #[serde(default)] token: Option<String> }
+
+async fn git_conflict_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathTokenQ>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.token.is_some())?;
+    let repo = Repo::open(&store, &id, false)?;
+    let path = repo.validate_path(&q.path)?;
+    let before = repo.status()?;
+    if !before["files"].as_array().map(|a| a.iter().any(|f| f["path"] == path && f["conflicted"] == true)).unwrap_or(false) {
+        return Err(GitErr::fail(StatusCode::CONFLICT, "git_not_conflicted", "File not conflicted."));
+    }
+    let (raw, _, _) = repo.git(&["ls-files", "--unmerged", "-z", "--", &path], true, None, MAX_OUTPUT, false, &[])?;
+    let (mut base, mut ours, mut theirs, mut bin) = (None, None, None, false);
+    for e in raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+        if let Some(tab) = e.iter().position(|&b| b == b'\t') {
+            let p: Vec<&str> = std::str::from_utf8(&e[..tab]).unwrap_or("").split(' ').collect();
+            if p.len() == 3 {
+                let (data, _, _) = repo.git(&["cat-file", "blob", p[1]], true, None, MAX_TEXT, false, &[])?;
+                let (txt, b) = Repo::decode_text(Some(data));
+                bin |= b || (p[0] != "100644" && p[0] != "100755");
+                match p[2] { "1" => base = txt, "2" => ours = txt, "3" => theirs = txt, _ => {} }
+            }
+        }
+    }
+    let (res, rbin) = Repo::decode_text(repo.read_worktree(&path)?);
+    let rev = before["revision"].as_str().unwrap_or("");
+    repo.checked_status(rev)?;
+    Ok(Json(serde_json::json!({ "path": path, "base": base, "ours": ours, "theirs": theirs, "result": res.unwrap_or_default(), "binary": bin || rbin, "revision": rev })))
+}
+
+#[derive(Deserialize)]
+struct RefsQ { #[serde(default = "d60")] limit: usize, #[serde(default)] token: Option<String> }
+fn d60() -> usize { 60 }
+
+async fn git_refs_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<RefsQ>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.token.is_some())?;
+    let repo = Repo::open(&store, &id, false)?;
+    let (head_raw, hc, _) = repo.git(&["rev-parse", "--verify", "HEAD"], false, None, 256, false, &[])?;
+    let (branch_raw, _, _) = repo.git(&["symbolic-ref", "--quiet", "--short", "HEAD"], false, None, 512, false, &[])?;
+    let mut commits = Vec::new();
+    if hc == 0 {
+        let ma = format!("--max-count={}", q.limit.clamp(1, 500));
+        let (lr, _, _) = repo.git(&["log", &ma, "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s"], true, None, MAX_OUTPUT, false, &[])?;
+        for line in String::from_utf8_lossy(&lr).lines() {
+            let p: Vec<&str> = line.split('\x1f').collect();
+            if p.len() == 5 { commits.push(serde_json::json!({ "hash": p[0], "short": p[1], "author": p[2], "date": p[3], "subject": p[4] })); }
+        }
+    }
+    let (rr, _, _) = repo.git(&["for-each-ref", "--format=%(refname)", "--sort=-committerdate", "--count=400", "refs/heads", "refs/tags"], true, None, MAX_OUTPUT, false, &[])?;
+    let (mut branches, mut tags) = (Vec::new(), Vec::new());
+    for l in String::from_utf8_lossy(&rr).lines() {
+        if let Some(b) = l.strip_prefix("refs/heads/") { branches.push(b.to_string()); }
+        else if let Some(t) = l.strip_prefix("refs/tags/") { tags.push(t.to_string()); }
+    }
+    let head = if hc == 0 { Some(String::from_utf8_lossy(&head_raw).trim().to_string()) } else { None };
+    let bs = String::from_utf8_lossy(&branch_raw).trim().to_string();
+    Ok(Json(serde_json::json!({ "head": head, "branch": if bs.is_empty() { None } else { Some(bs) }, "commits": commits, "branches": branches, "tags": tags })))
+}
+
+#[derive(Deserialize)]
+struct CompareQ { base: String, target: String, #[serde(default)] token: Option<String> }
+#[derive(Deserialize)]
+struct CompareDiffQ { base: String, target: String, path: String, #[serde(default)] token: Option<String> }
+
+async fn git_compare_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<CompareQ>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.token.is_some())?;
+    let repo = Repo::open(&store, &id, false)?;
+    let (bp, tp, sel, wt) = repo.compare_sel(&q.base, &q.target)?;
+    let mut a = vec!["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none"];
+    for s in &sel { a.push(s.as_str()); }
+    a.push("--");
+    let (raw, _, clipped) = repo.git(&a, true, None, MAX_OUTPUT, true, &[])?;
+    let mut files = Vec::new();
+    let mut it = raw.split(|&b| b == 0);
+    while let Some(st) = it.next() {
+        if st.is_empty() { continue; }
+        if let Some(p) = it.next().filter(|b| !b.is_empty()) {
+            files.push(serde_json::json!({ "path": String::from_utf8_lossy(p), "status": String::from_utf8_lossy(&st[..1]), "untracked": false }));
+        }
+    }
+    if wt {
+        let (o, _, _) = repo.git(&["ls-files", "--others", "--exclude-standard", "-z"], true, None, MAX_OUTPUT, false, &[])?;
+        for e in o.split(|&b| b == 0).filter(|b| !b.is_empty()) { files.push(serde_json::json!({ "path": String::from_utf8_lossy(e), "status": "A", "untracked": true })); }
+    }
+    files.sort_by(|x, y| x["path"].as_str().cmp(&y["path"].as_str()));
+    let trunc = clipped || files.len() > MAX_COMPARE_FILES;
+    files.truncate(MAX_COMPARE_FILES);
+    Ok(Json(serde_json::json!({ "base": bp, "target": tp, "files": files, "truncated": trunc })))
+}
+
+async fn git_compare_diff_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<CompareDiffQ>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.token.is_some())?;
+    let repo = Repo::open(&store, &id, false)?;
+    let path = repo.validate_path(&q.path)?;
+    let (_, _, sel, wt) = repo.compare_sel(&q.base, &q.target)?;
+    let mut a = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
+    for s in &sel { a.push(s.as_str()); }
+    a.extend(["--", &path]);
+    let (out, _, mut trunc) = repo.git(&a, true, None, MAX_OUTPUT, true, &[])?;
+    let mut diff = String::from_utf8_lossy(&out).to_string();
+    let mut bin = out.windows(13).any(|w| w == b"Binary files ") || out.windows(16).any(|w| w == b"GIT binary patch");
+    if out.is_empty() && wt && repo.git(&["ls-files", "--error-unmatch", "--", &path], false, None, 256, false, &[])?.1 != 0 {
+        let (txt, is_b) = Repo::decode_text(repo.read_worktree(&path)?);
+        if let Some(t) = txt { bin = is_b; if !bin { let (d, tr) = Repo::untracked_diff(&path, &t); diff = d; trunc = tr; } }
+    }
+    Ok(Json(serde_json::json!({ "path": path, "base": q.base, "target": q.target, "diff": diff, "binary": bin, "truncated": trunc })))
+}
+
+#[derive(Deserialize)]
+struct GitActionBody {
+    action: String, expected_revision: String, #[serde(default)] paths: Option<Vec<String>>,
+    #[serde(default)] message: Option<String>, #[serde(default)] path: Option<String>, #[serde(default)] content: Option<String>,
+    #[serde(default)] confirmed: bool, #[serde(default)] target: Option<String>, #[serde(default)] branch: Option<String>, #[serde(default)] mode: Option<String>,
+}
+
+async fn git_action_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>, Json(req): Json<GitActionBody>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.keys().any(|k| k.eq_ignore_ascii_case("token")))?;
+    let repo = Repo::open(&store, &id, true)?;
+    let _lock = repo_lock(&repo.root);
+    let before = repo.checked_status(&req.expected_revision)?;
+    let avail: HashMap<String, &serde_json::Value> = before["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(|p| (p.to_string(), f))).collect();
+    let mut paths = Vec::new();
+    for p in req.paths.as_deref().unwrap_or(&[]) { paths.push(repo.validate_path(p)?); }
+    let dpaths = if req.action == "resolve" { vec![repo.validate_path(req.path.as_deref().unwrap_or(""))?] }
+        else if matches!(req.action.as_str(), "continue" | "abort") {
+            repo.git(&["ls-files", "-z"], true, None, MAX_OUTPUT, false, &[])?.0.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).to_string()).collect()
+        } else { paths.clone() };
+    repo.safe_git_config(&req.action, &dpaths)?;
+
+    match req.action.as_str() {
+        "stage" | "unstage" => {
+            if paths.is_empty() || paths.iter().any(|p| !avail.contains_key(p)) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_selection", "Select files from current changes.")); }
+            if paths.iter().any(|p| avail[p]["conflicted"] == true) { return Err(GitErr::fail(StatusCode::CONFLICT, "git_unresolved_conflict", "Resolve conflicts first.")); }
+            let mut full = Vec::new();
+            for p in &paths {
+                if !full.contains(p) { full.push(p.clone()); }
+                if let Some(op) = avail[p].get("original_path").and_then(|v| v.as_str()) { let vp = repo.validate_path(op)?; if !full.contains(&vp) { full.push(vp); } }
+            }
+            let mut a: Vec<&str> = if req.action == "stage" { vec!["add", "--"] } else if before["head"].is_string() { vec!["reset", "--quiet", "HEAD", "--"] } else { vec!["update-index", "--force-remove", "--"] };
+            for p in &full { a.push(p.as_str()); }
+            repo.git(&a, true, None, MAX_OUTPUT, false, &[])?;
+        }
+        "discard" | "restore" => {
+            if !req.confirmed { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_discard_confirmation_required", "Confirm discard.")); }
+            if paths.is_empty() || paths.iter().any(|p| !avail.contains_key(p) || avail[p]["unstaged"] != true || avail[p]["conflicted"] == true) {
+                return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_selection", "Select unstaged/untracked files."));
+            }
+            let tr: Vec<&str> = paths.iter().filter(|p| avail[*p]["untracked"] != true).map(String::as_str).collect();
+            let ut: Vec<&str> = paths.iter().filter(|p| avail[*p]["untracked"] == true).map(String::as_str).collect();
+            if !tr.is_empty() { let mut a = vec!["checkout-index", "--force", "--"]; a.extend(tr); repo.git(&a, true, None, MAX_OUTPUT, false, &[])?; }
+            if !ut.is_empty() { let mut a = vec!["clean", "--force", "--quiet", "--"]; a.extend(ut); repo.git(&a, true, None, MAX_OUTPUT, false, &[])?; }
+        }
+        "commit" => {
+            let msg = req.message.as_deref().unwrap_or("");
+            if msg.trim().is_empty() { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_commit_message_required", "Commit message required.")); }
+            if before["conflict_count"].as_u64().unwrap_or(0) > 0 { return Err(GitErr::fail(StatusCode::CONFLICT, "git_unresolved_conflict", "Resolve conflicts first.")); }
+            if !before["operation"].is_null() { return Err(GitErr::fail(StatusCode::CONFLICT, "git_operation_in_progress", "Finish current operation first.")); }
+            if before["staged_count"].as_u64().unwrap_or(0) == 0 { return Err(GitErr::fail(StatusCode::CONFLICT, "git_nothing_staged", "Stage files before committing.")); }
+            repo.git(&["commit", "--file=-"], true, Some(msg.as_bytes()), MAX_OUTPUT, false, &[])?;
+        }
+        "resolve" => {
+            let path = repo.validate_path(req.path.as_deref().unwrap_or(""))?;
+            if !avail.get(&path).map(|f| f["conflicted"] == true).unwrap_or(false) { return Err(GitErr::fail(StatusCode::CONFLICT, "git_not_conflicted", "Not conflicted.")); }
+            let content = req.content.as_deref().ok_or_else(|| GitErr::fail(StatusCode::BAD_REQUEST, "git_resolution_required", "Content required."))?;
+            if content.as_bytes().contains(&0) || content.len() > MAX_TEXT { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_resolution", "Invalid content.")); }
+            if content.lines().any(|l| l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>") || l.starts_with("|||||||")) {
+                return Err(GitErr::fail(StatusCode::CONFLICT, "git_conflict_markers", "Remove conflict markers first."));
+            }
+            fs::write(repo.root.join(&path), content.as_bytes()).map_err(|e| GitErr::fail(StatusCode::CONFLICT, "git_unsafe_resolution", e.to_string()))?;
+            repo.git(&["add", "--", &path], true, None, MAX_OUTPUT, false, &[])?;
+        }
+        "continue" | "abort" => {
+            let op = before["operation"].as_str().ok_or_else(|| GitErr::fail(StatusCode::CONFLICT, "git_no_operation", "No operation in progress."))?;
+            if req.action == "abort" && !req.confirmed { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_abort_confirmation_required", "Confirm abort.")); }
+            if req.action == "continue" && before["conflict_count"].as_u64().unwrap_or(0) > 0 { return Err(GitErr::fail(StatusCode::CONFLICT, "git_unresolved_conflict", "Resolve conflicts first.")); }
+            let _ = repo.git(&[op, &format!("--{}", req.action)], false, None, MAX_OUTPUT, false, &[])?;
+        }
+        "stash" => {
+            let sub = req.mode.as_deref().unwrap_or("push");
+            if !matches!(sub, "push" | "pop" | "apply" | "drop") { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_action", "Invalid stash mode.")); }
+            repo.git(&["stash", sub], true, None, MAX_OUTPUT, false, &[])?;
+        }
+        "checkout" => {
+            let t = req.target.as_deref().or(req.branch.as_deref()).unwrap_or("");
+            if !valid_rev(t) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_revision", "Invalid target.")); }
+            repo.git(&["checkout", t], true, None, MAX_OUTPUT, false, &[])?;
+        }
+        "branch" => {
+            let b = req.branch.as_deref().or(req.target.as_deref()).unwrap_or("");
+            if !valid_rev(b) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_revision", "Invalid branch.")); }
+            let args: &[&str] = if req.mode.as_deref() == Some("delete") { &["branch", "-d", b] } else { &["branch", b] };
+            repo.git(args, true, None, MAX_OUTPUT, false, &[])?;
+        }
+        "pull" => { repo.git(&["pull", "--ff-only"], true, None, MAX_OUTPUT, false, &[])?; }
+        "push" => { repo.git(&["push"], true, None, MAX_OUTPUT, false, &[])?; }
+        "reset" => {
+            let t = req.target.as_deref().unwrap_or("HEAD");
+            if !valid_rev(t) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_revision", "Invalid reset target.")); }
+            let mode = match req.mode.as_deref().unwrap_or("mixed") {
+                "soft" => "--soft", "mixed" => "--mixed", "hard" if req.confirmed => "--hard",
+                "hard" => return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_discard_confirmation_required", "Confirm hard reset.")),
+                _ => return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_action", "Invalid reset mode.")),
+            };
+            repo.git(&["reset", mode, t], true, None, MAX_OUTPUT, false, &[])?;
+        }
+        _ => return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_action", "Unsupported Git action.")),
+    }
+    Ok(Json(repo.status()?))
+}
+
+#[derive(Deserialize)]
+struct CheckpointRestoreBody { run_id: String, expected_revision: String, #[serde(default)] confirmed: bool }
+
+async fn git_checkpoint_restore_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>, Json(req): Json<CheckpointRestoreBody>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.keys().any(|k| k.eq_ignore_ascii_case("token")))?;
+    if !req.confirmed { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_checkpoint_confirmation_required", "Confirm checkpoint restore.")); }
+    let cp_dir = code_diffs_dir(&store, &id).join("checkpoints");
+    let commit = fs::read_to_string(cp_dir.join(safe_name(&req.run_id))).map_err(|_| GitErr::fail(StatusCode::NOT_FOUND, "git_checkpoint_not_found", "Checkpoint not found."))?.trim().to_string();
+    if !is_hex(&commit, 40, 64) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_checkpoint", "Invalid checkpoint commit.")); }
+    let mut repo = Repo::open(&store, &id, true)?;
+    let _lock = repo_lock(&repo.root);
+    let before = repo.checked_status(&req.expected_revision)?;
+    if !before["operation"].is_null() { return Err(GitErr::fail(StatusCode::CONFLICT, "git_operation_in_progress", "Finish current Git operation first.")); }
+    let (tracked, _, _) = repo.git(&["ls-files", "-z"], true, None, MAX_OUTPUT, false, &[])?;
+    let (others, _, _) = repo.git(&["ls-files", "--others", "--exclude-standard", "-z"], true, None, MAX_OUTPUT, false, &[])?;
+    let scratch = repo.index.with_file_name(format!("agentsdock-cp-{}.idx", uuid::Uuid::new_v4().simple()));
+    let alt = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", cp_dir.join("objects").to_string_lossy().to_string())];
+    repo.index_override = Some(scratch.clone());
+    let cp_res = (|| -> Result<Vec<u8>, GitErr> {
+        repo.git(&["read-tree", &commit], true, None, MAX_OUTPUT, false, &alt)?;
+        repo.git(&["checkout-index", "--all", "--force"], true, None, MAX_OUTPUT, false, &alt)?;
+        Ok(repo.git(&["ls-files", "-z"], true, None, MAX_OUTPUT, false, &alt)?.0)
+    })();
+    repo.index_override = None;
+    let _ = fs::remove_file(&scratch);
+    let cp_set: HashSet<String> = cp_res?.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).to_string()).collect();
+    for raw in [tracked, others] {
+        for p in raw.split(|&b| b == 0).filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).to_string()) {
+            if !cp_set.contains(&p) && repo.validate_path(&p).is_ok() {
+                let target = repo.root.join(&p);
+                if fs::symlink_metadata(&target).map(|m| !m.is_dir()).unwrap_or(false) { let _ = fs::remove_file(&target); }
+            }
+        }
+    }
+    Ok(Json(repo.status()?))
+}
+
+async fn get_turn_diff_route(State(store): State<Arc<ServerStore>>, method: Method, headers: HeaderMap, AxumPath((id, run_id)): AxumPath<(String, String)>) -> Result<Response, GitErr> {
+    check_diff_auth(&store, &headers)?;
+    if store.get_session(&id).ok().flatten().is_none() { return Err(GitErr::plain(StatusCode::NOT_FOUND, "session not found")); }
+    if run_id.is_empty() || !run_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+        return Err(GitErr::plain(StatusCode::NOT_FOUND, "code diff not found"));
+    }
+    let mut file = fs::File::open(code_diffs_dir(&store, &id).join(format!("{run_id}.patch"))).map_err(|_| GitErr::plain(StatusCode::NOT_FOUND, "code diff not found"))?;
+    let size = file.metadata().map_err(|_| GitErr::plain(StatusCode::NOT_FOUND, "code diff not found"))?.len();
+    let etag = format!("\"{}\"", hex::encode(Sha256::digest(format!("{size}:{run_id}").as_bytes())));
+    let if_range_ok = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()).map(|v| v.trim() == etag).unwrap_or(true);
+    let range = if let Some(raw) = if_range_ok.then(|| headers.get(header::RANGE).and_then(|v| v.to_str().ok())).flatten().map(str::trim).filter(|s| !s.is_empty()) {
+        let bad = || GitErr { status: StatusCode::RANGE_NOT_SATISFIABLE, detail: serde_json::json!("Range Not Satisfiable"), headers: vec![(header::CONTENT_RANGE, format!("bytes */{size}")), (header::ACCEPT_RANGES, "bytes".into())] };
+        if size == 0 { return Err(bad()); }
+        let (s, e) = raw.strip_prefix("bytes=").or_else(|| raw.strip_prefix("BYTES=")).and_then(|v| v.split_once('-')).ok_or_else(bad)?;
+        let (st, en) = if s.is_empty() { let suf: u64 = e.parse().map_err(|_| bad())?; if suf == 0 { return Err(bad()); } (size.saturating_sub(suf), size - 1) }
+            else { let st: u64 = s.parse().map_err(|_| bad())?; if st >= size { return Err(bad()); } let en = if e.is_empty() { size - 1 } else { let v: u64 = e.parse().map_err(|_| bad())?; if v < st { return Err(bad()); } v.min(size - 1) }; (st, en) };
+        Some((st, en))
+    } else { None };
+    let (start, end, status) = match range { Some((s, e)) => (s, e, StatusCode::PARTIAL_CONTENT), None => (0, size.saturating_sub(1), StatusCode::OK) };
+    let len = if size == 0 { 0 } else { end - start + 1 };
+    let body = if method == Method::HEAD || len == 0 { Body::empty() } else {
+        file.seek(SeekFrom::Start(start)).map_err(|e| GitErr::plain(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact(&mut buf).map_err(|e| GitErr::plain(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Body::from(buf)
+    };
+    let mut b = Response::builder().status(status).header(header::CONTENT_TYPE, "text/x-diff; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, format!("inline; filename=\"{run_id}.patch\""))
+        .header(header::ACCEPT_RANGES, "bytes").header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::ETAG, etag).header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if range.is_some() { b = b.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}")); }
+    b.body(body).map_err(|_| GitErr::plain(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_repo(dir: &Path) {
+        for args in [&["init", "-b", "main"][..], &["config", "user.name", "T"], &["config", "user.email", "t@e.com"]] {
+            assert!(Command::new("git").current_dir(dir).args(args).status().unwrap().success());
+        }
+        fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        assert!(Command::new("git").current_dir(dir).args(["add", "a.txt"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(dir).args(["commit", "-m", "init"]).status().unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn git_full_lifecycle_stale_fence_checkpoint_and_range_diff() {
+        let (state, repo_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        init_repo(repo_dir.path());
+        let store = Arc::new(ServerStore::open(state.path().join("db.sqlite3").to_str().unwrap(), "test".into(), "tok-git".into()).unwrap());
+        let sess = store.create_session(None, "Git".into(), Backend::Claude, None, Some(repo_dir.path().to_string_lossy().into()), None, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(store.clone());
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let (base, cli, auth) = (format!("http://{addr}"), reqwest::Client::new(), ("X-AgentsDock-Token", "tok-git"));
+        let sid = &sess.id;
+
+        assert_eq!(cli.get(format!("{base}/api/sessions/{sid}/workspace/git")).header("Authorization", "Bearer tok-git").send().await.unwrap().status(), 401);
+        assert_eq!(cli.get(format!("{base}/api/sessions/{sid}/workspace/git")).header(auth.0, auth.1).header("Origin", "https://evil.test").send().await.unwrap().status(), 403);
+
+        let baseline = capture_turn_git_baseline(&store, sid, "run_1", repo_dir.path()).unwrap();
+        fs::write(repo_dir.path().join("a.txt"), "hello\nworld\n").unwrap();
+        fs::write(repo_dir.path().join("new.txt"), "untracked line\n").unwrap();
+        let (cp, cd) = record_turn_code_diff(&store, sid, "run_1", Backend::Claude, repo_dir.path(), &baseline, &["a.txt".into()]).unwrap();
+        assert!(cp["checkpoint_commit"].is_string() && cd.is_some());
+
+        let dr = cli.get(format!("{base}/api/sessions/{sid}/diffs/run_1")).header(auth.0, auth.1).header("Range", "bytes=0-15").send().await.unwrap();
+        assert_eq!(dr.status(), 206);
+        assert!(dr.headers().get("content-range").unwrap().to_str().unwrap().starts_with("bytes 0-15/"));
+        assert_eq!(dr.bytes().await.unwrap().len(), 16);
+
+        let st: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/workspace/git")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
+        let rev = st["revision"].as_str().unwrap().to_string();
+        assert_eq!(rev.len(), 64);
+        assert_eq!(st["branch"], "main");
+        let ud: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/workspace/git/diff?path=new.txt&view=unstaged")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
+        assert!(ud["diff"].as_str().unwrap().contains("+untracked line"));
+        let refs: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/workspace/git/refs")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
+        assert_eq!(refs["commits"].as_array().unwrap().len(), 1);
+        let cmp: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/workspace/git/compare?base=HEAD&target=WORKTREE")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
+        assert!(cmp["files"].as_array().unwrap().len() >= 2);
+
+        let stale = cli.post(format!("{base}/api/sessions/{sid}/workspace/git/action")).header(auth.0, auth.1)
+            .json(&serde_json::json!({"action": "stage", "expected_revision": "0".repeat(64), "paths": ["a.txt"]})).send().await.unwrap();
+        assert_eq!(stale.status(), 409);
+        assert_eq!(stale.json::<serde_json::Value>().await.unwrap()["detail"]["code"], "git_stale_revision");
+
+        let st2: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/workspace/git/action")).header(auth.0, auth.1)
+            .json(&serde_json::json!({"action": "stage", "expected_revision": rev, "paths": ["a.txt"]})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(st2["staged_count"], 1);
+        let st3: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/workspace/git/action")).header(auth.0, auth.1)
+            .json(&serde_json::json!({"action": "commit", "expected_revision": st2["revision"], "message": "edit a"})).send().await.unwrap().json().await.unwrap();
+        let restored: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/workspace/git/checkpoint/restore")).header(auth.0, auth.1)
+            .json(&serde_json::json!({"run_id": "run_1", "expected_revision": st3["revision"], "confirmed": true})).send().await.unwrap().json().await.unwrap();
+        assert!(restored["revision"].is_string());
+        assert_eq!(fs::read_to_string(repo_dir.path().join("a.txt")).unwrap(), "hello\n");
+        assert!(!repo_dir.path().join("new.txt").exists());
+    }
+}
