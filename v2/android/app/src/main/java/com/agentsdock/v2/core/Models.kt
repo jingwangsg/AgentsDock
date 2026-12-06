@@ -1,15 +1,17 @@
 package com.agentsdock.v2.core
 
-import org.json.JSONArray
-import org.json.JSONObject
-
 data class ServerProfileUi(
     val id: String,
     val name: String,
     val serverUrl: String,
     val quicAddr: String?,
-    val accessToken: String,
-    val bandwidthMode: String
+    val certFingerprintSha256: String? = null,
+    val accessToken: String = "",
+    val serverIdentity: String? = null,
+    val sshHost: String? = null,
+    val hidden: Boolean = false,
+    val preferredTransport: String = "adk2quic",
+    val bandwidthMode: String = "auto"
 )
 
 data class EmergencyAlertUi(
@@ -30,6 +32,7 @@ data class SessionUi(
     val pinned: Boolean,
     val archived: Boolean,
     val running: Boolean,
+    val needsUserAction: Boolean = false,
     val unread: Boolean,
     val latestEventSeq: Long,
     val emergency: EmergencyAlertUi?,
@@ -57,13 +60,50 @@ data class TimelineRowUi(
     val status: String,
     val direction: String,
     val peerTitle: String,
+    val preview: String = "",
     val level: String,
+    val message: String = "",
     val subagentId: String,
-    val stepCount: Int
+    val stepCount: Int,
+    val latestText: String = ""
 )
+
+data class RenderInlineUi(
+    val kind: String,
+    val text: String = "",
+    val code: String = "",
+    val label: String = "",
+    val url: String = "",
+    val prefix: String = "",
+    val target: String = "",
+    val latex: String = ""
+)
+
+data class RenderBlockUi(
+    val kind: String,
+    val level: Int = 1,
+    val inlines: List<RenderInlineUi> = emptyList(),
+    val language: String = "",
+    val code: String = "",
+    val headers: List<String> = emptyList(),
+    val rows: List<List<String>> = emptyList(),
+    val ordered: Boolean = false,
+    val items: List<List<RenderInlineUi>> = emptyList(),
+    val text: String = "",
+    val latex: String = ""
+)
+
+data class CachedMarkdownBlockUi(
+    val blockIndex: Int,
+    val blockHash: String,
+    val block: RenderBlockUi
+) {
+    val id: String get() = "$blockIndex-$blockHash"
+}
 
 data class QueuedTurnUi(
     val id: String,
+    val sessionId: String = "",
     val prompt: String,
     val position: Long,
     val mode: String
@@ -73,22 +113,137 @@ data class PinnedItemUi(
     val id: String,
     val sessionId: String,
     val eventSeq: Long,
-    val label: String
+    val label: String,
+    val createdAt: String = ""
 )
 
 data class JobUi(
     val id: String,
     val title: String,
     val cron: String,
-    val nextRun: String
+    val nextRun: String,
+    val enabled: Boolean = true
+)
+
+data class SurfaceUi(
+    val id: String,
+    val kind: String,
+    val name: String?,
+    val folder: String,
+    val cwd: String?,
+    val url: String?
+)
+
+data class GroupChatUi(
+    val id: String,
+    val title: String,
+    val latestSeq: Long
+)
+
+data class AgentFileUi(
+    val id: String,
+    val sessionId: String,
+    val filename: String,
+    val size: Long,
+    val contentType: String,
+    val path: String? = null
+)
+
+data class CanvasSummaryUi(
+    val id: String,
+    val name: String,
+    val path: String,
+    val title: String?,
+    val revision: Long,
+    val size: Long,
+    val updatedAt: String,
+    val compiledBlobSha256: String? = null,
+    val sourceBlobSha256: String? = null
+) {
+    val displayTitle: String
+        get() = title?.takeIf { it.isNotBlank() }
+            ?: name.takeIf { it.isNotBlank() }
+            ?: path.ifBlank { "Canvas" }
+}
+
+data class SideChatThreadUi(
+    val id: String,
+    val parentSessionId: String,
+    val question: String,
+    val answer: String?,
+    val status: String
+)
+
+data class TeamMailMessageUi(
+    val id: String,
+    val teamId: String,
+    val threadId: String,
+    val sender: String,
+    val recipient: String,
+    val subject: String,
+    val body: String,
+    val read: Boolean
+)
+
+data class SecurePeerUi(
+    val peerId: String,
+    val name: String,
+    val publicKeyHex: String,
+    val status: String,
+    val endpoint: String?
+)
+
+data class HealthUi(
+    val ok: Boolean,
+    val serverIdentity: String?,
+    val serverName: String?,
+    val serverInstanceId: String?,
+    val serverVersion: String?,
+    val defaultBackend: String?,
+    val defaultCwd: String?,
+    val quicPort: Int?
+)
+
+data class RuntimeOptionItemUi(
+    val value: String,
+    val label: String,
+    val description: String? = null
+)
+
+data class RuntimeBackendCatalogUi(
+    val backend: String,
+    val label: String,
+    val available: Boolean,
+    val defaultModel: String,
+    val defaultEffort: String,
+    val models: List<RuntimeOptionItemUi>,
+    val efforts: List<RuntimeOptionItemUi>
+)
+
+data class RuntimeCatalogUi(
+    val backends: List<RuntimeBackendCatalogUi> = emptyList()
+) {
+    fun forBackend(backend: String): RuntimeBackendCatalogUi? =
+        backends.firstOrNull { it.backend.equals(backend, ignoreCase = true) }
+}
+
+data class TerminalRowDiffUi(
+    val row: Int,
+    val text: String,
+    val attrs: String = ""
 )
 
 data class TerminalSnapshotUi(
+    val sessionId: String = "",
     val cols: Int,
     val rows: Int,
     val cursorRow: Int,
     val cursorCol: Int,
-    val lines: List<String>
+    val cursorVisible: Boolean = true,
+    val generation: Long = 0,
+    val fullRefresh: Boolean = true,
+    val changedRows: List<TerminalRowDiffUi> = emptyList(),
+    val lines: List<String> = emptyList()
 )
 
 data class NetworkMetricsUi(
@@ -106,6 +261,14 @@ data class SearchHitUi(
     val snippet: String
 )
 
+data class EngineNotificationUi(
+    val id: String,
+    val kind: String,
+    val title: String,
+    val message: String,
+    val sessionId: String? = null
+)
+
 data class EngineSnapshotUi(
     val revision: Long = 0,
     val theme: String = "dark",
@@ -113,195 +276,33 @@ data class EngineSnapshotUi(
     val connectionState: String = "cached",
     val activeProfileId: String? = null,
     val activeSessionId: String? = null,
+    val secondarySessionId: String? = null,
     val profiles: List<ServerProfileUi> = emptyList(),
     val sessions: List<SessionUi> = emptyList(),
+    val folderOrder: List<String> = emptyList(),
     val timelineRows: List<TimelineRowUi> = emptyList(),
+    val renderedMarkdownBySeq: Map<Long, List<CachedMarkdownBlockUi>> = emptyMap(),
     val queuedTurns: List<QueuedTurnUi> = emptyList(),
     val pins: List<PinnedItemUi> = emptyList(),
     val jobs: List<JobUi> = emptyList(),
+    val surfaces: List<SurfaceUi> = emptyList(),
+    val groupChats: List<GroupChatUi> = emptyList(),
+    val files: List<AgentFileUi> = emptyList(),
+    val canvases: List<CanvasSummaryUi> = emptyList(),
+    val sideChats: List<SideChatThreadUi> = emptyList(),
+    val teamMail: List<TeamMailMessageUi> = emptyList(),
+    val securePeers: List<SecurePeerUi> = emptyList(),
     val outboxCount: Int = 0,
     val draft: String = "",
     val terminal: TerminalSnapshotUi? = null,
-    val metrics: NetworkMetricsUi = NetworkMetricsUi("adk2quic", "auto", 0, 0, 0)
+    val metrics: NetworkMetricsUi = NetworkMetricsUi("adk2quic", "auto", 0, 0, 0),
+    val health: HealthUi? = null,
+    val runtimeCatalog: RuntimeCatalogUi = RuntimeCatalogUi(),
+    val lastError: String? = null
 ) {
     val activeSession: SessionUi?
         get() = sessions.firstOrNull { it.id == activeSessionId }
 
     val activeProfile: ServerProfileUi?
         get() = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
-}
-
-object SnapshotParser {
-    fun parse(jsonStr: String): EngineSnapshotUi {
-        val root = JSONObject(jsonStr)
-        val profiles = parseArray(root.optJSONArray("profiles")) { o ->
-            ServerProfileUi(
-                id = o.optString("id"),
-                name = o.optString("name"),
-                serverUrl = o.optString("server_url"),
-                quicAddr = o.optString("quic_addr").ifEmpty { null },
-                accessToken = o.optString("access_token"),
-                bandwidthMode = o.optString("bandwidth_mode", "auto")
-            )
-        }
-        val sessions = parseArray(root.optJSONArray("sessions")) { o ->
-            val emObj = o.optJSONObject("emergency_alert")
-            val goalObj = o.optJSONObject("goal")
-            val latestAgent = o.optLong("latest_agent_event_seq", 0)
-            val lastRead = o.optLong("last_read_agent_event_seq", 0)
-            val archived = o.optBoolean("archived", false)
-            val manualUnread = o.optBoolean("manual_unread", false)
-            SessionUi(
-                id = o.optString("id"),
-                title = o.optString("title", "New chat"),
-                folder = o.optString("folder", "General").ifEmpty { "General" },
-                cwd = o.optString("cwd").ifEmpty { null },
-                backend = o.optString("backend", "claude"),
-                model = o.optString("model").ifEmpty { null },
-                effort = o.optString("effort").ifEmpty { null },
-                permissionMode = o.optString("permission_mode").ifEmpty { null },
-                pinned = o.optBoolean("pinned", false),
-                archived = archived,
-                running = o.optBoolean("running", false),
-                unread = !archived && (manualUnread || latestAgent > lastRead),
-                latestEventSeq = o.optLong("latest_event_seq", 0),
-                emergency = emObj?.let {
-                    EmergencyAlertUi(
-                        id = it.optString("id"),
-                        status = it.optString("status"),
-                        message = it.optString("message")
-                    )
-                },
-                goalObjective = goalObj?.takeIf { it.optString("status") == "active" }?.optString("objective")
-            )
-        }
-        val tlObj = root.optJSONObject("timeline")
-        val rows = parseArray(tlObj?.optJSONArray("rows")) { o ->
-            val kind = o.optString("kind")
-            val seq = o.optLong("seq", 0)
-            val subId = o.optString("subagent_id")
-            val blobObj = o.optJSONObject("output_blob")
-            TimelineRowUi(
-                id = "$kind-$seq-$subId-${o.optString("tool_name")}",
-                kind = kind,
-                seq = seq,
-                text = o.optString("text"),
-                summary = o.optString("summary"),
-                body = o.optString("body"),
-                toolName = o.optString("tool_name"),
-                inputPreview = o.optString("input_preview"),
-                outputPreview = o.optString("output_preview"),
-                outputBlob = blobObj?.let {
-                    BlobRefUi(
-                        sha256 = it.optString("sha256"),
-                        byteSize = it.optLong("byte_size", 0),
-                        headPreview = it.optString("head_preview"),
-                        tailPreview = it.optString("tail_preview")
-                    )
-                },
-                status = o.optString("status"),
-                direction = o.optString("direction"),
-                peerTitle = o.optString("peer_title"),
-                level = o.optString("level"),
-                subagentId = subId,
-                stepCount = o.optInt("step_count", 0)
-            )
-        }
-        val queued = parseArray(root.optJSONArray("queued_turns")) { o ->
-            QueuedTurnUi(
-                id = o.optString("id"),
-                prompt = o.optString("prompt"),
-                position = o.optLong("position", 0),
-                mode = o.optString("mode", "queue")
-            )
-        }
-        val pins = parseArray(root.optJSONArray("pins")) { o ->
-            PinnedItemUi(
-                id = o.optString("id"),
-                sessionId = o.optString("session_id"),
-                eventSeq = o.optLong("event_seq", 0),
-                label = o.optString("label")
-            )
-        }
-        val jobs = parseArray(root.optJSONArray("jobs")) { o ->
-            JobUi(
-                id = o.optString("id"),
-                title = o.optString("title"),
-                cron = o.optString("cron_expression"),
-                nextRun = o.optString("next_run_at_iso")
-            )
-        }
-        val termObj = root.optJSONObject("terminal")
-        val terminal = termObj?.let { t ->
-            val rCount = t.optInt("rows", 24).coerceAtLeast(1)
-            val lines = MutableList(rCount) { "" }
-            val changed = t.optJSONArray("changed_rows")
-            if (changed != null) {
-                for (i in 0 until changed.length()) {
-                    val row = changed.getJSONObject(i)
-                    val idx = row.optInt("row", -1)
-                    if (idx in 0 until rCount) {
-                        lines[idx] = row.optString("text")
-                    }
-                }
-            }
-            TerminalSnapshotUi(
-                cols = t.optInt("cols", 80),
-                rows = rCount,
-                cursorRow = t.optInt("cursor_row", 0),
-                cursorCol = t.optInt("cursor_col", 0),
-                lines = lines
-            )
-        }
-        val mObj = root.optJSONObject("metrics")
-        val metrics = NetworkMetricsUi(
-            transport = mObj?.optString("transport", "adk2quic") ?: "adk2quic",
-            bandwidthMode = mObj?.optString("bandwidth_mode", "auto") ?: "auto",
-            rttMs = mObj?.optInt("rtt_ms", 0) ?: 0,
-            bytesRawIn = mObj?.optLong("bytes_raw_in", 0) ?: 0,
-            bytesWireIn = mObj?.optLong("bytes_wire_in", 0) ?: 0
-        )
-
-        return EngineSnapshotUi(
-            revision = root.optLong("revision", 0),
-            theme = root.optString("theme", "dark"),
-            bandwidthMode = root.optString("bandwidth_mode", "auto"),
-            connectionState = root.optString("connection_state", "cached"),
-            activeProfileId = root.optString("active_profile_id").ifEmpty { null },
-            activeSessionId = root.optString("active_session_id").ifEmpty { null },
-            profiles = profiles,
-            sessions = sessions,
-            timelineRows = rows,
-            queuedTurns = queued,
-            pins = pins,
-            jobs = jobs,
-            outboxCount = root.optInt("outbox_count", 0),
-            draft = root.optString("draft"),
-            terminal = terminal,
-            metrics = metrics
-        )
-    }
-
-    fun parseSearchHits(resultJson: String): List<SearchHitUi> {
-        val obj = JSONObject(resultJson)
-        val data = obj.optJSONArray("data") ?: return emptyList()
-        return parseArray(data) { o ->
-            SearchHitUi(
-                sessionId = o.optString("session_id"),
-                sessionTitle = o.optString("session_title"),
-                eventSeq = o.optLong("event_seq", 0),
-                snippet = o.optString("snippet")
-            )
-        }
-    }
-
-    private inline fun <T> parseArray(arr: JSONArray?, mapper: (JSONObject) -> T): List<T> {
-        if (arr == null) return emptyList()
-        val out = ArrayList<T>(arr.length())
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            out.add(mapper(item))
-        }
-        return out
-    }
 }
