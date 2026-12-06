@@ -5,6 +5,8 @@ import SwiftUI
 public struct SidebarView: View {
     @Bindable var vm: AppViewModel
     @State private var collapsedFolders: Set<String> = []
+    @State private var surfacesCollapsed: Bool = false
+    @State private var showArchived: Bool = false
     @State private var hoveredSessionId: String? = nil
 
     public var body: some View {
@@ -195,25 +197,59 @@ public struct SidebarView: View {
                             }
                         }
 
-                        // Surfaces (Terminal / Browser tabs)
+                        // Surfaces (Terminal / Browser tabs — dedicated collapse state, never collides with chat folders)
                         if !vm.snapshot.surfaces.isEmpty {
-                            folderHeader(name: "Surfaces", count: vm.snapshot.surfaces.count)
-                            ForEach(vm.snapshot.surfaces) { surf in
-                                HStack(spacing: 8) {
-                                    Image(systemName: surf.kind == "browser" ? "globe" : "terminal")
-                                        .font(.system(size: 12))
-                                        .foregroundColor(p.accent)
-                                    Text(surf.name ?? (surf.kind == "browser" ? "Browser" : "Terminal"))
-                                        .font(ZedFonts.ui(12.5))
-                                        .foregroundColor(p.text)
-                                        .lineLimit(1)
-                                    Spacer()
+                            sectionHeader(
+                                icon: "rectangle.stack",
+                                name: "Surfaces",
+                                count: vm.snapshot.surfaces.count,
+                                collapsed: surfacesCollapsed
+                            ) {
+                                surfacesCollapsed.toggle()
+                            }
+                            if !surfacesCollapsed {
+                                ForEach(vm.snapshot.surfaces) { surf in
+                                    HStack(spacing: 8) {
+                                        Image(systemName: surf.kind == "browser" ? "globe" : "terminal")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(p.accent)
+                                        Text(surf.name ?? (surf.kind == "browser" ? "Browser" : "Terminal"))
+                                            .font(ZedFonts.ui(12.5))
+                                            .foregroundColor(p.text)
+                                            .lineLimit(1)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 32)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if surf.kind == "browser" {
+                                            vm.selectedCanvasId = nil
+                                            vm.canvasURLString = surf.url ?? ""
+                                            vm.centerTab = .canvas
+                                        } else {
+                                            vm.activeTerminalSurfaceId = surf.id
+                                            vm.centerTab = .terminal
+                                        }
+                                    }
                                 }
-                                .padding(.horizontal, 10)
-                                .frame(height: 32)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    vm.centerTab = surf.kind == "browser" ? .canvas : .terminal
+                            }
+                        }
+
+                        // Archived sessions (reversible toggle + Unarchive)
+                        let archivedSessions = vm.snapshot.sessions.filter(\.archived)
+                        if !archivedSessions.isEmpty {
+                            sectionHeader(
+                                icon: "archivebox",
+                                name: "Archived",
+                                count: archivedSessions.count,
+                                collapsed: !showArchived
+                            ) {
+                                showArchived.toggle()
+                            }
+                            if showArchived {
+                                ForEach(archivedSessions) { sess in
+                                    sessionRow(sess)
                                 }
                             }
                         }
@@ -273,28 +309,32 @@ public struct SidebarView: View {
     private var groupedFolders: [(String, [SessionModel])] {
         let nonPinned = vm.snapshot.sessions.filter { !$0.pinned && !$0.archived }
         var map: [String: [SessionModel]] = [:]
-        var order: [String] = []
+        var discovered: [String] = []
         for s in nonPinned {
             let f = s.folder ?? "General"
             if map[f] == nil {
-                order.append(f)
+                discovered.append(f)
             }
             map[f, default: []].append(s)
         }
-        return order.map { ($0, map[$0] ?? []) }
+        var ordered: [String] = []
+        for f in vm.snapshot.folder_order where map[f] != nil && !ordered.contains(f) {
+            ordered.append(f)
+        }
+        for f in discovered where !ordered.contains(f) {
+            ordered.append(f)
+        }
+        return ordered.map { ($0, map[$0] ?? []) }
     }
 
-    private func folderHeader(name: String, count: Int) -> some View {
+    private func sectionHeader(icon: String, name: String, count: Int, collapsed: Bool, toggle: @escaping () -> Void) -> some View {
         let p = vm.palette
-        let collapsed = collapsedFolders.contains(name)
-        return Button {
-            if collapsed { collapsedFolders.remove(name) } else { collapsedFolders.insert(name) }
-        } label: {
+        return Button(action: toggle) {
             HStack(spacing: 5) {
                 Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundColor(p.faint)
-                Image(systemName: "folder")
+                Image(systemName: icon)
                     .font(.system(size: 11))
                     .foregroundColor(p.faint)
                 Text(name)
@@ -311,6 +351,13 @@ public struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func folderHeader(name: String, count: Int) -> some View {
+        let collapsed = collapsedFolders.contains(name)
+        return sectionHeader(icon: "folder", name: name, count: count, collapsed: collapsed) {
+            if collapsed { collapsedFolders.remove(name) } else { collapsedFolders.insert(name) }
+        }
     }
 
     private func sessionRow(_ sess: SessionModel) -> some View {
@@ -370,8 +417,14 @@ public struct SidebarView: View {
             Button("Fork Chat") {
                 vm.dispatch(["type": "fork_session", "source_session_id": sess.id])
             }
-            Button("Archive") {
-                vm.dispatch(["type": "patch_session", "session_id": sess.id, "archived": true])
+            if sess.archived {
+                Button("Unarchive chat") {
+                    vm.unarchiveSession(sess.id)
+                }
+            } else {
+                Button("Archive") {
+                    vm.archiveSession(sess.id)
+                }
             }
             Divider()
             Button("Delete", role: .destructive) {
@@ -437,7 +490,7 @@ public struct SidebarView: View {
     }
 
     private var shortServerAddress: String {
-        let raw = vm.activeProfile?.server_url ?? "127.0.0.1:7851"
+        let raw = vm.activeProfile?.server_url ?? "127.0.0.1:7850"
         return raw.replacingOccurrences(of: "http://", with: "")
             .replacingOccurrences(of: "https://", with: "")
     }
