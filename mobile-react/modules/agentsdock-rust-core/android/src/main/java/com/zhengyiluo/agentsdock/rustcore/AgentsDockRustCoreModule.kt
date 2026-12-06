@@ -26,6 +26,15 @@ class AgentsDockRustCoreModule : Module() {
       NativeBridge.loaded
     }
 
+    Function("readBundledAsset") { assetPath: String ->
+      if (!assetPath.startsWith("webview/") || assetPath.contains("..") || assetPath.contains('\\')) {
+        return@Function null
+      }
+      runCatching {
+        context.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
+      }.getOrNull()
+    }
+
     AsyncFunction("getStatusAsync") Coroutine { ->
       withContext(Dispatchers.IO) {
         val loaded = NativeBridge.loaded

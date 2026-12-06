@@ -41,6 +41,7 @@ export interface RustFleetStats {
 
 interface AgentsDockRustCoreNativeModule {
   isAvailable(): boolean
+  readBundledAsset?(assetPath: string): string | null
   getStatusAsync(): Promise<RustCoreStatus>
   quicSyncDeltaAsync(profileJson: string, clientLsn: number, cursorsJson: string): Promise<string>
   fleetIngestAsync(serverId: string, sessionsJson: string): Promise<string>
@@ -58,6 +59,17 @@ export function rustCoreAvailable(): boolean {
   } catch {
     return false
   }
+}
+
+export function readBundledWebViewAsset(assetPath: string): string {
+  if (!nativeModule || typeof nativeModule.readBundledAsset !== 'function') {
+    throw new Error(`AgentsDockRustCore.readBundledAsset is unavailable for ${assetPath}`)
+  }
+  const content = nativeModule.readBundledAsset(assetPath)
+  if (typeof content !== 'string' || content.length === 0) {
+    throw new Error(`Bundled Android WebView asset missing: ${assetPath}`)
+  }
+  return content
 }
 
 export async function getRustCoreStatusAsync(): Promise<RustCoreStatus> {

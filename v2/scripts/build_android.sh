@@ -25,10 +25,10 @@ echo "==> [1/4] Cross-compiling Rust JNI libagentsdock_core.so (aarch64-linux-an
   CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
   RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
   export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=${ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${HOME}=/src"
-  cargo build --release --target aarch64-linux-android -p agentsdock-android-jni
+  cargo build --profile release-client --target aarch64-linux-android -p agentsdock-android-jni
 )
 SO_OUT="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
-cp "$ROOT/target/aarch64-linux-android/release/libagentsdock_core.so" "$SO_OUT"
+cp "$ROOT/target/aarch64-linux-android/release-client/libagentsdock_core.so" "$SO_OUT"
 ls -lh "$SO_OUT"
 python3 - "$SO_OUT" <<'PY'
 import struct, sys

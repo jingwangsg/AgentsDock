@@ -36,7 +36,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "1.0"
-tokio = { version = "1.40", features = ["full"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 gix = { version = "0.91", default-features = false, features = ["basic", "status", "dirwalk", "sha1", "parallel"] }
@@ -63,5 +63,14 @@ tempfile = "3.13"
 [profile.release]
 opt-level = 3
 lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Size-optimized profile for embedded desktop (.node) and Android (.so) client libraries.
+# Keeps panic = "unwind" because every FFI/N-API/JNI entrypoint relies on catch_unwind.
+[profile.release-client]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"

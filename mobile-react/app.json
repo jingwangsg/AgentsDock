@@ -55,6 +55,7 @@
       "./plugins/withAndroidSideloadUpdater.cjs",
       "./plugins/withAndroidPreparedTextLayout.cjs",
       "./plugins/withAndroidAsyncStorageSize.cjs",
+      "./plugins/withAndroidSlimRelease.cjs",
       "expo-secure-store",
       "expo-sharing",
       "expo-video",
