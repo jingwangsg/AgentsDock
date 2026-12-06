@@ -92,18 +92,35 @@ impl FleetAggregator {
         let next_lsn = self.lsn.fetch_add(1, Ordering::AcqRel) + 1;
         self.updates_ingested.fetch_add(1, Ordering::Relaxed);
         let key = (server_id.to_string(), sess.id.clone());
+        let is_running = sess.running
+            || sess
+                .extra
+                .get("active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || matches!(
+                sess.codex_thread_status.as_deref(),
+                Some("active") | Some("running")
+            );
+        let needs_user_action = sess.needs_user_action
+            || sess.codex_needs_user_action
+            || sess.claude_needs_user_action
+            || sess.codex_pending_interaction_count > 0
+            || sess.claude_pending_interaction_count > 0;
+        let has_emergency = sess
+            .emergency_alert
+            .as_ref()
+            .map(|e| e.status == "active")
+            .unwrap_or(false)
+            || sess.unacknowledged_emergency_count > 0;
         let delta = FleetSessionDelta {
             server_id: server_id.to_string(),
             session_id: sess.id.clone(),
             title: sess.title.clone(),
             backend: sess.backend,
-            running: sess.running,
-            needs_user_action: sess.needs_user_action,
-            has_emergency: sess
-                .emergency_alert
-                .as_ref()
-                .map(|e| e.status == "active")
-                .unwrap_or(false),
+            running: is_running,
+            needs_user_action,
+            has_emergency,
             latest_event_seq: sess.latest_event_seq,
             latest_agent_event_seq: sess.latest_agent_event_seq,
             unread: !sess.archived
@@ -247,5 +264,68 @@ mod tests {
         assert_eq!(batch.len(), 1000);
         assert!(fleet.is_viewport_subscribed("srv_0", "agent_0_0"));
         assert!(!fleet.is_viewport_subscribed("srv_9", "agent_99"));
+    }
+
+    #[test]
+    fn fleet_projects_provider_needs_user_action_and_active_status() {
+        let fleet = FleetAggregator::new();
+
+        let codex_sess = Session {
+            id: "s_codex".into(),
+            title: "Codex Waiting".into(),
+            backend: Backend::Codex,
+            codex_needs_user_action: true,
+            codex_thread_status: Some("active".into()),
+            ..Default::default()
+        };
+        let claude_sess = Session {
+            id: "s_claude".into(),
+            title: "Claude Waiting".into(),
+            backend: Backend::Claude,
+            claude_needs_user_action: true,
+            ..Default::default()
+        };
+        let mut active_extra_sess = Session {
+            id: "s_active".into(),
+            title: "Active Extra".into(),
+            backend: Backend::Cursor,
+            ..Default::default()
+        };
+        active_extra_sess
+            .extra
+            .insert("active".into(), serde_json::Value::Bool(true));
+
+        let idle_sess = Session {
+            id: "s_idle".into(),
+            title: "Idle".into(),
+            backend: Backend::Gemini,
+            ..Default::default()
+        };
+
+        fleet.ingest_session("srv1", &codex_sess);
+        fleet.ingest_session("srv1", &claude_sess);
+        fleet.ingest_session("srv1", &active_extra_sess);
+        fleet.ingest_session("srv1", &idle_sess);
+
+        let stats = fleet.stats();
+        assert_eq!(stats.total_agents, 4);
+        assert_eq!(stats.running_agents, 2);
+        assert_eq!(stats.needs_action_agents, 2);
+
+        let needs = fleet.query_filtered("needs_action", 10);
+        assert_eq!(needs.len(), 2);
+        assert!(needs.iter().any(|d| d.session_id == "s_codex"));
+        assert!(needs.iter().any(|d| d.session_id == "s_claude"));
+
+        let running = fleet.query_filtered("running", 10);
+        assert_eq!(running.len(), 2);
+        assert!(running.iter().any(|d| d.session_id == "s_codex"));
+        assert!(running.iter().any(|d| d.session_id == "s_active"));
+
+        fleet.remove_session("srv1", "s_codex");
+        let after_rm = fleet.stats();
+        assert_eq!(after_rm.total_agents, 3);
+        assert_eq!(after_rm.running_agents, 1);
+        assert_eq!(after_rm.needs_action_agents, 1);
     }
 }
