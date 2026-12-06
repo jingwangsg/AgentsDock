@@ -55,7 +55,7 @@ pub fn router(store: Arc<ServerStore>) -> Router {
 }
 
 #[derive(Debug)]
-struct GitErr { status: StatusCode, detail: serde_json::Value, headers: Vec<(header::HeaderName, String)> }
+pub(crate) struct GitErr { status: StatusCode, detail: serde_json::Value, headers: Vec<(header::HeaderName, String)> }
 impl GitErr {
     fn fail(status: StatusCode, code: &str, msg: impl Into<String>) -> Self {
         Self { status, detail: serde_json::json!({ "code": code, "message": msg.into() }), headers: Vec::new() }
@@ -1611,20 +1611,166 @@ async fn git_action_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, A
 #[derive(Deserialize)]
 struct CheckpointRestoreBody { run_id: String, expected_revision: String, #[serde(default)] confirmed: bool }
 
-async fn git_checkpoint_restore_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>, Json(req): Json<CheckpointRestoreBody>) -> Result<Json<serde_json::Value>, GitErr> {
-    require_native_admin(&store, &h, q.keys().any(|k| k.eq_ignore_ascii_case("token")))?;
-    if !req.confirmed { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_checkpoint_confirmation_required", "Confirm checkpoint restore.")); }
-    let cp_dir = code_diffs_dir(&store, &id).join("checkpoints");
-    let commit = fs::read_to_string(cp_dir.join(safe_name(&req.run_id))).map_err(|_| GitErr::fail(StatusCode::NOT_FOUND, "git_checkpoint_not_found", "Checkpoint not found."))?.trim().to_string();
-    if !is_hex(&commit, 40, 64) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_checkpoint", "Invalid checkpoint commit.")); }
-    let mut repo = Repo::open(&store, &id, true)?;
+fn prune_empty_parent_dirs(root: &Path, path: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// Incrementally restores the workspace working tree to `run_id`'s checkpoint commit:
+/// - Computes `candidates = dirty/untracked(before) ∪ diff-tree(HEAD, checkpoint)` in O(changed files),
+/// - Deletes only paths in `candidates \ checkpoint`,
+/// - Runs `checkout-index --force --stdin -z` ONLY on `candidates ∩ checkpoint` (leaving all
+///   unchanged tracked files untouched on disk with original mtimes/inodes preserved!).
+/// - Falls back cleanly to full checkout only on unborn repos (no `HEAD` commit yet).
+pub(crate) fn restore_checkpoint_inner(
+    store: &Arc<ServerStore>,
+    session_id: &str,
+    run_id: &str,
+    expected_revision: Option<&str>,
+) -> Result<serde_json::Value, GitErr> {
+    let cp_dir = code_diffs_dir(store, session_id).join("checkpoints");
+    let commit = fs::read_to_string(cp_dir.join(safe_name(run_id)))
+        .map_err(|_| GitErr::fail(StatusCode::NOT_FOUND, "git_checkpoint_not_found", "Checkpoint not found."))?
+        .trim()
+        .to_string();
+    if !is_hex(&commit, 40, 64) {
+        return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_checkpoint", "Invalid checkpoint commit."));
+    }
+    let mut repo = Repo::open(store, session_id, true)?;
     let _lock = repo_lock(&repo.root);
-    let before = repo.checked_status(&req.expected_revision)?;
-    if !before["operation"].is_null() { return Err(GitErr::fail(StatusCode::CONFLICT, "git_operation_in_progress", "Finish current Git operation first.")); }
+    let before = match expected_revision.filter(|s| !s.trim().is_empty()) {
+        Some(rev) => repo.checked_status(rev)?,
+        None => repo.status()?,
+    };
+    if !before["operation"].is_null() {
+        return Err(GitErr::fail(
+            StatusCode::CONFLICT,
+            "git_operation_in_progress",
+            "Finish current Git operation first.",
+        ));
+    }
+
+    let alt = [(
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        cp_dir.join("objects").to_string_lossy().to_string(),
+    )];
+    let head_sha = before["head"].as_str().filter(|s| is_hex(s, 40, 64));
+
+    if let Some(head) = head_sha {
+        // 1. Collect exact candidate set: current dirty/untracked paths ∪ tree diff(HEAD, checkpoint).
+        let mut candidates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(files) = before["files"].as_array() {
+            for f in files {
+                if let Some(p) = f["path"].as_str().filter(|s| !s.is_empty()) {
+                    candidates.insert(p.to_string());
+                }
+                if let Some(op) = f["original_path"].as_str().filter(|s| !s.is_empty()) {
+                    candidates.insert(op.to_string());
+                }
+            }
+        }
+        let (diff_raw, _, _) = repo.git(
+            &["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", head, &commit],
+            true,
+            None,
+            MAX_OUTPUT,
+            false,
+            &alt,
+        )?;
+        for entry in diff_raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+            candidates.insert(String::from_utf8_lossy(entry).to_string());
+        }
+
+        if candidates.is_empty() {
+            return Ok(before);
+        }
+
+        // 2. Partition `candidates` into `to_checkout` (exists in checkpoint) vs `to_delete`.
+        let mut in_commit: HashSet<String> = HashSet::new();
+        let cand_vec: Vec<String> = candidates.iter().cloned().collect();
+        if cand_vec.len() <= 512 {
+            let mut args = vec!["ls-tree", "-r", "--name-only", "-z", &commit, "--"];
+            for p in &cand_vec {
+                args.push(p.as_str());
+            }
+            let (tree_raw, _, _) = repo.git(&args, true, None, MAX_OUTPUT, false, &alt)?;
+            for entry in tree_raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+                in_commit.insert(String::from_utf8_lossy(entry).to_string());
+            }
+        } else {
+            let (tree_raw, _, _) = repo.git(
+                &["ls-tree", "-r", "--name-only", "-z", &commit],
+                true,
+                None,
+                MAX_OUTPUT,
+                false,
+                &alt,
+            )?;
+            for entry in tree_raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+                let s = String::from_utf8_lossy(entry).to_string();
+                if candidates.contains(&s) {
+                    in_commit.insert(s);
+                }
+            }
+        }
+
+        let mut to_checkout: Vec<String> = Vec::new();
+        for p in &cand_vec {
+            if in_commit.contains(p) {
+                to_checkout.push(p.clone());
+            } else if repo.validate_path(p).is_ok() {
+                let target = repo.root.join(p);
+                if fs::symlink_metadata(&target).map(|m| !m.is_dir()).unwrap_or(false) {
+                    let _ = fs::remove_file(&target);
+                    prune_empty_parent_dirs(&repo.root, &target);
+                }
+            }
+        }
+
+        // 3. Checkout ONLY the changed/missing paths via `--stdin -z` (never `--all`).
+        if !to_checkout.is_empty() {
+            let mut stdin_bytes = Vec::new();
+            for p in &to_checkout {
+                stdin_bytes.extend_from_slice(p.as_bytes());
+                stdin_bytes.push(0);
+            }
+            let scratch = repo
+                .index
+                .with_file_name(format!("agentsdock-cp-{}.idx", uuid::Uuid::new_v4().simple()));
+            repo.index_override = Some(scratch.clone());
+            let cp_res = (|| -> Result<(), GitErr> {
+                repo.git(&["read-tree", &commit], true, None, MAX_OUTPUT, false, &alt)?;
+                repo.git(
+                    &["checkout-index", "--force", "--stdin", "-z"],
+                    true,
+                    Some(&stdin_bytes),
+                    MAX_OUTPUT,
+                    false,
+                    &alt,
+                )?;
+                Ok(())
+            })();
+            repo.index_override = None;
+            let _ = fs::remove_file(&scratch);
+            cp_res?;
+        }
+
+        repo.refresh_gix();
+        return repo.status();
+    }
+
+    // Unborn repository fallback (0 commits in HEAD).
     let (tracked, _, _) = repo.git(&["ls-files", "-z"], true, None, MAX_OUTPUT, false, &[])?;
     let (others, _, _) = repo.git(&["ls-files", "--others", "--exclude-standard", "-z"], true, None, MAX_OUTPUT, false, &[])?;
     let scratch = repo.index.with_file_name(format!("agentsdock-cp-{}.idx", uuid::Uuid::new_v4().simple()));
-    let alt = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", cp_dir.join("objects").to_string_lossy().to_string())];
     repo.index_override = Some(scratch.clone());
     let cp_res = (|| -> Result<Vec<u8>, GitErr> {
         repo.git(&["read-tree", &commit], true, None, MAX_OUTPUT, false, &alt)?;
@@ -1643,7 +1789,18 @@ async fn git_checkpoint_restore_route(State(store): State<Arc<ServerStore>>, h: 
         }
     }
     repo.refresh_gix();
-    Ok(Json(repo.status()?))
+    repo.status()
+}
+
+async fn git_checkpoint_restore_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>, Json(req): Json<CheckpointRestoreBody>) -> Result<Json<serde_json::Value>, GitErr> {
+    require_native_admin(&store, &h, q.keys().any(|k| k.eq_ignore_ascii_case("token")))?;
+    if !req.confirmed { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_checkpoint_confirmation_required", "Confirm checkpoint restore.")); }
+    let status = tokio::task::spawn_blocking(move || {
+        restore_checkpoint_inner(&store, &id, &req.run_id, Some(&req.expected_revision))
+    })
+    .await
+    .map_err(|e| GitErr::plain(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(status))
 }
 
 async fn get_turn_diff_route(State(store): State<Arc<ServerStore>>, method: Method, headers: HeaderMap, AxumPath((id, run_id)): AxumPath<(String, String)>) -> Result<Response, GitErr> {
@@ -2015,5 +2172,110 @@ mod tests {
             speedup
         );
         assert!(gix_elapsed < cli_elapsed, "gix ({gix_elapsed:?}) should be faster than git CLI ({cli_elapsed:?})");
+    }
+
+    #[tokio::test]
+    async fn incremental_checkpoint_restore_preserves_unchanged_inodes_and_atomic_rewind_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = Command::new("git").current_dir(&repo_dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git_ok(&["init", "-b", "main"]);
+        git_ok(&["config", "user.name", "Test"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        fs::write(repo_dir.join("untouched.txt"), "keep-me-untouched\n").unwrap();
+        fs::write(repo_dir.join("changed.txt"), "v1\n").unwrap();
+        fs::write(repo_dir.join("deleted_later.txt"), "will-delete\n").unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "base"]);
+
+        let store = Arc::new(
+            ServerStore::open(dir.path().join("db.sqlite3").to_str().unwrap(), "cp".into(), "tok-cp".into()).unwrap(),
+        );
+        let sess = store
+            .create_session(
+                None,
+                "Incremental Restore".into(),
+                agentsdock_proto::Backend::Claude,
+                None,
+                Some(repo_dir.to_string_lossy().to_string()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Record untouched.txt's exact mtime (and inode on unix) before the turn.
+        let meta_before = fs::metadata(repo_dir.join("untouched.txt")).unwrap();
+        let mtime_before = meta_before.modified().unwrap();
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            meta_before.ino()
+        };
+
+        // Capture turn baseline before edits, then mutate files during the turn.
+        let snap = capture_turn_git_baseline(&store, &sess.id, "run_inc_1", &repo_dir).unwrap();
+        let _ = store.append_event(&sess.id, agentsdock_proto::Event {
+            event_type: "turn_started".into(),
+            run_id: Some("run_inc_1".into()),
+            prompt: Some("edit files".into()),
+            ..Default::default()
+        }, 4096).unwrap();
+
+        // Mutate changed.txt, delete deleted_later.txt, add nested untracked file!
+        fs::write(repo_dir.join("changed.txt"), "v2-dirty\n").unwrap();
+        fs::remove_file(repo_dir.join("deleted_later.txt")).unwrap();
+        fs::create_dir_all(repo_dir.join("tmp_dir")).unwrap();
+        fs::write(repo_dir.join("tmp_dir/extra.txt"), "untracked\n").unwrap();
+
+        let cp = record_turn_code_diff(&store, &sess.id, "run_inc_1", Backend::Claude, &repo_dir, &snap, &[]).unwrap();
+        assert!(cp.0["checkpoint_commit"].is_string());
+        let _ = store.append_event(&sess.id, agentsdock_proto::Event {
+            event_type: "turn_finished".into(),
+            run_id: Some("run_inc_1".into()),
+            ..Default::default()
+        }, 4096).unwrap();
+
+        // Execute atomic rewind + incremental checkpoint restore in 1 HTTP call!
+        let app = crate::http_compat::build_router(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let latest = store.get_session(&sess.id).unwrap().unwrap().latest_event_seq;
+        let resp: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://{addr}/api/sessions/{}/rewind", sess.id))
+            .header("X-AgentsDock-Token", "tok-cp")
+            .json(&serde_json::json!({
+                "to_run_id": "run_inc_1",
+                "expected_latest_seq": latest,
+                "confirmed": true,
+                "restore_checkpoint": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true, "atomic rewind failed: {resp}");
+        assert!(resp["git_status"].is_object(), "expected git_status in atomic rewind response");
+
+        // Verify working tree restored accurately AND untouched.txt was NEVER rewritten on disk!
+        assert_eq!(fs::read_to_string(repo_dir.join("changed.txt")).unwrap(), "v1\n");
+        assert_eq!(fs::read_to_string(repo_dir.join("deleted_later.txt")).unwrap(), "will-delete\n");
+        assert!(!repo_dir.join("tmp_dir/extra.txt").exists());
+        assert!(!repo_dir.join("tmp_dir").exists(), "empty parent dir should be pruned");
+
+        let meta_after = fs::metadata(repo_dir.join("untouched.txt")).unwrap();
+        assert_eq!(meta_after.modified().unwrap(), mtime_before, "untouched file mtime must not change");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta_after.ino(), ino_before, "untouched file inode must not change");
+        }
+        srv.abort();
     }
 }

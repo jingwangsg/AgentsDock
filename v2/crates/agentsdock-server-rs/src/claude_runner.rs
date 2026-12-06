@@ -119,6 +119,7 @@ pub struct ClaudeStreamNormalizer {
     pub provider_session_id: Option<String>, pub current_tools: HashMap<String, Value>,
     pub had_tool_activity: bool, pub terminal_result_received: bool, pub emitted_assistant_text: bool,
     pub final_text: String, pub result_error: Option<String>,
+    pub last_uuid: Option<String>,
 }
 
 impl ClaudeStreamNormalizer {
@@ -137,6 +138,9 @@ impl ClaudeStreamNormalizer {
         raw_ev.extra.insert("raw".into(), json!(trimmed));
         let mut out = vec![raw_ev];
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else { return out; };
+        if let Some(u) = v.get("uuid").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+            self.last_uuid = Some(u.to_string());
+        }
         if let Some(psid) = v.get("session_id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
             if self.provider_session_id.as_deref() != Some(psid) {
                 self.provider_session_id = Some(psid.into());
@@ -225,6 +229,9 @@ impl ClaudeStreamNormalizer {
                 (tf.result_text, tf.exit_code, tf.is_error) = ((!text.is_empty()).then_some(text), Some(if is_err { 1 } else { 0 }), Some(is_err));
                 for k in ["duration_ms", "total_cost_usd", "num_turns", "usage", "subtype"] {
                     if let Some(val) = v.get(k) { tf.extra.insert(k.into(), val.clone()); }
+                }
+                if let Some(ref u) = self.last_uuid {
+                    tf.extra.insert("claude_last_uuid".into(), json!(u));
                 }
                 out.push(tf);
             }

@@ -301,6 +301,7 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             let to_run_id = arg_val(args, 1);
             let expected_latest_seq = arg_val(args, 2);
             let to_seq = arg_val(args, 3);
+            let opts = arg_val(args, 4);
             let path = format!("/api/sessions/{}/rewind", pct_encode(sid));
             let build_body = |latest_seq: Value| {
                 let mut map = serde_json::Map::new();
@@ -308,6 +309,12 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
                 map.insert("expected_latest_seq".into(), latest_seq);
                 if !to_seq.is_null() {
                     map.insert("to_seq".into(), to_seq.clone());
+                }
+                if opts.get("restoreCheckpoint").and_then(|v| v.as_bool()) == Some(true) {
+                    map.insert("restore_checkpoint".into(), json!(true));
+                }
+                if let Some(rev) = opts.get("expectedGitRevision").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    map.insert("expected_git_revision".into(), json!(rev));
                 }
                 map.insert("confirmed".into(), json!(true));
                 Value::Object(map)

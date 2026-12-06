@@ -843,6 +843,10 @@ struct RewindBody {
     expected_latest_seq: Option<i64>,
     #[serde(default)]
     confirmed: Option<bool>,
+    #[serde(default)]
+    restore_checkpoint: Option<bool>,
+    #[serde(default)]
+    expected_git_revision: Option<String>,
 }
 
 fn rewind_is_internal_purpose(ev: &agentsdock_proto::Event) -> bool {
@@ -872,6 +876,35 @@ fn find_claude_transcript_path(claude_session_id: &str) -> Option<std::path::Pat
     None
 }
 
+fn extract_claude_user_text(row: &serde_json::Value) -> String {
+    match row.pointer("/message/content") {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+fn find_prior_claude_uuid(lines: &[&str], before_idx: usize) -> Option<String> {
+    for prior in lines[..before_idx].iter().rev() {
+        if !prior.contains("\"uuid\"") {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(prior) {
+            if let Some(u) = v.get("uuid").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                return Some(u.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn claude_rewind_cutoff_uuid(
     claude_session_id: &str,
     target_prompt: Option<&str>,
@@ -879,62 +912,52 @@ fn claude_rewind_cutoff_uuid(
 ) -> Option<String> {
     let path = find_claude_transcript_path(claude_session_id)?;
     let raw = std::fs::read_to_string(&path).ok()?;
-    let rows: Vec<serde_json::Value> = raw
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .collect();
+    let lines: Vec<&str> = raw.lines().collect();
     let trimmed_target = target_prompt.map(str::trim).filter(|s| !s.is_empty());
 
-    // First try exact user-prompt match from the end (most accurate when prompts repeat).
+    // Fast path: reverse-scan from tail with byte pre-filtering so multi-MB assistant/tool lines
+    // are skipped without JSON deserialization!
     if let Some(needle) = trimmed_target {
-        let mut user_matches: Vec<(usize, Option<String>)> = Vec::new();
-        for (idx, row) in rows.iter().enumerate() {
-            if row.get("type").and_then(|v| v.as_str()) != Some("user") {
+        for (idx, line) in lines.iter().enumerate().rev() {
+            if !line.contains("\"user\"") || line.contains("\"isMeta\":true") || line.contains("\"isMeta\": true") {
                 continue;
             }
-            if row.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
-            }
-            let content = row.pointer("/message/content");
-            let text = match content {
-                Some(serde_json::Value::String(s)) => s.trim().to_string(),
-                Some(serde_json::Value::Array(arr)) => arr
-                    .iter()
-                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_string(),
-                _ => String::new(),
             };
-            if text == needle {
-                let parent = row
+            if row.get("type").and_then(|v| v.as_str()) != Some("user")
+                || row.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
+            {
+                continue;
+            }
+            if extract_claude_user_text(&row) == needle {
+                if let Some(p) = row
                     .get("parentUuid")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                user_matches.push((idx, parent));
-            }
-        }
-        if let Some((idx, parent)) = user_matches.last() {
-            if let Some(p) = parent {
-                return Some(p.clone());
-            }
-            // Fall back to the last row with a uuid before this matched user row.
-            for prior in rows[..*idx].iter().rev() {
-                if let Some(u) = prior.get("uuid").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    return Some(u.to_string());
+                {
+                    return Some(p.to_string());
                 }
+                return find_prior_claude_uuid(&lines, idx);
             }
         }
     }
 
-    // Fallback: locate the `prefix_completed_turns`-th real user prompt boundary and return the
-    // last uuid before the `(prefix_completed_turns + 1)`-th user prompt.
+    // Fallback: locate the `(prefix_completed_turns + 1)`-th real user prompt boundary using
+    // the same byte pre-filter so tool_result and assistant output lines are never parsed.
     if prefix_completed_turns > 0 {
         let mut seen_users = 0usize;
-        for (idx, row) in rows.iter().enumerate() {
+        for (idx, line) in lines.iter().enumerate() {
+            if !line.contains("\"user\"")
+                || line.contains("\"isMeta\":true")
+                || line.contains("\"isMeta\": true")
+                || line.contains("\"tool_result\"")
+            {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
             if row.get("type").and_then(|v| v.as_str()) != Some("user")
                 || row.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
             {
@@ -959,12 +982,7 @@ fn claude_rewind_cutoff_uuid(
                 {
                     return Some(p.to_string());
                 }
-                for prior in rows[..idx].iter().rev() {
-                    if let Some(u) = prior.get("uuid").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        return Some(u.to_string());
-                    }
-                }
-                break;
+                return find_prior_claude_uuid(&lines, idx);
             }
         }
     }
@@ -1245,20 +1263,32 @@ async fn rewind_session(
                 )
             } else {
                 let csid = claude_sid.unwrap();
-                let target_prompt = events
-                    .get(target_index)
-                    .and_then(|ev| ev.prompt.clone());
-                let csid_clone = csid.clone();
-                let cutoff = tokio::task::spawn_blocking(move || {
-                    claude_rewind_cutoff_uuid(
-                        &csid_clone,
-                        target_prompt.as_deref(),
-                        prefix_completed_turns,
-                    )
-                })
-                .await
-                .ok()
-                .flatten();
+                // O(1) fast path: check cached `claude_last_uuid` persisted on the last kept turn.
+                let cached_uuid = events[..target_index].iter().rev().find_map(|ev| {
+                    ev.extra
+                        .get("claude_last_uuid")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+                let cutoff = if cached_uuid.is_some() {
+                    cached_uuid
+                } else {
+                    let target_prompt = events
+                        .get(target_index)
+                        .and_then(|ev| ev.prompt.clone());
+                    let csid_clone = csid.clone();
+                    tokio::task::spawn_blocking(move || {
+                        claude_rewind_cutoff_uuid(
+                            &csid_clone,
+                            target_prompt.as_deref(),
+                            prefix_completed_turns,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                };
                 match cutoff {
                     Some(uuid) => (
                         Some("claude_fork".to_string()),
@@ -1321,8 +1351,18 @@ async fn rewind_session(
                 if let Some(mgr) = mgr_opt {
                     let rb_res = async {
                         mgr.start().await?;
-                        let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
-                        mgr.rollback_thread(&tid, removed_reached as u32).await
+                        let already_loaded = mgr.is_thread_loaded(&tid);
+                        if !already_loaded {
+                            let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
+                        }
+                        match mgr.rollback_thread(&tid, removed_reached as u32).await {
+                            Ok(v) => Ok(v),
+                            Err(_) if already_loaded => {
+                                let _ = mgr.resume_thread(&tid, serde_json::json!({})).await;
+                                mgr.rollback_thread(&tid, removed_reached as u32).await
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                     .await;
                     if let Err(err) = rb_res {
@@ -1454,6 +1494,40 @@ async fn rewind_session(
         }
     };
 
+    // Optional combined atomic workspace checkpoint restore (1 RTT instead of 3 serial RTTs).
+    let restored_git_status = if body.restore_checkpoint == Some(true) {
+        let Some(ref cp_run_id) = resolved_run_id else {
+            return ApiError::detail_value(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "code": "git_checkpoint_not_found",
+                    "message": "to_run_id is required when restore_checkpoint=true.",
+                }),
+            )
+            .into_response();
+        };
+        let st_clone = store.clone();
+        let sid_clone = session_id.clone();
+        let rid_clone = cp_run_id.clone();
+        let exp_rev = body.expected_git_revision.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::workspace_git_api::restore_checkpoint_inner(
+                &st_clone,
+                &sid_clone,
+                &rid_clone,
+                exp_rev.as_deref(),
+            )
+        })
+        .await
+        {
+            Ok(Ok(git_status)) => Some(git_status),
+            Ok(Err(git_err)) => return git_err.into_response(),
+            Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    } else {
+        None
+    };
+
     match store.rewind_session_detailed(
         &session_id,
         from_seq,
@@ -1462,9 +1536,8 @@ async fn rewind_session(
         provider_update,
         true,
     ) {
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
+        Ok(outcome) => {
+            let mut resp_json = serde_json::json!({
                 "ok": true,
                 "from_seq": outcome.from_seq,
                 "through_seq": outcome.through_seq,
@@ -1473,9 +1546,12 @@ async fn rewind_session(
                 "provider_rewind": outcome.provider_rewind,
                 "history_revision": outcome.history_revision,
                 "session": outcome.session,
-            })),
-        )
-            .into_response(),
+            });
+            if let Some(git_st) = restored_git_status {
+                resp_json["git_status"] = git_st;
+            }
+            (StatusCode::OK, Json(resp_json)).into_response()
+        }
         Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

@@ -7,6 +7,7 @@ pub mod claude_runner;
 pub mod codex_app_server;
 pub mod codex_routes;
 pub mod config;
+pub mod cow_clone;
 pub mod cross_server_mail;
 pub mod cursor_runner;
 pub mod emergency_api;

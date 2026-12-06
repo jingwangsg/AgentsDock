@@ -82,7 +82,7 @@ pub struct LocalStore {
 
 impl LocalStore {
     pub fn open(path: &str) -> Result<Self> {
-        let conn = if path == ":memory:" {
+        let mut conn = if path == ":memory:" {
             Connection::open_in_memory()?
         } else {
             let db_path = Path::new(path);
@@ -309,6 +309,32 @@ impl LocalStore {
             "#,
         )?;
 
+        // One-time alignment: bind `events_fts.rowid = events.rowid` so every rewind, upsert, and
+        // session/profile delete uses O(log N) rowid deletes instead of scanning all UNINDEXED FTS rows.
+        let aligned: Option<String> = conn
+            .query_row(
+                "SELECT value FROM preferences WHERE scope = '__internal__' AND key = 'fts_rowid_aligned_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if aligned.as_deref() != Some("1") {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM events_fts", [])?;
+            tx.execute(
+                "INSERT INTO events_fts (rowid, profile_id, session_id, seq, event_type, content)
+                 SELECT rowid, profile_id, session_id, seq, event_type, searchable_text
+                 FROM events WHERE searchable_text != ''",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO preferences (scope, key, value)
+                 VALUES ('__internal__', 'fts_rowid_aligned_v1', '1')",
+                [],
+            )?;
+            tx.commit()?;
+        }
+
         #[cfg(unix)]
         if path != ":memory:" {
             use std::os::unix::fs::PermissionsExt;
@@ -381,6 +407,11 @@ impl LocalStore {
     pub fn delete_profile(&self, profile_id: &str) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        // Delete FTS5 rows via indexed `events.rowid` BEFORE removing `events` (O(K log N), no full scan).
+        tx.execute(
+            "DELETE FROM events_fts WHERE rowid IN (SELECT rowid FROM events WHERE profile_id = ?1)",
+            params![profile_id],
+        )?;
         for table in [
             "sessions",
             "events",
@@ -402,7 +433,6 @@ impl LocalStore {
                 params![profile_id],
             )?;
         }
-        tx.execute("DELETE FROM events_fts WHERE profile_id = ?1", params![profile_id])?;
         tx.execute("DELETE FROM preferences WHERE scope = ?1", params![profile_id])?;
         tx.execute("DELETE FROM profiles WHERE id = ?1", params![profile_id])?;
         tx.commit()?;
@@ -515,9 +545,14 @@ impl LocalStore {
             "DELETE FROM sessions WHERE profile_id = ?1 AND id = ?2",
             params![profile_id, session_id],
         )?;
+        // Delete FTS5 entries by indexed `events.rowid` BEFORE deleting `events` rows.
+        tx.execute(
+            "DELETE FROM events_fts
+             WHERE rowid IN (SELECT rowid FROM events WHERE profile_id = ?1 AND session_id = ?2)",
+            params![profile_id, session_id],
+        )?;
         for table in [
             "events",
-            "events_fts",
             "queued_turns",
             "pins",
             "files",
@@ -593,7 +628,7 @@ impl LocalStore {
         let mut written = 0usize;
         {
             let mut exists_evt = tx.prepare_cached(
-                "SELECT 1 FROM events WHERE profile_id = ?1 AND session_id = ?2 AND seq = ?3",
+                "SELECT rowid FROM events WHERE profile_id = ?1 AND session_id = ?2 AND seq = ?3",
             )?;
             let mut insert_evt = tx.prepare_cached(
                 "INSERT INTO events (profile_id, session_id, seq, id, event_type, ts, searchable_text, json)
@@ -603,22 +638,20 @@ impl LocalStore {
                     searchable_text=excluded.searchable_text, json=excluded.json",
             )?;
             let mut del_fts = tx.prepare_cached(
-                "DELETE FROM events_fts WHERE profile_id = ?1 AND session_id = ?2 AND seq = ?3",
+                "DELETE FROM events_fts WHERE rowid = ?1",
             )?;
             let mut ins_fts = tx.prepare_cached(
-                "INSERT INTO events_fts (profile_id, session_id, seq, event_type, content)
-                 VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO events_fts (rowid, profile_id, session_id, seq, event_type, content)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
             )?;
 
             for ev in events {
                 let searchable = extract_searchable_text(ev);
                 let json = serde_json::to_string(ev)?;
-                // FTS5 UNINDEXED columns have no B-tree index; check O(log N) PK existence first
-                // so brand-new appends & imports skip O(N) full-table FTS5 DELETE scans.
-                let already_exists = exists_evt
-                    .query_row(params![profile_id, ev.session_id, ev.seq], |_| Ok(true))
-                    .optional()?
-                    .unwrap_or(false);
+                // Lookup existing rowid in O(log N) via PK so updates delete by exact FTS5 rowid.
+                let existing_rowid: Option<i64> = exists_evt
+                    .query_row(params![profile_id, ev.session_id, ev.seq], |r| r.get(0))
+                    .optional()?;
                 insert_evt.execute(params![
                     profile_id,
                     ev.session_id,
@@ -629,11 +662,16 @@ impl LocalStore {
                     searchable,
                     json
                 ])?;
-                if already_exists {
-                    del_fts.execute(params![profile_id, ev.session_id, ev.seq])?;
-                }
+                let ev_rowid = match existing_rowid {
+                    Some(rid) => {
+                        del_fts.execute(params![rid])?;
+                        rid
+                    }
+                    None => tx.last_insert_rowid(),
+                };
                 if !searchable.is_empty() {
                     ins_fts.execute(params![
+                        ev_rowid,
                         profile_id,
                         ev.session_id,
                         ev.seq,
@@ -708,11 +746,13 @@ impl LocalStore {
                 ev_json
             ],
         )?;
+        let ev_rowid = tx.last_insert_rowid();
         if !searchable.is_empty() {
             tx.execute(
-                "INSERT INTO events_fts (profile_id, session_id, seq, event_type, content)
-                 VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO events_fts (rowid, profile_id, session_id, seq, event_type, content)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
                 params![
+                    ev_rowid,
                     profile_id,
                     ev.session_id,
                     ev.seq,
@@ -1126,6 +1166,16 @@ impl LocalStore {
         let sess_latest_seq = parsed_sess.as_ref().map(|s| s.latest_event_seq).unwrap_or(0);
         let old_max_seq = sess_latest_seq.max(max_db_seq);
 
+        // Delete FTS5 rows via indexed `events.rowid` BEFORE deleting from `events` — O(K log N)
+        // instead of scanning every UNINDEXED row across all sessions under the write lock.
+        tx.execute(
+            "DELETE FROM events_fts
+             WHERE rowid IN (
+                 SELECT rowid FROM events
+                 WHERE profile_id = ?1 AND session_id = ?2 AND seq > ?3
+             )",
+            params![profile_id, session_id, through_seq],
+        )?;
         let deleted = tx.execute(
             "DELETE FROM events
              WHERE profile_id = ?1 AND session_id = ?2
@@ -1134,10 +1184,6 @@ impl LocalStore {
         )?;
         tx.execute(
             "DELETE FROM events WHERE profile_id = ?1 AND session_id = ?2 AND seq > ?3",
-            params![profile_id, session_id, through_seq],
-        )?;
-        tx.execute(
-            "DELETE FROM events_fts WHERE profile_id = ?1 AND session_id = ?2 AND CAST(seq AS INTEGER) > ?3",
             params![profile_id, session_id, through_seq],
         )?;
 
@@ -1188,6 +1234,42 @@ impl LocalStore {
         }
         tx.commit()?;
         Ok(deleted)
+    }
+
+    /// Lightweight SQL projection returning distinct `(kept_run_ids, removed_run_ids)` around
+    /// `keep_through_seq` without deserializing full event JSON payloads.
+    pub fn load_event_run_ids_split(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        keep_through_seq: i64,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT json_extract(json, '$.run_id'), CASE WHEN seq <= ?3 THEN 1 ELSE 0 END
+             FROM events
+             WHERE profile_id = ?1 AND session_id = ?2
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![profile_id, session_id, keep_through_seq], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut kept = Vec::new();
+        let mut removed = Vec::new();
+        for row in rows {
+            let (rid_opt, is_kept) = row?;
+            let Some(rid) = rid_opt.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if is_kept != 0 {
+                if !kept.contains(&rid) {
+                    kept.push(rid);
+                }
+            } else if !removed.contains(&rid) {
+                removed.push(rid);
+            }
+        }
+        Ok((kept, removed))
     }
 
     pub fn search_fts(
@@ -1769,16 +1851,16 @@ impl LocalStore {
             return Err(CacheMergeError::SessionCollision(collisions));
         }
 
-        // Remove source FTS5 entries and re-insert only deduplicated migrated events (those not
-        // already present in target_profile_id) before moving rows in `events`.
+        // Remove source FTS5 entries by indexed `events.rowid` and re-insert deduplicated rows
+        // preserving `src.rowid` (which `UPDATE OR IGNORE events SET profile_id = ?2` keeps intact).
         tx.execute(
-            "DELETE FROM events_fts WHERE profile_id = ?1",
+            "DELETE FROM events_fts WHERE rowid IN (SELECT rowid FROM events WHERE profile_id = ?1)",
             params![source_profile_id],
         )
         .map_err(|e| CacheMergeError::Storage(anyhow!(e)))?;
         tx.execute(
-            "INSERT INTO events_fts (profile_id, session_id, seq, event_type, content)
-             SELECT ?2, src.session_id, src.seq, src.event_type, src.searchable_text
+            "INSERT INTO events_fts (rowid, profile_id, session_id, seq, event_type, content)
+             SELECT src.rowid, ?2, src.session_id, src.seq, src.event_type, src.searchable_text
              FROM events src
              WHERE src.profile_id = ?1
                AND src.searchable_text != ''

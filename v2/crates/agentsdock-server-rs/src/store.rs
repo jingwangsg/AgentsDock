@@ -847,6 +847,7 @@ impl ServerStore {
             }),
         );
         caps.insert("browser_tunnel_hosts_v1".into(), serde_json::json!({ "available": true }));
+        caps.insert("atomic_checkpoint_rewind_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
         caps.insert(
             "local_interrupted_turn_resume_v1".into(),
             serde_json::Value::Bool(self.resume_interrupted_turns),
@@ -2128,25 +2129,8 @@ impl ServerStore {
             .join("code_diffs/canvases");
         let canvas_run_split = if canvas_snap_dir.is_dir() {
             self.local
-                .load_events_range_asc(PROFILE_LOCAL, session_id, None)
+                .load_event_run_ids_split(PROFILE_LOCAL, session_id, keep_through_seq)
                 .ok()
-                .map(|events| {
-                    let mut kept: Vec<String> = Vec::new();
-                    let mut removed: Vec<String> = Vec::new();
-                    for ev in events {
-                        let Some(rid) = ev.run_id.filter(|r| !r.is_empty()) else {
-                            continue;
-                        };
-                        if ev.seq <= keep_through_seq {
-                            if !kept.contains(&rid) {
-                                kept.push(rid);
-                            }
-                        } else if !removed.contains(&rid) {
-                            removed.push(rid);
-                        }
-                    }
-                    (kept, removed)
-                })
         } else {
             None
         };

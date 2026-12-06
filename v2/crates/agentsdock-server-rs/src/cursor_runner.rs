@@ -525,12 +525,19 @@ pub fn copy_cursor_session(
     if let Some(parent) = dst_dir.parent() { std::fs::create_dir_all(parent)?; }
     std::fs::create_dir(&dst_dir)?;
     let res: Result<()> = (|| {
-        let src_conn = Connection::open_with_flags(&src_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        src_conn.busy_timeout(Duration::from_secs(5))?;
         let dst_db = dst_dir.join("store.db");
-        let dst_db_str = dst_db.to_str().ok_or_else(|| anyhow!("non-UTF8 target store.db path"))?;
-        src_conn.execute("VACUUM INTO ?1", [dst_db_str])?;
-        let dst_conn = Connection::open(&dst_db)?;
+        // Fast path: flush WAL + CoW clone (`clonefile` / `FICLONE`) instead of rebuilding the entire
+        // DB via `VACUUM INTO`. Falls back to SQLite online backup when an external writer holds WAL.
+        let cloned = crate::cow_clone::clone_sqlite_db_or_defer(&src_db, &dst_db).unwrap_or(false);
+        let dst_conn = if cloned {
+            Connection::open(&dst_db)?
+        } else {
+            let src_conn = Connection::open_with_flags(&src_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            src_conn.busy_timeout(Duration::from_secs(5))?;
+            let dst_db_str = dst_db.to_str().ok_or_else(|| anyhow!("non-UTF8 target store.db path"))?;
+            src_conn.execute("VACUUM INTO ?1", [dst_db_str])?;
+            Connection::open(&dst_db)?
+        };
         let hex_meta: String = dst_conn.query_row("SELECT value FROM meta WHERE key = '0'", [], |r| r.get(0))?;
         let mut metadata: Value = serde_json::from_slice(&hex::decode(hex_meta.trim())?)?;
         metadata["agentId"] = json!(copy_id);

@@ -384,7 +384,7 @@ enum PreloadBridgeScript {
               reloadProvider: sessionId => invoke('sessions:provider:reload', sessionId),
               remove: sessionId => invoke('sessions:remove', sessionId),
               fork: sessionId => invoke('sessions:fork', sessionId),
-              rewind: (sessionId, toRunId, expectedLatestSeq, toSeq) => invoke('sessions:rewind', sessionId, toRunId, expectedLatestSeq, toSeq),
+              rewind: (sessionId, toRunId, expectedLatestSeq, toSeq, options) => options !== undefined ? invoke('sessions:rewind', sessionId, toRunId, expectedLatestSeq, toSeq, options) : invoke('sessions:rewind', sessionId, toRunId, expectedLatestSeq, toSeq),
               restoreCheckpoint: (sessionId, runId, expectedRevision) => invoke('sessions:restore-checkpoint', sessionId, runId, expectedRevision),
               reorder: (sessionId, relativeTo, placement, targetFolder) => invoke('sessions:reorder', sessionId, relativeTo, placement, targetFolder),
               searchHistory: (query, limit) => invoke('sessions:search-history', query, limit),

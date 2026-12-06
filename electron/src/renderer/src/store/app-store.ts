@@ -2722,6 +2722,49 @@ export const useAppStore = create<AppState>((set, get) => ({
       return false
     }
     const scope = captureProfileScope(current)
+
+    // Fast path: 1 atomic HTTP RTT combining incremental checkpoint restore + session rewind
+    // when the server advertises `atomic_checkpoint_rewind_v1`.
+    if (current.health?.capabilities?.atomic_checkpoint_rewind_v1?.available) {
+      const session = current.sessions.find(candidate => candidate.id === sessionId)
+      const snapshot = current.snapshots[sessionId]
+      if (!sessionRewindAvailable(current.health, session?.backend ?? snapshot?.session.backend)) {
+        set({ error: t('sessionRewind.unavailable') })
+        return false
+      }
+      const expectedLatestSeq = Math.max(
+        session?.latest_event_seq ?? 0,
+        snapshot?.session.latest_event_seq ?? 0,
+        snapshot?.events.at(-1)?.seq ?? 0
+      )
+      try {
+        const result = await window.agentsDock.sessions.rewind(sessionId, runId, expectedLatestSeq, undefined, { restoreCheckpoint: true })
+        if (!profileScopeMatches(scope, get())) return false
+        if (!Number.isSafeInteger(result?.from_seq) || !Number.isSafeInteger(result?.through_seq)) {
+          set({ error: 'This server returned an incomplete rewind response. Update or restart AgentsServer, then retry.' })
+          return false
+        }
+        set(state => {
+          const previous = state.snapshots[sessionId]
+          const rewound = previous ? ingestTimeline(previous, { rewound: [[result.from_seq, result.through_seq]] }) : undefined
+          const nextSessions = result.session
+            ? state.sessions.map(item => (item.id === sessionId ? { ...item, ...result.session } : item))
+            : state.sessions
+          return {
+            ...(result.session ? { sessions: nextSessions } : {}),
+            ...(rewound && rewound !== previous ? { snapshots: { ...state.snapshots, [sessionId]: rewound } } : {}),
+            ...(state.editingTurn[sessionId] ? { editingTurn: { ...state.editingTurn, [sessionId]: null } } : {}),
+            ...(files?.length ? { uploadsBySession: { ...state.uploadsBySession, [sessionId]: mergeFiles(state.uploadsBySession[sessionId] ?? [], files) } } : {})
+          }
+        })
+        window.dispatchEvent(new CustomEvent('agentsdock:workspace-git-changed', { detail: sessionId }))
+        return true
+      } catch (error) {
+        if (profileScopeMatches(scope, get())) set({ error: rewindErrorMessage(error) })
+        return false
+      }
+    }
+
     try {
       const status = await git.status({
         profileId: current.activeProfileId,

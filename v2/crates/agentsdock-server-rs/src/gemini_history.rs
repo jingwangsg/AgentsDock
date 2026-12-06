@@ -247,26 +247,6 @@ pub fn prompt_count(home: &Path, native_id: &str) -> Result<usize> {
     Ok(count.max(0) as usize)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let (sp, dp) = (entry.path(), dst.join(entry.file_name()));
-        if ty.is_symlink() {
-            #[cfg(unix)]
-            if let Ok(target) = std::fs::read_link(&sp) {
-                let _ = std::os::unix::fs::symlink(target, &dp);
-            }
-        } else if ty.is_dir() {
-            copy_dir_recursive(&sp, &dp)?;
-        } else if ty.is_file() {
-            std::fs::copy(&sp, &dp)?;
-        }
-    }
-    Ok(())
-}
-
 /// Remove a conversation DB, SQLite sidecars, and its `brain/<id>` directory.
 pub fn remove_copy_files(home: &Path, copy_id: &str) -> Result<()> {
     let path = conversation_path(home, copy_id)?;
@@ -301,14 +281,28 @@ pub fn copy_conversation(
     }
 
     let op = (|| -> Result<()> {
-        create_private_file(&target)?;
-        let src = Connection::open_with_flags(
+        let src_check = Connection::open_with_flags(
             &source,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        check_schema(&src)?;
-        let mut dst = Connection::open(&target)?;
-        sqlite_online_backup(&src, &mut dst)?;
+        check_schema(&src_check)?;
+        drop(src_check);
+
+        // Fast path: APFS `clonefile` / Linux `FICLONE` zero-copy CoW clone of the DB file (<1ms);
+        // falls back transparently to SQLite online backup when an active writer holds a WAL.
+        let cloned = crate::cow_clone::clone_sqlite_db_or_defer(&source, &target).unwrap_or(false);
+        let dst = if cloned {
+            Connection::open(&target)?
+        } else {
+            create_private_file(&target)?;
+            let src = Connection::open_with_flags(
+                &source,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let mut d = Connection::open(&target)?;
+            sqlite_online_backup(&src, &mut d)?;
+            d
+        };
         if let Some(keep_prompts) = prompts {
             let starts: Vec<i64> = {
                 let mut stmt = dst.prepare("SELECT idx FROM steps WHERE step_type = ?1 ORDER BY idx")?;
@@ -328,7 +322,11 @@ pub fn copy_conversation(
         )?;
         let brain_src = store_dir(home).join("brain").join(source_id);
         if brain_src.is_dir() {
-            copy_dir_recursive(&brain_src, &store_dir(home).join("brain").join(&target_id))?;
+            let brain_dst = store_dir(home).join("brain").join(&target_id);
+            if let Some(parent) = brain_dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let _ = crate::cow_clone::clone_dir_or_copy(&brain_src, &brain_dst)?;
         }
         Ok(())
     })();

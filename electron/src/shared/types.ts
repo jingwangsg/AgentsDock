@@ -2133,6 +2133,12 @@ export interface SessionRewindResult {
   /** Opaque server label (e.g. claude_fork, codex_rollback); displayed, never branched on. */
   provider_rewind: string | null
   session: Session
+  git_status?: import('./workspace-git').WorkspaceGitStatus
+}
+
+export interface SessionRewindOptions {
+  restoreCheckpoint?: boolean
+  expectedGitRevision?: string
 }
 
 export interface SessionHistoryReloadResult {
@@ -2266,6 +2272,8 @@ export interface HealthCapabilities {
   session_prefetch_v1?: { available: boolean; version: number }
   /** A browser tab's port tunnel takes a host (`?host=`): the server resolves and dials it instead of its loopback. */
   browser_tunnel_hosts_v1?: { available: boolean }
+  /** Combined atomic workspace checkpoint restore + session rewind in one POST /api/sessions/:id/rewind call. */
+  atomic_checkpoint_rewind_v1?: { available: boolean; version: number }
   /** The shared folder order (GET/PUT `path`), pushed on the summary stream's `stream_protocol`. */
   folder_order_v1?: { available: boolean; version: number; path: string; stream_protocol: string }
   /** Cross-server multi-agent group chats (group_chats_v1). */
