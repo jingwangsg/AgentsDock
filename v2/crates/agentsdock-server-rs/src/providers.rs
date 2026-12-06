@@ -2704,4 +2704,88 @@ mod tests {
         .unwrap();
         assert_eq!(oc_text.events[0].event_type, "assistant_text");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_subprocess_receives_canvas_dir_and_leased_authority_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("prov_env.sqlite3");
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "Prov Hub".into(), "tok".into()).unwrap(),
+        );
+        store.set_http_port(9876);
+        let sess = store
+            .create_session(
+                None,
+                "Env Probe".into(),
+                Backend::Codex,
+                None,
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let dump_file = dir.path().join("env_dump.txt");
+        let script = dir.path().join("fake_provider.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'CANVAS=%s\\nAUTH=%s\\nORIGIN=%s\\nEXISTS=%s\\n' \
+                 \"$AGENTSDOCK_CANVAS_DIR\" \"$AGENTSDOCK_PROVIDER_AUTHORITY_FILE\" \
+                 \"$AGENTSDOCK_PROVIDER_SERVER_ORIGIN\" \
+                 \"$(test -f \"$AGENTSDOCK_PROVIDER_AUTHORITY_FILE\" && echo yes || echo no)\" \
+                 > \"{}\"\n\
+                 printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}\\n'\n",
+                dump_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut rx = store.subscribe_session(&sess.id);
+        spawn_provider_turn_inner(
+            store.clone(),
+            sess.clone(),
+            "run_env_check".into(),
+            "ping".into(),
+            Some(script.to_string_lossy().into_owned()),
+            None,
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, rx.recv()).await.unwrap().unwrap();
+            if ev.event_type == "turn_finished" {
+                break;
+            }
+        }
+        // Allow spawn task to drop AuthorityLease after turn_finished
+        for _ in 0..50 {
+            if crate::agent_authority::registry_for_store(&store).active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let dump = std::fs::read_to_string(&dump_file).unwrap();
+        let mut kv = std::collections::HashMap::new();
+        for line in dump.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                kv.insert(k.to_string(), v.to_string());
+            }
+        }
+        let expected_canvas =
+            crate::canvas_api::canvas_dir_for_session(store.state_dir(), &sess.id).unwrap();
+        assert_eq!(kv.get("CANVAS").map(String::as_str), Some(expected_canvas.to_str().unwrap()));
+        assert_eq!(kv.get("ORIGIN").map(String::as_str), Some("http://127.0.0.1:9876"));
+        assert_eq!(kv.get("EXISTS").map(String::as_str), Some("yes"));
+        let auth_path = PathBuf::from(kv.get("AUTH").unwrap());
+        assert!(!auth_path.exists(), "AuthorityLease must clean up authority file on turn end");
+        assert_eq!(crate::agent_authority::registry_for_store(&store).active_count(), 0);
+    }
 }
