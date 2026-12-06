@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
@@ -155,7 +155,9 @@ pub struct ServerStore {
     resume_interrupted_turns: bool,
     pending_restart_resumes: Mutex<Vec<RestartResumeCandidate>>,
     quic_port: AtomicU16,
+    http_port: AtomicU16,
     quic_cert_fingerprint: RwLock<Option<String>>,
+    emergency_alert_counts: Mutex<HashMap<String, usize>>,
     global_lsn: AtomicU64,
     surfaces_revision: AtomicU64,
     folder_order_revision: AtomicU64,
@@ -380,7 +382,9 @@ impl ServerStore {
             resume_interrupted_turns,
             pending_restart_resumes: Mutex::new(pending_restart_resumes),
             quic_port: AtomicU16::new(0),
+            http_port: AtomicU16::new(0),
             quic_cert_fingerprint: RwLock::new(None),
+            emergency_alert_counts: Mutex::new(HashMap::new()),
             global_lsn: AtomicU64::new(stored_lsn),
             surfaces_revision: AtomicU64::new(0),
             folder_order_revision: AtomicU64::new(0),
@@ -401,6 +405,36 @@ impl ServerStore {
 
     pub fn set_quic_port(&self, port: u16) {
         self.quic_port.store(port, Ordering::Release);
+    }
+
+    pub fn set_http_port(&self, port: u16) {
+        self.http_port.store(port, Ordering::Release);
+    }
+
+    pub fn http_origin(&self) -> String {
+        let port = self.http_port.load(Ordering::Acquire);
+        if port > 0 {
+            format!("http://127.0.0.1:{port}")
+        } else {
+            "http://127.0.0.1:8787".into()
+        }
+    }
+
+    pub fn set_unacknowledged_emergency_counts(
+        &self,
+        active: &HashMap<String, Vec<crate::emergency_api::EmergencyAlertRecord>>,
+    ) {
+        let mut counts = self.emergency_alert_counts.lock();
+        counts.clear();
+        for (sid, alerts) in active {
+            if !alerts.is_empty() {
+                counts.insert(sid.clone(), alerts.len());
+            }
+        }
+    }
+
+    pub fn total_unacknowledged_emergency_count(&self) -> usize {
+        self.emergency_alert_counts.lock().values().sum()
     }
 
     pub fn set_quic_cert_fingerprint(&self, fp: String) {
@@ -517,6 +551,10 @@ impl ServerStore {
 
     pub fn server_identity(&self) -> &str {
         &self.server_identity
+    }
+
+    pub fn server_instance_id(&self) -> &str {
+        &self.server_instance_id
     }
 
     pub fn authorize_token(&self, token: Option<&str>) -> bool {
@@ -800,6 +838,182 @@ impl ServerStore {
         caps.insert("background_activity_v1".into(), serde_json::json!({ "available": true, "claude_tasks": true }));
         caps.insert("subagent_limit_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
 
+        // Wave 2 Domain E/F/G capabilities
+        static CANVAS_CAP_CACHE: OnceLock<serde_json::Value> = OnceLock::new();
+        let canvas_cap = CANVAS_CAP_CACHE
+            .get_or_init(|| {
+                let rd = crate::canvas_api::discover_runtime_dir();
+                let cap = crate::canvas_api::capability(rd.as_deref());
+                serde_json::to_value(cap).unwrap_or_else(|_| serde_json::json!({
+                    "available": false,
+                    "version": 1,
+                    "runtime_version": null,
+                    "comments": true,
+                    "source_edit": true
+                }))
+            })
+            .clone();
+        caps.insert("canvas_v1".into(), canvas_cap);
+        caps.insert("side_questions".into(), crate::side_chat::capability());
+        caps.insert(
+            "public_chat_shares_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "snapshot_pages": true,
+                "bearer_links": true,
+                "unlock_cookie": true
+            }),
+        );
+        caps.insert(
+            "interactive_chat_shares_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "sse_events": true,
+                "uploads": true,
+                "controls": true
+            }),
+        );
+        let live_unack_emergencies = self.total_unacknowledged_emergency_count();
+        caps.insert(
+            "agent_emergency_alerts_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "max_message_chars": crate::emergency_api::EMERGENCY_MESSAGE_MAX_CHARS,
+                "max_requests_per_run": crate::emergency_api::EMERGENCY_REQUESTS_PER_RUN,
+                "max_active_alerts": crate::emergency_api::EMERGENCY_ACTIVE_ALERT_LIMIT,
+                "stream_path": "/api/emergency-alerts/events",
+                "stream_protocol": crate::emergency_api::EMERGENCY_WEBSOCKET_PROTOCOL,
+                "unacknowledged_emergency_count": live_unack_emergencies
+            }),
+        );
+        caps.insert(
+            "group_chats_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "dispatch_protocol": 1,
+                "cross_server": self.has_auth_token(),
+                "stream_protocol": "agentsdock-session-summaries-v3",
+                "max_relay_rounds_default": crate::group_chats_api::DEFAULT_MAX_RELAY_ROUNDS,
+                "max_relay_rounds_limit": crate::group_chats_api::MAX_MAX_RELAY_ROUNDS
+            }),
+        );
+        let cross_chat_cap = serde_json::json!({
+            "available": true,
+            "version": 1,
+            "mailbox": true,
+            "live_exchanges": true,
+            "handover_template": true,
+            "digest": true
+        });
+        caps.insert("cross_chat_handoff_v1".into(), cross_chat_cap.clone());
+        caps.insert("cross_chat_handoffs_v1".into(), cross_chat_cap);
+        caps.insert(
+            "cross_server_mail_v1".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 1,
+                "attachments": true
+            }),
+        );
+        caps.insert(
+            "team_mail_hints_v1".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 1,
+                "protocol": crate::team_mail_hints::MAIL_HINTS_PROTOCOL_V1,
+                "stream_path": "/api/team-mail-hints/events"
+            }),
+        );
+        caps.insert(
+            "team_mail_hints_v2".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 2,
+                "protocol": crate::team_mail_hints::MAIL_HINTS_PROTOCOL_V2,
+                "stream_path": "/api/team-mail-hints/events"
+            }),
+        );
+        caps.insert(
+            "agent_team_mail_v1".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 1,
+                "explicit_command": "/mail",
+                "max_sends_per_run": crate::team_mail_hints::TEAM_MAIL_SEND_LIMIT,
+                "max_body_bytes": crate::team_mail_hints::TEAM_MAIL_BODY_MAX_BYTES
+            }),
+        );
+        let agent_team_cap = serde_json::json!({
+            "available": self.has_auth_token(),
+            "version": 2,
+            "helper": "team",
+            "mention_sigil": "@@",
+            "read_always": true,
+            "send_requires_mention": true,
+            "max_sends_per_run": crate::team_mail_hints::TEAM_SEND_LIMIT,
+            "max_attachments_per_send": crate::team_mail_hints::TEAM_ATTACHMENT_LIMIT,
+            "max_body_bytes": crate::team_mail_hints::TEAM_BODY_MAX_BYTES
+        });
+        caps.insert("agent_team_v2".into(), agent_team_cap.clone());
+        caps.insert("agent_team_messages_v1".into(), agent_team_cap);
+        caps.insert(
+            "remote_servers_v1".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 1,
+                "admin_path": crate::remote_servers_api::ADMIN_PATH,
+                "proxy_prefix": crate::remote_servers_api::PROXY_PREFIX,
+                "delegated_hub": true
+            }),
+        );
+        caps.insert(
+            "team_hub_v1".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 1,
+                "mount_paths": ["/api/team-hub", "/api/team-hub-server"],
+                "admin_path": "/api/admin/team-hub/host"
+            }),
+        );
+        let secure_peers_cap = serde_json::json!({
+            "available": self.has_auth_token(),
+            "version": 1,
+            "control_path": format!("{}/status", crate::secure_peer_api::SECURE_PEERS_PREFIX),
+            "proxy_prefix": "/api/team-hub-secure"
+        });
+        caps.insert("secure_peers_v1".into(), secure_peers_cap.clone());
+        caps.insert("secure_peer_v1".into(), secure_peers_cap);
+        caps.insert(
+            "server_restart".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 1,
+                "path": "/api/admin/restart"
+            }),
+        );
+        caps.insert(
+            "server_updates".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 11,
+                "tracks": ["stable", "beta"],
+                "path": "/api/admin/update"
+            }),
+        );
+        caps.insert(
+            "execution_split_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "status_path": "/api/admin/execution/status",
+                "maintenance_path": "/api/admin/execution/maintenance"
+            }),
+        );
+
         let jobs_count = self.local.list_jobs(PROFILE_LOCAL).map(|j| j.len()).unwrap_or(0);
         let default_cwd = self.default_cwd().to_string_lossy().to_string();
 
@@ -855,6 +1069,10 @@ impl ServerStore {
                 "port_tunnel_status".into(),
                 crate::port_tunnel::port_tunnel_status(self),
             );
+            obj.insert(
+                "unacknowledged_emergency_count".into(),
+                serde_json::json!(self.total_unacknowledged_emergency_count()),
+            );
         }
         Ok(val)
     }
@@ -901,6 +1119,8 @@ impl ServerStore {
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
         let _ = self.summary_tx.send(sess.clone());
+        drop(_guard);
+        let _ = crate::canvas_api::provision_session_canvas_dir(&self.state_dir, &sess.id);
         Ok(sess)
     }
 
@@ -1239,6 +1459,7 @@ impl ServerStore {
             self.close_pty(session_id);
             let removed = self.local.delete_session_checked(PROFILE_LOCAL, session_id)?;
             self.event_hub.lock().remove(session_id);
+            self.emergency_alert_counts.lock().remove(session_id);
             if !removed {
                 return Ok(false);
             }
@@ -1328,6 +1549,20 @@ impl ServerStore {
         let _ = tx.send(written_ev.clone());
         if push_summary {
             let _ = self.summary_tx.send(sess);
+        }
+        let refresh_emergency = matches!(
+            written_ev.event_type.as_str(),
+            "emergency_alert_raised" | "emergency_alert_acknowledged"
+        );
+        drop(_guard);
+        if refresh_emergency {
+            let count = crate::emergency_api::unacknowledged_emergency_count(self, session_id);
+            let mut counts = self.emergency_alert_counts.lock();
+            if count > 0 {
+                counts.insert(session_id.to_string(), count);
+            } else {
+                counts.remove(session_id);
+            }
         }
         Ok(written_ev)
     }
@@ -1703,6 +1938,35 @@ impl ServerStore {
         if self.local.get_session(PROFILE_LOCAL, session_id)?.is_none() {
             return Err(anyhow!("session not found: {}", session_id));
         }
+        let canvas_snap_dir = self
+            .state_dir
+            .join("sessions")
+            .join(crate::surfaces_folders::sanitize_segment(session_id))
+            .join("code_diffs/canvases");
+        let canvas_run_split = if canvas_snap_dir.is_dir() {
+            self.local
+                .load_events_range_asc(PROFILE_LOCAL, session_id, None)
+                .ok()
+                .map(|events| {
+                    let mut kept: Vec<String> = Vec::new();
+                    let mut removed: Vec<String> = Vec::new();
+                    for ev in events {
+                        let Some(rid) = ev.run_id.filter(|r| !r.is_empty()) else {
+                            continue;
+                        };
+                        if ev.seq <= through_seq {
+                            if !kept.contains(&rid) {
+                                kept.push(rid);
+                            }
+                        } else if !removed.contains(&rid) {
+                            removed.push(rid);
+                        }
+                    }
+                    (kept, removed)
+                })
+        } else {
+            None
+        };
         let deleted = self.local.apply_rewind(PROFILE_LOCAL, session_id, through_seq)?;
         let lsn = self.allocate_lsn();
         if let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? {
@@ -1713,6 +1977,25 @@ impl ServerStore {
             let _ = self.summary_tx.send(sess);
         } else {
             self.invalidate_cache_and_persist_lsn(lsn);
+        }
+        let had_emergencies = self.emergency_alert_counts.lock().contains_key(session_id);
+        drop(_guard);
+        if let Some((kept_runs, removed_runs)) = canvas_run_split {
+            let _ = crate::canvas_api::restore_session_canvases(
+                &self.state_dir,
+                session_id,
+                &kept_runs,
+                &removed_runs,
+            );
+        }
+        if had_emergencies {
+            let count = crate::emergency_api::unacknowledged_emergency_count(self, session_id);
+            let mut counts = self.emergency_alert_counts.lock();
+            if count > 0 {
+                counts.insert(session_id.to_string(), count);
+            } else {
+                counts.remove(session_id);
+            }
         }
         Ok(deleted)
     }
@@ -2273,14 +2556,15 @@ mod tests {
         let id1 = store.server_identity().to_string();
         assert!(dir.path().join("server-identity").exists());
 
-        // Honest health contract: quic unavailable when port==0, Wave 2 caps omitted
+        // Honest health contract: quic unavailable when port==0, Wave 1 + Wave 2 caps live
         let hj = store.health_json().unwrap();
         assert_eq!(hj["version"], RELEASE_VERSION);
         assert_eq!(hj["server_version"], RELEASE_VERSION);
         assert_eq!(hj["capabilities"]["adk2_quic_v1"]["available"], false);
-        assert!(hj["capabilities"].get("canvas_v1").is_none());
-        assert!(hj["capabilities"].get("side_questions").is_none());
-        assert!(hj["capabilities"].get("server_updates").is_none());
+        assert!(hj["capabilities"].get("canvas_v1").is_some());
+        assert!(hj["capabilities"].get("side_questions").is_some());
+        assert_eq!(hj["capabilities"]["server_updates"]["version"], 11);
+        assert_eq!(hj["unacknowledged_emergency_count"], 0);
         assert!(hj.get("port_tunnel_status").is_some());
         store.set_quic_port(7851);
         assert_eq!(store.health_json().unwrap()["capabilities"]["adk2_quic_v1"]["available"], true);

@@ -3,7 +3,6 @@ use crate::auth_middleware::{
     is_bare_team_hub_mount, json_with_conditional_etag, select_ws_subprotocol,
     should_skip_compression, unauthenticated_surface_or_terminal_browser_forbidden,
     unsafe_mutation_gate_middleware, validate_strict_json_framing, AgentsServerCors, ApiError,
-    UnsafeMutationGate,
 };
 use crate::store::{is_hidden_from_session_list, public_session_summary, ServerStore};
 use crate::ws_close::{
@@ -13,20 +12,32 @@ use crate::ws_close::{
 use agentsdock_core::timeline::client_safe_event;
 use agentsdock_proto::Backend;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 
 pub fn build_router(store: Arc<ServerStore>) -> Router {
+    let emergency_hub = crate::emergency_api::EmergencyAlertHub::from_store_deferred(store.clone());
+    build_router_with_emergency_hub(store, emergency_hub)
+}
+
+pub fn build_router_with_emergency_hub(
+    store: Arc<ServerStore>,
+    emergency_hub: Arc<crate::emergency_api::EmergencyAlertHub>,
+) -> Router {
     let state_dir = store.state_dir().to_path_buf();
     let cors = Arc::new(AgentsServerCors::from_env(store.has_auth_token()));
-    let mutation_gate = UnsafeMutationGate::new();
+    let lifecycle_mgr = crate::server_lifecycle::ServerLifecycleManager::from_store(store.clone());
+    let mutation_gate = lifecycle_mgr.mutation_gate.clone();
+    let remote_mgr = crate::remote_servers_api::RemoteServerManager::from_store(store.clone());
+    let group_mgr = crate::group_chats_api::GroupChatManager::from_store(store.clone())
+        .expect("open group_chats.db");
 
     let queue_coord = Arc::new(crate::queue_ops::QueueCoordinator::new(
         store.clone(),
@@ -38,6 +49,7 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
     ));
     store.set_surfaces_revision(surfaces_store.surfaces_revision());
     store.set_folder_order_revision(surfaces_store.folder_order_revision());
+    store.set_group_chats_revision(group_mgr.revision());
 
     let core_routes = Router::new()
         .route("/api/health", get(health))
@@ -60,21 +72,6 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
         .route("/api/sessions/:session_id/unread", post(mark_session_unread_route))
         .route("/api/sessions/:session_id/events", get(session_events_ws))
         .route("/api/session-summaries/events", get(session_summaries_ws))
-        .route("/api/group-chats", get(list_group_chats))
-        .route(
-            "/api/sessions/:session_id/emergency/acknowledge",
-            post(ack_emergency_route),
-        )
-        .route("/api/sessions/:session_id/side-chat", get(get_side_chat))
-        .route("/api/sessions/:session_id/canvases", get(list_session_canvases))
-        .route(
-            "/api/admin/remote-servers",
-            get(list_remote_servers).post(upsert_remote_server),
-        )
-        .route(
-            "/api/admin/remote-servers/:remote_id",
-            delete(delete_remote_server),
-        )
         .with_state(store.clone());
 
     core_routes
@@ -115,6 +112,45 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
             store.clone(),
             state_dir,
         ))
+        // Wave 2 — Domain E: Canvas, Side Chat, Public & Interactive Shares, Shared Media
+        .merge(
+            crate::canvas_api::router(store.clone())
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .merge(crate::side_chat::router(store.clone()))
+        .merge(crate::chat_shares::router(store.clone()))
+        .merge(
+            crate::interactive_shares::router(store.clone())
+                .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .merge(crate::shared_media::router(store.clone()))
+        // Wave 2 — Domain F: Emergency Alerts, Agent Authority, Group Chats, Cross-Chat & Team Mail
+        .merge(crate::emergency_api::router_with_hub(emergency_hub))
+        .merge(crate::agent_authority::router(store.clone()))
+        .merge(crate::group_chats_api::router_with_manager(group_mgr))
+        .merge(crate::mailbox_cross_chat::router(store.clone()))
+        .merge(
+            crate::cross_server_mail::router(store.clone())
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(crate::team_mail_hints::router(store.clone()))
+        // Wave 2 — Domain G: Remote Servers, Reverse Proxy, Team Hub, Secure Peers, Server Lifecycle
+        .merge(crate::remote_servers_api::router_with_manager(
+            remote_mgr.clone(),
+        ))
+        .merge(
+            crate::remote_proxy::router_with_manager(remote_mgr)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(
+            crate::team_hub_api::router(store.clone())
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(
+            crate::secure_peer_api::router(store.clone())
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(crate::server_lifecycle::router_with_manager(lifecycle_mgr))
         .fallback(json_not_found_fallback)
         .layer(CompressionLayer::new().gzip(true).zstd(true))
         .layer(middleware::from_fn_with_state(
@@ -145,8 +181,8 @@ fn is_strict_json_framed_route(method: &Method, path: &str) -> bool {
             | "/api/admin/claude/token"
             | "/api/admin/provider-auth/import"
             | "/api/agent/provider-tools/mcp"
-    ) || path.starts_with("/api/team-hub-server/")
-        || path.starts_with("/api/team-hub-secure/")
+    ) || ((path.starts_with("/api/team-hub-server/") || path.starts_with("/api/team-hub-secure/"))
+        && !path.ends_with("/content"))
 }
 
 async fn global_security_and_framing_middleware(
@@ -170,9 +206,14 @@ async fn global_security_and_framing_middleware(
             return err.into_response();
         }
     }
-    // Strip Accept-Encoding before CompressionLayer on Range/connect-proof/media routes so
-    // uncompressed Content-Length and 206 Partial Content framing are preserved intact.
-    if should_skip_compression(&path) {
+    // Strip Accept-Encoding before CompressionLayer on Range/connect-proof/media/SSE/proxy routes so
+    // uncompressed Content-Length, 206 Partial Content, and chunked event streaming stay intact.
+    if should_skip_compression(&path)
+        || path.starts_with("/api/shared-media/")
+        || path.starts_with("/api/remote/")
+        || (path.starts_with("/interactive-chat/") && path.ends_with("/events"))
+        || (path.starts_with("/api/admin/cross-server/outbox/") && path.contains("/attachments/"))
+    {
         req.headers_mut().remove(header::ACCEPT_ENCODING);
     }
     let mut resp = next.run(req).await;
@@ -267,70 +308,6 @@ async fn host_diagnostics(
     Json(body).into_response()
 }
 
-async fn list_remote_servers(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    let servers = store.list_remote_servers();
-    Json(serde_json::json!({ "servers": servers, "running_job_id": null })).into_response()
-}
-
-async fn upsert_remote_server(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    match store.upsert_remote_server(body) {
-        Ok(servers) => Json(serde_json::json!({ "ok": true, "servers": servers })).into_response(),
-        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn delete_remote_server(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    match store.delete_remote_server(&remote_id) {
-        Ok(servers) => Json(serde_json::json!({ "ok": true, "servers": servers })).into_response(),
-        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn get_side_chat(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    Json(serde_json::json!({
-        "session_id": session_id,
-        "revision": 0,
-        "active_side_chat_id": null,
-        "threads": []
-    }))
-    .into_response()
-}
-
-async fn list_session_canvases(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    Json(serde_json::json!({ "session_id": session_id, "canvases": [] })).into_response()
-}
-
 #[derive(Deserialize, Default)]
 struct MarkReadBody {
     #[serde(default)]
@@ -370,20 +347,6 @@ async fn mark_session_unread_route(
             ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response()
         }
         Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
-    }
-}
-
-async fn ack_emergency_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    match store.get_session(&session_id) {
-        Ok(Some(s)) => Json(serde_json::json!({ "session": s })).into_response(),
-        _ => ApiError::not_found().into_response(),
     }
 }
 
@@ -831,13 +794,6 @@ async fn fork_session(
         Err(e) if e.to_string().contains("not found") => ApiError::not_found().into_response(),
         Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
-}
-
-async fn list_group_chats(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    Json(serde_json::json!({ "group_chats": store.list_group_chats().unwrap_or_default() })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1417,5 +1373,219 @@ mod tests {
         assert_eq!(del2.status(), StatusCode::NOT_FOUND);
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn build_router_mounts_all_wave1_and_wave2_routers_without_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wave2_full.sqlite3");
+        let tok = "w2-wire-token";
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "Wave2 Hub".into(), tok.into()).unwrap(),
+        );
+        let sess = store
+            .create_session(
+                None,
+                "Wave2 Session".into(),
+                Backend::Claude,
+                Some("General".into()),
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+        let sid = sess.id.clone();
+
+        // Session creation auto-provisions canvas directory with authoring SDK files.
+        let canvas_dir = crate::canvas_api::canvas_dir_for_session(store.state_dir(), &sid).unwrap();
+        assert!(canvas_dir.join("AUTHORING.md").is_file());
+
+        // Building full merged router (Wave 1 + all 16 Wave 2 modules) MUST NOT panic on route collisions.
+        let app = build_router(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        store.set_http_port(addr.port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let auth_hdr = format!("Bearer {tok}");
+
+        // 1. /api/health advertises Wave 1 + all 16 Wave 2 capabilities and exact RELEASE_VERSION
+        let h_json: serde_json::Value = client
+            .get(format!("{base}/api/health"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_json["version"], "2.0.0-beta.1");
+        assert_eq!(crate::config::RELEASE_VERSION, "2.0.0-beta.1");
+        assert_eq!(h_json["unacknowledged_emergency_count"], 0);
+        let caps = h_json["capabilities"].as_object().unwrap();
+        for key in [
+            "canvas_v1", "side_questions", "public_chat_shares_v1", "interactive_chat_shares_v1",
+            "agent_emergency_alerts_v1", "group_chats_v1", "cross_chat_handoff_v1",
+            "cross_server_mail_v1", "team_mail_hints_v1", "team_mail_hints_v2",
+            "agent_team_mail_v1", "agent_team_v2", "remote_servers_v1", "team_hub_v1",
+            "secure_peers_v1", "server_restart", "server_updates", "execution_split_v1",
+        ] {
+            assert!(caps.contains_key(key), "missing Wave 2 capability in /api/health: {key}");
+        }
+        assert!(caps["canvas_v1"].get("runtime_version").is_some());
+        assert_eq!(caps["server_updates"]["version"], 11);
+
+        // 2. Domain E: canvases, side-chat, public chat-shares (201 + unauthenticated view), interactive shares, shared-media
+        assert_eq!(client.get(format!("{base}/api/sessions/{sid}/canvases")).header("Authorization", &auth_hdr).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.get(format!("{base}/api/sessions/{sid}/side-chat")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), StatusCode::OK);
+
+        let share_resp = client
+            .post(format!("{base}/api/admin/chat-shares"))
+            .header("X-AgentsDock-Token", tok)
+            .json(&serde_json::json!({
+                "session_id": sid,
+                "confirmed_public": true,
+                "title": "Public Snapshot",
+                "messages": [{ "role": "user", "text": "hello world" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(share_resp.status(), StatusCode::CREATED);
+        let share_json: serde_json::Value = share_resp.json().await.unwrap();
+        let share_id = share_json["share_id"].as_str().unwrap();
+        // Public share route MUST NOT be blocked by blanket auth!
+        let pub_view = client.get(format!("{base}/shared-chat/{share_id}")).send().await.unwrap();
+        assert_eq!(pub_view.status(), StatusCode::OK);
+
+        assert_eq!(client.get(format!("{base}/api/admin/interactive-chat-shares")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.get(format!("{base}/api/shared-media/not-a-valid-handle")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        // 3. Domain F: emergency alerts (live count in /api/health + ack), agent artifacts dedup, group-chats, mailbox, cross-server, team-mail-hints
+        let reg = crate::agent_authority::registry_for_store(&store);
+        let (minted, lease) = reg
+            .mint_leased(crate::agent_authority::MintCapabilityRequest::new(
+                &sid,
+                "run_w2_e2e",
+                [crate::agent_authority::AgentScope::Emergency, crate::agent_authority::AgentScope::Publish],
+            ))
+            .unwrap();
+        let em_raise = client
+            .post(format!("{base}/api/agent/sessions/{sid}/emergency-alerts"))
+            .header(crate::agent_authority::PROVIDER_CAPABILITY_HEADER, &minted.token)
+            .json(&serde_json::json!({ "request_id": "req_e2e_01", "message": "Disk full" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(em_raise.status(), StatusCode::OK);
+        let em_body: serde_json::Value = em_raise.json().await.unwrap();
+        let alert_id = em_body["alert"]["id"].as_str().unwrap().to_string();
+
+        let h_after_raise: serde_json::Value = client
+            .get(format!("{base}/api/health"))
+            .header("Authorization", &auth_hdr)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(h_after_raise["unacknowledged_emergency_count"], 1);
+        assert_eq!(h_after_raise["capabilities"]["agent_emergency_alerts_v1"]["unacknowledged_emergency_count"], 1);
+
+        let em_ack = client
+            .post(format!("{base}/api/sessions/{sid}/emergency/acknowledge"))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({ "expected_alert_id": alert_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(em_ack.status(), StatusCode::OK);
+        let h_after_ack: serde_json::Value = client
+            .get(format!("{base}/api/health"))
+            .header("Authorization", &auth_hdr)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(h_after_ack["unacknowledged_emergency_count"], 0);
+
+        // Deduplicated /api/agent/sessions/:id/artifacts enforces loopback capability auth (403 without token, 200 with capability)
+        let art_file = dir.path().join("summary.txt");
+        std::fs::write(&art_file, b"artifact body").unwrap();
+        let art_unauth = client
+            .post(format!("{base}/api/agent/sessions/{sid}/artifacts"))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({ "publication_id": "pub_w2", "files": [art_file.to_str().unwrap()] }))
+            .send().await.unwrap();
+        assert_eq!(art_unauth.status(), StatusCode::FORBIDDEN);
+        let art_ok = client
+            .post(format!("{base}/api/agent/sessions/{sid}/artifacts"))
+            .header(crate::agent_authority::PROVIDER_CAPABILITY_HEADER, &minted.token)
+            .json(&serde_json::json!({ "publication_id": "pub_w2", "files": [art_file.to_str().unwrap()] }))
+            .send().await.unwrap();
+        assert_eq!(art_ok.status(), StatusCode::OK);
+        drop(lease);
+
+        // Deduplicated /skip-cross-chat-delivery runs canonical queue_ops XOR validator (422 on empty body)
+        let skip_422 = client
+            .post(format!("{base}/api/sessions/{sid}/queue/q_none/skip-cross-chat-delivery"))
+            .header("Authorization", &auth_hdr)
+            .json(&serde_json::json!({}))
+            .send().await.unwrap();
+        assert_eq!(skip_422.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let gc_json: serde_json::Value = client
+            .get(format!("{base}/api/group-chats"))
+            .header("Authorization", &auth_hdr)
+            .send().await.unwrap().json().await.unwrap();
+        assert!(gc_json.get("groups").and_then(|v| v.as_array()).is_some());
+        assert_eq!(gc_json["server_identity"], store.server_identity());
+        assert!(gc_json["revision"].as_u64().unwrap_or(0) >= 1);
+
+        assert_eq!(client.get(format!("{base}/api/sessions/{sid}/inbox")).header("Authorization", &auth_hdr).send().await.unwrap().status(), StatusCode::OK);
+        let cs_pairs = client
+            .get(format!("{base}/api/cross-server/pairs?server_identity={}&session_id={sid}", store.server_identity()))
+            .header("Authorization", &auth_hdr)
+            .send().await.unwrap();
+        assert_eq!(cs_pairs.status(), StatusCode::OK);
+        assert_eq!(client.get(format!("{base}/api/sessions/{sid}/agent-team-mail-routes")).header("Authorization", &auth_hdr).send().await.unwrap().status(), StatusCode::OK);
+
+        // 4. Domain G: remote-servers, team-hub (host + bare 404 + bootstrap-proof Bearer exception), secure-peers, restart/update/execution
+        assert_eq!(client.get(format!("{base}/api/admin/remote-servers")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.get(format!("{base}/api/admin/team-hub/host")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.get(format!("{base}/api/team-hub")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(client.get(format!("{base}/api/team-hub-server")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let bp_payload = serde_json::json!({
+            "request_id": "bp_1", "expected_server_identity": store.server_identity(),
+            "expected_server_instance_id": "inst", "expected_hub_id": "hub", "expected_hub_url": "http://127.0.0.1",
+            "recipient_email": "a@example.com", "display_name": "A", "device_label": "mac"
+        });
+        assert_eq!(
+            client.post(format!("{base}/api/admin/team-hub/bootstrap-proof")).header("X-AgentsDock-Token", tok).json(&bp_payload).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "bootstrap-proof MUST reject X-AgentsDock-Token"
+        );
+        let bp_bearer = client.post(format!("{base}/api/admin/team-hub/bootstrap-proof")).header("Authorization", &auth_hdr).json(&bp_payload).send().await.unwrap();
+        assert_ne!(bp_bearer.status(), StatusCode::UNAUTHORIZED, "bootstrap-proof MUST accept Authorization: Bearer");
+
+        assert_eq!(client.get(format!("{base}/api/admin/secure-peers/v1/status")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), StatusCode::OK);
+        let restart_resp = client.get(format!("{base}/api/admin/restart")).header("Authorization", &auth_hdr).send().await.unwrap();
+        assert_eq!(restart_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(client.get(format!("{base}/api/admin/update")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(client.get(format!("{base}/api/admin/execution/status")).header("X-AgentsDock-Token", tok).send().await.unwrap().status(), StatusCode::OK);
+
+        // 5. Canvas snapshot + rewind restore hook in ServerStore
+        let cfile = canvas_dir.join("demo.canvas.tsx");
+        std::fs::write(&cfile, b"export default () => <div>v1</div>;").unwrap();
+        let ev1 = store.append_event(&sid, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("run_c1".into()), ..Default::default() }, 4096).unwrap();
+        crate::canvas_api::snapshot_session_canvases(store.state_dir(), &sid, "run_c1").unwrap();
+        std::fs::write(&cfile, b"export default () => <div>v2</div>;").unwrap();
+        let _ev2 = store.append_event(&sid, agentsdock_proto::Event { event_type: "turn_finished".into(), run_id: Some("run_c2".into()), ..Default::default() }, 4096).unwrap();
+        crate::canvas_api::snapshot_session_canvases(store.state_dir(), &sid, "run_c2").unwrap();
+        store.rewind_session(&sid, ev1.seq).unwrap();
+        assert_eq!(std::fs::read_to_string(&cfile).unwrap(), "export default () => <div>v1</div>;");
+
+        srv.abort();
     }
 }

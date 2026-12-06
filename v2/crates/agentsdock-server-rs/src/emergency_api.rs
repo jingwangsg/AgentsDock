@@ -192,6 +192,24 @@ impl EmergencyAlertHub {
         Self::new(store, registry)
     }
 
+    /// Creates a hub without blocking startup on a full cross-session event scan.
+    /// Cache misses still fall back to `reconcile_session_emergency_alerts`, and
+    /// background startup reconciliation populates `active_by_session` via `apply_reconciled`.
+    pub fn from_store_deferred(store: Arc<ServerStore>) -> Arc<Self> {
+        let registry = registry_for_store(&store);
+        let (tx, _) = broadcast::channel(256);
+        Arc::new(Self {
+            store,
+            registry,
+            active_by_session: RwLock::new(HashMap::new()),
+            tx,
+        })
+    }
+
+    pub fn apply_reconciled(&self, fresh: HashMap<String, Vec<EmergencyAlertRecord>>) {
+        *self.active_by_session.write() = fresh;
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.tx.subscribe()
     }
@@ -361,8 +379,26 @@ async fn raise_emergency_alert_handler(State(hub): State<Arc<EmergencyAlertHub>>
     let cap = match hub.registry.reserve_emergency_request(peer, &headers, &session_id, &request_id, &request_digest, EMERGENCY_REQUESTS_PER_RUN) { Ok(c) => c, Err(e) => return e.into_response() };
     let alert_id = deterministic_emergency_alert_id(hub.store.server_identity(), &session_id, &cap.run_id, &request_id);
     let events = load_all_events_asc(&hub.store, &session_id).unwrap_or_default();
-    if let Some(existing) = events.iter().rev().find(|ev| ev.event_type == "emergency_alert_raised" && ev.run_id.as_deref() == Some(cap.run_id.as_str()) && ev.extra.get("emergency_request_id").and_then(Value::as_str) == Some(request_id.as_str())) {
-        if existing.extra.get("emergency_request_digest").and_then(Value::as_str) != Some(request_digest.as_str()) {
+    if let Some(existing) = events.iter().rev().find(|ev| {
+        ev.event_type == "emergency_alert_raised"
+            && ev.run_id.as_deref() == Some(cap.run_id.as_str())
+            && (ev.extra.get("emergency_request_id").and_then(Value::as_str) == Some(request_id.as_str())
+                || ev.extra.get("emergency_alert_id").and_then(Value::as_str) == Some(alert_id.as_str())
+                || ev.extra.get("emergency_alert").and_then(|a| a.get("id")).and_then(Value::as_str) == Some(alert_id.as_str()))
+    }) {
+        let existing_digest = existing
+            .extra
+            .get("emergency_request_digest")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| {
+                existing
+                    .extra
+                    .get("emergency_alert")
+                    .and_then(normalize_emergency_alert)
+                    .map(|a| emergency_request_digest(&a.message))
+            });
+        if existing_digest.as_deref() != Some(request_digest.as_str()) {
             return ApiError::detail(StatusCode::CONFLICT, "emergency request receipt does not match this live turn").into_response();
         }
         let alert = existing.extra.get("emergency_alert").and_then(normalize_emergency_alert);

@@ -12,7 +12,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -41,14 +41,13 @@ pub struct FilesStore {
     state_dir: PathBuf,
     max_upload_bytes: u64,
     blob_mimes: Mutex<HashMap<String, String>>,
-    publications: Mutex<HashMap<String, Value>>,
 }
 
 impl FilesStore {
     pub fn new(store: Arc<ServerStore>, state_dir: PathBuf) -> Self {
         let mimes = std::fs::read_to_string(state_dir.join("blob_mimes.json"))
             .ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Self { store, state_dir, max_upload_bytes: max_upload_bytes(), blob_mimes: Mutex::new(mimes), publications: Mutex::new(HashMap::new()) }
+        Self { store, state_dir, max_upload_bytes: max_upload_bytes(), blob_mimes: Mutex::new(mimes) }
     }
 
     pub fn with_max_upload_bytes(mut self, max_bytes: u64) -> Self { self.max_upload_bytes = max_bytes; self }
@@ -251,7 +250,6 @@ pub fn router_with_state(state: Arc<FilesStore>) -> Router {
         .route("/api/sessions/:session_id/files/:file_id/event", get(get_file_event_route))
         .route("/api/files/:file_id", get(serve_global_file).head(serve_global_file))
         .route("/api/sessions/:session_id/links/file", get(serve_linked_file).head(serve_linked_file))
-        .route("/api/agent/sessions/:session_id/artifacts", post(publish_artifacts_route))
         .route("/api/blobs/:sha256", get(serve_blob_route).head(serve_blob_route))
         .layer(DefaultBodyLimit::max(upload_limit))
         .with_state(state)
@@ -272,9 +270,6 @@ pub struct ArtifactFileEntry {
     #[serde(default)] pub title: Option<String>,
     #[serde(default)] pub text: Option<String>,
 }
-
-#[derive(Debug, Deserialize)]
-struct PublishArtifactsBody { #[serde(default)] publication_id: Option<String>, files: Vec<ArtifactFileEntry> }
 
 async fn upload_file_route(
     State(st): State<Arc<FilesStore>>,
@@ -408,29 +403,6 @@ async fn serve_linked_file(State(st): State<Arc<FilesStore>>, Path(session_id): 
     let filename = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
     let mime = effective_content_type(&filename, None);
     serve_file_path(&resolved, &filename, &mime, &headers, method == Method::HEAD, false)
-}
-
-async fn publish_artifacts_route(State(st): State<Arc<FilesStore>>, Path(session_id): Path<String>, headers: HeaderMap, payload: Result<Json<PublishArtifactsBody>, axum::extract::rejection::JsonRejection>) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
-    if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
-    let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
-    if body.files.is_empty() { return json_error(StatusCode::UNPROCESSABLE_ENTITY, "files must not be empty"); }
-    let pub_id = body.publication_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
-        .unwrap_or_else(|| format!("pub_{}", &Uuid::new_v4().simple().to_string()[..16]));
-    let cache_key = format!("{}:{}", session_id, pub_id);
-    if let Some(existing) = st.publications.lock().get(&cache_key).cloned() {
-        return Json(existing).into_response();
-    }
-    let (mut out_files, mut out_events) = (Vec::new(), Vec::new());
-    for entry in body.files {
-        match st.register_file_from_disk(&session_id, FsPath::new(&entry.path), entry.filename.as_deref(), entry.content_type.as_deref(), "artifact", entry.title, entry.text) {
-            Ok((f, ev)) => { out_files.push(f); out_events.push(client_safe_event(&ev)); }
-            Err((status, msg)) => return json_error(status, msg),
-        }
-    }
-    let response = serde_json::json!({ "ok": true, "publication_id": pub_id, "session_id": session_id, "files": out_files, "events": out_events });
-    st.publications.lock().insert(cache_key, response.clone());
-    Json(response).into_response()
 }
 
 async fn serve_blob_route(State(st): State<Arc<FilesStore>>, Path(sha256): Path<String>, method: Method, headers: HeaderMap) -> Response {

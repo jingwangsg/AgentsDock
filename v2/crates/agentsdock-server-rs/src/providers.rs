@@ -1510,6 +1510,59 @@ fn spawn_provider_turn_inner(
                 .flatten()
         };
 
+        // Provision session canvas dir & mint per-run loopback provider authority lease
+        // (mode-0600 AGENTSDOCK_PROVIDER_AUTHORITY_FILE, auto-revoked on turn drop).
+        let canvas_dir = crate::canvas_api::provision_session_canvas_dir(store.state_dir(), &session_id).ok();
+        let (agent_cli_env, _authority_lease) = {
+            let mut scopes = vec![
+                crate::agent_authority::AgentScope::Chats,
+                crate::agent_authority::AgentScope::Publish,
+                crate::agent_authority::AgentScope::Artifacts,
+                crate::agent_authority::AgentScope::Emergency,
+                crate::agent_authority::AgentScope::Mail,
+                crate::agent_authority::AgentScope::Team,
+            ];
+            let jobs_access = sess
+                .extra
+                .get("provider_jobs_access")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if jobs_access != Some("blocked") {
+                scopes.push(crate::agent_authority::AgentScope::Jobs);
+            }
+            let server_origin = store.http_origin();
+            let mut mint_req = crate::agent_authority::MintCapabilityRequest::new(
+                &session_id,
+                &run_id,
+                scopes.iter().copied(),
+            );
+            mint_req.purpose = sess
+                .extra
+                .get("turn_purpose")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            mint_req.provider_jobs_access = jobs_access.map(ToString::to_string);
+            mint_req.server_origin = Some(server_origin.clone());
+            let helper_root = std::env::var_os("AGENTSDOCK_SERVER_ROOT")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| store.state_dir().to_path_buf());
+            match crate::agent_authority::registry_for_store(&store).mint_leased(mint_req) {
+                Ok((minted, lease)) => {
+                    let env_map = crate::agent_authority::build_agent_cli_env(
+                        &session_id,
+                        &server_origin,
+                        &minted.authority_file,
+                        &helper_root,
+                        &scopes,
+                    );
+                    (env_map, Some(lease))
+                }
+                Err(_) => (BTreeMap::new(), None),
+            }
+        };
+
         if backend == Backend::Gemini && program_override.is_none() {
             crate::gemini_acp::run_gemini_acp_turn(
                 store.clone(),
@@ -1527,6 +1580,15 @@ fn spawn_provider_turn_inner(
                 let cwd_d = effective_cwd.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Gemini, &cwd_d, &base, &[])
+                })
+                .await;
+            }
+            {
+                let sd = store.state_dir().to_path_buf();
+                let sid_c = session_id.clone();
+                let rid_c = run_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
                 })
                 .await;
             }
@@ -1573,6 +1635,15 @@ fn spawn_provider_turn_inner(
                     let cwd_d = effective_cwd.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Codex, &cwd_d, &base, &[])
+                    })
+                    .await;
+                }
+                {
+                    let sd = store.state_dir().to_path_buf();
+                    let sid_c = session_id.clone();
+                    let rid_c = run_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
                     })
                     .await;
                 }
@@ -1669,6 +1740,12 @@ fn spawn_provider_turn_inner(
                 _ => {
                     scrub_subprocess_env(&mut cmd);
                 }
+            }
+            if let Some(ref cdir) = canvas_dir {
+                cmd.env("AGENTSDOCK_CANVAS_DIR", cdir);
+            }
+            for (k, v) in &agent_cli_env {
+                cmd.env(k, v);
             }
             for (k, v) in &spec.env_overrides {
                 cmd.env(k, v);
@@ -2161,6 +2238,15 @@ fn spawn_provider_turn_inner(
             })
             .await;
         }
+        {
+            let sd = store.state_dir().to_path_buf();
+            let sid_c = session_id.clone();
+            let rid_c = run_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
+            })
+            .await;
+        }
 
         if stopped {
             let _ = store.append_event(
@@ -2617,5 +2703,89 @@ mod tests {
         )
         .unwrap();
         assert_eq!(oc_text.events[0].event_type, "assistant_text");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_subprocess_receives_canvas_dir_and_leased_authority_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("prov_env.sqlite3");
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "Prov Hub".into(), "tok".into()).unwrap(),
+        );
+        store.set_http_port(9876);
+        let sess = store
+            .create_session(
+                None,
+                "Env Probe".into(),
+                Backend::Codex,
+                None,
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let dump_file = dir.path().join("env_dump.txt");
+        let script = dir.path().join("fake_provider.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'CANVAS=%s\\nAUTH=%s\\nORIGIN=%s\\nEXISTS=%s\\n' \
+                 \"$AGENTSDOCK_CANVAS_DIR\" \"$AGENTSDOCK_PROVIDER_AUTHORITY_FILE\" \
+                 \"$AGENTSDOCK_PROVIDER_SERVER_ORIGIN\" \
+                 \"$(test -f \"$AGENTSDOCK_PROVIDER_AUTHORITY_FILE\" && echo yes || echo no)\" \
+                 > \"{}\"\n\
+                 printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}\\n'\n",
+                dump_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut rx = store.subscribe_session(&sess.id);
+        spawn_provider_turn_inner(
+            store.clone(),
+            sess.clone(),
+            "run_env_check".into(),
+            "ping".into(),
+            Some(script.to_string_lossy().into_owned()),
+            None,
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, rx.recv()).await.unwrap().unwrap();
+            if ev.event_type == "turn_finished" {
+                break;
+            }
+        }
+        // Allow spawn task to drop AuthorityLease after turn_finished
+        for _ in 0..50 {
+            if crate::agent_authority::registry_for_store(&store).active_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let dump = std::fs::read_to_string(&dump_file).unwrap();
+        let mut kv = std::collections::HashMap::new();
+        for line in dump.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                kv.insert(k.to_string(), v.to_string());
+            }
+        }
+        let expected_canvas =
+            crate::canvas_api::canvas_dir_for_session(store.state_dir(), &sess.id).unwrap();
+        assert_eq!(kv.get("CANVAS").map(String::as_str), Some(expected_canvas.to_str().unwrap()));
+        assert_eq!(kv.get("ORIGIN").map(String::as_str), Some("http://127.0.0.1:9876"));
+        assert_eq!(kv.get("EXISTS").map(String::as_str), Some("yes"));
+        let auth_path = PathBuf::from(kv.get("AUTH").unwrap());
+        assert!(!auth_path.exists(), "AuthorityLease must clean up authority file on turn end");
+        assert_eq!(crate::agent_authority::registry_for_store(&store).active_count(), 0);
     }
 }
