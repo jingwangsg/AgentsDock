@@ -8,12 +8,16 @@ plugins {
 
 val releaseStoreFilePath = (project.findProperty("AGENTSDOCK_RELEASE_STORE_FILE") as String?)
     ?: System.getenv("AGENTSDOCK_RELEASE_STORE_FILE")
+    ?: System.getenv("AGENTSDOCK_ANDROID_KEYSTORE_PATH")
 val releaseStorePassword = (project.findProperty("AGENTSDOCK_RELEASE_STORE_PASSWORD") as String?)
     ?: System.getenv("AGENTSDOCK_RELEASE_STORE_PASSWORD")
+    ?: System.getenv("AGENTSDOCK_ANDROID_KEYSTORE_PASSWORD")
 val releaseKeyAlias = (project.findProperty("AGENTSDOCK_RELEASE_KEY_ALIAS") as String?)
     ?: System.getenv("AGENTSDOCK_RELEASE_KEY_ALIAS")
+    ?: System.getenv("AGENTSDOCK_ANDROID_KEY_ALIAS")
 val releaseKeyPassword = (project.findProperty("AGENTSDOCK_RELEASE_KEY_PASSWORD") as String?)
     ?: System.getenv("AGENTSDOCK_RELEASE_KEY_PASSWORD")
+    ?: System.getenv("AGENTSDOCK_ANDROID_KEY_PASSWORD")
 
 val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
     !releaseStorePassword.isNullOrBlank() &&
@@ -29,10 +33,17 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 200
-        versionName = "2.0.0-rust-alpha.1"
+        versionName = "2.0.0-rust-native"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Preserve 16 KB page-aligned uncompressed ELF .so for Android 15+.
+            useLegacyPackaging = false
         }
     }
 
@@ -49,10 +60,24 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             // Fail closed: never sign release artifacts with the debug keystore.
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            }
+        }
+        create("sideload") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
         debug {

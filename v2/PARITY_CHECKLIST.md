@@ -148,3 +148,13 @@
   - `cargo test -p agentsdock-desktop-host`: **4 / 4 PASS** (updater SemVer + SHA-256 download, BrowserProxy SSRF + SOCKS5 reject, HTTP 206 Range media seek `bytes=0-15`/`bytes=16-31`, live Team Hub enable -> bootstrap -> bulletin + Secure Peer E2E against embedded `agentsdock-server-rs`).
   - `swift test`: **5 / 5 PASS**; `AgentsDockWebView.app` = **25 MB** (`8.6 MB` binary + `16 MB` renderer), `.pkg` = **8.9 MB**, `codesign --verify --deep --strict` + `privacy_hits=0`.
   - Live real-WebKit E2E (`AgentsDockWebView --smoke-test` vs Hub 7851): **PASS** (`errors=0`, `hostRssKB=103600` / **101.2 MiB**, `windows=2`, `sessionCount=456`, `hotkeyOk=true`, `updaterTrack="beta"`, `browserProxyOk=true`, `securePeerOk=true`, `zedFoldersCount=4`).
+
+## 13. Stage 4: Ultra-Slim Native Android Kotlin Compose + Rust JNI APK (`v2/android/`, 2026-12-06)
+
+- [x] **Zero React Native / Zero Hermes / R8 + Resource Shrinking (`v2/android/`, `v2/scripts/build_android_v2_apk.sh`)**:
+  - Enabled R8 full minification (`isMinifyEnabled = true`, `isShrinkResources = true`) with `app/proguard-rules.pro` preserving all 13 `NativeBridge` JNI entrypoints and `useLegacyPackaging = false` preserving 16 KB ELF (`0x4000`) alignment for `libagentsdock_core.so`.
+  - Added adaptive foreground auto-sync (`AgentsDockRepository.setForeground`, 1.5s active / 6s idle / exponential backoff), `agentsdock://pair?...` deep-link + clipboard URL/JSON import (`PairingUrlParser`), multi-profile switcher/remover in `SettingsModal`, full `SessionActionsModal` (Pin/Unpin, Rename, Mark Read/Unread, Fork, Archive/Unarchive, Pin Latest Event, Delete), `Arch` filter pill, queued turn `Steer`, Jobs toggle & Pin removal.
+- [x] **Size Audit, Unit Tests & Live Android 35 Emulator E2E (`agentsdock_fold`)**:
+  - `./gradlew testDebugUnitTest`: **PASS** (including `PairingUrlParser` deep-link / fragment / JSON / unsafe-scheme rejection).
+  - **`v2/dist/AgentsDock-v2-native-arm64.apk`**: **7.2 MB** (**7.19 MiB** compressed / **8.72 MiB** raw — **-95.3% / 21.4× smaller** than original 154 MB RN APK; `lib/` = 5.69 MiB 16 KB aligned `libagentsdock_core.so`, `dex` = 0.92 MiB, `res` = 0.55 MiB, `assets` = 0.00 MiB, `privacy_hits=0`).
+  - **Live Android 35 Emulator E2E against Hub 7851**: installed & launched via `agentsdock://pair?...` (`PID 13103`, **817 ms** cold start, **52.1 MB** `TOTAL PSS`, zero crashes); verified `Loaded AgentsDock v2 native core (2.0.0-rust-jni-adk2)`, `Synced via adk2_quic` over UDP 7852 (`82 chats · ADK2QUIC`), and live tap-to-open chat timeline rendering with Rust-parsed Markdown & collapsible tool traces.

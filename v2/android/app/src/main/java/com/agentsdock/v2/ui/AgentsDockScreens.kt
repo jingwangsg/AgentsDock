@@ -52,6 +52,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
     var showChatScreen by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
+    var managingSession by remember { mutableStateOf<SessionUi?>(null) }
     var activeTab by remember { mutableStateOf(MobileTab.Chat) }
     var searchQuery by remember(snap.activeProfileId) { mutableStateOf("") }
     var draftText by remember(snap.activeProfileId, snap.activeSessionId) { mutableStateOf(snap.draft) }
@@ -107,6 +108,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                             repo.search(it)
                         },
                         onSelectSession = selectSessionWithDraft,
+                        onManageSession = { managingSession = it },
                         onSelectSurface = openSurface,
                         onSync = { repo.syncNow() },
                         onNewChat = { showNewChat = true },
@@ -132,6 +134,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                         showBack = false,
                         onBack = {},
                         onSelectSession = selectSessionWithDraft,
+                        onManageSession = { managingSession = it },
                         repo = repo
                     )
                 }
@@ -153,6 +156,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                         selectSessionWithDraft(sid)
                         showChatScreen = true
                     },
+                    onManageSession = { managingSession = it },
                     onSelectSurface = openSurface,
                     onSync = { repo.syncNow() },
                     onNewChat = { showNewChat = true },
@@ -179,6 +183,7 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                         showChatScreen = false
                     },
                     onSelectSession = selectSessionWithDraft,
+                    onManageSession = { managingSession = it },
                     repo = repo
                 )
             }
@@ -206,6 +211,15 @@ fun AgentsDockRootScreen(repo: AgentsDockRepository) {
                 repo = repo
             )
         }
+
+        managingSession?.let { target ->
+            SessionActionsModal(
+                session = target,
+                palette = palette,
+                onDismiss = { managingSession = null },
+                repo = repo
+            )
+        }
     }
 }
 
@@ -219,6 +233,7 @@ private fun SidebarScreen(
     onFilterChange: (String) -> Unit,
     onSearchChange: (String) -> Unit,
     onSelectSession: (String) -> Unit,
+    onManageSession: (SessionUi) -> Unit,
     onSelectSurface: (SurfaceUi) -> Unit,
     onSync: () -> Unit,
     onNewChat: () -> Unit,
@@ -227,11 +242,12 @@ private fun SidebarScreen(
     val activeSessions = remember(snap.sessions, snap.folderOrder, filterMode) {
         val folderRanks = snap.folderOrder.withIndex().associate { (i, name) -> name to i }
         snap.sessions.filter { s ->
-            !s.archived && when (filterMode) {
-                "running" -> s.running
-                "unread" -> s.unread
-                "emergency" -> s.emergency?.status == "active"
-                else -> true
+            when (filterMode) {
+                "archived" -> s.archived
+                "running" -> !s.archived && s.running
+                "unread" -> !s.archived && s.unread
+                "emergency" -> !s.archived && s.emergency?.status == "active"
+                else -> !s.archived
             }
         }.sortedWith(
             compareByDescending<SessionUi> { it.pinned }
@@ -356,9 +372,9 @@ private fun SidebarScreen(
         // Fleet filter pills (essential when tracking up to 1,000 concurrent agents!)
         Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            listOf("all" to "All", "running" to "Running", "unread" to "Unread", "emergency" to "Alert").forEach { (key, label) ->
+            listOf("all" to "All", "running" to "Run", "unread" to "Unread", "emergency" to "Alert", "archived" to "Arch").forEach { (key, label) ->
                 val active = filterMode == key
                 Box(
                     modifier = Modifier
@@ -451,6 +467,14 @@ private fun SidebarScreen(
                             sess.unread ->
                                 Box(Modifier.size(8.dp).clip(CircleShape).background(palette.blue))
                         }
+                        Text(
+                            text = "⋯",
+                            color = palette.muted,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clickable { onManageSession(sess) }
+                                .padding(start = 6.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
+                        )
                     }
                 }
                 if (snap.surfaces.isNotEmpty()) {
@@ -572,6 +596,7 @@ private fun ChatDetailScreen(
     showBack: Boolean,
     onBack: () -> Unit,
     onSelectSession: (String) -> Unit,
+    onManageSession: (SessionUi) -> Unit,
     repo: AgentsDockRepository
 ) {
     val sess = snap.activeSession
@@ -611,6 +636,14 @@ private fun ChatDetailScreen(
                     fontFamily = LilexMonoFamily,
                     fontSize = 11.sp,
                     maxLines = 1
+                )
+            }
+            if (sess != null) {
+                Text(
+                    text = "⋯",
+                    color = palette.muted,
+                    fontSize = 18.sp,
+                    modifier = Modifier.clickable { onManageSession(sess) }.padding(horizontal = 6.dp)
                 )
             }
             Text(
@@ -936,15 +969,53 @@ private fun ChatDetailScreen(
                 MobileTab.Pinned -> {
                     LazyColumn(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(snap.pins, key = { "pin:${it.id}" }) { pin ->
-                            Column(
+                            Row(
                                 Modifier
                                     .fillMaxWidth()
                                     .background(palette.surface, RoundedCornerShape(ZedRadii.compact))
                                     .border(1.dp, palette.border, RoundedCornerShape(ZedRadii.compact))
-                                    .padding(10.dp)
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(pin.label.ifBlank { "Pinned item" }, color = palette.text, fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                                Text("seq #${pin.eventSeq}", color = palette.faint, fontFamily = LilexMonoFamily, fontSize = 11.sp)
+                                Column(Modifier.weight(1f)) {
+                                    Text(pin.label.ifBlank { "Pinned item" }, color = palette.text, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                    Text("seq #${pin.eventSeq}", color = palette.faint, fontFamily = LilexMonoFamily, fontSize = 11.sp)
+                                }
+                                Text(
+                                    text = "×",
+                                    color = palette.muted,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.clickable { repo.removePin(pin.sessionId, pin.id) }.padding(horizontal = 6.dp)
+                                )
+                            }
+                        }
+                        if (snap.jobs.isNotEmpty()) {
+                            item(key = "__hdr_jobs__") {
+                                Text("JOBS (${snap.jobs.size})", color = palette.faint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            items(snap.jobs, key = { "job:${it.id}" }) { job ->
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(palette.surface, RoundedCornerShape(ZedRadii.compact))
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(job.title, color = palette.text, fontWeight = FontWeight.Medium, fontSize = 12.5.sp)
+                                        Text("${job.cron} · ${job.nextRun}", color = palette.faint, fontFamily = LilexMonoFamily, fontSize = 10.5.sp)
+                                    }
+                                    Text(
+                                        text = if (job.enabled) "ON" else "OFF",
+                                        color = if (job.enabled) palette.green else palette.muted,
+                                        fontFamily = LilexMonoFamily,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clickable { repo.toggleJob(job.id, !job.enabled) }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                         if (snap.files.isNotEmpty()) {
@@ -1070,6 +1141,14 @@ private fun ChatDetailScreen(
                                 )
                             }
                             if (sess != null) {
+                                Text(
+                                    text = "⚡",
+                                    color = palette.blue,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .clickable { repo.steerQueuedTurn(sess.id, q.id) }
+                                        .padding(horizontal = 4.dp)
+                                )
                                 Text(
                                     text = "×",
                                     color = palette.red,

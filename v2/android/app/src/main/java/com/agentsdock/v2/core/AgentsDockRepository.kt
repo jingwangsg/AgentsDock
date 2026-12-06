@@ -28,6 +28,8 @@ class AgentsDockRepository(
     private val closed = AtomicBoolean(false)
     private val syncing = AtomicBoolean(false)
     private val pendingSync = AtomicBoolean(false)
+    private val foreground = AtomicBoolean(true)
+    private var consecutiveFailures = 0
     private val snapshotLock = Any()
 
     private val _snapshot = MutableStateFlow(EngineSnapshotUi())
@@ -58,6 +60,15 @@ class AgentsDockRepository(
         refreshSync()
         injectStoredKeystoreTokens(_snapshot.value.profiles)
         startNotificationPolling()
+        startAdaptiveAutoSync()
+    }
+
+    fun setForeground(active: Boolean) {
+        val was = foreground.getAndSet(active)
+        if (active && !was) {
+            consecutiveFailures = 0
+            syncNow()
+        }
     }
 
     private fun injectStoredKeystoreTokens(profiles: List<ServerProfileUi>) {
@@ -138,9 +149,11 @@ class AgentsDockRepository(
                 val parsed = JSONObject(raw)
                 if (_snapshot.value.activeProfileId == startedProfileId) {
                     _statusLine.value = if (parsed.optBoolean("ok", false)) {
+                        consecutiveFailures = 0
                         val d = parsed.optJSONObject("data")
                         "Synced via ${d?.optCleanString("transport", "adk2") ?: "adk2"}"
                     } else {
+                        consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(5)
                         "Offline / cached (${parsed.optCleanString("error", "unreachable")})"
                     }
                 }
@@ -169,11 +182,178 @@ class AgentsDockRepository(
         scope.launch {
             while (isActive && !closed.get()) {
                 delay(5000L)
-                if (!closed.get()) {
+                if (!closed.get() && foreground.get()) {
                     pollNotificationsInternal()
                 }
             }
         }
+    }
+
+    private fun startAdaptiveAutoSync() {
+        scope.launch {
+            while (isActive && !closed.get()) {
+                val snap = _snapshot.value
+                val baseMs = when {
+                    !foreground.get() -> 15_000L
+                    snap.activeSession?.running == true -> 1_500L
+                    else -> 6_000L
+                }
+                val delayMs = if (consecutiveFailures > 0) {
+                    (3_000L shl (consecutiveFailures - 1).coerceAtMost(3)).coerceAtMost(30_000L)
+                } else {
+                    baseMs
+                }
+                delay(delayMs)
+                if (!closed.get() && foreground.get() && _snapshot.value.profiles.isNotEmpty()) {
+                    syncNowInternal()
+                }
+            }
+        }
+    }
+
+    fun selectProfile(profileId: String) {
+        if (closed.get()) return
+        consecutiveFailures = 0
+        scope.launch {
+            if (closed.get()) return@launch
+            val res = dispatchSync(JSONObject().put("type", "select_profile").put("profile_id", profileId))
+            if (res.optBoolean("ok", false)) {
+                syncNowInternal()
+            }
+        }
+    }
+
+    fun deleteProfile(profileId: String) {
+        if (closed.get()) return
+        tokenStore.deleteToken(profileId)
+        dispatchAsync(JSONObject().put("type", "delete_profile").put("profile_id", profileId), thenSync = false)
+    }
+
+    fun importPairingUrl(raw: String): Boolean {
+        val parsed = PairingUrlParser.parse(raw) ?: return false
+        val id = "paired-" + parsed.serverUrl.hashCode().toUInt().toString(16)
+        val existing = _snapshot.value.profiles.firstOrNull {
+            it.serverUrl.trimEnd('/') == parsed.serverUrl.trimEnd('/')
+        }
+        val profile = ServerProfileUi(
+            id = existing?.id ?: id,
+            name = parsed.name,
+            serverUrl = parsed.serverUrl,
+            quicAddr = parsed.quicAddr,
+            certFingerprintSha256 = parsed.certFingerprintSha256,
+            accessToken = "",
+            serverIdentity = existing?.serverIdentity,
+            preferredTransport = if (parsed.quicAddr != null) "adk2quic" else "adk2quic",
+            bandwidthMode = _snapshot.value.bandwidthMode
+        )
+        consecutiveFailures = 0
+        saveProfile(profile, accessToken = parsed.accessToken, select = true)
+        return true
+    }
+
+    fun patchSession(
+        sessionId: String,
+        title: String? = null,
+        pinned: Boolean? = null,
+        archived: Boolean? = null,
+        manualUnread: Boolean? = null,
+        folder: String? = null
+    ) {
+        dispatchAsync(
+            JSONObject().apply {
+                put("type", "patch_session")
+                put("session_id", sessionId)
+                if (title != null) put("title", title)
+                if (pinned != null) put("pinned", pinned)
+                if (archived != null) put("archived", archived)
+                if (manualUnread != null) put("manual_unread", manualUnread)
+                if (folder != null) put("folder", folder)
+            },
+            thenSync = true
+        )
+    }
+
+    fun deleteSession(sessionId: String) {
+        dispatchAsync(
+            JSONObject().put("type", "delete_session").put("session_id", sessionId),
+            thenSync = true
+        )
+    }
+
+    fun forkSession(sessionId: String, title: String? = null) {
+        dispatchAsync(
+            JSONObject().apply {
+                put("type", "fork_session")
+                put("source_session_id", sessionId)
+                if (!title.isNullOrBlank()) put("title", title)
+            },
+            thenSync = true
+        )
+    }
+
+    fun markRead(sessionId: String) {
+        dispatchAsync(
+            JSONObject().put("type", "mark_read").put("session_id", sessionId),
+            thenSync = true
+        )
+    }
+
+    fun steerQueuedTurn(sessionId: String, queuedId: String) {
+        dispatchAsync(
+            JSONObject().apply {
+                put("type", "steer_queued_turn")
+                put("session_id", sessionId)
+                put("queued_id", queuedId)
+            },
+            thenSync = true
+        )
+    }
+
+    fun addPin(sessionId: String, eventSeq: Long, label: String) {
+        dispatchAsync(
+            JSONObject().apply {
+                put("type", "add_pin")
+                put("session_id", sessionId)
+                put("event_seq", eventSeq)
+                put("label", label.ifBlank { "Pinned #$eventSeq" })
+            },
+            thenSync = true
+        )
+    }
+
+    fun removePin(sessionId: String, pinId: String) {
+        dispatchAsync(
+            JSONObject().apply {
+                put("type", "remove_pin")
+                put("session_id", sessionId)
+                put("pin_id", pinId)
+            },
+            thenSync = true
+        )
+    }
+
+    fun toggleJob(jobId: String, enabled: Boolean) {
+        dispatchAsync(
+            JSONObject().apply {
+                put("type", "toggle_job")
+                put("job_id", jobId)
+                put("enabled", enabled)
+            },
+            thenSync = true
+        )
+    }
+
+    fun createSurface(kind: String, name: String, url: String? = null, folder: String = "General") {
+        dispatchAsync(
+            JSONObject().apply {
+                put("type", "create_surface")
+                put("kind", kind)
+                put("folder", folder)
+                if (name.isNotBlank()) put("name", name.trim())
+                if (!url.isNullOrBlank()) put("url", url.trim())
+            },
+            thenSync = true
+        )
     }
 
     fun saveProfile(profile: ServerProfileUi, accessToken: String?, select: Boolean = false) {

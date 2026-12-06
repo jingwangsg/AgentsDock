@@ -243,4 +243,32 @@ class ParityUnitTest {
         assertEquals(0xFFEBEBEC.toInt(), ZedOneLight.background.value.shr(32).toInt())
         assertEquals(0xFFFAFAFA.toInt(), ZedOneLight.surface.value.shr(32).toInt())
     }
+
+    @Test
+    fun pairingUrlParserSupportsDeepLinksHttpFragmentsAndJsonWhileBlockingUnsafeSchemes() {
+        val deep = PairingUrlParser.parse(
+            "agentsdock://pair?url=http%3A%2F%2F127.0.0.1%3A7851&token=sec123&quic=127.0.0.1:7852&name=Rust%20Hub"
+        )
+        assertNotNull(deep)
+        assertEquals("http://127.0.0.1:7851", deep!!.serverUrl)
+        assertEquals("sec123", deep.accessToken)
+        assertEquals("127.0.0.1:7852", deep.quicAddr)
+        assertEquals("Rust Hub", deep.name)
+
+        val frag = PairingUrlParser.parse("https://hub.example.com:7851/#token=tok_frag&name=Lab")
+        assertNotNull(frag)
+        assertEquals("https://hub.example.com:7851", frag!!.serverUrl)
+        assertEquals("tok_frag", frag.accessToken)
+        assertEquals("Lab", frag.name)
+
+        val json = PairingUrlParser.parse("""{"url":"http://10.0.0.5:7851/","token":"jt","quic_addr":"10.0.0.5:7852"}""")
+        assertNotNull(json)
+        assertEquals("http://10.0.0.5:7851", json!!.serverUrl)
+        assertEquals("jt", json.accessToken)
+        assertEquals("10.0.0.5:7852", json.quicAddr)
+
+        // Unsafe schemes must fail closed.
+        assertNull(PairingUrlParser.parse("agentsdock://pair?url=file%3A%2F%2F%2Fetc%2Fpasswd&token=x"))
+        assertNull(PairingUrlParser.parse("javascript:alert(1)"))
+    }
 }

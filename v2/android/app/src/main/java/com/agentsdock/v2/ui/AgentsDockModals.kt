@@ -252,23 +252,87 @@ fun SettingsModal(
     onDismiss: () -> Unit,
     repo: AgentsDockRepository
 ) {
-    val activeProf = snap.activeProfile
-    val profKey = snap.activeProfileId ?: activeProf?.id ?: "default"
-    var name by remember(profKey) { mutableStateOf(activeProf?.name ?: "Local Hub") }
-    var url by remember(profKey) { mutableStateOf(activeProf?.serverUrl ?: "http://127.0.0.1:7850") }
-    var quic by remember(profKey) { mutableStateOf(activeProf?.quicAddr ?: "") }
-    var fingerprint by remember(profKey) { mutableStateOf(activeProf?.certFingerprintSha256 ?: "") }
-    var token by remember(profKey) { mutableStateOf(repo.readStoredToken(profKey)) }
+    var creatingNew by remember { mutableStateOf(false) }
+    val activeProf = if (creatingNew) null else snap.activeProfile
+    val profKey = if (creatingNew) "profile-" + System.currentTimeMillis() else (snap.activeProfileId ?: activeProf?.id ?: "default")
+    var name by remember(profKey, creatingNew) { mutableStateOf(activeProf?.name ?: "Local Hub") }
+    var url by remember(profKey, creatingNew) { mutableStateOf(activeProf?.serverUrl ?: "http://127.0.0.1:7851") }
+    var quic by remember(profKey, creatingNew) { mutableStateOf(activeProf?.quicAddr ?: "") }
+    var fingerprint by remember(profKey, creatingNew) { mutableStateOf(activeProf?.certFingerprintSha256 ?: "") }
+    var token by remember(profKey, creatingNew) { mutableStateOf(if (creatingNew) "" else repo.readStoredToken(profKey)) }
+    var pairingInput by remember { mutableStateOf("") }
+    var pairingStatus by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.background,
-        title = { Text("Settings · Hub & Bandwidth", color = palette.text) },
+        title = { Text("Settings · Hubs & Bandwidth", color = palette.text) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (snap.profiles.isNotEmpty()) {
+                    Text("Saved Hubs", color = palette.muted, fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        snap.profiles.forEach { p ->
+                            val selected = !creatingNew && p.id == snap.activeProfileId
+                            Box(
+                                modifier = Modifier
+                                    .background(if (selected) palette.blue else palette.surface, RoundedCornerShape(4.dp))
+                                    .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        creatingNew = false
+                                        repo.selectProfile(p.id)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    p.name,
+                                    color = if (selected) palette.textOnAccent else palette.text,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(if (creatingNew) palette.blue else palette.surface, RoundedCornerShape(4.dp))
+                                .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+                                .clickable { creatingNew = true }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text("+ Add", color = if (creatingNew) palette.textOnAccent else palette.blue, fontSize = 11.5.sp)
+                        }
+                    }
+                }
+
+                // Quick Pairing URL / JSON import (agentsdock://pair?..., https://...#token=..., or JSON)
+                OutlinedTextField(
+                    value = pairingInput,
+                    onValueChange = { pairingInput = it; pairingStatus = null },
+                    label = { Text("Quick Import Pairing URL / JSON") },
+                    singleLine = true
+                )
+                if (pairingInput.isNotBlank()) {
+                    TextButton(onClick = {
+                        val ok = repo.importPairingUrl(pairingInput)
+                        if (ok) {
+                            pairingInput = ""
+                            onDismiss()
+                        } else {
+                            pairingStatus = "Unrecognized pairing URL (expected agentsdock://pair?... or http(s)://...)"
+                        }
+                    }) {
+                        Text("Import & Connect", color = palette.blue, fontSize = 12.sp)
+                    }
+                }
+                pairingStatus?.let { msg ->
+                    Text(msg, color = palette.red, fontSize = 11.5.sp)
+                }
+
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile Name") })
                 OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("HTTP URL") })
                 OutlinedTextField(value = quic, onValueChange = { quic = it }, label = { Text("QUIC Addr (optional)") })
@@ -303,6 +367,14 @@ fun SettingsModal(
                         }
                     }
                 }
+                if (!creatingNew && snap.profiles.size > 1 && activeProf != null) {
+                    TextButton(onClick = {
+                        repo.deleteProfile(activeProf.id)
+                        onDismiss()
+                    }) {
+                        Text("Remove Profile", color = palette.red, fontSize = 12.sp)
+                    }
+                }
             }
         },
         confirmButton = {
@@ -313,17 +385,17 @@ fun SettingsModal(
                 val updated = ServerProfileUi(
                     id = profKey,
                     name = trimmedName,
-                    serverUrl = url.trim().ifBlank { "http://127.0.0.1:7850" },
+                    serverUrl = url.trim().ifBlank { "http://127.0.0.1:7851" },
                     quicAddr = trimmedQuic,
                     certFingerprintSha256 = trimmedFp,
                     accessToken = "",
                     serverIdentity = activeProf?.serverIdentity,
                     sshHost = activeProf?.sshHost,
                     hidden = activeProf?.hidden ?: false,
-                    preferredTransport = if (trimmedQuic != null) "adk2quic" else "legacyhttpws",
+                    preferredTransport = if (trimmedQuic != null) "adk2quic" else "adk2quic",
                     bandwidthMode = snap.bandwidthMode
                 )
-                repo.saveProfile(updated, accessToken = token, select = false)
+                repo.saveProfile(updated, accessToken = token, select = creatingNew)
                 onDismiss()
             }) { Text("Save & Sync", color = palette.blue) }
         },
@@ -331,6 +403,97 @@ fun SettingsModal(
             TextButton(onClick = onDismiss) { Text("Close", color = palette.muted) }
         }
     )
+}
+
+@Composable
+fun SessionActionsModal(
+    session: SessionUi,
+    palette: ZedPalette,
+    onDismiss: () -> Unit,
+    repo: AgentsDockRepository
+) {
+    var titleInput by remember(session.id) { mutableStateOf(session.title) }
+    var confirmDelete by remember(session.id) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.background,
+        title = { Text("Manage Chat", color = palette.text, fontFamily = IbmPlexSansFamily) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = titleInput,
+                    onValueChange = { titleInput = it },
+                    label = { Text("Title") },
+                    singleLine = true
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionPill(if (session.pinned) "Unpin" else "Pin", palette) {
+                        repo.patchSession(session.id, pinned = !session.pinned)
+                        onDismiss()
+                    }
+                    ActionPill(if (session.unread) "Mark Read" else "Mark Unread", palette) {
+                        if (session.unread) repo.markRead(session.id)
+                        else repo.patchSession(session.id, manualUnread = true)
+                        onDismiss()
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionPill("Fork Chat", palette) {
+                        repo.forkSession(session.id, "${session.title} (fork)")
+                        onDismiss()
+                    }
+                    ActionPill(if (session.archived) "Unarchive" else "Archive", palette) {
+                        repo.patchSession(session.id, archived = !session.archived)
+                        onDismiss()
+                    }
+                }
+                if (session.latestEventSeq > 0) {
+                    ActionPill("Pin Latest Event (#${session.latestEventSeq})", palette) {
+                        repo.addPin(session.id, session.latestEventSeq, session.title)
+                        onDismiss()
+                    }
+                }
+                if (!confirmDelete) {
+                    TextButton(onClick = { confirmDelete = true }) {
+                        Text("Delete Chat...", color = palette.red, fontSize = 12.sp)
+                    }
+                } else {
+                    TextButton(onClick = {
+                        repo.deleteSession(session.id)
+                        onDismiss()
+                    }) {
+                        Text("Confirm Permanent Delete", color = palette.red, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val trimmed = titleInput.trim()
+                if (trimmed.isNotEmpty() && trimmed != session.title) {
+                    repo.patchSession(session.id, title = trimmed)
+                }
+                onDismiss()
+            }) { Text("Save", color = palette.blue) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.muted) }
+        }
+    )
+}
+
+@Composable
+private fun ActionPill(label: String, palette: ZedPalette, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .background(palette.surface, RoundedCornerShape(4.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(4.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Text(label, color = palette.text, fontSize = 12.sp)
+    }
 }
 
 private fun escapeHtml(text: String): String =
