@@ -53,7 +53,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key>
   <string>AgentsDockV2</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentsDock v2</string>
+  <string>AgentsDockV2</string>
   <key>CFBundleIdentifier</key>
   <string>com.zhengyiluo.AgentsDockV2</string>
   <key>CFBundleVersion</key>

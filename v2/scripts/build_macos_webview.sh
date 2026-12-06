@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Builds the lightweight native macOS WKWebView desktop app bundle & installer:
-#   v2/dist/AgentsDockWebView.app (~23 MB, zero Chromium, zero Node.js)
-#   v2/dist/AgentsDockWebView-2.0.0-mac-arm64.pkg (~11 MB)
+#   v2/dist/AgentsDockV2.app (~25 MB, zero Chromium, zero Node.js)
+#   v2/dist/AgentsDockV2-2.0.0-mac-arm64.pkg (~9 MB)
 #
 # Reuses the compiled React 19 UI (electron/out/renderer/) inside Apple's native
 # WKWebView backed by embedded Rust agentsdock-desktop-host + agentsdock-core (ADK2 QUIC + SQLite WAL).
@@ -10,7 +10,7 @@ set -euo pipefail
 V2_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$V2_ROOT/.." && pwd)"
 DIST="$V2_ROOT/dist"
-APP_NAME="AgentsDockWebView"
+APP_NAME="AgentsDockV2"
 APP_BUNDLE="$DIST/${APP_NAME}.app"
 PKG_PATH="$DIST/${APP_NAME}-2.0.0-mac-arm64.pkg"
 RENDERER_OUT="$REPO_ROOT/electron/out/renderer"
@@ -19,9 +19,14 @@ CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
 REMAP="--remap-path-prefix=${V2_ROOT}=/workspace --remap-path-prefix=${REPO_ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${HOME}=/src"
 
+CARGO_CMD=(cargo)
+if command -v rustup >/dev/null && rustup toolchain list | grep -q '^1\.98\.0'; then
+  CARGO_CMD=(cargo +1.98.0)
+fi
+
 mkdir -p "$DIST"
 
-if [[ ! -f "$RENDERER_OUT/index.html" ]]; then
+if [[ ! -f "$RENDERER_OUT/index.html" || "${REBUILD_RENDERER:-0}" == "1" ]]; then
   echo "==> [0/4] Building electron/out/renderer..."
   (cd "$REPO_ROOT/electron" && ./node_modules/.bin/electron-vite build)
 fi
@@ -29,11 +34,11 @@ fi
 echo "==> [1/4] Building Rust agentsdock-desktop-host staticlib (--profile release-client)..."
 (
   cd "$V2_ROOT"
-  RUSTFLAGS="$REMAP" cargo build --profile release-client -p agentsdock-desktop-host
+  RUSTFLAGS="$REMAP" "${CARGO_CMD[@]}" build --profile release-client -p agentsdock-desktop-host
 )
 ls -lh "$V2_ROOT/target/release-client/libagentsdock_desktop_host.a"
 
-echo "==> [2/4] Building Swift 6 WKWebView shell (AgentsDockWebView, release)..."
+echo "==> [2/4] Building Swift 6 WKWebView shell (AgentsDockWebView -> ${APP_NAME}, release)..."
 (
   cd "$V2_ROOT/macos"
   swift build -c release --product AgentsDockWebView
@@ -61,17 +66,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentsDock</string>
+  <string>AgentsDockV2</string>
   <key>CFBundleExecutable</key>
-  <string>AgentsDockWebView</string>
+  <string>AgentsDockV2</string>
   <key>CFBundleIconFile</key>
   <string>AgentsDock</string>
   <key>CFBundleIdentifier</key>
-  <string>com.zhengyiluo.AgentsDock.webview</string>
+  <string>com.zhengyiluo.AgentsDockV2</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>AgentsDock</string>
+  <string>AgentsDockV2</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -99,7 +104,7 @@ rm -f "$PKG_PATH"
 pkgbuild \
   --component "$APP_BUNDLE" \
   --install-location "/Applications" \
-  --identifier "com.zhengyiluo.AgentsDock.webview" \
+  --identifier "com.zhengyiluo.AgentsDockV2" \
   --version "2.0.0" \
   "$PKG_PATH"
 

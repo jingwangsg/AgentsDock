@@ -45,7 +45,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             fputs("ERROR: \(msg)\n", stderr)
             if isSmokeTest { exit(2) }
             let alert = NSAlert()
-            alert.messageText = "AgentsDock failed to start"
+            alert.messageText = "AgentsDockV2 failed to start"
             alert.informativeText = msg
             alert.runModal()
             NSApp.terminate(nil)
@@ -165,13 +165,13 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             backing: .buffered,
             defer: false
         )
-        window.title = "AgentsDock"
+        window.title = "AgentsDockV2"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.setFrameAutosaveName("AgentsDockWebViewMainWindow")
-        if !window.setFrameUsingName("AgentsDockWebViewMainWindow") {
+        window.setFrameAutosaveName("AgentsDockV2MainWindow")
+        if !window.setFrameUsingName("AgentsDockV2MainWindow") {
             window.center()
         }
 
@@ -195,7 +195,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             backing: .buffered,
             defer: false
         )
-        win.title = "AgentsDock"
+        win.title = "AgentsDockV2"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isReleasedWhenClosed = false
@@ -221,10 +221,10 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         // App menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About AgentsDock", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About AgentsDockV2", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide AgentsDock", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "Quit AgentsDock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Hide AgentsDockV2", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Quit AgentsDockV2", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -341,7 +341,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
 
         case "native:notify":
             if let payload = args.first as? [String: Any] {
-                let title = (payload["title"] as? String) ?? "AgentsDock"
+                let title = (payload["title"] as? String) ?? "AgentsDockV2"
                 let text = (payload["body"] as? String) ?? ""
                 let content = UNMutableNotificationContent()
                 content.title = title
@@ -586,7 +586,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
             return custom
         }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("AgentsDockWebView").path
+        return appSupport.appendingPathComponent("AgentsDockV2").path
     }
 
     private func resolveRendererDir(env: [String: String]) -> String {
