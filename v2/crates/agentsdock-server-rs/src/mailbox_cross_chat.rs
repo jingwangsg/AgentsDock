@@ -9,6 +9,7 @@ use crate::agent_authority::{
 use crate::auth_middleware::ApiError;
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir, load_all_events_asc};
+use crate::unified_db::UnifiedMetaDb;
 use agentsdock_proto::{Backend, Event};
 use anyhow::Result;
 use axum::extract::{Path, Query, Request, State};
@@ -18,11 +19,10 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +34,6 @@ pub const MAX_PAGE_ITEMS: i64 = 25;
 pub const HANDOVER_TEMPLATE_MAX_CHARS: usize = 32_000;
 
 const SCHEMA_SQL: &str = "
-PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS cross_chat_envelopes (
     id TEXT PRIMARY KEY, source_session_id TEXT NOT NULL, target_session_id TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'instruction', delivery_mode TEXT NOT NULL DEFAULT 'mailbox',
@@ -86,6 +85,17 @@ CREATE TABLE IF NOT EXISTS handover_preferences (
 );
 ";
 
+const MAILBOX_CROSS_CHAT_TABLES: &[&str] = &[
+    "cross_chat_envelopes",
+    "chat_mailbox_reads",
+    "chat_mailbox_messages",
+    "chat_mailbox_read_pages",
+    "chat_mailbox_wakes",
+    "agent_handoff_routes",
+    "cross_chat_exchanges",
+    "handover_preferences",
+];
+
 fn db_err(e: impl std::fmt::Display) -> ApiError { ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
 fn res_json(r: Result<Value, ApiError>) -> Response { match r { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(e) => e.into_response() } }
 fn new_id(prefix: &str, len: usize) -> String { format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..len]) }
@@ -93,28 +103,21 @@ fn new_id(prefix: &str, len: usize) -> String { format!("{prefix}_{}", &Uuid::ne
 pub struct CrossChatMailbox {
     store: Arc<ServerStore>,
     registry: Arc<AgentAuthorityRegistry>,
-    db: Mutex<Connection>,
+    db: Arc<UnifiedMetaDb>,
     live_waiters: Mutex<HashMap<(String, String), watch::Sender<Option<Value>>>>,
 }
 
 impl CrossChatMailbox {
     pub fn open(store: Arc<ServerStore>, registry: Arc<AgentAuthorityRegistry>, state_dir: PathBuf) -> Result<Arc<Self>> {
-        fs::create_dir_all(&state_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
-        }
-        let db_path = state_dir.join("cross_chat.sqlite3");
-        let conn = Connection::open(&db_path)?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
-        }
+        let db = UnifiedMetaDb::open_for_state_dir(&state_dir)?;
+        db.init_subsystem_once("mailbox_cross_chat", |conn| conn.execute_batch(SCHEMA_SQL))?;
+        db.migrate_legacy_file_once(
+            "mailbox_cross_chat",
+            &state_dir.join("cross_chat.sqlite3"),
+            MAILBOX_CROSS_CHAT_TABLES,
+        )?;
         Ok(Arc::new(Self {
-            store, registry, db: Mutex::new(conn),
+            store, registry, db,
             live_waiters: Mutex::new(HashMap::new()),
         }))
     }
@@ -125,15 +128,19 @@ impl CrossChatMailbox {
         Self::open(store, reg, dir)
     }
 
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { &self.db }
+
     fn effective_handover_and_archive(&self, target_sid: &str, route_flag: bool) -> bool {
         route_flag || self.store.get_session(target_sid).ok().flatten().is_some_and(|s| s.handover_and_archive)
     }
 
     pub fn list_routes(&self, source_sid: &str) -> Result<Vec<Value>, ApiError> {
         if self.store.get_session(source_sid).map_err(db_err)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "session not found")); }
-        let conn = self.db.lock();
-        let mut stmt = conn.prepare("SELECT route_id,target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at,updated_at FROM agent_handoff_routes WHERE source_session_id=?1 AND revoked_at IS NULL ORDER BY created_at ASC").map_err(db_err)?;
-        let rows: Vec<(String, String, String, String, String, u64, i64, String, String)> = stmt.query_map([source_sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).map_err(db_err)?.filter_map(Result::ok).collect();
+        let rows: Vec<(String, String, String, String, String, u64, i64, String, String)> = self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT route_id,target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at,updated_at FROM agent_handoff_routes WHERE source_session_id=?1 AND revoked_at IS NULL ORDER BY created_at ASC").map_err(db_err)?;
+            let out: Vec<_> = stmt.query_map([source_sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).map_err(db_err)?.filter_map(Result::ok).collect();
+            Ok::<_, ApiError>(out)
+        })?;
         Ok(rows.into_iter().map(|(rid, target, pair, alias, actions_j, rev, ha, ca, ua)| {
             let actions: Vec<String> = serde_json::from_str(&actions_j).unwrap_or_else(|_| vec!["instruction".into()]);
             let effective_ha = self.effective_handover_and_archive(&target, ha != 0);
@@ -150,104 +157,115 @@ impl CrossChatMailbox {
         let clean_alias = alias.trim();
         if clean_alias.is_empty() { return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "alias is required")); }
         let acts = if actions.is_empty() { vec!["instruction".to_string()] } else { actions };
-        let conn = self.db.lock();
-        let dup_alias: i64 = conn.query_row("SELECT COUNT(*) FROM agent_handoff_routes WHERE source_session_id=?1 AND alias=?2 AND revoked_at IS NULL", params![source_sid, clean_alias], |r| r.get(0)).unwrap_or(0);
-        if dup_alias > 0 { return Err(ApiError::detail(StatusCode::CONFLICT, "route alias is already configured")); }
-        let dup_target: i64 = conn.query_row("SELECT COUNT(*) FROM agent_handoff_routes WHERE source_session_id=?1 AND target_session_id=?2 AND revoked_at IS NULL", params![source_sid, target_sid], |r| r.get(0)).unwrap_or(0);
-        if dup_target > 0 { return Err(ApiError::detail(StatusCode::CONFLICT, "target chat is already configured")); }
         let (rid, pair_id, now) = (new_id("route", 32), new_id("pair", 32), Utc::now().to_rfc3339());
         let acts_json = serde_json::to_string(&acts).unwrap_or_else(|_| "[\"instruction\"]".into());
-        conn.execute("INSERT INTO agent_handoff_routes (route_id,source_session_id,target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?8,?8)", params![rid, source_sid, target_sid, pair_id, clean_alias, acts_json, i64::from(handover_and_archive), now]).map_err(db_err)?;
+        self.db.write(|conn| {
+            let dup_alias: i64 = conn.query_row("SELECT COUNT(*) FROM agent_handoff_routes WHERE source_session_id=?1 AND alias=?2 AND revoked_at IS NULL", params![source_sid, clean_alias], |r| r.get(0)).unwrap_or(0);
+            if dup_alias > 0 { return Err(ApiError::detail(StatusCode::CONFLICT, "route alias is already configured")); }
+            let dup_target: i64 = conn.query_row("SELECT COUNT(*) FROM agent_handoff_routes WHERE source_session_id=?1 AND target_session_id=?2 AND revoked_at IS NULL", params![source_sid, target_sid], |r| r.get(0)).unwrap_or(0);
+            if dup_target > 0 { return Err(ApiError::detail(StatusCode::CONFLICT, "target chat is already configured")); }
+            conn.execute("INSERT INTO agent_handoff_routes (route_id,source_session_id,target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7,?8,?8)", params![rid, source_sid, target_sid, pair_id, clean_alias, acts_json, i64::from(handover_and_archive), now]).map_err(db_err)?;
+            Ok(())
+        })?;
         let effective_ha = self.effective_handover_and_archive(target_sid, handover_and_archive);
         Ok(json!({ "route_id": rid, "source_session_id": source_sid, "target_session_id": target_sid, "pair_id": pair_id, "alias": clean_alias, "actions": acts, "revision": 1u64, "handover_and_archive": effective_ha, "created_at": now, "updated_at": now }))
     }
 
     pub fn patch_route(&self, source_sid: &str, route_id: &str, expected_rev: u64, alias: Option<String>, actions: Option<Vec<String>>, handover_and_archive: Option<bool>) -> Result<Value, ApiError> {
-        let conn = self.db.lock();
-        let row = conn.query_row("SELECT target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at FROM agent_handoff_routes WHERE route_id=?1 AND source_session_id=?2 AND revoked_at IS NULL", params![route_id, source_sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, u64>(4)?, r.get::<_, i64>(5)?, r.get::<_, String>(6)?))).optional().map_err(db_err)?;
-        let Some((target, pair_id, cur_alias, cur_acts, cur_rev, cur_ha, created_at)) = row else { return Err(ApiError::detail(StatusCode::NOT_FOUND, "agent handoff route was not found")); };
-        if cur_rev != expected_rev { return Err(ApiError::route_revision_conflict(expected_rev, cur_rev)); }
-        let next_alias = alias.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or(cur_alias);
-        let next_acts = actions.unwrap_or_else(|| serde_json::from_str(&cur_acts).unwrap_or_else(|_| vec!["instruction".into()]));
-        let next_ha = handover_and_archive.unwrap_or(cur_ha != 0);
-        let (next_rev, now) = (cur_rev + 1, Utc::now().to_rfc3339());
-        conn.execute("UPDATE agent_handoff_routes SET alias=?1, actions_json=?2, revision_num=?3, handover_and_archive=?4, updated_at=?5 WHERE route_id=?6", params![next_alias, serde_json::to_string(&next_acts).unwrap_or_default(), next_rev, i64::from(next_ha), now, route_id]).map_err(db_err)?;
+        let (target, pair_id, next_alias, next_acts, next_rev, next_ha, created_at, now) = self.db.write(|conn| {
+            let row = conn.query_row("SELECT target_session_id,pair_id,alias,actions_json,revision_num,handover_and_archive,created_at FROM agent_handoff_routes WHERE route_id=?1 AND source_session_id=?2 AND revoked_at IS NULL", params![route_id, source_sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, u64>(4)?, r.get::<_, i64>(5)?, r.get::<_, String>(6)?))).optional().map_err(db_err)?;
+            let Some((target, pair_id, cur_alias, cur_acts, cur_rev, cur_ha, created_at)) = row else { return Err(ApiError::detail(StatusCode::NOT_FOUND, "agent handoff route was not found")); };
+            if cur_rev != expected_rev { return Err(ApiError::route_revision_conflict(expected_rev, cur_rev)); }
+            let next_alias = alias.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or(cur_alias);
+            let next_acts = actions.unwrap_or_else(|| serde_json::from_str(&cur_acts).unwrap_or_else(|_| vec!["instruction".into()]));
+            let next_ha = handover_and_archive.unwrap_or(cur_ha != 0);
+            let (next_rev, now) = (cur_rev + 1, Utc::now().to_rfc3339());
+            conn.execute("UPDATE agent_handoff_routes SET alias=?1, actions_json=?2, revision_num=?3, handover_and_archive=?4, updated_at=?5 WHERE route_id=?6", params![next_alias, serde_json::to_string(&next_acts).unwrap_or_default(), next_rev, i64::from(next_ha), now, route_id]).map_err(db_err)?;
+            Ok((target, pair_id, next_alias, next_acts, next_rev, next_ha, created_at, now))
+        })?;
         Ok(json!({ "route_id": route_id, "source_session_id": source_sid, "target_session_id": target, "pair_id": pair_id, "alias": next_alias, "actions": next_acts, "revision": next_rev, "handover_and_archive": self.effective_handover_and_archive(&target, next_ha), "created_at": created_at, "updated_at": now }))
     }
 
     pub fn revoke_route(&self, source_sid: &str, route_id: &str) -> Result<Value, ApiError> {
-        let changed = self.db.lock().execute("UPDATE agent_handoff_routes SET revoked_at=?1, updated_at=?1 WHERE route_id=?2 AND source_session_id=?3 AND revoked_at IS NULL", params![Utc::now().to_rfc3339(), route_id, source_sid]).map_err(db_err)?;
+        let changed = self.db.write(|conn| conn.execute("UPDATE agent_handoff_routes SET revoked_at=?1, updated_at=?1 WHERE route_id=?2 AND source_session_id=?3 AND revoked_at IS NULL", params![Utc::now().to_rfc3339(), route_id, source_sid])).map_err(db_err)?;
         if changed == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "agent handoff route was not found")); }
         Ok(json!({ "ok": true, "route_id": route_id, "revoked": true }))
     }
 
     pub fn store_mailbox_envelope(&self, source_sid: &str, target_sid: &str, pair_id: &str, run_id: &str, body: &str, reply_to: Option<&str>) -> Result<Value, ApiError> {
         let (env_id, now) = (new_id("mail", 32), Utc::now().to_rfc3339());
-        let conn = self.db.lock();
-        conn.execute("INSERT INTO cross_chat_envelopes (id,source_session_id,target_session_id,kind,delivery_mode,status,authorization_kind,authorization_pair_id,source_run_id,body,reply_to_message_id,created_at,updated_at) VALUES (?1,?2,?3,'instruction','mailbox','stored','configured_route',?4,?5,?6,?7,?8,?8)", params![env_id, source_sid, target_sid, pair_id, run_id, body, reply_to, now]).map_err(db_err)?;
-        conn.execute("INSERT INTO chat_mailbox_messages (message_id,source_session_id,target_session_id,pair_id,stored_at,in_reply_to_message_id) VALUES (?1,?2,?3,?4,?5,?6)", params![env_id, source_sid, target_sid, pair_id, now, reply_to]).map_err(db_err)?;
-        let seq = conn.last_insert_rowid();
-        // Durable coalesced wake reservation for target session.
-        let _ = conn.execute("INSERT INTO chat_mailbox_wakes (target_session_id,last_attempt_seq,through_seq,claim_id,state,updated_at) VALUES (?1,0,?2,?3,'reserved',?4) ON CONFLICT(target_session_id) DO UPDATE SET through_seq=MAX(through_seq,excluded.through_seq), state=CASE WHEN state='admitted' THEN state ELSE 'reserved' END, updated_at=excluded.updated_at", params![target_sid, seq, new_id("wake", 16), now]);
+        let seq = self.db.write(|conn| {
+            conn.execute("INSERT INTO cross_chat_envelopes (id,source_session_id,target_session_id,kind,delivery_mode,status,authorization_kind,authorization_pair_id,source_run_id,body,reply_to_message_id,created_at,updated_at) VALUES (?1,?2,?3,'instruction','mailbox','stored','configured_route',?4,?5,?6,?7,?8,?8)", params![env_id, source_sid, target_sid, pair_id, run_id, body, reply_to, now]).map_err(db_err)?;
+            conn.execute("INSERT INTO chat_mailbox_messages (message_id,source_session_id,target_session_id,pair_id,stored_at,in_reply_to_message_id) VALUES (?1,?2,?3,?4,?5,?6)", params![env_id, source_sid, target_sid, pair_id, now, reply_to]).map_err(db_err)?;
+            let seq = conn.last_insert_rowid();
+            // Durable coalesced wake reservation for target session.
+            let _ = conn.execute("INSERT INTO chat_mailbox_wakes (target_session_id,last_attempt_seq,through_seq,claim_id,state,updated_at) VALUES (?1,0,?2,?3,'reserved',?4) ON CONFLICT(target_session_id) DO UPDATE SET through_seq=MAX(through_seq,excluded.through_seq), state=CASE WHEN state='admitted' THEN state ELSE 'reserved' END, updated_at=excluded.updated_at", params![target_sid, seq, new_id("wake", 16), now]);
+            Ok::<_, ApiError>(seq)
+        })?;
         Ok(json!({ "message_id": env_id, "mailbox_seq": seq, "source_session_id": source_sid, "target_session_id": target_sid, "pair_id": pair_id, "status": "stored", "delivery_mode": "mailbox", "stored_at": now }))
     }
 
     /// Durable coalesced `chat_mailbox_wake` claim/admit + failure-status wake leg recording.
     pub fn claim_coalesced_wake(&self, target_sid: &str, run_id: &str) -> Result<Option<Value>, ApiError> {
-        let conn = self.db.lock();
-        let row = conn.query_row("SELECT through_seq, state, claim_id FROM chat_mailbox_wakes WHERE target_session_id=?1", [target_sid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))).optional().map_err(db_err)?;
-        let Some((through_seq, state, claim_id)) = row else { return Ok(None); };
-        if state.as_deref() == Some("admitted") { return Ok(None); }
-        let now = Utc::now().to_rfc3339();
-        let cid = claim_id.unwrap_or_else(|| new_id("wake", 16));
-        let _ = conn.execute("UPDATE chat_mailbox_wakes SET state='admitted', run_id=?1, last_attempt_seq=?2, claim_id=?3, updated_at=?4 WHERE target_session_id=?5", params![run_id, through_seq, cid, now, target_sid]);
-        Ok(Some(json!({ "target_session_id": target_sid, "claim_id": cid, "through_seq": through_seq, "run_id": run_id, "purpose": "chat_mailbox_wake" })))
+        self.db.write(|conn| {
+            let row = conn.query_row("SELECT through_seq, state, claim_id FROM chat_mailbox_wakes WHERE target_session_id=?1", [target_sid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))).optional().map_err(db_err)?;
+            let Some((through_seq, state, claim_id)) = row else { return Ok(None); };
+            if state.as_deref() == Some("admitted") { return Ok(None); }
+            let now = Utc::now().to_rfc3339();
+            let cid = claim_id.unwrap_or_else(|| new_id("wake", 16));
+            let _ = conn.execute("UPDATE chat_mailbox_wakes SET state='admitted', run_id=?1, last_attempt_seq=?2, claim_id=?3, updated_at=?4 WHERE target_session_id=?5", params![run_id, through_seq, cid, now, target_sid]);
+            Ok(Some(json!({ "target_session_id": target_sid, "claim_id": cid, "through_seq": through_seq, "run_id": run_id, "purpose": "chat_mailbox_wake" })))
+        })
     }
 
     pub fn record_wake_failure(&self, target_sid: &str, status: &str) {
-        let _ = self.db.lock().execute("UPDATE chat_mailbox_wakes SET state='failed', failure_status=?1, updated_at=?2 WHERE target_session_id=?3", params![status, Utc::now().to_rfc3339(), target_sid]);
+        self.db.write(|conn| {
+            let _ = conn.execute("UPDATE chat_mailbox_wakes SET state='failed', failure_status=?1, updated_at=?2 WHERE target_session_id=?3", params![status, Utc::now().to_rfc3339(), target_sid]);
+        });
     }
 
     pub fn list_inbox(&self, session_id: &str, cursor: i64, limit: i64, unread_only: bool) -> Result<Value, ApiError> {
         if self.store.get_session(session_id).map_err(db_err)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "chat was not found")); }
         let cap = limit.clamp(1, MAX_PAGE_ITEMS);
-        let conn = self.db.lock();
-        let sql = if unread_only {
-            "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.read_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
-        } else {
-            "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
-        };
-        let mut stmt = conn.prepare(sql).map_err(db_err)?;
-        let mut msgs: Vec<Value> = stmt.query_map(params![session_id, cursor, cap + 1], |r| Ok(json!({ "mailbox_seq": r.get::<_, i64>(0)?, "message_id": r.get::<_, String>(1)?, "source_session_id": r.get::<_, String>(2)?, "target_session_id": session_id, "conversation_id": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?, "stored_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?, "in_reply_to_message_id": r.get::<_, Option<String>>(7)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
-        let has_more = msgs.len() as i64 > cap;
-        msgs.truncate(cap as usize);
-        let next_cursor = if has_more { msgs.last().and_then(|m| m["mailbox_seq"].as_i64()).map(|s| s.to_string()) } else { None };
-        let mut sstmt = conn.prepare("SELECT source_session_id, COUNT(*), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), MAX(mailbox_seq) FROM chat_mailbox_messages WHERE target_session_id=?1 AND excluded_at IS NULL GROUP BY source_session_id ORDER BY source_session_id ASC").map_err(db_err)?;
-        let senders: Vec<Value> = sstmt.query_map([session_id], |r| Ok(json!({ "source_session_id": r.get::<_, String>(0)?, "message_count": r.get::<_, i64>(1)?, "unread_count": r.get::<_, i64>(2)?, "latest_seq": r.get::<_, i64>(3)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
-        Ok(json!({ "session_id": session_id, "messages": msgs, "has_more": has_more, "next_cursor": next_cursor, "senders": senders }))
+        self.db.read(|conn| {
+            let sql = if unread_only {
+                "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.read_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
+            } else {
+                "SELECT m.mailbox_seq,m.message_id,m.source_session_id,m.pair_id,e.body,m.stored_at,m.read_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.excluded_at IS NULL AND m.mailbox_seq>?2 ORDER BY m.mailbox_seq ASC LIMIT ?3"
+            };
+            let mut stmt = conn.prepare(sql).map_err(db_err)?;
+            let mut msgs: Vec<Value> = stmt.query_map(params![session_id, cursor, cap + 1], |r| Ok(json!({ "mailbox_seq": r.get::<_, i64>(0)?, "message_id": r.get::<_, String>(1)?, "source_session_id": r.get::<_, String>(2)?, "target_session_id": session_id, "conversation_id": r.get::<_, String>(3)?, "body": r.get::<_, String>(4)?, "stored_at": r.get::<_, String>(5)?, "read_at": r.get::<_, Option<String>>(6)?, "in_reply_to_message_id": r.get::<_, Option<String>>(7)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
+            let has_more = msgs.len() as i64 > cap;
+            msgs.truncate(cap as usize);
+            let next_cursor = if has_more { msgs.last().and_then(|m| m["mailbox_seq"].as_i64()).map(|s| s.to_string()) } else { None };
+            let mut sstmt = conn.prepare("SELECT source_session_id, COUNT(*), SUM(CASE WHEN read_at IS NULL THEN 1 ELSE 0 END), MAX(mailbox_seq) FROM chat_mailbox_messages WHERE target_session_id=?1 AND excluded_at IS NULL GROUP BY source_session_id ORDER BY source_session_id ASC").map_err(db_err)?;
+            let senders: Vec<Value> = sstmt.query_map([session_id], |r| Ok(json!({ "source_session_id": r.get::<_, String>(0)?, "message_count": r.get::<_, i64>(1)?, "unread_count": r.get::<_, i64>(2)?, "latest_seq": r.get::<_, i64>(3)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
+            Ok(json!({ "session_id": session_id, "messages": msgs, "has_more": has_more, "next_cursor": next_cursor, "senders": senders }))
+        })
     }
 
     pub fn read_sender_inbox(&self, target_sid: &str, source_sid: &str, reader_run_id: &str, request_id: &str, after_seq: i64, limit: i64) -> Result<Value, ApiError> {
         let cap = limit.clamp(1, MAX_PAGE_ITEMS);
         let now = Utc::now().to_rfc3339();
         let read_id = new_id("mailread", 32);
-        let conn = self.db.lock();
-        let rows: Vec<(i64, String, String, String, String, Option<String>)> = {
-            let mut stmt = conn.prepare("SELECT m.mailbox_seq,m.message_id,m.pair_id,e.body,m.stored_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.source_session_id=?2 AND m.excluded_at IS NULL AND m.mailbox_seq>?3 ORDER BY m.mailbox_seq ASC LIMIT ?4").map_err(db_err)?;
-            let out: Vec<_> = stmt.query_map(params![target_sid, source_sid, after_seq, cap + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).map_err(db_err)?.filter_map(Result::ok).collect();
-            out
-        };
-        let has_more = rows.len() as i64 > cap;
-        let selected: Vec<_> = rows.into_iter().take(cap as usize).collect();
-        let snap_seq = selected.last().map(|r| r.0).unwrap_or(after_seq);
-        let _ = conn.execute("INSERT OR IGNORE INTO chat_mailbox_reads (id,target_session_id,source_session_id,reader_run_id,request_id,snapshot_seq,page_limit,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![read_id, target_sid, source_sid, reader_run_id, request_id, snap_seq, cap, now]);
-        let mut msgs = Vec::with_capacity(selected.len());
-        for (seq, mid, pair, body, stored_at, reply_to) in selected {
-            let _ = conn.execute("UPDATE chat_mailbox_messages SET read_id=COALESCE(read_id,?1), read_at=COALESCE(read_at,?2), read_event_published=1 WHERE message_id=?3", params![read_id, now, mid]);
-            msgs.push(json!({ "mailbox_seq": seq, "message_id": mid, "source_session_id": source_sid, "target_session_id": target_sid, "conversation_id": pair, "body": body, "stored_at": stored_at, "read_id": read_id, "read_at": now, "in_reply_to_message_id": reply_to }));
-        }
-        let unread_left: i64 = conn.query_row("SELECT COUNT(*) FROM chat_mailbox_messages WHERE target_session_id=?1 AND excluded_at IS NULL AND read_at IS NULL", [target_sid], |r| r.get(0)).unwrap_or(0);
-        drop(conn);
+        let (msgs, has_more, unread_left) = self.db.write(|conn| {
+            let rows: Vec<(i64, String, String, String, String, Option<String>)> = {
+                let mut stmt = conn.prepare("SELECT m.mailbox_seq,m.message_id,m.pair_id,e.body,m.stored_at,m.in_reply_to_message_id FROM chat_mailbox_messages m JOIN cross_chat_envelopes e ON e.id=m.message_id WHERE m.target_session_id=?1 AND m.source_session_id=?2 AND m.excluded_at IS NULL AND m.mailbox_seq>?3 ORDER BY m.mailbox_seq ASC LIMIT ?4").map_err(db_err)?;
+                let out: Vec<_> = stmt.query_map(params![target_sid, source_sid, after_seq, cap + 1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).map_err(db_err)?.filter_map(Result::ok).collect();
+                out
+            };
+            let has_more = rows.len() as i64 > cap;
+            let selected: Vec<_> = rows.into_iter().take(cap as usize).collect();
+            let snap_seq = selected.last().map(|r| r.0).unwrap_or(after_seq);
+            let _ = conn.execute("INSERT OR IGNORE INTO chat_mailbox_reads (id,target_session_id,source_session_id,reader_run_id,request_id,snapshot_seq,page_limit,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![read_id, target_sid, source_sid, reader_run_id, request_id, snap_seq, cap, now]);
+            let mut msgs = Vec::with_capacity(selected.len());
+            for (seq, mid, pair, body, stored_at, reply_to) in selected {
+                let _ = conn.execute("UPDATE chat_mailbox_messages SET read_id=COALESCE(read_id,?1), read_at=COALESCE(read_at,?2), read_event_published=1 WHERE message_id=?3", params![read_id, now, mid]);
+                msgs.push(json!({ "mailbox_seq": seq, "message_id": mid, "source_session_id": source_sid, "target_session_id": target_sid, "conversation_id": pair, "body": body, "stored_at": stored_at, "read_id": read_id, "read_at": now, "in_reply_to_message_id": reply_to }));
+            }
+            let unread_left: i64 = conn.query_row("SELECT COUNT(*) FROM chat_mailbox_messages WHERE target_session_id=?1 AND excluded_at IS NULL AND read_at IS NULL", [target_sid], |r| r.get(0)).unwrap_or(0);
+            Ok::<_, ApiError>((msgs, has_more, unread_left))
+        })?;
         let reply_routes: Vec<Value> = self.list_routes(target_sid).unwrap_or_default().into_iter().filter(|r| r["target_session_id"].as_str() == Some(source_sid)).collect();
         let mut resp = json!({ "read_id": read_id, "messages": msgs, "has_more": has_more, "mail_pending": unread_left > 0, "reply_routes": reply_routes, "automatic_reply": false });
         if let Some(hr) = reply_routes.iter().find(|r| r["handover_and_archive"].as_bool() == Some(true)) {
@@ -258,7 +276,7 @@ impl CrossChatMailbox {
     }
 
     pub fn delete_inbox_message(&self, session_id: &str, message_id: &str) -> Result<Value, ApiError> {
-        let changed = self.db.lock().execute("UPDATE chat_mailbox_messages SET excluded_at=?1, excluded_reason='deleted' WHERE target_session_id=?2 AND message_id=?3 AND excluded_at IS NULL", params![Utc::now().to_rfc3339(), session_id, message_id]).map_err(db_err)?;
+        let changed = self.db.write(|conn| conn.execute("UPDATE chat_mailbox_messages SET excluded_at=?1, excluded_reason='deleted' WHERE target_session_id=?2 AND message_id=?3 AND excluded_at IS NULL", params![Utc::now().to_rfc3339(), session_id, message_id])).map_err(db_err)?;
         if changed == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "mailbox message was not found")); }
         Ok(json!({ "ok": true, "session_id": session_id, "message_id": message_id, "state": "deleted" }))
     }
@@ -266,7 +284,9 @@ impl CrossChatMailbox {
     pub fn create_exchange(&self, source_sid: &str, target_sid: &str, live: bool) -> Result<Value, ApiError> {
         let (ex_id, leg_id, now) = (new_id("xchg", 24), new_id("leg", 24), Utc::now().to_rfc3339());
         let lease = live.then(|| new_id("lease", 32));
-        self.db.lock().execute("INSERT INTO cross_chat_exchanges (id,source_session_id,target_session_id,status,live_response_requested,live_response_lease,inbound_leg_id,created_at,updated_at) VALUES (?1,?2,?3,'open',?4,?5,?6,?7,?7)", params![ex_id, source_sid, target_sid, i64::from(live), lease, leg_id, now]).map_err(db_err)?;
+        self.db.write(|conn| {
+            conn.execute("INSERT INTO cross_chat_exchanges (id,source_session_id,target_session_id,status,live_response_requested,live_response_lease,inbound_leg_id,created_at,updated_at) VALUES (?1,?2,?3,'open',?4,?5,?6,?7,?7)", params![ex_id, source_sid, target_sid, i64::from(live), lease, leg_id, now])
+        }).map_err(db_err)?;
         if live {
             self.live_waiters.lock().insert((ex_id.clone(), leg_id.clone()), watch::channel(None).0);
         }
@@ -275,11 +295,12 @@ impl CrossChatMailbox {
 
     pub fn respond_exchange(&self, exchange_id: &str, body: &str) -> Result<Value, ApiError> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.db.lock();
-        let leg_id: Option<String> = conn.query_row("SELECT inbound_leg_id FROM cross_chat_exchanges WHERE id=?1 AND status='open'", [exchange_id], |r| r.get(0)).optional().map_err(db_err)?;
-        let Some(leg_id) = leg_id else { return Err(ApiError::detail(StatusCode::NOT_FOUND, "cross-chat exchange was not found or already closed")); };
-        conn.execute("UPDATE cross_chat_exchanges SET status='responded', response_body=?1, updated_at=?2 WHERE id=?3", params![body, now, exchange_id]).map_err(db_err)?;
-        drop(conn);
+        let leg_id = self.db.write(|conn| {
+            let leg_id: Option<String> = conn.query_row("SELECT inbound_leg_id FROM cross_chat_exchanges WHERE id=?1 AND status='open'", [exchange_id], |r| r.get(0)).optional().map_err(db_err)?;
+            let Some(leg_id) = leg_id else { return Err(ApiError::detail(StatusCode::NOT_FOUND, "cross-chat exchange was not found or already closed")); };
+            conn.execute("UPDATE cross_chat_exchanges SET status='responded', response_body=?1, updated_at=?2 WHERE id=?3", params![body, now, exchange_id]).map_err(db_err)?;
+            Ok(leg_id)
+        })?;
         let resp_val = json!({ "exchange_id": exchange_id, "inbound_leg_id": leg_id, "status": "responded", "body": body, "responded_at": now });
         if let Some(tx) = self.live_waiters.lock().get(&(exchange_id.to_string(), leg_id)) {
             let _ = tx.send(Some(resp_val.clone()));
@@ -288,9 +309,10 @@ impl CrossChatMailbox {
     }
 
     pub async fn wait_live_response(&self, exchange_id: &str, leg_id: &str, lease_id: &str, timeout_secs: u64) -> Result<Value, ApiError> {
-        let (stored_lease, status, body): (Option<String>, String, Option<String>) = self.db.lock()
-            .query_row("SELECT live_response_lease, status, response_body FROM cross_chat_exchanges WHERE id=?1 AND inbound_leg_id=?2", params![exchange_id, leg_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "live waiter not found"))?;
+        let (stored_lease, status, body): (Option<String>, String, Option<String>) = self.db.read(|conn| {
+            conn.query_row("SELECT live_response_lease, status, response_body FROM cross_chat_exchanges WHERE id=?1 AND inbound_leg_id=?2", params![exchange_id, leg_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()
+        }).map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "live waiter not found"))?;
         if stored_lease.as_deref() != Some(lease_id) { return Err(ApiError::detail(StatusCode::FORBIDDEN, "invalid live response lease")); }
         if status != "open" { return Ok(json!({ "exchange_id": exchange_id, "inbound_leg_id": leg_id, "status": status, "body": body })); }
         let mut rx = {
@@ -306,7 +328,9 @@ impl CrossChatMailbox {
     }
 
     pub fn get_handover_template(&self) -> Value {
-        let row = self.db.lock().query_row("SELECT template, updated_at FROM handover_preferences WHERE key='default'", [], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))).optional().unwrap_or(None);
+        let row = self.db.read(|conn| {
+            conn.query_row("SELECT template, updated_at FROM handover_preferences WHERE key='default'", [], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))).optional().unwrap_or(None)
+        });
         match row {
             Some((t, u)) => json!({ "template": t, "updated_at": u }),
             None => json!({ "template": Value::Null, "updated_at": Value::Null }),
@@ -319,7 +343,9 @@ impl CrossChatMailbox {
             return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "handover template exceeds max length"));
         }
         let updated_at = cleaned.as_ref().map(|_| Utc::now().to_rfc3339());
-        self.db.lock().execute("INSERT INTO handover_preferences (key,template,updated_at) VALUES ('default',?1,?2) ON CONFLICT(key) DO UPDATE SET template=excluded.template, updated_at=excluded.updated_at", params![cleaned, updated_at]).map_err(db_err)?;
+        self.db.write(|conn| {
+            conn.execute("INSERT INTO handover_preferences (key,template,updated_at) VALUES ('default',?1,?2) ON CONFLICT(key) DO UPDATE SET template=excluded.template, updated_at=excluded.updated_at", params![cleaned, updated_at])
+        }).map_err(db_err)?;
         Ok(json!({ "template": cleaned, "updated_at": updated_at }))
     }
 
@@ -473,17 +499,23 @@ async fn post_handoff_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) -
 
 async fn get_handoff_h(State(mb): State<Arc<CrossChatMailbox>>, Path(env_id): Path<String>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    let row = mb.db.lock().query_row("SELECT id,source_session_id,target_session_id,kind,delivery_mode,status,body,created_at,updated_at FROM cross_chat_envelopes WHERE id=?1", [&env_id], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "source_session_id": r.get::<_, String>(1)?, "target_session_id": r.get::<_, String>(2)?, "kind": r.get::<_, String>(3)?, "delivery_mode": r.get::<_, String>(4)?, "status": r.get::<_, String>(5)?, "body": r.get::<_, String>(6)?, "created_at": r.get::<_, String>(7)?, "updated_at": r.get::<_, String>(8)? }))).optional().unwrap_or(None);
+    let row = mb.db.read(|conn| {
+        conn.query_row("SELECT id,source_session_id,target_session_id,kind,delivery_mode,status,body,created_at,updated_at FROM cross_chat_envelopes WHERE id=?1", [&env_id], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "source_session_id": r.get::<_, String>(1)?, "target_session_id": r.get::<_, String>(2)?, "kind": r.get::<_, String>(3)?, "delivery_mode": r.get::<_, String>(4)?, "status": r.get::<_, String>(5)?, "body": r.get::<_, String>(6)?, "created_at": r.get::<_, String>(7)?, "updated_at": r.get::<_, String>(8)? }))).optional().unwrap_or(None)
+    });
     match row { Some(handoff) => (StatusCode::OK, Json(json!({ "handoff": handoff }))).into_response(), None => ApiError::detail(StatusCode::NOT_FOUND, "cross-chat handoff was not found").into_response() }
 }
 
 async fn cancel_handoff_h(State(mb): State<Arc<CrossChatMailbox>>, Path(env_id): Path<String>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
     let now = Utc::now().to_rfc3339();
-    let conn = mb.db.lock();
-    let changed = conn.execute("UPDATE cross_chat_envelopes SET status='cancelled', updated_at=?1 WHERE id=?2", params![now, env_id]).unwrap_or(0);
+    let changed = mb.db.write(|conn| {
+        let changed = conn.execute("UPDATE cross_chat_envelopes SET status='cancelled', updated_at=?1 WHERE id=?2", params![now, env_id]).unwrap_or(0);
+        if changed > 0 {
+            let _ = conn.execute("UPDATE chat_mailbox_messages SET excluded_at=?1, excluded_reason='cancelled' WHERE message_id=?2 AND excluded_at IS NULL", params![now, env_id]);
+        }
+        changed
+    });
     if changed == 0 { return ApiError::detail(StatusCode::NOT_FOUND, "cross-chat handoff was not found").into_response(); }
-    let _ = conn.execute("UPDATE chat_mailbox_messages SET excluded_at=?1, excluded_reason='cancelled' WHERE message_id=?2 AND excluded_at IS NULL", params![now, env_id]);
     (StatusCode::OK, Json(json!({ "handoff": { "id": env_id, "status": "cancelled" } }))).into_response()
 }
 
@@ -500,13 +532,17 @@ async fn live_response_h(State(mb): State<Arc<CrossChatMailbox>>, Path((ex_id, l
 
 async fn get_exchange_h(State(mb): State<Arc<CrossChatMailbox>>, Path(ex_id): Path<String>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    let row = mb.db.lock().query_row("SELECT id,source_session_id,target_session_id,status,inbound_leg_id,response_body,created_at,updated_at FROM cross_chat_exchanges WHERE id=?1", [&ex_id], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "source_session_id": r.get::<_, String>(1)?, "target_session_id": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?, "inbound_leg_id": r.get::<_, String>(4)?, "response_body": r.get::<_, Option<String>>(5)?, "created_at": r.get::<_, String>(6)?, "updated_at": r.get::<_, String>(7)? }))).optional().unwrap_or(None);
+    let row = mb.db.read(|conn| {
+        conn.query_row("SELECT id,source_session_id,target_session_id,status,inbound_leg_id,response_body,created_at,updated_at FROM cross_chat_exchanges WHERE id=?1", [&ex_id], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "source_session_id": r.get::<_, String>(1)?, "target_session_id": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?, "inbound_leg_id": r.get::<_, String>(4)?, "response_body": r.get::<_, Option<String>>(5)?, "created_at": r.get::<_, String>(6)?, "updated_at": r.get::<_, String>(7)? }))).optional().unwrap_or(None)
+    });
     match row { Some(exchange) => (StatusCode::OK, Json(json!({ "exchange": exchange }))).into_response(), None => ApiError::detail(StatusCode::NOT_FOUND, "cross-chat exchange was not found").into_response() }
 }
 
 async fn cancel_exchange_h(State(mb): State<Arc<CrossChatMailbox>>, Path(ex_id): Path<String>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    let changed = mb.db.lock().execute("UPDATE cross_chat_exchanges SET status='cancelled', updated_at=?1 WHERE id=?2", params![Utc::now().to_rfc3339(), ex_id]).unwrap_or(0);
+    let changed = mb.db.write(|conn| {
+        conn.execute("UPDATE cross_chat_exchanges SET status='cancelled', updated_at=?1 WHERE id=?2", params![Utc::now().to_rfc3339(), ex_id]).unwrap_or(0)
+    });
     if changed == 0 { return ApiError::detail(StatusCode::NOT_FOUND, "cross-chat exchange was not found").into_response(); }
     (StatusCode::OK, Json(json!({ "exchange": { "id": ex_id, "status": "cancelled" } }))).into_response()
 }

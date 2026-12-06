@@ -6,6 +6,7 @@ use crate::auth_middleware::{constant_time_eq, require_native_admin_control};
 use crate::shared_media::{b64_std_encode, canonical_origin, is_valid_token_43, random_hex_32, random_urlsafe_token_43};
 use crate::store::ServerStore;
 use crate::surfaces_folders::{default_state_dir, json_error, load_all_events_asc};
+use crate::unified_db::UnifiedMetaDb;
 use axum::{
     extract::{Path as AxumPath, Query, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
@@ -14,12 +15,10 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -78,47 +77,52 @@ pub struct ShareMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotPage { pub snapshot: Value, pub page: usize, pub page_count: usize, pub message_count: usize }
 
-fn open_snapshots_db(path: &Path) -> anyhow::Result<Connection> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)); }
-    }
-    if !path.exists() { let _ = fs::OpenOptions::new().create(true).write(true).open(path)?; }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600)); }
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
-         CREATE TABLE IF NOT EXISTS public_chat_shares (share_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, token_hash BLOB NOT NULL UNIQUE CHECK(length(token_hash)=32), title TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL, message_count INTEGER NOT NULL CHECK(message_count>=1), snapshot_json BLOB NOT NULL, snapshot_sha256 BLOB NOT NULL CHECK(length(snapshot_sha256)=32));
-         CREATE TABLE IF NOT EXISTS public_chat_share_revocations (share_id TEXT PRIMARY KEY REFERENCES public_chat_shares(share_id), revoked_at REAL NOT NULL);
-         CREATE TABLE IF NOT EXISTS public_chat_share_pages (share_id TEXT NOT NULL REFERENCES public_chat_shares(share_id) DEFERRABLE INITIALLY DEFERRED, page_index INTEGER NOT NULL CHECK(page_index>=1), snapshot_json BLOB NOT NULL, snapshot_sha256 BLOB NOT NULL CHECK(length(snapshot_sha256)=32), PRIMARY KEY(share_id, page_index));
-         CREATE INDEX IF NOT EXISTS public_chat_shares_session ON public_chat_shares(session_id, created_at DESC);
-         CREATE TRIGGER IF NOT EXISTS public_chat_shares_no_update BEFORE UPDATE ON public_chat_shares BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
-         CREATE TRIGGER IF NOT EXISTS public_chat_shares_no_delete BEFORE DELETE ON public_chat_shares BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
-         CREATE TRIGGER IF NOT EXISTS public_chat_share_revocations_no_update BEFORE UPDATE ON public_chat_share_revocations BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
-         CREATE TRIGGER IF NOT EXISTS public_chat_share_revocations_no_delete BEFORE DELETE ON public_chat_share_revocations BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
-         CREATE TRIGGER IF NOT EXISTS public_chat_share_pages_no_update BEFORE UPDATE ON public_chat_share_pages BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
-         CREATE TRIGGER IF NOT EXISTS public_chat_share_pages_no_delete BEFORE DELETE ON public_chat_share_pages BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
-         PRAGMA user_version = 3;",
-    )?;
-    Ok(conn)
-}
+const CHAT_SHARES_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS public_chat_shares (share_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, token_hash BLOB NOT NULL UNIQUE CHECK(length(token_hash)=32), title TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL, message_count INTEGER NOT NULL CHECK(message_count>=1), snapshot_json BLOB NOT NULL, snapshot_sha256 BLOB NOT NULL CHECK(length(snapshot_sha256)=32));
+CREATE TABLE IF NOT EXISTS public_chat_share_revocations (share_id TEXT PRIMARY KEY REFERENCES public_chat_shares(share_id), revoked_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS public_chat_share_pages (share_id TEXT NOT NULL REFERENCES public_chat_shares(share_id) DEFERRABLE INITIALLY DEFERRED, page_index INTEGER NOT NULL CHECK(page_index>=1), snapshot_json BLOB NOT NULL, snapshot_sha256 BLOB NOT NULL CHECK(length(snapshot_sha256)=32), PRIMARY KEY(share_id, page_index));
+CREATE INDEX IF NOT EXISTS public_chat_shares_session ON public_chat_shares(session_id, created_at DESC);
+CREATE TRIGGER IF NOT EXISTS public_chat_shares_no_update BEFORE UPDATE ON public_chat_shares BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS public_chat_shares_no_delete BEFORE DELETE ON public_chat_shares BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS public_chat_share_revocations_no_update BEFORE UPDATE ON public_chat_share_revocations BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS public_chat_share_revocations_no_delete BEFORE DELETE ON public_chat_share_revocations BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS public_chat_share_pages_no_update BEFORE UPDATE ON public_chat_share_pages BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS public_chat_share_pages_no_delete BEFORE DELETE ON public_chat_share_pages BEGIN SELECT RAISE(ABORT, 'Public chat shares are immutable'); END;
+";
+const CHAT_SHARES_TABLES: &[&str] = &[
+    "public_chat_shares",
+    "public_chat_share_revocations",
+    "public_chat_share_pages",
+];
 
 pub struct ChatShareService {
     pub store: Arc<ServerStore>,
     pub db_path: PathBuf,
-    db: Mutex<Connection>,
+    db: Arc<UnifiedMetaDb>,
 }
 
 impl ChatShareService {
     pub fn new(store: Arc<ServerStore>, shares_root: &Path) -> anyhow::Result<Self> {
         let db_path = shares_root.join("snapshots.sqlite3");
-        let conn = open_snapshots_db(&db_path)?;
-        Ok(Self { store, db_path, db: Mutex::new(conn) })
+        let db = UnifiedMetaDb::open_at_path(&db_path)?;
+        db.init_subsystem_once("chat_shares", |conn| conn.execute_batch(CHAT_SHARES_SCHEMA_SQL))?;
+        Ok(Self { store, db_path, db })
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> anyhow::Result<Self> {
-        Self::new(store.clone(), &default_state_dir(&store).join("shares"))
+        let state_dir = default_state_dir(&store);
+        let db = UnifiedMetaDb::open_for_state_dir(&state_dir)?;
+        db.init_subsystem_once("chat_shares", |conn| conn.execute_batch(CHAT_SHARES_SCHEMA_SQL))?;
+        db.migrate_legacy_file_once(
+            "chat_shares",
+            &state_dir.join("shares").join("snapshots.sqlite3"),
+            CHAT_SHARES_TABLES,
+        )?;
+        let db_path = db.db_path().to_path_buf();
+        Ok(Self { store, db_path, db })
     }
+
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { &self.db }
 
     pub fn project_session_transcript(&self, session_id: &str) -> Result<(Vec<ProjectedMessage>, usize, String), (StatusCode, String)> {
         let events = load_all_events_asc(&self.store, session_id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -196,21 +200,22 @@ impl ChatShareService {
         let first_page = &pages[0];
         let first_sha = Sha256::digest(first_page).to_vec();
 
-        let mut db = self.db.lock();
-        let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        tx.execute(
-            "INSERT INTO public_chat_shares (share_id, session_id, token_hash, title, created_at, expires_at, message_count, snapshot_json, snapshot_sha256)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![share_id, session_id, token_hash, title, now, expires_at, messages.len() as i64, first_page, first_sha],
-        ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        for (idx, pbytes) in pages.iter().enumerate().skip(1) {
-            let psha = Sha256::digest(pbytes).to_vec();
+        self.db.write(|db| {
+            let tx = db.transaction().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             tx.execute(
-                "INSERT INTO public_chat_share_pages (share_id, page_index, snapshot_json, snapshot_sha256) VALUES (?1,?2,?3,?4)",
-                params![share_id, idx as i64, pbytes, psha],
+                "INSERT INTO public_chat_shares (share_id, session_id, token_hash, title, created_at, expires_at, message_count, snapshot_json, snapshot_sha256)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![share_id, session_id, token_hash, title, now, expires_at, messages.len() as i64, first_page, first_sha],
             ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        }
-        tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            for (idx, pbytes) in pages.iter().enumerate().skip(1) {
+                let psha = Sha256::digest(pbytes).to_vec();
+                tx.execute(
+                    "INSERT INTO public_chat_share_pages (share_id, page_index, snapshot_json, snapshot_sha256) VALUES (?1,?2,?3,?4)",
+                    params![share_id, idx as i64, pbytes, psha],
+                ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+            tx.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })?;
         let meta = ShareMetadata {
             share_id, session_id: session_id.to_string(), title: title.to_string(),
             created_at: now, expires_at, revoked_at: None, message_count: messages.len(),
@@ -219,82 +224,88 @@ impl ChatShareService {
     }
 
     pub fn list_shares(&self, session_filter: Option<&str>) -> Vec<ShareMetadata> {
-        let db = self.db.lock();
-        let sql = if session_filter.is_some() {
-            "SELECT s.share_id, s.session_id, s.title, s.created_at, s.expires_at, r.revoked_at, s.message_count
-             FROM public_chat_shares s LEFT JOIN public_chat_share_revocations r USING(share_id)
-             WHERE s.session_id=?1 ORDER BY s.created_at DESC, s.share_id DESC LIMIT 100"
-        } else {
-            "SELECT s.share_id, s.session_id, s.title, s.created_at, s.expires_at, r.revoked_at, s.message_count
-             FROM public_chat_shares s LEFT JOIN public_chat_share_revocations r USING(share_id)
-             ORDER BY s.created_at DESC, s.share_id DESC LIMIT 100"
-        };
-        let Ok(mut stmt) = db.prepare(sql) else { return Vec::new(); };
-        let map_row = |r: &rusqlite::Row| -> rusqlite::Result<ShareMetadata> {
-            Ok(ShareMetadata {
-                share_id: r.get(0)?, session_id: r.get(1)?, title: r.get(2)?, created_at: r.get(3)?,
-                expires_at: r.get(4)?, revoked_at: r.get(5)?, message_count: r.get::<_, i64>(6)?.max(0) as usize,
-            })
-        };
-        if let Some(sid) = session_filter {
-            stmt.query_map(params![sid], map_row).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
-        } else {
-            stmt.query_map([], map_row).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
-        }
+        self.db.read(|db| {
+            let sql = if session_filter.is_some() {
+                "SELECT s.share_id, s.session_id, s.title, s.created_at, s.expires_at, r.revoked_at, s.message_count
+                 FROM public_chat_shares s LEFT JOIN public_chat_share_revocations r USING(share_id)
+                 WHERE s.session_id=?1 ORDER BY s.created_at DESC, s.share_id DESC LIMIT 100"
+            } else {
+                "SELECT s.share_id, s.session_id, s.title, s.created_at, s.expires_at, r.revoked_at, s.message_count
+                 FROM public_chat_shares s LEFT JOIN public_chat_share_revocations r USING(share_id)
+                 ORDER BY s.created_at DESC, s.share_id DESC LIMIT 100"
+            };
+            let Ok(mut stmt) = db.prepare(sql) else { return Vec::new(); };
+            let map_row = |r: &rusqlite::Row| -> rusqlite::Result<ShareMetadata> {
+                Ok(ShareMetadata {
+                    share_id: r.get(0)?, session_id: r.get(1)?, title: r.get(2)?, created_at: r.get(3)?,
+                    expires_at: r.get(4)?, revoked_at: r.get(5)?, message_count: r.get::<_, i64>(6)?.max(0) as usize,
+                })
+            };
+            if let Some(sid) = session_filter {
+                stmt.query_map(params![sid], map_row).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+            } else {
+                stmt.query_map([], map_row).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+            }
+        })
     }
 
     pub fn get_metadata(&self, share_id: &str) -> Option<ShareMetadata> {
-        self.db.lock().query_row(
-            "SELECT s.share_id, s.session_id, s.title, s.created_at, s.expires_at, r.revoked_at, s.message_count
-             FROM public_chat_shares s LEFT JOIN public_chat_share_revocations r USING(share_id) WHERE s.share_id=?1",
-            params![share_id],
-            |r| Ok(ShareMetadata {
-                share_id: r.get(0)?, session_id: r.get(1)?, title: r.get(2)?, created_at: r.get(3)?,
-                expires_at: r.get(4)?, revoked_at: r.get(5)?, message_count: r.get::<_, i64>(6)?.max(0) as usize,
-            }),
-        ).optional().ok().flatten()
+        self.db.read(|db| {
+            db.query_row(
+                "SELECT s.share_id, s.session_id, s.title, s.created_at, s.expires_at, r.revoked_at, s.message_count
+                 FROM public_chat_shares s LEFT JOIN public_chat_share_revocations r USING(share_id) WHERE s.share_id=?1",
+                params![share_id],
+                |r| Ok(ShareMetadata {
+                    share_id: r.get(0)?, session_id: r.get(1)?, title: r.get(2)?, created_at: r.get(3)?,
+                    expires_at: r.get(4)?, revoked_at: r.get(5)?, message_count: r.get::<_, i64>(6)?.max(0) as usize,
+                }),
+            ).optional().ok().flatten()
+        })
     }
 
     pub fn revoke_share(&self, share_id: &str, session_id: Option<&str>) -> bool {
         if !is_valid_share_id(share_id) { return false; }
         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
-        let db = self.db.lock();
-        let exists: Option<i64> = if let Some(sid) = session_id {
-            db.query_row("SELECT 1 FROM public_chat_shares WHERE share_id=?1 AND session_id=?2", params![share_id, sid], |r| r.get(0)).optional().ok().flatten()
-        } else {
-            db.query_row("SELECT 1 FROM public_chat_shares WHERE share_id=?1", params![share_id], |r| r.get(0)).optional().ok().flatten()
-        };
-        if exists.is_none() { return false; }
-        db.execute("INSERT OR IGNORE INTO public_chat_share_revocations (share_id, revoked_at) VALUES (?1,?2)", params![share_id, now]).is_ok()
+        self.db.write(|db| {
+            let exists: Option<i64> = if let Some(sid) = session_id {
+                db.query_row("SELECT 1 FROM public_chat_shares WHERE share_id=?1 AND session_id=?2", params![share_id, sid], |r| r.get(0)).optional().ok().flatten()
+            } else {
+                db.query_row("SELECT 1 FROM public_chat_shares WHERE share_id=?1", params![share_id], |r| r.get(0)).optional().ok().flatten()
+            };
+            if exists.is_none() { return false; }
+            db.execute("INSERT OR IGNORE INTO public_chat_share_revocations (share_id, revoked_at) VALUES (?1,?2)", params![share_id, now]).is_ok()
+        })
     }
 
     pub fn get_snapshot_page(&self, token: &str, share_id: Option<&str>, page: Option<usize>) -> Option<SnapshotPage> {
         if !is_valid_token_43(token) || share_id.is_some_and(|s| !is_valid_share_id(s)) { return None; }
         let token_hash = Sha256::digest(token.as_bytes()).to_vec();
         let now = Utc::now().timestamp_millis() as f64 / 1000.0;
-        let db = self.db.lock();
-        let (sid, msg_count, first_json, first_sha): (String, i64, Vec<u8>, Vec<u8>) = db.query_row(
-            "SELECT s.share_id, s.message_count, s.snapshot_json, s.snapshot_sha256
-             FROM public_chat_shares s
-             WHERE s.token_hash=?1 AND (?2 IS NULL OR s.share_id=?2)
-               AND (s.expires_at IS NULL OR s.expires_at > ?3)
-               AND NOT EXISTS (SELECT 1 FROM public_chat_share_revocations r WHERE r.share_id = s.share_id)",
-            params![token_hash, share_id, now],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ).optional().ok()??;
-        let extra_pages: i64 = db.query_row("SELECT count(*) FROM public_chat_share_pages WHERE share_id=?1", params![&sid], |r| r.get(0)).unwrap_or(0);
-        let page_count = 1 + extra_pages.max(0) as usize;
-        let page_idx = page.unwrap_or(page_count - 1);
-        if page_idx >= page_count { return None; }
-        let (encoded, expected_sha) = if page_idx == 0 {
-            (first_json, first_sha)
-        } else {
-            db.query_row(
-                "SELECT snapshot_json, snapshot_sha256 FROM public_chat_share_pages WHERE share_id=?1 AND page_index=?2",
-                params![&sid, page_idx as i64],
-                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-            ).optional().ok()??
-        };
+        let (msg_count, page_idx, page_count, encoded, expected_sha) = self.db.read(|db| {
+            let (sid, msg_count, first_json, first_sha): (String, i64, Vec<u8>, Vec<u8>) = db.query_row(
+                "SELECT s.share_id, s.message_count, s.snapshot_json, s.snapshot_sha256
+                 FROM public_chat_shares s
+                 WHERE s.token_hash=?1 AND (?2 IS NULL OR s.share_id=?2)
+                   AND (s.expires_at IS NULL OR s.expires_at > ?3)
+                   AND NOT EXISTS (SELECT 1 FROM public_chat_share_revocations r WHERE r.share_id = s.share_id)",
+                params![token_hash, share_id, now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).optional().ok()??;
+            let extra_pages: i64 = db.query_row("SELECT count(*) FROM public_chat_share_pages WHERE share_id=?1", params![&sid], |r| r.get(0)).unwrap_or(0);
+            let page_count = 1 + extra_pages.max(0) as usize;
+            let page_idx = page.unwrap_or(page_count - 1);
+            if page_idx >= page_count { return None; }
+            let (encoded, expected_sha) = if page_idx == 0 {
+                (first_json, first_sha)
+            } else {
+                db.query_row(
+                    "SELECT snapshot_json, snapshot_sha256 FROM public_chat_share_pages WHERE share_id=?1 AND page_index=?2",
+                    params![&sid, page_idx as i64],
+                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                ).optional().ok()??
+            };
+            Some((msg_count, page_idx, page_count, encoded, expected_sha))
+        })?;
         if !constant_time_eq(&Sha256::digest(&encoded), &expected_sha) { return None; }
         let snapshot: Value = serde_json::from_slice(&encoded).ok()?;
         Some(SnapshotPage { snapshot, page: page_idx, page_count, message_count: msg_count.max(0) as usize })
@@ -622,11 +633,10 @@ mod tests {
         let token = cbody["access_token"].as_str().unwrap().to_string();
 
         // Immutable SQLite triggers reject post-seal UPDATE & DELETE
-        {
-            let db = svc.db.lock();
+        svc.db.write(|db| {
             assert!(db.execute("UPDATE public_chat_shares SET title='hacked' WHERE share_id=?1", params![&share_id]).is_err());
             assert!(db.execute("DELETE FROM public_chat_shares WHERE share_id=?1", params![&share_id]).is_err());
-        }
+        });
 
         // Direct /share/:token?page=0 returns HTML with SHA-256 CSP header
         let view = client.get(format!("{base}/share/{token}?page=0")).send().await.unwrap();

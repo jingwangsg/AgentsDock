@@ -1,4 +1,5 @@
 pub mod agent_authority;
+pub mod auth_extractors;
 pub mod auth_middleware;
 pub mod canvas_api;
 pub mod chat_shares;
@@ -9,11 +10,14 @@ pub mod config;
 pub mod cross_server_mail;
 pub mod cursor_runner;
 pub mod emergency_api;
+pub mod event_bus;
+pub mod federation_quic;
 pub mod files_api;
 pub mod gemini_acp;
 pub mod gemini_history;
 pub mod gemini_skills;
 pub mod group_chats_api;
+pub mod helper_cli;
 pub mod host_monitor;
 pub mod http_compat;
 pub mod interactive_shares;
@@ -29,6 +33,7 @@ pub mod providers;
 pub mod pty;
 pub mod queue_ops;
 pub mod quic_api;
+pub mod range_stream;
 pub mod remote_proxy;
 pub mod remote_servers_api;
 pub mod runtime_catalog;
@@ -43,7 +48,9 @@ pub mod surfaces_folders;
 pub mod team_hub_api;
 pub mod team_hub_db;
 pub mod team_mail_hints;
+pub mod terminal_mux;
 pub mod terminal_tmux;
+pub mod unified_db;
 pub mod workspace_api;
 pub mod workspace_git_api;
 pub mod ws_close;
@@ -138,27 +145,51 @@ impl RunningServer {
         let (shutdown_watch_tx, shutdown_watch_rx) = watch::channel(false);
         let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
-        // Spawn QUIC ADK2 server loop wired with SQLite DB path for persistent tombstones.
-        let quic_store = store.clone();
-        let mut quic_rx = shutdown_tx.subscribe();
-        let quic_srv_clone = quic_server.clone();
-        let quic_db_path = db_path.clone();
-        handles.push(tokio::spawn(async move {
-            tokio::select! {
-                _ = quic_api::serve_quic_with_db(quic_srv_clone.clone(), quic_store, Some(quic_db_path)) => {}
-                _ = quic_rx.recv() => {
-                    quic_srv_clone.close();
-                }
-            }
-        }));
-
-        // Spawn Axum HTTP/1.1 + WS server (no Server header, no untrusted proxy headers, real ConnectInfo).
+        // Build the Axum HTTP/1.1 + WS router FIRST so QUIC federation streams (`FedHttpProxy`),
+        // the mode-0600 helper UDS listener (`helper.sock`), and `--extra-http` listeners all share
+        // one router instance with zero loopback TCP overhead.
         let emergency_hub = emergency_api::EmergencyAlertHub::from_store_deferred(store.clone());
         let listener = tokio::net::TcpListener::bind(opts.bind_http).await?;
         let http_addr = listener.local_addr()?;
         store.set_http_port(http_addr.port());
         let app = http_compat::build_router_with_emergency_hub(store.clone(), emergency_hub.clone());
         let shared_router = app.clone();
+
+        // Spawn QUIC ADK2 + Federation MuxTunnel server loop wired with SQLite DB path and in-process router.
+        let quic_store = store.clone();
+        let mut quic_rx = shutdown_tx.subscribe();
+        let quic_srv_clone = quic_server.clone();
+        let quic_db_path = db_path.clone();
+        let quic_router = shared_router.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::select! {
+                _ = quic_api::serve_quic_with_router(
+                    quic_srv_clone.clone(),
+                    quic_store,
+                    Some(quic_db_path),
+                    Some(quic_router),
+                ) => {}
+                _ = quic_rx.recv() => {
+                    quic_srv_clone.close();
+                }
+            }
+        }));
+
+        // Spawn mode-0600 Unix Domain Socket server (`$STATE_DIR/helper.sock`) for the built-in Rust
+        // `helper` subcommand with UID `peer_cred` verification.
+        match helper_cli::start_helper_uds_server(
+            opts.state_dir.clone(),
+            shared_router.clone(),
+            shutdown_watch_tx.subscribe(),
+        )
+        .await
+        {
+            Ok(uds_handle) => handles.push(uds_handle),
+            Err(e) => {
+                tracing::warn!("Could not bind helper UDS socket in {}: {}", opts.state_dir.display(), e);
+            }
+        }
+
         let mut http_rx = shutdown_tx.subscribe();
         handles.push(tokio::spawn(async move {
             let _ = axum::serve(

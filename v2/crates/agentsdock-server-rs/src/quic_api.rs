@@ -3,14 +3,18 @@ use crate::store::ServerStore;
 use agentsdock_core::timeline::{client_safe_event_json, compact_event_for_bandwidth};
 use agentsdock_proto::{
     codec::{
-        wire_envelope, BlobChunkFrame, ControlCommand, ControlReply, SyncDeltaBatch,
-        TerminalFrame, WireEnvelope,
+        wire_envelope, AdkFrame, BlobChunkFrame, ControlCommand, ControlReply, SyncDeltaBatch,
+        TerminalFrame, WireEnvelope, ADK2_MAGIC, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD,
     },
-    compress::{DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES, PRE_AUTH_MAX_DECOMPRESSED_FRAME_BYTES},
-    quic::{AdkQuicStreamReader, AdkQuicStreamWriter, QuicServer},
+    compress::{
+        StreamZstdDecoder, DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
+        PRE_AUTH_MAX_DECOMPRESSED_FRAME_BYTES,
+    },
+    quic::{AdkQuicStreamWriter, QuicServer},
     Backend, FrameFlags, Job, PinnedItem, Priority,
 };
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
+use bytes::BytesMut;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -25,7 +29,7 @@ const FOLDER_ORDER_LIMIT: usize = 1000;
 const PROFILE_SERVER: &str = "server";
 
 pub async fn serve_quic(server: Arc<QuicServer>, store: Arc<ServerStore>) {
-    serve_quic_with_db(server, store, None).await;
+    serve_quic_with_router(server, store, None, None).await;
 }
 
 pub async fn serve_quic_with_db(
@@ -33,20 +37,117 @@ pub async fn serve_quic_with_db(
     store: Arc<ServerStore>,
     db_path: Option<PathBuf>,
 ) {
+    serve_quic_with_router(server, store, db_path, None).await;
+}
+
+pub async fn serve_quic_with_router(
+    server: Arc<QuicServer>,
+    store: Arc<ServerStore>,
+    db_path: Option<PathBuf>,
+    http_router: Option<axum::Router>,
+) {
     while let Some(incoming) = server.accept().await {
         let store_conn = store.clone();
         let db_conn = db_path.clone();
+        let router_conn = http_router.clone();
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else { return };
             while let Ok((send, recv)) = conn.accept_bi().await {
                 let store_stream = store_conn.clone();
                 let db_stream = db_conn.clone();
+                let router_stream = router_conn.clone();
                 tokio::spawn(async move {
-                    let _ = handle_quic_stream(send, recv, store_stream, db_stream).await;
+                    let _ = handle_quic_stream(send, recv, store_stream, db_stream, router_stream).await;
                 });
             }
         });
     }
+}
+
+/// ADK2 framed stream reader seeded with the 4 magic bytes already read during
+/// stream-type dispatch (`b"ADKF"` federation vs `b"ADK2"` client streams).
+struct PrefixedAdkStreamReader {
+    recv: quinn::RecvStream,
+    decoder: StreamZstdDecoder,
+    buf: BytesMut,
+    max_frame_bytes: usize,
+}
+
+impl PrefixedAdkStreamReader {
+    fn with_prefix(
+        recv: quinn::RecvStream,
+        prefix: &[u8; 4],
+        max_frame_bytes: usize,
+    ) -> Result<Self> {
+        if prefix != &ADK2_MAGIC {
+            bail!("invalid ADK2 frame magic: {:?}", prefix);
+        }
+        let cap = max_frame_bytes.min(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
+        let mut buf = BytesMut::with_capacity(cap.min(64 * 1024).max(FRAME_HEADER_LEN));
+        buf.extend_from_slice(prefix);
+        Ok(Self {
+            recv,
+            decoder: StreamZstdDecoder::with_max_frame_bytes(cap)?,
+            buf,
+            max_frame_bytes: cap,
+        })
+    }
+
+    fn set_max_frame_bytes(&mut self, max_frame_bytes: usize) {
+        let cap = max_frame_bytes.min(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
+        self.max_frame_bytes = cap;
+        self.decoder.set_max_frame_bytes(cap);
+    }
+
+    async fn read_frame(&mut self) -> Result<Option<(AdkFrame, Vec<u8>)>> {
+        let mut chunk = [0u8; 16 * 1024];
+        let wire_cap = self.max_frame_bytes.min(MAX_FRAME_PAYLOAD);
+        loop {
+            if let Some(frame) = AdkFrame::decode_from_buf_with_limit(&mut self.buf, wire_cap)? {
+                let raw = if frame.header.flags.has(FrameFlags::ZSTD_STREAM) {
+                    self.decoder
+                        .decompress_frame_with_limit(&frame.payload, self.max_frame_bytes)?
+                } else {
+                    if frame.payload.len() > self.max_frame_bytes {
+                        bail!(
+                            "ADK2 uncompressed frame exceeds {} byte limit: {}",
+                            self.max_frame_bytes,
+                            frame.payload.len()
+                        );
+                    }
+                    frame.payload.to_vec()
+                };
+                return Ok(Some((frame, raw)));
+            }
+            if self.buf.len() > FRAME_HEADER_LEN + wire_cap {
+                bail!("ADK2 stream buffer exceeded frame limit");
+            }
+            match self.recv.read(&mut chunk).await? {
+                Some(n) if n > 0 => self.buf.extend_from_slice(&chunk[..n]),
+                Some(_) => continue,
+                None => {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(anyhow!("truncated ADK2 frame at QUIC stream EOF"));
+                }
+            }
+        }
+    }
+}
+
+async fn read_stream_magic(recv: &mut quinn::RecvStream) -> Result<Option<[u8; 4]>> {
+    let mut magic = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        match recv.read(&mut magic[filled..]).await? {
+            Some(0) => continue,
+            Some(n) => filled += n,
+            None if filled == 0 => return Ok(None),
+            None => bail!("truncated QUIC stream magic ({filled}/4 bytes)"),
+        }
+    }
+    Ok(Some(magic))
 }
 
 fn is_valid_session_id(id: &str) -> bool {
@@ -123,12 +224,21 @@ async fn send_control_reply(writer: &mut AdkQuicStreamWriter, reply: ControlRepl
 
 async fn handle_quic_stream(
     send: quinn::SendStream,
-    recv: quinn::RecvStream,
+    mut recv: quinn::RecvStream,
     store: Arc<ServerStore>,
     db_path: Option<PathBuf>,
+    http_router: Option<axum::Router>,
 ) -> Result<()> {
+    let Some(magic) = read_stream_magic(&mut recv).await? else {
+        return Ok(());
+    };
+    if magic == crate::federation_quic::FEDERATION_STREAM_MAGIC {
+        return crate::federation_quic::handle_federation_stream(send, recv, store, http_router)
+            .await;
+    }
+
     // Enforce strict 64 KiB pre-auth frame ceiling BEFORE token verification (anti-OOM DoS).
-    let mut reader = AdkQuicStreamReader::with_max_frame_bytes(recv, PRE_AUTH_MAX_FRAME_BYTES)?;
+    let mut reader = PrefixedAdkStreamReader::with_prefix(recv, &magic, PRE_AUTH_MAX_FRAME_BYTES)?;
     let Some((frame, raw)) = reader.read_frame().await? else {
         return Ok(());
     };
@@ -244,7 +354,7 @@ async fn handle_quic_stream(
 
 async fn handle_blob_upload(
     store: &Arc<ServerStore>,
-    reader: &mut AdkQuicStreamReader,
+    reader: &mut PrefixedAdkStreamReader,
     first_chunk: BlobChunkFrame,
 ) -> ControlReply {
     let req_sha = first_chunk.sha256.clone();
@@ -329,7 +439,7 @@ async fn handle_blob_upload(
 
 async fn handle_terminal_stream(
     store: &Arc<ServerStore>,
-    reader: &mut AdkQuicStreamReader,
+    reader: &mut PrefixedAdkStreamReader,
     writer: &mut AdkQuicStreamWriter,
     first: TerminalFrame,
 ) -> Result<()> {
@@ -746,6 +856,7 @@ mod tests {
     use super::*;
     use agentsdock_proto::{
         codec::{SessionCursor, SyncRequest},
+        quic::AdkQuicStreamReader,
         QuicClient, QuicServerConfig,
     };
 

@@ -4,6 +4,7 @@
 use crate::auth_middleware::{require_native_admin_control, ApiError};
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir};
+use crate::unified_db::UnifiedMetaDb;
 use agentsdock_proto::Backend;
 use anyhow::Result;
 use axum::body::Body;
@@ -15,7 +16,7 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -34,7 +35,6 @@ pub const OUTBOX_WAIT_MAX_SECS: f64 = 55.0;
 pub const CROSS_SERVER_STATE_VERSION: i64 = 2;
 
 const SCHEMA_SQL: &str = "
-PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS cross_server_routes (
     route_id TEXT PRIMARY KEY, pair_id TEXT NOT NULL, session_id TEXT NOT NULL, alias TEXT NOT NULL,
     peer_server_identity TEXT NOT NULL, peer_server_name TEXT NOT NULL DEFAULT '',
@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS cross_server_chat_creations (
     client_request_id TEXT PRIMARY KEY, server_identity TEXT NOT NULL, session_json TEXT NOT NULL, created_at TEXT NOT NULL
 );
 ";
+
+const CROSS_SERVER_MAIL_TABLES: &[&str] = &[
+    "cross_server_routes",
+    "cross_server_outbox",
+    "cross_server_pairs",
+    "cross_server_pending_uninstalls",
+    "cross_server_inbox",
+    "cross_server_chat_creations",
+];
 
 fn db_err(e: impl std::fmt::Display) -> ApiError { ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
 fn res_json(r: Result<Value, ApiError>) -> Response { match r { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(e) => e.into_response() } }
@@ -127,33 +136,28 @@ impl Drop for RelaySupervisorHandle {
 pub struct CrossServerMailService {
     store: Arc<ServerStore>,
     state_dir: PathBuf,
-    db: Mutex<Connection>,
+    db: Arc<UnifiedMetaDb>,
     pub outbox_notify: Arc<Notify>,
 }
 
 impl CrossServerMailService {
     pub fn open(store: Arc<ServerStore>, state_dir: PathBuf) -> Result<Arc<Self>> {
-        fs::create_dir_all(&state_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
-        }
-        let db_path = state_dir.join("cross_server_mail.sqlite3");
-        let conn = Connection::open(&db_path)?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(Arc::new(Self { store, state_dir, db: Mutex::new(conn), outbox_notify: Arc::new(Notify::new()) }))
+        let db = UnifiedMetaDb::open_for_state_dir(&state_dir)?;
+        db.init_subsystem_once("cross_server_mail", |conn| conn.execute_batch(SCHEMA_SQL))?;
+        db.migrate_legacy_file_once(
+            "cross_server_mail",
+            &state_dir.join("cross_server_mail.sqlite3"),
+            CROSS_SERVER_MAIL_TABLES,
+        )?;
+        Ok(Arc::new(Self { store, state_dir, db, outbox_notify: Arc::new(Notify::new()) }))
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> Result<Arc<Self>> {
         let dir = default_state_dir(&store);
         Self::open(store, dir)
     }
+
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { &self.db }
 
     fn attachment_path(&self, bucket: &str, id: &str, index: usize) -> Result<PathBuf, ApiError> {
         if index >= MAX_ATTACHMENT_SLOTS { return Err(ApiError::detail(StatusCode::NOT_FOUND, "attachment was not found")); }
@@ -166,12 +170,12 @@ impl CrossServerMailService {
         let (id, now) = (new_id(if kind == "title" { "title" } else { "handoff" }), Utc::now().to_rfc3339());
         let ikey = idempotency_key.unwrap_or(&id);
         let att_json = attachments.as_ref().filter(|a| !a.is_empty()).map(|a| serde_json::to_string(a).unwrap_or_default());
-        let conn = self.db.lock();
-        if kind == "title" {
-            let _ = conn.execute("UPDATE cross_server_outbox SET state='failed', error='replaced by a newer title', finished_at=?1 WHERE kind='title' AND route_id=?2 AND state='pending'", params![now, route_id]);
-        }
-        conn.execute("INSERT INTO cross_server_outbox (id,kind,pair_id,route_id,source_session_id,source_title,source_run_id,idempotency_key,target_server_identity,target_session_id,body,message_id,created_at,next_attempt_at,state,attachments_json) VALUES (?1,?2,?3,?4,?5,'','',?6,?7,?8,?9,?1,?10,?10,'pending',?11)", params![id, kind, pair_id, route_id, source_sid, ikey, target_srv, target_sid, body, now, att_json]).map_err(db_err)?;
-        drop(conn);
+        self.db.write(|conn| {
+            if kind == "title" {
+                let _ = conn.execute("UPDATE cross_server_outbox SET state='failed', error='replaced by a newer title', finished_at=?1 WHERE kind='title' AND route_id=?2 AND state='pending'", params![now, route_id]);
+            }
+            conn.execute("INSERT INTO cross_server_outbox (id,kind,pair_id,route_id,source_session_id,source_title,source_run_id,idempotency_key,target_server_identity,target_session_id,body,message_id,created_at,next_attempt_at,state,attachments_json) VALUES (?1,?2,?3,?4,?5,'','',?6,?7,?8,?9,?1,?10,?10,'pending',?11)", params![id, kind, pair_id, route_id, source_sid, ikey, target_srv, target_sid, body, now, att_json])
+        }).map_err(db_err)?;
         self.outbox_notify.notify_waiters();
         Ok(json!({ "id": id, "message_id": id, "kind": kind, "pair_id": pair_id, "route_id": route_id, "state": "pending", "created_at": now }))
     }
@@ -186,35 +190,38 @@ impl CrossServerMailService {
 
     pub fn due_outbox(&self, limit: i64, with_attachments: bool) -> Vec<Value> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.db.lock();
-        let sql = if with_attachments {
-            "SELECT id,kind,pair_id,route_id,source_session_id,target_server_identity,target_session_id,body,message_id,attempts,created_at,next_attempt_at,attachments_json FROM cross_server_outbox WHERE state='pending' AND next_attempt_at<=?1 ORDER BY next_attempt_at ASC, created_at ASC LIMIT ?2"
-        } else {
-            "SELECT id,kind,pair_id,route_id,source_session_id,target_server_identity,target_session_id,body,message_id,attempts,created_at,next_attempt_at,attachments_json FROM cross_server_outbox WHERE state='pending' AND attachments_json IS NULL AND next_attempt_at<=?1 ORDER BY next_attempt_at ASC, created_at ASC LIMIT ?2"
-        };
-        let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new(); };
-        let out: Vec<Value> = stmt.query_map(params![now, limit.clamp(1, 100)], |r| {
-            let att: Value = r.get::<_, Option<String>>(12)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!([]));
-            Ok(json!({ "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "pair_id": r.get::<_, String>(2)?, "route_id": r.get::<_, String>(3)?, "source_session_id": r.get::<_, String>(4)?, "target_server_identity": r.get::<_, String>(5)?, "target_session_id": r.get::<_, String>(6)?, "body": r.get::<_, String>(7)?, "message_id": r.get::<_, String>(8)?, "attempts": r.get::<_, i64>(9)?, "created_at": r.get::<_, String>(10)?, "next_attempt_at": r.get::<_, String>(11)?, "attachments": att }))
-        }).ok().map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default();
-        out
+        self.db.read(|conn| {
+            let sql = if with_attachments {
+                "SELECT id,kind,pair_id,route_id,source_session_id,target_server_identity,target_session_id,body,message_id,attempts,created_at,next_attempt_at,attachments_json FROM cross_server_outbox WHERE state='pending' AND next_attempt_at<=?1 ORDER BY next_attempt_at ASC, created_at ASC LIMIT ?2"
+            } else {
+                "SELECT id,kind,pair_id,route_id,source_session_id,target_server_identity,target_session_id,body,message_id,attempts,created_at,next_attempt_at,attachments_json FROM cross_server_outbox WHERE state='pending' AND attachments_json IS NULL AND next_attempt_at<=?1 ORDER BY next_attempt_at ASC, created_at ASC LIMIT ?2"
+            };
+            let Ok(mut stmt) = conn.prepare(sql) else { return Vec::new(); };
+            stmt.query_map(params![now, limit.clamp(1, 100)], |r| {
+                let att: Value = r.get::<_, Option<String>>(12)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!([]));
+                Ok(json!({ "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "pair_id": r.get::<_, String>(2)?, "route_id": r.get::<_, String>(3)?, "source_session_id": r.get::<_, String>(4)?, "target_server_identity": r.get::<_, String>(5)?, "target_session_id": r.get::<_, String>(6)?, "body": r.get::<_, String>(7)?, "message_id": r.get::<_, String>(8)?, "attempts": r.get::<_, i64>(9)?, "created_at": r.get::<_, String>(10)?, "next_attempt_at": r.get::<_, String>(11)?, "attachments": att }))
+            }).ok().map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+        })
     }
 
     pub fn wake_outbox(&self, target_srv: &str) -> usize {
         let now = Utc::now().to_rfc3339();
-        let n = self.db.lock().execute("UPDATE cross_server_outbox SET next_attempt_at=?1 WHERE state='pending' AND target_server_identity=?2 AND next_attempt_at>?1", params![now, target_srv]).unwrap_or(0);
+        let n = self.db.write(|conn| {
+            conn.execute("UPDATE cross_server_outbox SET next_attempt_at=?1 WHERE state='pending' AND target_server_identity=?2 AND next_attempt_at>?1", params![now, target_srv]).unwrap_or(0)
+        });
         if n > 0 { self.outbox_notify.notify_waiters(); }
         n
     }
 
     pub fn unconfirmed_delivered_mail(&self, target_srv: &str, pair_ids: Option<&[String]>) -> Vec<Value> {
-        let conn = self.db.lock();
-        let Ok(mut stmt) = conn.prepare("SELECT id,pair_id,route_id,source_session_id,target_session_id,body,message_id,created_at,attachments_json FROM cross_server_outbox WHERE kind='mail' AND state='delivered' AND read_at IS NULL AND target_server_identity=?1 ORDER BY created_at ASC, id ASC LIMIT 500") else { return Vec::new(); };
-        let rows: Vec<Value> = stmt.query_map([target_srv], |r| {
-            let pid = r.get::<_, String>(1)?;
-            let att: Value = r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!([]));
-            Ok(json!({ "id": r.get::<_, String>(0)?, "pair_id": pid, "route_id": r.get::<_, String>(2)?, "source_session_id": r.get::<_, String>(3)?, "target_session_id": r.get::<_, String>(4)?, "body": r.get::<_, String>(5)?, "message_id": r.get::<_, String>(6)?, "created_at": r.get::<_, String>(7)?, "attachments": att }))
-        }).ok().map(|rs| rs.filter_map(Result::ok).collect()).unwrap_or_default();
+        let rows: Vec<Value> = self.db.read(|conn| {
+            let Ok(mut stmt) = conn.prepare("SELECT id,pair_id,route_id,source_session_id,target_session_id,body,message_id,created_at,attachments_json FROM cross_server_outbox WHERE kind='mail' AND state='delivered' AND read_at IS NULL AND target_server_identity=?1 ORDER BY created_at ASC, id ASC LIMIT 500") else { return Vec::new(); };
+            stmt.query_map([target_srv], |r| {
+                let pid = r.get::<_, String>(1)?;
+                let att: Value = r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!([]));
+                Ok(json!({ "id": r.get::<_, String>(0)?, "pair_id": pid, "route_id": r.get::<_, String>(2)?, "source_session_id": r.get::<_, String>(3)?, "target_session_id": r.get::<_, String>(4)?, "body": r.get::<_, String>(5)?, "message_id": r.get::<_, String>(6)?, "created_at": r.get::<_, String>(7)?, "attachments": att }))
+            }).ok().map(|rs| rs.filter_map(Result::ok).collect()).unwrap_or_default()
+        });
         match pair_ids {
             Some(filter) => rows.into_iter().filter(|item| filter.iter().any(|p| item["pair_id"].as_str() == Some(p.as_str()))).collect(),
             None => rows,
@@ -222,35 +229,37 @@ impl CrossServerMailService {
     }
 
     pub fn inspect_inbox(&self, message_ids: &[String]) -> Value {
-        let conn = self.db.lock();
-        let mut out = serde_json::Map::new();
-        for mid in message_ids {
-            let row = conn.query_row("SELECT read_at, excluded FROM cross_server_inbox WHERE message_id=?1", [mid], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).optional().unwrap_or(None);
-            let entry = match row {
-                Some((read_at, excl)) => json!({ "present": true, "read_at": if excl != 0 { Value::Null } else { json!(read_at) }, "excluded": excl != 0 }),
-                None => json!({ "present": false, "read_at": Value::Null, "excluded": false }),
-            };
-            out.insert(mid.clone(), entry);
-        }
-        Value::Object(out)
+        self.db.read(|conn| {
+            let mut out = serde_json::Map::new();
+            for mid in message_ids {
+                let row = conn.query_row("SELECT read_at, excluded FROM cross_server_inbox WHERE message_id=?1", [mid], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))).optional().unwrap_or(None);
+                let entry = match row {
+                    Some((read_at, excl)) => json!({ "present": true, "read_at": if excl != 0 { Value::Null } else { json!(read_at) }, "excluded": excl != 0 }),
+                    None => json!({ "present": false, "read_at": Value::Null, "excluded": false }),
+                };
+                out.insert(mid.clone(), entry);
+            }
+            Value::Object(out)
+        })
     }
 
     pub fn record_outbox_result(&self, item_id: &str, state: &str, error: Option<&str>, retry_after: f64) -> Result<(), ApiError> {
-        let conn = self.db.lock();
-        let exists: Option<String> = conn.query_row("SELECT state FROM cross_server_outbox WHERE id=?1", [item_id], |r| r.get(0)).optional().map_err(db_err)?;
-        if exists.as_deref() != Some("pending") { return Ok(()); }
-        let now = Utc::now();
-        match state {
-            "pending" => {
-                let due = (now + ChronoDuration::milliseconds((retry_after.max(0.0) * 1000.0) as i64)).to_rfc3339();
-                conn.execute("UPDATE cross_server_outbox SET attempts=attempts+1, next_attempt_at=?1, error=?2 WHERE id=?3", params![due, error, item_id]).map_err(db_err)?;
+        self.db.write(|conn| {
+            let exists: Option<String> = conn.query_row("SELECT state FROM cross_server_outbox WHERE id=?1", [item_id], |r| r.get(0)).optional().map_err(db_err)?;
+            if exists.as_deref() != Some("pending") { return Ok(()); }
+            let now = Utc::now();
+            match state {
+                "pending" => {
+                    let due = (now + ChronoDuration::milliseconds((retry_after.max(0.0) * 1000.0) as i64)).to_rfc3339();
+                    conn.execute("UPDATE cross_server_outbox SET attempts=attempts+1, next_attempt_at=?1, error=?2 WHERE id=?3", params![due, error, item_id]).map_err(db_err)?;
+                }
+                "delivered" | "failed" => {
+                    conn.execute("UPDATE cross_server_outbox SET state=?1, error=?2, finished_at=?3 WHERE id=?4", params![state, error, now.to_rfc3339(), item_id]).map_err(db_err)?;
+                }
+                _ => return Err(ApiError::detail(StatusCode::BAD_REQUEST, "Invalid outbox result")),
             }
-            "delivered" | "failed" => {
-                conn.execute("UPDATE cross_server_outbox SET state=?1, error=?2, finished_at=?3 WHERE id=?4", params![state, error, now.to_rfc3339(), item_id]).map_err(db_err)?;
-            }
-            _ => return Err(ApiError::detail(StatusCode::BAD_REQUEST, "Invalid outbox result")),
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn deliver_inbox(&self, msg_id: &str, pair_id: &str, src_srv: &str, src_name: &str, src_sid: &str, dst_sid: &str, body: &str, attachments: Option<&[Value]>) -> Result<(), ApiError> {
@@ -268,12 +277,14 @@ impl CrossServerMailService {
             }
         }
         let att_json = attachments.filter(|a| !a.is_empty()).map(|a| serde_json::to_string(a).unwrap_or_default());
-        self.db.lock().execute("INSERT OR IGNORE INTO cross_server_inbox (message_id,pair_id,source_server_identity,source_server_name,source_session_id,target_session_id,body,attachments_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![msg_id, pair_id, src_srv, src_name, src_sid, dst_sid, body, att_json, Utc::now().to_rfc3339()]).map_err(db_err)?;
+        self.db.write(|conn| {
+            conn.execute("INSERT OR IGNORE INTO cross_server_inbox (message_id,pair_id,source_server_identity,source_server_name,source_session_id,target_session_id,body,attachments_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![msg_id, pair_id, src_srv, src_name, src_sid, dst_sid, body, att_json, Utc::now().to_rfc3339()])
+        }).map_err(db_err)?;
         Ok(())
     }
 
     pub fn accept_receipt(&self, message_id: &str, read_at: &str) -> Result<(), ApiError> {
-        let changed = self.db.lock().execute("UPDATE cross_server_outbox SET read_at=COALESCE(read_at,?1) WHERE id=?2 AND kind='mail'", params![read_at, message_id]).map_err(db_err)?;
+        let changed = self.db.write(|conn| conn.execute("UPDATE cross_server_outbox SET read_at=COALESCE(read_at,?1) WHERE id=?2 AND kind='mail'", params![read_at, message_id])).map_err(db_err)?;
         if changed == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "No message with this id was sent from this server")); }
         Ok(())
     }
@@ -283,28 +294,66 @@ impl CrossServerMailService {
         if clean.is_empty() { return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "empty title")); }
         let _ = self.store.patch_session(session_id, &json!({ "title": clean })).map_err(|_| ApiError::detail(StatusCode::NOT_FOUND, "session not found"))?;
         if let Some(rid) = route_id {
-            let _ = self.db.lock().execute("UPDATE cross_server_routes SET peer_title=?1 WHERE route_id=?2", params![clean, rid]);
+            self.db.write(|conn| {
+                let _ = conn.execute("UPDATE cross_server_routes SET peer_title=?1 WHERE route_id=?2", params![clean, rid]);
+            });
         }
         Ok(())
     }
 
     pub fn install_route(&self, route_id: &str, pair_id: &str, session_id: &str, peer_srv: &str, peer_name: &str, peer_sid: &str, peer_title: &str, peer_archived: bool) -> Result<(), ApiError> {
-        let conn = self.db.lock();
-        if let Some(existing) = conn.query_row("SELECT route_id FROM cross_server_routes WHERE pair_id=?1 AND session_id=?2", params![pair_id, session_id], |r| r.get::<_, String>(0)).optional().map_err(db_err)? {
-            if existing != route_id { return Err(ApiError::detail(StatusCode::CONFLICT, "This chat already has another route for the pair")); }
-            conn.execute("UPDATE cross_server_routes SET peer_title=?1, peer_server_name=?2, peer_archived=?3 WHERE route_id=?4", params![peer_title, peer_name, i64::from(peer_archived), route_id]).map_err(db_err)?;
-            return Ok(());
-        }
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM cross_server_routes WHERE session_id=?1", [session_id], |r| r.get(0)).unwrap_or(0);
-        let alias = format!("remote{}", count + 1);
-        conn.execute("INSERT INTO cross_server_routes (route_id,pair_id,session_id,alias,peer_server_identity,peer_server_name,peer_session_id,peer_title,created_at,peer_archived) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![route_id, pair_id, session_id, alias, peer_srv, peer_name, peer_sid, peer_title, Utc::now().to_rfc3339(), i64::from(peer_archived)]).map_err(db_err)?;
-        Ok(())
+        self.db.write(|conn| {
+            if let Some(existing) = conn.query_row("SELECT route_id FROM cross_server_routes WHERE pair_id=?1 AND session_id=?2", params![pair_id, session_id], |r| r.get::<_, String>(0)).optional().map_err(db_err)? {
+                if existing != route_id { return Err(ApiError::detail(StatusCode::CONFLICT, "This chat already has another route for the pair")); }
+                conn.execute("UPDATE cross_server_routes SET peer_title=?1, peer_server_name=?2, peer_archived=?3 WHERE route_id=?4", params![peer_title, peer_name, i64::from(peer_archived), route_id]).map_err(db_err)?;
+                return Ok(());
+            }
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM cross_server_routes WHERE session_id=?1", [session_id], |r| r.get(0)).unwrap_or(0);
+            let alias = format!("remote{}", count + 1);
+            conn.execute("INSERT INTO cross_server_routes (route_id,pair_id,session_id,alias,peer_server_identity,peer_server_name,peer_session_id,peer_title,created_at,peer_archived) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![route_id, pair_id, session_id, alias, peer_srv, peer_name, peer_sid, peer_title, Utc::now().to_rfc3339(), i64::from(peer_archived)]).map_err(db_err)?;
+            Ok(())
+        })
     }
 
     pub fn uninstall_pair_routes(&self, pair_id: &str) {
-        let conn = self.db.lock();
-        let _ = conn.execute("DELETE FROM cross_server_routes WHERE pair_id=?1", [pair_id]);
-        let _ = conn.execute("UPDATE cross_server_outbox SET state='failed', error='This chat pair was removed.', finished_at=?1 WHERE pair_id=?2 AND state='pending'", params![Utc::now().to_rfc3339(), pair_id]);
+        self.db.write(|conn| {
+            let _ = conn.execute("DELETE FROM cross_server_routes WHERE pair_id=?1", [pair_id]);
+            let _ = conn.execute("UPDATE cross_server_outbox SET state='failed', error='This chat pair was removed.', finished_at=?1 WHERE pair_id=?2 AND state='pending'", params![Utc::now().to_rfc3339(), pair_id]);
+        });
+    }
+
+    /// Delivers a cross-server mail payload over the pooled QUIC mTLS `MuxTunnel` when the peer
+    /// advertises ADK2 QUIC, falling back transparently to plain HTTP for legacy Python Hubs.
+    pub async fn deliver_via_federation(
+        &self,
+        quic_target: Option<&crate::federation_quic::QuicFederationTarget>,
+        http_url: &str,
+        remote_token: &str,
+        payload: &Value,
+    ) -> Result<(u16, Vec<u8>), ApiError> {
+        let body = serde_json::to_vec(payload).map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-agentsdock-token".to_string(), remote_token.to_string()),
+        ];
+        crate::federation_quic::FederationQuicPool::global()
+            .post_json_or_http(quic_target, http_url, &headers, &body)
+            .await
+            .map_err(|e| ApiError::detail(StatusCode::BAD_GATEWAY, format!("cross-server delivery failed: {e}")))
+    }
+
+    /// Relays a binary attachment over the pooled QUIC `FedBlobRelay` stream with SHA-256 verification.
+    pub async fn relay_attachment_via_quic(
+        &self,
+        quic_target: &crate::federation_quic::QuicFederationTarget,
+        auth_token: &str,
+        bytes: &[u8],
+        mime_type: Option<&str>,
+    ) -> Result<String, ApiError> {
+        crate::federation_quic::FederationQuicPool::global()
+            .relay_blob(quic_target, auth_token, bytes, mime_type)
+            .await
+            .map_err(|e| ApiError::detail(StatusCode::BAD_GATEWAY, format!("cross-server blob relay failed: {e}")))
     }
 }
 
@@ -380,7 +429,10 @@ async fn client_create_chat_h(State(s): State<Arc<CrossServerMailService>>, h: H
     if let Err(r) = check_auth(&s.store, &h) { return r; }
     if b.server_identity != s.store.server_identity() { return ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail").into_response(); }
     if let Some(ref cid) = b.client_request_id {
-        if let Some(existing) = s.db.lock().query_row("SELECT session_json FROM cross_server_chat_creations WHERE client_request_id=?1", [cid], |r| r.get::<_, String>(0)).optional().unwrap_or(None) {
+        let existing = s.db.read(|conn| {
+            conn.query_row("SELECT session_json FROM cross_server_chat_creations WHERE client_request_id=?1", [cid], |r| r.get::<_, String>(0)).optional().unwrap_or(None)
+        });
+        if let Some(existing) = existing {
             if let Ok(sess) = serde_json::from_str::<Value>(&existing) { return (StatusCode::OK, Json(json!({ "session": sess, "deduplicated": true }))).into_response(); }
         }
     }
@@ -388,7 +440,9 @@ async fn client_create_chat_h(State(s): State<Arc<CrossServerMailService>>, h: H
     let sess = match s.store.create_session(None, b.title, backend, b.folder, b.cwd, b.model, b.effort) { Ok(c) => c, Err(e) => return db_err(e).into_response() };
     let val = serde_json::to_value(&sess).unwrap_or_else(|_| json!({ "id": sess.id }));
     if let Some(ref cid) = b.client_request_id {
-        let _ = s.db.lock().execute("INSERT OR IGNORE INTO cross_server_chat_creations (client_request_id,server_identity,session_json,created_at) VALUES (?1,?2,?3,?4)", params![cid, b.server_identity, val.to_string(), Utc::now().to_rfc3339()]);
+        s.db.write(|conn| {
+            let _ = conn.execute("INSERT OR IGNORE INTO cross_server_chat_creations (client_request_id,server_identity,session_json,created_at) VALUES (?1,?2,?3,?4)", params![cid, b.server_identity, val.to_string(), Utc::now().to_rfc3339()]);
+        });
     }
     (StatusCode::OK, Json(json!({ "session": val }))).into_response()
 }
@@ -396,26 +450,32 @@ async fn client_create_chat_h(State(s): State<Arc<CrossServerMailService>>, h: H
 async fn client_create_pair_h(State(s): State<Arc<CrossServerMailService>>, h: HeaderMap, Json(b): Json<CreatePairBody>) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
     if b.source_server_identity == b.target_server_identity { return ApiError::detail(StatusCode::BAD_REQUEST, "chats on the same server use @Chat routes").into_response(); }
-    let conn = s.db.lock();
-    let existing = conn.query_row("SELECT pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id FROM cross_server_pairs WHERE (a_server_identity=?1 AND a_session_id=?2 AND b_server_identity=?3 AND b_session_id=?4) OR (a_server_identity=?3 AND a_session_id=?4 AND b_server_identity=?1 AND b_session_id=?2)", params![b.source_server_identity, b.source_session_id, b.target_server_identity, b.target_session_id], |r| Ok(json!({ "pair_id": r.get::<_, String>(0)?, "a_server_identity": r.get::<_, String>(1)?, "a_session_id": r.get::<_, String>(2)?, "a_route_id": r.get::<_, String>(3)?, "b_server_identity": r.get::<_, String>(4)?, "b_session_id": r.get::<_, String>(5)?, "b_route_id": r.get::<_, String>(6)? }))).optional().unwrap_or(None);
-    if let Some(pair) = existing { return (StatusCode::OK, Json(json!({ "pair": pair, "created": false }))).into_response(); }
-    let (pid, a_rid, b_rid, now) = (new_id("pair"), new_id("route"), new_id("route"), Utc::now().to_rfc3339());
-    if let Err(e) = conn.execute("INSERT INTO cross_server_pairs (pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![pid, b.source_server_identity, b.source_session_id, a_rid, b.target_server_identity, b.target_session_id, b_rid, now]) { return db_err(e).into_response(); }
-    let pair = json!({ "pair_id": pid, "a_server_identity": b.source_server_identity, "a_session_id": b.source_session_id, "a_route_id": a_rid, "b_server_identity": b.target_server_identity, "b_session_id": b.target_session_id, "b_route_id": b_rid, "created_at": now });
-    (StatusCode::OK, Json(json!({ "pair": pair, "created": true }))).into_response()
+    let res: Result<(Value, bool), ApiError> = s.db.write(|conn| {
+        let existing = conn.query_row("SELECT pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id FROM cross_server_pairs WHERE (a_server_identity=?1 AND a_session_id=?2 AND b_server_identity=?3 AND b_session_id=?4) OR (a_server_identity=?3 AND a_session_id=?4 AND b_server_identity=?1 AND b_session_id=?2)", params![b.source_server_identity, b.source_session_id, b.target_server_identity, b.target_session_id], |r| Ok(json!({ "pair_id": r.get::<_, String>(0)?, "a_server_identity": r.get::<_, String>(1)?, "a_session_id": r.get::<_, String>(2)?, "a_route_id": r.get::<_, String>(3)?, "b_server_identity": r.get::<_, String>(4)?, "b_session_id": r.get::<_, String>(5)?, "b_route_id": r.get::<_, String>(6)? }))).optional().unwrap_or(None);
+        if let Some(pair) = existing { return Ok((pair, false)); }
+        let (pid, a_rid, b_rid, now) = (new_id("pair"), new_id("route"), new_id("route"), Utc::now().to_rfc3339());
+        conn.execute("INSERT INTO cross_server_pairs (pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![pid, b.source_server_identity, b.source_session_id, a_rid, b.target_server_identity, b.target_session_id, b_rid, now]).map_err(db_err)?;
+        let pair = json!({ "pair_id": pid, "a_server_identity": b.source_server_identity, "a_session_id": b.source_session_id, "a_route_id": a_rid, "b_server_identity": b.target_server_identity, "b_session_id": b.target_session_id, "b_route_id": b_rid, "created_at": now });
+        Ok((pair, true))
+    });
+    match res {
+        Ok((pair, created)) => (StatusCode::OK, Json(json!({ "pair": pair, "created": created }))).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn client_list_pairs_h(State(s): State<Arc<CrossServerMailService>>, Query(q): Query<ListPairsQuery>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
-    let conn = s.db.lock();
-    let Ok(mut stmt) = conn.prepare("SELECT pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id,created_at FROM cross_server_pairs WHERE (a_server_identity=?1 AND a_session_id=?2) OR (b_server_identity=?1 AND b_session_id=?2) ORDER BY created_at ASC") else { return (StatusCode::OK, Json(json!({ "pairs": [] }))).into_response(); };
-    let pairs: Vec<Value> = stmt.query_map(params![q.server_identity, q.session_id], |r| Ok(json!({ "pair_id": r.get::<_, String>(0)?, "a_server_identity": r.get::<_, String>(1)?, "a_session_id": r.get::<_, String>(2)?, "a_route_id": r.get::<_, String>(3)?, "b_server_identity": r.get::<_, String>(4)?, "b_session_id": r.get::<_, String>(5)?, "b_route_id": r.get::<_, String>(6)?, "created_at": r.get::<_, String>(7)? }))).ok().map(|rs| rs.filter_map(Result::ok).collect()).unwrap_or_default();
+    let pairs: Vec<Value> = s.db.read(|conn| {
+        let Ok(mut stmt) = conn.prepare("SELECT pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id,created_at FROM cross_server_pairs WHERE (a_server_identity=?1 AND a_session_id=?2) OR (b_server_identity=?1 AND b_session_id=?2) ORDER BY created_at ASC") else { return Vec::new(); };
+        stmt.query_map(params![q.server_identity, q.session_id], |r| Ok(json!({ "pair_id": r.get::<_, String>(0)?, "a_server_identity": r.get::<_, String>(1)?, "a_session_id": r.get::<_, String>(2)?, "a_route_id": r.get::<_, String>(3)?, "b_server_identity": r.get::<_, String>(4)?, "b_session_id": r.get::<_, String>(5)?, "b_route_id": r.get::<_, String>(6)?, "created_at": r.get::<_, String>(7)? }))).ok().map(|rs| rs.filter_map(Result::ok).collect()).unwrap_or_default()
+    });
     (StatusCode::OK, Json(json!({ "pairs": pairs }))).into_response()
 }
 
 async fn client_delete_pair_h(State(s): State<Arc<CrossServerMailService>>, AxumPath(pair_id): AxumPath<String>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
-    let deleted = s.db.lock().execute("DELETE FROM cross_server_pairs WHERE pair_id=?1", [&pair_id]).unwrap_or(0);
+    let deleted = s.db.write(|conn| conn.execute("DELETE FROM cross_server_pairs WHERE pair_id=?1", [&pair_id]).unwrap_or(0));
     if deleted == 0 { return ApiError::detail(StatusCode::NOT_FOUND, "chat pair was not found").into_response(); }
     s.uninstall_pair_routes(&pair_id);
     (StatusCode::OK, Json(json!({ "ok": true, "pair_id": pair_id, "unreachable_server_identities": [] }))).into_response()
@@ -527,11 +587,12 @@ async fn admin_post_route_h(State(s): State<Arc<CrossServerMailService>>, req: R
 
 async fn admin_post_inspect_h(State(s): State<Arc<CrossServerMailService>>, req: Request) -> Response {
     let b = match json_admin::<InspectBody>(&s, req).await { Ok(v) => v, Err(r) => return r };
-    let conn = s.db.lock();
-    let pairs: Vec<Value> = b.entries.iter().map(|e| {
-        let present: bool = conn.query_row("SELECT COUNT(*) FROM cross_server_routes WHERE pair_id=?1 AND session_id=?2", params![e.pair_id, e.session_id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
-        json!({ "pair_id": e.pair_id, "session_id": e.session_id, "present": present })
-    }).collect();
+    let pairs: Vec<Value> = s.db.read(|conn| {
+        b.entries.iter().map(|e| {
+            let present: bool = conn.query_row("SELECT COUNT(*) FROM cross_server_routes WHERE pair_id=?1 AND session_id=?2", params![e.pair_id, e.session_id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+            json!({ "pair_id": e.pair_id, "session_id": e.session_id, "present": present })
+        }).collect()
+    });
     (StatusCode::OK, Json(json!({ "pairs": pairs }))).into_response()
 }
 

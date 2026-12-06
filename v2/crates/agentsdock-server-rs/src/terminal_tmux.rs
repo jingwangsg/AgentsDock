@@ -1,5 +1,6 @@
 use crate::pty::{is_secret_env_key, PtySession};
 use crate::store::ServerStore;
+use crate::terminal_mux::{MuxActionArgs, MuxError, NativeTerminalMux};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -35,7 +36,18 @@ const O_NOFOLLOW_FLAG: i32 = 0x10000;
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_NOFOLLOW_FLAG: i32 = 0x20000;
 
+#[derive(Clone)]
+struct TerminalAppState {
+    store: Arc<ServerStore>,
+    mux: Arc<NativeTerminalMux>,
+}
+
 pub fn router(store: Arc<ServerStore>) -> Router {
+    router_with_mux(store, Arc::new(NativeTerminalMux::new()))
+}
+
+pub fn router_with_mux(store: Arc<ServerStore>, mux: Arc<NativeTerminalMux>) -> Router {
+    let st = TerminalAppState { store, mux };
     Router::new()
         .route("/api/sessions/:id/terminal/ws", get(session_terminal_ws))
         .route("/api/surfaces/:id/terminal/ws", get(surface_terminal_ws))
@@ -49,7 +61,7 @@ pub fn router(store: Arc<ServerStore>) -> Router {
         .route("/api/sessions/:id/tmux/capture", get(capture_tmux_pane))
         .route("/api/sessions/:id/processes", get(get_session_processes))
         .route("/api/sessions/:id/processes/log", get(tail_process_log))
-        .with_state(store)
+        .with_state(st)
 }
 
 #[derive(Debug)]
@@ -58,6 +70,17 @@ impl IntoResponse for TermErr {
     fn into_response(self) -> Response {
         (self.0, Json(serde_json::json!({ "detail": self.1 }))).into_response()
     }
+}
+
+fn mux_err(e: MuxError) -> TermErr {
+    TermErr(e.status_code(), e.message().to_string())
+}
+
+fn use_legacy_tmux_backend() -> bool {
+    std::env::var("AGENTSDOCK_TERMINAL_BACKEND")
+        .map(|v| v.trim().eq_ignore_ascii_case("tmux"))
+        .unwrap_or(false)
+        && tmux_bin().is_some()
 }
 
 fn tmux_bin() -> Option<&'static str> {
@@ -184,10 +207,27 @@ async fn send_ws_close_and_drain(socket: &mut WebSocket, code: u16, reason: &str
 
 // --- Snapshots & Windows ---
 
-fn build_terminal_snapshot(store: &ServerStore, sid: &str, lines: usize, created: bool) -> Result<serde_json::Value, TermErr> {
-    if store.get_session(sid).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
-    let name = tmux_session_name(sid);
+fn build_terminal_snapshot(st: &TerminalAppState, sid: &str, lines: usize, created: bool) -> Result<serde_json::Value, TermErr> {
+    if st.store.get_session(sid).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
     let line_count = lines.clamp(20, TMUX_CAPTURE_MAX_LINES);
+    if !use_legacy_tmux_backend() {
+        if st.mux.has_session(sid) {
+            return Ok(st.mux.snapshot(sid, line_count, created));
+        }
+        if let Some(pty) = st.store.get_pty(sid).filter(|p| p.is_alive()) {
+            let (cols, rows) = pty.dimensions();
+            let text = pty.capture_text(line_count);
+            return Ok(serde_json::json!({
+                "session_id": sid, "name": tmux_session_name(sid), "exists": true, "created": created,
+                "backend": "native_mux",
+                "cwd": st.store.get_session(sid).ok().flatten().and_then(|s| s.cwd),
+                "command": "shell", "pane_pid": pty.child_pid(), "attached": 1,
+                "columns": cols, "rows": rows, "lines": line_count, "text": text, "updated_at": Utc::now().to_rfc3339(),
+            }));
+        }
+        return Ok(st.mux.snapshot(sid, line_count, created));
+    }
+    let name = tmux_session_name(sid);
     if tmux_exists(sid) {
         let sock = tmux_socket_name(sid);
         let target = format!("={name}:");
@@ -198,6 +238,7 @@ fn build_terminal_snapshot(store: &ServerStore, sid: &str, lines: usize, created
         let p: Vec<&str> = meta.trim_end_matches('\n').split('\t').collect();
         return Ok(serde_json::json!({
             "session_id": sid, "name": name, "exists": true, "created": created,
+            "backend": "tmux",
             "cwd": p.first().copied().filter(|s| !s.is_empty()),
             "command": p.get(1).copied().filter(|s| !s.is_empty()),
             "pane_pid": p.get(2).and_then(|s| s.parse::<u32>().ok()),
@@ -207,12 +248,12 @@ fn build_terminal_snapshot(store: &ServerStore, sid: &str, lines: usize, created
             "lines": line_count, "text": capture, "updated_at": Utc::now().to_rfc3339(),
         }));
     }
-    if let Some(pty) = store.get_pty(sid).filter(|p| p.is_alive()) {
+    if let Some(pty) = st.store.get_pty(sid).filter(|p| p.is_alive()) {
         let (cols, rows) = pty.dimensions();
         let sb = String::from_utf8_lossy(&pty.scrollback_snapshot()).to_string();
         return Ok(serde_json::json!({
             "session_id": sid, "name": name, "exists": true, "created": created,
-            "cwd": store.get_session(sid).ok().flatten().and_then(|s| s.cwd),
+            "cwd": st.store.get_session(sid).ok().flatten().and_then(|s| s.cwd),
             "command": "shell", "pane_pid": pty.child_pid(), "attached": 1,
             "columns": cols, "rows": rows, "lines": line_count, "text": sb, "updated_at": Utc::now().to_rfc3339(),
         }));
@@ -224,8 +265,11 @@ fn build_terminal_snapshot(store: &ServerStore, sid: &str, lines: usize, created
     }))
 }
 
-fn build_windows_snapshot(store: &ServerStore, sid: &str) -> Result<serde_json::Value, TermErr> {
-    if store.get_session(sid).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
+fn build_windows_snapshot(st: &TerminalAppState, sid: &str) -> Result<serde_json::Value, TermErr> {
+    if st.store.get_session(sid).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
+    if !use_legacy_tmux_backend() {
+        return Ok(st.mux.list_windows(sid));
+    }
     let name = tmux_session_name(sid);
     if tmux_exists(sid) {
         let sock = tmux_socket_name(sid);
@@ -241,16 +285,17 @@ fn build_windows_snapshot(store: &ServerStore, sid: &str) -> Result<serde_json::
                 "active": p[3] == "1", "panes": p[4].parse::<u32>().unwrap_or(1),
             }))
         }).collect();
+        let active_window = windows.iter().find(|w| w["active"] == true).and_then(|w| w["index"].as_u64());
         let mouse = run_tmux_on(Some(&sock), &["show-options", "-qv", "-t", &target, "mouse"]).map(|(_, o, _)| o.trim() == "on").unwrap_or(false);
-        return Ok(serde_json::json!({ "session_id": sid, "name": name, "exists": true, "mouse_enabled": mouse, "windows": windows }));
+        return Ok(serde_json::json!({ "session_id": sid, "name": name, "exists": true, "mouse_enabled": mouse, "active_window": active_window, "backend": "tmux", "windows": windows }));
     }
-    if store.get_pty(sid).map(|p| p.is_alive()).unwrap_or(false) {
+    if st.store.get_pty(sid).map(|p| p.is_alive()).unwrap_or(false) {
         return Ok(serde_json::json!({
-            "session_id": sid, "name": name, "exists": true, "mouse_enabled": false,
+            "session_id": sid, "name": name, "exists": true, "mouse_enabled": false, "active_window": 0, "backend": "pty",
             "windows": [{ "id": "@0", "index": 0, "name": "shell", "active": true, "panes": 1 }],
         }));
     }
-    Ok(serde_json::json!({ "session_id": sid, "name": name, "exists": false, "mouse_enabled": false, "windows": [] }))
+    Ok(serde_json::json!({ "session_id": sid, "name": name, "exists": false, "mouse_enabled": false, "active_window": null, "backend": "tmux", "windows": [] }))
 }
 
 fn require_active_session(store: &ServerStore, sid: &str) -> Result<agentsdock_proto::Session, TermErr> {
@@ -274,18 +319,18 @@ struct WsQuery {
 fn d120() -> u16 { 120 }
 fn d36() -> u16 { 36 }
 
-async fn session_terminal_ws(ws: WebSocketUpgrade, State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<WsQuery>) -> Response {
-    terminal_ws_inner(ws, s, h, id, q, false)
+async fn session_terminal_ws(ws: WebSocketUpgrade, State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<WsQuery>) -> Response {
+    terminal_ws_inner(ws, st, h, id, q, false)
 }
 
-async fn surface_terminal_ws(ws: WebSocketUpgrade, State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<WsQuery>) -> Response {
-    terminal_ws_inner(ws, s, h, id, q, true)
+async fn surface_terminal_ws(ws: WebSocketUpgrade, State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<WsQuery>) -> Response {
+    terminal_ws_inner(ws, st, h, id, q, true)
 }
 
-fn terminal_ws_inner(ws: WebSocketUpgrade, store: Arc<ServerStore>, headers: HeaderMap, id: String, q: WsQuery, force_surface: bool) -> Response {
+fn terminal_ws_inner(ws: WebSocketUpgrade, st: TerminalAppState, headers: HeaderMap, id: String, q: WsQuery, force_surface: bool) -> Response {
     let protos = requested_protocols(&headers);
     let has_proto = protos.iter().any(|p| p == TERMINAL_PROTOCOL);
-    let authorized = ws_authorized(&store, &headers, q.token.as_deref());
+    let authorized = ws_authorized(&st.store, &headers, q.token.as_deref());
     let ws = if has_proto { ws.protocols([TERMINAL_PROTOCOL]) } else { ws };
     ws.on_upgrade(move |mut socket| async move {
         if !authorized {
@@ -298,14 +343,14 @@ fn terminal_ws_inner(ws: WebSocketUpgrade, store: Arc<ServerStore>, headers: Hea
         }
         let is_standalone = force_surface || id.starts_with("term_");
         let cwd = if is_standalone {
-            let surf = store.list_surfaces().ok().and_then(|l| l.into_iter().find(|s| s.id == id && s.kind == "terminal"));
+            let surf = st.store.list_surfaces().ok().and_then(|l| l.into_iter().find(|s| s.id == id && s.kind == "terminal"));
             let Some(surf) = surf else {
                 send_ws_close_and_drain(&mut socket, 4404, "Terminal surface not found", Duration::from_secs(2)).await;
                 return;
             };
             q.cwd.or(surf.cwd)
         } else {
-            let Some(sess) = store.get_session(&id).ok().flatten() else {
+            let Some(sess) = st.store.get_session(&id).ok().flatten() else {
                 send_ws_close_and_drain(&mut socket, 4404, "Session not found", Duration::from_secs(2)).await;
                 return;
             };
@@ -318,8 +363,17 @@ fn terminal_ws_inner(ws: WebSocketUpgrade, store: Arc<ServerStore>, headers: Hea
 
         let cols = q.columns.clamp(20, 400);
         let rows = q.rows.clamp(6, 160);
-        let use_tmux = !is_standalone && tmux_bin().is_some();
-        let pty = if use_tmux {
+        let use_tmux = !is_standalone && use_legacy_tmux_backend();
+        let (pty, mux_attach) = if is_standalone {
+            match st.store.get_or_spawn_pty(&id, cols, rows, cwd.as_deref()) {
+                Ok(p) => { if !q.passive { let _ = p.resize(cols, rows); } (p, None) }
+                Err(e) => {
+                    let _ = socket.send(Message::Text(serde_json::json!({"type": "error", "message": e.to_string()}).to_string())).await;
+                    send_ws_close_and_drain(&mut socket, 1011, "shell spawn failed", Duration::from_secs(2)).await;
+                    return;
+                }
+            }
+        } else if use_tmux {
             if let Err(e) = ensure_tmux_session(&id, cwd.as_deref(), cols, rows) {
                 let _ = socket.send(Message::Text(serde_json::json!({"type": "error", "message": e.1}).to_string())).await;
                 send_ws_close_and_drain(&mut socket, 1011, "tmux spawn failed", Duration::from_secs(2)).await;
@@ -328,7 +382,7 @@ fn terminal_ws_inner(ws: WebSocketUpgrade, store: Arc<ServerStore>, headers: Hea
             let sock = tmux_socket_name(&id);
             let exact = format!("={}", tmux_session_name(&id));
             match PtySession::spawn_command(&id, tmux_bin().unwrap(), &["-u", "-L", &sock, "attach-session", "-t", &exact], cols, rows, cwd.as_deref()) {
-                Ok(p) => p,
+                Ok(p) => (p, None),
                 Err(e) => {
                     let _ = socket.send(Message::Text(serde_json::json!({"type": "error", "message": e.to_string()}).to_string())).await;
                     send_ws_close_and_drain(&mut socket, 1011, "pty attach failed", Duration::from_secs(2)).await;
@@ -336,23 +390,31 @@ fn terminal_ws_inner(ws: WebSocketUpgrade, store: Arc<ServerStore>, headers: Hea
                 }
             }
         } else {
-            match store.get_or_spawn_pty(&id, cols, rows, cwd.as_deref()) {
-                Ok(p) => { if !q.passive { let _ = p.resize(cols, rows); } p }
-                Err(e) => {
-                    let _ = socket.send(Message::Text(serde_json::json!({"type": "error", "message": e.to_string()}).to_string())).await;
-                    send_ws_close_and_drain(&mut socket, 1011, "shell spawn failed", Duration::from_secs(2)).await;
+            if let Err(e) = st.mux.ensure_session(&id, cwd.as_deref(), cols, rows) {
+                let _ = socket.send(Message::Text(serde_json::json!({"type": "error", "message": e.message()}).to_string())).await;
+                send_ws_close_and_drain(&mut socket, 1011, "native mux spawn failed", Duration::from_secs(2)).await;
+                return;
+            }
+            if !q.passive {
+                let _ = st.mux.resize(&id, cols, rows);
+            }
+            match (st.mux.active_pty(&id), st.mux.subscribe_changes(&id)) {
+                (Some(p), Some(rx)) => (p, Some((st.mux.clone(), rx))),
+                _ => {
+                    send_ws_close_and_drain(&mut socket, 1011, "native mux unavailable", Duration::from_secs(2)).await;
                     return;
                 }
             }
         };
 
-        run_terminal_ws_loop(socket, pty, id, cols, rows, q.screen_diff, q.flow_control, use_tmux).await;
+        run_terminal_ws_loop(socket, pty, mux_attach, id, cols, rows, q.screen_diff, q.flow_control, use_tmux).await;
     })
 }
 
 async fn run_terminal_ws_loop(
     mut socket: WebSocket,
-    pty: Arc<PtySession>,
+    mut pty: Arc<PtySession>,
+    mut mux_attach: Option<(Arc<NativeTerminalMux>, tokio::sync::watch::Receiver<u64>)>,
     id: String,
     cols: u16,
     rows: u16,
@@ -363,9 +425,10 @@ async fn run_terminal_ws_loop(
     let mut raw_rx = pty.subscribe_raw();
     let mut exit_rx = pty.subscribe_exit();
     let replay = pty.scrollback_snapshot();
-    let name = if use_tmux { tmux_session_name(&id) } else { id.clone() };
+    let name = if use_tmux || mux_attach.is_some() { tmux_session_name(&id) } else { id.clone() };
+    let backend = if use_tmux { "tmux" } else if mux_attach.is_some() { "native_mux" } else { "pty" };
     let ready = serde_json::json!({
-        "type": "ready", "session_id": id, "name": name, "columns": cols, "rows": rows,
+        "type": "ready", "session_id": id, "name": name, "backend": backend, "columns": cols, "rows": rows,
         "replay_bytes": if screen_diff { 0 } else { replay.len() }, "screen_diff": screen_diff,
     });
     if socket.send(Message::Text(ready.to_string())).await.is_err() { return; }
@@ -384,13 +447,77 @@ async fn run_terminal_ws_loop(
 
     loop {
         if !pty.is_alive() {
+            if let Some((ref mux, _)) = mux_attach {
+                if let Some(next_pty) = mux.active_pty(&id).filter(|p| p.is_alive()) {
+                    pty = next_pty;
+                    raw_rx = pty.subscribe_raw();
+                    exit_rx = pty.subscribe_exit();
+                    prev_rows.clear();
+                    if screen_diff {
+                        let init = pty.take_screen_diff_for_client(&mut prev_rows, true);
+                        if let Ok(txt) = serde_json::to_string(&init) {
+                            if socket.send(Message::Text(txt)).await.is_err() { return; }
+                        }
+                    } else {
+                        let snap = pty.scrollback_snapshot();
+                        let _ = socket.send(Message::Text(serde_json::json!({"type": "resync", "replay_bytes": snap.len()}).to_string())).await;
+                        if !snap.is_empty() && socket.send(Message::Binary(snap)).await.is_err() { return; }
+                    }
+                    continue;
+                }
+            }
             send_ws_close_and_drain(&mut socket, 4410, "Terminal shell exited", Duration::from_secs(2)).await;
             return;
         }
         let paused = flow_control && unacked >= TERMINAL_WINDOW_BYTES;
         tokio::select! {
+            changed = async {
+                match mux_attach.as_mut() {
+                    Some((_, rx)) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    send_ws_close_and_drain(&mut socket, 4410, "Terminal shell exited", Duration::from_secs(2)).await;
+                    return;
+                }
+                if let Some((ref mux, _)) = mux_attach {
+                    match mux.active_pty(&id) {
+                        Some(next_pty) if !Arc::ptr_eq(&next_pty, &pty) => {
+                            pty = next_pty;
+                            raw_rx = pty.subscribe_raw();
+                            exit_rx = pty.subscribe_exit();
+                            prev_rows.clear();
+                            if screen_diff {
+                                let init = pty.take_screen_diff_for_client(&mut prev_rows, true);
+                                if let Ok(txt) = serde_json::to_string(&init) {
+                                    if socket.send(Message::Text(txt)).await.is_err() { return; }
+                                }
+                            } else {
+                                let snap = pty.scrollback_snapshot();
+                                let _ = socket.send(Message::Text(serde_json::json!({"type": "resync", "replay_bytes": snap.len()}).to_string())).await;
+                                if !snap.is_empty() && socket.send(Message::Binary(snap)).await.is_err() { return; }
+                            }
+                        }
+                        None => {
+                            send_ws_close_and_drain(&mut socket, 4410, "Terminal shell exited", Duration::from_secs(2)).await;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ = exit_rx.changed() => {
                 if *exit_rx.borrow() {
+                    if let Some((ref mux, _)) = mux_attach {
+                        if let Some(next_pty) = mux.active_pty(&id).filter(|p| p.is_alive()) {
+                            pty = next_pty;
+                            raw_rx = pty.subscribe_raw();
+                            exit_rx = pty.subscribe_exit();
+                            prev_rows.clear();
+                            continue;
+                        }
+                    }
                     send_ws_close_and_drain(&mut socket, 4410, "Terminal shell exited", Duration::from_secs(2)).await;
                     return;
                 }
@@ -406,7 +533,11 @@ async fn run_terminal_ws_loop(
                                 Some("resize") => {
                                     let c = v.get("columns").and_then(|x| x.as_u64()).unwrap_or(cols as u64) as u16;
                                     let r = v.get("rows").and_then(|x| x.as_u64()).unwrap_or(rows as u64) as u16;
-                                    let _ = pty.resize(c, r);
+                                    if let Some((ref mux, _)) = mux_attach {
+                                        let _ = mux.resize(&id, c, r);
+                                    } else {
+                                        let _ = pty.resize(c, r);
+                                    }
                                 }
                                 Some("input") => { if let Some(d) = v.get("data").and_then(|x| x.as_str()) { let _ = pty.write_input(d.as_bytes()); } }
                                 Some("ack") => {
@@ -481,84 +612,115 @@ fn d240() -> usize { 240 }
 #[derive(Deserialize)] struct InputBody { #[serde(default)] text: Option<String>, #[serde(default = "dtrue")] enter: bool, #[serde(default)] key: Option<String> }
 fn dtrue() -> bool { true }
 #[derive(Deserialize)] struct ResizeBody { columns: u16, rows: u16 }
-#[derive(Deserialize)] struct ActionBody { action: String, #[serde(default)] target: Option<String>, #[serde(default)] name: Option<String> }
-
-async fn get_terminal(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<LinesQ>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    Ok(Json(build_terminal_snapshot(&s, &id, q.lines, false)?))
+#[derive(Deserialize)]
+struct ActionBody {
+    action: String,
+    #[serde(default)] target: Option<String>,
+    #[serde(default)] name: Option<String>,
+    #[serde(default)] keys: Option<String>,
+    #[serde(default)] text: Option<String>,
+    #[serde(default)] enter: Option<bool>,
 }
 
-async fn open_terminal(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<OpenBody>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    let sess = require_active_session(&s, &id)?;
+async fn get_terminal(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<LinesQ>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    Ok(Json(build_terminal_snapshot(&st, &id, q.lines, false)?))
+}
+
+async fn open_terminal(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<OpenBody>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    let sess = require_active_session(&st.store, &id)?;
     let cwd = b.cwd.or(sess.cwd);
-    let created = if tmux_bin().is_some() {
+    let created = if use_legacy_tmux_backend() {
         ensure_tmux_session(&id, cwd.as_deref(), 120, 36)?
     } else {
-        let existed = s.get_pty(&id).map(|p| p.is_alive()).unwrap_or(false);
-        s.get_or_spawn_pty(&id, 120, 36, cwd.as_deref()).map_err(|e| TermErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        !existed
+        st.mux.ensure_session(&id, cwd.as_deref(), 120, 36).map_err(mux_err)?
     };
-    Ok(Json(build_terminal_snapshot(&s, &id, 240, created)?))
+    Ok(Json(build_terminal_snapshot(&st, &id, 240, created)?))
 }
 
-async fn input_terminal(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<InputBody>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    require_active_session(&s, &id)?;
-    if tmux_exists(&id) {
+async fn input_terminal(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<InputBody>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    require_active_session(&st.store, &id)?;
+    if use_legacy_tmux_backend() && tmux_exists(&id) {
         let sock = tmux_socket_name(&id);
         let tgt = format!("={}:", tmux_session_name(&id));
         if let Some(k) = b.key.as_deref().filter(|k| !k.is_empty()) { let _ = run_tmux_on(Some(&sock), &["send-keys", "-t", &tgt, "--", k])?; }
         if let Some(t) = b.text.as_deref().filter(|t| !t.is_empty()) { let _ = run_tmux_on(Some(&sock), &["send-keys", "-t", &tgt, "-l", "--", t])?; }
         if b.enter { let _ = run_tmux_on(Some(&sock), &["send-keys", "-t", &tgt, "Enter"])?; }
-    } else if let Some(pty) = s.get_pty(&id).filter(|p| p.is_alive()) {
+    } else if !use_legacy_tmux_backend() && st.mux.has_session(&id) {
+        st.mux.write_input(&id, b.text.as_deref(), b.key.as_deref(), b.enter).map_err(mux_err)?;
+    } else if let Some(pty) = st.store.get_pty(&id).filter(|p| p.is_alive()) {
         if let Some(t) = b.text.as_deref() { let _ = pty.write_input(t.as_bytes()); }
         if b.enter { let _ = pty.write_input(b"\r"); }
     } else {
         return Err(TermErr(StatusCode::CONFLICT, "terminal session ended; reopen it to continue".into()));
     }
-    Ok(Json(build_terminal_snapshot(&s, &id, 240, false)?))
+    Ok(Json(build_terminal_snapshot(&st, &id, 240, false)?))
 }
 
-async fn resize_terminal(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<ResizeBody>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    require_active_session(&s, &id)?;
+async fn resize_terminal(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<ResizeBody>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    require_active_session(&st.store, &id)?;
     let (cols, rows) = (b.columns.clamp(20, 400), b.rows.clamp(6, 160));
-    if tmux_exists(&id) {
+    if use_legacy_tmux_backend() && tmux_exists(&id) {
         let sock = tmux_socket_name(&id);
         let tgt = format!("={}:", tmux_session_name(&id));
         let (cs, rs) = (cols.to_string(), rows.to_string());
         let _ = run_tmux_on(Some(&sock), &["resize-window", "-t", &tgt, "-x", &cs, "-y", &rs]);
-    } else if let Some(pty) = s.get_pty(&id).filter(|p| p.is_alive()) {
+    } else if !use_legacy_tmux_backend() && st.mux.has_session(&id) {
+        st.mux.resize(&id, cols, rows).map_err(mux_err)?;
+    } else if let Some(pty) = st.store.get_pty(&id).filter(|p| p.is_alive()) {
         let _ = pty.resize(cols, rows);
     } else {
         return Err(TermErr(StatusCode::CONFLICT, "terminal session ended; reopen it to continue".into()));
     }
-    Ok(Json(build_terminal_snapshot(&s, &id, rows as usize, false)?))
+    Ok(Json(build_terminal_snapshot(&st, &id, rows as usize, false)?))
 }
 
-async fn delete_terminal(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    if s.get_session(&id).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
+async fn delete_terminal(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    if st.store.get_session(&id).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
     let name = tmux_session_name(&id);
     let mut killed = false;
-    if tmux_exists(&id) {
+    if st.mux.kill_session(&id) {
+        killed = true;
+    }
+    if use_legacy_tmux_backend() && tmux_exists(&id) {
         let sock = tmux_socket_name(&id);
         let _ = run_tmux_on(Some(&sock), &["kill-server"]);
         killed = true;
     }
-    if s.get_pty(&id).is_some() { s.close_pty(&id); killed = true; }
+    if st.store.get_pty(&id).is_some() { st.store.close_pty(&id); killed = true; }
     Ok(Json(serde_json::json!({ "session_id": id, "name": name, "exists": false, "killed": killed, "text": "", "updated_at": Utc::now().to_rfc3339() })))
 }
 
-async fn terminal_windows(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    Ok(Json(build_windows_snapshot(&s, &id)?))
+async fn terminal_windows(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    Ok(Json(build_windows_snapshot(&st, &id)?))
 }
 
-async fn terminal_action(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<ActionBody>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    let sess = require_active_session(&s, &id)?;
+async fn terminal_action(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<ActionBody>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    let sess = require_active_session(&st.store, &id)?;
+    if !use_legacy_tmux_backend() {
+        let res = st
+            .mux
+            .action(
+                &id,
+                &b.action,
+                MuxActionArgs {
+                    target: b.target,
+                    name: b.name,
+                    keys: b.keys,
+                    text: b.text,
+                    enter: b.enter.unwrap_or(false),
+                    cwd: sess.cwd,
+                },
+            )
+            .map_err(mux_err)?;
+        return Ok(Json(res));
+    }
     if !tmux_exists(&id) { return Err(TermErr(StatusCode::CONFLICT, "terminal session ended; reopen it to continue".into())); }
     let sock = tmux_socket_name(&id);
     let name = tmux_session_name(&id);
@@ -579,7 +741,7 @@ async fn terminal_action(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPa
         "split-right" | "split-horizontal" => { let _ = run_tmux_on(Some(&sock), &["split-window", "-h", "-t", &tgt, "-c", &cwd])?; }
         "split-down" | "split-vertical" => { let _ = run_tmux_on(Some(&sock), &["split-window", "-v", "-t", &tgt, "-c", &cwd])?; }
         "next-window" => { let _ = run_tmux_on(Some(&sock), &["next-window", "-t", &tgt])?; }
-        "previous-window" => { let _ = run_tmux_on(Some(&sock), &["previous-window", "-t", &tgt])?; }
+        "previous-window" | "prev-window" => { let _ = run_tmux_on(Some(&sock), &["previous-window", "-t", &tgt])?; }
         "select-window" => { let wt = win_tgt(raw_target)?; let _ = run_tmux_on(Some(&sock), &["select-window", "-t", &wt])?; }
         "rename-window" => {
             let new_name = b.name.as_deref().or(b.target.as_deref()).map(str::trim).filter(|n| !n.is_empty() && n.len() <= 64 && !n.contains('\0'))
@@ -587,7 +749,7 @@ async fn terminal_action(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPa
             let _ = run_tmux_on(Some(&sock), &["rename-window", "-t", &tgt, "--", new_name])?;
         }
         "kill-window" | "close-window" => {
-            let snap = build_windows_snapshot(&s, &id)?;
+            let snap = build_windows_snapshot(&st, &id)?;
             let wins = snap["windows"].as_array().cloned().unwrap_or_default();
             if wins.len() <= 1 { return Err(TermErr(StatusCode::CONFLICT, "This is the final window. Kill the terminal session instead.".into())); }
             let wt = if raw_target.is_empty() { tgt.clone() } else { win_tgt(raw_target)? };
@@ -610,7 +772,7 @@ async fn terminal_action(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPa
         }
         _ => return Err(TermErr(StatusCode::BAD_REQUEST, "unsupported terminal action".into())),
     }
-    Ok(Json(build_windows_snapshot(&s, &id)?))
+    Ok(Json(build_windows_snapshot(&st, &id)?))
 }
 
 // --- Tmux Pane Discovery & Processes ---
@@ -671,26 +833,55 @@ fn descendant_procs(root_pid: u32, rows: &[PsRow], cwd: Option<&str>) -> Vec<ser
     }).collect()
 }
 
-fn collect_tmux_panes(store: &ServerStore, sid: &str, include_all: bool) -> Result<serde_json::Value, TermErr> {
-    let sess = store.get_session(sid).ok().flatten().ok_or_else(|| TermErr(StatusCode::NOT_FOUND, "session not found".into()))?;
+fn collect_tmux_panes(st: &TerminalAppState, sid: &str, include_all: bool) -> Result<serde_json::Value, TermErr> {
+    let sess = st.store.get_session(sid).ok().flatten().ok_or_else(|| TermErr(StatusCode::NOT_FOUND, "session not found".into()))?;
     let owned = tmux_session_name(sid);
     let sock = tmux_socket_name(sid);
     let rows = ps_rows();
     let chat_cwd = sess.cwd.as_deref().map(str::trim).filter(|s| s.len() > 4);
-    let fmt = "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_active}\t#{session_attached}\t#{pane_title}";
-    let mut raw_lines = Vec::new();
-    for s in [Some(sock.as_str()), None] {
-        if let Ok((0, out, _)) = run_tmux_on(s, &["list-panes", "-a", "-F", fmt]) {
-            for l in out.lines().filter(|l| !l.trim().is_empty()) { raw_lines.push((s.is_some(), l.to_string())); }
-        }
-    }
-    let total_panes = raw_lines.len();
     let mut panes = Vec::new();
     let mut seen_ids = HashSet::new();
+
+    // 1. Native in-process mux panes come FIRST (source: "native_mux").
+    let native_panes = st.mux.list_panes(sid);
+    let native_count = native_panes.len();
+    for np in native_panes {
+        let key = format!("native:{}:{}", np.session_name, np.pane_id);
+        if !seen_ids.insert(key) { continue; }
+        let pane_cwd = (!np.cwd.is_empty()).then_some(np.cwd.as_str());
+        let procs = np.pane_pid.map(|pid| descendant_procs(pid, &rows, pane_cwd)).unwrap_or_default();
+        let search = format!("{}\n{}\n{}\n{}", np.session_name, np.window_name, np.title, np.cwd).to_lowercase();
+        let mut matches = vec!["native_mux", "chat tmux"];
+        if let (Some(cc), Some(pc)) = (chat_cwd, pane_cwd) {
+            if pc == cc || pc.starts_with(&format!("{cc}/")) { matches.push("chat cwd"); }
+        }
+        if SUBMITTER_KEYWORDS.iter().any(|kw| search.contains(kw)) { matches.push("submitter"); }
+        if procs.iter().any(|pr| pr["cpu_percent"].as_f64().unwrap_or(0.0) > 2.0) { matches.push("active"); }
+        panes.push(serde_json::json!({
+            "session_name": np.session_name, "window_index": np.window_index, "window_name": np.window_name,
+            "pane_index": np.pane_index, "pane_id": np.pane_id, "pane_pid": np.pane_pid,
+            "command": np.title, "cwd": pane_cwd, "active": np.active,
+            "attached": 1, "title": np.title, "columns": np.cols, "rows": np.rows, "alive": np.alive,
+            "source": "native_mux",
+            "matches": matches, "display": if np.title.is_empty() { np.session_name } else { np.title }, "processes": procs,
+        }));
+    }
+
+    // 2. Merge external tmux panes cleanly if tmux binary is installed on the host.
+    let fmt = "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_active}\t#{session_attached}\t#{pane_title}";
+    let mut raw_lines = Vec::new();
+    if tmux_bin().is_some() {
+        for s in [Some(sock.as_str()), None] {
+            if let Ok((0, out, _)) = run_tmux_on(s, &["list-panes", "-a", "-F", fmt]) {
+                for l in out.lines().filter(|l| !l.trim().is_empty()) { raw_lines.push((s.is_some(), l.to_string())); }
+            }
+        }
+    }
+    let total_panes = native_count + raw_lines.len();
     for (is_isolated, line) in raw_lines {
         let p: Vec<&str> = line.split('\t').collect();
         if p.len() < 10 { continue; }
-        let key = format!("{}:{}", p[0], p[4]);
+        let key = format!("tmux:{}:{}", p[0], p[4]);
         if !seen_ids.insert(key) { continue; }
         let pane_pid = p[5].parse::<u32>().ok();
         let pane_cwd = if p[7].is_empty() { None } else { Some(p[7]) };
@@ -707,6 +898,7 @@ fn collect_tmux_panes(store: &ServerStore, sid: &str, include_all: bool) -> Resu
             "pane_index": p[3].parse::<u32>().ok(), "pane_id": p[4], "pane_pid": pane_pid,
             "command": p[6], "cwd": pane_cwd, "active": p[8] == "1",
             "attached": p[9].parse::<u32>().ok(), "title": p.get(10).copied().unwrap_or(""),
+            "source": "tmux",
             "matches": matches, "display": if p[6].is_empty() { p[0] } else { p[6] }, "processes": procs,
         }));
     }
@@ -717,41 +909,46 @@ fn collect_tmux_panes(store: &ServerStore, sid: &str, include_all: bool) -> Resu
 #[derive(Deserialize)] struct CaptureQ { pane_id: String, #[serde(default = "d500")] lines: usize }
 fn d500() -> usize { 500 }
 
-async fn list_tmux_panes(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<TmuxQ>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    Ok(Json(collect_tmux_panes(&s, &id, q.include_all)?))
+async fn list_tmux_panes(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<TmuxQ>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    Ok(Json(collect_tmux_panes(&st, &id, q.include_all)?))
 }
 
 fn is_valid_pane_id(pane_id: &str) -> bool {
     pane_id.starts_with('%') && pane_id.len() > 1 && pane_id[1..].bytes().all(|b| b.is_ascii_digit())
 }
 
-async fn capture_tmux_pane(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<CaptureQ>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    if s.get_session(&id).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
+async fn capture_tmux_pane(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<CaptureQ>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    if st.store.get_session(&id).ok().flatten().is_none() { return Err(TermErr(StatusCode::NOT_FOUND, "session not found".into())); }
     let clean = q.pane_id.trim();
     if !is_valid_pane_id(clean) { return Err(TermErr(StatusCode::BAD_REQUEST, "pane_id must match ^%\\d+$".into())); }
     let lines = q.lines.clamp(20, TMUX_CAPTURE_MAX_LINES);
-    let sock = tmux_socket_name(&id);
-    let start_arg = format!("-{lines}");
-    for target_sock in [Some(sock.as_str()), None] {
-        if let Ok((0, ids, _)) = run_tmux_on(target_sock, &["list-panes", "-a", "-F", "#{pane_id}"]) {
-            if ids.lines().any(|l| l.trim() == clean) {
-                let (code, text, err) = run_tmux_on(target_sock, &["capture-pane", "-t", clean, "-p", "-J", "-S", &start_arg])?;
-                if code != 0 { return Err(TermErr(StatusCode::INTERNAL_SERVER_ERROR, err.trim().to_string())); }
-                return Ok(Json(serde_json::json!({ "session_id": id, "pane_id": clean, "lines": lines, "text": text, "output": text, "generated_at": Utc::now().to_rfc3339() })));
+    if let Ok(native_cap) = st.mux.capture_pane(&id, clean, lines) {
+        return Ok(Json(native_cap));
+    }
+    if tmux_bin().is_some() {
+        let sock = tmux_socket_name(&id);
+        let start_arg = format!("-{lines}");
+        for target_sock in [Some(sock.as_str()), None] {
+            if let Ok((0, ids, _)) = run_tmux_on(target_sock, &["list-panes", "-a", "-F", "#{pane_id}"]) {
+                if ids.lines().any(|l| l.trim() == clean) {
+                    let (code, text, err) = run_tmux_on(target_sock, &["capture-pane", "-t", clean, "-p", "-J", "-S", &start_arg])?;
+                    if code != 0 { return Err(TermErr(StatusCode::INTERNAL_SERVER_ERROR, err.trim().to_string())); }
+                    return Ok(Json(serde_json::json!({ "session_id": id, "pane_id": clean, "source": "tmux", "lines": lines, "text": text, "output": text, "generated_at": Utc::now().to_rfc3339() })));
+                }
             }
         }
     }
     Err(TermErr(StatusCode::NOT_FOUND, "tmux pane not found".into()))
 }
 
-fn collect_session_processes(store: &ServerStore, sid: &str) -> Result<serde_json::Value, TermErr> {
-    let sess = store.get_session(sid).ok().flatten().ok_or_else(|| TermErr(StatusCode::NOT_FOUND, "session not found".into()))?;
+fn collect_session_processes(st: &TerminalAppState, sid: &str) -> Result<serde_json::Value, TermErr> {
+    let sess = st.store.get_session(sid).ok().flatten().ok_or_else(|| TermErr(StatusCode::NOT_FOUND, "session not found".into()))?;
     let rows = ps_rows();
-    let mut root_pids = Vec::new();
-    if let Some(pid) = store.get_pty(sid).and_then(|p| p.child_pid()) { root_pids.push(pid); }
-    if tmux_exists(sid) {
+    let mut root_pids = st.mux.all_pane_pids(sid);
+    if let Some(pid) = st.store.get_pty(sid).and_then(|p| p.child_pid()) { root_pids.push(pid); }
+    if use_legacy_tmux_backend() && tmux_exists(sid) {
         let sock = tmux_socket_name(sid);
         let exact = format!("={}", tmux_session_name(sid));
         if let Ok((0, out, _)) = run_tmux_on(Some(&sock), &["list-panes", "-s", "-t", &exact, "-F", "#{pane_pid}"]) {
@@ -769,17 +966,17 @@ fn collect_session_processes(store: &ServerStore, sid: &str) -> Result<serde_jso
     Ok(serde_json::json!({ "session_id": sid, "active": !procs.is_empty(), "processes": procs, "generated_at": Utc::now().to_rfc3339() }))
 }
 
-async fn get_session_processes(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    Ok(Json(collect_session_processes(&s, &id)?))
+async fn get_session_processes(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    Ok(Json(collect_session_processes(&st, &id)?))
 }
 
 #[derive(Deserialize)] struct LogQ { path: String, #[serde(default = "d200")] lines: usize }
 fn d200() -> usize { 200 }
 
-async fn tail_process_log(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<LogQ>) -> Result<Json<serde_json::Value>, TermErr> {
-    check_http_auth(&s, &h)?;
-    let snap = collect_session_processes(&s, &id)?;
+async fn tail_process_log(State(st): State<TerminalAppState>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<LogQ>) -> Result<Json<serde_json::Value>, TermErr> {
+    check_http_auth(&st.store, &h)?;
+    let snap = collect_session_processes(&st, &id)?;
     let mut allowed = HashSet::new();
     for proc in snap["processes"].as_array().into_iter().flatten() {
         for hint in proc["log_hints"].as_array().into_iter().flatten() {
@@ -840,27 +1037,29 @@ mod tests {
         assert_eq!(cli.delete(format!("{base}/api/sessions/nope/terminal")).header(auth.0, auth.1).send().await.unwrap().status(), 404);
         assert_eq!(cli.get(format!("{base}/api/sessions/{sid}/tmux/capture?pane_id=-bad")).header(auth.0, auth.1).send().await.unwrap().status(), 400);
 
-        // Open terminal, query live windows, run tmux actions (new_window, toggle_mouse, rename_window, close_window), resize, delete
+        // Open terminal, query live windows, run native mux actions (new_window, toggle_mouse, rename_window, close_window), resize, delete
         let opened: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/open")).header(auth.0, auth.1).json(&serde_json::json!({})).send().await.unwrap().json().await.unwrap();
         assert_eq!(opened["exists"], true);
+        assert_eq!(opened["backend"], "native_mux");
         let resized: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/resize")).header(auth.0, auth.1).json(&serde_json::json!({"columns": 100, "rows": 30})).send().await.unwrap().json().await.unwrap();
         assert_eq!(resized["session_id"], sid.as_str());
         assert_eq!(resized["exists"], true);
 
-        if tmux_bin().is_some() {
-            let w1: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "new_window"})).send().await.unwrap().json().await.unwrap();
-            assert_eq!(w1["windows"].as_array().unwrap().len(), 2);
-            let w2: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "toggle_mouse"})).send().await.unwrap().json().await.unwrap();
-            assert_eq!(w2["mouse_enabled"], true);
-            let w3: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "rename_window", "name": "work"})).send().await.unwrap().json().await.unwrap();
-            assert!(w3["windows"].as_array().unwrap().iter().any(|w| w["name"] == "work"));
-            let w4: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "close_window"})).send().await.unwrap().json().await.unwrap();
-            assert_eq!(w4["windows"].as_array().unwrap().len(), 1);
-            let panes: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/tmux")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
-            let pid = panes["panes"][0]["pane_id"].as_str().unwrap();
-            let cap: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/tmux/capture?pane_id={pid}&lines=50")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
-            assert_eq!(cap["pane_id"], pid);
-        }
+        let w1: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "new_window"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(w1["backend"], "native_mux");
+        assert_eq!(w1["windows"].as_array().unwrap().len(), 2);
+        let w2: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "toggle_mouse"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(w2["mouse_enabled"], true);
+        let w3: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "rename_window", "name": "work"})).send().await.unwrap().json().await.unwrap();
+        assert!(w3["windows"].as_array().unwrap().iter().any(|w| w["name"] == "work"));
+        let w4: serde_json::Value = cli.post(format!("{base}/api/sessions/{sid}/terminal/action")).header(auth.0, auth.1).json(&serde_json::json!({"action": "close_window"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(w4["windows"].as_array().unwrap().len(), 1);
+        let panes: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/tmux")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
+        assert_eq!(panes["panes"][0]["source"], "native_mux");
+        let pid = panes["panes"][0]["pane_id"].as_str().unwrap();
+        let cap: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/tmux/capture?pane_id={pid}&lines=50")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
+        assert_eq!(cap["pane_id"], pid);
+        assert_eq!(cap["source"], "native_mux");
 
         let procs: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/processes")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
         assert_eq!(procs["session_id"], sid.as_str());
@@ -969,5 +1168,70 @@ mod tests {
         }).await.unwrap();
         assert!(saw_pong, "expected Pong response to Ping without disconnecting");
         assert_eq!(close_code, 4410);
+    }
+
+    #[tokio::test]
+    async fn native_mux_ws_attaches_with_screen_diff_and_follows_window_switch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(state.path().join("db.sqlite3").to_str().unwrap(), "test".into(), "tok-mux-ws".into()).unwrap());
+        let sess = store.create_session(None, "MuxWS".into(), agentsdock_proto::Backend::Claude, None, Some(ws.path().to_string_lossy().into()), None, None).unwrap();
+        let mux = Arc::new(NativeTerminalMux::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_mux(store.clone(), mux.clone());
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let path = format!("/api/sessions/{}/terminal/ws?token=tok-mux-ws&screen_diff=true", sess.id);
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {TERMINAL_PROTOCOL}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let (mut hdr, mut b) = (Vec::new(), [0u8; 1]);
+        while !hdr.ends_with(b"\r\n\r\n") { s.read_exact(&mut b).await.unwrap(); hdr.push(b[0]); }
+
+        async fn read_frame(s: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
+            let mut h = [0u8; 2];
+            s.read_exact(&mut h).await.unwrap();
+            let op = h[0] & 0x0f;
+            let mut len = (h[1] & 0x7f) as usize;
+            if len == 126 { let mut b = [0u8; 2]; s.read_exact(&mut b).await.unwrap(); len = u16::from_be_bytes(b) as usize; }
+            let mut pl = vec![0u8; len];
+            s.read_exact(&mut pl).await.unwrap();
+            (op, pl)
+        }
+
+        let (op1, ready_pl) = read_frame(&mut s).await;
+        assert_eq!(op1, 0x1);
+        let ready: serde_json::Value = serde_json::from_slice(&ready_pl).unwrap();
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["backend"], "native_mux");
+        assert_eq!(ready["screen_diff"], true);
+
+        // Initial full VT100 screen diff frame arrives right after ready
+        let (op2, diff_pl) = read_frame(&mut s).await;
+        assert_eq!(op2, 0x1);
+        let diff: serde_json::Value = serde_json::from_slice(&diff_pl).unwrap();
+        assert_eq!(diff["full_refresh"], true);
+
+        // Open 2nd window via native mux -> live WS switches seamlessly & emits a full refresh!
+        mux.action(&sess.id, "new_window", MuxActionArgs::default()).unwrap();
+        let switched_full = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (op, pl) = read_frame(&mut s).await;
+                if op == 0x1 {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&pl) {
+                        if v.get("full_refresh") == Some(&serde_json::Value::Bool(true)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }).await.unwrap();
+        assert!(switched_full);
+
+        mux.kill_session(&sess.id);
     }
 }

@@ -6,6 +6,7 @@ use crate::auth_middleware::{require_secure_peer_control, ApiError};
 use crate::store::ServerStore;
 use crate::surfaces_folders::default_state_dir;
 use crate::team_hub_db::{decode_std_base64, now_unix, sha256_hex};
+use crate::unified_db::UnifiedMetaDb;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -63,44 +64,57 @@ pub fn compute_sas_code(transcript_hash_hex: &str) -> String {
 // Crash-Safe `deliveries.sqlite3` Relay Ledger & 10 GiB LRU Attachment Cache
 // ============================================================================
 
+const DELIVERIES_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS deliveries (delivery_id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','in_flight','acked','failed')), payload_json TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_deliveries_state ON deliveries(state, updated_at);
+";
+const DELIVERIES_TABLES: &[&str] = &["deliveries"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryRecord {
     pub delivery_id: String, pub connection_id: String, pub state: String,
     pub payload_json: String, pub error: Option<String>, pub created_at: i64, pub updated_at: i64,
 }
-pub struct DeliveryLedger { conn: Mutex<Connection> }
+pub struct DeliveryLedger { db: Arc<UnifiedMetaDb> }
 
 impl DeliveryLedger {
     pub fn open(path: &StdPath) -> Result<Self, ApiError> {
         let err500 = |e: String| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e);
-        if let Some(p) = path.parent() {
-            fs::create_dir_all(p).map_err(|e| err500(e.to_string()))?;
-            #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700)); }
-        }
-        let conn = Connection::open(path).map_err(|e| err500(e.to_string()))?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600)); }
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
-             CREATE TABLE IF NOT EXISTS deliveries (delivery_id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','in_flight','acked','failed')), payload_json TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS idx_deliveries_state ON deliveries(state, updated_at);",
-        ).map_err(|e| err500(e.to_string()))?;
-        Ok(Self { conn: Mutex::new(conn) })
+        let db = UnifiedMetaDb::open_at_path(path).map_err(|e| err500(e.to_string()))?;
+        db.init_subsystem_once("secure_peer", |conn| conn.execute_batch(DELIVERIES_SCHEMA_SQL))
+            .map_err(|e| err500(e.to_string()))?;
+        Ok(Self { db })
     }
+    pub fn open_for_state_dir(state_dir: &StdPath, legacy_path: &StdPath) -> Result<Self, ApiError> {
+        let err500 = |e: String| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e);
+        let db = UnifiedMetaDb::open_for_state_dir(state_dir).map_err(|e| err500(e.to_string()))?;
+        db.init_subsystem_once("secure_peer", |conn| conn.execute_batch(DELIVERIES_SCHEMA_SQL))
+            .map_err(|e| err500(e.to_string()))?;
+        db.migrate_legacy_file_once("secure_peer", legacy_path, DELIVERIES_TABLES)
+            .map_err(|e| err500(e.to_string()))?;
+        Ok(Self { db })
+    }
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { &self.db }
     pub fn record_idempotent(&self, delivery_id: &str, connection_id: &str, payload: &Value) -> Result<DeliveryRecord, ApiError> {
-        let (c, ts, pjson) = (self.conn.lock(), now_unix(), serde_json::to_string(payload).unwrap_or_else(|_| "{}".into()));
-        let _ = c.execute("INSERT OR IGNORE INTO deliveries(delivery_id,connection_id,state,payload_json,created_at,updated_at) VALUES(?1,?2,'pending',?3,?4,?4)", params![delivery_id, connection_id, pjson, ts]);
-        Self::get_locked(&c, delivery_id)?.ok_or_else(|| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, "delivery ledger insert failed"))
+        let (ts, pjson) = (now_unix(), serde_json::to_string(payload).unwrap_or_else(|_| "{}".into()));
+        self.db.write(|c| {
+            let _ = c.execute("INSERT OR IGNORE INTO deliveries(delivery_id,connection_id,state,payload_json,created_at,updated_at) VALUES(?1,?2,'pending',?3,?4,?4)", params![delivery_id, connection_id, pjson, ts]);
+            Self::get_locked(c, delivery_id)?.ok_or_else(|| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, "delivery ledger insert failed"))
+        })
     }
     pub fn transition(&self, delivery_id: &str, next_state: &str, err: Option<&str>) -> Result<DeliveryRecord, ApiError> {
         if !matches!(next_state, "pending" | "in_flight" | "acked" | "failed") { return Err(ApiError::detail(StatusCode::BAD_REQUEST, "invalid delivery state")); }
-        let c = self.conn.lock();
-        if c.execute("UPDATE deliveries SET state=?1, error=?2, updated_at=?3 WHERE delivery_id=?4", params![next_state, err, now_unix(), delivery_id])
-            .map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? == 0 {
-            return Err(ApiError::detail(StatusCode::NOT_FOUND, "Unknown delivery"));
-        }
-        Self::get_locked(&c, delivery_id)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "Unknown delivery"))
+        self.db.write(|c| {
+            if c.execute("UPDATE deliveries SET state=?1, error=?2, updated_at=?3 WHERE delivery_id=?4", params![next_state, err, now_unix(), delivery_id])
+                .map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? == 0 {
+                return Err(ApiError::detail(StatusCode::NOT_FOUND, "Unknown delivery"));
+            }
+            Self::get_locked(c, delivery_id)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "Unknown delivery"))
+        })
     }
-    pub fn get(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>, ApiError> { Self::get_locked(&self.conn.lock(), delivery_id) }
+    pub fn get(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>, ApiError> {
+        self.db.read(|c| Self::get_locked(c, delivery_id))
+    }
     fn get_locked(c: &Connection, id: &str) -> Result<Option<DeliveryRecord>, ApiError> {
         c.query_row("SELECT delivery_id,connection_id,state,payload_json,error,created_at,updated_at FROM deliveries WHERE delivery_id=?1", params![id], |r| Ok(DeliveryRecord {
             delivery_id: r.get(0)?, connection_id: r.get(1)?, state: r.get(2)?, payload_json: r.get(3)?, error: r.get(4)?, created_at: r.get(5)?, updated_at: r.get(6)?,
@@ -193,7 +207,7 @@ impl SecurePeerManager {
         });
         let pubkey = ed25519_pubkey_from_seed(&seed);
         let fingerprint = sha256_hex(&pubkey);
-        let ledger = DeliveryLedger::open(&dir.join("deliveries.sqlite3")).unwrap();
+        let ledger = DeliveryLedger::open_for_state_dir(&state_dir, &dir.join("deliveries.sqlite3")).unwrap();
         Arc::new(Self {
             store, seed, pubkey, fingerprint, authority_epoch: RwLock::new(1),
             host: RwLock::new(HostState { enabled: false, advertised_host: None, listen_port: 8445 }),
@@ -203,6 +217,7 @@ impl SecurePeerManager {
         })
     }
     pub fn from_store(store: Arc<ServerStore>) -> Arc<Self> { let d = default_state_dir(&store); Self::new(store, d) }
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { self.ledger.unified_db() }
     pub fn server_instance_id(&self) -> String { self.store.health().ok().and_then(|h| h.server_instance_id).unwrap_or_default() }
     pub fn authority_epoch(&self) -> u64 { *self.authority_epoch.read() }
     fn bump_epoch(&self) -> u64 { let mut g = self.authority_epoch.write(); *g += 1; *g }
@@ -228,6 +243,7 @@ impl SecurePeerManager {
         Ok(out)
     }
     pub fn status(&self) -> Value {
+        let pool_stats = crate::federation_quic::FederationQuicPool::global().stats();
         json!({
             "server_identity": self.store.server_identity(), "server_instance_id": self.server_instance_id(),
             "pubkey_hex": hex::encode(self.pubkey), "fingerprint": self.fingerprint,
@@ -236,7 +252,53 @@ impl SecurePeerManager {
             "connections": self.connections.read().values().cloned().collect::<Vec<_>>(),
             "routes": self.routes.read().values().cloned().collect::<Vec<_>>(),
             "attachment_cache_bytes": self.cache.total_bytes(),
+            "federation_transport": "quic_mux_with_http_fallback",
+            "federation_quic_stats": {
+                "active_connections": pool_stats.active_connections,
+                "streams_sent": pool_stats.streams_sent,
+                "fallback_count": pool_stats.fallback_count,
+                "bytes_transferred": pool_stats.bytes_transferred,
+            },
         })
+    }
+
+    /// Dispatches a tracked secure-peer delivery through the unified SQLite `DeliveryLedger`
+    /// (`pending -> in_flight -> acked|failed`) over QUIC mTLS `MuxTunnel` with transparent HTTP fallback.
+    pub async fn dispatch_delivery_via_federation(
+        &self,
+        delivery_id: &str,
+        connection_id: &str,
+        quic_target: Option<&crate::federation_quic::QuicFederationTarget>,
+        http_url: &str,
+        remote_token: &str,
+        payload: &Value,
+    ) -> Result<DeliveryRecord, ApiError> {
+        let _ = self.ledger.record_idempotent(delivery_id, connection_id, payload)?;
+        let _ = self.ledger.transition(delivery_id, "in_flight", None)?;
+        let body = serde_json::to_vec(payload)
+            .map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let headers = vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-agentsdock-token".to_string(), remote_token.to_string()),
+        ];
+        match crate::federation_quic::FederationQuicPool::global()
+            .post_json_or_http(quic_target, http_url, &headers, &body)
+            .await
+        {
+            Ok((status, _)) if (200..300).contains(&status) => {
+                self.ledger.transition(delivery_id, "acked", None)
+            }
+            Ok((status, resp_body)) => {
+                let msg = format!("peer returned HTTP {status}: {}", String::from_utf8_lossy(&resp_body));
+                let _ = self.ledger.transition(delivery_id, "failed", Some(&msg));
+                Err(ApiError::detail(StatusCode::BAD_GATEWAY, msg))
+            }
+            Err(e) => {
+                let msg = format!("federation delivery error: {e}");
+                let _ = self.ledger.transition(delivery_id, "failed", Some(&msg));
+                Err(ApiError::detail(StatusCode::BAD_GATEWAY, msg))
+            }
+        }
     }
 }
 

@@ -892,7 +892,12 @@ async fn handle_events_ws(
     skeleton: bool,
 ) {
     // Subscribe BEFORE reading catchup so zero live events are missed across the boundary.
-    let mut rx = store.subscribe_session(&session_id);
+    // Skeleton viewers subscribe to the unified zero-copy `Arc<SafeWireEvent>` EventBus so N
+    // live viewers share one pre-sanitized, pre-serialized `Bytes` buffer with zero per-viewer
+    // JSON serialization; full non-skeleton viewers subscribe to the session channel for blob
+    // rehydration.
+    let mut wire_rx = skeleton.then(|| store.subscribe_wire_events());
+    let mut rx = (!skeleton).then(|| store.subscribe_session(&session_id));
     let mut last_sent_seq = after.max(0);
 
     // Full catchup pagination beyond 500 events.
@@ -933,7 +938,12 @@ async fn handle_events_ws(
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 }
             }
-            ev_res = rx.recv() => {
+            ev_res = async {
+                match rx.as_mut() {
+                    Some(ch) => ch.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match ev_res {
                     Ok(ev) => {
                         if ev.server_internal || ev.event_type == "_event_sequence_checkpoint" {
@@ -946,9 +956,7 @@ async fn handle_events_ws(
                             last_sent_seq = ev.seq;
                         }
                         let mut safe = client_safe_event(&ev);
-                        if !skeleton {
-                            store.rehydrate_event_output(&mut safe);
-                        }
+                        store.rehydrate_event_output(&mut safe);
                         if let Ok(txt) = serde_json::to_string(&safe) {
                             if socket.send(Message::Text(txt)).await.is_err() {
                                 break;
@@ -959,6 +967,58 @@ async fn handle_events_ws(
                         // Resync missed events from SQLite instead of disconnecting the viewer.
                         loop {
                             let Ok(missed) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, skeleton) else {
+                                break;
+                            };
+                            if missed.is_empty() {
+                                break;
+                            }
+                            let len = missed.len();
+                            for ev in missed {
+                                if ev.seq <= last_sent_seq {
+                                    continue;
+                                }
+                                last_sent_seq = ev.seq;
+                                if let Ok(txt) = serde_json::to_string(&ev) {
+                                    if socket.send(Message::Text(txt)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            if len < 500 {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            wire_res = async {
+                match wire_rx.as_mut() {
+                    Some(ch) => ch.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match wire_res {
+                    Ok(wire) => {
+                        if wire.session_id != session_id || wire.hidden_from_client || wire.event_type == "_event_sequence_checkpoint" {
+                            continue;
+                        }
+                        let ev_seq = wire.seq as i64;
+                        if !is_ephemeral_ws_event(&wire.event_type) && ev_seq > 0 {
+                            if ev_seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = ev_seq;
+                        }
+                        if let Some(txt) = wire.safe_str() {
+                            if socket.send(Message::Text(txt.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        loop {
+                            let Ok(missed) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, true) else {
                                 break;
                             };
                             if missed.is_empty() {
@@ -1044,6 +1104,7 @@ async fn session_summaries_ws(
     upgrade.on_upgrade(move |mut socket| async move {
         let server_identity = store.server_identity().to_string();
         let mut rx = store.subscribe_summaries();
+        let mut folder_watch = store.event_bus().state().subscribe_folder_order();
         if send_folder_order {
             let sf = crate::surfaces_folders::SurfacesFoldersStore::new(
                 store.clone(),
@@ -1071,6 +1132,25 @@ async fn session_summaries_ws(
                         }
                         Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {}
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    }
+                }
+                changed = folder_watch.changed(), if send_folder_order => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let sf = crate::surfaces_folders::SurfacesFoldersStore::new(
+                        store.clone(),
+                        store.state_dir().to_path_buf(),
+                    );
+                    let (order, rev) = sf.get_folder_order();
+                    let frame = serde_json::json!({
+                        "type": "folder_order",
+                        "server_identity": server_identity,
+                        "order": order,
+                        "revision": rev,
+                    });
+                    if socket.send(Message::Text(frame.to_string())).await.is_err() {
+                        break;
                     }
                 }
                 res = rx.recv() => {

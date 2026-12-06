@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -107,7 +107,169 @@ fn valid_rev(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/@{}^~-".contains(&b))
 }
 
-struct Repo { root: PathBuf, gitdir: PathBuf, index: PathBuf, index_override: Option<PathBuf> }
+struct Repo {
+    root: PathBuf,
+    gitdir: PathBuf,
+    index: PathBuf,
+    index_override: Option<PathBuf>,
+    gix_shared: Option<gix::ThreadSafeRepository>,
+}
+
+#[derive(Clone, Debug)]
+struct StatusEntry {
+    x: char,
+    y: char,
+    path: String,
+    original_path: Option<String>,
+}
+
+fn is_mode_type_change(a: gix::index::entry::Mode, b: gix::index::entry::Mode) -> bool {
+    fn cat(m: gix::index::entry::Mode) -> u8 {
+        if m == gix::index::entry::Mode::FILE || m == gix::index::entry::Mode::FILE_EXECUTABLE {
+            0
+        } else if m == gix::index::entry::Mode::SYMLINK {
+            1
+        } else if m == gix::index::entry::Mode::COMMIT {
+            2
+        } else {
+            3
+        }
+    }
+    cat(a) != cat(b)
+}
+
+fn is_tree_mode_type_change(a: gix::objs::tree::EntryMode, b: gix::objs::tree::EntryMode) -> bool {
+    fn cat(m: gix::objs::tree::EntryMode) -> u8 {
+        match m.kind() {
+            gix::objs::tree::EntryKind::Blob | gix::objs::tree::EntryKind::BlobExecutable => 0,
+            gix::objs::tree::EntryKind::Link => 1,
+            gix::objs::tree::EntryKind::Commit => 2,
+            gix::objs::tree::EntryKind::Tree => 3,
+        }
+    }
+    cat(a) != cat(b)
+}
+
+fn open_fresh_index(repo: &gix::Repository) -> Option<gix::index::File> {
+    let idx_path = repo.index_path();
+    if !idx_path.exists() {
+        return Some(gix::index::File::from_state(
+            gix::index::State::new(repo.object_hash()),
+            idx_path,
+        ));
+    }
+    repo.open_index().ok()
+}
+
+fn is_binary_bytes(data: &[u8]) -> bool {
+    data[..data.len().min(8000)].contains(&0)
+}
+
+struct GitUnifiedHunkCollector {
+    out: String,
+    truncated: bool,
+}
+
+impl gix::diff::blob::unified_diff::ConsumeHunk for GitUnifiedHunkCollector {
+    type Out = (String, bool);
+
+    fn consume_hunk(
+        &mut self,
+        header: gix::diff::blob::unified_diff::HunkHeader,
+        lines: &[(gix::diff::blob::unified_diff::DiffLineKind, &[u8])],
+    ) -> std::io::Result<()> {
+        use std::fmt::Write as _;
+        if self.truncated {
+            return Ok(());
+        }
+        let b_start = if header.before_hunk_len == 0 {
+            header.before_hunk_start.saturating_sub(1)
+        } else {
+            header.before_hunk_start
+        };
+        let a_start = if header.after_hunk_len == 0 {
+            header.after_hunk_start.saturating_sub(1)
+        } else {
+            header.after_hunk_start
+        };
+        let _ = writeln!(
+            self.out,
+            "@@ -{},{} +{},{} @@",
+            b_start, header.before_hunk_len, a_start, header.after_hunk_len
+        );
+        for &(kind, bytes) in lines {
+            self.out.push(kind.to_prefix());
+            let s = String::from_utf8_lossy(bytes);
+            self.out.push_str(&s);
+            if !bytes.ends_with(b"\n") {
+                self.out.push_str("\n\\ No newline at end of file\n");
+            }
+            if self.out.len() > MAX_OUTPUT {
+                let mut e = MAX_OUTPUT;
+                while !self.out.is_char_boundary(e) {
+                    e -= 1;
+                }
+                self.out.truncate(e);
+                self.truncated = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Self::Out {
+        (self.out, self.truncated)
+    }
+}
+
+fn unified_diff_blobs(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> (String, bool, bool) {
+    if old == new {
+        return (String::new(), false, false);
+    }
+    let old_bin = old.is_some_and(is_binary_bytes);
+    let new_bin = new.is_some_and(is_binary_bytes);
+    if old_bin || new_bin {
+        let old_lbl = if old.is_some() { format!("a/{path}") } else { "/dev/null".to_string() };
+        let new_lbl = if new.is_some() { format!("b/{path}") } else { "/dev/null".to_string() };
+        return (
+            format!("diff --git a/{path} b/{path}\nBinary files {old_lbl} and {new_lbl} differ\n"),
+            true,
+            false,
+        );
+    }
+    let old_b = old.unwrap_or(&[]);
+    let new_b = new.unwrap_or(&[]);
+    let mut header = format!("diff --git a/{path} b/{path}\n");
+    if old.is_none() {
+        header.push_str("new file mode 100644\n--- /dev/null\n");
+        header.push_str(&format!("+++ b/{path}\n"));
+    } else if new.is_none() {
+        header.push_str("deleted file mode 100644\n");
+        header.push_str(&format!("--- a/{path}\n+++ /dev/null\n"));
+    } else {
+        header.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+    }
+    let input = gix::diff::blob::InternedInput::new(old_b, new_b);
+    let diff = gix::diff::blob::diff_with_slider_heuristics(gix::diff::blob::Algorithm::Histogram, &input);
+    let collector = GitUnifiedHunkCollector { out: header, truncated: false };
+    let (mut text, mut trunc) = gix::diff::blob::UnifiedDiff::new(
+        &diff,
+        &input,
+        collector,
+        gix::diff::blob::unified_diff::ContextSize::symmetrical(3),
+    )
+    .consume()
+    .unwrap_or_else(|_| (String::new(), false));
+    if text.len() > MAX_OUTPUT {
+        let mut e = MAX_OUTPUT;
+        while !text.is_char_boundary(e) {
+            e -= 1;
+        }
+        text.truncate(e);
+        trunc = true;
+    }
+    (text, false, trunc)
+}
 
 impl Repo {
     fn open(store: &ServerStore, sid: &str, for_write: bool) -> Result<Self, GitErr> {
@@ -122,8 +284,54 @@ impl Repo {
         Self::from_path(&ws)
     }
 
+    fn open_gix_at(workspace: &Path) -> Option<gix::ThreadSafeRepository> {
+        gix::ThreadSafeRepository::discover_opts(
+            workspace,
+            Default::default(),
+            |opts, _| opts.cli_overrides(["core.fsmonitor=false", "core.untrackedCache=false"]),
+        )
+        .ok()
+    }
+
+    fn gix_repo(&self) -> Option<gix::Repository> {
+        if self.index_override.is_some() {
+            return None;
+        }
+        self.gix_shared.as_ref().map(gix::ThreadSafeRepository::to_thread_local)
+    }
+
+    fn refresh_gix(&mut self) {
+        self.gix_shared = Self::open_gix_at(&self.root);
+    }
+
     fn from_path(workspace: &Path) -> Result<Self, GitErr> {
-        let mut r = Self { root: workspace.to_path_buf(), gitdir: PathBuf::new(), index: PathBuf::new(), index_override: None };
+        let ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        if let Some(shared) = Self::open_gix_at(&ws) {
+            let repo = shared.to_thread_local();
+            let Some(workdir) = repo.workdir() else {
+                return Err(GitErr::fail(StatusCode::UNPROCESSABLE_ENTITY, "workspace_not_git", "Working directory is not inside a Git worktree."));
+            };
+            let root = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+            let gitdir = fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
+            if ws.starts_with(&gitdir) {
+                return Err(GitErr::fail(StatusCode::UNPROCESSABLE_ENTITY, "workspace_not_git", "Working directory is not inside a Git worktree."));
+            }
+            let idx_p = repo.index_path();
+            let index = if idx_p.is_absolute() { idx_p } else { root.join(idx_p) };
+            if fs::symlink_metadata(&index).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                return Err(GitErr::fail(StatusCode::CONFLICT, "git_unsafe_index", "Git index is a symlink."));
+            }
+            return Ok(Self { root, gitdir, index, index_override: None, gix_shared: Some(shared) });
+        }
+        // Only fall back to git CLI if a .git directory actually exists (e.g. exotic extensions).
+        if gix::discover::upwards(&ws).is_err() {
+            return Err(GitErr::fail(StatusCode::UNPROCESSABLE_ENTITY, "workspace_not_git", "Working directory is not inside a Git worktree."));
+        }
+        Self::from_path_cli(&ws)
+    }
+
+    fn from_path_cli(workspace: &Path) -> Result<Self, GitErr> {
+        let mut r = Self { root: workspace.to_path_buf(), gitdir: PathBuf::new(), index: PathBuf::new(), index_override: None, gix_shared: None };
         let (top, code, _) = r.git(&["rev-parse", "--show-toplevel"], false, None, MAX_OUTPUT, false, &[])?;
         let top_s = String::from_utf8_lossy(&top).trim().to_string();
         if code != 0 || top_s.is_empty() {
@@ -219,42 +427,104 @@ impl Repo {
             .into_iter().find(|(m, _)| self.gitdir.join(m).exists()).map(|(_, op)| op)
     }
 
-    fn status(&self) -> Result<serde_json::Value, GitErr> {
-        let (raw, _, _) = self.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], true, None, MAX_OUTPUT, false, &[])?;
-        let mut files = Vec::new();
-        let mut it = raw.split(|&b| b == 0);
-        while let Some(e) = it.next() {
-            if e.len() < 4 { continue; }
-            let (x, y) = (e[0] as char, e[1] as char);
-            let xy = format!("{x}{y}");
-            let path = String::from_utf8_lossy(&e[3..]).to_string();
-            let orig = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') { it.next().map(|b| String::from_utf8_lossy(b).to_string()) } else { None };
+    fn head_info_gix(gix_repo: &gix::Repository) -> Option<(Option<gix::ObjectId>, Option<String>, Option<gix::refs::FullName>)> {
+        let head_ref = gix_repo.head().ok()?;
+        let branch_full = head_ref.referent_name().map(ToOwned::to_owned);
+        let branch_short = branch_full.as_ref().map(|n| n.shorten().to_string());
+        let head_oid = if head_ref.is_unborn() {
+            None
+        } else {
+            head_ref.into_peeled_id().ok().map(|id| id.detach())
+        };
+        Some((head_oid, branch_short, branch_full))
+    }
+
+    fn ahead_behind_gix(
+        gix_repo: &gix::Repository,
+        head_oid: Option<gix::ObjectId>,
+        branch_full: Option<&gix::refs::FullName>,
+    ) -> (u64, u64) {
+        let (Some(head_oid), Some(branch_full)) = (head_oid, branch_full) else {
+            return (0, 0);
+        };
+        let tracking = gix_repo
+            .branch_remote_tracking_ref_name(branch_full.as_ref(), gix::remote::Direction::Fetch)
+            .and_then(Result::ok)
+            .or_else(|| {
+                // Local upstream (`branch.<name>.remote = .`): upstream ref lives locally.
+                let short = branch_full.as_ref().shorten();
+                let is_local = gix_repo
+                    .config_snapshot()
+                    .string_by("branch", Some(short), "remote")
+                    .is_some_and(|v| AsRef::<[u8]>::as_ref(&*v) == b".");
+                if is_local {
+                    gix_repo
+                        .branch_remote_ref_name(branch_full.as_ref(), gix::remote::Direction::Fetch)
+                        .and_then(Result::ok)
+                } else {
+                    None
+                }
+            });
+        let Some(tracking_ref) = tracking else { return (0, 0); };
+        let Ok(Some(mut r)) = gix_repo.try_find_reference(tracking_ref.as_ref()) else { return (0, 0); };
+        let Ok(upstream_id) = r.peel_to_id() else { return (0, 0); };
+        let upstream_oid = upstream_id.detach();
+        if upstream_oid == head_oid {
+            return (0, 0);
+        }
+        match gix_repo.ahead_behind_counts(head_oid, upstream_oid) {
+            Ok(out) => (out.behind as u64, out.ahead as u64),
+            Err(_) => (0, 0),
+        }
+    }
+
+    fn finalize_status(
+        &self,
+        entries: Vec<StatusEntry>,
+        head: Option<String>,
+        branch: Option<String>,
+        behind: u64,
+        ahead: u64,
+        raw_status_bytes: Option<&[u8]>,
+    ) -> Result<serde_json::Value, GitErr> {
+        let mut files = Vec::with_capacity(entries.len());
+        let mut synth_raw = Vec::new();
+        for e in &entries {
+            let xy = format!("{}{}", e.x, e.y);
             let mut item = serde_json::json!({
-                "path": path, "index_status": x.to_string(), "worktree_status": y.to_string(),
-                "staged": x != ' ' && x != '?', "unstaged": y != ' ', "untracked": xy == "??",
+                "path": e.path, "index_status": e.x.to_string(), "worktree_status": e.y.to_string(),
+                "staged": e.x != ' ' && e.x != '?', "unstaged": e.y != ' ', "untracked": xy == "??",
                 "conflicted": matches!(xy.as_str(), "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU"),
             });
-            if let Some(op) = orig { item["original_path"] = serde_json::json!(op); }
+            if let Some(ref op) = e.original_path {
+                item["original_path"] = serde_json::json!(op);
+            }
+            if raw_status_bytes.is_none() {
+                synth_raw.push(e.x as u8);
+                synth_raw.push(e.y as u8);
+                synth_raw.push(b' ');
+                synth_raw.extend_from_slice(e.path.as_bytes());
+                synth_raw.push(0);
+                if let Some(ref op) = e.original_path {
+                    synth_raw.extend_from_slice(op.as_bytes());
+                    synth_raw.push(0);
+                }
+            }
             files.push(item);
         }
-        let (head_raw, hcode, _) = self.git(&["rev-parse", "--verify", "HEAD"], false, None, 256, false, &[])?;
-        let (branch_raw, _, _) = self.git(&["symbolic-ref", "--quiet", "--short", "HEAD"], false, None, 512, false, &[])?;
-        let head = if hcode == 0 { Some(String::from_utf8_lossy(&head_raw).trim().to_string()) } else { None };
-        let bs = String::from_utf8_lossy(&branch_raw).trim().to_string();
-        let branch = if bs.is_empty() { None } else { Some(bs) };
-        let (ab_raw, ab_code, _) = self.git(&["rev-list", "--left-right", "--count", "@{upstream}...HEAD"], false, None, 128, false, &[])?;
-        let (behind, ahead) = if ab_code == 0 {
-            let s = String::from_utf8_lossy(&ab_raw);
-            let mut p = s.split_whitespace();
-            (p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0), p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0))
-        } else { (0, 0) };
 
         let mut h = Sha256::new();
         h.update(self.root.to_string_lossy().as_bytes());
         h.update(self.gitdir.to_string_lossy().as_bytes());
-        h.update(&raw);
-        h.update(&head_raw);
-        h.update(&branch_raw);
+        h.update(raw_status_bytes.unwrap_or(&synth_raw));
+        if let Some(ref hd) = head {
+            h.update(hd.as_bytes());
+            h.update(b"\n");
+        }
+        if let Some(ref br) = branch {
+            h.update(br.as_bytes());
+            h.update(b"\n");
+        }
         match fs::read(&self.index) { Ok(b) => h.update(&b), Err(_) => h.update(b"unborn-index") }
         for f in &files {
             for k in ["path", "original_path"] {
@@ -284,6 +554,175 @@ impl Repo {
             "revision": hex::encode(h.finalize()), "operation": self.operation(), "files": files,
             "staged_count": staged_count, "conflict_count": conflict_count, "ahead": ahead, "behind": behind,
         }))
+    }
+
+    fn status_gix(&self, gix_repo: &gix::Repository) -> Option<Result<serde_json::Value, GitErr>> {
+        let (head_oid, branch, branch_full) = Self::head_info_gix(gix_repo)?;
+        let index = open_fresh_index(gix_repo)?;
+        let iter = gix_repo
+            .status(gix::progress::Discard)
+            .ok()?
+            .index(gix::worktree::IndexPersistedOrInMemory::InMemory(index))
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .dirwalk_options(|opts| opts.emit_empty_directories(false))
+            .index_worktree_rewrites(None)
+            .index_worktree_submodules(gix::status::Submodule::Given {
+                ignore: gix::submodule::config::Ignore::None,
+                check_dirty: false,
+            })
+            .into_iter(Vec::new())
+            .ok()?;
+
+        let mut tracked: BTreeMap<String, (char, char, Option<String>, bool)> = BTreeMap::new();
+        let mut untracked: BTreeSet<String> = BTreeSet::new();
+        for item_res in iter {
+            let item = item_res.ok()?;
+            match item {
+                gix::status::Item::TreeIndex(change) => match change {
+                    gix::diff::index::ChangeRef::Addition { location, .. } => {
+                        let p = String::from_utf8_lossy(location.as_ref()).into_owned();
+                        let row = tracked.entry(p).or_insert((' ', ' ', None, false));
+                        if !row.3 {
+                            row.0 = 'A';
+                        }
+                    }
+                    gix::diff::index::ChangeRef::Deletion { location, .. } => {
+                        let p = String::from_utf8_lossy(location.as_ref()).into_owned();
+                        let row = tracked.entry(p).or_insert((' ', ' ', None, false));
+                        if !row.3 {
+                            row.0 = 'D';
+                        }
+                    }
+                    gix::diff::index::ChangeRef::Modification {
+                        location,
+                        previous_entry_mode,
+                        entry_mode,
+                        ..
+                    } => {
+                        let p = String::from_utf8_lossy(location.as_ref()).into_owned();
+                        let row = tracked.entry(p).or_insert((' ', ' ', None, false));
+                        if !row.3 {
+                            row.0 = if is_mode_type_change(previous_entry_mode, entry_mode) { 'T' } else { 'M' };
+                        }
+                    }
+                    gix::diff::index::ChangeRef::Rewrite {
+                        source_location,
+                        location,
+                        copy,
+                        ..
+                    } => {
+                        let p = String::from_utf8_lossy(location.as_ref()).into_owned();
+                        let src = String::from_utf8_lossy(source_location.as_ref()).into_owned();
+                        let row = tracked.entry(p).or_insert((' ', ' ', None, false));
+                        if !row.3 {
+                            row.0 = if copy { 'C' } else { 'R' };
+                            row.2 = Some(src);
+                        }
+                    }
+                },
+                gix::status::Item::IndexWorktree(iw) => match iw {
+                    gix::status::index_worktree::Item::Modification { rela_path, status, .. } => {
+                        use gix::status::plumbing::index_as_worktree::{Change as IwChange, Conflict as IwConflict, EntryStatus};
+                        let p = String::from_utf8_lossy(rela_path.as_ref()).into_owned();
+                        match status {
+                            EntryStatus::Conflict { summary, .. } => {
+                                let (cx, cy) = match summary {
+                                    IwConflict::BothDeleted => ('D', 'D'),
+                                    IwConflict::AddedByUs => ('A', 'U'),
+                                    IwConflict::DeletedByThem => ('U', 'D'),
+                                    IwConflict::AddedByThem => ('U', 'A'),
+                                    IwConflict::DeletedByUs => ('D', 'U'),
+                                    IwConflict::BothAdded => ('A', 'A'),
+                                    IwConflict::BothModified => ('U', 'U'),
+                                };
+                                tracked.insert(p, (cx, cy, None, true));
+                            }
+                            EntryStatus::Change(ch) => {
+                                let row = tracked.entry(p).or_insert((' ', ' ', None, false));
+                                if !row.3 {
+                                    row.1 = match ch {
+                                        IwChange::Removed => 'D',
+                                        IwChange::Type { .. } => 'T',
+                                        IwChange::Modification { .. } | IwChange::SubmoduleModification(_) => 'M',
+                                    };
+                                }
+                            }
+                            EntryStatus::IntentToAdd => {
+                                let row = tracked.entry(p).or_insert((' ', ' ', None, false));
+                                if !row.3 {
+                                    row.0 = ' ';
+                                    row.1 = 'A';
+                                }
+                            }
+                            EntryStatus::NeedsUpdate(_) => {}
+                        }
+                    }
+                    gix::status::index_worktree::Item::DirectoryContents { entry, .. } => {
+                        if entry.status == gix::dir::entry::Status::Untracked
+                            && matches!(
+                                entry.disk_kind,
+                                Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink)
+                            )
+                        {
+                            untracked.insert(String::from_utf8_lossy(entry.rela_path.as_ref()).into_owned());
+                        }
+                    }
+                    gix::status::index_worktree::Item::Rewrite { .. } => {}
+                },
+            }
+        }
+
+        let mut entries = Vec::with_capacity(tracked.len() + untracked.len());
+        for (path, (x, y, original_path, _)) in tracked {
+            if x == ' ' && y == ' ' {
+                continue;
+            }
+            entries.push(StatusEntry { x, y, path, original_path });
+        }
+        for path in untracked {
+            entries.push(StatusEntry { x: '?', y: '?', path, original_path: None });
+        }
+        // Match `git status --porcelain=v1` ordering: tracked/conflicted entries sorted by path first,
+        // then untracked (`??`) entries sorted by path.
+        entries.sort_by(|a, b| (a.x == '?').cmp(&(b.x == '?')).then_with(|| a.path.cmp(&b.path)));
+
+        let (behind, ahead) = Self::ahead_behind_gix(gix_repo, head_oid, branch_full.as_ref());
+        let head = head_oid.map(|id| id.to_hex().to_string());
+        Some(self.finalize_status(entries, head, branch, behind, ahead, None))
+    }
+
+    fn status(&self) -> Result<serde_json::Value, GitErr> {
+        if let Some(gix_repo) = self.gix_repo() {
+            if let Some(res) = self.status_gix(&gix_repo) {
+                return res;
+            }
+        }
+        self.status_cli()
+    }
+
+    fn status_cli(&self) -> Result<serde_json::Value, GitErr> {
+        let (raw, _, _) = self.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], true, None, MAX_OUTPUT, false, &[])?;
+        let mut entries = Vec::new();
+        let mut it = raw.split(|&b| b == 0);
+        while let Some(e) = it.next() {
+            if e.len() < 4 { continue; }
+            let (x, y) = (e[0] as char, e[1] as char);
+            let path = String::from_utf8_lossy(&e[3..]).to_string();
+            let orig = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') { it.next().map(|b| String::from_utf8_lossy(b).to_string()) } else { None };
+            entries.push(StatusEntry { x, y, path, original_path: orig });
+        }
+        let (head_raw, hcode, _) = self.git(&["rev-parse", "--verify", "HEAD"], false, None, 256, false, &[])?;
+        let (branch_raw, _, _) = self.git(&["symbolic-ref", "--quiet", "--short", "HEAD"], false, None, 512, false, &[])?;
+        let head = if hcode == 0 { Some(String::from_utf8_lossy(&head_raw).trim().to_string()) } else { None };
+        let bs = String::from_utf8_lossy(&branch_raw).trim().to_string();
+        let branch = if bs.is_empty() { None } else { Some(bs) };
+        let (ab_raw, ab_code, _) = self.git(&["rev-list", "--left-right", "--count", "@{upstream}...HEAD"], false, None, 128, false, &[])?;
+        let (behind, ahead) = if ab_code == 0 {
+            let s = String::from_utf8_lossy(&ab_raw);
+            let mut p = s.split_whitespace();
+            (p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0), p.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0))
+        } else { (0, 0) };
+        self.finalize_status(entries, head, branch, behind, ahead, Some(&raw))
     }
 
     fn checked_status(&self, exp: &str) -> Result<serde_json::Value, GitErr> {
@@ -351,11 +790,449 @@ impl Repo {
     fn resolve_point(&self, val: &str) -> Result<(serde_json::Value, Option<String>), GitErr> {
         if val == POINT_WORKTREE || val == POINT_INDEX { return Ok((serde_json::json!({ "ref": val, "resolved": null }), None)); }
         if !valid_rev(val) { return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_revision", "Invalid revision.")); }
+        if let Some(gix_repo) = self.gix_repo() {
+            let spec = format!("{val}^{{commit}}");
+            return match gix_repo.rev_parse_single(spec.as_bytes()) {
+                Ok(id) => {
+                    let oid = id.to_hex().to_string();
+                    Ok((serde_json::json!({ "ref": val, "resolved": oid }), Some(oid)))
+                }
+                Err(_) => Err(GitErr::fail(StatusCode::NOT_FOUND, "git_unknown_revision", format!("{val} not found."))),
+            };
+        }
         let spec = format!("{val}^{{commit}}");
         let (out, code, _) = self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &spec], false, None, 256, false, &[])?;
         let oid = String::from_utf8_lossy(&out).trim().to_string();
         if code != 0 || oid.is_empty() { return Err(GitErr::fail(StatusCode::NOT_FOUND, "git_unknown_revision", format!("{val} not found."))); }
         Ok((serde_json::json!({ "ref": val, "resolved": oid }), Some(oid)))
+    }
+
+    fn read_git_blob(&self, gix_repo: &gix::Repository, oid: gix::ObjectId) -> Result<Vec<u8>, GitErr> {
+        let obj = gix_repo
+            .find_object(oid)
+            .map_err(|e| GitErr::fail(StatusCode::CONFLICT, "git_command_failed", e.to_string()))?;
+        if obj.data.len() > MAX_TEXT {
+            return Err(GitErr::fail(StatusCode::PAYLOAD_TOO_LARGE, "git_result_too_large", "Result exceeds limit."));
+        }
+        Ok(obj.detach().data)
+    }
+
+    fn read_tree_blob(&self, gix_repo: &gix::Repository, tree: &gix::Tree<'_>, path: &str) -> Result<Option<(Vec<u8>, gix::objs::tree::EntryKind)>, GitErr> {
+        let entry = tree
+            .lookup_entry_by_path(path)
+            .map_err(|e| GitErr::fail(StatusCode::CONFLICT, "git_command_failed", e.to_string()))?;
+        let Some(entry) = entry else { return Ok(None); };
+        let kind = entry.mode().kind();
+        if !matches!(
+            kind,
+            gix::objs::tree::EntryKind::Blob | gix::objs::tree::EntryKind::BlobExecutable | gix::objs::tree::EntryKind::Link
+        ) {
+            return Ok(None);
+        }
+        Ok(Some((self.read_git_blob(gix_repo, entry.oid().to_owned())?, kind)))
+    }
+
+    fn read_index_blob(&self, gix_repo: &gix::Repository, path: &str) -> Result<Option<(Vec<u8>, gix::index::entry::Mode)>, GitErr> {
+        let Some(index) = open_fresh_index(gix_repo) else { return Ok(None); };
+        let Some(entry) = index.entry_by_path(path.as_bytes().into()) else { return Ok(None); };
+        if entry.stage_raw() != 0 || entry.mode == gix::index::entry::Mode::COMMIT {
+            return Ok(None);
+        }
+        Ok(Some((self.read_git_blob(gix_repo, entry.id)?, entry.mode)))
+    }
+
+    fn read_point_blob(&self, gix_repo: &gix::Repository, point: &str, oid: Option<&str>, path: &str) -> Result<Option<Vec<u8>>, GitErr> {
+        if point == POINT_WORKTREE {
+            return self.read_worktree(path);
+        }
+        if point == POINT_INDEX {
+            return Ok(self.read_index_blob(gix_repo, path)?.map(|(b, _)| b));
+        }
+        let Some(oid_hex) = oid else { return Ok(None); };
+        let oid = gix::ObjectId::from_hex(oid_hex.as_bytes())
+            .map_err(|e| GitErr::fail(StatusCode::NOT_FOUND, "git_unknown_revision", e.to_string()))?;
+        let tree = gix_repo
+            .find_commit(oid)
+            .and_then(|c| c.tree())
+            .map_err(|e| GitErr::fail(StatusCode::CONFLICT, "git_command_failed", e.to_string()))?;
+        Ok(self.read_tree_blob(gix_repo, &tree, path)?.map(|(b, _)| b))
+    }
+
+    fn refs_gix(&self, gix_repo: &gix::Repository, limit: usize) -> Option<serde_json::Value> {
+        let (head_oid, branch, _) = Self::head_info_gix(gix_repo)?;
+        let mut commits = Vec::new();
+        if let Some(oid) = head_oid {
+            let walk = gix_repo
+                .rev_walk([oid])
+                .sorting(gix::revision::walk::Sorting::ByCommitTime(
+                    gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+                ))
+                .all()
+                .ok()?;
+            for info_res in walk.take(limit) {
+                let info = info_res.ok()?;
+                let commit = info.object().ok()?;
+                let hash = commit.id.to_hex().to_string();
+                let short = commit
+                    .short_id()
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|_| hash[..7.min(hash.len())].to_string());
+                let decoded = commit.decode().ok()?;
+                let author_sig = decoded.author().ok()?;
+                let author = String::from_utf8_lossy(author_sig.name.as_ref()).into_owned();
+                let date = author_sig
+                    .time()
+                    .ok()
+                    .and_then(|t| t.format(gix::date::time::format::ISO8601_STRICT).ok())
+                    .unwrap_or_default();
+                let subject = commit
+                    .message()
+                    .ok()
+                    .map(|m| {
+                        let raw = String::from_utf8_lossy(m.title.as_ref());
+                        raw.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+                    })
+                    .unwrap_or_default();
+                commits.push(serde_json::json!({
+                    "hash": hash, "short": short, "author": author, "date": date, "subject": subject
+                }));
+            }
+        }
+
+        let refs_platform = gix_repo.references().ok()?;
+        let mut branch_tag_refs: Vec<(i64, String)> = Vec::new();
+        let mut remote_refs: Vec<(i64, String)> = Vec::new();
+
+        let ref_committer_ts = |r: &mut gix::Reference<'_>| -> i64 {
+            let Ok(id) = r.follow_to_object() else { return 0; };
+            let Ok(obj) = id.object() else { return 0; };
+            if obj.kind == gix::object::Kind::Commit {
+                return obj.into_commit().time().map(|t| t.seconds).unwrap_or(0);
+            }
+            if obj.kind == gix::object::Kind::Tag {
+                let tag = obj.into_tag();
+                if let Ok(t) = tag.decode() {
+                    if let Some(Ok(ts)) = t.tagger().ok().flatten().map(|s| s.time()) {
+                        return ts.seconds;
+                    }
+                }
+                if let Ok(target) = tag.target_id() {
+                    if let Ok(c) = target.object().and_then(|o| o.peel_to_commit()) {
+                        return c.time().map(|t| t.seconds).unwrap_or(0);
+                    }
+                }
+            }
+            0
+        };
+
+        for r_res in refs_platform.local_branches().ok()? {
+            if let Ok(mut r) = r_res {
+                let full = String::from_utf8_lossy(r.name().as_bstr().as_ref()).into_owned();
+                let ts = ref_committer_ts(&mut r);
+                branch_tag_refs.push((ts, full));
+            }
+        }
+        for r_res in refs_platform.tags().ok()? {
+            if let Ok(mut r) = r_res {
+                let full = String::from_utf8_lossy(r.name().as_bstr().as_ref()).into_owned();
+                let ts = ref_committer_ts(&mut r);
+                branch_tag_refs.push((ts, full));
+            }
+        }
+        for r_res in refs_platform.remote_branches().ok()? {
+            if let Ok(mut r) = r_res {
+                let full = String::from_utf8_lossy(r.name().as_bstr().as_ref()).into_owned();
+                if let Some(rem) = full.strip_prefix("refs/remotes/") {
+                    if !rem.ends_with("/HEAD") {
+                        let ts = ref_committer_ts(&mut r);
+                        remote_refs.push((ts, rem.to_string()));
+                    }
+                }
+            }
+        }
+
+        branch_tag_refs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        branch_tag_refs.truncate(400);
+        let (mut branches, mut tags) = (Vec::new(), Vec::new());
+        for (_, full) in branch_tag_refs {
+            if let Some(b) = full.strip_prefix("refs/heads/") {
+                branches.push(b.to_string());
+            } else if let Some(t) = full.strip_prefix("refs/tags/") {
+                tags.push(t.to_string());
+            }
+        }
+        remote_refs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        remote_refs.truncate(400);
+        let remote_branches: Vec<String> = remote_refs.into_iter().map(|(_, n)| n).collect();
+
+        Some(serde_json::json!({
+            "head": head_oid.map(|id| id.to_hex().to_string()),
+            "branch": branch,
+            "commits": commits,
+            "branches": branches,
+            "tags": tags,
+            "remote_branches": remote_branches,
+        }))
+    }
+
+    fn refs_cli(&self, limit: usize) -> Result<serde_json::Value, GitErr> {
+        let (head_raw, hc, _) = self.git(&["rev-parse", "--verify", "HEAD"], false, None, 256, false, &[])?;
+        let (branch_raw, _, _) = self.git(&["symbolic-ref", "--quiet", "--short", "HEAD"], false, None, 512, false, &[])?;
+        let mut commits = Vec::new();
+        if hc == 0 {
+            let ma = format!("--max-count={limit}");
+            let (lr, _, _) = self.git(&["log", &ma, "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s"], true, None, MAX_OUTPUT, false, &[])?;
+            for line in String::from_utf8_lossy(&lr).lines() {
+                let p: Vec<&str> = line.split('\x1f').collect();
+                if p.len() == 5 { commits.push(serde_json::json!({ "hash": p[0], "short": p[1], "author": p[2], "date": p[3], "subject": p[4] })); }
+            }
+        }
+        let (rr, _, _) = self.git(&["for-each-ref", "--format=%(refname)", "--sort=-committerdate", "--count=400", "refs/heads", "refs/tags"], true, None, MAX_OUTPUT, false, &[])?;
+        let (mut branches, mut tags) = (Vec::new(), Vec::new());
+        for l in String::from_utf8_lossy(&rr).lines() {
+            if let Some(b) = l.strip_prefix("refs/heads/") { branches.push(b.to_string()); }
+            else if let Some(t) = l.strip_prefix("refs/tags/") { tags.push(t.to_string()); }
+        }
+        let (rmr, _, _) = self.git(&["for-each-ref", "--format=%(refname)", "--sort=-committerdate", "--count=400", "refs/remotes"], false, None, MAX_OUTPUT, false, &[])?;
+        let remote_branches: Vec<String> = String::from_utf8_lossy(&rmr)
+            .lines()
+            .filter_map(|l| l.strip_prefix("refs/remotes/"))
+            .filter(|r| !r.ends_with("/HEAD"))
+            .map(ToString::to_string)
+            .collect();
+        let head = if hc == 0 { Some(String::from_utf8_lossy(&head_raw).trim().to_string()) } else { None };
+        let bs = String::from_utf8_lossy(&branch_raw).trim().to_string();
+        Ok(serde_json::json!({
+            "head": head, "branch": if bs.is_empty() { None } else { Some(bs) },
+            "commits": commits, "branches": branches, "tags": tags, "remote_branches": remote_branches,
+        }))
+    }
+
+    fn refs(&self, limit: usize) -> Result<serde_json::Value, GitErr> {
+        let limit = limit.clamp(1, 500);
+        if let Some(gix_repo) = self.gix_repo() {
+            if let Some(val) = self.refs_gix(&gix_repo, limit) {
+                return Ok(val);
+            }
+        }
+        self.refs_cli(limit)
+    }
+
+    fn compare_files_gix(
+        &self,
+        gix_repo: &gix::Repository,
+        base: &str,
+        b_oid: Option<&str>,
+        target: &str,
+        t_oid: Option<&str>,
+    ) -> Option<Vec<serde_json::Value>> {
+        let mut files: Vec<serde_json::Value> = Vec::new();
+        if target == POINT_WORKTREE {
+            let index = open_fresh_index(gix_repo)?;
+            if base == POINT_INDEX {
+                let iter = gix_repo
+                    .status(gix::progress::Discard)
+                    .ok()?
+                    .index(gix::worktree::IndexPersistedOrInMemory::InMemory(index))
+                    .untracked_files(gix::status::UntrackedFiles::Files)
+                    .dirwalk_options(|opts| opts.emit_empty_directories(false))
+                    .index_worktree_rewrites(None)
+                    .index_worktree_submodules(gix::status::Submodule::Given {
+                        ignore: gix::submodule::config::Ignore::None,
+                        check_dirty: false,
+                    })
+                    .into_index_worktree_iter(Vec::new())
+                    .ok()?;
+                for item_res in iter {
+                    let item = item_res.ok()?;
+                    match item {
+                        gix::status::index_worktree::Item::Modification { rela_path, status, .. } => {
+                            use gix::status::plumbing::index_as_worktree::{Change as IwChange, EntryStatus};
+                            let p = String::from_utf8_lossy(rela_path.as_ref()).into_owned();
+                            let st = match status {
+                                EntryStatus::Change(IwChange::Removed) => "D",
+                                EntryStatus::Change(IwChange::Type { .. }) => "T",
+                                EntryStatus::Change(IwChange::Modification { .. } | IwChange::SubmoduleModification(_)) => "M",
+                                EntryStatus::Conflict { .. } => "U",
+                                EntryStatus::IntentToAdd => "A",
+                                EntryStatus::NeedsUpdate(_) => continue,
+                            };
+                            files.push(serde_json::json!({ "path": p, "status": st, "untracked": false }));
+                        }
+                        gix::status::index_worktree::Item::DirectoryContents { entry, .. } => {
+                            if entry.status == gix::dir::entry::Status::Untracked
+                                && matches!(
+                                    entry.disk_kind,
+                                    Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink)
+                                )
+                            {
+                                files.push(serde_json::json!({
+                                    "path": String::from_utf8_lossy(entry.rela_path.as_ref()),
+                                    "status": "A", "untracked": true,
+                                }));
+                            }
+                        }
+                        gix::status::index_worktree::Item::Rewrite { .. } => {}
+                    }
+                }
+            } else {
+                // Commit -> WORKTREE: combine tree(base)->index and index->worktree
+                let base_oid = gix::ObjectId::from_hex(b_oid?.as_bytes()).ok()?;
+                let base_tree = gix_repo.find_commit(base_oid).ok()?.tree().ok()?;
+                let iter = gix_repo
+                    .status(gix::progress::Discard)
+                    .ok()?
+                    .head_tree(base_tree.id)
+                    .index(gix::worktree::IndexPersistedOrInMemory::InMemory(index))
+                    .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+                    .untracked_files(gix::status::UntrackedFiles::Files)
+                    .dirwalk_options(|opts| opts.emit_empty_directories(false))
+                    .index_worktree_rewrites(None)
+                    .index_worktree_submodules(gix::status::Submodule::Given {
+                        ignore: gix::submodule::config::Ignore::None,
+                        check_dirty: false,
+                    })
+                    .into_iter(Vec::new())
+                    .ok()?;
+
+                let mut ti_changes: BTreeMap<String, &'static str> = BTreeMap::new();
+                let mut iw_changes: BTreeMap<String, &'static str> = BTreeMap::new();
+                let mut untracked: BTreeSet<String> = BTreeSet::new();
+                for item_res in iter {
+                    let item = item_res.ok()?;
+                    match item {
+                        gix::status::Item::TreeIndex(ch) => match ch {
+                            gix::diff::index::ChangeRef::Addition { location, .. } => {
+                                ti_changes.insert(String::from_utf8_lossy(location.as_ref()).into_owned(), "A");
+                            }
+                            gix::diff::index::ChangeRef::Deletion { location, .. } => {
+                                ti_changes.insert(String::from_utf8_lossy(location.as_ref()).into_owned(), "D");
+                            }
+                            gix::diff::index::ChangeRef::Modification { location, previous_entry_mode, entry_mode, .. } => {
+                                let st = if is_mode_type_change(previous_entry_mode, entry_mode) { "T" } else { "M" };
+                                ti_changes.insert(String::from_utf8_lossy(location.as_ref()).into_owned(), st);
+                            }
+                            gix::diff::index::ChangeRef::Rewrite { .. } => {}
+                        },
+                        gix::status::Item::IndexWorktree(iw) => match iw {
+                            gix::status::index_worktree::Item::Modification { rela_path, status, .. } => {
+                                use gix::status::plumbing::index_as_worktree::{Change as IwChange, EntryStatus};
+                                let p = String::from_utf8_lossy(rela_path.as_ref()).into_owned();
+                                let st = match status {
+                                    EntryStatus::Change(IwChange::Removed) => "D",
+                                    EntryStatus::Change(IwChange::Type { .. }) => "T",
+                                    EntryStatus::Change(IwChange::Modification { .. } | IwChange::SubmoduleModification(_)) => "M",
+                                    EntryStatus::Conflict { .. } => "U",
+                                    EntryStatus::IntentToAdd => "A",
+                                    EntryStatus::NeedsUpdate(_) => continue,
+                                };
+                                iw_changes.insert(p, st);
+                            }
+                            gix::status::index_worktree::Item::DirectoryContents { entry, .. } => {
+                                if entry.status == gix::dir::entry::Status::Untracked
+                                    && matches!(
+                                        entry.disk_kind,
+                                        Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink)
+                                    )
+                                {
+                                    untracked.insert(String::from_utf8_lossy(entry.rela_path.as_ref()).into_owned());
+                                }
+                            }
+                            gix::status::index_worktree::Item::Rewrite { .. } => {}
+                        },
+                    }
+                }
+                let all_tracked: BTreeSet<String> = ti_changes.keys().chain(iw_changes.keys()).cloned().collect();
+                for p in all_tracked {
+                    match (ti_changes.get(&p).copied(), iw_changes.get(&p).copied()) {
+                        (Some(st), None) | (None, Some(st)) => {
+                            files.push(serde_json::json!({ "path": p, "status": st, "untracked": false }));
+                        }
+                        (Some(_), Some(iw_st)) => {
+                            if iw_st == "U" {
+                                files.push(serde_json::json!({ "path": p, "status": "U", "untracked": false }));
+                                continue;
+                            }
+                            // Both tree->index and index->worktree touched `p`: compare base_tree vs worktree directly.
+                            let base_entry = base_tree.lookup_entry_by_path(&p).ok().flatten();
+                            let wt_bytes = self.read_worktree(&p).ok().flatten();
+                            match (base_entry, wt_bytes) {
+                                (None, None) => {}
+                                (None, Some(_)) => files.push(serde_json::json!({ "path": p, "status": "A", "untracked": false })),
+                                (Some(_), None) => files.push(serde_json::json!({ "path": p, "status": "D", "untracked": false })),
+                                (Some(be), Some(wb)) => {
+                                    let wt_oid = gix::objs::compute_hash(gix_repo.object_hash(), gix::objs::Kind::Blob, &wb).ok();
+                                    if wt_oid.as_deref() != Some(be.oid()) {
+                                        files.push(serde_json::json!({ "path": p, "status": "M", "untracked": false }));
+                                    }
+                                }
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+                for p in untracked {
+                    files.push(serde_json::json!({ "path": p, "status": "A", "untracked": true }));
+                }
+            }
+        } else if target == POINT_INDEX || base == POINT_INDEX {
+            let reverse = base == POINT_INDEX;
+            let commit_hex = if reverse { t_oid? } else { b_oid? };
+            let commit_oid = gix::ObjectId::from_hex(commit_hex.as_bytes()).ok()?;
+            let tree_id = gix_repo.find_commit(commit_oid).ok()?.tree_id().ok()?.detach();
+            let index = open_fresh_index(gix_repo)?;
+            gix_repo
+                .tree_index_status(
+                    &tree_id,
+                    &index,
+                    None,
+                    gix::status::tree_index::TrackRenames::Disabled,
+                    |ch, _, _| {
+                        let (loc, st) = match ch {
+                            gix::diff::index::ChangeRef::Addition { location, .. } => {
+                                (location, if reverse { "D" } else { "A" })
+                            }
+                            gix::diff::index::ChangeRef::Deletion { location, .. } => {
+                                (location, if reverse { "A" } else { "D" })
+                            }
+                            gix::diff::index::ChangeRef::Modification { location, previous_entry_mode, entry_mode, .. } => {
+                                (location, if is_mode_type_change(previous_entry_mode, entry_mode) { "T" } else { "M" })
+                            }
+                            gix::diff::index::ChangeRef::Rewrite { location, .. } => (location, "M"),
+                        };
+                        files.push(serde_json::json!({
+                            "path": String::from_utf8_lossy(loc.as_ref()),
+                            "status": st, "untracked": false,
+                        }));
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    },
+                )
+                .ok()?;
+        } else {
+            // Commit -> Commit via diff_tree_to_tree
+            let base_oid = gix::ObjectId::from_hex(b_oid?.as_bytes()).ok()?;
+            let target_oid = gix::ObjectId::from_hex(t_oid?.as_bytes()).ok()?;
+            let base_tree = gix_repo.find_commit(base_oid).ok()?.tree().ok()?;
+            let target_tree = gix_repo.find_commit(target_oid).ok()?.tree().ok()?;
+            let opts = gix::diff::Options::default().with_rewrites(None);
+            let changes = gix_repo.diff_tree_to_tree(&base_tree, &target_tree, opts).ok()?;
+            for ch in changes {
+                match ch {
+                    gix::diff::tree_with_rewrites::Change::Addition { location, entry_mode, .. } if !entry_mode.is_tree() => {
+                        files.push(serde_json::json!({ "path": String::from_utf8_lossy(location.as_ref()), "status": "A", "untracked": false }));
+                    }
+                    gix::diff::tree_with_rewrites::Change::Deletion { location, entry_mode, .. } if !entry_mode.is_tree() => {
+                        files.push(serde_json::json!({ "path": String::from_utf8_lossy(location.as_ref()), "status": "D", "untracked": false }));
+                    }
+                    gix::diff::tree_with_rewrites::Change::Modification { location, previous_entry_mode, entry_mode, .. } if !entry_mode.is_tree() => {
+                        let st = if is_tree_mode_type_change(previous_entry_mode, entry_mode) { "T" } else { "M" };
+                        files.push(serde_json::json!({ "path": String::from_utf8_lossy(location.as_ref()), "status": st, "untracked": false }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(files)
     }
 
     fn compare_sel(&self, base: &str, target: &str) -> Result<(serde_json::Value, serde_json::Value, Vec<String>, bool), GitErr> {
@@ -384,7 +1261,7 @@ pub fn code_diffs_dir(store: &ServerStore, sid: &str) -> PathBuf {
 
 fn capture_tree(repo: &Repo, obj: &Path, alt: &Path, tmp_idx: &Path) -> Option<String> {
     let _ = fs::create_dir_all(obj);
-    let r = Repo { root: repo.root.clone(), gitdir: repo.gitdir.clone(), index: repo.index.clone(), index_override: Some(tmp_idx.to_path_buf()) };
+    let r = Repo { root: repo.root.clone(), gitdir: repo.gitdir.clone(), index: repo.index.clone(), index_override: Some(tmp_idx.to_path_buf()), gix_shared: None };
     let env = [("GIT_OBJECT_DIRECTORY", obj.to_string_lossy().to_string()), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt.to_string_lossy().to_string())];
     let _ = r.git(&["add", "-A", "--", "."], false, None, 1024, true, &env);
     let (out, code, _) = r.git(&["write-tree"], false, None, 256, false, &env).ok()?;
@@ -464,6 +1341,21 @@ async fn git_diff_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, Axu
     let (diff, bin, trunc) = if item["untracked"] == true && q.view == "unstaged" {
         let (txt, b) = Repo::decode_text(repo.read_worktree(&path)?);
         if b { (String::new(), true, false) } else { let (d, t) = Repo::untracked_diff(&path, txt.as_deref().unwrap_or("")); (d, false, t) }
+    } else if item["conflicted"] != true && item.get("original_path").is_none() && repo.gix_repo().is_some() {
+        let gix_repo = repo.gix_repo().unwrap();
+        let (old_bytes, new_bytes) = if q.view == "staged" {
+            let head_blob = match gix_repo.head_tree() {
+                Ok(tree) => repo.read_tree_blob(&gix_repo, &tree, &path)?.map(|(b, _)| b),
+                Err(_) => None,
+            };
+            let idx_blob = repo.read_index_blob(&gix_repo, &path)?.map(|(b, _)| b);
+            (head_blob, idx_blob)
+        } else {
+            let idx_blob = repo.read_index_blob(&gix_repo, &path)?.map(|(b, _)| b);
+            let wt_blob = repo.read_worktree(&path)?;
+            (idx_blob, wt_blob)
+        };
+        unified_diff_blobs(&path, old_bytes.as_deref(), new_bytes.as_deref())
     } else {
         let mut a = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
         if q.view == "staged" { a.push("--cached"); }
@@ -490,16 +1382,38 @@ async fn git_conflict_route(State(store): State<Arc<ServerStore>>, h: HeaderMap,
     if !before["files"].as_array().map(|a| a.iter().any(|f| f["path"] == path && f["conflicted"] == true)).unwrap_or(false) {
         return Err(GitErr::fail(StatusCode::CONFLICT, "git_not_conflicted", "File not conflicted."));
     }
-    let (raw, _, _) = repo.git(&["ls-files", "--unmerged", "-z", "--", &path], true, None, MAX_OUTPUT, false, &[])?;
     let (mut base, mut ours, mut theirs, mut bin) = (None, None, None, false);
-    for e in raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
-        if let Some(tab) = e.iter().position(|&b| b == b'\t') {
-            let p: Vec<&str> = std::str::from_utf8(&e[..tab]).unwrap_or("").split(' ').collect();
-            if p.len() == 3 {
-                let (data, _, _) = repo.git(&["cat-file", "blob", p[1]], true, None, MAX_TEXT, false, &[])?;
+    if let Some((gix_repo, index)) = repo.gix_repo().and_then(|r| open_fresh_index(&r).map(|i| (r, i))) {
+        for entry in index.entries() {
+            let stage = entry.stage_raw();
+            if stage == 0 {
+                continue;
+            }
+            if entry.path(&index) == path.as_bytes() {
+                let data = repo.read_git_blob(&gix_repo, entry.id)?;
                 let (txt, b) = Repo::decode_text(Some(data));
-                bin |= b || (p[0] != "100644" && p[0] != "100755");
-                match p[2] { "1" => base = txt, "2" => ours = txt, "3" => theirs = txt, _ => {} }
+                bin |= b
+                    || (entry.mode != gix::index::entry::Mode::FILE
+                        && entry.mode != gix::index::entry::Mode::FILE_EXECUTABLE);
+                match stage {
+                    1 => base = txt,
+                    2 => ours = txt,
+                    3 => theirs = txt,
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        let (raw, _, _) = repo.git(&["ls-files", "--unmerged", "-z", "--", &path], true, None, MAX_OUTPUT, false, &[])?;
+        for e in raw.split(|&b| b == 0).filter(|b| !b.is_empty()) {
+            if let Some(tab) = e.iter().position(|&b| b == b'\t') {
+                let p: Vec<&str> = std::str::from_utf8(&e[..tab]).unwrap_or("").split(' ').collect();
+                if p.len() == 3 {
+                    let (data, _, _) = repo.git(&["cat-file", "blob", p[1]], true, None, MAX_TEXT, false, &[])?;
+                    let (txt, b) = Repo::decode_text(Some(data));
+                    bin |= b || (p[0] != "100644" && p[0] != "100755");
+                    match p[2] { "1" => base = txt, "2" => ours = txt, "3" => theirs = txt, _ => {} }
+                }
             }
         }
     }
@@ -516,26 +1430,7 @@ fn d60() -> usize { 60 }
 async fn git_refs_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<RefsQ>) -> Result<Json<serde_json::Value>, GitErr> {
     require_native_admin(&store, &h, q.token.is_some())?;
     let repo = Repo::open(&store, &id, false)?;
-    let (head_raw, hc, _) = repo.git(&["rev-parse", "--verify", "HEAD"], false, None, 256, false, &[])?;
-    let (branch_raw, _, _) = repo.git(&["symbolic-ref", "--quiet", "--short", "HEAD"], false, None, 512, false, &[])?;
-    let mut commits = Vec::new();
-    if hc == 0 {
-        let ma = format!("--max-count={}", q.limit.clamp(1, 500));
-        let (lr, _, _) = repo.git(&["log", &ma, "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s"], true, None, MAX_OUTPUT, false, &[])?;
-        for line in String::from_utf8_lossy(&lr).lines() {
-            let p: Vec<&str> = line.split('\x1f').collect();
-            if p.len() == 5 { commits.push(serde_json::json!({ "hash": p[0], "short": p[1], "author": p[2], "date": p[3], "subject": p[4] })); }
-        }
-    }
-    let (rr, _, _) = repo.git(&["for-each-ref", "--format=%(refname)", "--sort=-committerdate", "--count=400", "refs/heads", "refs/tags"], true, None, MAX_OUTPUT, false, &[])?;
-    let (mut branches, mut tags) = (Vec::new(), Vec::new());
-    for l in String::from_utf8_lossy(&rr).lines() {
-        if let Some(b) = l.strip_prefix("refs/heads/") { branches.push(b.to_string()); }
-        else if let Some(t) = l.strip_prefix("refs/tags/") { tags.push(t.to_string()); }
-    }
-    let head = if hc == 0 { Some(String::from_utf8_lossy(&head_raw).trim().to_string()) } else { None };
-    let bs = String::from_utf8_lossy(&branch_raw).trim().to_string();
-    Ok(Json(serde_json::json!({ "head": head, "branch": if bs.is_empty() { None } else { Some(bs) }, "commits": commits, "branches": branches, "tags": tags })))
+    Ok(Json(repo.refs(q.limit)?))
 }
 
 #[derive(Deserialize)]
@@ -547,22 +1442,29 @@ async fn git_compare_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, 
     require_native_admin(&store, &h, q.token.is_some())?;
     let repo = Repo::open(&store, &id, false)?;
     let (bp, tp, sel, wt) = repo.compare_sel(&q.base, &q.target)?;
-    let mut a = vec!["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none"];
-    for s in &sel { a.push(s.as_str()); }
-    a.push("--");
-    let (raw, _, clipped) = repo.git(&a, true, None, MAX_OUTPUT, true, &[])?;
-    let mut files = Vec::new();
-    let mut it = raw.split(|&b| b == 0);
-    while let Some(st) = it.next() {
-        if st.is_empty() { continue; }
-        if let Some(p) = it.next().filter(|b| !b.is_empty()) {
-            files.push(serde_json::json!({ "path": String::from_utf8_lossy(p), "status": String::from_utf8_lossy(&st[..1]), "untracked": false }));
+    let (mut files, clipped) = if let Some(gix_files) = repo.gix_repo().and_then(|gix_repo| {
+        repo.compare_files_gix(&gix_repo, &q.base, bp["resolved"].as_str(), &q.target, tp["resolved"].as_str())
+    }) {
+        (gix_files, false)
+    } else {
+        let mut a = vec!["diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none"];
+        for s in &sel { a.push(s.as_str()); }
+        a.push("--");
+        let (raw, _, clipped) = repo.git(&a, true, None, MAX_OUTPUT, true, &[])?;
+        let mut files = Vec::new();
+        let mut it = raw.split(|&b| b == 0);
+        while let Some(st) = it.next() {
+            if st.is_empty() { continue; }
+            if let Some(p) = it.next().filter(|b| !b.is_empty()) {
+                files.push(serde_json::json!({ "path": String::from_utf8_lossy(p), "status": String::from_utf8_lossy(&st[..1]), "untracked": false }));
+            }
         }
-    }
-    if wt {
-        let (o, _, _) = repo.git(&["ls-files", "--others", "--exclude-standard", "-z"], true, None, MAX_OUTPUT, false, &[])?;
-        for e in o.split(|&b| b == 0).filter(|b| !b.is_empty()) { files.push(serde_json::json!({ "path": String::from_utf8_lossy(e), "status": "A", "untracked": true })); }
-    }
+        if wt {
+            let (o, _, _) = repo.git(&["ls-files", "--others", "--exclude-standard", "-z"], true, None, MAX_OUTPUT, false, &[])?;
+            for e in o.split(|&b| b == 0).filter(|b| !b.is_empty()) { files.push(serde_json::json!({ "path": String::from_utf8_lossy(e), "status": "A", "untracked": true })); }
+        }
+        (files, clipped)
+    };
     files.sort_by(|x, y| x["path"].as_str().cmp(&y["path"].as_str()));
     let trunc = clipped || files.len() > MAX_COMPARE_FILES;
     files.truncate(MAX_COMPARE_FILES);
@@ -573,7 +1475,23 @@ async fn git_compare_diff_route(State(store): State<Arc<ServerStore>>, h: Header
     require_native_admin(&store, &h, q.token.is_some())?;
     let repo = Repo::open(&store, &id, false)?;
     let path = repo.validate_path(&q.path)?;
-    let (_, _, sel, wt) = repo.compare_sel(&q.base, &q.target)?;
+    let (bp, tp, sel, wt) = repo.compare_sel(&q.base, &q.target)?;
+    if let Some(gix_repo) = repo.gix_repo() {
+        let old_b = repo.read_point_blob(&gix_repo, &q.base, bp["resolved"].as_str(), &path)?;
+        let new_b = repo.read_point_blob(&gix_repo, &q.target, tp["resolved"].as_str(), &path)?;
+        let (diff, bin, trunc) = if old_b.is_none() && wt {
+            let (txt, is_b) = Repo::decode_text(new_b);
+            if let Some(t) = txt {
+                if is_b { (String::new(), true, false) }
+                else { let (d, tr) = Repo::untracked_diff(&path, &t); (d, false, tr) }
+            } else {
+                (String::new(), false, false)
+            }
+        } else {
+            unified_diff_blobs(&path, old_b.as_deref(), new_b.as_deref())
+        };
+        return Ok(Json(serde_json::json!({ "path": path, "base": q.base, "target": q.target, "diff": diff, "binary": bin, "truncated": trunc })));
+    }
     let mut a = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
     for s in &sel { a.push(s.as_str()); }
     a.extend(["--", &path]);
@@ -596,7 +1514,7 @@ struct GitActionBody {
 
 async fn git_action_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<HashMap<String, String>>, Json(req): Json<GitActionBody>) -> Result<Json<serde_json::Value>, GitErr> {
     require_native_admin(&store, &h, q.keys().any(|k| k.eq_ignore_ascii_case("token")))?;
-    let repo = Repo::open(&store, &id, true)?;
+    let mut repo = Repo::open(&store, &id, true)?;
     let _lock = repo_lock(&repo.root);
     let before = repo.checked_status(&req.expected_revision)?;
     let avail: HashMap<String, &serde_json::Value> = before["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(|p| (p.to_string(), f))).collect();
@@ -686,6 +1604,7 @@ async fn git_action_route(State(store): State<Arc<ServerStore>>, h: HeaderMap, A
         }
         _ => return Err(GitErr::fail(StatusCode::BAD_REQUEST, "git_invalid_action", "Unsupported Git action.")),
     }
+    repo.refresh_gix();
     Ok(Json(repo.status()?))
 }
 
@@ -723,6 +1642,7 @@ async fn git_checkpoint_restore_route(State(store): State<Arc<ServerStore>>, h: 
             }
         }
     }
+    repo.refresh_gix();
     Ok(Json(repo.status()?))
 }
 
@@ -826,5 +1746,274 @@ mod tests {
         assert!(restored["revision"].is_string());
         assert_eq!(fs::read_to_string(repo_dir.path().join("a.txt")).unwrap(), "hello\n");
         assert!(!repo_dir.path().join("new.txt").exists());
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn gix_status_refs_diff_compare_conflict_parity_with_git_cli() {
+        // 1. Non-git directory -> workspace_not_git with 0 subprocess forks
+        let non_git = tempfile::tempdir().unwrap();
+        let err = Repo::from_path(non_git.path()).err().expect("non-git should fail");
+        assert_eq!(err.detail["code"], "workspace_not_git");
+
+        // 2. Unborn repo (no commits yet): staged file + untracked file + ignored file
+        let unborn = tempfile::tempdir().unwrap();
+        git_ok(unborn.path(), &["init", "-b", "main"]);
+        git_ok(unborn.path(), &["config", "user.name", "Tester"]);
+        git_ok(unborn.path(), &["config", "user.email", "t@example.com"]);
+        fs::write(unborn.path().join(".gitignore"), "*.log\nbuild/\n").unwrap();
+        fs::write(unborn.path().join("staged_new.txt"), "staged\n").unwrap();
+        fs::write(unborn.path().join("ignored.log"), "secret\n").unwrap();
+        fs::create_dir_all(unborn.path().join("nested/deep")).unwrap();
+        fs::write(unborn.path().join("nested/deep/untracked.txt"), "deep\n").unwrap();
+        git_ok(unborn.path(), &["add", "staged_new.txt"]);
+
+        let unborn_repo = Repo::from_path(unborn.path()).unwrap();
+        assert!(unborn_repo.gix_shared.is_some());
+        let gix_unborn = unborn_repo.status().unwrap();
+        let cli_unborn = unborn_repo.status_cli().unwrap();
+        assert_eq!(gix_unborn["head"], cli_unborn["head"]);
+        assert_eq!(gix_unborn["branch"], cli_unborn["branch"]);
+        assert_eq!(gix_unborn["files"], cli_unborn["files"]);
+        assert_eq!(gix_unborn["staged_count"], cli_unborn["staged_count"]);
+        assert_eq!(gix_unborn["conflict_count"], cli_unborn["conflict_count"]);
+        assert!(
+            !gix_unborn["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "ignored.log"),
+            "gitignored file must be excluded"
+        );
+        assert!(
+            gix_unborn["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "nested/deep/untracked.txt" && f["untracked"] == true),
+            "nested untracked file must be listed individually"
+        );
+
+        // 3. Full repo with committed, staged add, unstaged mod, staged+unstaged mod,
+        //    staged delete, unstaged delete, untracked, nested untracked, ignored,
+        //    branches, remote tracking ref, tags, and ahead/behind counts.
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-b", "main"]);
+        git_ok(dir.path(), &["config", "user.name", "Tester"]);
+        git_ok(dir.path(), &["config", "user.email", "t@example.com"]);
+        fs::write(dir.path().join(".gitignore"), "*.tmp\nignored_dir/\n").unwrap();
+        fs::write(dir.path().join("keep.txt"), "v1\n").unwrap();
+        fs::write(dir.path().join("mod_unstaged.txt"), "line1\nline2\n").unwrap();
+        fs::write(dir.path().join("mod_both.txt"), "orig\n").unwrap();
+        fs::write(dir.path().join("del_staged.txt"), "gone\n").unwrap();
+        fs::write(dir.path().join("del_unstaged.txt"), "gone2\n").unwrap();
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(dir.path(), &["commit", "-m", "initial commit"]);
+        git_ok(dir.path(), &["tag", "v0.1.0"]);
+        git_ok(dir.path(), &["branch", "feature/demo"]);
+
+        // Create a second commit + remote ref + upstream tracking to exercise ahead/behind & refs
+        let first_oid = String::from_utf8_lossy(
+            &Command::new("git").current_dir(dir.path()).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        git_ok(dir.path(), &["update-ref", "refs/remotes/origin/main", &first_oid]);
+        git_ok(dir.path(), &["config", "remote.origin.url", "https://example.invalid/repo.git"]);
+        git_ok(dir.path(), &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+        git_ok(dir.path(), &["config", "branch.main.remote", "origin"]);
+        git_ok(dir.path(), &["config", "branch.main.merge", "refs/heads/main"]);
+
+        fs::write(dir.path().join("keep.txt"), "v2\n").unwrap();
+        git_ok(dir.path(), &["add", "keep.txt"]);
+        git_ok(dir.path(), &["commit", "-m", "second commit"]);
+        git_ok(dir.path(), &["tag", "-a", "v0.2.0", "-m", "release 0.2.0"]);
+
+        // Apply every working-tree/index status combination
+        fs::write(dir.path().join("added_staged.txt"), "added\n").unwrap();
+        git_ok(dir.path(), &["add", "added_staged.txt"]);
+        fs::write(dir.path().join("mod_unstaged.txt"), "line1\nline2 changed\n").unwrap();
+        fs::write(dir.path().join("mod_both.txt"), "staged edit\n").unwrap();
+        git_ok(dir.path(), &["add", "mod_both.txt"]);
+        fs::write(dir.path().join("mod_both.txt"), "staged + unstaged edit\n").unwrap();
+        git_ok(dir.path(), &["rm", "del_staged.txt"]);
+        fs::remove_file(dir.path().join("del_unstaged.txt")).unwrap();
+        fs::write(dir.path().join("loose.txt"), "untracked\n").unwrap();
+        fs::create_dir_all(dir.path().join("dir_a/dir_b")).unwrap();
+        fs::write(dir.path().join("dir_a/dir_b/leaf.txt"), "nested untracked\n").unwrap();
+        fs::write(dir.path().join("skip.tmp"), "ignored\n").unwrap();
+        fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+        fs::write(dir.path().join("ignored_dir/file.txt"), "ignored\n").unwrap();
+
+        let repo = Repo::from_path(dir.path()).unwrap();
+        assert!(repo.gix_shared.is_some());
+        let gix_st = repo.status().unwrap();
+        let cli_st = repo.status_cli().unwrap();
+
+        assert_eq!(gix_st["head"], cli_st["head"]);
+        assert_eq!(gix_st["branch"], cli_st["branch"]);
+        assert_eq!(gix_st["ahead"], cli_st["ahead"]);
+        assert_eq!(gix_st["behind"], cli_st["behind"]);
+        assert_eq!(gix_st["ahead"], 1);
+        assert_eq!(gix_st["behind"], 0);
+        assert_eq!(gix_st["staged_count"], cli_st["staged_count"]);
+        assert_eq!(gix_st["conflict_count"], cli_st["conflict_count"]);
+        assert_eq!(gix_st["files"], cli_st["files"], "gix status files must match git CLI exactly");
+
+        // Verify refs parity (commits, branches, tags, remote_branches)
+        let gix_refs = repo.refs(60).unwrap();
+        let cli_refs = repo.refs_cli(60).unwrap();
+        assert_eq!(gix_refs["head"], cli_refs["head"]);
+        assert_eq!(gix_refs["branch"], cli_refs["branch"]);
+        assert_eq!(gix_refs["commits"], cli_refs["commits"]);
+        let mut gix_br: Vec<&str> = gix_refs["branches"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let mut cli_br: Vec<&str> = cli_refs["branches"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        gix_br.sort();
+        cli_br.sort();
+        assert_eq!(gix_br, cli_br);
+        let mut gix_tags: Vec<&str> = gix_refs["tags"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let mut cli_tags: Vec<&str> = cli_refs["tags"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        gix_tags.sort();
+        cli_tags.sort();
+        assert_eq!(gix_tags, cli_tags);
+        assert_eq!(gix_refs["remote_branches"], serde_json::json!(["origin/main"]));
+
+        // Verify gix rev-parse + blob read + unified diff + compare
+        let (bp, b_oid) = repo.resolve_point("HEAD~1").unwrap();
+        assert_eq!(bp["resolved"].as_str(), Some(first_oid.as_str()));
+        let gix_repo = repo.gix_repo().unwrap();
+        let old_keep = repo.read_point_blob(&gix_repo, "HEAD~1", b_oid.as_deref(), "keep.txt").unwrap().unwrap();
+        assert_eq!(old_keep, b"v1\n");
+        let new_keep = repo.read_point_blob(&gix_repo, "HEAD", gix_st["head"].as_str(), "keep.txt").unwrap().unwrap();
+        assert_eq!(new_keep, b"v2\n");
+        let (udiff, is_bin, is_trunc) = unified_diff_blobs("keep.txt", Some(&old_keep), Some(&new_keep));
+        assert!(!is_bin && !is_trunc);
+        assert!(udiff.contains("-v1\n") && udiff.contains("+v2\n"));
+        let cmp_c2c = repo.compare_files_gix(&gix_repo, "HEAD~1", b_oid.as_deref(), "HEAD", gix_st["head"].as_str()).unwrap();
+        assert_eq!(cmp_c2c, vec![serde_json::json!({ "path": "keep.txt", "status": "M", "untracked": false })]);
+
+        // 4. Merge conflict parity (UU)
+        let cdir = tempfile::tempdir().unwrap();
+        git_ok(cdir.path(), &["init", "-b", "main"]);
+        git_ok(cdir.path(), &["config", "user.name", "Tester"]);
+        git_ok(cdir.path(), &["config", "user.email", "t@example.com"]);
+        fs::write(cdir.path().join("conflict.txt"), "base\n").unwrap();
+        git_ok(cdir.path(), &["add", "conflict.txt"]);
+        git_ok(cdir.path(), &["commit", "-m", "base"]);
+        git_ok(cdir.path(), &["checkout", "-b", "theirs"]);
+        fs::write(cdir.path().join("conflict.txt"), "theirs\n").unwrap();
+        git_ok(cdir.path(), &["commit", "-am", "theirs"]);
+        git_ok(cdir.path(), &["checkout", "main"]);
+        fs::write(cdir.path().join("conflict.txt"), "ours\n").unwrap();
+        git_ok(cdir.path(), &["commit", "-am", "ours"]);
+        let merge_out = Command::new("git").current_dir(cdir.path()).args(["merge", "theirs"]).output().unwrap();
+        assert!(!merge_out.status.success(), "merge should conflict");
+
+        let crepo = Repo::from_path(cdir.path()).unwrap();
+        let gix_conf = crepo.status().unwrap();
+        let cli_conf = crepo.status_cli().unwrap();
+        assert_eq!(gix_conf["operation"], "merge");
+        assert_eq!(gix_conf["conflict_count"], 1);
+        assert_eq!(gix_conf["files"], cli_conf["files"]);
+        assert_eq!(gix_conf["files"][0]["conflicted"], true);
+        assert_eq!(gix_conf["files"][0]["index_status"], "U");
+        assert_eq!(gix_conf["files"][0]["worktree_status"], "U");
+
+        // Verify gix unmerged index stage 1/2/3 blob reading (used by git_conflict_route)
+        let cgix = crepo.gix_repo().unwrap();
+        let cidx = open_fresh_index(&cgix).unwrap();
+        let mut stages: HashMap<u32, String> = HashMap::new();
+        for e in cidx.entries() {
+            if e.stage_raw() != 0 && e.path(&cidx) == b"conflict.txt" {
+                let data = crepo.read_git_blob(&cgix, e.id).unwrap();
+                stages.insert(e.stage_raw(), String::from_utf8(data).unwrap());
+            }
+        }
+        assert_eq!(stages.get(&1).map(String::as_str), Some("base\n"));
+        assert_eq!(stages.get(&2).map(String::as_str), Some("ours\n"));
+        assert_eq!(stages.get(&3).map(String::as_str), Some("theirs\n"));
+
+        // 5. Symlinked index safety check via gix from_path
+        #[cfg(unix)]
+        {
+            let sdir = tempfile::tempdir().unwrap();
+            init_repo(sdir.path());
+            let idx = sdir.path().join(".git/index");
+            let alt = sdir.path().join(".git/index.real");
+            fs::rename(&idx, &alt).unwrap();
+            std::os::unix::fs::symlink(&alt, &idx).unwrap();
+            let serr = Repo::from_path(sdir.path()).err().expect("symlink index must fail");
+            assert_eq!(serr.detail["code"], "git_unsafe_index");
+        }
+    }
+
+    #[test]
+    fn bench_gix_vs_git_cli_status_and_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-b", "main"]);
+        git_ok(dir.path(), &["config", "user.name", "Bench"]);
+        git_ok(dir.path(), &["config", "user.email", "bench@example.com"]);
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        for i in 0..40 {
+            fs::write(dir.path().join(format!("src/file_{i}.rs")), format!("pub fn f{i}() -> usize {{ {i} }}\n")).unwrap();
+        }
+        git_ok(dir.path(), &["add", "."]);
+        git_ok(dir.path(), &["commit", "-m", "initial 40 files"]);
+        for c in 1..=10 {
+            fs::write(dir.path().join("src/file_0.rs"), format!("pub fn f0() -> usize {{ {c} }}\n")).unwrap();
+            git_ok(dir.path(), &["commit", "-am", &format!("commit {c}")]);
+        }
+        git_ok(dir.path(), &["branch", "dev"]);
+        git_ok(dir.path(), &["tag", "v1.0.0"]);
+        fs::write(dir.path().join("src/file_1.rs"), "pub fn f1() -> usize { 999 }\n").unwrap();
+        fs::write(dir.path().join("src/new_staged.rs"), "pub fn s() {}\n").unwrap();
+        git_ok(dir.path(), &["add", "src/new_staged.rs"]);
+        fs::write(dir.path().join("src/untracked.rs"), "pub fn u() {}\n").unwrap();
+
+        let iters = 20;
+        // Warm up once
+        let r0 = Repo::from_path(dir.path()).unwrap();
+        let _ = r0.status().unwrap();
+        let _ = r0.refs(60).unwrap();
+
+        let t_gix = std::time::Instant::now();
+        for _ in 0..iters {
+            let r = Repo::from_path(dir.path()).unwrap();
+            let st = r.status().unwrap();
+            let rf = r.refs(60).unwrap();
+            assert_eq!(st["branch"], "main");
+            assert_eq!(rf["commits"].as_array().unwrap().len(), 11);
+        }
+        let gix_elapsed = t_gix.elapsed();
+
+        let t_cli = std::time::Instant::now();
+        for _ in 0..iters {
+            let r = Repo::from_path_cli(dir.path()).unwrap();
+            let st = r.status_cli().unwrap();
+            let rf = r.refs_cli(60).unwrap();
+            assert_eq!(st["branch"], "main");
+            assert_eq!(rf["commits"].as_array().unwrap().len(), 11);
+        }
+        let cli_elapsed = t_cli.elapsed();
+
+        let speedup = cli_elapsed.as_secs_f64() / gix_elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[BENCH workspace_git_api] {iters} iters (from_path + status + refs): gix={:.2}ms ({:.2}ms/iter) vs git_cli={:.2}ms ({:.2}ms/iter) => {:.2}x speedup",
+            gix_elapsed.as_secs_f64() * 1000.0,
+            gix_elapsed.as_secs_f64() * 1000.0 / iters as f64,
+            cli_elapsed.as_secs_f64() * 1000.0,
+            cli_elapsed.as_secs_f64() * 1000.0 / iters as f64,
+            speedup
+        );
+        assert!(gix_elapsed < cli_elapsed, "gix ({gix_elapsed:?}) should be faster than git CLI ({cli_elapsed:?})");
     }
 }

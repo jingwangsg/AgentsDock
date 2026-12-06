@@ -1,6 +1,7 @@
+use crate::auth_extractors::{HasServerStore, PlainHttpAuth};
 use crate::store::ServerStore;
 use crate::surfaces_folders::{
-    atomic_write_json, check_auth, default_state_dir, json_error, sanitize_segment,
+    atomic_write_json, default_state_dir, json_error, sanitize_segment,
 };
 use agentsdock_proto::{Event, PinnedItem};
 use axum::extract::{Path, State};
@@ -84,6 +85,12 @@ pub struct PinsStore {
     state_dir: PathBuf,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     broadcast_tx: broadcast::Sender<TimelinePinsBroadcast>,
+}
+
+impl HasServerStore for Arc<PinsStore> {
+    fn server_store(&self) -> &ServerStore {
+        self.store.as_ref()
+    }
 }
 
 impl PinsStore {
@@ -363,41 +370,40 @@ pub fn router_with_state(state: Arc<PinsStore>) -> Router {
         .with_state(state)
 }
 
-async fn get_pins(State(st): State<Arc<PinsStore>>, Path(session_id): Path<String>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn get_pins(_auth: PlainHttpAuth, State(st): State<Arc<PinsStore>>, Path(session_id): Path<String>) -> Response {
     match st.get_pins(&session_id) { Ok(snap) => pin_state_response(&snap), Err(resp) => resp }
 }
 
 async fn put_pins(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<PinsStore>>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     payload: Result<Json<ReplacePinsBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let expected = match parse_if_match(&headers) { Ok(v) => v, Err(resp) => return resp };
     let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
     match st.replace_pins(&session_id, body.pins, expected) { Ok(snap) => pin_state_response(&snap), Err(resp) => resp }
 }
 
 async fn put_single_pin(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<PinsStore>>,
     Path((session_id, pin_id)): Path<(String, String)>,
     headers: HeaderMap,
     payload: Result<Json<PinInput>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let expected = match parse_if_match(&headers) { Ok(v) => v, Err(resp) => return resp };
     let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
     match st.upsert_single_pin(&session_id, &pin_id, body, expected) { Ok(snap) => pin_state_response(&snap), Err(resp) => resp }
 }
 
 async fn delete_single_pin(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<PinsStore>>,
     Path((session_id, pin_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let expected = match parse_if_match(&headers) { Ok(v) => v, Err(resp) => return resp };
     match st.delete_single_pin(&session_id, &pin_id, expected) { Ok(snap) => pin_state_response(&snap), Err(resp) => resp }
 }

@@ -6,6 +6,7 @@
 use crate::auth_middleware::require_native_admin_control;
 use crate::store::ServerStore;
 use crate::surfaces_folders::{default_state_dir, json_error};
+use crate::unified_db::UnifiedMetaDb;
 use agentsdock_proto::{Backend, Session};
 use axum::{
     extract::{Path as AxumPath, RawQuery, State},
@@ -16,12 +17,11 @@ use axum::{
 };
 use chrono::Utc;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -107,41 +107,44 @@ pub fn carrier_descriptor_for_session(session: &Session, allow_commands: bool, m
 fn valid_id(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') }
 fn now_iso() -> String { Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string() }
 
-fn open_side_chat_db(path: &Path) -> anyhow::Result<Connection> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)); }
+const SIDE_CHAT_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS chats (owner TEXT, session TEXT, document TEXT NOT NULL, PRIMARY KEY(owner, session));
+CREATE TABLE IF NOT EXISTS receipts (owner TEXT, session TEXT, request TEXT, side_chat TEXT NOT NULL, question TEXT NOT NULL, PRIMARY KEY(owner, session, request));
+CREATE TABLE IF NOT EXISTS provider_threads (thread TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS provider_copies (backend TEXT, copy TEXT, cwd TEXT NOT NULL, PRIMARY KEY(backend, copy));
+";
+const SIDE_CHAT_TABLES: &[&str] = &["chats", "receipts", "provider_threads", "provider_copies"];
+
+fn init_side_chat_db(db: &Arc<UnifiedMetaDb>, legacy_path: Option<&Path>) -> anyhow::Result<()> {
+    db.init_subsystem_once("side_chat", |conn| conn.execute_batch(SIDE_CHAT_SCHEMA_SQL))?;
+    if let Some(legacy) = legacy_path {
+        db.migrate_legacy_file_once("side_chat", legacy, SIDE_CHAT_TABLES)?;
     }
-    if !path.exists() { let _ = fs::OpenOptions::new().create(true).write(true).open(path)?; }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600)); }
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=5000;
-         CREATE TABLE IF NOT EXISTS chats (owner TEXT, session TEXT, document TEXT NOT NULL, PRIMARY KEY(owner, session));
-         CREATE TABLE IF NOT EXISTS receipts (owner TEXT, session TEXT, request TEXT, side_chat TEXT NOT NULL, question TEXT NOT NULL, PRIMARY KEY(owner, session, request));
-         CREATE TABLE IF NOT EXISTS provider_threads (thread TEXT PRIMARY KEY);
-         CREATE TABLE IF NOT EXISTS provider_copies (backend TEXT, copy TEXT, cwd TEXT NOT NULL, PRIMARY KEY(backend, copy));",
-    )?;
-    let rows: Vec<(String, String, String)> = {
-        let mut stmt = conn.prepare("SELECT owner, session, document FROM chats")?;
-        let collected = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(Result::ok).collect();
-        collected
-    };
-    for (owner, session, raw) in rows {
-        let Ok(mut doc) = serde_json::from_str::<SideChatDoc>(&raw) else { continue };
-        let mut changed = false;
-        for ex in &mut doc.exchanges {
-            if ex.status == "running" {
-                ex.status = "interrupted".into(); ex.error = Some("side_question_interrupted".into());
-                ex.updated_at = now_iso(); doc.last_request_id = Some(ex.request_id.clone()); changed = true;
+    db.init_subsystem_once("side_chat_recover", |conn| {
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare("SELECT owner, session, document FROM chats")?;
+            let collected = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(Result::ok).collect();
+            collected
+        };
+        for (owner, session, raw) in rows {
+            let Ok(mut doc) = serde_json::from_str::<SideChatDoc>(&raw) else { continue };
+            let mut changed = false;
+            for ex in &mut doc.exchanges {
+                if ex.status == "running" {
+                    ex.status = "interrupted".into(); ex.error = Some("side_question_interrupted".into());
+                    ex.updated_at = now_iso(); doc.last_request_id = Some(ex.request_id.clone()); changed = true;
+                }
+            }
+            if changed {
+                doc.revision = doc.revision.saturating_add(1);
+                if let Ok(enc) = serde_json::to_string(&doc) {
+                    let _ = conn.execute("UPDATE chats SET document=?1 WHERE owner=?2 AND session=?3", params![enc, owner, session]);
+                }
             }
         }
-        if changed {
-            doc.revision = doc.revision.saturating_add(1);
-            let _ = conn.execute("UPDATE chats SET document=?1 WHERE owner=?2 AND session=?3", params![serde_json::to_string(&doc)?, owner, session]);
-        }
-    }
-    Ok(conn)
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn default_executor() -> SideChatExecutor {
@@ -157,7 +160,7 @@ fn default_executor() -> SideChatExecutor {
 }
 
 pub struct SideChatService {
-    pub store: Arc<ServerStore>, db: Mutex<Connection>,
+    pub store: Arc<ServerStore>, db: Arc<UnifiedMetaDb>,
     locks: Mutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>,
     tasks: Mutex<HashMap<(String, String), JoinHandle<()>>>,
     broadcast_tx: broadcast::Sender<Value>, executor: Mutex<SideChatExecutor>,
@@ -165,11 +168,21 @@ pub struct SideChatService {
 
 impl SideChatService {
     pub fn new(store: Arc<ServerStore>, db_path: &Path) -> anyhow::Result<Self> {
+        let db = UnifiedMetaDb::open_at_path(db_path)?;
+        init_side_chat_db(&db, None)?;
         let (broadcast_tx, _) = broadcast::channel(256);
-        Ok(Self { store, db: Mutex::new(open_side_chat_db(db_path)?), locks: Mutex::new(HashMap::new()),
+        Ok(Self { store, db, locks: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()), broadcast_tx, executor: Mutex::new(default_executor()) })
     }
-    pub fn from_store(store: Arc<ServerStore>) -> anyhow::Result<Self> { Self::new(store.clone(), &default_state_dir(&store).join("side_chats.sqlite3")) }
+    pub fn from_store(store: Arc<ServerStore>) -> anyhow::Result<Self> {
+        let state_dir = default_state_dir(&store);
+        let db = UnifiedMetaDb::open_for_state_dir(&state_dir)?;
+        init_side_chat_db(&db, Some(&state_dir.join("side_chats.sqlite3")))?;
+        let (broadcast_tx, _) = broadcast::channel(256);
+        Ok(Self { store, db, locks: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(HashMap::new()), broadcast_tx, executor: Mutex::new(default_executor()) })
+    }
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { &self.db }
     pub fn subscribe(&self) -> broadcast::Receiver<Value> { self.broadcast_tx.subscribe() }
     pub fn set_executor(&self, exec: SideChatExecutor) { *self.executor.lock() = exec; }
     fn key_lock(&self, owner: &str, session_id: &str) -> Arc<AsyncMutex<()>> {
@@ -179,34 +192,45 @@ impl SideChatService {
         let _ = self.broadcast_tx.send(json!({ "type": "side_chat_updated", "session_id": session_id, "revision": revision }));
     }
     fn load_doc(&self, owner: &str, session_id: &str) -> Result<SideChatDoc, (StatusCode, String)> {
-        let db = self.db.lock();
-        if let Some(raw) = db.query_row("SELECT document FROM chats WHERE owner=?1 AND session=?2", params![owner, session_id], |r| r.get::<_, String>(0))
-            .optional().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))? {
+        let existing = self.db.read(|db| {
+            db.query_row("SELECT document FROM chats WHERE owner=?1 AND session=?2", params![owner, session_id], |r| r.get::<_, String>(0))
+                .optional()
+        }).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+        if let Some(raw) = existing {
             if let Ok(doc) = serde_json::from_str::<SideChatDoc>(&raw) { return Ok(doc); }
         }
-        let doc = SideChatDoc { session_id: session_id.to_string(), side_chat_id: Uuid::new_v4().simple().to_string(),
-            revision: 0, exchanges: Vec::new(), last_request_id: None, _provider_state: None };
-        let enc = serde_json::to_string(&doc).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        db.execute("INSERT OR REPLACE INTO chats VALUES(?1,?2,?3)", params![owner, session_id, enc]).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-        Ok(doc)
+        self.db.write(|db| {
+            if let Some(raw) = db.query_row("SELECT document FROM chats WHERE owner=?1 AND session=?2", params![owner, session_id], |r| r.get::<_, String>(0))
+                .optional().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))? {
+                if let Ok(doc) = serde_json::from_str::<SideChatDoc>(&raw) { return Ok(doc); }
+            }
+            let doc = SideChatDoc { session_id: session_id.to_string(), side_chat_id: Uuid::new_v4().simple().to_string(),
+                revision: 0, exchanges: Vec::new(), last_request_id: None, _provider_state: None };
+            let enc = serde_json::to_string(&doc).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            db.execute("INSERT OR REPLACE INTO chats VALUES(?1,?2,?3)", params![owner, session_id, enc]).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+            Ok(doc)
+        })
     }
     fn save_doc(&self, owner: &str, session_id: &str, doc: &SideChatDoc, receipt: Option<(&str, &str)>) -> Result<(), (StatusCode, String)> {
-        let mut db = self.db.lock();
-        let tx = db.transaction().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-        if let Some((req_id, digest)) = receipt {
-            tx.execute("INSERT INTO receipts VALUES(?1,?2,?3,?4,?5)", params![owner, session_id, req_id, &doc.side_chat_id, digest])
-                .map_err(|e| (StatusCode::CONFLICT, format!("receipt conflict: {e}")))?;
-        }
-        if let Some(tid) = doc._provider_state.as_ref().and_then(|v| v.pointer("/codex/thread_id")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            let _ = tx.execute("INSERT OR IGNORE INTO provider_threads VALUES(?1)", params![tid]);
-        }
-        let enc = serde_json::to_string(doc).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        tx.execute("INSERT OR REPLACE INTO chats VALUES(?1,?2,?3)", params![owner, session_id, enc]).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-        tx.commit().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+        self.db.write(|db| {
+            let tx = db.transaction().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+            if let Some((req_id, digest)) = receipt {
+                tx.execute("INSERT INTO receipts VALUES(?1,?2,?3,?4,?5)", params![owner, session_id, req_id, &doc.side_chat_id, digest])
+                    .map_err(|e| (StatusCode::CONFLICT, format!("receipt conflict: {e}")))?;
+            }
+            if let Some(tid) = doc._provider_state.as_ref().and_then(|v| v.pointer("/codex/thread_id")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let _ = tx.execute("INSERT OR IGNORE INTO provider_threads VALUES(?1)", params![tid]);
+            }
+            let enc = serde_json::to_string(doc).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            tx.execute("INSERT OR REPLACE INTO chats VALUES(?1,?2,?3)", params![owner, session_id, enc]).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+            tx.commit().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+        })
     }
     fn get_receipt(&self, owner: &str, session_id: &str, request_id: &str) -> Result<Option<(String, String)>, (StatusCode, String)> {
-        self.db.lock().query_row("SELECT side_chat, question FROM receipts WHERE owner=?1 AND session=?2 AND request=?3",
-            params![owner, session_id, request_id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+        self.db.read(|db| {
+            db.query_row("SELECT side_chat, question FROM receipts WHERE owner=?1 AND session=?2 AND request=?3",
+                params![owner, session_id, request_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+        }).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
     }
     fn to_public_state(doc: &SideChatDoc) -> SideChatState {
         let exchanges = doc.exchanges.iter().map(|e| {

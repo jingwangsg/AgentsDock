@@ -1,14 +1,18 @@
+use crate::auth_extractors::{HasServerStore, PlainHttpAuth};
+use crate::range_stream::{
+    parse_single_byte_range as parse_range_result, serve_range_file, RangeParseResult,
+    RangeStreamOptions, DEFAULT_RANGE_CHUNK_BYTES,
+};
 use crate::store::ServerStore;
 use crate::surfaces_folders::{
-    atomic_write_json, check_auth, default_state_dir, json_error, load_all_events_asc, sanitize_segment,
+    atomic_write_json, default_state_dir, json_error, load_all_events_asc, sanitize_segment,
 };
 use agentsdock_core::timeline::client_safe_event;
 use agentsdock_proto::{AgentFile, Event};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG, IF_NONE_MATCH, IF_RANGE, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -41,6 +45,12 @@ pub struct FilesStore {
     state_dir: PathBuf,
     max_upload_bytes: u64,
     blob_mimes: Mutex<HashMap<String, String>>,
+}
+
+impl HasServerStore for Arc<FilesStore> {
+    fn server_store(&self) -> &ServerStore {
+        self.store.as_ref()
+    }
 }
 
 impl FilesStore {
@@ -272,12 +282,11 @@ pub struct ArtifactFileEntry {
 }
 
 async fn upload_file_route(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<FilesStore>>,
     Path(session_id): Path<String>,
-    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let sess = match st.store.get_session(&session_id) {
         Ok(Some(s)) => s,
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "session not found"),
@@ -339,8 +348,7 @@ async fn upload_file_route(
     }
 }
 
-async fn list_files_route(State(st): State<Arc<FilesStore>>, Path(session_id): Path<String>, Query(q): Query<ListFilesQuery>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn list_files_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(session_id): Path<String>, Query(q): Query<ListFilesQuery>, headers: HeaderMap) -> Response {
     if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
     let mut records = st.list_session_files(&session_id);
     if let Some(prefix) = q.content_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -360,16 +368,14 @@ async fn list_files_route(State(st): State<Arc<FilesStore>>, Path(session_id): P
     json_with_etag(&headers, &payload)
 }
 
-async fn serve_session_file(State(st): State<Arc<FilesStore>>, Path((session_id, file_id)): Path<(String, String)>, method: Method, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn serve_session_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path((session_id, file_id)): Path<(String, String)>, method: Method, headers: HeaderMap) -> Response {
     if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
     let Some(meta) = st.resolve_session_file(&session_id, &file_id) else { return json_error(StatusCode::NOT_FOUND, "file not found"); };
     let Some(path) = meta.path.as_deref() else { return json_error(StatusCode::NOT_FOUND, "file path missing"); };
-    serve_file_path(FsPath::new(path), &meta.name, &meta.mime_type, &headers, method == Method::HEAD, true)
+    serve_file_path(FsPath::new(path), &meta.name, &meta.mime_type, &headers, method == Method::HEAD, true).await
 }
 
-async fn serve_global_file(State(st): State<Arc<FilesStore>>, Path(file_id): Path<String>, Query(q): Query<GlobalFileQuery>, method: Method, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn serve_global_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(file_id): Path<String>, Query(q): Query<GlobalFileQuery>, method: Method, headers: HeaderMap) -> Response {
     let meta = match q.session_id.as_deref() {
         Some(sid) => {
             if st.store.get_session(sid).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
@@ -379,11 +385,10 @@ async fn serve_global_file(State(st): State<Arc<FilesStore>>, Path(file_id): Pat
     };
     let Some(meta) = meta else { return json_error(StatusCode::NOT_FOUND, "file not found"); };
     let Some(path) = meta.path.as_deref() else { return json_error(StatusCode::NOT_FOUND, "file path missing"); };
-    serve_file_path(FsPath::new(path), &meta.name, &meta.mime_type, &headers, method == Method::HEAD, false)
+    serve_file_path(FsPath::new(path), &meta.name, &meta.mime_type, &headers, method == Method::HEAD, false).await
 }
 
-async fn get_file_event_route(State(st): State<Arc<FilesStore>>, Path((session_id, file_id)): Path<(String, String)>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn get_file_event_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path((session_id, file_id)): Path<(String, String)>) -> Response {
     if st.store.get_session(&session_id).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
     let Ok(events) = load_all_events_asc(&st.store, &session_id) else { return json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to scan session events"); };
     for ev in events {
@@ -394,19 +399,17 @@ async fn get_file_event_route(State(st): State<Arc<FilesStore>>, Path((session_i
     json_error(StatusCode::NOT_FOUND, "file event not found")
 }
 
-async fn serve_linked_file(State(st): State<Arc<FilesStore>>, Path(session_id): Path<String>, Query(q): Query<LinkFileQuery>, method: Method, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn serve_linked_file(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(session_id): Path<String>, Query(q): Query<LinkFileQuery>, method: Method, headers: HeaderMap) -> Response {
     let Some(sess) = st.store.get_session(&session_id).ok().flatten() else { return json_error(StatusCode::NOT_FOUND, "session not found"); };
     let target = q.target.trim();
     if target.is_empty() || target.contains('\0') { return json_error(StatusCode::BAD_REQUEST, "invalid file target"); }
     let Some(resolved) = resolve_safe_linked_path(&sess.cwd, &st.session_files_dir(&session_id), target) else { return json_error(StatusCode::NOT_FOUND, "linked file not found"); };
     let filename = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
     let mime = effective_content_type(&filename, None);
-    serve_file_path(&resolved, &filename, &mime, &headers, method == Method::HEAD, false)
+    serve_file_path(&resolved, &filename, &mime, &headers, method == Method::HEAD, false).await
 }
 
-async fn serve_blob_route(State(st): State<Arc<FilesStore>>, Path(sha256): Path<String>, method: Method, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn serve_blob_route(_auth: PlainHttpAuth, State(st): State<Arc<FilesStore>>, Path(sha256): Path<String>, method: Method, headers: HeaderMap) -> Response {
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return json_error(StatusCode::BAD_REQUEST, "sha256 must be 64 hexadecimal characters");
     }
@@ -430,66 +433,29 @@ async fn serve_blob_route(State(st): State<Arc<FilesStore>>, Path(sha256): Path<
     (StatusCode::OK, h, Body::from(bytes)).into_response()
 }
 
-pub fn serve_file_path(path: &FsPath, filename: &str, content_type: &str, req_headers: &HeaderMap, head_only: bool, immutable_cache: bool) -> Response {
-    let Ok(meta) = std::fs::metadata(path) else { return json_error(StatusCode::NOT_FOUND, "file not found on disk"); };
-    if !meta.is_file() { return json_error(StatusCode::NOT_FOUND, "file not found"); }
-    let total = meta.len();
-    let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
-    let etag = format!("\"{:x}-{:x}\"", total, mtime_ns);
-
-    let mut h = HeaderMap::new();
-    if let Ok(v) = HeaderValue::from_str(content_type) { h.insert(CONTENT_TYPE, v); }
-    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(v) = HeaderValue::from_str(&etag) { h.insert(ETAG, v); }
-    if let Ok(v) = HeaderValue::from_str(&rfc5987_content_disposition("inline", filename)) { h.insert(CONTENT_DISPOSITION, v); }
-    if immutable_cache { h.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable")); }
-    if req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::trim) == Some(etag.as_str()) {
-        return (StatusCode::NOT_MODIFIED, h).into_response();
-    }
-
-    let if_range_ok = req_headers.get(IF_RANGE).and_then(|v| v.to_str().ok()).map(|ir| ir.trim() == etag).unwrap_or(true);
-    if if_range_ok {
-        if let Some(range_val) = req_headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-            let Some((start, end)) = parse_single_byte_range(range_val, total) else {
-                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{}", total)) { h.insert(CONTENT_RANGE, v); }
-                return (StatusCode::RANGE_NOT_SATISFIABLE, h, Json(serde_json::json!({ "detail": "Requested range not satisfiable" }))).into_response();
-            };
-            let slice_len = end - start + 1;
-            if let Ok(v) = HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, total)) { h.insert(CONTENT_RANGE, v); }
-            if let Ok(v) = HeaderValue::from_str(&slice_len.to_string()) { h.insert(CONTENT_LENGTH, v); }
-            if head_only { return (StatusCode::PARTIAL_CONTENT, h, Body::empty()).into_response(); }
-            let mut f = match std::fs::File::open(path) { Ok(f) => f, Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
-            let mut buf = vec![0u8; slice_len as usize];
-            if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut buf).is_err() {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "range read failed");
-            }
-            return (StatusCode::PARTIAL_CONTENT, h, Body::from(buf)).into_response();
-        }
-    }
-    if let Ok(v) = HeaderValue::from_str(&total.to_string()) { h.insert(CONTENT_LENGTH, v); }
-    if head_only { return (StatusCode::OK, h, Body::empty()).into_response(); }
-    match std::fs::read(path) {
-        Ok(bytes) => (StatusCode::OK, h, Body::from(bytes)).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+pub async fn serve_file_path(path: &FsPath, filename: &str, content_type: &str, req_headers: &HeaderMap, head_only: bool, immutable_cache: bool) -> Response {
+    serve_range_file(
+        path,
+        req_headers,
+        RangeStreamOptions {
+            content_type: content_type.to_string(),
+            etag: None,
+            content_disposition: Some(rfc5987_content_disposition("inline", filename)),
+            cache_control: immutable_cache.then(|| "private, max-age=31536000, immutable".to_string()),
+            extra_headers: Vec::new(),
+            is_head: head_only,
+            chunk_size: DEFAULT_RANGE_CHUNK_BYTES,
+            expected_inode: None,
+        },
+    )
+    .await
 }
 
 pub fn parse_single_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 { return None; }
-    let (a, b) = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim().split_once('-')?;
-    if a.is_empty() {
-        let suffix: u64 = b.trim().parse().ok()?;
-        return (suffix > 0).then(|| (total.saturating_sub(suffix), total - 1));
+    match parse_range_result(header, total) {
+        RangeParseResult::Valid(start, end) => Some((start, end)),
+        _ => None,
     }
-    let start: u64 = a.trim().parse().ok()?;
-    if start >= total { return None; }
-    let end = if b.trim().is_empty() { total - 1 } else {
-        let p: u64 = b.trim().parse().ok()?;
-        if p < start { return None; }
-        p.min(total - 1)
-    };
-    Some((start, end))
 }
 
 pub fn rfc5987_content_disposition(disposition: &str, filename: &str) -> String {

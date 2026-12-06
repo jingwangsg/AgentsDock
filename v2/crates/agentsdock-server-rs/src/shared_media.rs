@@ -3,6 +3,7 @@
 //! helpers reused by `chat_shares` and `interactive_shares`.
 
 use crate::auth_middleware::constant_time_eq_str;
+use crate::range_stream::{parse_single_byte_range, RangeFileStream, RangeParseResult};
 use crate::store::ServerStore;
 use crate::surfaces_folders::default_state_dir;
 use axum::{
@@ -13,19 +14,20 @@ use axum::{
     routing::get,
     Router,
 };
-use bytes::Bytes;
 use chrono::Utc;
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 pub const GLOBAL_MEDIA_STREAM_CAP: usize = 8;
@@ -347,29 +349,10 @@ pub fn parse_byte_range(headers: &HeaderMap, byte_size: u64, etag: &str) -> Byte
     }
     if ranges.len() != 1 { return ByteRangeDecision::Unsatisfiable; }
     let Ok(raw) = ranges[0].to_str() else { return ByteRangeDecision::Unsatisfiable; };
-    let trimmed = raw.trim();
-    if trimmed.len() > 256 || byte_size == 0 { return ByteRangeDecision::Unsatisfiable; }
-    let Some(spec) = trimmed.strip_prefix("bytes=").or_else(|| trimmed.strip_prefix("BYTES=")) else {
-        return ByteRangeDecision::Unsatisfiable;
-    };
-    if spec.contains(',') { return ByteRangeDecision::Unsatisfiable; }
-    let Some((first, last)) = spec.split_once('-') else { return ByteRangeDecision::Unsatisfiable; };
-    if first.is_empty() && last.is_empty() { return ByteRangeDecision::Unsatisfiable; }
-    if !first.is_empty() {
-        let Ok(start) = first.parse::<u64>() else { return ByteRangeDecision::Unsatisfiable; };
-        let end = if last.is_empty() {
-            byte_size - 1
-        } else {
-            let Ok(e) = last.parse::<u64>() else { return ByteRangeDecision::Unsatisfiable; };
-            e.min(byte_size - 1)
-        };
-        if start >= byte_size || end < start { return ByteRangeDecision::Unsatisfiable; }
-        ByteRangeDecision::Partial { start, len: end - start + 1 }
-    } else {
-        let Ok(suffix) = last.parse::<u64>() else { return ByteRangeDecision::Unsatisfiable; };
-        if suffix == 0 { return ByteRangeDecision::Unsatisfiable; }
-        let start = byte_size.saturating_sub(suffix);
-        ByteRangeDecision::Partial { start, len: byte_size - start }
+    if raw.trim().is_empty() { return ByteRangeDecision::Unsatisfiable; }
+    match parse_single_byte_range(raw, byte_size) {
+        RangeParseResult::Valid(start, end) => ByteRangeDecision::Partial { start, len: end - start + 1 },
+        RangeParseResult::None | RangeParseResult::Unsatisfiable => ByteRangeDecision::Unsatisfiable,
     }
 }
 
@@ -447,25 +430,35 @@ pub fn stream_pinned_file(
         drop(permit);
         Body::empty()
     } else {
+        let Ok(check_std) = file.try_clone() else { return empty_media_response(StatusCode::NOT_FOUND); };
         if file.seek(SeekFrom::Start(start)).is_err() { return empty_media_response(StatusCode::NOT_FOUND); }
-        let state = (file, len, pinned, permit, reauthorize, Instant::now());
-        let st = stream::unfold(state, |(mut f, rem, pin, perm, reauth, mut last_auth)| async move {
-            if rem == 0 { drop(perm); return None; }
+        let reader_stream: RangeFileStream =
+            ReaderStream::with_capacity(tokio::fs::File::from_std(file).take(len), MEDIA_CHUNK_BYTES);
+        let check_file = tokio::fs::File::from_std(check_std);
+        let state = (reader_stream, check_file, pinned, permit, reauthorize, Instant::now(), false);
+        let st = stream::unfold(state, |(mut reader, check_f, pin, perm, reauth, mut last_auth, done)| async move {
+            if done { drop(perm); return None; }
             if let Some(ref check) = reauth {
                 if last_auth.elapsed().as_secs() >= REAUTH_INTERVAL_SECS {
-                    if !(check)() { return Some((Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "reauth denied")), (f, 0, pin, perm, reauth, last_auth))); }
+                    if !(check)() {
+                        return Some((
+                            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "reauth denied")),
+                            (reader, check_f, pin, perm, reauth, last_auth, true),
+                        ));
+                    }
                     last_auth = Instant::now();
                 }
             }
-            if f.metadata().ok().and_then(|m| InodePin::from_metadata(&m)) != Some(pin) {
-                return Some((Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file changed")), (f, 0, pin, perm, reauth, last_auth)));
+            if check_f.metadata().await.ok().and_then(|m| InodePin::from_metadata(&m)) != Some(pin) {
+                return Some((
+                    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file changed")),
+                    (reader, check_f, pin, perm, reauth, last_auth, true),
+                ));
             }
-            let to_read = (rem as usize).min(MEDIA_CHUNK_BYTES);
-            let mut buf = vec![0u8; to_read];
-            match f.read(&mut buf) {
-                Ok(0) => { drop(perm); None }
-                Ok(n) => { buf.truncate(n); Some((Ok(Bytes::from(buf)), (f, rem - n as u64, pin, perm, reauth, last_auth))) }
-                Err(e) => Some((Err(e), (f, 0, pin, perm, reauth, last_auth))),
+            match reader.next().await {
+                Some(Ok(chunk)) => Some((Ok(chunk), (reader, check_f, pin, perm, reauth, last_auth, false))),
+                Some(Err(e)) => Some((Err(e), (reader, check_f, pin, perm, reauth, last_auth, true))),
+                None => { drop(perm); None }
             }
         });
         Body::from_stream(st)

@@ -107,6 +107,7 @@ pub struct MintCapabilityRequest {
     pub ttl_secs: Option<u64>,
     pub provider_jobs_access: Option<String>,
     pub server_origin: Option<String>,
+    pub helper_socket: Option<PathBuf>,
 }
 
 impl MintCapabilityRequest {
@@ -119,6 +120,7 @@ impl MintCapabilityRequest {
             ttl_secs: None,
             provider_jobs_access: None,
             server_origin: None,
+            helper_socket: None,
         }
     }
 }
@@ -159,6 +161,7 @@ pub struct MintedCapability {
     pub token: String,
     pub token_hash: String,
     pub authority_file: PathBuf,
+    pub helper_socket: PathBuf,
     pub record: CapabilityRecord,
 }
 
@@ -175,6 +178,7 @@ impl Drop for AuthorityLease {
 
 pub struct AgentAuthorityRegistry {
     server_identity: String,
+    state_dir: PathBuf,
     authority_dir: PathBuf,
     tokens: RwLock<HashMap<String, CapabilityRecord>>,
     publications: Mutex<HashMap<(String, String), PublishedReceipt>>,
@@ -191,10 +195,15 @@ impl AgentAuthorityRegistry {
     pub fn new(server_identity: impl Into<String>, state_dir: &Path) -> Self {
         Self {
             server_identity: server_identity.into(),
+            state_dir: state_dir.to_path_buf(),
             authority_dir: state_dir.join("provider_authority"),
             tokens: RwLock::new(HashMap::new()),
             publications: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn helper_socket_path(&self) -> PathBuf {
+        self.state_dir.join("helper.sock")
     }
 
     pub fn mint(&self, req: MintCapabilityRequest) -> Result<MintedCapability> {
@@ -215,6 +224,7 @@ impl AgentAuthorityRegistry {
             if req.scopes.contains(&AgentScope::Jobs) { "full".into() } else { "blocked".into() }
         });
         let origin = req.server_origin.unwrap_or_else(|| "http://127.0.0.1:8787".into());
+        let helper_socket = req.helper_socket.unwrap_or_else(|| self.state_dir.join("helper.sock"));
         let mut scope_list: Vec<&str> = req.scopes.iter().map(AgentScope::as_str).collect();
         scope_list.sort_unstable();
         let file_payload = json!({
@@ -226,6 +236,7 @@ impl AgentAuthorityRegistry {
             "provider_capability": token,
             "capability": token,
             "provider_jobs_access": jobs_access,
+            "helper_socket": helper_socket.to_string_lossy(),
             "scopes": scope_list,
             "purpose": req.purpose,
             "expires_at": expires_at,
@@ -246,7 +257,7 @@ impl AgentAuthorityRegistry {
             new_chats_created: 0,
         };
         self.tokens.write().insert(token_hash.clone(), record.clone());
-        Ok(MintedCapability { token, token_hash, authority_file, record })
+        Ok(MintedCapability { token, token_hash, authority_file, helper_socket, record })
     }
 
     pub fn mint_leased(self: &Arc<Self>, req: MintCapabilityRequest) -> Result<(MintedCapability, AuthorityLease)> {
@@ -398,13 +409,15 @@ pub fn build_agent_cli_env(session_id: &str, server_origin: &str, authority_file
     actions.dedup();
     let origin = server_origin.trim_end_matches('/').to_string();
     let p = |f: &str| helper_root.join(f).to_string_lossy().to_string();
-    BTreeMap::from([
+    let helper_socket = resolve_helper_socket_for_env(authority_file, helper_root);
+    let mut env = BTreeMap::from([
         ("AGENTSDOCK_CHAT_ID".into(), session_id.to_string()),
         ("AGENTSDOCK_SERVER_URL".into(), origin.clone()),
         ("AGENTSDOCK_PROVIDER_SERVER_ORIGIN".into(), origin),
         ("AGENTSDOCK_PROVIDER_AUTHORITY_FILE".into(), authority_file.to_string_lossy().to_string()),
         ("AGENTSDOCK_PROVIDER_AUTHORITY_ACTIONS".into(), actions.join(",")),
         ("AGENTSDOCK_PROVIDER_JOBS_ACCESS".into(), if scopes.contains(&AgentScope::Jobs) { "full" } else { "blocked" }.into()),
+        ("AGENTSDOCK_HELPER_SOCKET".into(), helper_socket.to_string_lossy().to_string()),
         ("AGENTSDOCK_CHATS_CLI".into(), p("agentsdock_chats.py")),
         ("AGENTSDOCK_JOBS_CLI".into(), p("agentsdock_jobs.py")),
         ("AGENTSDOCK_PUBLISH_CLI".into(), p("agentsdock_publish.py")),
@@ -414,7 +427,30 @@ pub fn build_agent_cli_env(session_id: &str, server_origin: &str, authority_file
         ("AGENTSDOCK_CLI_COMMON".into(), p("agentsdock_cli_common.py")),
         ("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()),
         ("no_proxy".into(), "127.0.0.1,localhost,::1".into()),
-    ])
+    ]);
+    if let Ok(exe) = std::env::current_exe() {
+        env.insert("AGENTSDOCK_HELPER_BIN".into(), exe.to_string_lossy().to_string());
+    }
+    env
+}
+
+fn resolve_helper_socket_for_env(authority_file: &Path, helper_root: &Path) -> PathBuf {
+    if let Ok(raw) = fs::read(authority_file) {
+        if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+            if let Some(sock) = val.get("helper_socket").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return PathBuf::from(sock);
+            }
+        }
+    }
+    if let Some(parent) = authority_file.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("provider_authority") {
+            if let Some(state_dir) = parent.parent() {
+                return state_dir.join("helper.sock");
+            }
+        }
+        return parent.join("helper.sock");
+    }
+    helper_root.join("helper.sock")
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -554,6 +590,8 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&fs::read(&minted.authority_file).unwrap()).unwrap();
         assert_eq!(parsed["source_session_id"], "sess_1");
         assert_eq!(parsed["provider_capability"], minted.token);
+        assert_eq!(parsed["helper_socket"], tmp.path().join("helper.sock").to_string_lossy().as_ref());
+        assert_eq!(minted.helper_socket, tmp.path().join("helper.sock"));
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert(PROVIDER_CAPABILITY_HEADER, HeaderValue::from_str(&minted.token).unwrap());
@@ -600,6 +638,14 @@ mod tests {
             assert!(env.values().any(|v| v.ends_with(helper)), "missing helper {helper}");
         }
         assert_eq!(env.get("AGENTSDOCK_PROVIDER_JOBS_ACCESS").map(String::as_str), Some("full"));
+        assert_eq!(
+            env.get("AGENTSDOCK_HELPER_SOCKET").map(String::as_str),
+            Some(tmp.path().join("helper.sock").to_string_lossy().as_ref())
+        );
+        assert!(
+            env.get("AGENTSDOCK_HELPER_BIN").is_some_and(|v| !v.is_empty()),
+            "expected AGENTSDOCK_HELPER_BIN to be populated"
+        );
     }
 
     #[tokio::test]

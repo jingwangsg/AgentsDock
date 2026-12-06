@@ -77,6 +77,29 @@ pub fn validate_name(raw: &str) -> Result<String, ApiError> {
     Ok(t.chars().take(120).collect::<String>().trim().to_string())
 }
 
+pub fn validate_quic_host(raw: &str) -> Result<String, ApiError> {
+    let h = raw.trim();
+    if h.is_empty()
+        || h.starts_with('-')
+        || h.chars().any(|c| c.is_whitespace())
+        || !h
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']' | b'_'))
+    {
+        return Err(err422("Invalid QUIC host."));
+    }
+    Ok(h.to_string())
+}
+
+pub fn validate_quic_fingerprint(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed.strip_prefix("sha256:").unwrap_or(trimmed).trim();
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(err422("Invalid QUIC SHA-256 certificate fingerprint."));
+    }
+    Ok(hex_part.to_ascii_lowercase())
+}
+
 /// Parses and validates `oci@<cluster>`, `aws@<cluster>`, `osmo@<workflow>`,
 /// direct `http(s)://host[:port]` URLs, and standard SSH aliases/`user@host`.
 pub fn parse_remote_target(raw: &str) -> Result<ParsedTarget, ApiError> {
@@ -149,6 +172,91 @@ pub struct RemoteServerRecord {
     #[serde(default)] pub hidden: bool,
     #[serde(default = "default_transport")] pub transport: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub peer_server_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub quic_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub quic_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub quic_cert_fingerprint: Option<String>,
+}
+
+impl RemoteServerRecord {
+    /// Returns a validated QUIC federation target when both `quic_port` and a valid 64-hex
+    /// `quic_cert_fingerprint` are configured on this remote server record.
+    pub fn quic_federation_target(&self) -> Option<crate::federation_quic::QuicFederationTarget> {
+        let port = self.quic_port.filter(|&p| p > 0)?;
+        let fp = self.quic_cert_fingerprint.as_deref()?;
+        let normalized_fp = validate_quic_fingerprint(fp).ok()?;
+        let host = self.resolve_quic_host();
+        let quic_addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        Some(crate::federation_quic::QuicFederationTarget::new(
+            quic_addr,
+            normalized_fp,
+        ))
+    }
+
+    pub fn has_quic_mux(&self) -> bool {
+        self.quic_federation_target().is_some()
+    }
+
+    pub fn transport_status(&self) -> &'static str {
+        if self.has_quic_mux() {
+            "quic_mux"
+        } else {
+            "ssh_tunnel"
+        }
+    }
+
+    fn resolve_quic_host(&self) -> String {
+        if let Some(h) = self
+            .quic_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return h.to_string();
+        }
+        if let Some(rest) = self
+            .ssh_host
+            .strip_prefix("http://")
+            .or_else(|| self.ssh_host.strip_prefix("https://"))
+        {
+            let auth = rest.split('/').next().unwrap_or("");
+            if let Some(after) = auth.strip_prefix('[') {
+                if let Some((v6, _)) = after.split_once(']') {
+                    if !v6.is_empty() {
+                        return v6.to_string();
+                    }
+                }
+            } else if let Some((h, _)) = auth.rsplit_once(':') {
+                if !h.is_empty() {
+                    return h.to_string();
+                }
+            } else if !auth.is_empty() {
+                return auth.to_string();
+            }
+        }
+        if !self.ssh_host.starts_with("oci@")
+            && !self.ssh_host.starts_with("aws@")
+            && !self.ssh_host.starts_with("osmo@")
+        {
+            let candidate = self
+                .ssh_host
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(&self.ssh_host)
+                .trim();
+            if !candidate.is_empty()
+                && (candidate.parse::<std::net::IpAddr>().is_ok()
+                    || candidate.eq_ignore_ascii_case("localhost")
+                    || candidate.contains('.'))
+            {
+                return candidate.to_string();
+            }
+        }
+        "127.0.0.1".to_string()
+    }
 }
 
 /// Redacted public projection — NEVER leaks `token` or `provider_auth_key`.
@@ -156,9 +264,13 @@ pub fn public_view(s: &RemoteServerRecord, tunnel: Option<Value>) -> Value {
     let mut obj = json!({
         "id": s.id, "name": s.name, "ssh_host": s.ssh_host, "install_dir": s.install_dir,
         "remote_port": s.remote_port, "local_port": s.local_port, "created_at": s.created_at,
-        "hidden": s.hidden, "transport": s.transport, "proxy_path": format!("{PROXY_PREFIX}/{}", s.id), "tunnel": tunnel,
+        "hidden": s.hidden, "transport": s.transport, "transport_status": s.transport_status(),
+        "proxy_path": format!("{PROXY_PREFIX}/{}", s.id), "tunnel": tunnel,
     });
     if let Some(ref peer_id) = s.peer_server_identity { obj["peer_server_identity"] = json!(peer_id); }
+    if let Some(port) = s.quic_port { obj["quic_port"] = json!(port); }
+    if let Some(ref host) = s.quic_host { obj["quic_host"] = json!(host); }
+    if let Some(ref fp) = s.quic_cert_fingerprint { obj["quic_cert_fingerprint"] = json!(fp); }
     obj
 }
 
@@ -202,9 +314,20 @@ pub struct RemoteServerCreateReq {
     pub ssh_host: String, pub install_dir: String, pub remote_port: u16, pub token: String,
     #[serde(default)] pub name: Option<String>, #[serde(default)] pub transport: Option<String>,
     #[serde(default)] pub local_port: Option<u16>, #[serde(default)] pub peer_server_identity: Option<String>,
+    #[serde(default)] pub quic_port: Option<u16>,
+    #[serde(default)] pub quic_host: Option<String>,
+    #[serde(default)] pub quic_cert_fingerprint: Option<String>,
 }
 #[derive(Debug, Deserialize)]
-pub struct RemoteServerUpdateReq { #[serde(default)] pub name: Option<String>, #[serde(default)] pub ssh_host: Option<String>, #[serde(default)] pub install_dir: Option<String>, #[serde(default)] pub hidden: Option<bool> }
+pub struct RemoteServerUpdateReq {
+    #[serde(default)] pub name: Option<String>,
+    #[serde(default)] pub ssh_host: Option<String>,
+    #[serde(default)] pub install_dir: Option<String>,
+    #[serde(default)] pub hidden: Option<bool>,
+    #[serde(default)] pub quic_port: Option<u16>,
+    #[serde(default)] pub quic_host: Option<String>,
+    #[serde(default)] pub quic_cert_fingerprint: Option<String>,
+}
 #[derive(Debug, Deserialize)]
 pub struct RemoteServerOrderReq { pub ids: Vec<String> }
 #[derive(Debug, Deserialize)]
@@ -275,10 +398,24 @@ impl RemoteServerManager {
     }
     pub fn tunnel_status(&self, remote_id: &str) -> Option<Value> {
         let s = self.get(remote_id)?;
+        let quic_mux = s.has_quic_mux();
         let state = if self.drain.is_draining(&s.id) { "draining" }
-            else if s.transport == "direct" || s.transport == "loopback" { "connected" } else { "ready" };
-        Some(json!({ "state": state, "local_port": s.local_port, "remote_port": s.remote_port,
-            "transport": s.transport, "auth_mismatch": self.is_auth_mismatched(&s.id) }))
+            else if quic_mux || s.transport == "direct" || s.transport == "loopback" { "connected" } else { "ready" };
+        let mut status = json!({
+            "state": state,
+            "local_port": s.local_port,
+            "remote_port": s.remote_port,
+            "transport": s.transport,
+            "transport_status": s.transport_status(),
+            "auth_mismatch": self.is_auth_mismatched(&s.id),
+        });
+        if quic_mux {
+            status["quic_port"] = json!(s.quic_port);
+            if let Some(ref host) = s.quic_host {
+                status["quic_host"] = json!(host);
+            }
+        }
+        Some(status)
     }
     pub fn mark_auth_mismatch(&self, remote_id: &str) {
         self.auth_mismatches.lock().insert(remote_id.to_string(), Instant::now() + REMOTE_AUTH_MISMATCH_TTL);
@@ -318,8 +455,21 @@ impl RemoteServerManager {
             None | Some("ssh") => "ssh",
             Some("loopback") => "loopback",
             Some("direct") => "direct",
+            Some("quic_mux") => "quic_mux",
             Some(_) => return Err(err422("Invalid transport.")),
         }.to_string();
+        let quic_port = match req.quic_port {
+            Some(p) => Some(validate_port(p)?),
+            None => None,
+        };
+        let quic_host = match req.quic_host {
+            Some(ref h) if !h.trim().is_empty() => Some(validate_quic_host(h)?),
+            _ => None,
+        };
+        let quic_cert_fingerprint = match req.quic_cert_fingerprint {
+            Some(ref fp) if !fp.trim().is_empty() => Some(validate_quic_fingerprint(fp)?),
+            _ => None,
+        };
         let name = match req.name { Some(n) => validate_name(&n)?, None => validate_name(&parsed.target)? };
         let mut guard = self.servers.write();
         let local_port = Self::allocate_local_port(&guard, req.local_port)?;
@@ -328,6 +478,9 @@ impl RemoteServerManager {
             remote_port, local_port, token, created_at: Utc::now().to_rfc3339(), provider_auth_key: None,
             remote_home: None, hidden: false, transport,
             peer_server_identity: req.peer_server_identity.map(|s| s.trim().chars().take(128).collect()).filter(|s: &String| !s.is_empty()),
+            quic_port,
+            quic_host,
+            quic_cert_fingerprint,
         };
         guard.push(rec.clone());
         self.persist_servers(&guard)?;
@@ -347,6 +500,13 @@ impl RemoteServerManager {
             if guard[idx].install_dir != v { guard[idx].install_dir = v; redeploy = true; }
         }
         if let Some(hidden) = req.hidden { guard[idx].hidden = hidden; }
+        if let Some(qp) = req.quic_port { guard[idx].quic_port = Some(validate_port(qp)?); }
+        if let Some(qh) = req.quic_host {
+            guard[idx].quic_host = if qh.trim().is_empty() { None } else { Some(validate_quic_host(&qh)?) };
+        }
+        if let Some(fp) = req.quic_cert_fingerprint {
+            guard[idx].quic_cert_fingerprint = if fp.trim().is_empty() { None } else { Some(validate_quic_fingerprint(&fp)?) };
+        }
         let updated = guard[idx].clone();
         self.persist_servers(&guard)?;
         drop(guard);
@@ -448,6 +608,30 @@ impl RemoteServerManager {
         Ok(json!({ "delegated_hub": self.delegated_hub_status() }))
     }
     pub async fn probe_health(&self, server: &RemoteServerRecord) -> Option<Value> {
+        if let Some(quic_target) = server.quic_federation_target() {
+            let fed_req = crate::federation_quic::FedHttpRequest {
+                auth_token: server.token.clone(),
+                method: "GET".into(),
+                path_and_query: "/api/health".into(),
+                headers: vec![("X-AgentsDock-Token".into(), server.token.clone())],
+                priority: agentsdock_proto::Priority::P2Metadata as u8,
+                body: Vec::new(),
+            };
+            if let Ok(resp) = crate::federation_quic::FederationQuicPool::global()
+                .proxy_http_with_timeout(&quic_target, fed_req, Duration::from_secs(5))
+                .await
+            {
+                if resp.status == StatusCode::UNAUTHORIZED.as_u16() {
+                    self.mark_auth_mismatch(&server.id);
+                    return None;
+                }
+                if (200..300).contains(&resp.status) {
+                    self.clear_auth_mismatch(&server.id);
+                    return serde_json::from_slice::<Value>(&resp.body).ok();
+                }
+                return None;
+            }
+        }
         let base = if server.ssh_host.starts_with("http://") || server.ssh_host.starts_with("https://") {
             server.ssh_host.trim_end_matches('/').to_string()
         } else { format!("http://127.0.0.1:{}", server.local_port) };
@@ -521,7 +705,14 @@ async fn h_status(State(m): State<Arc<RemoteServerManager>>, Path(id): Path<Stri
     auth(&m, &Method::GET, &h, q.as_deref())?;
     let s = m.get(&id).ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "Unknown remote server."))?;
     let health = m.probe_health(&s).await;
-    Ok(Json(json!({ "server": public_view(&s, m.tunnel_status(&id)), "tunnel": m.tunnel_status(&id), "health": health, "deploy_waits": health.as_ref().map(deploy_waits) })))
+    let tunnel = m.tunnel_status(&id);
+    Ok(Json(json!({
+        "server": public_view(&s, tunnel.clone()),
+        "tunnel": tunnel,
+        "transport_status": s.transport_status(),
+        "health": health,
+        "deploy_waits": health.as_ref().map(deploy_waits),
+    })))
 }
 async fn h_delete(State(m): State<Arc<RemoteServerManager>>, Path(id): Path<String>, h: HeaderMap, RawQuery(q): RawQuery) -> Result<StatusCode, ApiError> {
     auth(&m, &Method::DELETE, &h, q.as_deref())?; m.delete_server(&id)?; Ok(StatusCode::NO_CONTENT)
@@ -648,5 +839,41 @@ mod tests {
         assert_eq!(del.status(), 204);
         assert!(del.bytes().await.unwrap().is_empty());
         srv.abort();
+    }
+
+    #[test]
+    fn legacy_json_deserializes_with_ssh_tunnel_and_quic_fields_report_quic_mux() {
+        let legacy_json = json!({
+            "id": "abcdef012345",
+            "name": "Legacy Node",
+            "ssh_host": "user@legacy.lan",
+            "install_dir": "~/.agentsdock-server",
+            "remote_port": 7850,
+            "local_port": 7851,
+            "token": "legacy-secret-token-0123456789abcdef",
+            "created_at": "2026-01-01T00:00:00Z"
+        });
+        let rec: RemoteServerRecord = serde_json::from_value(legacy_json).unwrap();
+        assert!(rec.quic_port.is_none());
+        assert!(rec.quic_host.is_none());
+        assert!(rec.quic_cert_fingerprint.is_none());
+        assert_eq!(rec.transport_status(), "ssh_tunnel");
+        assert!(rec.quic_federation_target().is_none());
+
+        let mut quic_rec = rec.clone();
+        quic_rec.quic_port = Some(7859);
+        quic_rec.quic_cert_fingerprint = Some("ab".repeat(32));
+        assert_eq!(quic_rec.transport_status(), "quic_mux");
+        let target = quic_rec.quic_federation_target().unwrap();
+        assert_eq!(target.quic_addr, "legacy.lan:7859");
+        assert_eq!(target.cert_fingerprint_sha256, "ab".repeat(32));
+
+        quic_rec.quic_host = Some("127.0.0.1".into());
+        assert_eq!(quic_rec.quic_federation_target().unwrap().quic_addr, "127.0.0.1:7859");
+
+        let view = public_view(&quic_rec, None);
+        assert_eq!(view["transport_status"], "quic_mux");
+        assert_eq!(view["quic_port"], 7859);
+        assert!(view.get("token").is_none());
     }
 }

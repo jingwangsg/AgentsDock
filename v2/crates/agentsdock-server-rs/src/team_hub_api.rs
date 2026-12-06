@@ -9,6 +9,7 @@ use crate::remote_proxy::b64url_nopad;
 use crate::store::ServerStore;
 use crate::surfaces_folders::default_state_dir;
 use crate::team_hub_db::{now_unix, sha256_hex, TeamHubDb, LATEST_SCHEMA_VERSION, MAX_ATTACHMENT_BYTES};
+use crate::unified_db::UnifiedMetaDb;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -179,6 +180,7 @@ pub struct TeamHubHostConfig {
 
 pub struct TeamHubManager {
     pub store: Arc<ServerStore>,
+    root_state_dir: PathBuf,
     state_dir: PathBuf,
     host: RwLock<TeamHubHostConfig>,
     db: RwLock<Option<Arc<TeamHubDb>>>,
@@ -198,7 +200,7 @@ impl TeamHubManager {
             hub_url: "http://127.0.0.1:7850/api/team-hub".into(),
         };
         Arc::new(Self {
-            store, state_dir: hub_dir, host: RwLock::new(host), db: RwLock::new(None),
+            store, root_state_dir: state_dir, state_dir: hub_dir, host: RwLock::new(host), db: RwLock::new(None),
             signer, rate_limiter: SlidingWindowRateLimiter::new(Duration::from_secs(60)),
             hints: PassiveHintBroker::default(), rate_limit_per_window: 120,
         })
@@ -207,11 +209,18 @@ impl TeamHubManager {
         let dir = default_state_dir(&store);
         Self::new(store, dir)
     }
+    pub fn unified_db(&self) -> Option<Arc<UnifiedMetaDb>> {
+        self.db.read().as_ref().map(|d| d.unified_db().clone())
+    }
+    #[cfg(test)]
+    pub(crate) fn team_hub_db(&self) -> Option<Arc<TeamHubDb>> {
+        self.db.read().clone()
+    }
     pub fn server_instance_id(&self) -> String {
         self.store.health().ok().and_then(|h| h.server_instance_id).unwrap_or_default()
     }
     pub fn enable(&self, transport: Option<String>, hub_url: Option<String>) -> Result<Value, ApiError> {
-        let db = Arc::new(TeamHubDb::open(&self.state_dir.join("team-hub.sqlite3"))
+        let db = Arc::new(TeamHubDb::open_for_state_dir(&self.root_state_dir, &self.state_dir.join("team-hub.sqlite3"))
             .map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?);
         let mut h = self.host.write();
         h.enabled = true;

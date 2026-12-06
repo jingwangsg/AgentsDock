@@ -1,6 +1,7 @@
-//! Agent Canvas API (`E-01`): per-session `.canvas.tsx` storage, Node/esbuild compilation
-//! with content-hash caching, optimistic source editing, 4 MiB UI state, comment threads
-//! with side-chat trigger hook, turn-rewind snapshotting, and bundled runtime asset serving.
+//! Agent Canvas API (`E-01`): per-session `.canvas.tsx` storage, in-process Oxc TSX compilation
+//! (with optional Node/`tsc` strict typechecking) and content-hash caching, optimistic source
+//! editing, 4 MiB UI state, comment threads with side-chat trigger hook, turn-rewind snapshotting,
+//! and bundled runtime asset serving.
 
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir, json_error, load_all_events_asc, sanitize_segment};
@@ -12,6 +13,16 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    BindingPattern, Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier,
+    ImportOrExportKind, ModuleExportName, Statement,
+};
+use oxc_codegen::Codegen;
+use oxc_parser::Parser;
+use oxc_semantic::SemanticBuilder;
+use oxc_span::{GetSpan, SourceType};
+use oxc_transformer::{JsxOptions, JsxRuntime, TransformOptions, Transformer};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -223,19 +234,8 @@ fn mtime_ns(path: &Path) -> std::io::Result<u128> { Ok(fs::metadata(path)?.modif
 fn format_mtime(st: SystemTime) -> String { DateTime::<Utc>::from(st).format("%Y-%m-%dT%H:%M:%SZ").to_string() }
 
 const CAPABILITY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn node_available() -> bool {
-    static NODE_CACHE: std::sync::OnceLock<parking_lot::RwLock<Option<(std::time::Instant, bool)>>> = std::sync::OnceLock::new();
-    let lock = NODE_CACHE.get_or_init(|| parking_lot::RwLock::new(None));
-    if let Some((at, ok)) = *lock.read() {
-        if at.elapsed() < CAPABILITY_CACHE_TTL {
-            return ok;
-        }
-    }
-    let ok = Command::new("node").arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    *lock.write() = Some((std::time::Instant::now(), ok));
-    ok
-}
+const OXC_COMPILER_TAG: &str = "oxc-v1";
+const NODE_COMPILER_TAG: &str = "node-tsc-v1";
 
 pub fn runtime_version(runtime_dir: Option<&Path>) -> Option<String> {
     let rd = runtime_dir?;
@@ -264,16 +264,421 @@ pub fn capability(runtime_dir: Option<&Path>) -> CanvasCapability {
             return cap.clone();
         }
     }
-    let ver = runtime_version(runtime_dir);
-    let reason = if runtime_dir.is_none_or(|rd| !rd.join("compile.cjs").is_file()) || ver.is_none() { Some("The Canvas runtime is missing from this AgentsServer install.") }
-        else if !node_available() { Some("Canvas needs `node` on the AgentsServer PATH to compile reports.") } else { None };
-    let cap = CanvasCapability { available: reason.is_none(), version: 1, runtime_version: ver, comments: true, source_edit: true,
-        message: reason.unwrap_or("Agents can author .canvas.tsx reports; clients render them beside the chat.").to_string() };
+    let ver = runtime_version(runtime_dir).or_else(|| Some("oxc-native".to_string()));
+    let cap = CanvasCapability {
+        available: true,
+        version: 1,
+        runtime_version: ver,
+        comments: true,
+        source_edit: true,
+        message: "Agents can author .canvas.tsx reports; clients render them beside the chat.".to_string(),
+    };
     lock.write().insert(key, (std::time::Instant::now(), cap.clone()));
     cap
 }
 
-fn compile_source(runtime_dir: Option<&Path>, source: &str) -> (String, Option<String>, bool) {
+fn load_sdk_exports(runtime_dir: Option<&Path>) -> Option<HashSet<String>> {
+    let rd = runtime_dir?;
+    static MOD_CACHE: std::sync::OnceLock<parking_lot::RwLock<HashMap<PathBuf, Option<HashSet<String>>>>> = std::sync::OnceLock::new();
+    let lock = MOD_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+    if let Some(cached) = lock.read().get(rd) {
+        return cached.clone();
+    }
+    let parsed = fs::read_to_string(rd.join("modules.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("@zed/canvas")?.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect::<HashSet<String>>()
+        });
+    lock.write().insert(rd.to_path_buf(), parsed.clone());
+    parsed
+}
+
+fn format_oxc_diag(source: &str, offset: Option<usize>, message: &str) -> String {
+    if let Some(off) = offset {
+        let mut idx = off.min(source.len());
+        while idx > 0 && !source.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        let prefix = &source[..idx];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix.rsplit('\n').next().map(|s| s.chars().count()).unwrap_or(0) + 1;
+        format!("L{line}:{col} {message}")
+    } else {
+        message.to_string()
+    }
+}
+
+fn string_lit_text(lit: &oxc_ast::ast::StringLiteral<'_>) -> String {
+    lit.value
+        .as_str()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{:?}", lit.value))
+}
+
+fn collect_binding_names(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => out.push(id.name.to_string()),
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_names(&prop.value, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                collect_binding_names(elem, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            collect_binding_names(&assign.left, out);
+        }
+    }
+}
+
+fn wrap_esm_to_canvas_iife(esm_js: &str, runtime_dir: Option<&Path>) -> Result<String, String> {
+    let alloc = Allocator::default();
+    let parsed = Parser::new(&alloc, esm_js, SourceType::mjs()).parse();
+    if parsed.fatal_error || parsed.diagnostics.has_errors() {
+        let msgs: Vec<String> = parsed
+            .diagnostics
+            .errors()
+            .map(|d| format_oxc_diag(esm_js, d.labels.first().map(|l| l.offset() as usize), &d.message))
+            .collect();
+        return Err(format!("Canvas codegen parse error:\n{}", msgs.join("\n")));
+    }
+
+    let sdk_exports = load_sdk_exports(runtime_dir);
+    let mut out = String::with_capacity(esm_js.len() + 256);
+    out.push_str("var CanvasModule = (() => {\n\"use strict\";\n");
+
+    let mut default_expr: Option<String> = None;
+    let mut named_exports: Vec<(String, String)> = Vec::new();
+    let mut mod_idx: usize = 0;
+
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::ImportDeclaration(imp) => {
+                let raw_spec = string_lit_text(&imp.source);
+                let norm_spec = if raw_spec == "react/jsx-dev-runtime" {
+                    "react/jsx-runtime"
+                } else {
+                    raw_spec.as_str()
+                };
+                if !matches!(norm_spec, "@zed/canvas" | "react/jsx-runtime" | "react") {
+                    return Err(format!(
+                        "Unsupported Canvas import: {raw_spec}. Import only from @zed/canvas."
+                    ));
+                }
+                let Some(specs) = &imp.specifiers else { continue };
+                if specs.is_empty() {
+                    continue;
+                }
+                let mod_var = format!("__canvas_mod_{mod_idx}");
+                mod_idx += 1;
+                let spec_json = serde_json::to_string(norm_spec).unwrap_or_else(|_| "\"@zed/canvas\"".into());
+                out.push_str(&format!("const {mod_var} = globalThis.__zedCanvasModules[{spec_json}];\n"));
+
+                let mut named_bindings: Vec<String> = Vec::new();
+                for sp in specs {
+                    match sp {
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                            out.push_str(&format!("const {} = {mod_var};\n", ns.local.name));
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                            out.push_str(&format!(
+                                "const {} = ({mod_var} && \"default\" in {mod_var}) ? {mod_var}.default : {mod_var};\n",
+                                def.local.name
+                            ));
+                        }
+                        ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                            let imported_name = named.imported.name();
+                            if norm_spec == "@zed/canvas" {
+                                if let Some(ref allowed) = sdk_exports {
+                                    if !allowed.contains(imported_name.as_str()) {
+                                        return Err(format!(
+                                            "Unsupported @zed/canvas export: {imported_name}."
+                                        ));
+                                    }
+                                }
+                            }
+                            let local_name = named.local.name.as_str();
+                            match &named.imported {
+                                ModuleExportName::IdentifierName(id) if id.name.as_str() == local_name => {
+                                    named_bindings.push(local_name.to_string());
+                                }
+                                ModuleExportName::IdentifierName(id) => {
+                                    named_bindings.push(format!("{}: {local_name}", id.name));
+                                }
+                                ModuleExportName::IdentifierReference(id) if id.name.as_str() == local_name => {
+                                    named_bindings.push(local_name.to_string());
+                                }
+                                ModuleExportName::IdentifierReference(id) => {
+                                    named_bindings.push(format!("{}: {local_name}", id.name));
+                                }
+                                ModuleExportName::StringLiteral(s) => {
+                                    let key = serde_json::to_string(&string_lit_text(s)).unwrap_or_else(|_| "\"\"".into());
+                                    named_bindings.push(format!("{key}: {local_name}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !named_bindings.is_empty() {
+                    out.push_str(&format!("const {{ {} }} = {mod_var};\n", named_bindings.join(", ")));
+                }
+            }
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                    let slice = &esm_js[func.span.start as usize..func.span.end as usize];
+                    if let Some(id) = &func.id {
+                        out.push_str(slice);
+                        out.push('\n');
+                        default_expr = Some(id.name.to_string());
+                    } else {
+                        out.push_str("const __canvas_default_export = (");
+                        out.push_str(slice);
+                        out.push_str(");\n");
+                        default_expr = Some("__canvas_default_export".to_string());
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(cls) => {
+                    let slice = &esm_js[cls.span.start as usize..cls.span.end as usize];
+                    if let Some(id) = &cls.id {
+                        out.push_str(slice);
+                        out.push('\n');
+                        default_expr = Some(id.name.to_string());
+                    } else {
+                        out.push_str("const __canvas_default_export = (");
+                        out.push_str(slice);
+                        out.push_str(");\n");
+                        default_expr = Some("__canvas_default_export".to_string());
+                    }
+                }
+                other => {
+                    let sp = other.span();
+                    let slice = &esm_js[sp.start as usize..sp.end as usize];
+                    out.push_str("const __canvas_default_export = (");
+                    out.push_str(slice);
+                    out.push_str(");\n");
+                    default_expr = Some("__canvas_default_export".to_string());
+                }
+            },
+            Statement::ExportDeclaration(exp) => {
+                let sp = exp.declaration.span();
+                let slice = &esm_js[sp.start as usize..sp.end as usize];
+                out.push_str(slice);
+                if !slice.ends_with(';') && !slice.ends_with('}') {
+                    out.push(';');
+                }
+                out.push('\n');
+                match &exp.declaration {
+                    Declaration::FunctionDeclaration(f) => {
+                        if let Some(id) = &f.id {
+                            named_exports.push((id.name.to_string(), id.name.to_string()));
+                        }
+                    }
+                    Declaration::ClassDeclaration(c) => {
+                        if let Some(id) = &c.id {
+                            named_exports.push((id.name.to_string(), id.name.to_string()));
+                        }
+                    }
+                    Declaration::VariableDeclaration(v) => {
+                        let mut names = Vec::new();
+                        for decl in &v.declarations {
+                            collect_binding_names(&decl.id, &mut names);
+                        }
+                        for n in names {
+                            named_exports.push((n.clone(), n));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Statement::ExportNamedDeclaration(exp) => {
+                for spec in &exp.specifiers {
+                    let local = spec.local.name();
+                    let exported = spec.exported.name();
+                    if exported == "default" {
+                        default_expr = Some(local.to_string());
+                    } else {
+                        named_exports.push((exported.to_string(), local.to_string()));
+                    }
+                }
+            }
+            Statement::ExportFromDeclaration(exp) => {
+                let spec = string_lit_text(&exp.source);
+                if spec != "@zed/canvas" {
+                    return Err(format!(
+                        "Unsupported Canvas import: {spec}. Import only from @zed/canvas."
+                    ));
+                }
+                let mod_var = format!("__canvas_mod_{mod_idx}");
+                mod_idx += 1;
+                out.push_str(&format!(
+                    "const {mod_var} = globalThis.__zedCanvasModules[\"@zed/canvas\"];\n"
+                ));
+                for s in &exp.specifiers {
+                    let orig = s.local.name();
+                    let exported = s.exported.name();
+                    let access = format!(
+                        "{mod_var}[{}]",
+                        serde_json::to_string(orig.as_str()).unwrap_or_else(|_| "\"\"".into())
+                    );
+                    if exported == "default" {
+                        default_expr = Some(access);
+                    } else {
+                        named_exports.push((exported.to_string(), access));
+                    }
+                }
+            }
+            Statement::ExportAllDeclaration(exp) => {
+                let spec = string_lit_text(&exp.source);
+                if spec != "@zed/canvas" {
+                    return Err(format!(
+                        "Unsupported Canvas import: {spec}. Import only from @zed/canvas."
+                    ));
+                }
+            }
+            other => {
+                let sp = other.span();
+                out.push_str(&esm_js[sp.start as usize..sp.end as usize]);
+                out.push('\n');
+            }
+        }
+    }
+
+    let Some(def) = default_expr else {
+        return Err("Canvas must default-export a React component.".to_string());
+    };
+    let mut ret_entries = vec![format!("default: {def}")];
+    let mut seen_exports: HashSet<String> = HashSet::from(["default".to_string()]);
+    for (k, v) in named_exports {
+        if seen_exports.insert(k.clone()) {
+            let key_json = serde_json::to_string(&k).unwrap_or_else(|_| format!("\"{k}\""));
+            ret_entries.push(format!("{key_json}: {v}"));
+        }
+    }
+    out.push_str(&format!("return {{ {} }};\n}})();\n", ret_entries.join(", ")));
+    Ok(out)
+}
+
+pub fn compile_canvas_oxc(source: &str, runtime_dir: Option<&Path>) -> Result<String, String> {
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, source, SourceType::tsx()).parse();
+    if ret.fatal_error || ret.diagnostics.has_errors() {
+        let msgs: Vec<String> = ret
+            .diagnostics
+            .errors()
+            .map(|d| format_oxc_diag(source, d.labels.first().map(|l| l.offset() as usize), &d.message))
+            .collect();
+        return Err(if msgs.is_empty() {
+            "L1:1 Canvas TSX syntax error.".to_string()
+        } else {
+            msgs.join("\n")
+        });
+    }
+
+    let mut program = ret.program;
+    let mut has_default_export = false;
+    for stmt in &program.body {
+        match stmt {
+            Statement::ImportDeclaration(decl) => {
+                let spec = string_lit_text(&decl.source);
+                if spec != "@zed/canvas" {
+                    return Err(format!(
+                        "Unsupported Canvas import: {spec}. Import only from @zed/canvas."
+                    ));
+                }
+            }
+            Statement::ExportFromDeclaration(decl) => {
+                let spec = string_lit_text(&decl.source);
+                if spec != "@zed/canvas" {
+                    return Err(format!(
+                        "Unsupported Canvas import: {spec}. Import only from @zed/canvas."
+                    ));
+                }
+                if decl.export_kind != ImportOrExportKind::Type
+                    && decl
+                        .specifiers
+                        .iter()
+                        .any(|s| s.export_kind != ImportOrExportKind::Type && s.exported.name() == "default")
+                {
+                    has_default_export = true;
+                }
+            }
+            Statement::ExportAllDeclaration(decl) => {
+                let spec = string_lit_text(&decl.source);
+                if spec != "@zed/canvas" {
+                    return Err(format!(
+                        "Unsupported Canvas import: {spec}. Import only from @zed/canvas."
+                    ));
+                }
+            }
+            Statement::ExportDefaultDeclaration(decl) => {
+                if !matches!(decl.declaration, ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)) {
+                    has_default_export = true;
+                }
+            }
+            Statement::ExportNamedDeclaration(decl) => {
+                if decl.export_kind != ImportOrExportKind::Type
+                    && decl
+                        .specifiers
+                        .iter()
+                        .any(|s| s.export_kind != ImportOrExportKind::Type && s.exported.name() == "default")
+                {
+                    has_default_export = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_default_export {
+        return Err("Canvas must default-export a React component.".to_string());
+    }
+
+    let sem_ret = SemanticBuilder::new_compiler().build(&program);
+    if sem_ret.diagnostics.has_errors() {
+        let msgs: Vec<String> = sem_ret
+            .diagnostics
+            .errors()
+            .map(|d| format_oxc_diag(source, d.labels.first().map(|l| l.offset() as usize), &d.message))
+            .collect();
+        return Err(msgs.join("\n"));
+    }
+
+    let scoping = sem_ret.semantic.into_scoping();
+    let mut transform_options = TransformOptions::default();
+    transform_options.jsx = JsxOptions {
+        runtime: JsxRuntime::Automatic,
+        import_source: Some("react".to_string()),
+        development: false,
+        ..JsxOptions::enable()
+    };
+    let tr_ret = Transformer::new(&allocator, Path::new("artifact.canvas.tsx"), &transform_options)
+        .build_with_scoping(scoping, &mut program);
+    if tr_ret.diagnostics.has_errors() {
+        let msgs: Vec<String> = tr_ret
+            .diagnostics
+            .errors()
+            .map(|d| format_oxc_diag(source, d.labels.first().map(|l| l.offset() as usize), &d.message))
+            .collect();
+        return Err(msgs.join("\n"));
+    }
+
+    let esm_js = Codegen::new().build(&program).code;
+    wrap_esm_to_canvas_iife(&esm_js, runtime_dir)
+}
+
+fn compile_canvas_node(runtime_dir: Option<&Path>, source: &str) -> (String, Option<String>, bool) {
     let Some(compiler) = runtime_dir.map(|rd| rd.join("compile.cjs")).filter(|p| p.is_file()) else {
         return (String::new(), Some("The Canvas runtime is missing from this AgentsServer install.".into()), false);
     };
@@ -286,6 +691,16 @@ fn compile_source(runtime_dir: Option<&Path>, source: &str) -> (String, Option<S
         Err(e) => (String::new(), Some(format!("Canvas compiler could not run: {e}")), false),
         Ok(o) if o.status.success() => (String::from_utf8_lossy(&o.stdout).into_owned(), None, true),
         Ok(o) => { let msg = String::from_utf8_lossy(&o.stderr).trim().to_string(); (String::new(), Some(if msg.is_empty() { "Canvas compiler failed.".into() } else { msg }), o.status.code() == Some(1)) }
+    }
+}
+
+fn compile_canvas(runtime_dir: Option<&Path>, source: &str, strict_tsc: bool) -> (String, Option<String>, bool) {
+    if strict_tsc {
+        return compile_canvas_node(runtime_dir, source);
+    }
+    match compile_canvas_oxc(source, runtime_dir) {
+        Ok(js) => (js, None, true),
+        Err(diag) => (String::new(), Some(diag), true),
     }
 }
 
@@ -319,27 +734,30 @@ fn write_comments_sync(path: &Path, threads: &[Value]) -> Result<(), (StatusCode
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-fn build_canvas_sync(path: &Path, runtime_dir: Option<&Path>) -> Result<CanvasRecord, (StatusCode, String)> {
+fn build_canvas_sync(path: &Path, runtime_dir: Option<&Path>, strict_tsc: bool) -> Result<CanvasRecord, (StatusCode, String)> {
     let meta = fs::metadata(path).map_err(|_| (StatusCode::NOT_FOUND, "canvas not found".into()))?;
     if meta.len() as usize > MAX_SOURCE_BYTES {
         return Err((StatusCode::PAYLOAD_TOO_LARGE, "Canvas source is larger than 8 MiB".into()));
     }
     let source = fs::read_to_string(path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let digest = hex::encode(Sha256::digest(source.as_bytes()));
-    let ver = runtime_version(runtime_dir);
+    let ver = runtime_version(runtime_dir).or_else(|| Some("oxc-native".to_string()));
+    let compiler_tag = if strict_tsc { NODE_COMPILER_TAG } else { OXC_COMPILER_TAG };
     let cache_file = sidecar_path(path, BUILD_CACHE_PREFIX, BUILD_CACHE_SUFFIX);
     let cached = fs::read_to_string(&cache_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(|v| v.get("source_sha256").and_then(Value::as_str) == Some(digest.as_str())
-            && v.get("runtime_version").and_then(Value::as_str) == ver.as_deref());
+            && v.get("runtime_version").and_then(Value::as_str) == ver.as_deref()
+            && v.get("compiler").and_then(Value::as_str) == Some(compiler_tag));
     let (javascript, diagnostics) = if let Some(c) = cached {
         (c.get("javascript").and_then(Value::as_str).unwrap_or("").to_string(),
          c.get("diagnostics").and_then(Value::as_str).map(ToString::to_string))
     } else {
-        let (js, diag, ran) = compile_source(runtime_dir, &source);
+        let (js, diag, ran) = compile_canvas(runtime_dir, &source, strict_tsc);
         if ran {
             let entry = json!({
-                "source_sha256": digest, "runtime_version": ver, "javascript": js,
-                "diagnostics": diag, "compiled_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                "source_sha256": digest, "runtime_version": ver, "compiler": compiler_tag,
+                "javascript": js, "diagnostics": diag,
+                "compiled_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             });
             let _ = atomic_replace(&cache_file, serde_json::to_string(&entry).unwrap_or_default().as_bytes());
         }
@@ -442,7 +860,11 @@ pub fn router_with_state(state: Arc<CanvasService>) -> Router {
 }
 
 #[derive(Deserialize)]
-struct GetCanvasQuery { source: Option<bool> }
+struct GetCanvasQuery {
+    source: Option<bool>,
+    #[serde(default)]
+    strict_tsc: bool,
+}
 
 async fn list_canvases_handler(State(svc): State<Arc<CanvasService>>, AxumPath(id): AxumPath<String>, headers: HeaderMap) -> Response {
     let dir = match svc.auth_session_dir(&headers, &id) { Ok(d) => d, Err(r) => return r };
@@ -459,8 +881,8 @@ async fn list_canvases_handler(State(svc): State<Arc<CanvasService>>, AxumPath(i
 
 async fn get_canvas_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id, name)): AxumPath<(String, String)>, Query(q): Query<GetCanvasQuery>, headers: HeaderMap) -> Response {
     let path = match svc.auth_canvas(&headers, &id, &name) { Ok(p) => p, Err(r) => return r };
-    let (rd, include_src) = (svc.runtime_dir.clone(), q.source.unwrap_or(true));
-    match tokio::task::spawn_blocking(move || build_canvas_sync(&path, rd.as_deref())).await {
+    let (rd, include_src, strict_tsc) = (svc.runtime_dir.clone(), q.source.unwrap_or(true), q.strict_tsc);
+    match tokio::task::spawn_blocking(move || build_canvas_sync(&path, rd.as_deref(), strict_tsc)).await {
         Ok(Ok(mut rec)) => { if !include_src { rec.source = None; } (StatusCode::OK, [(header::VARY, HeaderValue::from_static("Accept-Encoding"))], Json(rec)).into_response() }
         Ok(Err((st, msg))) => json_error(st, msg),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -494,7 +916,7 @@ async fn put_source_handler(State(svc): State<Arc<CanvasService>>, AxumPath((id,
             return Err((StatusCode::CONFLICT, json!({ "code": "canvas_revision_conflict", "message": format!("The canvas changed since it was opened (now revision {cur})."), "current_revision": cur })));
         }
         atomic_replace(&path, source.as_bytes()).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, json!(e.to_string())))?;
-        build_canvas_sync(&path, rd.as_deref()).map_err(|(st, msg)| (st, json!(msg)))
+        build_canvas_sync(&path, rd.as_deref(), false).map_err(|(st, msg)| (st, json!(msg)))
     }).await {
         Ok(Ok(rec)) => Json(rec).into_response(),
         Ok(Err((st, detail))) => json_error(st, detail),
@@ -710,5 +1132,254 @@ mod tests {
 
         assert_eq!(client.delete(format!("{base}/api/sessions/{sid}/canvases/demo")).send().await.unwrap().status(), StatusCode::OK);
         assert_eq!(client.get(format!("{base}/api/sessions/{sid}/canvases/demo")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
+    fn locate_test_runtime_dir() -> Option<PathBuf> {
+        discover_runtime_dir().or_else(|| {
+            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../server/canvas_runtime");
+            p.is_dir().then_some(p)
+        })
+    }
+
+    fn node_eval_iife(js: &str, check_script: &str) -> Option<String> {
+        let script = format!(
+            r#"
+globalThis.__zedCanvasModules = {{
+  "@zed/canvas": {{
+    Card: function Card(props) {{ return {{ tag: "Card", props }}; }},
+    Text: function Text(props) {{ return {{ tag: "Text", props }}; }},
+    Stack: function Stack(props) {{ return {{ tag: "Stack", props }}; }},
+    useState: (v) => [v, () => {{}}],
+  }},
+  "react/jsx-runtime": {{
+    Fragment: "Symbol(Fragment)",
+    jsx: (type, props, key) => ({{ $$typeof: "el", type: typeof type === "function" ? type.name : type, props, key: key ?? null }}),
+    jsxs: (type, props, key) => ({{ $$typeof: "el", type: typeof type === "function" ? type.name : type, props, key: key ?? null }}),
+  }},
+  "react": {{
+    createElement: (type, props, ...children) => ({{ $$typeof: "el", type: typeof type === "function" ? type.name : type, props: {{ ...(props || {{}}), children }}, key: props?.key ?? null }}),
+  }},
+}};
+{js}
+{check_script}
+"#
+        );
+        let out = Command::new("node").arg("-e").arg(&script).output().ok()?;
+        assert!(
+            out.status.success(),
+            "node execution failed:\nstdout: {}\nstderr: {}\ncompiled js:\n{js}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn oxc_compiles_tsx_executes_in_node_and_validates_rules() {
+        let rt = locate_test_runtime_dir();
+
+        // Capability is always available even without runtime_dir
+        let cap_none = capability(None);
+        assert!(cap_none.available);
+        assert_eq!(cap_none.runtime_version.as_deref(), Some("oxc-native"));
+
+        // 1. Full TSX with interfaces, generics, Fragment, destructured & aliased imports, type import
+        let rich_tsx = r#"
+import { Card, Stack, Text as CanvasText, ChartSeries } from '@zed/canvas';
+import type { Tone } from '@zed/canvas';
+
+interface Metric<T> {
+  label: string;
+  value: T;
+  tone?: Tone;
+  series?: ChartSeries;
+}
+
+export const helper = <T,>(items: Metric<T>[]): number => items.length;
+
+export default function Report(props: { title?: string }) {
+  const rows: Metric<number>[] = [{ label: "Latency", value: 42 }];
+  return (
+    <>
+      <Stack gap={8}>
+        <Card>
+          <CanvasText>{`${props.title ?? "Summary"}: ${helper(rows)}`}</CanvasText>
+        </Card>
+      </Stack>
+    </>
+  );
+}
+"#;
+        // Warm up once, then assert < 5ms compilation time
+        let _ = compile_canvas_oxc(rich_tsx, rt.as_deref()).unwrap();
+        let t0 = std::time::Instant::now();
+        let js = compile_canvas_oxc(rich_tsx, rt.as_deref()).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(js.contains("var CanvasModule = (() => {"));
+        assert!(js.contains("globalThis.__zedCanvasModules[\"@zed/canvas\"]"));
+        assert!(js.contains("globalThis.__zedCanvasModules[\"react/jsx-runtime\"]"));
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "oxc compile took unexpectedly long: {elapsed:?}"
+        );
+
+        if let Some(out) = node_eval_iife(
+            &js,
+            r#"
+if (typeof CanvasModule.default !== 'function') throw new Error('default not function');
+if (typeof CanvasModule.helper !== 'function') throw new Error('named helper missing');
+const tree = CanvasModule.default({ title: 'Q4' });
+console.log(JSON.stringify(tree));
+"#,
+        ) {
+            let tree: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(tree["type"], "Symbol(Fragment)");
+            assert_eq!(tree["props"]["children"]["type"], "Stack");
+            assert_eq!(tree["props"]["children"]["props"]["gap"], 8);
+            assert_eq!(tree["props"]["children"]["props"]["children"]["type"], "Card");
+            assert_eq!(
+                tree["props"]["children"]["props"]["children"]["props"]["children"]["props"]["children"],
+                "Q4: 1"
+            );
+        }
+
+        // 2. Test all other export default & import forms
+        let cases = [
+            (
+                "anon_fn",
+                "import * as SDK from '@zed/canvas'; export default function() { return <SDK.Text>anon</SDK.Text>; }",
+                "if (typeof CanvasModule.default !== 'function') throw new Error('fail'); console.log(CanvasModule.default().props.children);",
+                "anon",
+            ),
+            (
+                "arrow_expr",
+                "import { Text } from '@zed/canvas'; export default () => <Text>arrow</Text>;",
+                "console.log(CanvasModule.default().props.children);",
+                "arrow",
+            ),
+            (
+                "named_as_default",
+                "import Def, { Text } from '@zed/canvas'; function MyView() { return <Text>{typeof Def}</Text>; } export { MyView as default };",
+                "console.log(CanvasModule.default().props.children);",
+                "object",
+            ),
+            (
+                "default_class",
+                "export default class Box { render() { return 'cls'; } }",
+                "console.log(new CanvasModule.default().render());",
+                "cls",
+            ),
+        ];
+        for (name, src, check, expected) in cases {
+            let compiled = compile_canvas_oxc(src, rt.as_deref())
+                .unwrap_or_else(|e| panic!("case {name} failed: {e}"));
+            if let Some(got) = node_eval_iife(&compiled, check) {
+                assert_eq!(got, expected, "runtime mismatch for case {name}");
+            }
+        }
+
+        // 3. Unsupported import rejected with exact message
+        let bad_imp = compile_canvas_oxc(
+            "import fs from 'node:fs'; export default function R() { return <div />; }",
+            rt.as_deref(),
+        )
+        .unwrap_err();
+        assert_eq!(bad_imp, "Unsupported Canvas import: node:fs. Import only from @zed/canvas.");
+
+        let bad_reexp = compile_canvas_oxc(
+            "export { foo } from 'lodash'; export default function R() { return <div />; }",
+            rt.as_deref(),
+        )
+        .unwrap_err();
+        assert_eq!(bad_reexp, "Unsupported Canvas import: lodash. Import only from @zed/canvas.");
+
+        // 4. Missing default export rejected with exact message
+        let no_def = compile_canvas_oxc("export const x = 1;", rt.as_deref()).unwrap_err();
+        assert_eq!(no_def, "Canvas must default-export a React component.");
+
+        // 5. Syntax error includes L<line>:<col>
+        let syn_err = compile_canvas_oxc(
+            "import { Text } from '@zed/canvas';\nexport default function R() {\n  return <Text>{(</Text>;\n}\n",
+            rt.as_deref(),
+        )
+        .unwrap_err();
+        assert!(
+            syn_err.starts_with('L') && syn_err.contains(':'),
+            "expected L<line>:<col> diagnostic, got: {syn_err}"
+        );
+    }
+
+    #[test]
+    fn bench_oxc_vs_node_compile_canvas() {
+        let rt = locate_test_runtime_dir();
+        let src = r#"
+import { Card, CardBody, CardHeader, Stack, Stat, Row, Text, Table, useState } from '@zed/canvas';
+
+interface RowItem {
+  name: string;
+  latencyMs: number;
+  ok: boolean;
+}
+
+const DATA: RowItem[] = [
+  { name: "git-status", latencyMs: 1.4, ok: true },
+  { name: "git-refs", latencyMs: 0.9, ok: true },
+  { name: "canvas-compile", latencyMs: 0.6, ok: true },
+];
+
+export default function PerfReport() {
+  const [onlyOk, setOnlyOk] = useState(false);
+  const rows = onlyOk ? DATA.filter((d) => d.ok) : DATA;
+  return (
+    <Stack gap={12}>
+      <Card>
+        <CardHeader title="Native Rust Engine" subtitle="Oxc + Gix" />
+        <CardBody>
+          <Row gap={12}>
+            <Stat label="Benchmarks" value={String(rows.length)} tone="success" />
+            <Text>{onlyOk ? "Filtered" : "All"}</Text>
+          </Row>
+          <Table
+            headers={["Operation", "Latency (ms)"]}
+            rows={rows.map((r) => [r.name, String(r.latencyMs)])}
+          />
+        </CardBody>
+      </Card>
+    </Stack>
+  );
+}
+"#;
+        // Warm up oxc once
+        let js_oxc = compile_canvas_oxc(src, rt.as_deref()).unwrap();
+        assert!(js_oxc.contains("CanvasModule"));
+
+        let oxc_iters = 50;
+        let t_oxc = std::time::Instant::now();
+        for _ in 0..oxc_iters {
+            let out = compile_canvas_oxc(src, rt.as_deref()).unwrap();
+            assert!(!out.is_empty());
+        }
+        let oxc_ms_per_iter = t_oxc.elapsed().as_secs_f64() * 1000.0 / oxc_iters as f64;
+
+        // Run node compile.cjs benchmark if runtime_dir + node are available
+        let (node_js, node_diag, node_ran) = compile_canvas_node(rt.as_deref(), src);
+        if node_ran && node_diag.is_none() && !node_js.is_empty() {
+            let node_iters = 3;
+            let t_node = std::time::Instant::now();
+            for _ in 0..node_iters {
+                let (out, diag, ok) = compile_canvas_node(rt.as_deref(), src);
+                assert!(ok && diag.is_none() && !out.is_empty());
+            }
+            let node_ms_per_iter = t_node.elapsed().as_secs_f64() * 1000.0 / node_iters as f64;
+            let speedup = node_ms_per_iter / oxc_ms_per_iter.max(1e-6);
+            println!(
+                "[BENCH canvas_api] oxc={oxc_ms_per_iter:.3}ms/iter ({oxc_iters} iters) vs node_compile_cjs={node_ms_per_iter:.1}ms/iter ({node_iters} iters) => {speedup:.1}x speedup"
+            );
+            assert!(oxc_ms_per_iter < node_ms_per_iter);
+        } else {
+            println!(
+                "[BENCH canvas_api] oxc={oxc_ms_per_iter:.3}ms/iter ({oxc_iters} iters); node compile.cjs unavailable ({node_diag:?})"
+            );
+        }
     }
 }

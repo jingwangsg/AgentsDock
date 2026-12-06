@@ -10,6 +10,7 @@ use crate::shared_media::{
 };
 use crate::store::ServerStore;
 use crate::surfaces_folders::{default_state_dir, json_error, load_all_events_asc};
+use crate::unified_db::UnifiedMetaDb;
 use agentsdock_proto::Event;
 use axum::{
     body::Body,
@@ -21,8 +22,7 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::{stream, StreamExt};
-use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -122,37 +122,45 @@ pub struct InteractiveShareMeta {
     pub expires_at: Option<f64>, pub revoked_at: Option<f64>, pub redeemed_at: Option<f64>, pub public_origin: String,
 }
 
-fn open_interactive_db(path: &Path) -> anyhow::Result<Connection> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)); }
-    }
-    if !path.exists() { let _ = fs::OpenOptions::new().create(true).write(true).open(path)?; }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600)); }
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
-         CREATE TABLE IF NOT EXISTS interactive_shares (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, title TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL, revoked_at REAL, redeemed_at REAL, invite_hash BLOB NOT NULL UNIQUE, browser_hash BLOB UNIQUE, public_origin TEXT NOT NULL DEFAULT '');
-         CREATE INDEX IF NOT EXISTS interactive_share_session ON interactive_shares(session_id, created_at DESC);
-         CREATE TABLE IF NOT EXISTS interactive_uploads (id TEXT PRIMARY KEY, share_id TEXT NOT NULL REFERENCES interactive_shares(id), name TEXT NOT NULL, media_type TEXT NOT NULL, byte_size INTEGER NOT NULL, private_ref TEXT, created_at REAL NOT NULL);
-         CREATE INDEX IF NOT EXISTS interactive_upload_share ON interactive_uploads(share_id);
-         CREATE TABLE IF NOT EXISTS interactive_submissions (share_id TEXT NOT NULL REFERENCES interactive_shares(id), request_id TEXT NOT NULL, fingerprint BLOB NOT NULL, receipt_json TEXT, created_at REAL NOT NULL, PRIMARY KEY(share_id, request_id));
-         PRAGMA user_version = 1;",
-    )?;
-    Ok(conn)
-}
+const INTERACTIVE_SHARES_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS interactive_shares (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, title TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL, revoked_at REAL, redeemed_at REAL, invite_hash BLOB NOT NULL UNIQUE, browser_hash BLOB UNIQUE, public_origin TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS interactive_share_session ON interactive_shares(session_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS interactive_uploads (id TEXT PRIMARY KEY, share_id TEXT NOT NULL REFERENCES interactive_shares(id), name TEXT NOT NULL, media_type TEXT NOT NULL, byte_size INTEGER NOT NULL, private_ref TEXT, created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS interactive_upload_share ON interactive_uploads(share_id);
+CREATE TABLE IF NOT EXISTS interactive_submissions (share_id TEXT NOT NULL REFERENCES interactive_shares(id), request_id TEXT NOT NULL, fingerprint BLOB NOT NULL, receipt_json TEXT, created_at REAL NOT NULL, PRIMARY KEY(share_id, request_id));
+";
+const INTERACTIVE_SHARES_TABLES: &[&str] = &[
+    "interactive_shares",
+    "interactive_uploads",
+    "interactive_submissions",
+];
 
 pub struct InteractiveShareService {
     pub store: Arc<ServerStore>, pub shares_root: PathBuf, pub assets_dir: Option<PathBuf>,
-    pub max_upload_bytes: usize, pub sse_admission: Arc<MediaStreamAdmission>, db: Mutex<Connection>,
+    pub max_upload_bytes: usize, pub sse_admission: Arc<MediaStreamAdmission>, db: Arc<UnifiedMetaDb>,
 }
 
 impl InteractiveShareService {
     pub fn new(store: Arc<ServerStore>, shares_root: &Path, assets_dir: Option<PathBuf>, max_upload_bytes: usize) -> anyhow::Result<Self> {
+        let db = UnifiedMetaDb::open_at_path(&shares_root.join("interactive.sqlite3"))?;
+        db.init_subsystem_once("interactive_shares", |conn| conn.execute_batch(INTERACTIVE_SHARES_SCHEMA_SQL))?;
         Ok(Self { store, shares_root: shares_root.to_path_buf(), assets_dir, max_upload_bytes,
-            sse_admission: MediaStreamAdmission::new(MAX_SSE_STREAMS), db: Mutex::new(open_interactive_db(&shares_root.join("interactive.sqlite3"))?) })
+            sse_admission: MediaStreamAdmission::new(MAX_SSE_STREAMS), db })
     }
-    pub fn from_store(store: Arc<ServerStore>) -> anyhow::Result<Self> { Self::new(store.clone(), &default_state_dir(&store).join("shares"), None, DEFAULT_MAX_UPLOAD_BYTES) }
+    pub fn from_store(store: Arc<ServerStore>) -> anyhow::Result<Self> {
+        let state_dir = default_state_dir(&store);
+        let shares_root = state_dir.join("shares");
+        let db = UnifiedMetaDb::open_for_state_dir(&state_dir)?;
+        db.init_subsystem_once("interactive_shares", |conn| conn.execute_batch(INTERACTIVE_SHARES_SCHEMA_SQL))?;
+        db.migrate_legacy_file_once(
+            "interactive_shares",
+            &shares_root.join("interactive.sqlite3"),
+            INTERACTIVE_SHARES_TABLES,
+        )?;
+        Ok(Self { store, shares_root, assets_dir: None, max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            sse_admission: MediaStreamAdmission::new(MAX_SSE_STREAMS), db })
+    }
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { &self.db }
     fn now_secs() -> f64 { Utc::now().timestamp_millis() as f64 / 1000.0 }
     fn row_meta(r: &rusqlite::Row) -> rusqlite::Result<InteractiveShareMeta> {
         Ok(InteractiveShareMeta { id: r.get(0)?, session_id: r.get(1)?, title: r.get(2)?, created_at: r.get(3)?, expires_at: r.get(4)?, revoked_at: r.get(5)?, redeemed_at: r.get(6)?, public_origin: r.get(7)? })
@@ -166,56 +174,71 @@ impl InteractiveShareService {
         let id = format!("interactive_{}", random_hex_32());
         let invite = random_urlsafe_token_43();
         let invite_hash = Sha256::digest(invite.as_bytes()).to_vec();
-        self.db.lock().execute(
-            "INSERT INTO interactive_shares(id,session_id,title,created_at,expires_at,invite_hash,public_origin) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![id, session_id, title, now, expires_at, invite_hash, public_origin],
-        ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        self.db.write(|db| {
+            db.execute(
+                "INSERT INTO interactive_shares(id,session_id,title,created_at,expires_at,invite_hash,public_origin) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![id, session_id, title, now, expires_at, invite_hash, public_origin],
+            )
+        }).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok((InteractiveShareMeta { id, session_id: session_id.to_string(), title: title.to_string(), created_at: now, expires_at, revoked_at: None, redeemed_at: None, public_origin: public_origin.to_string() }, invite))
     }
 
     pub fn list_shares(&self, session_filter: Option<&str>) -> Vec<InteractiveShareMeta> {
-        let db = self.db.lock();
-        let sql = if session_filter.is_some() {
-            "SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares WHERE session_id=?1 ORDER BY created_at DESC, id DESC LIMIT 100"
-        } else {
-            "SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares ORDER BY created_at DESC, id DESC LIMIT 100"
-        };
-        let Ok(mut stmt) = db.prepare(sql) else { return Vec::new(); };
-        if let Some(sid) = session_filter { stmt.query_map(params![sid], Self::row_meta).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default() }
-        else { stmt.query_map([], Self::row_meta).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default() }
+        self.db.read(|db| {
+            let sql = if session_filter.is_some() {
+                "SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares WHERE session_id=?1 ORDER BY created_at DESC, id DESC LIMIT 100"
+            } else {
+                "SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares ORDER BY created_at DESC, id DESC LIMIT 100"
+            };
+            let Ok(mut stmt) = db.prepare(sql) else { return Vec::new(); };
+            if let Some(sid) = session_filter { stmt.query_map(params![sid], Self::row_meta).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default() }
+            else { stmt.query_map([], Self::row_meta).ok().map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default() }
+        })
     }
     pub fn get_share(&self, share_id: &str) -> Option<InteractiveShareMeta> {
-        self.db.lock().query_row("SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares WHERE id=?1", params![share_id], Self::row_meta).optional().ok().flatten()
+        self.db.read(|db| {
+            db.query_row("SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares WHERE id=?1", params![share_id], Self::row_meta).optional().ok().flatten()
+        })
     }
     pub fn revoke_share(&self, share_id: &str, session_id: Option<&str>) -> bool {
         if !is_valid_interactive_id(share_id) { return false; }
-        let (now, db) = (Self::now_secs(), self.db.lock());
-        let n = if let Some(sid) = session_id { db.execute("UPDATE interactive_shares SET revoked_at=COALESCE(revoked_at,?1) WHERE id=?2 AND session_id=?3", params![now, share_id, sid]).unwrap_or(0) }
-        else { db.execute("UPDATE interactive_shares SET revoked_at=COALESCE(revoked_at,?1) WHERE id=?2", params![now, share_id]).unwrap_or(0) };
+        let now = Self::now_secs();
+        let n = self.db.write(|db| {
+            if let Some(sid) = session_id { db.execute("UPDATE interactive_shares SET revoked_at=COALESCE(revoked_at,?1) WHERE id=?2 AND session_id=?3", params![now, share_id, sid]).unwrap_or(0) }
+            else { db.execute("UPDATE interactive_shares SET revoked_at=COALESCE(revoked_at,?1) WHERE id=?2", params![now, share_id]).unwrap_or(0) }
+        });
         n == 1
     }
     pub fn redeem(&self, share_id: &str, invite: &str) -> Option<String> {
         if !is_valid_interactive_id(share_id) || !is_valid_token_43(invite) { return None; }
         let (digest, now) = (Sha256::digest(invite.as_bytes()).to_vec(), Self::now_secs());
-        let n = self.db.lock().execute("UPDATE interactive_shares SET redeemed_at=COALESCE(redeemed_at,?1) WHERE id=?2 AND invite_hash=?3 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?1)", params![now, share_id, digest]).unwrap_or(0);
+        let n = self.db.write(|db| {
+            db.execute("UPDATE interactive_shares SET redeemed_at=COALESCE(redeemed_at,?1) WHERE id=?2 AND invite_hash=?3 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?1)", params![now, share_id, digest]).unwrap_or(0)
+        });
         if n == 1 { Some(invite.to_string()) } else { None }
     }
     pub fn authenticate(&self, share_id: &str, token: &str) -> Option<InteractiveShareMeta> {
         if !is_valid_interactive_id(share_id) || !is_valid_token_43(token) { return None; }
         let (digest, now) = (Sha256::digest(token.as_bytes()).to_vec(), Self::now_secs());
-        self.db.lock().query_row("SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares WHERE id=?1 AND (browser_hash=?2 OR invite_hash=?2) AND redeemed_at IS NOT NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)", params![share_id, digest, now], Self::row_meta).optional().ok().flatten()
+        self.db.read(|db| {
+            db.query_row("SELECT id,session_id,title,created_at,expires_at,revoked_at,redeemed_at,public_origin FROM interactive_shares WHERE id=?1 AND (browser_hash=?2 OR invite_hash=?2) AND redeemed_at IS NOT NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)", params![share_id, digest, now], Self::row_meta).optional().ok().flatten()
+        })
     }
     fn reserve_submission(&self, share_id: &str, req_id: &str, fingerprint: &[u8]) -> Result<Option<Value>, (StatusCode, String)> {
-        let db = self.db.lock();
-        if let Some((fp, rec_opt)) = db.query_row("SELECT fingerprint, receipt_json FROM interactive_submissions WHERE share_id=?1 AND request_id=?2", params![share_id, req_id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<String>>(1)?))).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
-            if !constant_time_eq(&fp, fingerprint) { return Err((StatusCode::CONFLICT, "This request ID was already used for a different message".into())); }
-            return rec_opt.and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(Some).ok_or((StatusCode::CONFLICT, "Message acceptance is indeterminate".into()));
-        }
-        db.execute("INSERT INTO interactive_submissions(share_id,request_id,fingerprint,receipt_json,created_at) VALUES(?1,?2,?3,NULL,?4)", params![share_id, req_id, fingerprint, Self::now_secs()]).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        Ok(None)
+        self.db.write(|db| {
+            if let Some((fp, rec_opt)) = db.query_row("SELECT fingerprint, receipt_json FROM interactive_submissions WHERE share_id=?1 AND request_id=?2", params![share_id, req_id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<String>>(1)?))).optional().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+                if !constant_time_eq(&fp, fingerprint) { return Err((StatusCode::CONFLICT, "This request ID was already used for a different message".into())); }
+                return rec_opt.and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(Some).ok_or((StatusCode::CONFLICT, "Message acceptance is indeterminate".into()));
+            }
+            db.execute("INSERT INTO interactive_submissions(share_id,request_id,fingerprint,receipt_json,created_at) VALUES(?1,?2,?3,NULL,?4)", params![share_id, req_id, fingerprint, Self::now_secs()]).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(None)
+        })
     }
     fn accept_submission(&self, share_id: &str, req_id: &str, receipt: &Value) {
-        let _ = self.db.lock().execute("UPDATE interactive_submissions SET receipt_json=?1 WHERE share_id=?2 AND request_id=?3 AND receipt_json IS NULL", params![serde_json::to_string(receipt).unwrap_or_else(|_| "{}".into()), share_id, req_id]);
+        let encoded = serde_json::to_string(receipt).unwrap_or_else(|_| "{}".into());
+        self.db.write(|db| {
+            let _ = db.execute("UPDATE interactive_submissions SET receipt_json=?1 WHERE share_id=?2 AND request_id=?3 AND receipt_json IS NULL", params![encoded, share_id, req_id]);
+        });
     }
     fn build_guest_state(&self, meta: &InteractiveShareMeta, token: &str) -> Result<Value, Response> {
         let Some(sess) = self.store.get_session(&meta.session_id).ok().flatten() else { return Err(json_error(StatusCode::NOT_FOUND, "Shared conversation unavailable")); };
@@ -525,10 +548,12 @@ async fn guest_uploads(State(svc): State<Arc<InteractiveShareService>>, AxumPath
         }
     }
     let _ = file.flush().await;
-    let _ = svc.db.lock().execute(
-        "INSERT INTO interactive_uploads(id,share_id,name,media_type,byte_size,private_ref,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![&upload_id, &share_id, &name, &media_type, size as i64, dest.to_string_lossy().as_ref(), InteractiveShareService::now_secs()],
-    );
+    svc.db.write(|db| {
+        let _ = db.execute(
+            "INSERT INTO interactive_uploads(id,share_id,name,media_type,byte_size,private_ref,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![&upload_id, &share_id, &name, &media_type, size as i64, dest.to_string_lossy().as_ref(), InteractiveShareService::now_secs()],
+        );
+    });
     guest_json(StatusCode::CREATED, json!({ "id": upload_id, "name": name, "media_type": media_type, "byte_size": size }))
 }
 

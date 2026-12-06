@@ -94,7 +94,7 @@ fn has_browser_ambient_headers(headers: &HeaderMap) -> bool {
     headers.keys().any(|k| matches!(k.as_str(), "origin" | "cookie") || k.as_str().starts_with("sec-fetch-"))
 }
 
-fn has_query_token(raw_query: Option<&str>) -> bool {
+pub(crate) fn has_query_token(raw_query: Option<&str>) -> bool {
     raw_query.is_some_and(|q| q.split('&').any(|p| p.split('=').next().unwrap_or("").eq_ignore_ascii_case("token")))
 }
 
@@ -342,7 +342,10 @@ pub fn check_plain_http_auth(
     if headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
+        .and_then(|s| {
+            let (scheme, tok) = s.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(tok)
+        })
         .is_some_and(|tok| constant_time_eq_str(tok.trim(), expected))
     {
         return Ok(());

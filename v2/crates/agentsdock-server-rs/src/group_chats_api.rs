@@ -6,6 +6,7 @@ use crate::auth_middleware::{
 };
 use crate::store::ServerStore;
 use crate::surfaces_folders::{check_auth, default_state_dir};
+use crate::unified_db::UnifiedMetaDb;
 use crate::ws_close::{
     close_ws_with_handshake, reject_ws_after_upgrade_owned, WS_CLOSE_NORMAL, WS_CLOSE_NOT_FOUND,
     WS_CLOSE_UNAUTHORIZED,
@@ -25,7 +26,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -42,7 +42,6 @@ pub const MAX_EVENTS_PAGE_LIMIT: i64 = 500;
 pub const MAX_GROUP_MEMBERS: usize = 64;
 
 const SCHEMA_SQL: &str = "
-PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS group_chats (id TEXT PRIMARY KEY, home_server_identity TEXT NOT NULL, home_server_name TEXT NOT NULL DEFAULT '', entry_server_identity TEXT NOT NULL, folder TEXT NOT NULL DEFAULT 'General', title TEXT NOT NULL, max_relay_rounds INTEGER NOT NULL DEFAULT 3, current_wave_id INTEGER NOT NULL DEFAULT 0, stop_epoch INTEGER NOT NULL DEFAULT 0, latest_seq INTEGER NOT NULL DEFAULT 0, last_read_seq INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, latest_event_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_memberships (membership_id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE, server_identity TEXT NOT NULL, server_name TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL, member_key TEXT NOT NULL, title TEXT NOT NULL, backend TEXT NOT NULL DEFAULT 'claude', joined_seq INTEGER NOT NULL, removed_seq INTEGER, last_delivered_seq INTEGER NOT NULL DEFAULT 0, joined_at TEXT NOT NULL, removed_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_group_active_member ON group_memberships(group_id, member_key) WHERE removed_seq IS NULL;
@@ -54,6 +53,17 @@ CREATE TABLE IF NOT EXISTS group_agent_creations (client_request_id TEXT PRIMARY
 CREATE TABLE IF NOT EXISTS group_exec_contexts (home_server_identity TEXT NOT NULL, group_id TEXT NOT NULL, member_session_id TEXT NOT NULL, membership_id TEXT NOT NULL, exec_session_id TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL, retired_at TEXT, PRIMARY KEY (home_server_identity, group_id, member_session_id, membership_id));
 CREATE TABLE IF NOT EXISTS group_target_dispatches (dispatch_id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, home_server_identity TEXT NOT NULL, group_id TEXT NOT NULL, member_session_id TEXT NOT NULL, membership_id TEXT NOT NULL, exec_session_id TEXT NOT NULL, queued_id TEXT, run_id TEXT, status TEXT NOT NULL, reply_text TEXT, error_message TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
 ";
+
+const GROUP_CHAT_TABLES: &[&str] = &[
+    "group_chats",
+    "group_memberships",
+    "group_events",
+    "group_event_recipients",
+    "group_dispatches",
+    "group_agent_creations",
+    "group_exec_contexts",
+    "group_target_dispatches",
+];
 
 fn db_err(e: impl std::fmt::Display) -> ApiError { ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) }
 fn res_json(r: Result<Value, ApiError>) -> Response { match r { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(e) => e.into_response() } }
@@ -71,25 +81,6 @@ pub fn is_structured_no_reply(text: &str) -> bool {
     if !candidate.starts_with('{') || !candidate.ends_with('}') { return false; }
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(candidate) else { return false; };
     map.len() == 1 && map.get("agentsdock_group_action").and_then(Value::as_str) == Some("no_reply")
-}
-
-fn open_private_db(db_path: &PathBuf) -> Result<Connection> {
-    if let Some(parent) = db_path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    let conn = Connection::open(db_path)?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(conn)
 }
 
 fn new_id(prefix: &str, hex_len: usize) -> String {
@@ -113,7 +104,7 @@ pub struct MemberSpec {
 
 pub struct GroupChatManager {
     store: Arc<ServerStore>,
-    db: Mutex<Connection>,
+    db: Arc<UnifiedMetaDb>,
     revision: AtomicU64,
     group_hubs: Mutex<HashMap<String, broadcast::Sender<Value>>>,
     pump_wake: Arc<Notify>,
@@ -121,10 +112,12 @@ pub struct GroupChatManager {
 
 impl GroupChatManager {
     pub fn open(store: Arc<ServerStore>, state_dir: PathBuf) -> Result<Arc<Self>> {
-        let conn = open_private_db(&state_dir.join("group_chats.db"))?;
+        let db = UnifiedMetaDb::open_for_state_dir(&state_dir)?;
+        db.init_subsystem_once("group_chats", |conn| conn.execute_batch(SCHEMA_SQL))?;
+        db.migrate_legacy_file_once("group_chats", &state_dir.join("group_chats.db"), GROUP_CHAT_TABLES)?;
         Ok(Arc::new(Self {
             store,
-            db: Mutex::new(conn),
+            db,
             revision: AtomicU64::new(1),
             group_hubs: Mutex::new(HashMap::new()),
             pump_wake: Arc::new(Notify::new()),
@@ -135,6 +128,8 @@ impl GroupChatManager {
         let dir = default_state_dir(&store);
         Self::open(store, dir)
     }
+
+    pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { &self.db }
 
     pub fn revision(&self) -> u64 { self.revision.load(Ordering::Acquire) }
     fn bump_revision(&self) -> u64 { self.revision.fetch_add(1, Ordering::AcqRel) + 1 }
@@ -171,12 +166,13 @@ impl GroupChatManager {
     }
 
     pub fn list_groups(&self) -> Result<Vec<Value>, ApiError> {
-        let conn = self.db.lock();
-        let mut stmt = conn.prepare("SELECT id FROM group_chats ORDER BY latest_event_at DESC, created_at DESC").map_err(db_err)?;
-        let ids: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(db_err)?.filter_map(Result::ok).collect();
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids { if let Some(g) = Self::project_group(&conn, &id)? { out.push(g); } }
-        Ok(out)
+        self.db.read(|conn| {
+            let mut stmt = conn.prepare("SELECT id FROM group_chats ORDER BY latest_event_at DESC, created_at DESC").map_err(db_err)?;
+            let ids: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(db_err)?.filter_map(Result::ok).collect();
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids { if let Some(g) = Self::project_group(conn, &id)? { out.push(g); } }
+            Ok(out)
+        })
     }
 
     pub fn create_group(&self, title: Option<String>, folder: Option<String>, entry_server: Option<String>, members: Vec<MemberSpec>, max_relay: Option<i64>) -> Result<Value, ApiError> {
@@ -188,11 +184,13 @@ impl GroupChatManager {
         let home_srv = self.store.server_identity().to_string();
         let entry_srv = entry_server.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| home_srv.clone());
         let (gid, now) = (new_id("grp", 16), Utc::now().to_rfc3339());
-        let conn = self.db.lock();
-        conn.execute("INSERT INTO group_chats (id,home_server_identity,home_server_name,entry_server_identity,folder,title,max_relay_rounds,created_at,updated_at,latest_event_at) VALUES (?1,?2,'',?3,?4,?5,?6,?7,?7,?7)", params![gid, home_srv, entry_srv, clean_folder, clean_title, relay, now]).map_err(db_err)?;
-        for m in members { let _ = self.insert_member_locked(&conn, &gid, &m, 0, &now)?; }
+        let group = self.db.write(|conn| {
+            conn.execute("INSERT INTO group_chats (id,home_server_identity,home_server_name,entry_server_identity,folder,title,max_relay_rounds,created_at,updated_at,latest_event_at) VALUES (?1,?2,'',?3,?4,?5,?6,?7,?7,?7)", params![gid, home_srv, entry_srv, clean_folder, clean_title, relay, now]).map_err(db_err)?;
+            for m in members { let _ = self.insert_member_locked(conn, &gid, &m, 0, &now)?; }
+            Self::project_group(conn, &gid)?.ok_or_else(ApiError::not_found)
+        })?;
         self.bump_revision();
-        Self::project_group(&conn, &gid)?.ok_or_else(ApiError::not_found)
+        Ok(group)
     }
 
     fn insert_member_locked(&self, conn: &Connection, group_id: &str, m: &MemberSpec, seq: i64, now: &str) -> Result<Value, ApiError> {
@@ -213,65 +211,71 @@ impl GroupChatManager {
 
     pub fn get_group(&self, group_id: &str, after: Option<i64>, before: Option<i64>, limit: i64) -> Result<Value, ApiError> {
         let cap = limit.clamp(1, MAX_EVENTS_PAGE_LIMIT);
-        let conn = self.db.lock();
-        let group = Self::project_group(&conn, group_id)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
-        let (sql, bound): (&str, Vec<rusqlite::types::Value>) = if let Some(a) = after {
-            ("SELECT seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_server_identity,sender_session_id,sender_title,text,ts FROM group_events WHERE group_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3", vec![group_id.to_string().into(), a.into(), (cap + 1).into()])
-        } else if let Some(b) = before {
-            ("SELECT seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_server_identity,sender_session_id,sender_title,text,ts FROM group_events WHERE group_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3", vec![group_id.to_string().into(), b.into(), (cap + 1).into()])
-        } else {
-            ("SELECT seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_server_identity,sender_session_id,sender_title,text,ts FROM group_events WHERE group_id=?1 ORDER BY seq DESC LIMIT ?2", vec![group_id.to_string().into(), (cap + 1).into()])
-        };
-        let mut stmt = conn.prepare(sql).map_err(db_err)?;
-        let mut events: Vec<Value> = stmt.query_map(rusqlite::params_from_iter(bound), |r| Ok(json!({ "seq": r.get::<_, i64>(0)?, "event_id": r.get::<_, String>(1)?, "type": r.get::<_, String>(2)?, "wave_id": r.get::<_, i64>(3)?, "relay_round": r.get::<_, i64>(4)?, "sender_kind": r.get::<_, String>(5)?, "sender_membership_id": r.get::<_, Option<String>>(6)?, "sender_server_identity": r.get::<_, Option<String>>(7)?, "sender_session_id": r.get::<_, Option<String>>(8)?, "sender_title": r.get::<_, Option<String>>(9)?, "text": r.get::<_, String>(10)?, "ts": r.get::<_, String>(11)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
-        let has_more = events.len() as i64 > cap;
-        events.truncate(cap as usize);
-        if after.is_none() { events.reverse(); }
-        Ok(json!({ "group": group, "events": events, "has_more": has_more, "latest_seq": group["latest_seq"].as_i64().unwrap_or(0) }))
+        self.db.read(|conn| {
+            let group = Self::project_group(conn, group_id)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
+            let (sql, bound): (&str, Vec<rusqlite::types::Value>) = if let Some(a) = after {
+                ("SELECT seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_server_identity,sender_session_id,sender_title,text,ts FROM group_events WHERE group_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3", vec![group_id.to_string().into(), a.into(), (cap + 1).into()])
+            } else if let Some(b) = before {
+                ("SELECT seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_server_identity,sender_session_id,sender_title,text,ts FROM group_events WHERE group_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3", vec![group_id.to_string().into(), b.into(), (cap + 1).into()])
+            } else {
+                ("SELECT seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_server_identity,sender_session_id,sender_title,text,ts FROM group_events WHERE group_id=?1 ORDER BY seq DESC LIMIT ?2", vec![group_id.to_string().into(), (cap + 1).into()])
+            };
+            let mut stmt = conn.prepare(sql).map_err(db_err)?;
+            let mut events: Vec<Value> = stmt.query_map(rusqlite::params_from_iter(bound), |r| Ok(json!({ "seq": r.get::<_, i64>(0)?, "event_id": r.get::<_, String>(1)?, "type": r.get::<_, String>(2)?, "wave_id": r.get::<_, i64>(3)?, "relay_round": r.get::<_, i64>(4)?, "sender_kind": r.get::<_, String>(5)?, "sender_membership_id": r.get::<_, Option<String>>(6)?, "sender_server_identity": r.get::<_, Option<String>>(7)?, "sender_session_id": r.get::<_, Option<String>>(8)?, "sender_title": r.get::<_, Option<String>>(9)?, "text": r.get::<_, String>(10)?, "ts": r.get::<_, String>(11)? }))).map_err(db_err)?.filter_map(Result::ok).collect();
+            let has_more = events.len() as i64 > cap;
+            events.truncate(cap as usize);
+            if after.is_none() { events.reverse(); }
+            Ok(json!({ "group": group, "events": events, "has_more": has_more, "latest_seq": group["latest_seq"].as_i64().unwrap_or(0) }))
+        })
     }
 
     pub fn update_group(&self, group_id: &str, title: Option<String>, folder: Option<String>, max_relay: Option<i64>) -> Result<Value, ApiError> {
-        let conn = self.db.lock();
-        if Self::project_group(&conn, group_id)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group chat not found")); }
-        let now = Utc::now().to_rfc3339();
-        if let Some(r) = max_relay {
-            if !(0..=MAX_MAX_RELAY_ROUNDS).contains(&r) { return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid max_relay_rounds")); }
-            let _ = conn.execute("UPDATE group_chats SET max_relay_rounds=?1, updated_at=?2 WHERE id=?3", params![r, now, group_id]);
-        }
-        if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) { let _ = conn.execute("UPDATE group_chats SET title=?1, updated_at=?2 WHERE id=?3", params![&t[..t.len().min(160)], now, group_id]); }
-        if let Some(f) = folder.as_deref().map(|s| s.trim().trim_matches('/')).filter(|s| !s.is_empty()) { let _ = conn.execute("UPDATE group_chats SET folder=?1, updated_at=?2 WHERE id=?3", params![&f[..f.len().min(240)], now, group_id]); }
+        let group = self.db.write(|conn| {
+            if Self::project_group(conn, group_id)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group chat not found")); }
+            let now = Utc::now().to_rfc3339();
+            if let Some(r) = max_relay {
+                if !(0..=MAX_MAX_RELAY_ROUNDS).contains(&r) { return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid max_relay_rounds")); }
+                let _ = conn.execute("UPDATE group_chats SET max_relay_rounds=?1, updated_at=?2 WHERE id=?3", params![r, now, group_id]);
+            }
+            if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) { let _ = conn.execute("UPDATE group_chats SET title=?1, updated_at=?2 WHERE id=?3", params![&t[..t.len().min(160)], now, group_id]); }
+            if let Some(f) = folder.as_deref().map(|s| s.trim().trim_matches('/')).filter(|s| !s.is_empty()) { let _ = conn.execute("UPDATE group_chats SET folder=?1, updated_at=?2 WHERE id=?3", params![&f[..f.len().min(240)], now, group_id]); }
+            Self::project_group(conn, group_id)?.ok_or_else(ApiError::not_found)
+        })?;
         self.bump_revision();
-        let group = Self::project_group(&conn, group_id)?.ok_or_else(ApiError::not_found)?;
         self.emit(group_id, json!({ "type": "group_state", "server_identity": self.store.server_identity(), "group_id": group_id, "group": group }));
         Ok(group)
     }
 
     pub fn delete_group(&self, group_id: &str) -> Result<(), ApiError> {
-        if self.db.lock().execute("DELETE FROM group_chats WHERE id=?1", [group_id]).map_err(db_err)? == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group chat not found")); }
+        let changed = self.db.write(|conn| conn.execute("DELETE FROM group_chats WHERE id=?1", [group_id])).map_err(db_err)?;
+        if changed == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group chat not found")); }
         self.bump_revision();
         Ok(())
     }
 
     pub fn add_members(&self, group_id: &str, members: Vec<MemberSpec>) -> Result<Value, ApiError> {
-        let conn = self.db.lock();
-        let latest_seq: i64 = conn.query_row("SELECT latest_seq FROM group_chats WHERE id=?1", [group_id], |r| r.get(0)).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
-        let now = Utc::now().to_rfc3339();
-        let mut added = Vec::new();
-        for m in members { added.push(self.insert_member_locked(&conn, group_id, &m, latest_seq, &now)?); }
+        let (group, added) = self.db.write(|conn| {
+            let latest_seq: i64 = conn.query_row("SELECT latest_seq FROM group_chats WHERE id=?1", [group_id], |r| r.get(0)).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
+            let now = Utc::now().to_rfc3339();
+            let mut added = Vec::new();
+            for m in members { added.push(self.insert_member_locked(conn, group_id, &m, latest_seq, &now)?); }
+            let group = Self::project_group(conn, group_id)?.ok_or_else(ApiError::not_found)?;
+            Ok::<_, ApiError>((group, added))
+        })?;
         self.bump_revision();
-        let group = Self::project_group(&conn, group_id)?.ok_or_else(ApiError::not_found)?;
         self.emit(group_id, json!({ "type": "group_state", "server_identity": self.store.server_identity(), "group_id": group_id, "group": group }));
         Ok(json!({ "group": group, "added": added }))
     }
 
     pub fn remove_member(&self, group_id: &str, server_identity: Option<&str>, session_or_member_id: &str) -> Result<Value, ApiError> {
-        let conn = self.db.lock();
-        let latest_seq: i64 = conn.query_row("SELECT latest_seq FROM group_chats WHERE id=?1", [group_id], |r| r.get(0)).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
         let srv = server_identity.map(str::trim).filter(|s| !s.is_empty()).unwrap_or_else(|| self.store.server_identity());
-        let changed = conn.execute("UPDATE group_memberships SET removed_seq=?1, removed_at=?2 WHERE group_id=?3 AND removed_seq IS NULL AND (membership_id=?4 OR (server_identity=?5 AND session_id=?4))", params![latest_seq, Utc::now().to_rfc3339(), group_id, session_or_member_id, srv]).map_err(db_err)?;
-        if changed == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group member not found")); }
+        let group = self.db.write(|conn| {
+            let latest_seq: i64 = conn.query_row("SELECT latest_seq FROM group_chats WHERE id=?1", [group_id], |r| r.get(0)).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
+            let changed = conn.execute("UPDATE group_memberships SET removed_seq=?1, removed_at=?2 WHERE group_id=?3 AND removed_seq IS NULL AND (membership_id=?4 OR (server_identity=?5 AND session_id=?4))", params![latest_seq, Utc::now().to_rfc3339(), group_id, session_or_member_id, srv]).map_err(db_err)?;
+            if changed == 0 { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group member not found")); }
+            Self::project_group(conn, group_id)?.ok_or_else(ApiError::not_found)
+        })?;
         self.bump_revision();
-        let group = Self::project_group(&conn, group_id)?.ok_or_else(ApiError::not_found)?;
         self.emit(group_id, json!({ "type": "group_state", "server_identity": self.store.server_identity(), "group_id": group_id, "group": group }));
         Ok(json!({ "group": group, "removed": true }))
     }
@@ -279,94 +283,115 @@ impl GroupChatManager {
     pub fn send_user_message(&self, group_id: &str, text: &str, add_members: Vec<MemberSpec>, client_request_id: Option<String>) -> Result<Value, ApiError> {
         let clean = text.trim();
         if clean.is_empty() || clean.chars().count() > 64_000 { return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "message text must be 1..=64000 chars")); }
-        let conn = self.db.lock();
-        let (latest_seq, wave_id, stop_epoch): (i64, i64, i64) = conn.query_row("SELECT latest_seq, current_wave_id, stop_epoch FROM group_chats WHERE id=?1", [group_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
-        if let Some(ref cid) = client_request_id {
-            if let Some((seq, eid, ts)) = conn.query_row("SELECT seq, event_id, ts FROM group_events WHERE group_id=?1 AND client_request_id=?2", params![group_id, cid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).optional().unwrap_or(None) {
-                let group = Self::project_group(&conn, group_id)?.ok_or_else(ApiError::not_found)?;
-                return Ok(json!({ "group": group, "event": { "seq": seq, "event_id": eid, "type": "group_user_message", "text": clean, "ts": ts }, "duplicate": true }));
+        let (emitted, resp) = self.db.write(|conn| {
+            let (latest_seq, wave_id, stop_epoch): (i64, i64, i64) = conn.query_row("SELECT latest_seq, current_wave_id, stop_epoch FROM group_chats WHERE id=?1", [group_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
+            if let Some(ref cid) = client_request_id {
+                if let Some((seq, eid, ts)) = conn.query_row("SELECT seq, event_id, ts FROM group_events WHERE group_id=?1 AND client_request_id=?2", params![group_id, cid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).optional().unwrap_or(None) {
+                    let group = Self::project_group(conn, group_id)?.ok_or_else(ApiError::not_found)?;
+                    return Ok((None, json!({ "group": group, "event": { "seq": seq, "event_id": eid, "type": "group_user_message", "text": clean, "ts": ts }, "duplicate": true })));
+                }
             }
+            let now = Utc::now().to_rfc3339();
+            for m in add_members { let _ = self.insert_member_locked(conn, group_id, &m, latest_seq, &now)?; }
+            let (seq, next_wave, event_id) = (latest_seq + 1, wave_id + 1, new_id("gevt", 16));
+            conn.execute("INSERT INTO group_events (group_id,seq,event_id,type,wave_id,relay_round,sender_kind,text,client_request_id,ts) VALUES (?1,?2,?3,'group_user_message',?4,0,'user',?5,?6,?7)", params![group_id, seq, event_id, next_wave, clean, client_request_id, now]).map_err(db_err)?;
+            let mut mstmt = conn.prepare("SELECT membership_id,server_identity,session_id FROM group_memberships WHERE group_id=?1 AND removed_seq IS NULL").map_err(db_err)?;
+            let active: Vec<(String, String, String)> = mstmt.query_map([group_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?.filter_map(Result::ok).collect();
+            for (mid, srv, sid) in &active {
+                let _ = conn.execute("INSERT OR IGNORE INTO group_event_recipients (group_id,seq,membership_id) VALUES (?1,?2,?3)", params![group_id, seq, mid]);
+                let _ = conn.execute("INSERT INTO group_dispatches (dispatch_id,group_id,membership_id,server_identity,session_id,wave_id,relay_round,stop_epoch,from_seq,to_seq,prompt,display_prompt,state,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,0,?7,?8,?8,?9,?9,'pending',?10,?10)", params![new_id("gdsp", 24), group_id, mid, srv, sid, next_wave, stop_epoch, seq, clean, now]);
+            }
+            let _ = conn.execute("UPDATE group_chats SET latest_seq=?1, last_read_seq=?1, current_wave_id=?2, updated_at=?3, latest_event_at=?3 WHERE id=?4", params![seq, next_wave, now, group_id]);
+            let group = Self::project_group(conn, group_id)?.ok_or_else(ApiError::not_found)?;
+            let evt = json!({ "seq": seq, "event_id": event_id, "type": "group_user_message", "wave_id": next_wave, "relay_round": 0, "sender_kind": "user", "text": clean, "ts": now });
+            Ok((Some((group.clone(), evt.clone())), json!({ "group": group, "event": evt })))
+        })?;
+        if let Some((group, evt)) = emitted {
+            self.bump_revision();
+            self.emit(group_id, json!({ "type": "group_event", "server_identity": self.store.server_identity(), "group_id": group_id, "event": evt, "group": group }));
+            self.pump_wake.notify_one();
         }
-        let now = Utc::now().to_rfc3339();
-        for m in add_members { let _ = self.insert_member_locked(&conn, group_id, &m, latest_seq, &now)?; }
-        let (seq, next_wave, event_id) = (latest_seq + 1, wave_id + 1, new_id("gevt", 16));
-        conn.execute("INSERT INTO group_events (group_id,seq,event_id,type,wave_id,relay_round,sender_kind,text,client_request_id,ts) VALUES (?1,?2,?3,'group_user_message',?4,0,'user',?5,?6,?7)", params![group_id, seq, event_id, next_wave, clean, client_request_id, now]).map_err(db_err)?;
-        let mut mstmt = conn.prepare("SELECT membership_id,server_identity,session_id FROM group_memberships WHERE group_id=?1 AND removed_seq IS NULL").map_err(db_err)?;
-        let active: Vec<(String, String, String)> = mstmt.query_map([group_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?.filter_map(Result::ok).collect();
-        for (mid, srv, sid) in &active {
-            let _ = conn.execute("INSERT OR IGNORE INTO group_event_recipients (group_id,seq,membership_id) VALUES (?1,?2,?3)", params![group_id, seq, mid]);
-            let _ = conn.execute("INSERT INTO group_dispatches (dispatch_id,group_id,membership_id,server_identity,session_id,wave_id,relay_round,stop_epoch,from_seq,to_seq,prompt,display_prompt,state,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,0,?7,?8,?8,?9,?9,'pending',?10,?10)", params![new_id("gdsp", 24), group_id, mid, srv, sid, next_wave, stop_epoch, seq, clean, now]);
-        }
-        let _ = conn.execute("UPDATE group_chats SET latest_seq=?1, last_read_seq=?1, current_wave_id=?2, updated_at=?3, latest_event_at=?3 WHERE id=?4", params![seq, next_wave, now, group_id]);
-        self.bump_revision();
-        let group = Self::project_group(&conn, group_id)?.ok_or_else(ApiError::not_found)?;
-        let evt = json!({ "seq": seq, "event_id": event_id, "type": "group_user_message", "wave_id": next_wave, "relay_round": 0, "sender_kind": "user", "text": clean, "ts": now });
-        self.emit(group_id, json!({ "type": "group_event", "server_identity": self.store.server_identity(), "group_id": group_id, "event": evt, "group": group }));
-        self.pump_wake.notify_one();
-        Ok(json!({ "group": group, "event": evt }))
+        Ok(resp)
     }
 
     pub fn stop_group(&self, group_id: &str) -> Result<Value, ApiError> {
-        let conn = self.db.lock();
-        if Self::project_group(&conn, group_id)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group chat not found")); }
-        let now = Utc::now().to_rfc3339();
-        let _ = conn.execute("UPDATE group_chats SET stop_epoch=stop_epoch+1, updated_at=?1 WHERE id=?2", params![now, group_id]);
-        let cancelled = conn.execute("UPDATE group_dispatches SET state='stopped', cancel_requested=1, cancel_confirmed=1, updated_at=?1, finished_at=?1 WHERE group_id=?2 AND state IN ('pending','sending','running')", params![now, group_id]).unwrap_or(0);
+        let (group, cancelled) = self.db.write(|conn| {
+            if Self::project_group(conn, group_id)?.is_none() { return Err(ApiError::detail(StatusCode::NOT_FOUND, "group chat not found")); }
+            let now = Utc::now().to_rfc3339();
+            let _ = conn.execute("UPDATE group_chats SET stop_epoch=stop_epoch+1, updated_at=?1 WHERE id=?2", params![now, group_id]);
+            let cancelled = conn.execute("UPDATE group_dispatches SET state='stopped', cancel_requested=1, cancel_confirmed=1, updated_at=?1, finished_at=?1 WHERE group_id=?2 AND state IN ('pending','sending','running')", params![now, group_id]).unwrap_or(0);
+            let group = Self::project_group(conn, group_id)?.ok_or_else(ApiError::not_found)?;
+            Ok::<_, ApiError>((group, cancelled))
+        })?;
         self.bump_revision();
-        let group = Self::project_group(&conn, group_id)?.ok_or_else(ApiError::not_found)?;
         self.emit(group_id, json!({ "type": "group_state", "server_identity": self.store.server_identity(), "group_id": group_id, "group": group }));
         Ok(json!({ "group": group, "cancelled": cancelled }))
     }
 
     pub fn mark_read(&self, group_id: &str, seq: Option<i64>) -> Result<Value, ApiError> {
-        let conn = self.db.lock();
-        let latest_seq: i64 = conn.query_row("SELECT latest_seq FROM group_chats WHERE id=?1", [group_id], |r| r.get(0)).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
-        let _ = conn.execute("UPDATE group_chats SET last_read_seq=MAX(last_read_seq, ?1) WHERE id=?2", params![seq.unwrap_or(latest_seq).min(latest_seq).max(0), group_id]);
+        let group = self.db.write(|conn| {
+            let latest_seq: i64 = conn.query_row("SELECT latest_seq FROM group_chats WHERE id=?1", [group_id], |r| r.get(0)).optional().map_err(db_err)?.ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "group chat not found"))?;
+            let _ = conn.execute("UPDATE group_chats SET last_read_seq=MAX(last_read_seq, ?1) WHERE id=?2", params![seq.unwrap_or(latest_seq).min(latest_seq).max(0), group_id]);
+            Self::project_group(conn, group_id)?.ok_or_else(ApiError::not_found)
+        })?;
         self.bump_revision();
-        Self::project_group(&conn, group_id)?.ok_or_else(ApiError::not_found)
+        Ok(group)
     }
 
     pub fn recover_on_startup(&self) -> usize {
-        let conn = self.db.lock();
-        let recovered = conn.execute("UPDATE group_dispatches SET state='pending', send_attempted=0, updated_at=?1 WHERE state='sending' AND send_attempted=1 AND target_acked=0", [Utc::now().to_rfc3339()]).unwrap_or(0);
-        if conn.query_row("SELECT COUNT(*) FROM group_dispatches WHERE state='pending'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0 { self.pump_wake.notify_one(); }
+        let (recovered, has_pending) = self.db.write(|conn| {
+            let recovered = conn.execute("UPDATE group_dispatches SET state='pending', send_attempted=0, updated_at=?1 WHERE state='sending' AND send_attempted=1 AND target_acked=0", [Utc::now().to_rfc3339()]).unwrap_or(0);
+            let pending = conn.query_row("SELECT COUNT(*) FROM group_dispatches WHERE state='pending'", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+            (recovered, pending)
+        });
+        if has_pending { self.pump_wake.notify_one(); }
         recovered
     }
 
     pub async fn run_dispatch_pump_once<F>(&self, mut runner: F) -> usize where F: FnMut(&str, &str, i64) -> Result<String, String> {
         tokio::time::sleep(COALESCE_DELAY).await;
-        let pending: Vec<(String, String, String, String, i64, i64, String)> = {
-            let conn = self.db.lock();
+        let pending: Vec<(String, String, String, String, i64, i64, String)> = self.db.read(|conn| {
             let mut stmt = conn.prepare("SELECT d.dispatch_id,d.group_id,d.membership_id,d.session_id,d.wave_id,d.relay_round,d.prompt FROM group_dispatches d JOIN group_chats g ON g.id=d.group_id WHERE d.state='pending' AND d.stop_epoch=g.stop_epoch ORDER BY d.created_at ASC LIMIT 32").unwrap();
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap().filter_map(Result::ok).collect()
-        };
+        });
         let mut processed = 0usize;
         for (did, gid, mid, sid, wave_id, relay_round, prompt) in pending {
-            let (max_relay, wave_relays): (i64, i64) = {
-                let conn = self.db.lock();
+            let (max_relay, wave_relays): (i64, i64) = self.db.write(|conn| {
                 let mr = conn.query_row("SELECT max_relay_rounds FROM group_chats WHERE id=?1", [&gid], |r| r.get(0)).unwrap_or(DEFAULT_MAX_RELAY_ROUNDS);
                 let wr = conn.query_row("SELECT COUNT(*) FROM group_dispatches WHERE group_id=?1 AND wave_id=?2 AND relay_round>0", params![gid, wave_id], |r| r.get(0)).unwrap_or(0);
                 let _ = conn.execute("UPDATE group_dispatches SET state='sending', send_attempted=1, updated_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]);
                 (mr, wr)
-            };
+            });
             if relay_round > max_relay || wave_relays >= MAX_WAVE_AUTO_RELAYS_HARD_CAP {
-                let _ = self.db.lock().execute("UPDATE group_dispatches SET state='dropped', updated_at=?1, finished_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]);
+                self.db.write(|conn| {
+                    let _ = conn.execute("UPDATE group_dispatches SET state='dropped', updated_at=?1, finished_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]);
+                });
                 continue;
             }
             match runner(&sid, &prompt, relay_round) {
-                Ok(reply) if is_structured_no_reply(&reply) => { let _ = self.db.lock().execute("UPDATE group_dispatches SET state='no_reply', target_acked=1, updated_at=?1, finished_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]); }
+                Ok(reply) if is_structured_no_reply(&reply) => {
+                    self.db.write(|conn| {
+                        let _ = conn.execute("UPDATE group_dispatches SET state='no_reply', target_acked=1, updated_at=?1, finished_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]);
+                    });
+                }
                 Ok(reply) => {
-                    let conn = self.db.lock();
-                    let next_seq: i64 = conn.query_row("SELECT latest_seq+1 FROM group_chats WHERE id=?1", [&gid], |r| r.get(0)).unwrap_or(1);
-                    let (eid, ts) = (new_id("gevt", 16), Utc::now().to_rfc3339());
-                    let _ = conn.execute("INSERT INTO group_events (group_id,seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_session_id,text,dispatch_id,ts) VALUES (?1,?2,?3,'group_agent_message',?4,?5,'agent',?6,?7,?8,?9,?10)", params![gid, next_seq, eid, wave_id, relay_round, mid, sid, reply, did, ts]);
-                    let _ = conn.execute("UPDATE group_chats SET latest_seq=?1, updated_at=?2, latest_event_at=?2 WHERE id=?3", params![next_seq, ts, gid]);
-                    let _ = conn.execute("UPDATE group_dispatches SET state='completed', target_acked=1, reply_seq=?1, updated_at=?2, finished_at=?2 WHERE dispatch_id=?3", params![next_seq, ts, did]);
-                    if let Ok(Some(group)) = Self::project_group(&conn, &gid) {
+                    let emitted = self.db.write(|conn| {
+                        let next_seq: i64 = conn.query_row("SELECT latest_seq+1 FROM group_chats WHERE id=?1", [&gid], |r| r.get(0)).unwrap_or(1);
+                        let (eid, ts) = (new_id("gevt", 16), Utc::now().to_rfc3339());
+                        let _ = conn.execute("INSERT INTO group_events (group_id,seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_session_id,text,dispatch_id,ts) VALUES (?1,?2,?3,'group_agent_message',?4,?5,'agent',?6,?7,?8,?9,?10)", params![gid, next_seq, eid, wave_id, relay_round, mid, sid, reply, did, ts]);
+                        let _ = conn.execute("UPDATE group_chats SET latest_seq=?1, updated_at=?2, latest_event_at=?2 WHERE id=?3", params![next_seq, ts, gid]);
+                        let _ = conn.execute("UPDATE group_dispatches SET state='completed', target_acked=1, reply_seq=?1, updated_at=?2, finished_at=?2 WHERE dispatch_id=?3", params![next_seq, ts, did]);
+                        Self::project_group(conn, &gid).ok().flatten().map(|group| (next_seq, eid, ts, group))
+                    });
+                    if let Some((next_seq, eid, ts, group)) = emitted {
                         self.emit(&gid, json!({ "type": "group_event", "server_identity": self.store.server_identity(), "group_id": gid, "event": { "seq": next_seq, "event_id": eid, "type": "group_agent_message", "text": reply, "ts": ts }, "group": group }));
                     }
                 }
-                Err(err) => { let _ = self.db.lock().execute("UPDATE group_dispatches SET state='failed', error_message=?1, updated_at=?2, finished_at=?2 WHERE dispatch_id=?3", params![err, Utc::now().to_rfc3339(), did]); }
+                Err(err) => {
+                    self.db.write(|conn| {
+                        let _ = conn.execute("UPDATE group_dispatches SET state='failed', error_message=?1, updated_at=?2, finished_at=?2 WHERE dispatch_id=?3", params![err, Utc::now().to_rfc3339(), did]);
+                    });
+                }
             }
             processed += 1;
         }
@@ -377,36 +402,43 @@ impl GroupChatManager {
         let did = payload.get("dispatch_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "dispatch_id required"))?.to_string();
         let (home_srv, gid, member_sid, mid) = (payload.get("home_server_identity").and_then(Value::as_str).unwrap_or("").to_string(), payload.get("group_id").and_then(Value::as_str).unwrap_or("").to_string(), payload.get("member_session_id").and_then(Value::as_str).unwrap_or("").to_string(), payload.get("membership_id").and_then(Value::as_str).unwrap_or("").to_string());
         let phash = payload_sha256(&payload);
-        let conn = self.db.lock();
-        if let Some((eh, exec_sid, status, reply, err)) = conn.query_row("SELECT payload_hash,exec_session_id,status,reply_text,error_message FROM group_target_dispatches WHERE dispatch_id=?1", [&did], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))).optional().unwrap_or(None) {
-            if eh != phash { return Err(ApiError::detail(StatusCode::CONFLICT, "dispatch_id reused with different payload")); }
-            return Ok(json!({ "dispatch_id": did, "exec_session_id": exec_sid, "status": status, "reply_text": reply, "error_message": err }));
-        }
-        let now = Utc::now().to_rfc3339();
-        let exec_sid = match conn.query_row("SELECT exec_session_id FROM group_exec_contexts WHERE home_server_identity=?1 AND group_id=?2 AND member_session_id=?3 AND membership_id=?4", params![home_srv, gid, member_sid, mid], |r| r.get::<_, String>(0)).optional().unwrap_or(None) {
-            Some(existing) => existing,
-            None => {
-                let sess = self.store.create_session(Some(new_id("gexec", 16)), format!("_group_chat_internal:{gid}"), Backend::Claude, Some("_group_chat_internal".into()), None, None, None).map_err(db_err)?;
-                let _ = conn.execute("INSERT INTO group_exec_contexts (home_server_identity,group_id,member_session_id,membership_id,exec_session_id,created_at) VALUES (?1,?2,?3,?4,?5,?6)", params![home_srv, gid, member_sid, mid, sess.id, now]);
-                sess.id
+        self.db.write(|conn| {
+            if let Some((eh, exec_sid, status, reply, err)) = conn.query_row("SELECT payload_hash,exec_session_id,status,reply_text,error_message FROM group_target_dispatches WHERE dispatch_id=?1", [&did], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?))).optional().unwrap_or(None) {
+                if eh != phash { return Err(ApiError::detail(StatusCode::CONFLICT, "dispatch_id reused with different payload")); }
+                return Ok(json!({ "dispatch_id": did, "exec_session_id": exec_sid, "status": status, "reply_text": reply, "error_message": err }));
             }
-        };
-        let run_id = new_id("run", 16);
-        let _ = conn.execute("INSERT INTO group_target_dispatches (dispatch_id,payload_hash,home_server_identity,group_id,member_session_id,membership_id,exec_session_id,run_id,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'running',?9,?9)", params![did, phash, home_srv, gid, member_sid, mid, exec_sid, run_id, now]);
-        Ok(json!({ "dispatch_id": did, "exec_session_id": exec_sid, "run_id": run_id, "status": "running", "_group_chat_internal": true }))
+            let now = Utc::now().to_rfc3339();
+            let exec_sid = match conn.query_row("SELECT exec_session_id FROM group_exec_contexts WHERE home_server_identity=?1 AND group_id=?2 AND member_session_id=?3 AND membership_id=?4", params![home_srv, gid, member_sid, mid], |r| r.get::<_, String>(0)).optional().unwrap_or(None) {
+                Some(existing) => existing,
+                None => {
+                    let sess = self.store.create_session(Some(new_id("gexec", 16)), format!("_group_chat_internal:{gid}"), Backend::Claude, Some("_group_chat_internal".into()), None, None, None).map_err(db_err)?;
+                    let _ = conn.execute("INSERT INTO group_exec_contexts (home_server_identity,group_id,member_session_id,membership_id,exec_session_id,created_at) VALUES (?1,?2,?3,?4,?5,?6)", params![home_srv, gid, member_sid, mid, sess.id, now]);
+                    sess.id
+                }
+            };
+            let run_id = new_id("run", 16);
+            let _ = conn.execute("INSERT INTO group_target_dispatches (dispatch_id,payload_hash,home_server_identity,group_id,member_session_id,membership_id,exec_session_id,run_id,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'running',?9,?9)", params![did, phash, home_srv, gid, member_sid, mid, exec_sid, run_id, now]);
+            Ok(json!({ "dispatch_id": did, "exec_session_id": exec_sid, "run_id": run_id, "status": "running", "_group_chat_internal": true }))
+        })
     }
 
     pub fn get_target_dispatch(&self, dispatch_id: &str) -> Option<Value> {
-        self.db.lock().query_row("SELECT dispatch_id,exec_session_id,run_id,status,reply_text,error_message FROM group_target_dispatches WHERE dispatch_id=?1", [dispatch_id], |r| Ok(json!({ "dispatch_id": r.get::<_, String>(0)?, "exec_session_id": r.get::<_, String>(1)?, "run_id": r.get::<_, Option<String>>(2)?, "status": r.get::<_, String>(3)?, "reply_text": r.get::<_, Option<String>>(4)?, "error_message": r.get::<_, Option<String>>(5)? }))).optional().unwrap_or(None)
+        self.db.read(|conn| {
+            conn.query_row("SELECT dispatch_id,exec_session_id,run_id,status,reply_text,error_message FROM group_target_dispatches WHERE dispatch_id=?1", [dispatch_id], |r| Ok(json!({ "dispatch_id": r.get::<_, String>(0)?, "exec_session_id": r.get::<_, String>(1)?, "run_id": r.get::<_, Option<String>>(2)?, "status": r.get::<_, String>(3)?, "reply_text": r.get::<_, Option<String>>(4)?, "error_message": r.get::<_, Option<String>>(5)? }))).optional().unwrap_or(None)
+        })
     }
 
     pub fn cancel_target_dispatch(&self, dispatch_id: &str) -> Value {
-        let changed = self.db.lock().execute("UPDATE group_target_dispatches SET status='cancelled', updated_at=?1, finished_at=?1 WHERE dispatch_id=?2 AND status NOT IN ('completed','no_reply','stopped','failed','cancelled')", params![Utc::now().to_rfc3339(), dispatch_id]).unwrap_or(0);
+        let changed = self.db.write(|conn| {
+            conn.execute("UPDATE group_target_dispatches SET status='cancelled', updated_at=?1, finished_at=?1 WHERE dispatch_id=?2 AND status NOT IN ('completed','no_reply','stopped','failed','cancelled')", params![Utc::now().to_rfc3339(), dispatch_id]).unwrap_or(0)
+        });
         json!({ "ok": true, "dispatch_id": dispatch_id, "cancelled": changed > 0 })
     }
 
     pub fn retire_target_context(&self, home_srv: &str, gid: &str, member_sid: &str, mid: &str) {
-        let _ = self.db.lock().execute("UPDATE group_exec_contexts SET retired_at=?1 WHERE home_server_identity=?2 AND group_id=?3 AND member_session_id=?4 AND membership_id=?5", params![Utc::now().to_rfc3339(), home_srv, gid, member_sid, mid]);
+        self.db.write(|conn| {
+            let _ = conn.execute("UPDATE group_exec_contexts SET retired_at=?1 WHERE home_server_identity=?2 AND group_id=?3 AND member_session_id=?4 AND membership_id=?5", params![Utc::now().to_rfc3339(), home_srv, gid, member_sid, mid]);
+        });
     }
 }
 
@@ -572,12 +604,11 @@ mod tests {
         let g = mgr.create_group(Some("Team".into()), None, None, vec![MemberSpec { server_identity: None, session_id: s1.id.clone(), title: None, backend: None }], Some(2)).unwrap();
         let gid = g["id"].as_str().unwrap();
         let _ = mgr.send_user_message(gid, "hello team", vec![], Some("req1".into())).unwrap();
-        {
-            let conn = mgr.db.lock();
+        mgr.db.write(|conn| {
             let tables: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'group_%'", [], |r| r.get(0)).unwrap();
             assert_eq!(tables, 8);
             conn.execute("UPDATE group_dispatches SET state='sending', send_attempted=1, target_acked=0", []).unwrap();
-        }
+        });
         assert_eq!(mgr.recover_on_startup(), 1);
     }
 

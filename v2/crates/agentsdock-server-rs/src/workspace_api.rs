@@ -1,5 +1,6 @@
+use crate::auth_extractors::PlainHttpAuth;
+use crate::range_stream::{serve_open_range_file, RangeStreamOptions, DEFAULT_RANGE_CHUNK_BYTES};
 use crate::store::ServerStore;
-use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -94,15 +95,6 @@ impl IntoResponse for ApiError {
 fn ct_eq(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).fold(0u8, |x, (&l, &r)| x | (l ^ r)) == 0 }
 fn is_hex64(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
 fn max_text_bytes() -> usize { std::env::var("AGENTSDOCK_WORKSPACE_TEXT_MAX_BYTES").ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_MAX_TEXT_BYTES) }
-
-fn check_auth(store: &ServerStore, headers: &HeaderMap, q_tok: Option<&str>) -> Result<(), ApiError> {
-    if !store.has_auth_token() { return Ok(()); }
-    if headers.contains_key("sec-websocket-protocol") { return Err(ApiError::plain(StatusCode::UNAUTHORIZED, "Unauthorized")); }
-    let tok = headers.get("x-agentsdock-token").or_else(|| headers.get("x-zenithdock-token")).and_then(|v| v.to_str().ok())
-        .or_else(|| headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|s| s.strip_prefix("Bearer ")))
-        .or(q_tok);
-    if store.authorize_token(tok) { Ok(()) } else { Err(ApiError::plain(StatusCode::UNAUTHORIZED, "Unauthorized")) }
-}
 
 fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~" || raw.starts_with("~/") {
@@ -312,65 +304,53 @@ fn atomic_write(target: &Path, display: &str, content: &str, expected: &str) -> 
     Ok((content_rev(data), data.len(), res?))
 }
 
-fn parse_range(hdr: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ApiError> {
-    let Some(raw) = hdr.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None); };
-    let bad = || ApiError {
-        status: StatusCode::RANGE_NOT_SATISFIABLE,
-        detail: serde_json::json!({ "code": "workspace_preview_range_unsatisfiable", "message": "Range not satisfiable." }),
-        headers: vec![
-            (header::ACCEPT_RANGES, "bytes".into()), (header::CONTENT_RANGE, format!("bytes */{size}")),
-            (header::CACHE_CONTROL, "no-store".into()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-        ],
-    };
-    if size == 0 { return Err(bad()); }
-    let spec = raw.strip_prefix("bytes=").or_else(|| raw.strip_prefix("BYTES=")).ok_or_else(bad)?;
-    let (s, e) = spec.split_once('-').ok_or_else(bad)?;
-    if s.is_empty() && e.is_empty() { return Err(bad()); }
-    if s.is_empty() {
-        let suf: u64 = e.parse().map_err(|_| bad())?;
-        if suf == 0 { return Err(bad()); }
-        return Ok(Some((size.saturating_sub(suf), size - 1)));
-    }
-    let start: u64 = s.parse().map_err(|_| bad())?;
-    if start >= size { return Err(bad()); }
-    if e.is_empty() { return Ok(Some((start, size - 1))); }
-    let end: u64 = e.parse().map_err(|_| bad())?;
-    if end < start { return Err(bad()); }
-    Ok(Some((start, end.min(size - 1))))
-}
-
 fn rfc5987(name: &str) -> String {
     name.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn stream_file_resp(method: &Method, headers: &HeaderMap, mut f: File, m: &Metadata, mt: &str, disp: String) -> Result<Response, ApiError> {
+async fn stream_file_resp(method: &Method, headers: &HeaderMap, f: File, m: &Metadata, mt: &str, disp: String) -> Result<Response, ApiError> {
     let size = m.len();
     let rev = entry_rev(m);
     let etag = format!("\"{rev}\"");
-    let if_range_ok = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok())
-        .map(|v| { let t = v.trim(); t == etag || t == format!("W/{etag}") }).unwrap_or(true);
-    let rng = if if_range_ok { parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), size)? } else { None };
-    let (start, end, status) = match rng { Some((s, e)) => (s, e, StatusCode::PARTIAL_CONTENT), None => (0, size.saturating_sub(1), StatusCode::OK) };
-    let len = if size == 0 { 0 } else { end - start + 1 };
-    let body = if method == Method::HEAD || len == 0 { Body::empty() } else {
-        f.seek(SeekFrom::Start(start)).map_err(|e| map_io(e, "file", false))?;
-        let mut buf = vec![0u8; len as usize];
-        f.read_exact(&mut buf).map_err(|e| map_io(e, "file", false))?;
-        Body::from(buf)
-    };
-    let mut b = Response::builder().status(status)
-        .header(header::CONTENT_TYPE, mt).header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CACHE_CONTROL, "no-store").header(header::CONTENT_LENGTH, len.to_string())
-        .header(header::CONTENT_DISPOSITION, disp).header(header::ETAG, etag)
-        .header("X-AgentsDock-Revision", rev).header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
-    if rng.is_some() { b = b.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{size}")); }
-    b.body(body).map_err(|_| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "workspace_io_error", "Response build failed."))
+    #[cfg(unix)]
+    let expected_inode = Some((m.dev(), m.ino()));
+    #[cfg(not(unix))]
+    let expected_inode = None;
+    let mut extra_headers = Vec::new();
+    if let Ok(hv) = HeaderValue::from_str(&rev) {
+        extra_headers.push((header::HeaderName::from_static("x-agentsdock-revision"), hv));
+    }
+    let resp = serve_open_range_file(
+        tokio::fs::File::from_std(f),
+        headers,
+        RangeStreamOptions {
+            content_type: mt.to_string(),
+            etag: Some(etag),
+            content_disposition: Some(disp),
+            cache_control: Some("no-store".into()),
+            extra_headers,
+            is_head: *method == Method::HEAD,
+            chunk_size: DEFAULT_RANGE_CHUNK_BYTES,
+            expected_inode,
+        },
+    )
+    .await;
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        return Err(ApiError {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            detail: serde_json::json!({ "code": "workspace_preview_range_unsatisfiable", "message": "Range not satisfiable." }),
+            headers: vec![
+                (header::ACCEPT_RANGES, "bytes".into()), (header::CONTENT_RANGE, format!("bytes */{size}")),
+                (header::CACHE_CONTROL, "no-store".into()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            ],
+        });
+    }
+    Ok(resp)
 }
 
 // --- Handlers ---
 
-async fn get_workspace_info(State(store): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn get_workspace_info(_auth: PlainHttpAuth, State(store): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>) -> Result<Json<serde_json::Value>, ApiError> {
     let (archived, root) = session_ws_root(&store, &id, false)?;
     let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("/").to_string();
     let mut media: Vec<&str> = PREVIEW_TYPES.iter().map(|(_, m)| *m).collect();
@@ -388,8 +368,7 @@ struct EntriesQ { #[serde(default)] path: String, #[serde(default)] offset: usiz
 fn d500() -> usize { 500 }
 fn dtrue() -> bool { true }
 
-async fn get_workspace_entries(State(store): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<EntriesQ>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn get_workspace_entries(_auth: PlainHttpAuth, State(store): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Query(q): Query<EntriesQ>) -> Result<Json<serde_json::Value>, ApiError> {
     let (archived, root) = session_ws_root(&store, &id, false)?;
     let rel = normalize_rel(&q.path, true)?;
     let limit = q.limit.clamp(1, 1000);
@@ -416,12 +395,11 @@ async fn get_workspace_entries(State(store): State<Arc<ServerStore>>, headers: H
 }
 
 #[derive(Deserialize)]
-struct PathQ { path: String, #[serde(default)] token: Option<String> }
+struct PathQ { path: String }
 #[derive(Deserialize)]
 struct WriteBody { path: String, content: String, expected_revision: String }
 
-async fn read_file_inner(store: Arc<ServerStore>, headers: HeaderMap, id: String, path: String, abs: bool) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn read_file_inner(store: Arc<ServerStore>, id: String, path: String, abs: bool) -> Result<Json<serde_json::Value>, ApiError> {
     let (archived, root_str, target, disp) = if abs {
         let s = store.get_session(&id).ok().flatten().ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, "session_not_found", "Chat not found."))?;
         let (t, d) = normalize_abs(&path)?;
@@ -447,8 +425,7 @@ async fn read_file_inner(store: Arc<ServerStore>, headers: HeaderMap, id: String
     Ok(Json(out))
 }
 
-async fn write_file_inner(store: Arc<ServerStore>, headers: HeaderMap, id: String, body: WriteBody, abs: bool) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn write_file_inner(store: Arc<ServerStore>, id: String, body: WriteBody, abs: bool) -> Result<Json<serde_json::Value>, ApiError> {
     let (root_str, target, disp) = if abs {
         let s = store.get_session(&id).ok().flatten().ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, "session_not_found", "Chat not found."))?;
         if s.archived { return Err(ApiError::coded(StatusCode::CONFLICT, "workspace_read_only", "Archived chats cannot edit files.")); }
@@ -471,7 +448,6 @@ async fn write_file_inner(store: Arc<ServerStore>, headers: HeaderMap, id: Strin
 }
 
 async fn stream_inner(store: Arc<ServerStore>, method: Method, headers: HeaderMap, id: String, q: PathQ, abs: bool, dl: bool) -> Result<Response, ApiError> {
-    check_auth(&store, &headers, q.token.as_deref())?;
     let (target, disp) = if abs {
         let _ = store.get_session(&id).ok().flatten().ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, "session_not_found", "Chat not found."))?;
         let (t, d) = normalize_abs(&q.path)?;
@@ -487,30 +463,29 @@ async fn stream_inner(store: Arc<ServerStore>, method: Method, headers: HeaderMa
     if !m.is_file() { return Err(ApiError::coded(StatusCode::BAD_REQUEST, "workspace_not_regular_file", "Not a regular file.")); }
     if dl {
         let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("download");
-        stream_file_resp(&method, &headers, f, &m, "application/octet-stream", format!("attachment; filename*=UTF-8''{}", rfc5987(fname)))
+        stream_file_resp(&method, &headers, f, &m, "application/octet-stream", format!("attachment; filename*=UTF-8''{}", rfc5987(fname))).await
     } else {
         if m.len() as usize > MAX_PREVIEW_BYTES { return Err(ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, "workspace_preview_too_large", "Preview size limit exceeded.")); }
         let ext = Path::new(&disp).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
         let mt = PREVIEW_TYPES.iter().find(|(e, _)| *e == ext).map(|(_, v)| *v)
             .ok_or_else(|| ApiError::coded(StatusCode::UNSUPPORTED_MEDIA_TYPE, "workspace_preview_unsupported", "Unsupported preview type."))?;
-        stream_file_resp(&method, &headers, f, &m, mt, "inline".into())
+        stream_file_resp(&method, &headers, f, &m, mt, "inline".into()).await
     }
 }
 
-async fn get_workspace_file(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Json<serde_json::Value>, ApiError> { read_file_inner(s, h, id, q.path, false).await }
-async fn get_abs_file(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Json<serde_json::Value>, ApiError> { read_file_inner(s, h, id, q.path, true).await }
-async fn put_workspace_file(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<WriteBody>) -> Result<Json<serde_json::Value>, ApiError> { write_file_inner(s, h, id, b, false).await }
-async fn put_abs_file(State(s): State<Arc<ServerStore>>, h: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<WriteBody>) -> Result<Json<serde_json::Value>, ApiError> { write_file_inner(s, h, id, b, true).await }
-async fn preview_ws(State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, false, false).await }
-async fn download_ws(State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, false, true).await }
-async fn preview_abs(State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, true, false).await }
-async fn download_abs(State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, true, true).await }
+async fn get_workspace_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Json<serde_json::Value>, ApiError> { read_file_inner(s, id, q.path, false).await }
+async fn get_abs_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Json<serde_json::Value>, ApiError> { read_file_inner(s, id, q.path, true).await }
+async fn put_workspace_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Json(b): Json<WriteBody>) -> Result<Json<serde_json::Value>, ApiError> { write_file_inner(s, id, b, false).await }
+async fn put_abs_file(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Json(b): Json<WriteBody>) -> Result<Json<serde_json::Value>, ApiError> { write_file_inner(s, id, b, true).await }
+async fn preview_ws(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, false, false).await }
+async fn download_ws(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, false, true).await }
+async fn preview_abs(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, true, false).await }
+async fn download_abs(_auth: PlainHttpAuth, State(s): State<Arc<ServerStore>>, m: Method, h: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<PathQ>) -> Result<Response, ApiError> { stream_inner(s, m, h, id, q, true, true).await }
 
 #[derive(Deserialize)]
 struct CreateBody { path: String, kind: String }
 
-async fn create_entry(State(store): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Json(body): Json<CreateBody>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn create_entry(_auth: PlainHttpAuth, State(store): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Json(body): Json<CreateBody>) -> Result<Json<serde_json::Value>, ApiError> {
     let (_, root) = session_ws_root(&store, &id, true)?;
     let rel = normalize_rel(&body.path, false)?;
     if body.kind != "file" && body.kind != "directory" { return Err(ApiError::coded(StatusCode::BAD_REQUEST, "invalid_workspace_entry_kind", "Kind must be file or directory.")); }
@@ -539,8 +514,7 @@ async fn create_entry(State(store): State<Arc<ServerStore>>, headers: HeaderMap,
 #[derive(Deserialize)]
 struct RenameBody { path: String, #[serde(default)] new_name: Option<String>, #[serde(default)] new_path: Option<String>, expected_revision: String }
 
-async fn rename_entry(State(store): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Json(b): Json<RenameBody>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn rename_entry(_auth: PlainHttpAuth, State(store): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Json(b): Json<RenameBody>) -> Result<Json<serde_json::Value>, ApiError> {
     let (_, root) = session_ws_root(&store, &id, true)?;
     let src_rel = normalize_rel(&b.path, false)?;
     let dst_rel = if let Some(np) = b.new_path.as_deref().filter(|s| !s.is_empty()) {
@@ -584,8 +558,7 @@ fn rm_recursive_safe(dir: &Path, root_dev: u64, rel: &str) -> Result<(), ApiErro
     Ok(())
 }
 
-async fn delete_entry(State(store): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<DeleteQ>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn delete_entry(_auth: PlainHttpAuth, State(store): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Query(q): Query<DeleteQ>) -> Result<Json<serde_json::Value>, ApiError> {
     let (_, root) = session_ws_root(&store, &id, true)?;
     let rel = normalize_rel(&q.path, false)?;
     let target = walk_no_symlinks(&root, &rel, false)?;
@@ -613,8 +586,7 @@ async fn delete_entry(State(store): State<Arc<ServerStore>>, headers: HeaderMap,
 struct SearchQ { #[serde(default)] q: String, #[serde(default = "d100")] limit: usize, #[serde(default)] content: bool }
 fn d100() -> usize { 100 }
 
-async fn search_workspace(State(store): State<Arc<ServerStore>>, headers: HeaderMap, AxumPath(id): AxumPath<String>, Query(q): Query<SearchQ>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn search_workspace(_auth: PlainHttpAuth, State(store): State<Arc<ServerStore>>, AxumPath(id): AxumPath<String>, Query(q): Query<SearchQ>) -> Result<Json<serde_json::Value>, ApiError> {
     let (archived, root) = session_ws_root(&store, &id, false)?;
     let limit = q.limit.clamp(1, 200);
     let clean = q.q.trim().to_lowercase();
@@ -670,8 +642,7 @@ async fn search_workspace(State(store): State<Arc<ServerStore>>, headers: Header
 struct CompleteWdQ { #[serde(default)] path: String, #[serde(default)] prefix: String, #[serde(default = "d24")] limit: usize }
 fn d24() -> usize { 24 }
 
-async fn complete_working_directory(State(store): State<Arc<ServerStore>>, headers: HeaderMap, Query(q): Query<CompleteWdQ>) -> Result<Json<serde_json::Value>, ApiError> {
-    check_auth(&store, &headers, None)?;
+async fn complete_working_directory(_auth: PlainHttpAuth, Query(q): Query<CompleteWdQ>) -> Result<Json<serde_json::Value>, ApiError> {
     let raw = if !q.path.trim().is_empty() { q.path.trim() } else { q.prefix.trim() };
     if raw.contains('\0') || raw.len() > MAX_PATH_CHARS { return Err(ApiError::plain(StatusCode::BAD_REQUEST, "invalid working directory path")); }
     let limit = q.limit.clamp(1, 50);
@@ -734,6 +705,11 @@ mod tests {
         let (base, cli, auth) = (format!("http://{addr}"), reqwest::Client::new(), ("X-AgentsDock-Token", "secret-tok"));
         let sid = &sess.id;
 
+        // Unauthorized rejected by compile-time PlainHttpAuth extractor
+        let unauth = cli.get(format!("{base}/api/sessions/{sid}/workspace")).send().await.unwrap();
+        assert_eq!(unauth.status(), 401);
+        assert_eq!(unauth.json::<serde_json::Value>().await.unwrap()["detail"], "unauthorized");
+
         assert_eq!(cli.get(format!("{base}/api/sessions/nope/workspace")).header(auth.0, auth.1).send().await.unwrap().status(), 404);
         let info: serde_json::Value = cli.get(format!("{base}/api/sessions/{sid}/workspace")).header(auth.0, auth.1).send().await.unwrap().json().await.unwrap();
         assert_eq!(info["capability_version"], 6);
@@ -771,6 +747,13 @@ mod tests {
         assert_eq!(pr.headers().get("content-range").unwrap(), "bytes 2-5/16");
         assert_eq!(pr.headers().get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(pr.bytes().await.unwrap().as_ref(), b"2345");
+        // Query ?token= works on preview and unsatisfiable range returns workspace_preview_range_unsatisfiable
+        let pr_q = cli.get(format!("{base}/api/sessions/{sid}/workspace/preview?path=img.png&token=secret-tok")).send().await.unwrap();
+        assert_eq!(pr_q.status(), 200);
+        let r416 = cli.get(format!("{base}/api/sessions/{sid}/workspace/preview?path=img.png")).header(auth.0, auth.1).header("Range", "bytes=999-1000").send().await.unwrap();
+        assert_eq!(r416.status(), 416);
+        assert_eq!(r416.headers().get("content-range").unwrap(), "bytes */16");
+        assert_eq!(r416.json::<serde_json::Value>().await.unwrap()["detail"]["code"], "workspace_preview_range_unsatisfiable");
         assert_eq!(cli.head(format!("{base}/api/sessions/{sid}/workspace/preview?path=img.png")).header(auth.0, auth.1).send().await.unwrap().status(), 200);
         let dl = cli.get(format!("{base}/api/sessions/{sid}/workspace/download?path=img.png")).header(auth.0, auth.1).send().await.unwrap();
         assert!(dl.headers().get("content-disposition").unwrap().to_str().unwrap().contains("filename*=UTF-8''img.png"));

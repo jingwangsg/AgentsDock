@@ -1,3 +1,4 @@
+use crate::auth_extractors::{HasServerStore, PlainHttpAuth};
 use crate::store::ServerStore;
 use agentsdock_proto::{Event, Surface};
 use axum::extract::{Path, State};
@@ -51,6 +52,12 @@ pub struct SurfacesFoldersStore {
     state_dir: PathBuf,
     folder_order: Mutex<FolderOrderState>,
     surfaces: Mutex<SurfacesState>,
+}
+
+impl HasServerStore for Arc<SurfacesFoldersStore> {
+    fn server_store(&self) -> &ServerStore {
+        self.store.as_ref()
+    }
 }
 
 impl SurfacesFoldersStore {
@@ -486,18 +493,16 @@ pub fn router_with_state(state: Arc<SurfacesFoldersStore>) -> Router {
         .with_state(state)
 }
 
-async fn get_folder_order(State(st): State<Arc<SurfacesFoldersStore>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn get_folder_order(_auth: PlainHttpAuth, State(st): State<Arc<SurfacesFoldersStore>>) -> Response {
     let (order, revision) = st.get_folder_order();
     Json(serde_json::json!({ "order": order, "revision": revision })).into_response()
 }
 
 async fn put_folder_order(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<SurfacesFoldersStore>>,
-    headers: HeaderMap,
     payload: Result<Json<FolderOrderBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
     match st.put_folder_order(body.order) {
         Ok((order, revision)) => Json(serde_json::json!({ "order": order, "revision": revision })).into_response(),
@@ -505,18 +510,16 @@ async fn put_folder_order(
     }
 }
 
-async fn list_surfaces(State(st): State<Arc<SurfacesFoldersStore>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn list_surfaces(_auth: PlainHttpAuth, State(st): State<Arc<SurfacesFoldersStore>>) -> Response {
     let (surfaces, revision) = st.list_surfaces();
     Json(serde_json::json!({ "surfaces": surfaces, "revision": revision })).into_response()
 }
 
 async fn create_surface(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<SurfacesFoldersStore>>,
-    headers: HeaderMap,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
     match st.create_surface(body) {
         Ok(surface) => Json(serde_json::json!({ "surface": surface })).into_response(),
@@ -525,12 +528,11 @@ async fn create_surface(
 }
 
 async fn patch_surface(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<SurfacesFoldersStore>>,
     Path(surface_id): Path<String>,
-    headers: HeaderMap,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
     match st.patch_surface(&surface_id, body) {
         Ok(surface) => Json(serde_json::json!({ "surface": surface })).into_response(),
@@ -538,8 +540,7 @@ async fn patch_surface(
     }
 }
 
-async fn delete_surface(State(st): State<Arc<SurfacesFoldersStore>>, Path(surface_id): Path<String>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+async fn delete_surface(_auth: PlainHttpAuth, State(st): State<Arc<SurfacesFoldersStore>>, Path(surface_id): Path<String>) -> Response {
     match st.delete_surface(&surface_id) {
         Ok(()) => Json(serde_json::json!({ "deleted": true })).into_response(),
         Err((status, msg)) => json_error(status, msg),
@@ -547,11 +548,10 @@ async fn delete_surface(State(st): State<Arc<SurfacesFoldersStore>>, Path(surfac
 }
 
 async fn reorder_surfaces(
+    _auth: PlainHttpAuth,
     State(st): State<Arc<SurfacesFoldersStore>>,
-    headers: HeaderMap,
     payload: Result<Json<SurfaceOrderBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
     let Json(body) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
     match st.reorder_surfaces(body.ids) {
         Ok((surfaces, revision)) => Json(serde_json::json!({ "surfaces": surfaces, "revision": revision })).into_response(),

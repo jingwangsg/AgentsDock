@@ -192,6 +192,7 @@ impl RuntimeMailHintsBroker {
         next.reset = false;
         next.updated_at = Utc::now().to_rfc3339();
         let _ = tx.send(next.clone());
+        self.store.event_bus().state().bump_mail_hints();
         next
     }
 
@@ -203,6 +204,7 @@ impl RuntimeMailHintsBroker {
         next.reset = false;
         next.updated_at = Utc::now().to_rfc3339();
         let _ = tx.send(next.clone());
+        self.store.event_bus().state().bump_mail_hints();
         next
     }
 

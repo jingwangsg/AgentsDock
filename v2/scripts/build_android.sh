@@ -23,7 +23,8 @@ echo "==> [1/4] Cross-compiling Rust JNI libagentsdock_core.so (aarch64-linux-an
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$TOOLCHAIN/llvm-ar"
   CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-  export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=${ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${HOME}=/home/builder"
+  RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+  export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=${ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${HOME}=/src"
   cargo build --release --target aarch64-linux-android -p agentsdock-android-jni
 )
 SO_OUT="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"

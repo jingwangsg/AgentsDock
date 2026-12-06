@@ -2,12 +2,14 @@
 //! Credential Swap, Pre-Turn Skills Sync Hook, and Structured Proxy Errors (`G-01`).
 
 use crate::auth_middleware::{check_plain_http_auth, extract_ws_subprotocol_token, ApiError};
+use crate::federation_quic::{FedHttpRequest, FederationQuicPool};
 use crate::remote_servers_api::{RemoteServerManager, RemoteServerRecord, PROXY_PREFIX};
 use crate::store::ServerStore;
 use crate::ws_close::{
     close_ws_with_handshake, reject_ws_after_upgrade_owned, WS_CLOSE_POLICY_VIOLATION,
     WS_CLOSE_UNAUTHORIZED,
 };
+use agentsdock_proto::Priority;
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{CloseFrame, Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Path, Request, State};
@@ -33,6 +35,7 @@ pub const TOKEN_SUBPROTOCOL_PREFIX: &str = "agentsdock-token.";
 pub const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const MIN_TUNNEL_BACKOFF_SECS: f64 = 2.0;
 pub const MAX_TUNNEL_BACKOFF_SECS: f64 = 10.0;
+pub const PROXY_TRANSPORT_HEADER: &str = "x-agentsdock-proxy-transport";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -306,15 +309,116 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
     let up_headers = build_upstream_headers(&parts.headers, &server.token, false);
     let up_query = swap_token_query(raw_query, &server.token);
     let lane = classify_http_lane(&parts.method, clean_path);
-    if let Some(down_err) = state.tunnels.lane_down_error(&server.id, lane) {
-        if lane == TunnelLane::Main || state.tunnels.lane_down_error(&server.id, TunnelLane::Main).is_some() {
-            return proxy_err(StatusCode::BAD_GATEWAY, "remote_unreachable", &remote_id, down_err, true, state.manager.tunnel_status(&server.id));
+    let quic_target = server.quic_federation_target();
+    if quic_target.is_none() {
+        if let Some(down_err) = state.tunnels.lane_down_error(&server.id, lane) {
+            if lane == TunnelLane::Main || state.tunnels.lane_down_error(&server.id, TunnelLane::Main).is_some() {
+                return proxy_err(StatusCode::BAD_GATEWAY, "remote_unreachable", &remote_id, down_err, true, state.manager.tunnel_status(&server.id));
+            }
         }
     }
     let body_bytes = match to_bytes(body, MAX_PROXY_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => return proxy_err(StatusCode::BAD_REQUEST, "remote_proxy_error", &remote_id, e.to_string(), false, None),
     };
+
+    if let Some(ref target) = quic_target {
+        let path_and_query = if up_query.is_empty() {
+            format!("/{clean_path}")
+        } else {
+            format!("/{clean_path}?{up_query}")
+        };
+        let priority = match lane {
+            TunnelLane::Bulk => Priority::P3InteractiveBulk as u8,
+            TunnelLane::Surface => Priority::P2Metadata as u8,
+            TunnelLane::Main | TunnelLane::Stream => Priority::P1ActiveStream as u8,
+        };
+        let fed_req = FedHttpRequest {
+            auth_token: server.token.clone(),
+            method: parts.method.as_str().to_string(),
+            path_and_query,
+            headers: up_headers.clone(),
+            priority,
+            body: if matches!(parts.method, Method::GET | Method::HEAD) {
+                Vec::new()
+            } else {
+                body_bytes.to_vec()
+            },
+        };
+        match FederationQuicPool::global()
+            .proxy_http_with_timeout(target, fed_req, state.request_timeout)
+            .await
+        {
+            Ok(fed_resp) => {
+                let status = StatusCode::from_u16(fed_resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                if status == StatusCode::UNAUTHORIZED && has_upstream_credential(&up_headers, &up_query) {
+                    let is_health = parts.method == Method::GET && clean_path == "api/health";
+                    let rejected = is_health || {
+                        let probe_req = FedHttpRequest {
+                            auth_token: server.token.clone(),
+                            method: "GET".into(),
+                            path_and_query: "/api/health".into(),
+                            headers: vec![("X-AgentsDock-Token".into(), server.token.clone())],
+                            priority: Priority::P2Metadata as u8,
+                            body: Vec::new(),
+                        };
+                        FederationQuicPool::global()
+                            .proxy_http_with_timeout(target, probe_req, Duration::from_secs(5))
+                            .await
+                            .is_ok_and(|r| r.status == StatusCode::UNAUTHORIZED.as_u16())
+                    };
+                    if rejected {
+                        state.manager.mark_auth_mismatch(&server.id);
+                        let mut err_resp = proxy_err(
+                            StatusCode::BAD_GATEWAY,
+                            "remote_auth_mismatch",
+                            &remote_id,
+                            REMOTE_AUTH_MISMATCH_MESSAGE,
+                            false,
+                            None,
+                        );
+                        err_resp.headers_mut().insert(
+                            HeaderName::from_static(PROXY_TRANSPORT_HEADER),
+                            HeaderValue::from_static("quic-mux"),
+                        );
+                        return err_resp;
+                    }
+                } else if status == StatusCode::OK && parts.method == Method::GET && clean_path == "api/health" {
+                    state.manager.clear_auth_mismatch(&server.id);
+                }
+                let mut resp_headers = HeaderMap::new();
+                for (k, v) in &fed_resp.headers {
+                    if !is_hop_by_hop(&k.to_ascii_lowercase()) {
+                        if let (Ok(hn), Ok(hv)) = (
+                            HeaderName::from_bytes(k.as_bytes()),
+                            HeaderValue::from_str(v),
+                        ) {
+                            resp_headers.append(hn, hv);
+                        }
+                    }
+                }
+                resp_headers.insert(
+                    HeaderName::from_static(PROXY_TRANSPORT_HEADER),
+                    HeaderValue::from_static("quic-mux"),
+                );
+                return (status, resp_headers, fed_resp.body).into_response();
+            }
+            Err(err) => {
+                FederationQuicPool::global().record_fallback();
+                tracing::warn!(
+                    "QUIC federation proxy failed for remote {} ({}); falling back to HTTP/SSH tunnel",
+                    server.id,
+                    err
+                );
+                if let Some(down_err) = state.tunnels.lane_down_error(&server.id, lane) {
+                    if lane == TunnelLane::Main || state.tunnels.lane_down_error(&server.id, TunnelLane::Main).is_some() {
+                        return proxy_err(StatusCode::BAD_GATEWAY, "remote_unreachable", &remote_id, down_err, true, state.manager.tunnel_status(&server.id));
+                    }
+                }
+            }
+        }
+    }
+
     let send_once = |target_lane: TunnelLane| {
         let base = state.target_base_http(&server, target_lane);
         let url = if up_query.is_empty() { format!("{base}/{clean_path}") } else { format!("{base}/{clean_path}?{up_query}") };
@@ -356,6 +460,10 @@ async fn handle_http_proxy(state: Arc<RemoteProxyState>, remote_id: String, path
             }
         }
     }
+    resp_headers.insert(
+        HeaderName::from_static(PROXY_TRANSPORT_HEADER),
+        HeaderValue::from_static("http-tunnel"),
+    );
     (status, resp_headers, upstream.bytes().await.unwrap_or_default()).into_response()
 }
 
@@ -569,5 +677,256 @@ mod tests {
 
         srv.abort();
         up_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn two_hub_live_quic_mux_remote_proxy_credential_swap_and_http_fallback() {
+        use crate::http_compat::build_router;
+        use crate::quic_api::serve_quic_with_router;
+        use agentsdock_proto::{QuicServer, QuicServerConfig};
+
+        // Start Hub B (real Rust Hub: ServerStore + Axum HTTP router + QUIC server with router).
+        let dir_b = tempfile::tempdir().unwrap();
+        let db_b = dir_b.path().join("hub_b.sqlite3");
+        let tok_b = "hub-b-federation-token-0123456789abcdef";
+        let store_b = Arc::new(
+            ServerStore::open(db_b.to_str().unwrap(), "Hub B".into(), tok_b.into()).unwrap(),
+        );
+        let http_l_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr_b = http_l_b.local_addr().unwrap();
+        store_b.set_http_port(http_addr_b.port());
+        let router_b = build_router(store_b.clone());
+        let router_b_quic = router_b.clone();
+        let http_srv_b = tokio::spawn(async move {
+            let _ = axum::serve(http_l_b, router_b).await;
+        });
+        let quic_srv_b = Arc::new(
+            QuicServer::bind(QuicServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                server_name: "agentsdock.local".into(),
+            })
+            .unwrap(),
+        );
+        let quic_addr_b = quic_srv_b.local_addr().unwrap();
+        let quic_fp_b = quic_srv_b.cert_fingerprint_sha256().to_string();
+        store_b.set_quic_port(quic_addr_b.port());
+        store_b.set_quic_cert_fingerprint(quic_fp_b.clone());
+        let quic_task_b = tokio::spawn(serve_quic_with_router(
+            quic_srv_b.clone(),
+            store_b.clone(),
+            Some(db_b),
+            Some(router_b_quic),
+        ));
+
+        // Start Hub A (real Rust Hub with admin + remote proxy + QUIC server).
+        let dir_a = tempfile::tempdir().unwrap();
+        let db_a = dir_a.path().join("hub_a.sqlite3");
+        let tok_a = "hub-a-federation-token-0123456789abcdef";
+        let store_a = Arc::new(
+            ServerStore::open(db_a.to_str().unwrap(), "Hub A".into(), tok_a.into()).unwrap(),
+        );
+        let http_l_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr_a = http_l_a.local_addr().unwrap();
+        store_a.set_http_port(http_addr_a.port());
+        let router_a = build_router(store_a.clone());
+        let router_a_quic = router_a.clone();
+        let http_srv_a = tokio::spawn(async move {
+            let _ = axum::serve(http_l_a, router_a).await;
+        });
+        let quic_srv_a = Arc::new(
+            QuicServer::bind(QuicServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                server_name: "agentsdock.local".into(),
+            })
+            .unwrap(),
+        );
+        let quic_addr_a = quic_srv_a.local_addr().unwrap();
+        let quic_fp_a = quic_srv_a.cert_fingerprint_sha256().to_string();
+        store_a.set_quic_port(quic_addr_a.port());
+        store_a.set_quic_cert_fingerprint(quic_fp_a);
+        let quic_task_a = tokio::spawn(serve_quic_with_router(
+            quic_srv_a.clone(),
+            store_a.clone(),
+            Some(db_a),
+            Some(router_a_quic),
+        ));
+
+        let client = reqwest::Client::new();
+
+        // 1. Register Hub B on Hub A with QUIC port + cert fingerprint (pointing ssh_host at a
+        //    non-HTTP SSH alias with an unused local_port so traffic MUST travel via QUIC MuxTunnel!).
+        let reg_good: Value = client
+            .post(format!("http://{http_addr_a}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&json!({
+                "name": "Hub B QUIC",
+                "ssh_host": "oci@hub-b-pod",
+                "install_dir": "~/.agentsdock-server",
+                "remote_port": http_addr_b.port(),
+                "token": tok_b,
+                "quic_host": "127.0.0.1",
+                "quic_port": quic_addr_b.port(),
+                "quic_cert_fingerprint": quic_fp_b,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let good_id = reg_good["id"].as_str().unwrap().to_string();
+        assert_eq!(reg_good["transport_status"], "quic_mux");
+
+        // Verify remote status reports quic_mux and live Hub B health over QUIC.
+        let status_body: Value = client
+            .get(format!("http://{http_addr_a}{ADMIN_PATH}/{good_id}/status"))
+            .header("X-AgentsDock-Token", tok_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_body["transport_status"], "quic_mux");
+        assert_eq!(status_body["tunnel"]["transport_status"], "quic_mux");
+        assert_eq!(status_body["health"]["server_name"], "Hub B");
+
+        // 2. Proxy GET /api/health through Hub A -> Hub B over QUIC MuxTunnel.
+        let health_resp = client
+            .get(format!("http://{http_addr_a}{PROXY_PREFIX}/{good_id}/api/health"))
+            .header("Authorization", format!("Bearer {tok_a}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        assert_eq!(
+            health_resp
+                .headers()
+                .get(PROXY_TRANSPORT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("quic-mux")
+        );
+        let health_json: Value = health_resp.json().await.unwrap();
+        assert_eq!(health_json["server_name"], "Hub B");
+
+        // 3. Proxy POST /api/sessions through Hub A -> Hub B over QUIC MuxTunnel (credential swap!).
+        let create_resp = client
+            .post(format!("http://{http_addr_a}{PROXY_PREFIX}/{good_id}/api/sessions"))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&json!({ "title": "Federated Over QUIC", "backend": "claude" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            create_resp.status() == StatusCode::OK || create_resp.status() == StatusCode::CREATED,
+            "unexpected status: {}",
+            create_resp.status()
+        );
+        assert_eq!(
+            create_resp
+                .headers()
+                .get(PROXY_TRANSPORT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("quic-mux")
+        );
+        let created_sess: Value = create_resp.json().await.unwrap();
+        let created_sid = created_sess["id"].as_str().unwrap();
+        let persisted_b = store_b.get_session(created_sid).unwrap().unwrap();
+        assert_eq!(persisted_b.title, "Federated Over QUIC");
+
+        // 4. Reject bad Hub A client token with 401.
+        let bad_hub_tok = client
+            .get(format!("http://{http_addr_a}{PROXY_PREFIX}/{good_id}/api/health"))
+            .header("X-AgentsDock-Token", "wrong-hub-a-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_hub_tok.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Reject bad Hub B remote token over QUIC with 502 remote_auth_mismatch.
+        let reg_bad: Value = client
+            .post(format!("http://{http_addr_a}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&json!({
+                "name": "Hub B Bad Token",
+                "ssh_host": "oci@hub-b-bad",
+                "install_dir": "~/.agentsdock-server",
+                "remote_port": http_addr_b.port(),
+                "token": "wrong-hub-b-token-0123456789abcdef0123",
+                "quic_host": "127.0.0.1",
+                "quic_port": quic_addr_b.port(),
+                "quic_cert_fingerprint": quic_fp_b,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bad_id = reg_bad["id"].as_str().unwrap();
+        let bad_resp = client
+            .post(format!("http://{http_addr_a}{PROXY_PREFIX}/{bad_id}/api/sessions"))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&json!({ "title": "Should Fail", "backend": "claude" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            bad_resp
+                .headers()
+                .get(PROXY_TRANSPORT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("quic-mux")
+        );
+        let bad_json: Value = bad_resp.json().await.unwrap();
+        assert_eq!(bad_json["detail"]["code"], "remote_auth_mismatch");
+
+        // 6. Transparent fallback to HTTP when QUIC target is unreachable / handshake rejected!
+        let reg_fallback: Value = client
+            .post(format!("http://{http_addr_a}{ADMIN_PATH}"))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&json!({
+                "name": "Hub B Fallback",
+                "ssh_host": format!("http://{http_addr_b}"),
+                "install_dir": "~/.agentsdock-server",
+                "remote_port": http_addr_b.port(),
+                "token": tok_b,
+                "quic_host": "127.0.0.1",
+                "quic_port": quic_addr_b.port(),
+                "quic_cert_fingerprint": "00".repeat(32),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let fb_id = reg_fallback["id"].as_str().unwrap();
+        let fb_before = FederationQuicPool::global().stats().fallback_count;
+        let fb_resp = client
+            .get(format!("http://{http_addr_a}{PROXY_PREFIX}/{fb_id}/api/health"))
+            .header("X-AgentsDock-Token", tok_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fb_resp.status(), StatusCode::OK);
+        assert_eq!(
+            fb_resp
+                .headers()
+                .get(PROXY_TRANSPORT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("http-tunnel")
+        );
+        let fb_json: Value = fb_resp.json().await.unwrap();
+        assert_eq!(fb_json["server_name"], "Hub B");
+        assert!(FederationQuicPool::global().stats().fallback_count > fb_before);
+
+        quic_srv_a.close();
+        quic_srv_b.close();
+        quic_task_a.abort();
+        quic_task_b.abort();
+        http_srv_a.abort();
+        http_srv_b.abort();
     }
 }

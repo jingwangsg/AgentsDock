@@ -9,8 +9,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Fast synchronous path for built-in Rust helper CLI (`agentsdock-server-rs helper ...`):
+    // skips Tokio runtime & logging startup for sub-5ms execution over `$STATE_DIR/helper.sock`.
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("helper") {
+        let code = agentsdock_server_rs::helper_cli::run_helper_cli(&raw_args[2..]);
+        std::process::exit(code);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     // 1. Load ~/.config/agents-server/env BEFORE resolving any CLI/env settings.
     let loaded_env_keys = load_config_env();
 

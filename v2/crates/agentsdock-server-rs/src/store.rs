@@ -190,6 +190,8 @@ pub struct ServerStore {
     /// Per-session bounded broadcast channel: slow consumers lag & catch up from SQLite
     /// instead of blocking other viewers or disabling transport backpressure!
     event_hub: Mutex<HashMap<String, broadcast::Sender<Event>>>,
+    /// Unified zero-copy `Arc<SafeWireEvent>` broadcast bus + `tokio::sync::watch` revision hub.
+    event_bus: Arc<crate::event_bus::EventBus>,
     summary_tx: broadcast::Sender<Session>,
 }
 
@@ -406,6 +408,7 @@ impl ServerStore {
             sessions_cache: RwLock::new(None),
             health_cache: RwLock::new(None),
             event_hub: Mutex::new(HashMap::new()),
+            event_bus: Arc::new(crate::event_bus::EventBus::new()),
             summary_tx,
         })
     }
@@ -438,6 +441,9 @@ impl ServerStore {
                 counts.insert(sid.clone(), alerts.len());
             }
         }
+        drop(counts);
+        self.event_bus.state().bump_emergency();
+        self.event_bus.state().bump_health();
     }
 
     pub fn total_unacknowledged_emergency_count(&self) -> usize {
@@ -491,6 +497,8 @@ impl ServerStore {
 
     pub fn set_surfaces_revision(&self, rev: u64) {
         self.surfaces_revision.store(rev, Ordering::Release);
+        self.event_bus.state().bump_surfaces();
+        self.event_bus.state().bump_health();
     }
 
     pub fn folder_order_revision(&self) -> u64 {
@@ -499,6 +507,8 @@ impl ServerStore {
 
     pub fn set_folder_order_revision(&self, rev: u64) {
         self.folder_order_revision.store(rev, Ordering::Release);
+        self.event_bus.state().bump_folder_order();
+        self.event_bus.state().bump_health();
     }
 
     pub fn group_chats_revision(&self) -> u64 {
@@ -762,9 +772,23 @@ impl ServerStore {
             }),
         );
         caps.insert("working_directory_completion".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("workspace_git_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("terminal_tmux_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("tmux".into(), serde_json::json!({ "available": true }));
+        caps.insert("workspace_git_v1".into(), serde_json::json!({ "available": true, "version": 1, "engine": "gix" }));
+        caps.insert("terminal_tmux_v1".into(), serde_json::json!({ "available": true, "version": 1, "engine": "native_mux" }));
+        caps.insert("tmux".into(), serde_json::json!({ "available": true, "native_mux": true }));
+        caps.insert(
+            "rust_native_v2".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 2,
+                "event_bus": "arc_safe_wire_watch",
+                "meta_db": "unified_wal_pool",
+                "git_engine": "gix",
+                "canvas_compiler": "oxc",
+                "helper_transport": "uds_0600",
+                "terminal_mux": "native_inproc",
+                "federation_transport": "quic_mux"
+            }),
+        );
         caps.insert(
             "port_forwarding_v1".into(),
             serde_json::json!({
@@ -1618,8 +1642,13 @@ impl ServerStore {
 
         let tx = self.session_channel(session_id);
         let _ = tx.send(written_ev.clone());
+        if self.event_bus.receiver_count() > 0 {
+            self.event_bus.publish_event(session_id, &written_ev);
+        }
         if push_summary {
             let _ = self.summary_tx.send(sess);
+            self.event_bus.state().bump_summary();
+            self.event_bus.state().bump_health();
         }
         let refresh_emergency = matches!(
             written_ev.event_type.as_str(),
@@ -1634,6 +1663,9 @@ impl ServerStore {
             } else {
                 counts.remove(session_id);
             }
+            drop(counts);
+            self.event_bus.state().bump_emergency();
+            self.event_bus.state().bump_health();
         }
         Ok(written_ev)
     }
@@ -2369,6 +2401,14 @@ impl ServerStore {
 
     pub fn subscribe_session(&self, session_id: &str) -> broadcast::Receiver<Event> {
         self.session_channel(session_id).subscribe()
+    }
+
+    pub fn event_bus(&self) -> &crate::event_bus::EventBus {
+        &self.event_bus
+    }
+
+    pub fn subscribe_wire_events(&self) -> broadcast::Receiver<Arc<crate::event_bus::SafeWireEvent>> {
+        self.event_bus.subscribe()
     }
 
     pub fn subscribe_summaries(&self) -> broadcast::Receiver<Session> {

@@ -163,6 +163,59 @@ impl PtySession {
         *self.dims.lock()
     }
 
+    pub fn current_size(&self) -> (u16, u16) {
+        self.dimensions()
+    }
+
+    pub fn clear_scrollback(&self) {
+        self.scrollback.lock().clear();
+    }
+
+    /// Captures up to `lines` clean plain-text lines from the VT100 screen state, prepending
+    /// ANSI-stripped scrolled-off lines from the bounded scrollback buffer when `lines` exceeds
+    /// the current viewport height.
+    pub fn capture_text(&self, lines: usize) -> String {
+        let limit = lines.max(1);
+        let mut empty_prev = Vec::new();
+        let snap = self.vt.lock().take_diff_against(&mut empty_prev, true);
+        let mut screen_rows: Vec<String> = vec![String::new(); snap.rows as usize];
+        for row in snap.changed_rows {
+            if let Some(slot) = screen_rows.get_mut(row.row as usize) {
+                *slot = row.text;
+            }
+        }
+        while screen_rows.last().is_some_and(|l| l.is_empty()) {
+            screen_rows.pop();
+        }
+
+        let combined = if limit > screen_rows.len() {
+            let raw = self.scrollback.lock().clone();
+            let sb_lines = strip_ansi_to_lines(&raw);
+            if sb_lines.len() > screen_rows.len() {
+                if let Some((offset, first_non_empty)) =
+                    screen_rows.iter().enumerate().find(|(_, l)| !l.is_empty())
+                {
+                    if let Some(anchor) = sb_lines.iter().rposition(|l| l == first_non_empty) {
+                        let mut merged = sb_lines[..anchor].to_vec();
+                        merged.extend_from_slice(&screen_rows[offset..]);
+                        merged
+                    } else {
+                        screen_rows
+                    }
+                } else {
+                    sb_lines
+                }
+            } else {
+                screen_rows
+            }
+        } else {
+            screen_rows
+        };
+
+        let start = combined.len().saturating_sub(limit);
+        combined[start..].join("\n")
+    }
+
     pub fn subscribe_exit(&self) -> watch::Receiver<bool> {
         self.exit_tx.subscribe()
     }
@@ -216,5 +269,112 @@ impl PtySession {
 
     pub fn subscribe_raw(&self) -> broadcast::Receiver<Vec<u8>> {
         self.raw_tx.subscribe()
+    }
+}
+
+fn strip_ansi_to_lines(raw: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut chars = text.chars().peekable();
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    let _ = chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => {
+                while chars.peek() == Some(&'\r') {
+                    chars.next();
+                }
+                if !matches!(chars.peek(), Some('\n') | None) {
+                    cur.clear();
+                }
+            }
+            '\n' => {
+                lines.push(cur.trim_end().to_string());
+                cur.clear();
+            }
+            '\x08' => {
+                cur.pop();
+            }
+            c if c == '\t' || !c.is_control() => cur.push(c),
+            _ => {}
+        }
+    }
+    if !cur.trim_end().is_empty() {
+        lines.push(cur.trim_end().to_string());
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn pty_capture_text_reads_vt_and_scrollback_cleanly() {
+        let pty = PtySession::spawn_command(
+            "pty_cap_test",
+            "/bin/sh",
+            &["-c", "i=1; while [ $i -le 25 ]; do printf '\\033[32mline_%02d\\033[0m\\r\\n' $i; i=$((i+1)); done; exit 0"],
+            80,
+            10,
+            None,
+        )
+        .unwrap();
+        let mut exit_rx = pty.subscribe_exit();
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while !*exit_rx.borrow() {
+                if exit_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert_eq!(pty.current_size(), (80, 10));
+        assert!(!pty.is_alive());
+        let cap_all = pty.capture_text(50);
+        assert!(cap_all.contains("line_01"), "missing scrolled-off line_01 in:\n{cap_all}");
+        assert!(cap_all.contains("line_25"), "missing viewport line_25 in:\n{cap_all}");
+        assert!(!cap_all.contains("\x1b["), "ANSI escape leaked into capture_text");
+
+        let cap_tail = pty.capture_text(5);
+        assert!(cap_tail.contains("line_25"));
+        assert!(!cap_tail.contains("line_01"));
+
+        pty.clear_scrollback();
+        assert!(pty.scrollback_snapshot().is_empty());
     }
 }
