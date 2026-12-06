@@ -288,7 +288,7 @@ impl ServerLifecycleManager {
             phase: "idle".into(), current_version: RELEASE_VERSION.into(), channel: if RELEASE_VERSION.contains("-beta.") { "beta".into() } else { "stable".into() },
             target_version: None, available_version: None, schedule_id: None, update_id: None, message: None, updated_at: Utc::now().to_rfc3339(),
         });
-        let inst = store.health().ok().and_then(|h| h.server_instance_id).unwrap_or_else(|| "boot_unknown".into());
+        let inst = store.server_instance_id().to_string();
         let maintenance = ExecutionMaintenanceState::new(admin_dir.join("execution-maintenance.json"), inst);
         Arc::new(Self {
             store, state_dir, mutation_gate: UnsafeMutationGate::new(), release_pubkey: pubkey,
@@ -301,7 +301,7 @@ impl ServerLifecycleManager {
         let svc = detect_managed_service_kind(&d).map(ToString::to_string);
         Self::new(store, d, svc, None, None)
     }
-    pub fn server_instance_id(&self) -> String { self.store.health().ok().and_then(|h| h.server_instance_id).unwrap_or_default() }
+    pub fn server_instance_id(&self) -> String { self.store.server_instance_id().to_string() }
     pub fn blocker_snapshot(&self) -> Value {
         let active_runs = self.store.health().map(|h| h.active.len()).unwrap_or(0);
         let active_mutations = self.mutation_gate.active_lease_count();

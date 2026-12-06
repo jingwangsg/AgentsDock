@@ -12,11 +12,12 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path as StdPath, PathBuf};
@@ -27,183 +28,24 @@ pub const DEFAULT_ATTACHMENT_CACHE_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 
 pub const SECURE_PEERS_PREFIX: &str = "/api/admin/secure-peers/v1";
 
 // ============================================================================
-// Pure-Rust RFC 8032 Ed25519 Sign & Verify (reused by `server_lifecycle.rs`)
+// Constant-Time RFC 8032 Ed25519 Sign & Verify (reused by `server_lifecycle.rs`)
 // ============================================================================
 
-const MASK51: u64 = (1u64 << 51) - 1;
-const ED25519_L: [u8; 32] = [
-    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
-];
-
-#[derive(Clone, Copy, Debug)]
-struct Fe([u64; 5]);
-
-impl Fe {
-    const ZERO: Fe = Fe([0; 5]);
-    const ONE: Fe = Fe([1, 0, 0, 0, 0]);
-    fn from_u64(v: u64) -> Self { Fe([v & MASK51, v >> 51, 0, 0, 0]) }
-    fn reduce(mut a: [u64; 5]) -> Self {
-        for _ in 0..2 {
-            let mut c = a[0] >> 51; a[0] &= MASK51;
-            a[1] += c; c = a[1] >> 51; a[1] &= MASK51;
-            a[2] += c; c = a[2] >> 51; a[2] &= MASK51;
-            a[3] += c; c = a[3] >> 51; a[3] &= MASK51;
-            a[4] += c; c = a[4] >> 51; a[4] &= MASK51;
-            a[0] += c * 19;
-        }
-        Fe(a)
-    }
-    fn add(self, o: Self) -> Self { Self::reduce([self.0[0] + o.0[0], self.0[1] + o.0[1], self.0[2] + o.0[2], self.0[3] + o.0[3], self.0[4] + o.0[4]]) }
-    fn sub(self, o: Self) -> Self {
-        let (p0, pi) = ((1u64 << 52) - 38, (1u64 << 52) - 2);
-        Self::reduce([self.0[0] + p0 - o.0[0], self.0[1] + pi - o.0[1], self.0[2] + pi - o.0[2], self.0[3] + pi - o.0[3], self.0[4] + pi - o.0[4]])
-    }
-    fn neg(self) -> Self { Self::ZERO.sub(self) }
-    fn mul(self, o: Self) -> Self {
-        let mut t = [0u128; 9];
-        for i in 0..5 { for j in 0..5 { t[i + j] += (self.0[i] as u128) * (o.0[j] as u128); } }
-        let mut r = [t[0] + 19 * t[5], t[1] + 19 * t[6], t[2] + 19 * t[7], t[3] + 19 * t[8], t[4]];
-        let mut c = r[0] >> 51; r[0] &= MASK51 as u128;
-        r[1] += c; c = r[1] >> 51; r[1] &= MASK51 as u128;
-        r[2] += c; c = r[2] >> 51; r[2] &= MASK51 as u128;
-        r[3] += c; c = r[3] >> 51; r[3] &= MASK51 as u128;
-        r[4] += c; c = r[4] >> 51; r[4] &= MASK51 as u128;
-        r[0] += c * 19; c = r[0] >> 51; r[0] &= MASK51 as u128; r[1] += c;
-        Self::reduce([r[0] as u64, r[1] as u64, r[2] as u64, r[3] as u64, r[4] as u64])
-    }
-    fn sq(self) -> Self { self.mul(self) }
-    fn pow_bytes(self, exp: &[u8; 32]) -> Self {
-        let (mut acc, mut base) = (Self::ONE, self);
-        for &byte in exp { for bit in 0..8 { if (byte >> bit) & 1 == 1 { acc = acc.mul(base); } base = base.sq(); } }
-        acc
-    }
-    fn inv(self) -> Self { let mut e = [0xffu8; 32]; e[0] = 0xeb; e[31] = 0x7f; self.pow_bytes(&e) }
-    fn from_bytes(b: &[u8; 32]) -> Self {
-        let load = |off: usize| -> u64 { let mut buf = [0u8; 8]; let n = (32 - off).min(8); buf[..n].copy_from_slice(&b[off..off + n]); u64::from_le_bytes(buf) };
-        Fe([load(0) & MASK51, (load(6) >> 3) & MASK51, (load(12) >> 6) & MASK51, (load(19) >> 1) & MASK51, (load(25) >> 4) & MASK51])
-    }
-    fn to_bytes(self) -> [u8; 32] {
-        let mut h = Self::reduce(self.0).0;
-        let mut q = (h[0] + 19) >> 51;
-        q = (h[1] + q) >> 51; q = (h[2] + q) >> 51; q = (h[3] + q) >> 51; q = (h[4] + q) >> 51;
-        h[0] += 19 * q;
-        let mut c = h[0] >> 51; h[0] &= MASK51; h[1] += c; c = h[1] >> 51; h[1] &= MASK51;
-        h[2] += c; c = h[2] >> 51; h[2] &= MASK51; h[3] += c; c = h[3] >> 51; h[3] &= MASK51; h[4] += c; h[4] &= MASK51;
-        let mut out = [0u8; 32];
-        for (idx, &val) in h.iter().enumerate() {
-            let base = idx * 51;
-            for i in 0..51 { if (val >> i) & 1 == 1 { out[(base + i) / 8] |= 1u8 << ((base + i) % 8); } }
-        }
-        out
-    }
-}
-
-fn ed_d() -> Fe { Fe::from_u64(121665).neg().mul(Fe::from_u64(121666).inv()) }
-
-#[derive(Clone, Copy)]
-struct Point { x: Fe, y: Fe, z: Fe, t: Fe }
-
-impl Point {
-    const ID: Point = Point { x: Fe::ZERO, y: Fe::ONE, z: Fe::ONE, t: Fe::ZERO };
-    fn add(self, o: Self) -> Self {
-        let (a, b) = (self.y.sub(self.x).mul(o.y.sub(o.x)), self.y.add(self.x).mul(o.y.add(o.x)));
-        let (c, d) = (self.t.mul(ed_d().add(ed_d())).mul(o.t), self.z.mul(o.z).add(self.z.mul(o.z)));
-        let (e, f, g, h) = (b.sub(a), d.sub(c), d.add(c), b.add(a));
-        Point { x: e.mul(f), y: g.mul(h), t: e.mul(h), z: f.mul(g) }
-    }
-    fn scalar_mul(self, s: &[u8; 32]) -> Self {
-        let (mut acc, mut cur) = (Self::ID, self);
-        for &byte in s { for bit in 0..8 { if (byte >> bit) & 1 == 1 { acc = acc.add(cur); } cur = cur.add(cur); } }
-        acc
-    }
-    fn compress(self) -> [u8; 32] {
-        let zi = self.z.inv();
-        let (x, mut y) = (self.x.mul(zi).to_bytes(), self.y.mul(zi).to_bytes());
-        y[31] |= (x[0] & 1) << 7; y
-    }
-    fn decompress(b: &[u8; 32]) -> Option<Self> {
-        let (sign, mut yb) = ((b[31] >> 7) & 1, *b); yb[31] &= 0x7f;
-        let y = Fe::from_bytes(&yb);
-        if y.to_bytes() != yb { return None; }
-        let y2 = y.sq();
-        let (u, v) = (y2.sub(Fe::ONE), ed_d().mul(y2).add(Fe::ONE));
-        let (v3, mut e) = (v.sq().mul(v), [0xffu8; 32]); e[0] = 0xfd; e[31] = 0x0f;
-        let mut x = u.mul(v3).mul(u.mul(v3.sq().mul(v)).pow_bytes(&e));
-        let vx2 = v.mul(x.sq());
-        if vx2.to_bytes() != u.to_bytes() {
-            let mut pe = [0xffu8; 32]; pe[0] = 0xfb; pe[31] = 0x1f;
-            if vx2.to_bytes() == u.neg().to_bytes() { x = x.mul(Fe::from_u64(2).pow_bytes(&pe)); } else { return None; }
-        }
-        let xb = x.to_bytes();
-        if xb == [0u8; 32] && sign == 1 { return None; }
-        if (xb[0] & 1) != sign { x = x.neg(); }
-        Some(Point { x, y, z: Fe::ONE, t: x.mul(y) })
-    }
-    fn base() -> Self { Self::decompress(&Fe::from_u64(4).mul(Fe::from_u64(5).inv()).to_bytes()).unwrap() }
-}
-
-fn scalar_ge_l(a: &[u8; 32]) -> bool {
-    for i in (0..32).rev() { if a[i] != ED25519_L[i] { return a[i] > ED25519_L[i]; } }
-    true
-}
-fn scalar_reduce_64(input: &[u8; 64]) -> [u8; 32] {
-    let mut rem = [0u8; 33];
-    for bit_idx in (0..512).rev() {
-        let mut carry = (input[bit_idx / 8] >> (bit_idx % 8)) & 1;
-        for byte in rem.iter_mut() { let n = (*byte << 1) | carry; carry = *byte >> 7; *byte = n; }
-        if rem[32] > 0 || scalar_ge_l(&rem[..32].try_into().unwrap()) {
-            let mut borrow = 0u16;
-            for i in 0..32 {
-                let d = (rem[i] as u16) + 256 - (ED25519_L[i] as u16) - borrow;
-                rem[i] = (d & 0xff) as u8; borrow = u16::from(d < 256);
-            }
-            rem[32] = rem[32].wrapping_sub(borrow as u8);
-        }
-    }
-    rem[..32].try_into().unwrap()
-}
-fn scalar_mul_add_mod_l(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
-    let mut prod = [0u8; 64];
-    for i in 0..32 {
-        let mut carry = 0u32;
-        for j in 0..32 { let s = (prod[i + j] as u32) + (a[i] as u32) * (b[j] as u32) + carry; prod[i + j] = (s & 0xff) as u8; carry = s >> 8; }
-        prod[i + 32] = (prod[i + 32] as u32 + carry) as u8;
-    }
-    let mut carry = 0u16;
-    for i in 0..32 { let s = (prod[i] as u16) + (c[i] as u16) + carry; prod[i] = (s & 0xff) as u8; carry = s >> 8; }
-    let mut idx = 32;
-    while carry > 0 && idx < 64 { let s = (prod[idx] as u16) + carry; prod[idx] = (s & 0xff) as u8; carry = s >> 8; idx += 1; }
-    scalar_reduce_64(&prod)
-}
-
 pub fn ed25519_pubkey_from_seed(seed: &[u8; 32]) -> [u8; 32] {
-    let h = Sha512::digest(seed);
-    let mut a: [u8; 32] = h[..32].try_into().unwrap();
-    a[0] &= 248; a[31] &= 127; a[31] |= 64;
-    Point::base().scalar_mul(&a).compress()
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
+
 pub fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> ([u8; 32], [u8; 64]) {
-    let h = Sha512::digest(seed);
-    let mut a: [u8; 32] = h[..32].try_into().unwrap();
-    a[0] &= 248; a[31] &= 127; a[31] |= 64;
-    let pk = Point::base().scalar_mul(&a).compress();
-    let mut rh = Sha512::new(); rh.update(&h[32..64]); rh.update(msg);
-    let r = scalar_reduce_64(&rh.finalize().into());
-    let big_r = Point::base().scalar_mul(&r).compress();
-    let mut kh = Sha512::new(); kh.update(&big_r); kh.update(&pk); kh.update(msg);
-    let k = scalar_reduce_64(&kh.finalize().into());
-    let s = scalar_mul_add_mod_l(&k, &a, &r);
-    let mut sig = [0u8; 64]; sig[..32].copy_from_slice(&big_r); sig[32..64].copy_from_slice(&s);
+    let sk = SigningKey::from_bytes(seed);
+    let pk = sk.verifying_key().to_bytes();
+    let sig = sk.sign(msg).to_bytes();
     (pk, sig)
 }
+
 pub fn ed25519_verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
-    let (r_bytes, s_bytes): ([u8; 32], [u8; 32]) = (sig[..32].try_into().unwrap(), sig[32..64].try_into().unwrap());
-    if scalar_ge_l(&s_bytes) { return false; }
-    let (Some(a_pt), Some(r_pt)) = (Point::decompress(pk), Point::decompress(&r_bytes)) else { return false; };
-    let mut kh = Sha512::new(); kh.update(&r_bytes); kh.update(pk); kh.update(msg);
-    let k = scalar_reduce_64(&kh.finalize().into());
-    Point::base().scalar_mul(&s_bytes).compress() == r_pt.add(a_pt.scalar_mul(&k)).compress()
+    let Ok(vk) = VerifyingKey::from_bytes(pk) else { return false };
+    let signature = Signature::from_bytes(sig);
+    vk.verify(msg, &signature).is_ok()
 }
 pub fn parse_ed25519_spki_pem(pem: &str) -> Result<[u8; 32], String> {
     let body: String = pem.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("-----")).collect();

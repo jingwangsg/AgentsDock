@@ -553,6 +553,10 @@ impl ServerStore {
         &self.server_identity
     }
 
+    pub fn server_instance_id(&self) -> &str {
+        &self.server_instance_id
+    }
+
     pub fn authorize_token(&self, token: Option<&str>) -> bool {
         if self.auth_token.is_empty() {
             return true;
@@ -2552,14 +2556,15 @@ mod tests {
         let id1 = store.server_identity().to_string();
         assert!(dir.path().join("server-identity").exists());
 
-        // Honest health contract: quic unavailable when port==0, Wave 2 caps omitted
+        // Honest health contract: quic unavailable when port==0, Wave 1 + Wave 2 caps live
         let hj = store.health_json().unwrap();
         assert_eq!(hj["version"], RELEASE_VERSION);
         assert_eq!(hj["server_version"], RELEASE_VERSION);
         assert_eq!(hj["capabilities"]["adk2_quic_v1"]["available"], false);
-        assert!(hj["capabilities"].get("canvas_v1").is_none());
-        assert!(hj["capabilities"].get("side_questions").is_none());
-        assert!(hj["capabilities"].get("server_updates").is_none());
+        assert!(hj["capabilities"].get("canvas_v1").is_some());
+        assert!(hj["capabilities"].get("side_questions").is_some());
+        assert_eq!(hj["capabilities"]["server_updates"]["version"], 11);
+        assert_eq!(hj["unacknowledged_emergency_count"], 0);
         assert!(hj.get("port_tunnel_status").is_some());
         store.set_quic_port(7851);
         assert_eq!(store.health_json().unwrap()["capabilities"]["adk2_quic_v1"]["available"], true);

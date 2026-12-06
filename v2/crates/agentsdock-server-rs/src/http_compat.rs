@@ -23,6 +23,14 @@ use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 
 pub fn build_router(store: Arc<ServerStore>) -> Router {
+    let emergency_hub = crate::emergency_api::EmergencyAlertHub::from_store_deferred(store.clone());
+    build_router_with_emergency_hub(store, emergency_hub)
+}
+
+pub fn build_router_with_emergency_hub(
+    store: Arc<ServerStore>,
+    emergency_hub: Arc<crate::emergency_api::EmergencyAlertHub>,
+) -> Router {
     let state_dir = store.state_dir().to_path_buf();
     let cors = Arc::new(AgentsServerCors::from_env(store.has_auth_token()));
     let lifecycle_mgr = crate::server_lifecycle::ServerLifecycleManager::from_store(store.clone());
@@ -117,7 +125,7 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
         )
         .merge(crate::shared_media::router(store.clone()))
         // Wave 2 — Domain F: Emergency Alerts, Agent Authority, Group Chats, Cross-Chat & Team Mail
-        .merge(crate::emergency_api::router(store.clone()))
+        .merge(crate::emergency_api::router_with_hub(emergency_hub))
         .merge(crate::agent_authority::router(store.clone()))
         .merge(crate::group_chats_api::router_with_manager(group_mgr))
         .merge(crate::mailbox_cross_chat::router(store.clone()))

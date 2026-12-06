@@ -149,38 +149,12 @@ impl RunningServer {
             }
         }));
 
-        // Reconcile persisted emergency alerts and pending group chat dispatches before serving traffic.
-        let active_emergencies = emergency_api::reconcile_emergency_alerts_on_startup(&store);
-        store.set_unacknowledged_emergency_counts(&active_emergencies);
-        if !active_emergencies.is_empty() {
-            let total: usize = active_emergencies.values().map(Vec::len).sum();
-            tracing::info!(
-                "Reconciled {} active emergency alert(s) across {} session(s) on startup",
-                total,
-                active_emergencies.len()
-            );
-        }
-        match group_chats_api::GroupChatManager::from_store(store.clone()) {
-            Ok(group_mgr) => {
-                store.set_group_chats_revision(group_mgr.revision());
-                let recovered = group_mgr.recover_on_startup();
-                if recovered > 0 {
-                    tracing::info!(
-                        "Recovered {} pending group chat dispatch(es) on startup",
-                        recovered
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Failed to open GroupChatManager on startup: {}", e);
-            }
-        }
-
         // Spawn Axum HTTP/1.1 + WS server (no Server header, no untrusted proxy headers, real ConnectInfo).
+        let emergency_hub = emergency_api::EmergencyAlertHub::from_store_deferred(store.clone());
         let listener = tokio::net::TcpListener::bind(opts.bind_http).await?;
         let http_addr = listener.local_addr()?;
         store.set_http_port(http_addr.port());
-        let app = http_compat::build_router(store.clone());
+        let app = http_compat::build_router_with_emergency_hub(store.clone(), emergency_hub.clone());
         let mut http_rx = shutdown_tx.subscribe();
         handles.push(tokio::spawn(async move {
             let _ = axum::serve(
@@ -189,6 +163,41 @@ impl RunningServer {
             )
             .with_graceful_shutdown(async move {
                 let _ = http_rx.recv().await;
+            })
+            .await;
+        }));
+
+        // Reconcile persisted emergency alerts and pending group chat dispatches off the critical
+        // startup path so cold boot with 200+ sessions stays sub-50ms.
+        let em_store = store.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let active_emergencies = emergency_api::reconcile_emergency_alerts_on_startup(&em_store);
+                em_store.set_unacknowledged_emergency_counts(&active_emergencies);
+                if !active_emergencies.is_empty() {
+                    let total: usize = active_emergencies.values().map(Vec::len).sum();
+                    tracing::info!(
+                        "Reconciled {} active emergency alert(s) across {} session(s) on startup",
+                        total,
+                        active_emergencies.len()
+                    );
+                }
+                emergency_hub.apply_reconciled(active_emergencies);
+                match group_chats_api::GroupChatManager::from_store(em_store.clone()) {
+                    Ok(group_mgr) => {
+                        em_store.set_group_chats_revision(group_mgr.revision());
+                        let recovered = group_mgr.recover_on_startup();
+                        if recovered > 0 {
+                            tracing::info!(
+                                "Recovered {} pending group chat dispatch(es) on startup",
+                                recovered
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to open GroupChatManager on startup: {}", e);
+                    }
+                }
             })
             .await;
         }));

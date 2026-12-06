@@ -117,6 +117,7 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "nix",
