@@ -22,6 +22,8 @@ pub mod remote_servers_api;
 pub mod runtime_catalog;
 mod runtime_update;
 pub mod search_export;
+pub mod secure_peer_api;
+pub mod server_lifecycle;
 pub mod store;
 pub mod surfaces_folders;
 pub mod team_hub_api;
