@@ -115,6 +115,39 @@ impl DeliveryLedger {
     pub fn get(&self, delivery_id: &str) -> Result<Option<DeliveryRecord>, ApiError> {
         self.db.read(|c| Self::get_locked(c, delivery_id))
     }
+    pub fn recover_in_flight_to_pending(&self) -> usize {
+        self.db.write(|c| {
+            c.execute(
+                "UPDATE deliveries SET state='pending', updated_at=?1 WHERE state='in_flight'",
+                params![now_unix()],
+            )
+            .unwrap_or(0)
+        })
+    }
+    pub fn list_pending(&self, limit: usize) -> Vec<DeliveryRecord> {
+        self.db.read(|c| {
+            let Ok(mut stmt) = c.prepare(
+                "SELECT delivery_id,connection_id,state,payload_json,error,created_at,updated_at \
+                 FROM deliveries WHERE state='pending' ORDER BY updated_at ASC LIMIT ?1",
+            ) else {
+                return Vec::new();
+            };
+            stmt.query_map(params![limit.clamp(1, 200) as i64], |r| {
+                Ok(DeliveryRecord {
+                    delivery_id: r.get(0)?,
+                    connection_id: r.get(1)?,
+                    state: r.get(2)?,
+                    payload_json: r.get(3)?,
+                    error: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .ok()
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+        })
+    }
     fn get_locked(c: &Connection, id: &str) -> Result<Option<DeliveryRecord>, ApiError> {
         c.query_row("SELECT delivery_id,connection_id,state,payload_json,error,created_at,updated_at FROM deliveries WHERE delivery_id=?1", params![id], |r| Ok(DeliveryRecord {
             delivery_id: r.get(0)?, connection_id: r.get(1)?, state: r.get(2)?, payload_json: r.get(3)?, error: r.get(4)?, created_at: r.get(5)?, updated_at: r.get(6)?,
@@ -122,29 +155,102 @@ impl DeliveryLedger {
     }
 }
 
-pub struct LruAttachmentCache { cap_bytes: u64, inner: Mutex<(VecDeque<String>, HashMap<String, Vec<u8>>, u64)> }
+/// LRU attachment cache supporting both disk-backed storage (default for `SecurePeerManager`,
+/// keeping only lightweight metadata in RAM for the 10 GiB cap) and in-memory mode for unit tests.
+pub struct LruAttachmentCache {
+    cap_bytes: u64,
+    cache_dir: Option<PathBuf>,
+    inner: Mutex<(VecDeque<String>, HashMap<String, CacheEntry>, u64)>,
+}
+
+enum CacheEntry {
+    Memory(Vec<u8>),
+    Disk { path: PathBuf, len: u64 },
+}
+
+impl CacheEntry {
+    fn len(&self) -> u64 {
+        match self {
+            CacheEntry::Memory(v) => v.len() as u64,
+            CacheEntry::Disk { len, .. } => *len,
+        }
+    }
+}
 
 impl LruAttachmentCache {
-    pub fn new(cap_bytes: u64) -> Self { Self { cap_bytes, inner: Mutex::new((VecDeque::new(), HashMap::new(), 0)) } }
-    pub fn total_bytes(&self) -> u64 { self.inner.lock().2 }
+    pub fn new(cap_bytes: u64) -> Self {
+        Self {
+            cap_bytes,
+            cache_dir: None,
+            inner: Mutex::new((VecDeque::new(), HashMap::new(), 0)),
+        }
+    }
+
+    pub fn new_disk_backed(cache_dir: PathBuf, cap_bytes: u64) -> Self {
+        let _ = fs::create_dir_all(&cache_dir);
+        Self {
+            cap_bytes,
+            cache_dir: Some(cache_dir),
+            inner: Mutex::new((VecDeque::new(), HashMap::new(), 0)),
+        }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.inner.lock().2
+    }
+
     pub fn put(&self, key: String, data: Vec<u8>) -> usize {
+        let entry = if let Some(ref dir) = self.cache_dir {
+            let _ = fs::create_dir_all(dir);
+            let fname = format!("{}.bin", sha256_hex(key.as_bytes()));
+            let path = dir.join(fname);
+            let tmp = dir.join(format!(".tmp_{}", Uuid::new_v4().simple()));
+            if fs::write(&tmp, &data).is_ok() && fs::rename(&tmp, &path).is_ok() {
+                CacheEntry::Disk {
+                    path,
+                    len: data.len() as u64,
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+                CacheEntry::Memory(data)
+            }
+        } else {
+            CacheEntry::Memory(data)
+        };
         let mut st = self.inner.lock();
-        if let Some(old) = st.1.remove(&key) { st.2 = st.2.saturating_sub(old.len() as u64); st.0.retain(|k| k != &key); }
-        st.2 = st.2.saturating_add(data.len() as u64); st.0.push_back(key.clone()); st.1.insert(key, data);
+        if let Some(old) = st.1.remove(&key) {
+            st.2 = st.2.saturating_sub(old.len());
+            st.0.retain(|k| k != &key);
+        }
+        st.2 = st.2.saturating_add(entry.len());
+        st.0.push_back(key.clone());
+        st.1.insert(key, entry);
         drop(st);
         self.evict_lru_to_cap(self.cap_bytes)
     }
+
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let mut st = self.inner.lock();
-        let data = st.1.get(key)?.clone();
-        st.0.retain(|k| k != key); st.0.push_back(key.to_string());
+        let data = match st.1.get(key)? {
+            CacheEntry::Memory(v) => v.clone(),
+            CacheEntry::Disk { path, .. } => fs::read(path).ok()?,
+        };
+        st.0.retain(|k| k != key);
+        st.0.push_back(key.to_string());
         Some(data)
     }
+
     pub fn evict_lru_to_cap(&self, cap: u64) -> usize {
         let (mut st, mut evicted) = (self.inner.lock(), 0);
         while st.2 > cap {
             let Some(oldest) = st.0.pop_front() else { break };
-            if let Some(v) = st.1.remove(&oldest) { st.2 = st.2.saturating_sub(v.len() as u64); evicted += 1; }
+            if let Some(v) = st.1.remove(&oldest) {
+                st.2 = st.2.saturating_sub(v.len());
+                if let CacheEntry::Disk { path, .. } = v {
+                    let _ = fs::remove_file(path);
+                }
+                evicted += 1;
+            }
         }
         evicted
     }
@@ -213,10 +319,13 @@ impl SecurePeerManager {
             host: RwLock::new(HostState { enabled: false, advertised_host: None, listen_port: 8445 }),
             pairings: RwLock::new(HashMap::new()), connections: RwLock::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()), routes: RwLock::new(HashMap::new()),
-            ledger, cache: LruAttachmentCache::new(DEFAULT_ATTACHMENT_CACHE_MAX_BYTES),
+            ledger, cache: LruAttachmentCache::new_disk_backed(dir.join("cache"), DEFAULT_ATTACHMENT_CACHE_MAX_BYTES),
         })
     }
     pub fn from_store(store: Arc<ServerStore>) -> Arc<Self> { let d = default_state_dir(&store); Self::new(store, d) }
+    pub fn recover_on_startup(&self) -> usize {
+        self.ledger.recover_in_flight_to_pending()
+    }
     pub fn unified_db(&self) -> &Arc<UnifiedMetaDb> { self.ledger.unified_db() }
     pub fn server_instance_id(&self) -> String { self.store.health().ok().and_then(|h| h.server_instance_id).unwrap_or_default() }
     pub fn authority_epoch(&self) -> u64 { *self.authority_epoch.read() }

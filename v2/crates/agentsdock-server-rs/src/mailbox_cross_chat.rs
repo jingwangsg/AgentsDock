@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch, Notify};
 use uuid::Uuid;
 
 pub const LIVE_HEARTBEAT_SECONDS: u64 = 20;
@@ -100,11 +100,16 @@ fn db_err(e: impl std::fmt::Display) -> ApiError { ApiError::detail(StatusCode::
 fn res_json(r: Result<Value, ApiError>) -> Response { match r { Ok(v) => (StatusCode::OK, Json(v)).into_response(), Err(e) => e.into_response() } }
 fn new_id(prefix: &str, len: usize) -> String { format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..len]) }
 
+pub type MailboxWakeLauncher =
+    Arc<dyn Fn(Arc<ServerStore>, String, String, String) -> std::result::Result<(), String> + Send + Sync>;
+
 pub struct CrossChatMailbox {
     store: Arc<ServerStore>,
     registry: Arc<AgentAuthorityRegistry>,
     db: Arc<UnifiedMetaDb>,
     live_waiters: Mutex<HashMap<(String, String), watch::Sender<Option<Value>>>>,
+    pub wake_notify: Arc<Notify>,
+    wake_launcher: RwLock<Option<MailboxWakeLauncher>>,
 }
 
 impl CrossChatMailbox {
@@ -119,7 +124,69 @@ impl CrossChatMailbox {
         Ok(Arc::new(Self {
             store, registry, db,
             live_waiters: Mutex::new(HashMap::new()),
+            wake_notify: Arc::new(Notify::new()),
+            wake_launcher: RwLock::new(None),
         }))
+    }
+
+    pub fn set_wake_launcher(&self, launcher: MailboxWakeLauncher) {
+        *self.wake_launcher.write() = Some(launcher);
+    }
+
+    pub fn enable_default_wake_launcher(&self) {
+        self.set_wake_launcher(Arc::new(|store, target_sid, run_id, prompt| {
+            let sess = store
+                .get_session(&target_sid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "target session not found".to_string())?;
+            store
+                .append_event(
+                    &target_sid,
+                    Event {
+                        event_type: "turn_started".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(sess.backend),
+                        prompt: Some(prompt.clone()),
+                        extra: BTreeMap::from([("purpose".into(), json!("chat_mailbox_wake"))]),
+                        ..Default::default()
+                    },
+                    4096,
+                )
+                .map_err(|e| e.to_string())?;
+            crate::providers::spawn_provider_turn(store, sess, run_id, prompt);
+            Ok(())
+        }));
+    }
+
+    /// Single-row SQL route lookup avoiding full `list_routes` + N+1 `get_session` on every handoff.
+    pub fn resolve_route_by_id(&self, source_sid: &str, route_id: &str) -> Result<Option<(String, String, bool)>, ApiError> {
+        self.db.read(|conn| {
+            conn.query_row(
+                "SELECT target_session_id, pair_id, handover_and_archive FROM agent_handoff_routes \
+                 WHERE route_id=?1 AND source_session_id=?2 AND revoked_at IS NULL",
+                params![route_id, source_sid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0)),
+            )
+            .optional()
+            .map_err(db_err)
+        })
+    }
+
+    /// Reserve a coalesced wake for an external (e.g. cross-server) mail delivery into `target_sid`.
+    pub fn notify_external_mail_wake(&self, target_sid: &str) {
+        let now = Utc::now().to_rfc3339();
+        self.db.write(|conn| {
+            let _ = conn.execute(
+                "INSERT INTO chat_mailbox_wakes (target_session_id,last_attempt_seq,through_seq,claim_id,state,updated_at) \
+                 VALUES (?1,0,1,?2,'reserved',?3) \
+                 ON CONFLICT(target_session_id) DO UPDATE SET \
+                   through_seq=MAX(through_seq + 1, 1), \
+                   state=CASE WHEN state='admitted' THEN state ELSE 'reserved' END, \
+                   updated_at=excluded.updated_at",
+                params![target_sid, new_id("wake", 16), now],
+            );
+        });
+        self.wake_notify.notify_one();
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> Result<Arc<Self>> {
@@ -202,7 +269,158 @@ impl CrossChatMailbox {
             let _ = conn.execute("INSERT INTO chat_mailbox_wakes (target_session_id,last_attempt_seq,through_seq,claim_id,state,updated_at) VALUES (?1,0,?2,?3,'reserved',?4) ON CONFLICT(target_session_id) DO UPDATE SET through_seq=MAX(through_seq,excluded.through_seq), state=CASE WHEN state='admitted' THEN state ELSE 'reserved' END, updated_at=excluded.updated_at", params![target_sid, seq, new_id("wake", 16), now]);
             Ok::<_, ApiError>(seq)
         })?;
+        self.wake_notify.notify_one();
         Ok(json!({ "message_id": env_id, "mailbox_seq": seq, "source_session_id": source_sid, "target_session_id": target_sid, "pair_id": pair_id, "status": "stored", "delivery_mode": "mailbox", "stored_at": now }))
+    }
+
+    pub fn list_reserved_wakes(&self, limit: i64) -> Vec<(String, i64)> {
+        self.db.read(|conn| {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT target_session_id, through_seq FROM chat_mailbox_wakes WHERE state='reserved' ORDER BY updated_at ASC LIMIT ?1",
+            ) else {
+                return Vec::new();
+            };
+            stmt.query_map([limit.clamp(1, 64)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn complete_wake(&self, target_sid: &str, run_id: &str) {
+        let has_newer = self.db.write(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT last_attempt_seq, through_seq FROM chat_mailbox_wakes WHERE target_session_id=?1 AND run_id=?2",
+                    params![target_sid, run_id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            let Some((attempted, through)) = row else {
+                return false;
+            };
+            if through > attempted {
+                let _ = conn.execute(
+                    "UPDATE chat_mailbox_wakes SET state='reserved', run_id=NULL, updated_at=?1 WHERE target_session_id=?2",
+                    params![Utc::now().to_rfc3339(), target_sid],
+                );
+                true
+            } else {
+                let _ = conn.execute(
+                    "DELETE FROM chat_mailbox_wakes WHERE target_session_id=?1 AND run_id=?2",
+                    params![target_sid, run_id],
+                );
+                false
+            }
+        });
+        if has_newer {
+            self.wake_notify.notify_one();
+        }
+    }
+
+    /// Processes all coalesced `'reserved'` mailbox wakes whose target sessions are idle.
+    pub fn process_pending_wakes_once(self: &Arc<Self>) -> usize {
+        let Some(launcher) = self.wake_launcher.read().clone() else {
+            return 0;
+        };
+        let mut dispatched = 0usize;
+        for (target_sid, through_seq) in self.list_reserved_wakes(32) {
+            let Some(sess) = self.store.get_session(&target_sid).ok().flatten() else {
+                self.record_wake_failure(&target_sid, "session_not_found");
+                continue;
+            };
+            if sess.archived {
+                self.record_wake_failure(&target_sid, "session_archived");
+                continue;
+            }
+            if self.store.is_session_running(&target_sid) {
+                // Target is busy; will wake immediately when EventBus emits turn_finished/turn_stopped.
+                continue;
+            }
+            let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let Ok(Some(_claim)) = self.claim_coalesced_wake(&target_sid, &run_id) else {
+                continue;
+            };
+            let unread_count = self.db.read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM chat_mailbox_messages WHERE target_session_id=?1 AND excluded_at IS NULL AND read_at IS NULL",
+                    [&target_sid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+            });
+            let prompt = format!(
+                "You have {} unread peer mail message(s) in your AgentsDock mailbox (through_seq={}). \
+                 Check your inbox with the AgentsDock chats helper and respond as needed.",
+                unread_count.max(1),
+                through_seq
+            );
+            let mut rx = self.store.subscribe_session(&target_sid);
+            match launcher(self.store.clone(), target_sid.clone(), run_id.clone(), prompt) {
+                Ok(()) => {
+                    dispatched += 1;
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let mb = Arc::clone(self);
+                        let sid = target_sid.clone();
+                        let rid = run_id.clone();
+                        rt.spawn(async move {
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(30 * 60);
+                            loop {
+                                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match tokio::time::timeout(rem, rx.recv()).await {
+                                    Ok(Ok(ev))
+                                        if ev.run_id.as_deref() == Some(rid.as_str())
+                                            && matches!(ev.event_type.as_str(), "turn_finished" | "turn_stopped" | "error") =>
+                                    {
+                                        break;
+                                    }
+                                    Ok(Ok(_)) => continue,
+                                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                                    _ => break,
+                                }
+                            }
+                            mb.complete_wake(&sid, &rid);
+                        });
+                    }
+                }
+                Err(err) => {
+                    self.record_wake_failure(&target_sid, &err);
+                }
+            }
+        }
+        dispatched
+    }
+
+    /// Spawns the event-driven mailbox wake dispatcher reacting instantly to new peer DMs
+    /// and to EventBus session summary transitions (when busy sessions become idle).
+    pub fn spawn_wake_dispatcher(
+        self: Arc<Self>,
+        mut shutdown_rx: broadcast::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut summaries_rx = self.store.subscribe_summaries();
+            let mut sweep = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                let _ = self.process_pending_wakes_once();
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    _ = self.wake_notify.notified() => {}
+                    res = summaries_rx.recv() => {
+                        match res {
+                            Ok(sess) if !sess.running => {}
+                            Ok(_) => continue,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = sweep.tick() => {}
+                }
+            }
+        })
     }
 
     /// Durable coalesced `chat_mailbox_wake` claim/admit + failure-status wake leg recording.
@@ -302,10 +520,15 @@ impl CrossChatMailbox {
             Ok(leg_id)
         })?;
         let resp_val = json!({ "exchange_id": exchange_id, "inbound_leg_id": leg_id, "status": "responded", "body": body, "responded_at": now });
-        if let Some(tx) = self.live_waiters.lock().get(&(exchange_id.to_string(), leg_id)) {
+        // Remove the waiter sender on completion so `live_waiters` never leaks closed exchanges.
+        if let Some(tx) = self.live_waiters.lock().remove(&(exchange_id.to_string(), leg_id)) {
             let _ = tx.send(Some(resp_val.clone()));
         }
         Ok(resp_val)
+    }
+
+    pub fn live_waiter_count(&self) -> usize {
+        self.live_waiters.lock().len()
     }
 
     pub async fn wait_live_response(&self, exchange_id: &str, leg_id: &str, lease_id: &str, timeout_secs: u64) -> Result<Value, ApiError> {
@@ -321,7 +544,10 @@ impl CrossChatMailbox {
         };
         let wait_dur = Duration::from_secs(timeout_secs.clamp(1, LIVE_HEARTBEAT_SECONDS));
         let res = match tokio::time::timeout(wait_dur, rx.wait_for(|v| v.is_some())).await {
-            Ok(Ok(val)) => Ok(val.clone().unwrap_or_else(|| json!({ "status": "responded" }))),
+            Ok(Ok(val)) => {
+                self.live_waiters.lock().remove(&(exchange_id.to_string(), leg_id.to_string()));
+                Ok(val.clone().unwrap_or_else(|| json!({ "status": "responded" })))
+            }
             _ => Ok(json!({ "exchange_id": exchange_id, "inbound_leg_id": leg_id, "status": "waiting", "heartbeat": true, "heartbeat_seconds": wait_dur.as_secs() })),
         };
         res
@@ -474,14 +700,13 @@ async fn agent_list_routes_h(State(mb): State<Arc<CrossChatMailbox>>, req: Reque
 async fn agent_route_handoff_h(State(mb): State<Arc<CrossChatMailbox>>, Path(route_id): Path<String>, req: Request) -> Response {
     let (peer, headers, body) = match parse_json::<HandoffBody>(req).await { Ok(x) => x, Err(r) => return r };
     let cap = match mb.registry.authorize(peer, &headers, AgentScope::Chats, None) { Ok(c) => c, Err(e) => return e.into_response() };
-    let route = match mb.list_routes(&cap.session_id).ok().and_then(|rs| rs.into_iter().find(|r| r["route_id"].as_str() == Some(route_id.as_str()))) {
-        Some(r) => r,
-        None => return ApiError::detail(StatusCode::FORBIDDEN, "agent handoff route is not authorized").into_response(),
+    let (target, pair, _) = match mb.resolve_route_by_id(&cap.session_id, &route_id) {
+        Ok(Some(found)) => found,
+        Ok(None) => return ApiError::detail(StatusCode::FORBIDDEN, "agent handoff route is not authorized").into_response(),
+        Err(e) => return e.into_response(),
     };
-    let target = route["target_session_id"].as_str().unwrap_or("");
-    let pair = route["pair_id"].as_str().unwrap_or("");
-    let env = match mb.store_mailbox_envelope(&cap.session_id, target, pair, &cap.run_id, &body.body, body.reply_to_message_id.as_deref()) { Ok(e) => e, Err(e) => return e.into_response() };
-    let exchange = if body.wait_for_response { mb.create_exchange(&cap.session_id, target, true).ok() } else { None };
+    let env = match mb.store_mailbox_envelope(&cap.session_id, &target, &pair, &cap.run_id, &body.body, body.reply_to_message_id.as_deref()) { Ok(e) => e, Err(e) => return e.into_response() };
+    let exchange = if body.wait_for_response { mb.create_exchange(&cap.session_id, &target, true).ok() } else { None };
     (StatusCode::OK, Json(json!({ "ok": true, "accepted": true, "route_id": route_id, "message_id": env["message_id"], "handoff": env, "exchange": exchange }))).into_response()
 }
 
@@ -540,10 +765,20 @@ async fn get_exchange_h(State(mb): State<Arc<CrossChatMailbox>>, Path(ex_id): Pa
 
 async fn cancel_exchange_h(State(mb): State<Arc<CrossChatMailbox>>, Path(ex_id): Path<String>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    let changed = mb.db.write(|conn| {
-        conn.execute("UPDATE cross_chat_exchanges SET status='cancelled', updated_at=?1 WHERE id=?2", params![Utc::now().to_rfc3339(), ex_id]).unwrap_or(0)
+    let leg_id: Option<String> = mb.db.write(|conn| {
+        let leg: Option<String> = conn
+            .query_row("SELECT inbound_leg_id FROM cross_chat_exchanges WHERE id=?1", [&ex_id], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        let changed = conn.execute("UPDATE cross_chat_exchanges SET status='cancelled', updated_at=?1 WHERE id=?2", params![Utc::now().to_rfc3339(), ex_id]).unwrap_or(0);
+        if changed > 0 { leg } else { None }
     });
-    if changed == 0 { return ApiError::detail(StatusCode::NOT_FOUND, "cross-chat exchange was not found").into_response(); }
+    let Some(leg) = leg_id else {
+        return ApiError::detail(StatusCode::NOT_FOUND, "cross-chat exchange was not found").into_response();
+    };
+    if let Some(tx) = mb.live_waiters.lock().remove(&(ex_id.clone(), leg)) {
+        let _ = tx.send(Some(json!({ "exchange_id": ex_id, "status": "cancelled" })));
+    }
     (StatusCode::OK, Json(json!({ "exchange": { "id": ex_id, "status": "cancelled" } }))).into_response()
 }
 

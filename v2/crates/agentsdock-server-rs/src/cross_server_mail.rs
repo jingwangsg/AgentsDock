@@ -102,6 +102,44 @@ pub struct RelaySupervisorHandle {
 
 impl RelaySupervisorHandle {
     pub fn spawn(service: Arc<CrossServerMailService>, poll_interval: Duration) -> Self {
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        drop(tx);
+        Self::spawn_inner(service, poll_interval, Some(rx))
+    }
+
+    pub fn spawn_with_shutdown(
+        service: Arc<CrossServerMailService>,
+        poll_interval: Duration,
+        shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    ) -> Self {
+        Self::spawn_inner(service, poll_interval, Some(shutdown_rx))
+    }
+
+    /// Spawns the event-driven QUIC-first cross-server mail relay task directly as a `JoinHandle<()>`
+    /// owned by `RunningServer` (shuts down cleanly on `shutdown_rx`).
+    pub fn spawn_task(
+        service: Arc<CrossServerMailService>,
+        poll_interval: Duration,
+        mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let wake = service.outbox_notify.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = service.deliver_due_outbox_once().await;
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(poll_interval) => {}
+                }
+            }
+        })
+    }
+
+    fn spawn_inner(
+        service: Arc<CrossServerMailService>,
+        poll_interval: Duration,
+        mut shutdown_rx: Option<tokio::sync::broadcast::Receiver<()>>,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let wake = service.outbox_notify.clone();
         let ticks = Arc::new(AtomicU64::new(0));
@@ -109,10 +147,23 @@ impl RelaySupervisorHandle {
         let handle = tokio::spawn(async move {
             while r_flag.load(Ordering::Acquire) {
                 t_cnt.fetch_add(1, Ordering::AcqRel);
-                let _ = service.due_outbox(20, true);
-                tokio::select! {
-                    _ = w_flag.notified() => {}
-                    _ = tokio::time::sleep(poll_interval) => {}
+                let _ = service.deliver_due_outbox_once().await;
+                if let Some(ref mut srx) = shutdown_rx {
+                    tokio::select! {
+                        res = srx.recv() => {
+                            if res.is_ok() {
+                                break;
+                            }
+                            shutdown_rx = None;
+                        }
+                        _ = w_flag.notified() => {}
+                        _ = tokio::time::sleep(poll_interval) => {}
+                    }
+                } else {
+                    tokio::select! {
+                        _ = w_flag.notified() => {}
+                        _ = tokio::time::sleep(poll_interval) => {}
+                    }
                 }
             }
         });
@@ -138,6 +189,8 @@ pub struct CrossServerMailService {
     state_dir: PathBuf,
     db: Arc<UnifiedMetaDb>,
     pub outbox_notify: Arc<Notify>,
+    remote_mgr: parking_lot::RwLock<Option<Arc<crate::remote_servers_api::RemoteServerManager>>>,
+    mailbox: parking_lot::RwLock<Option<Arc<crate::mailbox_cross_chat::CrossChatMailbox>>>,
 }
 
 impl CrossServerMailService {
@@ -149,7 +202,22 @@ impl CrossServerMailService {
             &state_dir.join("cross_server_mail.sqlite3"),
             CROSS_SERVER_MAIL_TABLES,
         )?;
-        Ok(Arc::new(Self { store, state_dir, db, outbox_notify: Arc::new(Notify::new()) }))
+        Ok(Arc::new(Self {
+            store,
+            state_dir,
+            db,
+            outbox_notify: Arc::new(Notify::new()),
+            remote_mgr: parking_lot::RwLock::new(None),
+            mailbox: parking_lot::RwLock::new(None),
+        }))
+    }
+
+    pub fn set_remote_manager(&self, mgr: Arc<crate::remote_servers_api::RemoteServerManager>) {
+        *self.remote_mgr.write() = Some(mgr);
+    }
+
+    pub fn set_mailbox(&self, mailbox: Arc<crate::mailbox_cross_chat::CrossChatMailbox>) {
+        *self.mailbox.write() = Some(mailbox);
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> Result<Arc<Self>> {
@@ -280,6 +348,10 @@ impl CrossServerMailService {
         self.db.write(|conn| {
             conn.execute("INSERT OR IGNORE INTO cross_server_inbox (message_id,pair_id,source_server_identity,source_server_name,source_session_id,target_session_id,body,attachments_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![msg_id, pair_id, src_srv, src_name, src_sid, dst_sid, body, att_json, Utc::now().to_rfc3339()])
         }).map_err(db_err)?;
+        // Immediately reserve & notify a coalesced wake on the destination session mailbox.
+        if let Some(mb) = self.mailbox.read().clone() {
+            mb.notify_external_mail_wake(dst_sid);
+        }
         Ok(())
     }
 
@@ -355,6 +427,132 @@ impl CrossServerMailService {
             .await
             .map_err(|e| ApiError::detail(StatusCode::BAD_GATEWAY, format!("cross-server blob relay failed: {e}")))
     }
+
+    /// Actively pushes due outbox entries to their target peer Hubs over QUIC `MuxTunnel`
+    /// (falling back to HTTP automatically when the peer lacks QUIC).
+    pub async fn deliver_due_outbox_once(&self) -> usize {
+        let Some(remote_mgr) = self.remote_mgr.read().clone() else {
+            return 0;
+        };
+        let items = self.due_outbox(20, true);
+        let mut delivered = 0usize;
+        for item in items {
+            let item_id = item["id"].as_str().unwrap_or("").to_string();
+            let kind = item["kind"].as_str().unwrap_or("mail");
+            let target_srv = item["target_server_identity"].as_str().unwrap_or("");
+            let attempts = item["attempts"].as_i64().unwrap_or(0).max(0) as u32;
+            let Some(remote) = remote_mgr.find_by_server_identity(target_srv) else {
+                continue;
+            };
+            let quic_target = remote.quic_federation_target();
+            let base_http = remote_mgr.target_base_http(&remote);
+            let msg_id = item["message_id"].as_str().unwrap_or(&item_id);
+
+            // Upload any staged binary attachments before delivering the mail envelope.
+            let mut att_failed = false;
+            if let Some(atts) = item["attachments"].as_array() {
+                for (idx, _att) in atts.iter().enumerate() {
+                    if let Ok(path) = self.attachment_path("outbox", &item_id, idx) {
+                        if let Ok(bytes) = fs::read(&path) {
+                            let att_path = format!("/api/admin/cross-server/inbox/{msg_id}/attachments/{idx}");
+                            let upload_ok = if let Some(ref qt) = quic_target {
+                                crate::federation_quic::FederationQuicPool::global()
+                                    .proxy_http(
+                                        qt,
+                                        crate::federation_quic::FedHttpRequest {
+                                            auth_token: remote.token.clone(),
+                                            method: "PUT".into(),
+                                            path_and_query: att_path.clone(),
+                                            headers: vec![
+                                                ("content-type".into(), "application/octet-stream".into()),
+                                                ("x-agentsdock-token".into(), remote.token.clone()),
+                                            ],
+                                            priority: agentsdock_proto::Priority::P4BackgroundBulk as u8,
+                                            body: bytes.clone(),
+                                        },
+                                    )
+                                    .await
+                                    .is_ok_and(|r| (200..300).contains(&r.status))
+                            } else {
+                                reqwest::Client::new()
+                                    .put(format!("{base_http}{att_path}"))
+                                    .header("X-AgentsDock-Token", &remote.token)
+                                    .body(bytes)
+                                    .timeout(Duration::from_secs(15))
+                                    .send()
+                                    .await
+                                    .is_ok_and(|r| r.status().is_success())
+                            };
+                            if !upload_ok {
+                                att_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if att_failed {
+                let backoff = (2u64 << attempts.min(5)) as f64;
+                let _ = self.record_outbox_result(&item_id, "pending", Some("attachment upload failed"), backoff);
+                continue;
+            }
+
+            let (path, payload) = match kind {
+                "read" => (
+                    "/api/admin/cross-server/receipts",
+                    json!({
+                        "message_id": msg_id,
+                        "read_at": Utc::now().to_rfc3339(),
+                    }),
+                ),
+                "title" => (
+                    "/api/admin/cross-server/titles",
+                    json!({
+                        "session_id": item["target_session_id"],
+                        "title": item["body"],
+                        "route_id": item["route_id"],
+                    }),
+                ),
+                _ => (
+                    "/api/admin/cross-server/inbox",
+                    json!({
+                        "message_id": msg_id,
+                        "pair_id": item["pair_id"],
+                        "source_server_identity": self.store.server_identity(),
+                        "source_server_name": self.store.server_name(),
+                        "source_session_id": item["source_session_id"],
+                        "target_session_id": item["target_session_id"],
+                        "body": item["body"],
+                        "attachments": item["attachments"],
+                    }),
+                ),
+            };
+            let url = format!("{base_http}{path}");
+            match self
+                .deliver_via_federation(quic_target.as_ref(), &url, &remote.token, &payload)
+                .await
+            {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    let _ = self.record_outbox_result(&item_id, "delivered", None, 0.0);
+                    delivered += 1;
+                }
+                Ok((status, body)) if (400..500).contains(&status) && !matches!(status, 401 | 408 | 429) => {
+                    let msg = format!("peer rejected ({status}): {}", String::from_utf8_lossy(&body));
+                    let _ = self.record_outbox_result(&item_id, "failed", Some(&msg), 0.0);
+                }
+                Ok((status, body)) => {
+                    let backoff = (2u64 << attempts.min(5)) as f64;
+                    let msg = format!("peer temporary error ({status}): {}", String::from_utf8_lossy(&body));
+                    let _ = self.record_outbox_result(&item_id, "pending", Some(&msg), backoff);
+                }
+                Err(e) => {
+                    let backoff = (2u64 << attempts.min(5)) as f64;
+                    let _ = self.record_outbox_result(&item_id, "pending", Some(&format!("{e:?}")), backoff);
+                }
+            }
+        }
+        delivered
+    }
 }
 
 pub fn router(store: Arc<ServerStore>) -> Router {
@@ -421,8 +619,94 @@ async fn json_admin<T: for<'de> Deserialize<'de>>(svc: &CrossServerMailService, 
 
 async fn client_list_chats_h(State(s): State<Arc<CrossServerMailService>>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
-    let chats: Vec<Value> = s.store.list_sessions().unwrap_or_default().into_iter().map(|c| json!({ "id": c.id, "title": c.title, "folder": c.folder, "archived": c.archived })).collect();
-    (StatusCode::OK, Json(json!({ "servers": [{ "server_identity": s.store.server_identity(), "name": "local", "chats": chats, "hidden": false, "group_chats_supported": true, "default_cwd": "" }], "create_chats": true }))).into_response()
+    let local_chats: Vec<Value> = s.store.list_sessions().unwrap_or_default().into_iter().map(|c| json!({ "id": c.id, "title": c.title, "folder": c.folder, "archived": c.archived })).collect();
+    let mut servers = vec![json!({
+        "server_identity": s.store.server_identity(),
+        "name": s.store.server_name(),
+        "chats": local_chats,
+        "hidden": false,
+        "group_chats_supported": true,
+        "default_cwd": "",
+    })];
+
+    let remote_mgr = s.remote_mgr.read().clone();
+    if let Some(remote_mgr) = remote_mgr {
+        let remotes = remote_mgr.list_records();
+        let futs = remotes.into_iter().map(|remote| {
+            let base_http = remote_mgr.target_base_http(&remote);
+            async move {
+                let quic_target = remote.quic_federation_target();
+                let resp_bytes = if let Some(ref qt) = quic_target {
+                    crate::federation_quic::FederationQuicPool::global()
+                        .proxy_http_with_timeout(
+                            qt,
+                            crate::federation_quic::FedHttpRequest {
+                                auth_token: remote.token.clone(),
+                                method: "GET".into(),
+                                path_and_query: "/api/sessions".into(),
+                                headers: vec![("x-agentsdock-token".into(), remote.token.clone())],
+                                priority: agentsdock_proto::Priority::P2Metadata as u8,
+                                body: Vec::new(),
+                            },
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        .ok()
+                        .filter(|r| r.status == 200)
+                        .map(|r| r.body)
+                } else {
+                    None
+                };
+                let body = match resp_bytes {
+                    Some(b) => Some(b),
+                    None => match reqwest::Client::new()
+                        .get(format!("{base_http}/api/sessions"))
+                        .header("X-AgentsDock-Token", &remote.token)
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => r.bytes().await.ok().map(|b| b.to_vec()),
+                        _ => None,
+                    },
+                };
+                let parsed: Value = body.and_then(|b| serde_json::from_slice(&b).ok())?;
+                let raw_list = parsed
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .or_else(|| parsed.as_array())?;
+                let chats: Vec<Value> = raw_list
+                    .iter()
+                    .filter_map(|c| {
+                        let id = c.get("id")?.as_str()?;
+                        Some(json!({
+                            "id": id,
+                            "title": c.get("title").and_then(Value::as_str).unwrap_or("Untitled"),
+                            "folder": c.get("folder").cloned().unwrap_or(Value::Null),
+                            "archived": c.get("archived").and_then(Value::as_bool).unwrap_or(false),
+                        }))
+                    })
+                    .collect();
+                let identity = remote
+                    .peer_server_identity
+                    .clone()
+                    .unwrap_or_else(|| remote.id.clone());
+                Some(json!({
+                    "server_identity": identity,
+                    "remote_id": remote.id,
+                    "name": remote.name,
+                    "chats": chats,
+                    "hidden": remote.hidden,
+                    "group_chats_supported": true,
+                    "default_cwd": "",
+                }))
+            }
+        });
+        for entry in futures_util::future::join_all(futs).await.into_iter().flatten() {
+            servers.push(entry);
+        }
+    }
+    (StatusCode::OK, Json(json!({ "servers": servers, "create_chats": true }))).into_response()
 }
 
 async fn client_create_chat_h(State(s): State<Arc<CrossServerMailService>>, h: HeaderMap, Json(b): Json<CreateChatBody>) -> Response {

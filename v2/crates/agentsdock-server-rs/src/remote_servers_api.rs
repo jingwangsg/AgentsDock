@@ -425,6 +425,29 @@ impl RemoteServerManager {
         }
         self.servers.read().iter().find(|s| s.id == remote_id).cloned()
     }
+    pub fn list_records(&self) -> Vec<RemoteServerRecord> {
+        #[cfg(unix)]
+        if let Some(worker) = &self.store.ssh_worker {
+            return worker.records().as_ref().clone();
+        }
+        self.servers.read().clone()
+    }
+    pub fn find_by_server_identity(&self, identity: &str) -> Option<RemoteServerRecord> {
+        let trimmed = identity.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.list_records().into_iter().find(|s| {
+            s.peer_server_identity.as_deref() == Some(trimmed) || s.id == trimmed
+        })
+    }
+    pub fn target_base_http(&self, server: &RemoteServerRecord) -> String {
+        if server.ssh_host.starts_with("http://") || server.ssh_host.starts_with("https://") {
+            server.ssh_host.trim_end_matches('/').to_string()
+        } else {
+            format!("http://127.0.0.1:{}", server.local_port)
+        }
+    }
     pub fn list_public(&self) -> Vec<Value> {
         self.servers.read().iter().map(|s| public_view(s, self.tunnel_status(&s.id))).collect()
     }

@@ -520,6 +520,10 @@ impl ServerStore {
         self.active_runs.lock().len()
     }
 
+    pub fn is_session_running(&self, session_id: &str) -> bool {
+        self.active_runs.lock().contains_key(session_id)
+    }
+
     pub fn surfaces_revision(&self) -> u64 {
         self.surfaces_revision.load(Ordering::Acquire)
     }
@@ -610,6 +614,10 @@ impl ServerStore {
 
     pub fn server_identity(&self) -> &str {
         &self.server_identity
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
     }
 
     pub fn server_instance_id(&self) -> &str {

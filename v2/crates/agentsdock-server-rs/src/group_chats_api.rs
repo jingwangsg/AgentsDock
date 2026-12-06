@@ -20,12 +20,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use parking_lot::Mutex;
+use futures_util::future::join_all;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -108,6 +109,7 @@ pub struct GroupChatManager {
     revision: AtomicU64,
     group_hubs: Mutex<HashMap<String, broadcast::Sender<Value>>>,
     pump_wake: Arc<Notify>,
+    remote_mgr: RwLock<Option<Arc<crate::remote_servers_api::RemoteServerManager>>>,
 }
 
 impl GroupChatManager {
@@ -121,7 +123,12 @@ impl GroupChatManager {
             revision: AtomicU64::new(1),
             group_hubs: Mutex::new(HashMap::new()),
             pump_wake: Arc::new(Notify::new()),
+            remote_mgr: RwLock::new(None),
         }))
+    }
+
+    pub fn set_remote_manager(&self, mgr: Arc<crate::remote_servers_api::RemoteServerManager>) {
+        *self.remote_mgr.write() = Some(mgr);
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> Result<Arc<Self>> {
@@ -346,6 +353,247 @@ impl GroupChatManager {
         });
         if has_pending { self.pump_wake.notify_one(); }
         recovered
+    }
+
+    /// Executes pending wave dispatches **concurrently** across distinct `(server_identity, session_id)`
+    /// targets while preserving FIFO order within each member session.
+    pub async fn run_dispatch_pump_concurrent_once<F, Fut>(self: &Arc<Self>, runner: F) -> usize
+    where
+        F: Fn(String, String, String, String, String, String, i64) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<String, String>> + Send,
+    {
+        tokio::time::sleep(COALESCE_DELAY).await;
+        let pending: Vec<(String, String, String, String, String, i64, i64, String)> = self.db.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT d.dispatch_id,d.group_id,d.membership_id,d.server_identity,d.session_id,d.wave_id,d.relay_round,d.prompt \
+                 FROM group_dispatches d JOIN group_chats g ON g.id=d.group_id \
+                 WHERE d.state='pending' AND d.stop_epoch=g.stop_epoch ORDER BY d.created_at ASC LIMIT 32",
+            ).unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        });
+        if pending.is_empty() {
+            return 0;
+        }
+        let mut by_member: BTreeMap<(String, String), Vec<(String, String, String, String, String, i64, i64, String)>> = BTreeMap::new();
+        for item in pending {
+            by_member.entry((item.3.clone(), item.4.clone())).or_default().push(item);
+        }
+        let runner_ref = &runner;
+        let bucket_futs = by_member.into_values().map(|bucket| async move {
+            let mut count = 0usize;
+            for (did, gid, mid, srv_id, sid, wave_id, relay_round, prompt) in bucket {
+                let (max_relay, wave_relays): (i64, i64) = self.db.write(|conn| {
+                    let mr = conn.query_row("SELECT max_relay_rounds FROM group_chats WHERE id=?1", [&gid], |r| r.get(0)).unwrap_or(DEFAULT_MAX_RELAY_ROUNDS);
+                    let wr = conn.query_row("SELECT COUNT(*) FROM group_dispatches WHERE group_id=?1 AND wave_id=?2 AND relay_round>0", params![gid, wave_id], |r| r.get(0)).unwrap_or(0);
+                    let _ = conn.execute("UPDATE group_dispatches SET state='sending', send_attempted=1, updated_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]);
+                    (mr, wr)
+                });
+                if relay_round > max_relay || wave_relays >= MAX_WAVE_AUTO_RELAYS_HARD_CAP {
+                    self.db.write(|conn| {
+                        let _ = conn.execute("UPDATE group_dispatches SET state='dropped', updated_at=?1, finished_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]);
+                    });
+                    continue;
+                }
+                match runner_ref(did.clone(), gid.clone(), mid.clone(), srv_id, sid.clone(), prompt, relay_round).await {
+                    Ok(reply) if is_structured_no_reply(&reply) => {
+                        self.db.write(|conn| {
+                            let _ = conn.execute("UPDATE group_dispatches SET state='no_reply', target_acked=1, updated_at=?1, finished_at=?1 WHERE dispatch_id=?2", params![Utc::now().to_rfc3339(), did]);
+                        });
+                    }
+                    Ok(reply) => {
+                        let emitted = self.db.write(|conn| {
+                            let next_seq: i64 = conn.query_row("SELECT latest_seq+1 FROM group_chats WHERE id=?1", [&gid], |r| r.get(0)).unwrap_or(1);
+                            let (eid, ts) = (new_id("gevt", 16), Utc::now().to_rfc3339());
+                            let _ = conn.execute("INSERT INTO group_events (group_id,seq,event_id,type,wave_id,relay_round,sender_kind,sender_membership_id,sender_session_id,text,dispatch_id,ts) VALUES (?1,?2,?3,'group_agent_message',?4,?5,'agent',?6,?7,?8,?9,?10)", params![gid, next_seq, eid, wave_id, relay_round, mid, sid, reply, did, ts]);
+                            let _ = conn.execute("UPDATE group_chats SET latest_seq=?1, updated_at=?2, latest_event_at=?2 WHERE id=?3", params![next_seq, ts, gid]);
+                            let _ = conn.execute("UPDATE group_dispatches SET state='completed', target_acked=1, reply_seq=?1, updated_at=?2, finished_at=?2 WHERE dispatch_id=?3", params![next_seq, ts, did]);
+                            Self::project_group(conn, &gid).ok().flatten().map(|group| (next_seq, eid, ts, group))
+                        });
+                        if let Some((next_seq, eid, ts, group)) = emitted {
+                            self.emit(&gid, json!({ "type": "group_event", "server_identity": self.store.server_identity(), "group_id": gid, "event": { "seq": next_seq, "event_id": eid, "type": "group_agent_message", "text": reply, "ts": ts }, "group": group }));
+                        }
+                    }
+                    Err(err) => {
+                        self.db.write(|conn| {
+                            let _ = conn.execute("UPDATE group_dispatches SET state='failed', error_message=?1, updated_at=?2, finished_at=?2 WHERE dispatch_id=?3", params![err, Utc::now().to_rfc3339(), did]);
+                        });
+                    }
+                }
+                count += 1;
+            }
+            count
+        });
+        join_all(bucket_futs).await.into_iter().sum()
+    }
+
+    async fn execute_member_dispatch(
+        self: &Arc<Self>,
+        dispatch_id: String,
+        group_id: String,
+        membership_id: String,
+        server_identity: String,
+        session_id: String,
+        prompt: String,
+    ) -> Result<String, String> {
+        let local_id = self.store.server_identity().to_string();
+        if server_identity.is_empty() || server_identity == local_id {
+            let sess = self
+                .store
+                .get_session(&session_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "member session not found".to_string())?;
+            let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let mut rx = self.store.subscribe_session(&session_id);
+            self.store
+                .append_event(
+                    &session_id,
+                    agentsdock_proto::Event {
+                        event_type: "turn_started".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(sess.backend),
+                        prompt: Some(prompt.clone()),
+                        extra: BTreeMap::from([
+                            ("purpose".into(), json!(DISPATCH_PURPOSE)),
+                            ("group_id".into(), json!(group_id)),
+                            ("dispatch_id".into(), json!(dispatch_id)),
+                        ]),
+                        ..Default::default()
+                    },
+                    4096,
+                )
+                .map_err(|e| e.to_string())?;
+            crate::providers::spawn_provider_turn(self.store.clone(), sess, run_id.clone(), prompt);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10 * 60);
+            let mut collected = String::new();
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err("group dispatch timed out".into());
+                }
+                match tokio::time::timeout(rem, rx.recv()).await {
+                    Ok(Ok(ev)) => {
+                        if ev.run_id.as_deref() != Some(run_id.as_str()) {
+                            continue;
+                        }
+                        match ev.event_type.as_str() {
+                            "assistant_text" | "assistant_message" => {
+                                if let Some(t) = ev.text.as_deref() {
+                                    if ev.delta == Some(true) {
+                                        collected.push_str(t);
+                                    } else if !t.is_empty() {
+                                        collected = t.to_string();
+                                    }
+                                }
+                            }
+                            "result" => {
+                                if let Some(t) = ev.result_text.as_deref().or(ev.text.as_deref()) {
+                                    if !t.is_empty() {
+                                        collected = t.to_string();
+                                    }
+                                }
+                            }
+                            "turn_finished" => {
+                                if let Some(t) = ev.result_text.as_deref().or(ev.text.as_deref()) {
+                                    if !t.is_empty() {
+                                        collected = t.to_string();
+                                    }
+                                }
+                                return Ok(if collected.trim().is_empty() {
+                                    r#"{"agentsdock_group_action":"no_reply"}"#.to_string()
+                                } else {
+                                    collected
+                                });
+                            }
+                            "turn_stopped" => return Err("member turn stopped".into()),
+                            "error" => {
+                                return Err(ev.message.or(ev.text).unwrap_or_else(|| "member turn failed".into()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    _ => return Err("member event channel closed".into()),
+                }
+            }
+        }
+
+        // Remote member dispatch over pooled QUIC MuxTunnel (transparent HTTP fallback).
+        let remote_mgr = self
+            .remote_mgr
+            .read()
+            .clone()
+            .ok_or_else(|| "remote server manager unavailable".to_string())?;
+        let remote = remote_mgr
+            .find_by_server_identity(&server_identity)
+            .ok_or_else(|| format!("unknown remote server {server_identity}"))?;
+        let quic_target = remote.quic_federation_target();
+        let base_http = remote_mgr.target_base_http(&remote);
+        let payload = json!({
+            "dispatch_id": dispatch_id,
+            "home_server_identity": local_id,
+            "group_id": group_id,
+            "member_session_id": session_id,
+            "membership_id": membership_id,
+            "prompt": prompt,
+        });
+        let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let headers = vec![
+            ("content-type".into(), "application/json".into()),
+            ("x-agentsdock-token".into(), remote.token.clone()),
+        ];
+        let (status, resp_bytes) = crate::federation_quic::FederationQuicPool::global()
+            .post_json_or_http(
+                quic_target.as_ref(),
+                &format!("{base_http}/api/admin/group-chats/dispatches"),
+                &headers,
+                &body,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "remote dispatch rejected ({status}): {}",
+                String::from_utf8_lossy(&resp_bytes)
+            ));
+        }
+        let val: Value = serde_json::from_slice(&resp_bytes).unwrap_or_default();
+        if let Some(reply) = val
+            .get("receipt")
+            .and_then(|r| r.get("reply_text"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(reply.to_string());
+        }
+        Ok(r#"{"agentsdock_group_action":"no_reply"}"#.to_string())
+    }
+
+    /// Spawns the live concurrent Group Chat dispatch pump reacting immediately to `pump_wake`.
+    pub fn spawn_dispatch_pump(
+        self: Arc<Self>,
+        mut shutdown_rx: broadcast::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut sweep = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                let mgr = Arc::clone(&self);
+                let _ = mgr
+                    .run_dispatch_pump_concurrent_once(|did, gid, mid, srv, sid, prompt, _rr| {
+                        let m = Arc::clone(&mgr);
+                        async move { m.execute_member_dispatch(did, gid, mid, srv, sid, prompt).await }
+                    })
+                    .await;
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    _ = self.pump_wake.notified() => {}
+                    _ = sweep.tick() => {}
+                }
+            }
+        })
     }
 
     pub async fn run_dispatch_pump_once<F>(&self, mut runner: F) -> usize where F: FnMut(&str, &str, i64) -> Result<String, String> {

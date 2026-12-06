@@ -81,6 +81,7 @@ pub struct RunningServer {
     pub quic_cert_fingerprint: String,
     pub server_identity: String,
     pub store: Arc<store::ServerStore>,
+    pub services: Arc<http_compat::ServerServices>,
     pub http_router: axum::Router,
     shutdown_tx: broadcast::Sender<()>,
     shutdown_watch_tx: watch::Sender<bool>,
@@ -149,11 +150,18 @@ impl RunningServer {
         // Build the Axum HTTP/1.1 + WS router FIRST so QUIC federation streams (`FedHttpProxy`),
         // the mode-0600 helper UDS listener (`helper.sock`), and `--extra-http` listeners all share
         // one router instance with zero loopback TCP overhead.
+        // Build the unified service graph ONCE and share it identically across HTTP, QUIC,
+        // UDS helper, and all background daemons (no split-brain in-memory stores).
         let emergency_hub = emergency_api::EmergencyAlertHub::from_store_deferred(store.clone());
         let listener = tokio::net::TcpListener::bind(opts.bind_http).await?;
         let http_addr = listener.local_addr()?;
         store.set_http_port(http_addr.port());
-        let app = http_compat::build_router_with_emergency_hub(store.clone(), emergency_hub.clone());
+        let services = http_compat::ServerServices::new(store.clone(), emergency_hub.clone());
+        services
+            .jobs_store
+            .enable_live_execution(services.queue_coord.clone());
+        services.mailbox.enable_default_wake_launcher();
+        let app = http_compat::build_router_with_services(store.clone(), &services);
         let shared_router = app.clone();
 
         // Spawn QUIC ADK2 + Federation MuxTunnel server loop wired with SQLite DB path and in-process router.
@@ -203,13 +211,16 @@ impl RunningServer {
             .await;
         }));
 
-        // Reconcile persisted emergency alerts and pending group chat dispatches off the critical
-        // startup path so cold boot with 200+ sessions stays sub-50ms.
+        // Reconcile persisted emergency alerts, group dispatches, queued turns, and in-flight
+        // secure-peer deliveries off the critical startup path using the shared `services` graph.
         let em_store = store.clone();
+        let em_services = services.clone();
         handles.push(tokio::spawn(async move {
+            let em_store_bg = em_store.clone();
+            let em_services_bg = em_services.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let active_emergencies = emergency_api::reconcile_emergency_alerts_on_startup(&em_store);
-                em_store.set_unacknowledged_emergency_counts(&active_emergencies);
+                let active_emergencies = emergency_api::reconcile_emergency_alerts_on_startup(&em_store_bg);
+                em_store_bg.set_unacknowledged_emergency_counts(&active_emergencies);
                 if !active_emergencies.is_empty() {
                     let total: usize = active_emergencies.values().map(Vec::len).sum();
                     tracing::info!(
@@ -218,50 +229,62 @@ impl RunningServer {
                         active_emergencies.len()
                     );
                 }
-                emergency_hub.apply_reconciled(active_emergencies);
-                match group_chats_api::GroupChatManager::from_store(em_store.clone()) {
-                    Ok(group_mgr) => {
-                        em_store.set_group_chats_revision(group_mgr.revision());
-                        let recovered = group_mgr.recover_on_startup();
-                        if recovered > 0 {
-                            tracing::info!(
-                                "Recovered {} pending group chat dispatch(es) on startup",
-                                recovered
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to open GroupChatManager on startup: {}", e);
-                    }
+                em_services_bg.emergency_hub.apply_reconciled(active_emergencies);
+                em_store_bg.set_group_chats_revision(em_services_bg.group_mgr.revision());
+                let recovered_groups = em_services_bg.group_mgr.recover_on_startup();
+                if recovered_groups > 0 {
+                    tracing::info!(
+                        "Recovered {} pending group chat dispatch(es) on startup",
+                        recovered_groups
+                    );
+                }
+                let recovered_deliveries = em_services_bg.secure_peer_mgr.recover_on_startup();
+                if recovered_deliveries > 0 {
+                    tracing::info!(
+                        "Recovered {} in-flight secure-peer delivery(s) on startup",
+                        recovered_deliveries
+                    );
                 }
             })
             .await;
+
+            let recovered_q = em_services.queue_coord.recover_queued_turns_on_startup().await;
+            if recovered_q > 0 {
+                tracing::info!("Recovered {} queued turn(s) on startup", recovered_q);
+            }
         }));
 
-        // Spawn background host pressure monitor & scheduled jobs daemon.
+        // Spawn all background daemons against the single shared `ServerServices` instances:
+        // 1. Host memory/health monitor
         handles.push(host_monitor::spawn_host_monitor_loop(
             opts.state_dir.clone(),
             shutdown_watch_rx,
         ));
-        let jobs_store = Arc::new(jobs_daemon::JobsStore::new(
-            store.clone(),
-            opts.state_dir.clone(),
-        ));
+        // 2. Scheduled jobs daemon (shared `JobsStore` with HTTP router)
         handles.push(jobs_daemon::spawn_jobs_daemon(
-            jobs_store,
+            services.jobs_store.clone(),
             shutdown_tx.subscribe(),
         ));
-
-        // Recover queued turns asynchronously so startup stays sub-50ms.
-        let q_store = store.clone();
-        let q_state_dir = opts.state_dir.clone();
-        handles.push(tokio::spawn(async move {
-            let coord = queue_ops::QueueCoordinator::new(q_store, q_state_dir);
-            let recovered = coord.recover_queued_turns_on_startup().await;
-            if recovered > 0 {
-                tracing::info!("Recovered {} queued turn(s) on startup", recovered);
-            }
-        }));
+        // 3. Same-server peer DM coalesced wake dispatcher (EventBus + Notify driven)
+        handles.push(
+            services
+                .mailbox
+                .clone()
+                .spawn_wake_dispatcher(shutdown_tx.subscribe()),
+        );
+        // 4. Cross-server mail QUIC-first push relay supervisor
+        handles.push(cross_server_mail::RelaySupervisorHandle::spawn_task(
+            services.cross_server_mail.clone(),
+            Duration::from_secs(5),
+            shutdown_tx.subscribe(),
+        ));
+        // 5. Concurrent multi-agent group chat dispatch pump
+        handles.push(
+            services
+                .group_mgr
+                .clone()
+                .spawn_dispatch_pump(shutdown_tx.subscribe()),
+        );
 
         let resumed_count = store.resume_interrupted_turns();
         if resumed_count > 0 {
@@ -277,6 +300,7 @@ impl RunningServer {
             quic_cert_fingerprint,
             server_identity: store.server_identity().to_string(),
             store,
+            services,
             http_router: shared_router,
             shutdown_tx,
             shutdown_watch_tx,
@@ -367,5 +391,265 @@ mod tests {
         })
         .await;
         assert!(failed.is_err(), "corrupt legacy sessions.json must fail startup closed");
+    }
+
+    #[tokio::test]
+    async fn stage6_unified_services_live_jobs_dm_wake_quic_mail_relay_concurrent_groups_and_disk_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let tok_a = "stage6-hub-a-token-0123456789abcdef";
+        let tok_b = "stage6-hub-b-token-0123456789abcdef";
+
+        let hub_a = RunningServer::start(ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: dir_a.path().to_path_buf(),
+            auth_token: tok_a.into(),
+            server_name: "Hub A".into(),
+        })
+        .await
+        .unwrap();
+        let hub_b = RunningServer::start(ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: dir_b.path().to_path_buf(),
+            auth_token: tok_b.into(),
+            server_name: "Hub B".into(),
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let sess_a1 = hub_a
+            .store
+            .create_session(None, "Alpha".into(), agentsdock_proto::Backend::Claude, None, None, None, None)
+            .unwrap();
+        let sess_a2 = hub_a
+            .store
+            .create_session(None, "Beta".into(), agentsdock_proto::Backend::Codex, None, None, None, None)
+            .unwrap();
+        let sess_b1 = hub_b
+            .store
+            .create_session(None, "Remote Gamma".into(), agentsdock_proto::Backend::Claude, None, None, None, None)
+            .unwrap();
+
+        // 1. Unified JobsStore (NO split-brain!) + real async turn execution watcher.
+        let job_runs_fired = Arc::new(AtomicUsize::new(0));
+        let fired_cl = job_runs_fired.clone();
+        hub_a.services.jobs_store.set_guards(Some(4096));
+        hub_a.services.jobs_store.set_turn_launcher(Arc::new(move |store, sess, run_id, _prompt, _job| {
+            fired_cl.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = store.append_event(
+                    &sess.id,
+                    agentsdock_proto::Event {
+                        event_type: "turn_finished".into(),
+                        run_id: Some(run_id),
+                        result_text: Some("job done".into()),
+                        ..Default::default()
+                    },
+                    4096,
+                );
+            });
+        }));
+
+        let job_created: serde_json::Value = client
+            .post(format!("http://{}/api/jobs", hub_a.http_addr))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&serde_json::json!({
+                "session_id": sess_a1.id,
+                "title": "Unified Job",
+                "prompt": "Ping status",
+                "interval_seconds": 3600,
+                "context_mode": "standalone",
+                "archive_successful_runs": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let jid = job_created["job"]["id"].as_str().unwrap().to_string();
+        assert!(hub_a.services.jobs_store.get_job(&jid).is_some(), "router and daemon must share one JobsStore");
+
+        let run_resp: serde_json::Value = client
+            .post(format!("http://{}/api/jobs/{jid}/run", hub_a.http_addr))
+            .header("X-AgentsDock-Token", tok_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run_resp["ok"], true);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(job_runs_fired.load(Ordering::SeqCst), 1);
+        let events_a1 = hub_a.store.load_events_page(&sess_a1.id, 0, None, 100).unwrap();
+        assert!(events_a1.iter().any(|e| e.event_type == "job_started"));
+        assert!(events_a1.iter().any(|e| e.event_type == "job_ran"));
+
+        // 2. Same-server Agent DM auto-wake dispatcher + zero `live_waiters` leak.
+        let dm_wakes = Arc::new(AtomicUsize::new(0));
+        let dm_cl = dm_wakes.clone();
+        hub_a.services.mailbox.set_wake_launcher(Arc::new(move |store, target_sid, run_id, _prompt| {
+            dm_cl.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = store.append_event(
+                    &target_sid,
+                    agentsdock_proto::Event {
+                        event_type: "turn_finished".into(),
+                        run_id: Some(run_id),
+                        ..Default::default()
+                    },
+                    4096,
+                );
+            });
+            Ok(())
+        }));
+        let route = hub_a
+            .services
+            .mailbox
+            .create_route(&sess_a1.id, &sess_a2.id, "beta", vec!["instruction".into()], false)
+            .unwrap();
+        let rid = route["route_id"].as_str().unwrap().to_string();
+        let resolved = hub_a.services.mailbox.resolve_route_by_id(&sess_a1.id, &rid).unwrap().unwrap();
+        assert_eq!(resolved.0, sess_a2.id);
+
+        let _ = hub_a
+            .services
+            .mailbox
+            .store_mailbox_envelope(&sess_a1.id, &sess_a2.id, route["pair_id"].as_str().unwrap(), "run_src", "hello beta", None)
+            .unwrap();
+        for _ in 0..30 {
+            if dm_wakes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(dm_wakes.load(Ordering::SeqCst), 1, "background wake dispatcher should auto-wake idle DM target");
+
+        let ex = hub_a.services.mailbox.create_exchange(&sess_a1.id, &sess_a2.id, true).unwrap();
+        assert_eq!(hub_a.services.mailbox.live_waiter_count(), 1);
+        let _ = hub_a.services.mailbox.respond_exchange(ex["exchange_id"].as_str().unwrap(), "ack").unwrap();
+        assert_eq!(hub_a.services.mailbox.live_waiter_count(), 0, "live_waiters must not leak after response");
+
+        // 3. Cross-server mail QUIC push relay + multi-server chat aggregation!
+        let _reg_b = client
+            .post(format!("http://{}{}", hub_a.http_addr, remote_servers_api::ADMIN_PATH))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&serde_json::json!({
+                "name": "Hub B Peer",
+                "ssh_host": format!("http://{}", hub_b.http_addr),
+                "install_dir": "~/.agentsdock-server",
+                "remote_port": hub_b.http_addr.port(),
+                "token": tok_b,
+                "peer_server_identity": hub_b.server_identity,
+                "quic_host": "127.0.0.1",
+                "quic_port": hub_b.quic_addr.port(),
+                "quic_cert_fingerprint": hub_b.quic_cert_fingerprint,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(_reg_b.status().is_success(), "unexpected remote reg status: {}", _reg_b.status());
+
+        let chats_agg: serde_json::Value = client
+            .get(format!("http://{}/api/cross-server/chats", hub_a.http_addr))
+            .header("X-AgentsDock-Token", tok_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let servers_arr = chats_agg["servers"].as_array().unwrap();
+        assert_eq!(servers_arr.len(), 2, "expected local + remote server in aggregated chats: {chats_agg}");
+        assert!(servers_arr.iter().any(|s| s["server_identity"] == hub_b.server_identity));
+
+        // Enqueue cross-server mail on Hub A -> live relay task pushes over QUIC into Hub B's inbox!
+        let enq = hub_a
+            .services
+            .cross_server_mail
+            .enqueue_outbox("mail", "pair_ab", "route_ab", &sess_a1.id, &hub_b.server_identity, &sess_b1.id, "cross-hub quic hello", None, None)
+            .unwrap();
+        let msg_id = enq["message_id"].as_str().unwrap().to_string();
+        let mut delivered = false;
+        for _ in 0..40 {
+            let insp = hub_b.services.cross_server_mail.inspect_inbox(&[msg_id.clone()]);
+            if insp[&msg_id]["present"] == true {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(delivered, "Hub A relay supervisor must automatically push mail over QUIC to Hub B inbox");
+
+        // 4. Concurrent Group Chat wave dispatch (2 members x 120ms run in parallel < 550ms total incl 250ms coalesce).
+        let g = hub_a
+            .services
+            .group_mgr
+            .create_group(
+                Some("Parallel Squad".into()),
+                None,
+                None,
+                vec![
+                    group_chats_api::MemberSpec { server_identity: None, session_id: sess_a1.id.clone(), title: None, backend: None },
+                    group_chats_api::MemberSpec { server_identity: None, session_id: sess_a2.id.clone(), title: None, backend: None },
+                ],
+                Some(2),
+            )
+            .unwrap();
+        let gid = g["id"].as_str().unwrap().to_string();
+        // Use a dedicated isolated GroupChatManager to benchmark concurrent wave timing cleanly without racing the live pump.
+        let iso_dir = tempfile::tempdir().unwrap();
+        let iso_store = Arc::new(store::ServerStore::open(iso_dir.path().join("iso.sqlite3").to_str().unwrap(), "iso".into(), "tok".into()).unwrap());
+        let is1 = iso_store.create_session(None, "M1".into(), agentsdock_proto::Backend::Claude, None, None, None, None).unwrap();
+        let is2 = iso_store.create_session(None, "M2".into(), agentsdock_proto::Backend::Codex, None, None, None, None).unwrap();
+        let iso_grp = group_chats_api::GroupChatManager::open(iso_store, iso_dir.path().to_path_buf()).unwrap();
+        let ig = iso_grp
+            .create_group(
+                Some("Conc".into()),
+                None,
+                None,
+                vec![
+                    group_chats_api::MemberSpec { server_identity: None, session_id: is1.id.clone(), title: None, backend: None },
+                    group_chats_api::MemberSpec { server_identity: None, session_id: is2.id.clone(), title: None, backend: None },
+                ],
+                Some(2),
+            )
+            .unwrap();
+        let _ = iso_grp.send_user_message(ig["id"].as_str().unwrap(), "parallel ping", vec![], None).unwrap();
+        let t0 = std::time::Instant::now();
+        let done_n = iso_grp
+            .run_dispatch_pump_concurrent_once(|_did, _gid, _mid, _srv, sid, _prompt, _rr| async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(format!("reply from {sid}"))
+            })
+            .await;
+        let elapsed = t0.elapsed();
+        assert_eq!(done_n, 2);
+        // 250ms coalesce + ~120ms parallel (<< 250 + 240 = 490ms serial)
+        assert!(elapsed < Duration::from_millis(460), "expected parallel group wave, took {:?}", elapsed);
+        let _ = gid;
+
+        // 5. SecurePeer disk-backed LRU cache writes to disk + recovers in_flight ledger entries.
+        hub_a.services.secure_peer_mgr.cache.put("att-disk-key".into(), b"disk-backed-bytes".to_vec());
+        assert_eq!(
+            hub_a.services.secure_peer_mgr.cache.get("att-disk-key").as_deref(),
+            Some(&b"disk-backed-bytes"[..])
+        );
+        let cache_dir = dir_a.path().join("secure-peers").join("cache");
+        assert!(std::fs::read_dir(&cache_dir).unwrap().next().is_some(), "attachment cache must persist to disk");
+        let _ = hub_a.services.secure_peer_mgr.ledger.record_idempotent("del-rec-1", "c1", &serde_json::json!({"k": 1})).unwrap();
+        let _ = hub_a.services.secure_peer_mgr.ledger.transition("del-rec-1", "in_flight", None).unwrap();
+        assert_eq!(hub_a.services.secure_peer_mgr.recover_on_startup(), 1);
+        assert_eq!(hub_a.services.secure_peer_mgr.ledger.get("del-rec-1").unwrap().unwrap().state, "pending");
+
+        hub_a.shutdown_and_wait(Duration::from_secs(5)).await;
+        hub_b.shutdown_and_wait(Duration::from_secs(5)).await;
     }
 }

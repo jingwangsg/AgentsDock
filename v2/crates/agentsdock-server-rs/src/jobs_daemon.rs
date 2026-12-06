@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc, Weekday};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 pub const DEFAULT_JOB_MIN_AVAILABLE_MEM_MB: u64 = 512;
 pub const DEFAULT_JOB_MAX_ACTIVE_RUNS: usize = 4;
+
+pub type JobTurnLauncher =
+    Arc<dyn Fn(Arc<ServerStore>, Session, String, String, Job) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRunNowResult {
@@ -37,10 +40,12 @@ pub struct JobsStore {
     store: Arc<ServerStore>,
     state_dir: PathBuf,
     jobs: Mutex<HashMap<String, Job>>,
-    active_runs: AtomicUsize,
+    active_runs: Arc<AtomicUsize>,
     min_available_mem_mb: u64,
     max_active_runs: usize,
     mem_override_mb: Mutex<Option<u64>>,
+    queue_coord: RwLock<Option<Arc<crate::queue_ops::QueueCoordinator>>>,
+    turn_launcher: RwLock<Option<JobTurnLauncher>>,
 }
 
 impl JobsStore {
@@ -58,13 +63,37 @@ impl JobsStore {
         let min_mem = std::env::var("JOB_MIN_AVAILABLE_MEM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_JOB_MIN_AVAILABLE_MEM_MB);
         let max_runs = std::env::var("JOB_MAX_ACTIVE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_JOB_MAX_ACTIVE_RUNS);
         Self {
-            store, state_dir, jobs: Mutex::new(map), active_runs: AtomicUsize::new(0),
+            store, state_dir, jobs: Mutex::new(map), active_runs: Arc::new(AtomicUsize::new(0)),
             min_available_mem_mb: min_mem, max_active_runs: max_runs, mem_override_mb: Mutex::new(None),
+            queue_coord: RwLock::new(None), turn_launcher: RwLock::new(None),
         }
     }
 
     pub fn from_store(store: Arc<ServerStore>) -> Self { let sd = default_state_dir(&store); Self::new(store, sd) }
     pub fn set_guards(&self, min_mem_mb: Option<u64>) { *self.mem_override_mb.lock() = min_mem_mb; }
+    pub fn set_queue_coordinator(&self, coord: Arc<crate::queue_ops::QueueCoordinator>) {
+        *self.queue_coord.write() = Some(coord);
+    }
+    pub fn set_turn_launcher(&self, launcher: JobTurnLauncher) {
+        *self.turn_launcher.write() = Some(launcher);
+    }
+    pub fn enable_live_execution(&self, coord: Arc<crate::queue_ops::QueueCoordinator>) {
+        self.set_queue_coordinator(coord);
+        self.set_turn_launcher(Arc::new(|store, sess, run_id, prompt, _job| {
+            let _ = store.append_event(
+                &sess.id,
+                Event {
+                    event_type: "turn_started".into(),
+                    run_id: Some(run_id.clone()),
+                    backend: Some(sess.backend),
+                    prompt: Some(prompt.clone()),
+                    ..Default::default()
+                },
+                4096,
+            );
+            crate::providers::spawn_provider_turn(store, sess, run_id, prompt);
+        }));
+    }
     fn persist_locked(&self, map: &HashMap<String, Job>) {
         let _ = atomic_write_json(&self.state_dir.join("jobs_state.json"), &PersistedJobs { jobs: map.values().cloned().collect() });
     }
@@ -207,14 +236,15 @@ impl JobsStore {
 
         self.active_runs.fetch_add(1, Ordering::AcqRel);
         let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let target_session_id = if job.context_mode == "standalone" {
+        let target_sess = if job.context_mode == "standalone" {
             self.store.create_session(
                 None, format!("{} (Job)", job.title), job.backend.unwrap_or(parent.backend),
                 parent.folder.clone(), parent.cwd.clone(),
                 job.model.clone().or_else(|| parent.model.clone()),
                 job.effort.clone().or_else(|| parent.effort.clone()),
-            ).map_err(|e| { self.active_runs.fetch_sub(1, Ordering::AcqRel); (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) })?.id
-        } else { job.session_id.clone() };
+            ).map_err(|e| { self.active_runs.fetch_sub(1, Ordering::AcqRel); (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) })?
+        } else { parent };
+        let target_session_id = target_sess.id.clone();
 
         let (now, now_iso) = (Utc::now(), Utc::now().to_rfc3339());
         let updated = {
@@ -234,17 +264,162 @@ impl JobsStore {
             out
         };
 
-        let _ = self.emit_job_event(&updated, "job_started", Some(&run_id), Some(&format!("Running {}", updated.title)));
-        let _ = self.emit_job_event(&updated, "job_ran", Some(&run_id), Some(&format!("Executed {}", updated.title)));
-        if job.context_mode == "standalone" && job.archive_successful_runs && target_session_id != job.session_id {
-            let _ = self.store.patch_session(&target_session_id, &serde_json::json!({ "archived": true }));
+        let launcher = self.turn_launcher.read().clone();
+        let queue_coord = self.queue_coord.read().clone();
+        let mut queued = false;
+
+        if let Some(runner) = launcher {
+            // If the target chat session is currently running a turn and this job runs in `chat`
+            // context mode, enqueue through `QueueCoordinator` instead of colliding with the live turn.
+            if job.context_mode != "standalone"
+                && self.store.is_session_running(&target_session_id)
+                && queue_coord.is_some()
+            {
+                queued = true;
+                self.active_runs.fetch_sub(1, Ordering::AcqRel);
+                let _ = self.emit_job_event(
+                    &updated,
+                    "job_queued",
+                    Some(&run_id),
+                    Some(&format!("Queued {}", updated.title)),
+                );
+                if let (Some(coord), Ok(rt)) = (queue_coord, tokio::runtime::Handle::try_current()) {
+                    let sid = target_session_id.clone();
+                    let req = crate::queue_ops::TurnRequest {
+                        prompt: updated.prompt.clone(),
+                        backend: updated.backend,
+                        model: updated.model.clone(),
+                        effort: updated.effort.clone(),
+                        purpose: Some("scheduled_job".into()),
+                        job_id: Some(updated.id.clone()),
+                        chat_references: updated.chat_references.clone(),
+                        team_references: updated.team_references.clone(),
+                        ..Default::default()
+                    };
+                    rt.spawn(async move {
+                        let _ = coord.admit_turn(&sid, req).await;
+                    });
+                }
+            } else {
+                let _ = self.emit_job_event(
+                    &updated,
+                    "job_started",
+                    Some(&run_id),
+                    Some(&format!("Running {}", updated.title)),
+                );
+                let mut rx = self.store.subscribe_session(&target_session_id);
+                let store_for_watch = self.store.clone();
+                let active_runs = self.active_runs.clone();
+                let watch_job = updated.clone();
+                let watch_run_id = run_id.clone();
+                let watch_target_sid = target_session_id.clone();
+
+                // Dispatch the real provider turn via the registered launcher.
+                runner(
+                    self.store.clone(),
+                    target_sess,
+                    run_id.clone(),
+                    updated.prompt.clone(),
+                    updated.clone(),
+                );
+
+                // Watch EventBus for real turn completion before emitting `job_ran`/`job_error`
+                // and archiving standalone runs.
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+                        let mut succeeded = false;
+                        let mut err_detail: Option<String> = None;
+                        loop {
+                            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                err_detail = Some("job execution timed out".into());
+                                break;
+                            }
+                            match tokio::time::timeout(rem, rx.recv()).await {
+                                Ok(Ok(ev)) => {
+                                    if ev.run_id.as_deref() != Some(watch_run_id.as_str()) {
+                                        continue;
+                                    }
+                                    match ev.event_type.as_str() {
+                                        "turn_finished" => {
+                                            succeeded = true;
+                                            break;
+                                        }
+                                        "turn_stopped" => {
+                                            err_detail = Some("job turn stopped".into());
+                                            break;
+                                        }
+                                        "error" => {
+                                            err_detail = ev.message.or(ev.text).or_else(|| Some("job turn failed".into()));
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                                _ => {
+                                    err_detail = Some("job event stream closed".into());
+                                    break;
+                                }
+                            }
+                        }
+                        let mut extra = BTreeMap::new();
+                        extra.insert("job_id".into(), Value::String(watch_job.id.clone()));
+                        extra.insert("job".into(), public_job_json(&watch_job));
+                        if let Some(ts) = watch_job.scheduled_run_at {
+                            extra.insert("job_scheduled_run_at".into(), serde_json::json!(ts));
+                        }
+                        let (ev_type, msg) = if succeeded {
+                            ("job_ran", format!("Executed {}", watch_job.title))
+                        } else {
+                            (
+                                "job_error",
+                                err_detail.unwrap_or_else(|| format!("Failed {}", watch_job.title)),
+                            )
+                        };
+                        let _ = store_for_watch.append_event(
+                            &watch_job.session_id,
+                            Event {
+                                event_type: ev_type.into(),
+                                run_id: Some(watch_run_id),
+                                message: Some(msg),
+                                extra,
+                                ..Default::default()
+                            },
+                            4096,
+                        );
+                        if succeeded
+                            && watch_job.context_mode == "standalone"
+                            && watch_job.archive_successful_runs
+                            && watch_target_sid != watch_job.session_id
+                        {
+                            let _ = store_for_watch
+                                .patch_session(&watch_target_sid, &serde_json::json!({ "archived": true }));
+                        }
+                        active_runs.fetch_sub(1, Ordering::AcqRel);
+                    });
+                } else {
+                    self.active_runs.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        } else {
+            let _ = self.emit_job_event(&updated, "job_started", Some(&run_id), Some(&format!("Running {}", updated.title)));
+            let _ = self.emit_job_event(&updated, "job_ran", Some(&run_id), Some(&format!("Executed {}", updated.title)));
+            if job.context_mode == "standalone" && job.archive_successful_runs && target_session_id != job.session_id {
+                let _ = self.store.patch_session(&target_session_id, &serde_json::json!({ "archived": true }));
+            }
+            self.active_runs.fetch_sub(1, Ordering::AcqRel);
         }
-        self.active_runs.fetch_sub(1, Ordering::AcqRel);
 
         Ok(JobRunNowResult {
             ok: true, job_id: job_id.to_string(), job: public_job_json(&updated),
-            run_id: Some(run_id), queued: false, deferred: false, manual_run_pending: false,
-            message: format!("Run now started for {}.", updated.title),
+            run_id: Some(run_id), queued, deferred: false, manual_run_pending: false,
+            message: if queued {
+                format!("Queued run for {}.", updated.title)
+            } else {
+                format!("Run now started for {}.", updated.title)
+            },
         })
     }
 

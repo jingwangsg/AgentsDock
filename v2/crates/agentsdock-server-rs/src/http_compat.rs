@@ -22,6 +22,72 @@ use serde::Deserialize;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 
+/// Unified server service graph constructed ONCE per Hub and shared identically between
+/// the HTTP/QUIC router and all background daemons (eliminating split-brain in-memory state).
+pub struct ServerServices {
+    pub emergency_hub: Arc<crate::emergency_api::EmergencyAlertHub>,
+    pub lifecycle_mgr: Arc<crate::server_lifecycle::ServerLifecycleManager>,
+    pub remote_mgr: Arc<crate::remote_servers_api::RemoteServerManager>,
+    pub group_mgr: Arc<crate::group_chats_api::GroupChatManager>,
+    pub queue_coord: Arc<crate::queue_ops::QueueCoordinator>,
+    pub surfaces_store: Arc<crate::surfaces_folders::SurfacesFoldersStore>,
+    pub jobs_store: Arc<crate::jobs_daemon::JobsStore>,
+    pub mailbox: Arc<crate::mailbox_cross_chat::CrossChatMailbox>,
+    pub cross_server_mail: Arc<crate::cross_server_mail::CrossServerMailService>,
+    pub secure_peer_mgr: Arc<crate::secure_peer_api::SecurePeerManager>,
+}
+
+impl ServerServices {
+    pub fn new(
+        store: Arc<ServerStore>,
+        emergency_hub: Arc<crate::emergency_api::EmergencyAlertHub>,
+    ) -> Arc<Self> {
+        let state_dir = store.state_dir().to_path_buf();
+        let lifecycle_mgr = crate::server_lifecycle::ServerLifecycleManager::from_store(store.clone());
+        let remote_mgr = crate::remote_servers_api::RemoteServerManager::from_store(store.clone());
+        let group_mgr = crate::group_chats_api::GroupChatManager::from_store(store.clone())
+            .expect("open group_chats.db");
+        group_mgr.set_remote_manager(remote_mgr.clone());
+
+        let queue_coord = Arc::new(crate::queue_ops::QueueCoordinator::new(
+            store.clone(),
+            state_dir.clone(),
+        ));
+        let surfaces_store = Arc::new(crate::surfaces_folders::SurfacesFoldersStore::new(
+            store.clone(),
+            state_dir.clone(),
+        ));
+        let jobs_store = Arc::new(crate::jobs_daemon::JobsStore::new(
+            store.clone(),
+            state_dir.clone(),
+        ));
+        jobs_store.set_queue_coordinator(queue_coord.clone());
+
+        let mailbox = crate::mailbox_cross_chat::CrossChatMailbox::from_store(store.clone())
+            .expect("open cross_chat.sqlite3");
+        let cross_server_mail =
+            crate::cross_server_mail::CrossServerMailService::from_store(store.clone())
+                .expect("open cross_server_mail.sqlite3");
+        cross_server_mail.set_remote_manager(remote_mgr.clone());
+        cross_server_mail.set_mailbox(mailbox.clone());
+
+        let secure_peer_mgr = crate::secure_peer_api::SecurePeerManager::from_store(store.clone());
+
+        Arc::new(Self {
+            emergency_hub,
+            lifecycle_mgr,
+            remote_mgr,
+            group_mgr,
+            queue_coord,
+            surfaces_store,
+            jobs_store,
+            mailbox,
+            cross_server_mail,
+            secure_peer_mgr,
+        })
+    }
+}
+
 pub fn build_router(store: Arc<ServerStore>) -> Router {
     let emergency_hub = crate::emergency_api::EmergencyAlertHub::from_store_deferred(store.clone());
     build_router_with_emergency_hub(store, emergency_hub)
@@ -31,25 +97,21 @@ pub fn build_router_with_emergency_hub(
     store: Arc<ServerStore>,
     emergency_hub: Arc<crate::emergency_api::EmergencyAlertHub>,
 ) -> Router {
+    let services = ServerServices::new(store.clone(), emergency_hub);
+    build_router_with_services(store, &services)
+}
+
+pub fn build_router_with_services(
+    store: Arc<ServerStore>,
+    services: &ServerServices,
+) -> Router {
     let state_dir = store.state_dir().to_path_buf();
     let cors = Arc::new(AgentsServerCors::from_env(store.has_auth_token()));
-    let lifecycle_mgr = crate::server_lifecycle::ServerLifecycleManager::from_store(store.clone());
-    let mutation_gate = lifecycle_mgr.mutation_gate.clone();
-    let remote_mgr = crate::remote_servers_api::RemoteServerManager::from_store(store.clone());
-    let group_mgr = crate::group_chats_api::GroupChatManager::from_store(store.clone())
-        .expect("open group_chats.db");
+    let mutation_gate = services.lifecycle_mgr.mutation_gate.clone();
 
-    let queue_coord = Arc::new(crate::queue_ops::QueueCoordinator::new(
-        store.clone(),
-        state_dir.clone(),
-    ));
-    let surfaces_store = Arc::new(crate::surfaces_folders::SurfacesFoldersStore::new(
-        store.clone(),
-        state_dir.clone(),
-    ));
-    store.set_surfaces_revision(surfaces_store.surfaces_revision());
-    store.set_folder_order_revision(surfaces_store.folder_order_revision());
-    store.set_group_chats_revision(group_mgr.revision());
+    store.set_surfaces_revision(services.surfaces_store.surfaces_revision());
+    store.set_folder_order_revision(services.surfaces_store.folder_order_revision());
+    store.set_group_chats_revision(services.group_mgr.revision());
 
     let core_routes = Router::new()
         .route("/api/health", get(health))
@@ -83,7 +145,7 @@ pub fn build_router_with_emergency_hub(
         .merge(crate::workspace_git_api::router(store.clone()))
         .merge(crate::terminal_tmux::router(store.clone()))
         .merge(crate::port_tunnel::router(store.clone()))
-        .merge(crate::queue_ops::router_with_state(queue_coord))
+        .merge(crate::queue_ops::router_with_state(services.queue_coord.clone()))
         .merge(crate::files_api::router_with_state_dir(
             store.clone(),
             state_dir.clone(),
@@ -92,13 +154,10 @@ pub fn build_router_with_emergency_hub(
             store.clone(),
             state_dir.clone(),
         ))
-        .merge(crate::jobs_daemon::router_with_state_dir(
-            store.clone(),
-            state_dir.clone(),
-        ))
+        .merge(crate::jobs_daemon::router_with_state(services.jobs_store.clone()))
         .merge(crate::search_export::router(store.clone()))
         .merge(crate::local_sessions::router(store.clone()))
-        .merge(crate::surfaces_folders::router_with_state(surfaces_store))
+        .merge(crate::surfaces_folders::router_with_state(services.surfaces_store.clone()))
         .merge(crate::claude_runner::router(store.clone()))
         .merge(crate::cursor_runner::router(store.clone()))
         .merge(crate::provider_shared::router(store.clone()))
@@ -125,21 +184,21 @@ pub fn build_router_with_emergency_hub(
         )
         .merge(crate::shared_media::router(store.clone()))
         // Wave 2 — Domain F: Emergency Alerts, Agent Authority, Group Chats, Cross-Chat & Team Mail
-        .merge(crate::emergency_api::router_with_hub(emergency_hub))
+        .merge(crate::emergency_api::router_with_hub(services.emergency_hub.clone()))
         .merge(crate::agent_authority::router(store.clone()))
-        .merge(crate::group_chats_api::router_with_manager(group_mgr))
-        .merge(crate::mailbox_cross_chat::router(store.clone()))
+        .merge(crate::group_chats_api::router_with_manager(services.group_mgr.clone()))
+        .merge(crate::mailbox_cross_chat::router_with_mailbox(services.mailbox.clone()))
         .merge(
-            crate::cross_server_mail::router(store.clone())
+            crate::cross_server_mail::router_with_service(services.cross_server_mail.clone())
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .merge(crate::team_mail_hints::router(store.clone()))
         // Wave 2 — Domain G: Remote Servers, Reverse Proxy, Team Hub, Secure Peers, Server Lifecycle
         .merge(crate::remote_servers_api::router_with_manager(
-            remote_mgr.clone(),
+            services.remote_mgr.clone(),
         ))
         .merge(
-            crate::remote_proxy::router_with_manager(remote_mgr)
+            crate::remote_proxy::router_with_manager(services.remote_mgr.clone())
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .merge(
@@ -147,10 +206,12 @@ pub fn build_router_with_emergency_hub(
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .merge(
-            crate::secure_peer_api::router(store.clone())
+            crate::secure_peer_api::router_with_manager(services.secure_peer_mgr.clone())
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
-        .merge(crate::server_lifecycle::router_with_manager(lifecycle_mgr))
+        .merge(crate::server_lifecycle::router_with_manager(
+            services.lifecycle_mgr.clone(),
+        ))
         .fallback(json_not_found_fallback)
         .layer(CompressionLayer::new().gzip(true).zstd(true))
         .layer(middleware::from_fn_with_state(
