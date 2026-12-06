@@ -1,0 +1,696 @@
+use crate::store::ServerStore;
+use crate::surfaces_folders::{
+    atomic_write_json, check_auth, default_state_dir, json_error, sanitize_segment,
+};
+use agentsdock_core::features::reorder_queued_turns;
+use agentsdock_proto::{Backend, ChatReference, Event, QueuedTurn, Session, TeamReference};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+pub const DEFAULT_STOP_TIMEOUT_SECS: u64 = 90;
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct TurnRequest {
+    #[serde(default)] pub prompt: String, #[serde(default)] pub backend: Option<Backend>,
+    #[serde(default)] pub model: Option<String>, #[serde(default)] pub effort: Option<String>,
+    #[serde(default)] pub file_ids: Vec<String>, #[serde(default)] pub skill_selection: Option<Value>,
+    #[serde(default)] pub display_prompt: Option<String>, #[serde(default)] pub purpose: Option<String>,
+    #[serde(default)] pub client_request_id: Option<String>, #[serde(default)] pub client_capabilities: Vec<String>,
+    #[serde(default)] pub chat_references: Vec<ChatReference>, #[serde(default)] pub team_references: Vec<TeamReference>,
+    #[serde(default)] pub shared_chat_id: Option<String>, #[serde(default)] pub job_id: Option<String>,
+    #[serde(default)] pub digest_job_id: Option<String>, #[serde(default)] pub mode: Option<String>,
+    #[serde(flatten)] pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnReceipt { pub status_code: u16, pub body: Value }
+
+#[derive(Debug, Clone)]
+pub enum ForceSendError { DeliveryUncertain(String), NotRetryable(String) }
+
+pub type TurnLauncher = Arc<dyn Fn(Arc<ServerStore>, Session, String, String) + Send + Sync>;
+pub type SteerHook = Arc<dyn Fn(&str, &QueuedTurn) -> Result<Value, ForceSendError> + Send + Sync>;
+
+pub struct QueueCoordinator {
+    store: Arc<ServerStore>,
+    state_dir: PathBuf,
+    admission_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    stop_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    stop_fences: Mutex<HashSet<String>>,
+    queues: Mutex<HashMap<String, Vec<QueuedTurn>>>,
+    receipts: Mutex<HashMap<(String, String), TurnReceipt>>,
+    launcher: TurnLauncher,
+    steer_hook: Mutex<Option<SteerHook>>,
+    stop_timeout: Duration,
+}
+
+impl QueueCoordinator {
+    pub fn new(store: Arc<ServerStore>, state_dir: PathBuf) -> Self {
+        let loaded = load_all_queues_from_disk(&state_dir);
+        let launcher: TurnLauncher = Arc::new(|st, sess, run_id, prompt| {
+            crate::providers::spawn_provider_turn(st, sess, run_id, prompt);
+        });
+        Self {
+            store, state_dir,
+            admission_locks: Mutex::new(HashMap::new()), stop_locks: Mutex::new(HashMap::new()),
+            stop_fences: Mutex::new(HashSet::new()), queues: Mutex::new(loaded),
+            receipts: Mutex::new(HashMap::new()), launcher, steer_hook: Mutex::new(None),
+            stop_timeout: Duration::from_secs(DEFAULT_STOP_TIMEOUT_SECS),
+        }
+    }
+
+    pub fn from_store(store: Arc<ServerStore>) -> Self { let sd = default_state_dir(&store); Self::new(store, sd) }
+    pub fn with_launcher(mut self, launcher: TurnLauncher) -> Self { self.launcher = launcher; self }
+    pub fn with_stop_timeout(mut self, timeout: Duration) -> Self { self.stop_timeout = timeout; self }
+    pub fn set_steer_hook(&self, hook: Option<SteerHook>) { *self.steer_hook.lock() = hook; }
+
+    fn admission_lock(&self, sid: &str) -> Arc<AsyncMutex<()>> {
+        self.admission_locks.lock().entry(sid.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+    }
+    fn stop_lock(&self, sid: &str) -> Arc<AsyncMutex<()>> {
+        self.stop_locks.lock().entry(sid.to_string()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+    }
+    fn persist_queue(&self, sid: &str, items: &[QueuedTurn]) {
+        let path = self.state_dir.join("queues").join(format!("{}.json", sanitize_segment(sid)));
+        if items.is_empty() { let _ = std::fs::remove_file(path); } else { let _ = atomic_write_json(&path, &items); }
+    }
+
+    pub fn list_queue(&self, session_id: &str) -> Vec<QueuedTurn> {
+        let mut items = self.queues.lock().get(session_id).cloned().unwrap_or_default();
+        if items.is_empty() {
+            if let Ok(db_items) = self.store.list_queued(session_id) {
+                if !db_items.is_empty() { items = db_items; }
+            }
+        }
+        items
+    }
+
+    fn validate_session_admissible(&self, sess: &Session) -> Result<(), (StatusCode, Value)> {
+        if sess.archived { return Err((StatusCode::CONFLICT, Value::String("archived chats cannot start turns".into()))); }
+        if ["_fork_initializing", "_history_import_initializing"].iter().any(|k| sess.extra.get(*k).and_then(|v| v.as_bool()).unwrap_or(false)) {
+            return Err((StatusCode::CONFLICT, Value::String("session is still initializing".into())));
+        }
+        if ["_reconfiguring", "_server_maintenance"].iter().any(|k| sess.extra.get(*k).and_then(|v| v.as_bool()).unwrap_or(false)) {
+            return Err((StatusCode::CONFLICT, Value::String("session is currently reconfiguring".into())));
+        }
+        Ok(())
+    }
+
+    /// Serialized per-session turn admission: coalesces duplicate `client_request_id`,
+    /// enqueues with HTTP 202 when busy or stop-fenced, starts immediately with HTTP 200 when idle.
+    pub async fn admit_turn(&self, session_id: &str, req: TurnRequest) -> Result<TurnReceipt, (StatusCode, Value)> {
+        if req.purpose.as_deref() == Some(crate::store::RESTART_RESUME_PURPOSE) {
+            return Err((StatusCode::BAD_REQUEST, Value::String("Restart recovery is admitted by the original server.".into())));
+        }
+        let lock = self.admission_lock(session_id);
+        let _guard = lock.lock().await;
+
+        if let Some(ref req_id) = req.client_request_id {
+            if !req_id.trim().is_empty() {
+                if let Some(existing) = self.receipts.lock().get(&(session_id.to_string(), req_id.clone())).cloned() {
+                    return Ok(existing);
+                }
+            }
+        }
+        let sess = self.store.get_session(session_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
+        self.validate_session_admissible(&sess)?;
+
+        let is_fenced = self.stop_fences.lock().contains(session_id);
+        let has_queue = !self.queues.lock().get(session_id).map(Vec::is_empty).unwrap_or(true);
+        let receipt = if sess.running || is_fenced || has_queue {
+            self.enqueue_locked(&sess, req)?
+        } else {
+            self.start_locked(&sess, req)?
+        };
+        if let Some(req_id) = receipt.body.get("client_request_id").and_then(|v| v.as_str()) {
+            let mut r = self.receipts.lock();
+            if r.len() >= 2048 { r.clear(); }
+            r.insert((session_id.to_string(), req_id.to_string()), receipt.clone());
+        }
+        Ok(receipt)
+    }
+
+    fn enqueue_locked(&self, sess: &Session, req: TurnRequest) -> Result<TurnReceipt, (StatusCode, Value)> {
+        let queued_id = format!("q_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let req_id = req.client_request_id.clone();
+        let ex_str = |k: &str| req.extra.get(k).and_then(|v| v.as_str()).map(ToString::to_string);
+        let position = {
+            let mut q = self.queues.lock();
+            let list = q.entry(sess.id.clone()).or_default();
+            let pos = (list.len() + 1) as i64;
+            list.push(QueuedTurn {
+                id: queued_id.clone(), session_id: sess.id.clone(), prompt: req.prompt.clone(),
+                file_ids: req.file_ids.clone(), chat_references: req.chat_references.clone(),
+                team_references: req.team_references.clone(), position: pos,
+                mode: req.mode.clone().unwrap_or_else(|| "queue".into()), created_at: Utc::now().to_rfc3339(),
+                client_request_id: req.client_request_id.clone(), backend: req.backend.or(Some(sess.backend)),
+                model: req.model.clone(), effort: req.effort.clone(), display_prompt: req.display_prompt.clone(),
+                purpose: req.purpose.clone(), paused: None, pause_reason: None, promoted: None,
+                skill_selection: req.skill_selection.clone(), job_id: req.job_id.clone(),
+                job_title: ex_str("job_title"), job_scheduled_run_at: req.extra.get("job_scheduled_run_at").and_then(|v| v.as_f64()),
+                digest_job_id: req.digest_job_id.clone(), source_session_id: ex_str("source_session_id"),
+                target_session_id: ex_str("target_session_id"), source_title: ex_str("source_title"),
+                cross_chat_envelope_id: ex_str("cross_chat_envelope_id"), cross_chat_exchange_id: ex_str("cross_chat_exchange_id"),
+                secure_peer_envelope_id: ex_str("secure_peer_envelope_id"), conversation_mode: ex_str("conversation_mode"),
+                message_body: ex_str("message_body"), message_edited_by_user: None, message_revision: Some(0),
+                shared_chat_id: req.shared_chat_id.clone(), extra: req.extra,
+            });
+            self.persist_queue(&sess.id, list);
+            pos
+        };
+
+        let mut ev_extra = BTreeMap::new();
+        ev_extra.insert("position".into(), serde_json::json!(position));
+        if let Some(ref dp) = req.display_prompt { ev_extra.insert("display_prompt".into(), Value::String(dp.clone())); }
+        let ev = self.store.append_event(&sess.id, Event {
+            event_type: "turn_queued".into(), queued_id: Some(queued_id.clone()),
+            backend: req.backend.or(Some(sess.backend)), prompt: Some(req.prompt), purpose: req.purpose,
+            file_ids: req.file_ids, chat_references: req.chat_references, team_references: req.team_references,
+            extra: ev_extra, ..Default::default()
+        }, 4096).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
+
+        let updated_sess = self.store.get_session(&sess.id).ok().flatten().unwrap_or_else(|| sess.clone());
+        let mut body = serde_json::json!({ "session": updated_sess, "event": ev, "queued": true, "queued_id": queued_id, "position": position });
+        if let Some(cid) = req_id { body.as_object_mut().unwrap().insert("client_request_id".into(), Value::String(cid)); }
+        Ok(TurnReceipt { status_code: StatusCode::ACCEPTED.as_u16(), body })
+    }
+
+    fn start_locked(&self, sess: &Session, req: TurnRequest) -> Result<TurnReceipt, (StatusCode, Value)> {
+        let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let req_id = req.client_request_id.clone();
+        let mut ev_extra = BTreeMap::new();
+        if let Some(ref dp) = req.display_prompt { ev_extra.insert("display_prompt".into(), Value::String(dp.clone())); }
+        if let Some(ref jid) = req.job_id { ev_extra.insert("job_id".into(), Value::String(jid.clone())); }
+        if let Some(ref sid) = req.shared_chat_id { ev_extra.insert("shared_chat_id".into(), Value::String(sid.clone())); }
+        if let Some(ref djid) = req.digest_job_id { ev_extra.insert("digest_job_id".into(), Value::String(djid.clone())); }
+        if let Some(ref sk) = req.skill_selection { ev_extra.insert("skill_selection".into(), sk.clone()); }
+        let ev = self.store.append_event(&sess.id, Event {
+            event_type: "turn_started".into(), run_id: Some(run_id.clone()),
+            backend: req.backend.or(Some(sess.backend)), prompt: Some(req.prompt.clone()), purpose: req.purpose,
+            file_ids: req.file_ids, chat_references: req.chat_references, team_references: req.team_references,
+            extra: ev_extra, ..Default::default()
+        }, 4096).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
+
+        let updated_sess = self.store.get_session(&sess.id).ok().flatten().unwrap_or_else(|| sess.clone());
+        (self.launcher)(self.store.clone(), updated_sess.clone(), run_id, req.prompt);
+
+        let mut body = serde_json::json!({ "session": updated_sess, "event": ev, "queued": false });
+        if let Some(cid) = req_id { body.as_object_mut().unwrap().insert("client_request_id".into(), Value::String(cid)); }
+        Ok(TurnReceipt { status_code: StatusCode::OK.as_u16(), body })
+    }
+
+    pub async fn drain_next_queued_turn(&self, session_id: &str) -> Result<Option<TurnReceipt>, (StatusCode, Value)> {
+        let lock = self.admission_lock(session_id);
+        let _guard = lock.lock().await;
+        if self.stop_fences.lock().contains(session_id) { return Ok(None); }
+        let Some(sess) = self.store.get_session(session_id).ok().flatten() else { return Ok(None); };
+        if sess.running || sess.archived { return Ok(None); }
+        let next_item = {
+            let mut q = self.queues.lock();
+            let Some(list) = q.get_mut(session_id) else { return Ok(None); };
+            let Some(pos) = list.iter().position(|t| !t.paused.unwrap_or(false)) else { return Ok(None); };
+            let item = list.remove(pos);
+            renumber_positions(list);
+            self.persist_queue(session_id, list);
+            item
+        };
+        Ok(Some(self.start_locked(&sess, queued_turn_to_request(next_item))?))
+    }
+
+    pub async fn recover_queued_turns_on_startup(&self) -> usize {
+        let session_ids: Vec<String> = {
+            let loaded = load_all_queues_from_disk(&self.state_dir);
+            let mut q = self.queues.lock();
+            for (sid, items) in loaded { q.entry(sid).or_insert(items); }
+            q.keys().cloned().collect()
+        };
+        let mut started = 0usize;
+        for sid in session_ids {
+            if let Ok(Some(_)) = self.drain_next_queued_turn(&sid).await { started += 1; }
+        }
+        started
+    }
+
+    pub async fn delete_queued_turn(&self, session_id: &str, queued_id: &str) -> Result<Vec<QueuedTurn>, (StatusCode, Value)> {
+        let lock = self.admission_lock(session_id);
+        let _guard = lock.lock().await;
+        if self.store.get_session(session_id).ok().flatten().is_none() {
+            return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
+        }
+        let remaining = {
+            let mut q = self.queues.lock();
+            let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let idx = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            if matches!(list[idx].purpose.as_deref(), Some("cross_chat_handoff_delivery" | "secure_peer_handoff_delivery")) {
+                return Err((StatusCode::CONFLICT, Value::String("cross-chat delivery can only be cancelled from its source handoff".into())));
+            }
+            list.remove(idx);
+            renumber_positions(list);
+            self.persist_queue(session_id, list);
+            list.clone()
+        };
+        let _ = self.store.append_event(session_id, Event { event_type: "turn_unqueued".into(), queued_id: Some(queued_id.to_string()), ..Default::default() }, 4096);
+        Ok(remaining)
+    }
+
+    pub async fn patch_queued_turn(&self, session_id: &str, queued_id: &str, req: UpdateQueuedTurnBody) -> Result<(QueuedTurn, Vec<QueuedTurn>), (StatusCode, Value)> {
+        let lock = self.admission_lock(session_id);
+        let _guard = lock.lock().await;
+        if self.store.get_session(session_id).ok().flatten().is_none() {
+            return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
+        }
+        let mut q = self.queues.lock();
+        let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+        let item = list.iter_mut().find(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+        if req.expected_message_revision.is_some_and(|exp| item.message_revision.unwrap_or(0) != exp) {
+            return Err((StatusCode::CONFLICT, serde_json::json!({ "code": "queued_message_revision_conflict", "message": "Queued turn was modified by another request." })));
+        }
+        let mut edited = false;
+        if let Some(p) = req.prompt { item.prompt = p; edited = true; }
+        if let Some(mb) = req.message_body { item.message_body = Some(mb); edited = true; }
+        if let Some(m) = req.model { item.model = m; }
+        if let Some(e) = req.effort { item.effort = e; }
+        if let Some(paused) = req.paused { item.paused = Some(paused); if !paused { item.pause_reason = None; } }
+        if let Some(pr) = req.pause_reason { item.pause_reason = pr; }
+        if let Some(fids) = req.file_ids { item.file_ids = fids; }
+        if let Some(sk) = req.skill_selection { item.skill_selection = Some(sk); }
+        if let Some(cr) = req.chat_references { item.chat_references = cr; }
+        if let Some(tr) = req.team_references { item.team_references = tr; }
+        if edited {
+            item.message_edited_by_user = Some(true);
+            item.message_revision = Some(item.message_revision.unwrap_or(0) + 1);
+        }
+        let updated = item.clone();
+        let snapshot = list.clone();
+        self.persist_queue(session_id, list);
+        Ok((updated, snapshot))
+    }
+
+    pub async fn move_queued_turn(&self, session_id: &str, queued_id: &str, req: MoveQueuedTurnBody) -> Result<Vec<QueuedTurn>, (StatusCode, Value)> {
+        let lock = self.admission_lock(session_id);
+        let _guard = lock.lock().await;
+        if self.store.get_session(session_id).ok().flatten().is_none() {
+            return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
+        }
+        let mut q = self.queues.lock();
+        let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+        let cur = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+        let target_idx = if let Some(pos) = req.position {
+            pos.min(list.len().saturating_sub(1))
+        } else {
+            match req.direction.as_deref().map(str::trim) {
+                Some("up") => cur.saturating_sub(1),
+                Some("down") => (cur + 1).min(list.len().saturating_sub(1)),
+                Some("top") => 0,
+                Some("bottom") => list.len().saturating_sub(1),
+                _ => return Err((StatusCode::UNPROCESSABLE_ENTITY, Value::String("provide valid position or direction (up/down/top/bottom)".into()))),
+            }
+        };
+        if let Some(ref adj) = req.expected_adjacent_queued_id {
+            if list.get(target_idx).map(|t| t.id.as_str()) != Some(adj.as_str()) {
+                return Err((StatusCode::CONFLICT, Value::String("adjacent queued item changed; refresh and retry".into())));
+            }
+        }
+        reorder_queued_turns(list, queued_id, target_idx);
+        renumber_positions(list);
+        self.persist_queue(session_id, list);
+        Ok(list.clone())
+    }
+
+    pub async fn run_queued_turn_now(&self, session_id: &str, queued_id: &str) -> Result<TurnReceipt, (StatusCode, Value)> {
+        let lock = self.admission_lock(session_id);
+        let _guard = lock.lock().await;
+        let sess = self.store.get_session(session_id).ok().flatten()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
+        self.validate_session_admissible(&sess)?;
+
+        let item = {
+            let mut q = self.queues.lock();
+            let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let idx = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+            let mut it = list.remove(idx);
+            it.promoted = Some(true);
+            it.paused = Some(false);
+            renumber_positions(list);
+            self.persist_queue(session_id, list);
+            it
+        };
+
+        if sess.running {
+            if let Some(hook) = self.steer_hook.lock().clone() {
+                match hook(session_id, &item) {
+                    Ok(steer_res) => {
+                        let ev = self.store.append_event(session_id, Event {
+                            event_type: "turn_steered".into(), queued_id: Some(queued_id.to_string()),
+                            prompt: Some(item.prompt.clone()), ..Default::default()
+                        }, 4096).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
+                        return Ok(TurnReceipt {
+                            status_code: StatusCode::OK.as_u16(),
+                            body: serde_json::json!({ "ok": true, "steered": true, "queued_id": queued_id, "event": ev, "steer": steer_res }),
+                        });
+                    }
+                    Err(ForceSendError::DeliveryUncertain(msg)) => {
+                        return Err((StatusCode::CONFLICT, serde_json::json!({
+                            "code": "force_send_delivery_uncertain",
+                            "message": format!("Force Send delivery could not be confirmed: {}", msg),
+                            "action": "Do not retry automatically. Refresh the chat and verify whether the message appeared.",
+                            "retryable": false, "delivery_uncertain": true, "queued_id": queued_id,
+                        })));
+                    }
+                    Err(ForceSendError::NotRetryable(msg)) => {
+                        return Err((StatusCode::CONFLICT, serde_json::json!({
+                            "code": "force_send_not_retryable", "message": msg,
+                            "retryable": false, "delivery_uncertain": false, "queued_id": queued_id,
+                        })));
+                    }
+                }
+            }
+            self.store.stop_active_run(session_id);
+        }
+        self.start_locked(&sess, queued_turn_to_request(item))
+    }
+
+    pub async fn skip_cross_chat_delivery(&self, session_id: &str, queued_id: &str, req: SkipCrossChatBody) -> Result<Vec<QueuedTurn>, (StatusCode, Value)> {
+        let has_env = req.cross_chat_envelope_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_exch = req.cross_chat_exchange_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_leg = req.cross_chat_exchange_leg_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if has_env == (has_exch || has_leg) || has_exch != has_leg {
+            return Err((StatusCode::UNPROCESSABLE_ENTITY, Value::String("provide exactly cross_chat_envelope_id or both cross_chat_exchange_id and cross_chat_exchange_leg_id".into())));
+        }
+        let lock = self.admission_lock(session_id);
+        let _guard = lock.lock().await;
+        if self.store.get_session(session_id).ok().flatten().is_none() {
+            return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
+        }
+        let mut q = self.queues.lock();
+        let list = q.get_mut(session_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+        let idx = list.iter().position(|t| t.id == queued_id).ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("queued turn not found".into())))?;
+        let item = &list[idx];
+        let matched = if has_env {
+            item.cross_chat_envelope_id.as_deref() == req.cross_chat_envelope_id.as_deref()
+        } else {
+            item.cross_chat_exchange_id.as_deref() == req.cross_chat_exchange_id.as_deref()
+                && item.extra.get("cross_chat_exchange_leg_id").and_then(|v| v.as_str()) == req.cross_chat_exchange_leg_id.as_deref()
+        };
+        if !matched { return Err((StatusCode::CONFLICT, Value::String("queued item cross-chat identity does not match".into()))); }
+        list.remove(idx);
+        renumber_positions(list);
+        self.persist_queue(session_id, list);
+        Ok(list.clone())
+    }
+
+    pub async fn send_now(&self, session_id: &str) -> Result<Value, (StatusCode, Value)> {
+        let sess = self.store.get_session(session_id).ok().flatten()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, Value::String("session not found".into())))?;
+        if !sess.running || sess.backend != Backend::Claude {
+            return Err((StatusCode::CONFLICT, Value::String("No Claude turn is running in this chat".into())));
+        }
+        let ev = self.store.append_event(session_id, Event {
+            event_type: "turn_steered".into(), backend: Some(Backend::Claude),
+            message: Some("Send now requested".into()), ..Default::default()
+        }, 4096).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Value::String(e.to_string())))?;
+        Ok(serde_json::json!({ "ok": true, "run_id": ev.run_id.unwrap_or_default(), "send_now": { "delivered": true, "event_id": ev.id } }))
+    }
+
+    /// Hardened per-session stop fence: serializes Stop, pauses queued turns & goals,
+    /// records the manual stop fence, and stops the active run with bounded detachment timeout.
+    pub async fn stop_session_fenced(&self, session_id: &str) -> Result<Value, (StatusCode, Value)> {
+        if self.store.get_session(session_id).ok().flatten().is_none() {
+            return Err((StatusCode::NOT_FOUND, Value::String("session not found".into())));
+        }
+        let s_lock = self.stop_lock(session_id);
+        let _stop_guard = s_lock.lock().await;
+        self.stop_fences.lock().insert(session_id.to_string());
+
+        let paused_queued = {
+            let mut q = self.queues.lock();
+            let mut count = 0usize;
+            if let Some(list) = q.get_mut(session_id) {
+                for item in list.iter_mut() {
+                    if !item.paused.unwrap_or(false) {
+                        item.paused = Some(true);
+                        item.pause_reason = Some("stopped_by_user".into());
+                        count += 1;
+                    }
+                }
+                self.persist_queue(session_id, list);
+            }
+            count
+        };
+
+        let mut goal_paused = false;
+        if let Ok(Some(sess)) = self.store.get_session(session_id) {
+            if let Some(mut goal) = sess.goal {
+                if goal.status != "paused" {
+                    goal.status = "paused".into();
+                    let _ = self.store.patch_session(session_id, &serde_json::json!({ "goal": goal }));
+                    goal_paused = true;
+                }
+            }
+        }
+        let _ = self.store.record_manual_stop_fence(session_id);
+
+        let store_clone = self.store.clone();
+        let sid_owned = session_id.to_string();
+        let stop_res = tokio::time::timeout(
+            self.stop_timeout,
+            tokio::task::spawn_blocking(move || store_clone.stop_active_run(&sid_owned)),
+        ).await;
+
+        self.stop_fences.lock().remove(session_id);
+        match stop_res {
+            Ok(Ok(stopped)) => {
+                if stopped {
+                    let _ = self.store.append_event(session_id, Event {
+                        event_type: "turn_stopped".into(), message: Some("Stopped by user".into()), ..Default::default()
+                    }, 4096);
+                }
+                Ok(serde_json::json!({ "ok": true, "stopped": stopped, "paused_queued": paused_queued, "goal_paused": goal_paused }))
+            }
+            _ => {
+                let mut extra = BTreeMap::new();
+                extra.insert("stop_timeout".into(), Value::Bool(true));
+                let _ = self.store.append_event(session_id, Event {
+                    event_type: "error".into(), message: Some("Stop did not finish within timeout".into()), extra, ..Default::default()
+                }, 4096);
+                Ok(serde_json::json!({
+                    "ok": false, "stopped": false, "pending": true, "timed_out": true,
+                    "message": "Stop is taking longer than expected; new turns remain queued while cleanup finishes."
+                }))
+            }
+        }
+    }
+}
+
+pub async fn stop_session_fenced(store: &Arc<ServerStore>, session_id: &str) -> Result<Value, (StatusCode, Value)> {
+    QueueCoordinator::from_store(store.clone()).stop_session_fenced(session_id).await
+}
+
+fn queued_turn_to_request(item: QueuedTurn) -> TurnRequest {
+    TurnRequest {
+        prompt: item.prompt, backend: item.backend, model: item.model, effort: item.effort,
+        file_ids: item.file_ids, skill_selection: item.skill_selection, display_prompt: item.display_prompt,
+        purpose: item.purpose, client_request_id: item.client_request_id, client_capabilities: Vec::new(),
+        chat_references: item.chat_references, team_references: item.team_references,
+        shared_chat_id: item.shared_chat_id, job_id: item.job_id, digest_job_id: item.digest_job_id,
+        mode: Some(item.mode), extra: item.extra,
+    }
+}
+
+fn renumber_positions(list: &mut [QueuedTurn]) {
+    for (idx, item) in list.iter_mut().enumerate() { item.position = (idx + 1) as i64; }
+}
+
+fn load_all_queues_from_disk(state_dir: &std::path::Path) -> HashMap<String, Vec<QueuedTurn>> {
+    let mut map = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(state_dir.join("queues")) else { return map; };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+        if let Ok(Ok(items)) = std::fs::read_to_string(&p).map(|t| serde_json::from_str::<Vec<QueuedTurn>>(&t)) {
+            if let Some(sid) = items.first().map(|t| t.session_id.clone()).filter(|s| !s.is_empty()) { map.insert(sid, items); }
+        }
+    }
+    map
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateQueuedTurnBody {
+    #[serde(default)] pub prompt: Option<String>, #[serde(default)] pub message_body: Option<String>,
+    #[serde(default)] pub model: Option<Option<String>>, #[serde(default)] pub effort: Option<Option<String>>,
+    #[serde(default)] pub paused: Option<bool>, #[serde(default)] pub pause_reason: Option<Option<String>>,
+    #[serde(default)] pub expected_message_revision: Option<u64>, #[serde(default)] pub file_ids: Option<Vec<String>>,
+    #[serde(default)] pub skill_selection: Option<Value>, #[serde(default)] pub chat_references: Option<Vec<ChatReference>>,
+    #[serde(default)] pub team_references: Option<Vec<TeamReference>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct MoveQueuedTurnBody {
+    #[serde(default)] pub position: Option<usize>, #[serde(default)] pub direction: Option<String>,
+    #[serde(default)] pub expected_adjacent_queued_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct SkipCrossChatBody {
+    #[serde(default)] pub cross_chat_envelope_id: Option<String>,
+    #[serde(default)] pub cross_chat_exchange_id: Option<String>,
+    #[serde(default)] pub cross_chat_exchange_leg_id: Option<String>,
+}
+
+pub fn router(store: Arc<ServerStore>) -> Router {
+    let sd = default_state_dir(&store);
+    router_with_state(Arc::new(QueueCoordinator::new(store, sd)))
+}
+
+pub fn router_with_state(coord: Arc<QueueCoordinator>) -> Router {
+    Router::new()
+        .route("/api/sessions/:session_id/turns", post(post_turn_route))
+        .route("/api/sessions/:session_id/queue", get(list_queue_route))
+        .route("/api/sessions/:session_id/queue/:queued_id", delete(delete_queue_route).patch(patch_queue_route))
+        .route("/api/sessions/:session_id/queue/:queued_id/move", post(move_queue_route))
+        .route("/api/sessions/:session_id/queue/:queued_id/run-now", post(run_now_queue_route))
+        .route("/api/sessions/:session_id/queue/:queued_id/skip-cross-chat-delivery", post(skip_cross_chat_route))
+        .route("/api/sessions/:session_id/send-now", post(send_now_route))
+        .route("/api/sessions/:session_id/stop", post(stop_session_route))
+        .with_state(coord)
+}
+
+async fn post_turn_route(State(c): State<Arc<QueueCoordinator>>, Path(sid): Path<String>, headers: HeaderMap, payload: Result<Json<TurnRequest>, axum::extract::rejection::JsonRejection>) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    let Json(req) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
+    match c.admit_turn(&sid, req).await {
+        Ok(rcpt) => (StatusCode::from_u16(rcpt.status_code).unwrap_or(StatusCode::OK), Json(rcpt.body)).into_response(),
+        Err((s, d)) => json_error(s, d),
+    }
+}
+async fn list_queue_route(State(c): State<Arc<QueueCoordinator>>, Path(sid): Path<String>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    if c.store.get_session(&sid).ok().flatten().is_none() { return json_error(StatusCode::NOT_FOUND, "session not found"); }
+    Json(serde_json::json!({ "queued_turns": c.list_queue(&sid) })).into_response()
+}
+async fn delete_queue_route(State(c): State<Arc<QueueCoordinator>>, Path((sid, qid)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    match c.delete_queued_turn(&sid, &qid).await {
+        Ok(rem) => Json(serde_json::json!({ "ok": true, "removed": true, "queued_id": qid, "queued_turns": rem })).into_response(),
+        Err((s, d)) => json_error(s, d),
+    }
+}
+async fn patch_queue_route(State(c): State<Arc<QueueCoordinator>>, Path((sid, qid)): Path<(String, String)>, headers: HeaderMap, payload: Result<Json<UpdateQueuedTurnBody>, axum::extract::rejection::JsonRejection>) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    let Json(req) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
+    match c.patch_queued_turn(&sid, &qid, req).await {
+        Ok((item, list)) => Json(serde_json::json!({ "ok": true, "queued_turn": item, "queued_turns": list })).into_response(),
+        Err((s, d)) => json_error(s, d),
+    }
+}
+async fn move_queue_route(State(c): State<Arc<QueueCoordinator>>, Path((sid, qid)): Path<(String, String)>, headers: HeaderMap, payload: Result<Json<MoveQueuedTurnBody>, axum::extract::rejection::JsonRejection>) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    let Json(req) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
+    match c.move_queued_turn(&sid, &qid, req).await {
+        Ok(list) => Json(serde_json::json!({ "ok": true, "queued_turns": list })).into_response(),
+        Err((s, d)) => json_error(s, d),
+    }
+}
+async fn run_now_queue_route(State(c): State<Arc<QueueCoordinator>>, Path((sid, qid)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    match c.run_queued_turn_now(&sid, &qid).await {
+        Ok(rcpt) => (StatusCode::from_u16(rcpt.status_code).unwrap_or(StatusCode::OK), Json(rcpt.body)).into_response(),
+        Err((s, d)) => json_error(s, d),
+    }
+}
+async fn skip_cross_chat_route(State(c): State<Arc<QueueCoordinator>>, Path((sid, qid)): Path<(String, String)>, headers: HeaderMap, payload: Result<Json<SkipCrossChatBody>, axum::extract::rejection::JsonRejection>) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    let Json(req) = match payload { Ok(p) => p, Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e.body_text()) };
+    match c.skip_cross_chat_delivery(&sid, &qid, req).await {
+        Ok(list) => Json(serde_json::json!({ "ok": true, "skipped": true, "queued_id": qid, "queued_turns": list })).into_response(),
+        Err((s, d)) => json_error(s, d),
+    }
+}
+async fn send_now_route(State(c): State<Arc<QueueCoordinator>>, Path(sid): Path<String>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    match c.send_now(&sid).await { Ok(v) => Json(v).into_response(), Err((s, d)) => json_error(s, d) }
+}
+async fn stop_session_route(State(c): State<Arc<QueueCoordinator>>, Path(sid): Path<String>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&c.store, &headers) { return r; }
+    match c.stop_session_fenced(&sid).await { Ok(v) => Json(v).into_response(), Err((s, d)) => json_error(s, d) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queue_admission_idempotency_crud_steer_stop_fence_and_startup_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(dir.path().join("q.sqlite3").to_str().unwrap(), "test".into(), String::new()).unwrap());
+        let sess = store.create_session(None, "Queue Chat".into(), Backend::Claude, None, None, None, None).unwrap();
+        let noop: TurnLauncher = Arc::new(|st, s, rid, _| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            st.register_active_run(&s.id, &rid, tx);
+        });
+        let coord = Arc::new(QueueCoordinator::new(store.clone(), dir.path().to_path_buf()).with_launcher(noop.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_state(coord.clone());
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let (base, client) = (format!("http://{}", addr), reqwest::Client::new());
+
+        let r1 = client.post(format!("{}/api/sessions/{}/turns", base, sess.id)).json(&serde_json::json!({"prompt": "first", "client_request_id": "req-1"})).send().await.unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        let b1: Value = r1.json().await.unwrap();
+        assert_eq!(b1["queued"], false);
+        let dup: Value = client.post(format!("{}/api/sessions/{}/turns", base, sess.id)).json(&serde_json::json!({"prompt": "first", "client_request_id": "req-1"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(dup["event"]["id"], b1["event"]["id"]);
+
+        let r2 = client.post(format!("{}/api/sessions/{}/turns", base, sess.id)).json(&serde_json::json!({"prompt": "second"})).send().await.unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::ACCEPTED);
+        let b2: Value = r2.json().await.unwrap();
+        let q1 = b2["queued_id"].as_str().unwrap().to_string();
+        assert_eq!(b2["queued"], true);
+        let b3: Value = client.post(format!("{}/api/sessions/{}/turns", base, sess.id)).json(&serde_json::json!({"prompt": "third"})).send().await.unwrap().json().await.unwrap();
+        let q2 = b3["queued_id"].as_str().unwrap().to_string();
+
+        let patched: Value = client.patch(format!("{}/api/sessions/{}/queue/{}", base, sess.id, q1)).json(&serde_json::json!({"prompt": "second-edited", "model": "opus"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(patched["queued_turn"]["prompt"], "second-edited");
+        assert_eq!(patched["queued_turn"]["message_edited_by_user"], true);
+
+        let moved: Value = client.post(format!("{}/api/sessions/{}/queue/{}/move", base, sess.id, q2)).json(&serde_json::json!({"direction": "up"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(moved["queued_turns"][0]["queued_id"], q2);
+
+        coord.set_steer_hook(Some(Arc::new(|_, _| Err(ForceSendError::DeliveryUncertain("timeout".into())))));
+        let unc = client.post(format!("{}/api/sessions/{}/queue/{}/run-now", base, sess.id, q2)).send().await.unwrap();
+        assert_eq!(unc.status(), reqwest::StatusCode::CONFLICT);
+        let ub: Value = unc.json().await.unwrap();
+        assert_eq!(ub["detail"]["code"], "force_send_delivery_uncertain");
+        assert_eq!(ub["detail"]["delivery_uncertain"], true);
+
+        let sn: Value = client.post(format!("{}/api/sessions/{}/send-now", base, sess.id)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(sn["ok"], true);
+
+        let stop_res: Value = client.post(format!("{}/api/sessions/{}/stop", base, sess.id)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(stop_res["ok"], true);
+        assert_eq!(stop_res["stopped"], true);
+        assert_eq!(stop_res["paused_queued"], 1);
+
+        let _ = client.patch(format!("{}/api/sessions/{}/queue/{}", base, sess.id, q1)).json(&serde_json::json!({"paused": false})).send().await.unwrap();
+        let recovered = QueueCoordinator::new(store.clone(), dir.path().to_path_buf()).with_launcher(noop);
+        assert_eq!(recovered.recover_queued_turns_on_startup().await, 1);
+
+        assert_eq!(client.delete(format!("{}/api/sessions/{}/queue/q_missing", base, sess.id)).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+    }
+}

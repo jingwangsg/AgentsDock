@@ -6,6 +6,7 @@ pub mod local_sessions;
 pub mod pins_api;
 pub mod providers;
 pub mod pty;
+pub mod queue_ops;
 pub mod quic_api;
 mod runtime_update;
 pub mod search_export;
