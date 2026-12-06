@@ -1,4 +1,6 @@
 pub mod gemini_acp;
+pub mod gemini_history;
+pub mod gemini_skills;
 pub mod http_compat;
 pub mod providers;
 pub mod pty;
