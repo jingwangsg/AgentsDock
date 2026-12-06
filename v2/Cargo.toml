@@ -5,6 +5,7 @@ members = [
     "crates/agentsdock-core",
     "crates/agentsdock-android-jni",
     "crates/agentsdock-napi",
+    "crates/agentsdock-desktop-host",
     "crates/agentsdock-server-rs",
     "crates/agentsdock-bench",
 ]

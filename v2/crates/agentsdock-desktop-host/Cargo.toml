@@ -1,0 +1,33 @@
+[package]
+name = "agentsdock-desktop-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "agentsdock_desktop_host"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+agentsdock-core = { path = "../agentsdock-core" }
+agentsdock-proto = { path = "../agentsdock-proto" }
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+agentsdock-server-rs = { path = "../agentsdock-server-rs" }
+tempfile.workspace = true

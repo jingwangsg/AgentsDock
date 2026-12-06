@@ -1,0 +1,4 @@
+module CAgentsDockDesktopHost {
+    header "../../../crates/agentsdock-desktop-host/include/agentsdock_desktop_host.h"
+    export *
+}

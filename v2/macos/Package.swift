@@ -9,11 +9,16 @@ let package = Package(
     products: [
         .library(name: "AgentsDockCoreSwift", targets: ["AgentsDockCoreSwift"]),
         .executable(name: "AgentsDockV2", targets: ["AgentsDockMacApp"]),
+        .executable(name: "AgentsDockWebView", targets: ["AgentsDockWebViewApp"]),
     ],
     targets: [
         .systemLibrary(
             name: "CAgentsDockCore",
             path: "Sources/CAgentsDockCore"
+        ),
+        .systemLibrary(
+            name: "CAgentsDockDesktopHost",
+            path: "Sources/CAgentsDockDesktopHost"
         ),
         .target(
             name: "AgentsDockCoreSwift",
@@ -35,6 +40,22 @@ let package = Package(
             path: "Sources/AgentsDockMacApp",
             resources: [
                 .copy("Resources")
+            ]
+        ),
+        .executableTarget(
+            name: "AgentsDockWebViewApp",
+            dependencies: ["CAgentsDockDesktopHost"],
+            path: "Sources/AgentsDockWebViewApp",
+            linkerSettings: [
+                .unsafeFlags(["-L../target/release-client", "-L../target/release", "-L../target/debug", "-lagentsdock_desktop_host"]),
+                .linkedLibrary("z"),
+                .linkedLibrary("iconv"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("UserNotifications"),
+                .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("CoreFoundation"),
             ]
         ),
         .testTarget(
