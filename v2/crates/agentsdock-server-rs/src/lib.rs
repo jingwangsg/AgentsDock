@@ -1,3 +1,4 @@
+pub mod auth_middleware;
 pub mod config;
 pub mod gemini_acp;
 pub mod host_monitor;
@@ -5,6 +6,7 @@ pub mod http_compat;
 pub mod providers;
 pub mod pty;
 pub mod quic_api;
+pub mod runtime_catalog;
 mod runtime_update;
 pub mod store;
 pub mod ws_close;
