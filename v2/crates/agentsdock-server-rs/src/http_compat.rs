@@ -175,7 +175,15 @@ async fn global_security_and_framing_middleware(
     if should_skip_compression(&path) {
         req.headers_mut().remove(header::ACCEPT_ENCODING);
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    resp.headers_mut().remove(header::SERVER);
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=75"),
+        );
+    }
+    resp
 }
 
 fn check_http_auth(
@@ -205,6 +213,35 @@ async fn runtime_catalog_route(
 ) -> Response {
     if let Err(resp) = check_http_auth(&store, &headers, None) {
         return resp;
+    }
+    if std::env::var("AGENTSDOCK_MOCK_PROVIDER").ok().as_deref() == Some("1") {
+        let checked_at = chrono::Utc::now().to_rfc3339();
+        let diags = crate::providers::runtime_diagnostics_snapshot();
+        let mut backends = serde_json::Map::new();
+        for name in ["claude", "codex", "cursor", "gemini", "opencode"] {
+            let diag = diags
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "status": "ready", "available": true }));
+            backends.insert(
+                name.into(),
+                serde_json::json!({
+                    "available": true,
+                    "models": [],
+                    "efforts": [],
+                    "model_source": "mock",
+                    "effort_source": "none",
+                    "default_model": null,
+                    "default_effort": null,
+                    "diagnostic": diag,
+                }),
+            );
+        }
+        return Json(serde_json::json!({
+            "generated_at": checked_at,
+            "backends": backends,
+        }))
+        .into_response();
     }
     Json(crate::runtime_catalog::get_runtime_catalog(q.refresh, q.handoff).await).into_response()
 }
@@ -1295,7 +1332,7 @@ mod tests {
             "/api/diagnostics/host".to_string(),
             "/api/jobs".to_string(),
             "/api/sessions/search?q=router".to_string(),
-            "/api/local-sessions?limit=5&include_cursor=false&include_gemini=false".to_string(),
+            "/api/local-sessions?limit=5&backend=cursor".to_string(),
             "/api/folders/order".to_string(),
             "/api/surfaces".to_string(),
             "/api/working-directories/complete?prefix=/tmp".to_string(),

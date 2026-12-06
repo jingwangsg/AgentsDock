@@ -33,10 +33,13 @@ pub mod ws_close;
 
 use agentsdock_proto::{QuicServer, QuicServerConfig};
 use anyhow::Result;
+use parking_lot::Mutex;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -54,11 +57,29 @@ pub struct RunningServer {
     pub server_identity: String,
     pub store: Arc<store::ServerStore>,
     shutdown_tx: broadcast::Sender<()>,
+    shutdown_watch_tx: watch::Sender<bool>,
+    task_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl RunningServer {
     pub async fn start(opts: ServerOptions) -> Result<Self> {
+        Self::start_with_legacy_import(opts, None).await
+    }
+
+    pub async fn start_with_legacy_import(
+        opts: ServerOptions,
+        import_legacy_dir: Option<&Path>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&opts.state_dir)?;
+
+        // Reap orphaned provider child processes left behind by a prior crash before starting.
+        let reaped = process_guard::ProviderChildrenLedger::new(&opts.state_dir).reap_orphans();
+        if reaped > 0 {
+            tracing::warn!("Reaped {} orphaned provider child process(es) on startup", reaped);
+        }
+
+        runtime_catalog::configure_native_model_store(&opts.state_dir);
+
         let db_path = opts.state_dir.join("agentsdock_v2.sqlite3");
         let store = Arc::new(store::ServerStore::open(
             db_path.to_str().unwrap(),
@@ -66,9 +87,22 @@ impl RunningServer {
             opts.auth_token.clone(),
         )?);
 
-        // Auto-import legacy sessions.json / events/*.jsonl on first boot if present
+        // Run explicit --import-legacy-dir synchronously and fail-closed BEFORE binding listeners.
+        if let Some(legacy_dir) = import_legacy_dir {
+            let imp_start = std::time::Instant::now();
+            let (sessions, events) = store.import_legacy_state_dir(legacy_dir)?;
+            tracing::info!(
+                "Imported legacy state from {} in {:.1}ms | sessions={} | events={}",
+                legacy_dir.display(),
+                imp_start.elapsed().as_secs_f64() * 1000.0,
+                sessions,
+                events
+            );
+        }
+
+        // Auto-import legacy sessions.json / events/*.jsonl on first boot if present (fail-closed).
         if opts.state_dir.join("sessions.json").exists() && store.session_count()? == 0 {
-            let _ = store.import_legacy_state_dir(&opts.state_dir);
+            store.import_legacy_state_dir(&opts.state_dir)?;
         }
 
         let quic_server = Arc::new(QuicServer::bind(QuicServerConfig {
@@ -80,37 +114,68 @@ impl RunningServer {
         store.set_quic_port(quic_addr.port());
         store.set_quic_cert_fingerprint(quic_cert_fingerprint.clone());
 
-        let (shutdown_tx, _) = broadcast::channel::<()>(4);
+        let (shutdown_tx, _) = broadcast::channel::<()>(8);
+        let (shutdown_watch_tx, shutdown_watch_rx) = watch::channel(false);
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
 
-        // Spawn QUIC ADK2 server loop
+        // Spawn QUIC ADK2 server loop wired with SQLite DB path for persistent tombstones.
         let quic_store = store.clone();
         let mut quic_rx = shutdown_tx.subscribe();
         let quic_srv_clone = quic_server.clone();
-        tokio::spawn(async move {
+        let quic_db_path = db_path.clone();
+        handles.push(tokio::spawn(async move {
             tokio::select! {
-                _ = quic_api::serve_quic(quic_srv_clone.clone(), quic_store) => {}
+                _ = quic_api::serve_quic_with_db(quic_srv_clone.clone(), quic_store, Some(quic_db_path)) => {}
                 _ = quic_rx.recv() => {
                     quic_srv_clone.close();
                 }
             }
-        });
+        }));
 
-        // Spawn Axum HTTP/1.1 + WS Legacy Compatibility server
+        // Spawn Axum HTTP/1.1 + WS server (no Server header, no untrusted proxy headers).
         let listener = tokio::net::TcpListener::bind(opts.bind_http).await?;
         let http_addr = listener.local_addr()?;
         let app = http_compat::build_router(store.clone());
         let mut http_rx = shutdown_tx.subscribe();
-        tokio::spawn(async move {
+        handles.push(tokio::spawn(async move {
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = http_rx.recv().await;
                 })
                 .await;
-        });
+        }));
+
+        // Spawn background host pressure monitor & scheduled jobs daemon.
+        handles.push(host_monitor::spawn_host_monitor_loop(
+            opts.state_dir.clone(),
+            shutdown_watch_rx,
+        ));
+        let jobs_store = Arc::new(jobs_daemon::JobsStore::new(
+            store.clone(),
+            opts.state_dir.clone(),
+        ));
+        handles.push(jobs_daemon::spawn_jobs_daemon(
+            jobs_store,
+            shutdown_tx.subscribe(),
+        ));
+
+        // Recover queued turns asynchronously so startup stays sub-50ms.
+        let q_store = store.clone();
+        let q_state_dir = opts.state_dir.clone();
+        handles.push(tokio::spawn(async move {
+            let coord = queue_ops::QueueCoordinator::new(q_store, q_state_dir);
+            let recovered = coord.recover_queued_turns_on_startup().await;
+            if recovered > 0 {
+                tracing::info!("Recovered {} queued turn(s) on startup", recovered);
+            }
+        }));
 
         let resumed_count = store.resume_interrupted_turns();
         if resumed_count > 0 {
-            tracing::info!("Resumed {} interrupted interactive turn(s) in original native sessions", resumed_count);
+            tracing::info!(
+                "Resumed {} interrupted interactive turn(s) in original native sessions",
+                resumed_count
+            );
         }
 
         Ok(Self {
@@ -120,16 +185,93 @@ impl RunningServer {
             server_identity: store.server_identity().to_string(),
             store,
             shutdown_tx,
+            shutdown_watch_tx,
+            task_handles: Mutex::new(handles),
         })
     }
 
     pub fn shutdown(&self) {
+        let _ = self.shutdown_watch_tx.send(true);
         let _ = self.shutdown_tx.send(());
+    }
+
+    pub async fn shutdown_and_wait(&self, timeout: Duration) {
+        self.shutdown();
+        let _ = port_tunnel::retire_all_tunnels().await;
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.task_handles.lock());
+        let wait_all = async move {
+            for h in handles {
+                let _ = h.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, wait_all).await;
     }
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn running_server_persists_identity_fails_closed_on_bad_legacy_and_shuts_down_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv1 = RunningServer::start(ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: dir.path().to_path_buf(),
+            auth_token: "boot-tok".into(),
+            server_name: "Boot Hub".into(),
+        })
+        .await
+        .unwrap();
+        let id1 = srv1.server_identity.clone();
+        assert!(dir.path().join("server-identity").exists());
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{}/api/health", srv1.http_addr))
+            .header("Authorization", "Bearer boot-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.headers().get("server").is_none());
+        assert_eq!(resp.headers().get("keep-alive").and_then(|v| v.to_str().ok()), Some("timeout=75"));
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["version"], config::RELEASE_VERSION);
+        assert_eq!(body["capabilities"]["adk2_quic_v1"]["available"], true);
+
+        srv1.shutdown_and_wait(Duration::from_secs(5)).await;
+
+        // Restart preserves identical server-identity
+        let srv2 = RunningServer::start(ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: dir.path().to_path_buf(),
+            auth_token: "boot-tok".into(),
+            server_name: "Boot Hub".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(srv2.server_identity, id1);
+        srv2.shutdown_and_wait(Duration::from_secs(5)).await;
+
+        // Corrupt legacy sessions.json fails startup closed before binding listeners
+        let bad_dir = tempfile::tempdir().unwrap();
+        std::fs::write(bad_dir.path().join("sessions.json"), "{corrupt json").unwrap();
+        let failed = RunningServer::start(ServerOptions {
+            bind_http: "127.0.0.1:0".parse().unwrap(),
+            bind_quic: "127.0.0.1:0".parse().unwrap(),
+            state_dir: bad_dir.path().to_path_buf(),
+            auth_token: "".into(),
+            server_name: "Bad Hub".into(),
+        })
+        .await;
+        assert!(failed.is_err(), "corrupt legacy sessions.json must fail startup closed");
     }
 }

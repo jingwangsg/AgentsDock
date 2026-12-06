@@ -1,9 +1,19 @@
+use agentsdock_server_rs::config::{
+    agentsdock_setting, canonical_server_display_name, load_config_env, raise_nofile_limit,
+    resolve_state_dir, GracefulShutdownCoordinator, StateDirLock, DEFAULT_NOFILE_LIMIT,
+    RELEASE_VERSION,
+};
 use agentsdock_server_rs::{RunningServer, ServerOptions};
 use anyhow::Result;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::broadcast;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 1. Load ~/.config/agents-server/env BEFORE resolving any CLI/env settings.
+    let loaded_env_keys = load_config_env();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -11,20 +21,57 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let mut bind_http = "127.0.0.1:7850".to_string();
+    if !loaded_env_keys.is_empty() {
+        tracing::info!(count = loaded_env_keys.len(), "Loaded config env defaults");
+    }
+
+    // 2. Raise RLIMIT_NOFILE to 16384 for high-concurrency WS/QUIC/SQLite workloads.
+    match raise_nofile_limit(DEFAULT_NOFILE_LIMIT) {
+        Ok((prev, cur)) if cur > prev => {
+            tracing::info!(previous = prev, current = cur, "Raised RLIMIT_NOFILE");
+        }
+        Err(e) => {
+            tracing::warn!("Could not raise RLIMIT_NOFILE to {}: {}", DEFAULT_NOFILE_LIMIT, e);
+        }
+        _ => {}
+    }
+
+    let default_bind_host =
+        agentsdock_setting("AGENT_BIND").unwrap_or_else(|| "127.0.0.1".to_string());
+    let default_bind_port =
+        agentsdock_setting("AGENT_PORT").unwrap_or_else(|| "7850".to_string());
+    let mut bind_host = default_bind_host;
+    let mut bind_port = default_bind_port;
+    let mut bind_http_explicit: Option<String> = None;
     let mut extra_http: Vec<String> = Vec::new();
-    let mut bind_quic = "127.0.0.1:7851".to_string();
-    let mut state_dir = PathBuf::from(".agentsdock-v2-state");
+    let mut bind_quic =
+        agentsdock_setting("QUIC_BIND").unwrap_or_else(|| "127.0.0.1:7851".to_string());
+    let mut state_dir = resolve_state_dir();
     let mut import_legacy_dir: Option<PathBuf> = None;
-    let mut auth_token = std::env::var("AGENTSDOCK_TOKEN").unwrap_or_default();
-    let mut server_name = "AgentsServer Rust v2".to_string();
+    let mut auth_token =
+        agentsdock_setting("AGENTSDOCK_AGENT_TOKEN").unwrap_or_default();
+    let mut server_name = canonical_server_display_name(
+        agentsdock_setting("SERVER_NAME").as_deref(),
+        Some("AgentsServer Rust v2"),
+    )?;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "serve" => {}
             "--http" => {
                 if let Some(v) = args.next() {
-                    bind_http = v;
+                    bind_http_explicit = Some(v);
+                }
+            }
+            "--bind" => {
+                if let Some(v) = args.next() {
+                    bind_host = v;
+                }
+            }
+            "--port" => {
+                if let Some(v) = args.next() {
+                    bind_port = v;
                 }
             }
             "--extra-http" => {
@@ -49,7 +96,7 @@ async fn main() -> Result<()> {
             }
             "--name" => {
                 if let Some(v) = args.next() {
-                    server_name = v;
+                    server_name = canonical_server_display_name(Some(&v), Some("AgentsServer Rust v2"))?;
                 }
             }
             "--import-legacy-dir" => {
@@ -61,16 +108,29 @@ async fn main() -> Result<()> {
         }
     }
 
-    let start = std::time::Instant::now();
-    let running = RunningServer::start(ServerOptions {
-        bind_http: bind_http.parse()?,
-        bind_quic: bind_quic.parse()?,
-        state_dir,
-        auth_token,
-        server_name,
-    })
-    .await?;
+    let bind_http = bind_http_explicit.unwrap_or_else(|| format!("{bind_host}:{bind_port}"));
 
+    // 3. Acquire exclusive 0700/0600 flock ownership of $STATE_DIR before opening SQLite or binding ports.
+    let _state_lock = StateDirLock::acquire(&state_dir)?;
+
+    let start = std::time::Instant::now();
+    // 4. Start server, running --import-legacy-dir synchronously and fail-closed BEFORE binding listeners.
+    let running = Arc::new(
+        RunningServer::start_with_legacy_import(
+            ServerOptions {
+                bind_http: bind_http.parse()?,
+                bind_quic: bind_quic.parse()?,
+                state_dir,
+                auth_token,
+                server_name,
+            },
+            import_legacy_dir.as_deref(),
+        )
+        .await?,
+    );
+
+    let (extra_shutdown_tx, _) = broadcast::channel::<()>(4);
+    let mut extra_handles = Vec::new();
     let mut bound_extras = Vec::new();
     for raw_addr in &extra_http {
         match raw_addr.parse::<std::net::SocketAddr>() {
@@ -78,9 +138,14 @@ async fn main() -> Result<()> {
                 Ok(listener) => {
                     let local = listener.local_addr()?;
                     let app = agentsdock_server_rs::http_compat::build_router(running.store.clone());
-                    tokio::spawn(async move {
-                        let _ = axum::serve(listener, app).await;
-                    });
+                    let mut rx = extra_shutdown_tx.subscribe();
+                    extra_handles.push(tokio::spawn(async move {
+                        let _ = axum::serve(listener, app)
+                            .with_graceful_shutdown(async move {
+                                let _ = rx.recv().await;
+                            })
+                            .await;
+                    }));
                     bound_extras.push(local.to_string());
                 }
                 Err(e) => eprintln!("Warning: failed to bind --extra-http {}: {}", addr, e),
@@ -89,33 +154,9 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Some(legacy_dir) = import_legacy_dir {
-        let store = running.store.clone();
-        tokio::task::spawn_blocking(move || {
-            let imp_start = std::time::Instant::now();
-            match store.import_legacy_state_dir(&legacy_dir) {
-                Ok((sessions, events)) => {
-                    println!(
-                        "Imported legacy state from {} in {:.1}ms | sessions={} | events={}",
-                        legacy_dir.display(),
-                        imp_start.elapsed().as_secs_f64() * 1000.0,
-                        sessions,
-                        events
-                    );
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Warning: failed to import legacy state from {}: {}",
-                        legacy_dir.display(),
-                        e
-                    );
-                }
-            }
-        });
-    }
-
     println!(
-        "AgentsServer Rust v2 ready in {:.2}ms | http={} | extra_http=[{}] | quic={} | cert_fp={}",
+        "AgentsServer Rust v2 ({}) ready in {:.2}ms | http={} | extra_http=[{}] | quic={} | cert_fp={}",
+        RELEASE_VERSION,
         start.elapsed().as_secs_f64() * 1000.0,
         running.http_addr,
         bound_extras.join(", "),
@@ -123,7 +164,39 @@ async fn main() -> Result<()> {
         running.quic_cert_fingerprint
     );
 
-    tokio::signal::ctrl_c().await?;
-    running.shutdown();
+    // 5. Wait for SIGTERM or SIGINT and run bounded graceful shutdown phases.
+    let shutdown = GracefulShutdownCoordinator::from_env();
+    let signal_name = shutdown.wait_for_os_signal().await;
+    tracing::info!(signal = signal_name, "Initiating graceful shutdown");
+
+    let running_drain = running.clone();
+    let extra_tx = extra_shutdown_tx.clone();
+    let budget = shutdown.total_budget();
+    let outcomes = shutdown
+        .execute_phases(vec![
+            (
+                "retire_port_tunnels",
+                Box::pin(async {
+                    let _ = agentsdock_server_rs::port_tunnel::retire_all_tunnels().await;
+                }),
+            ),
+            (
+                "drain_extra_http",
+                Box::pin(async move {
+                    let _ = extra_tx.send(());
+                    for h in extra_handles {
+                        let _ = h.await;
+                    }
+                }),
+            ),
+            (
+                "drain_primary_http_quic_and_daemons",
+                Box::pin(async move {
+                    running_drain.shutdown_and_wait(budget).await;
+                }),
+            ),
+        ])
+        .await;
+    tracing::info!(?outcomes, "Graceful shutdown complete");
     Ok(())
 }

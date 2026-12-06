@@ -192,11 +192,17 @@ static INSTALLED: LazyLock<RwLock<Arc<ProviderMap>>> = LazyLock::new(|| {
 });
 
 fn trigger_background_version_probe() {
+    if std::env::var("AGENTSDOCK_MOCK_PROVIDER").ok().as_deref() == Some("1") {
+        return;
+    }
     if VERSION_PROBE_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(|| {
+    // Run CLI `--version` probes on a detached OS thread so they never block Tokio worker
+    // threads or delay Tokio runtime shutdown.
+    let _ = std::thread::Builder::new()
+        .name("provider-version-probe".into())
+        .spawn(|| {
             let mut map = BTreeMap::new();
             for backend in [
                 Backend::Claude,
@@ -209,7 +215,6 @@ fn trigger_background_version_probe() {
             }
             *INSTALLED.write() = Arc::new(map);
         });
-    }
 }
 
 pub fn discover_installed_providers() -> Arc<ProviderMap> {
