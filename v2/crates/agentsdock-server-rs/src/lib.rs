@@ -24,6 +24,8 @@ mod runtime_update;
 pub mod search_export;
 pub mod store;
 pub mod surfaces_folders;
+pub mod team_hub_api;
+pub mod team_hub_db;
 pub mod terminal_tmux;
 pub mod workspace_api;
 pub mod workspace_git_api;
