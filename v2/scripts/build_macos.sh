@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
-APP_NAME="AgentsDockV2"
+APP_NAME="AgentsDock"
 APP_BUNDLE="$DIST/${APP_NAME}.app"
 PKG_PATH="$DIST/${APP_NAME}-2.0.0-mac-arm64.pkg"
 
@@ -51,17 +51,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>AgentsDockV2</string>
+  <string>AgentsDock</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentsDockV2</string>
+  <string>AgentsDock</string>
   <key>CFBundleIdentifier</key>
-  <string>com.zhengyiluo.AgentsDockV2</string>
+  <string>com.zhengyiluo.AgentsDock</string>
   <key>CFBundleVersion</key>
   <string>200</string>
   <key>CFBundleShortVersionString</key>
   <string>2.0.0</string>
   <key>CFBundleExecutable</key>
-  <string>AgentsDockV2</string>
+  <string>AgentsDock</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleIconFile</key>
@@ -90,7 +90,7 @@ rm -f "$PKG_PATH"
 /usr/bin/pkgbuild \
   --component "$APP_BUNDLE" \
   --install-location "/Applications" \
-  --identifier "com.zhengyiluo.AgentsDockV2" \
+  --identifier "com.zhengyiluo.AgentsDock" \
   --version "2.0.0" \
   "$SCRATCH/component.pkg"
 
@@ -100,7 +100,7 @@ rm -f "$PKG_PATH"
 
 # Expand and verify packaged signature (same rigor as scripts/build_electron_local_pkg.sh)
 /usr/sbin/pkgutil --expand-full "$PKG_PATH" "$SCRATCH/expanded"
-PACKED_APP=("$SCRATCH"/expanded/*.pkg/Payload/AgentsDockV2.app)
+PACKED_APP=("$SCRATCH"/expanded/*.pkg/Payload/AgentsDock.app)
 /usr/bin/codesign --verify --deep --strict "${PACKED_APP[1]}"
 
 ls -lh "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$PKG_PATH"

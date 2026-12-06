@@ -292,7 +292,7 @@ impl DesktopHostState {
             })
         } else {
             json!({
-                "serverUrl": "http://127.0.0.1:7851",
+                "serverUrl": "http://127.0.0.1:7850",
                 "hasAccessToken": false,
                 "serverIdentity": Value::Null,
                 "serverSetupComplete": false,
@@ -321,7 +321,7 @@ impl DesktopHostState {
                 let mut created = StoredProfile {
                     id: id.to_string(),
                     name: patch.get("name").and_then(|v| v.as_str()).unwrap_or("AgentsDock Server").to_string(),
-                    server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7851")),
+                    server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7850")),
                     access_token: patch.get("accessToken").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     server_identity: patch.get("serverIdentity").and_then(|v| v.as_str()).map(String::from),
                     server_setup_complete: patch.get("serverSetupComplete").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -339,7 +339,7 @@ impl DesktopHostState {
             let mut created = StoredProfile {
                 id: cid.clone(),
                 name: patch.get("name").and_then(|v| v.as_str()).unwrap_or("AgentsDock Server").to_string(),
-                server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7851")),
+                server_url: normalize_url(patch.get("serverUrl").and_then(|v| v.as_str()).unwrap_or("http://127.0.0.1:7850")),
                 access_token: patch.get("accessToken").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 server_identity: patch.get("serverIdentity").and_then(|v| v.as_str()).map(String::from),
                 server_setup_complete: patch.get("serverSetupComplete").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -353,7 +353,20 @@ impl DesktopHostState {
         };
         drop(profiles);
 
-        self.runtimes.write().entry(target_id.clone()).or_default();
+        let connection_changed = patch.get("serverUrl").is_some()
+            || patch.get("accessToken").is_some()
+            || patch.get("resetServerIdentity").and_then(|v| v.as_bool()) == Some(true);
+        {
+            let mut rts = self.runtimes.write();
+            let rt = rts.entry(target_id.clone()).or_default();
+            if connection_changed {
+                rt.quic_addr = None;
+                rt.cert_fingerprint_sha256 = None;
+                rt.last_connection_error = None;
+                rt.health = None;
+                rt.connection_state = "connecting".to_string();
+            }
+        }
         if switch_to {
             *self.active_profile_id.write() = target_id.clone();
             self.profile_generation.fetch_add(1, Ordering::SeqCst);
@@ -924,8 +937,9 @@ impl DesktopHostState {
         }))
     }
 
-    /// Connect a live WebSocket to the active Hub's `/api/events` stream and fan updates out
-    /// to `WKWebView` subscribers.
+    /// Connect a live real-time event stream to the active Hub (ADK2 QUIC push primary over the
+    /// pooled connection; `/api/events` WebSocket fallback for legacy Python Hubs) and fan updates
+    /// out to `WKWebView` subscribers.
     pub fn spawn_hub_event_stream(self: &Arc<Self>) {
         if let Some(old) = self.hub_ws_abort.lock().take() {
             old.abort();
@@ -939,6 +953,71 @@ impl DesktopHostState {
                 };
                 let pid = profile.id.clone();
                 let gen = state.profile_generation();
+
+                // 1. Primary transport: ADK2 QUIC server-push multiplexed on the pooled QUIC connection.
+                let (qaddr_opt, cert_fp_opt) = state.profile_quic_target(&pid);
+                if let Some(qaddr) = qaddr_opt.filter(|s| !s.trim().is_empty()) {
+                    let core_profile = ServerProfile {
+                        id: pid.clone(),
+                        name: profile.name.clone(),
+                        server_url: profile.server_url.clone(),
+                        quic_addr: Some(qaddr.clone()),
+                        cert_fingerprint_sha256: cert_fp_opt.clone(),
+                        access_token: profile.access_token.clone(),
+                        server_identity: profile.server_identity.clone(),
+                        ssh_host: profile.ssh_host.clone(),
+                        hidden: profile.hidden,
+                        preferred_transport: TransportKind::Adk2Quic,
+                        bandwidth_mode: BandwidthMode::Auto,
+                    };
+                    if let Ok((_addr, mut push_stream)) = state
+                        .quic_client
+                        .open_quic_push_stream_any_addr(&core_profile, &qaddr, Vec::new(), true, 0)
+                        .await
+                    {
+                        while let Ok(Some(ev)) = push_stream.recv().await {
+                            let ident = state.profile_by_id(&pid).and_then(|p| p.server_identity);
+                            match ev.kind.as_str() {
+                                "session_summary" | "global_lsn" => {
+                                    if let Ok(resp) = state
+                                        .hub_json(Some(&pid), reqwest::Method::GET, "/api/sessions?summary=true", None, HubAuthMode::Bearer)
+                                        .await
+                                    {
+                                        if let Some(arr) = resp.get("sessions").and_then(|v| v.as_array()) {
+                                            state.emit(
+                                                "server:sessions",
+                                                json!({
+                                                    "profileId": pid,
+                                                    "profileGeneration": gen,
+                                                    "serverIdentity": ident,
+                                                    "sessions": arr,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                                "timeline_event" => {
+                                    if let Ok(parsed) = serde_json::from_slice::<Value>(&ev.payload_json) {
+                                        state.emit(
+                                            "server:event",
+                                            json!({
+                                                "profileId": pid,
+                                                "profileGeneration": gen,
+                                                "serverIdentity": ident,
+                                                "event": parsed,
+                                            }),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                }
+
+                // 2. Fallback transport: `/api/events` WebSocket for legacy Python Hubs or UDP-blocked networks.
                 let ws_url = http_to_ws_url(&profile.server_url, "/api/events", &profile.access_token);
                 if let Ok(mut req) = ws_url.into_client_request() {
                     if !profile.access_token.trim().is_empty() {
@@ -1505,7 +1584,7 @@ impl DesktopHostState {
         let mut out = Vec::new();
         if let Ok(home) = std::env::var("HOME") {
             let hp = PathBuf::from(home);
-            for rel in [".agentsdock/env", ".agentsdock/token", ".agentsdock-v2-hub-7851/token"] {
+            for rel in [".agentsdock/env", ".agentsdock/token", "Library/Application Support/AgentsDock/env"] {
                 let p = hp.join(rel);
                 if p.exists() {
                     out.push(p.to_string_lossy().into_owned());
@@ -1662,7 +1741,12 @@ fn apply_profile_patch(target: &mut StoredProfile, patch: &Value) {
     }
     if let Some(url) = patch.get("serverUrl").and_then(|v| v.as_str()) {
         if !url.trim().is_empty() {
-            target.server_url = normalize_url(url);
+            let next_url = normalize_url(url);
+            if next_url != target.server_url {
+                target.server_url = next_url;
+                // Re-pin server identity on the new endpoint rather than failing with stale identity.
+                target.server_identity = None;
+            }
         }
     }
     if let Some(tok) = patch.get("accessToken") {
@@ -1750,31 +1834,24 @@ fn load_or_discover_profiles(
 
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home);
-        // Auto-discover local Rust Hub 7851 if present.
-        let tok_7851 = read_token_file(&home_path.join(".agentsdock-v2-hub-7851").join("token"));
-        if let Some(tok) = tok_7851 {
-            if !discovered.iter().any(|p| p.server_url.contains(":7851")) {
-                discovered.push(StoredProfile {
-                    id: "local-rust-7851".to_string(),
-                    name: "Local Rust Hub (7851)".to_string(),
-                    server_url: "http://127.0.0.1:7851".to_string(),
-                    access_token: tok,
-                    server_identity: None,
-                    server_setup_complete: true,
-                    ssh_host: None,
-                    ssh_forward: false,
-                    hidden: false,
-                });
-            }
-        }
-        // Auto-discover local Python Hub 7850 if present.
+        // Auto-discover the standard local Hub on 7850 if a local token/env file exists.
         let tok_7850 = read_token_file(&home_path.join(".agentsdock").join("token"))
-            .or_else(|| read_token_file(&home_path.join(".agentsdock").join("auth.json")));
+            .or_else(|| read_token_file(&home_path.join(".agentsdock").join("auth.json")))
+            .or_else(|| read_token_file(&home_path.join(".agentsdock").join("env")))
+            .or_else(|| {
+                read_token_file(
+                    &home_path
+                        .join("Library")
+                        .join("Application Support")
+                        .join("AgentsDock")
+                        .join("env"),
+                )
+            });
         if let Some(tok) = tok_7850 {
             if !discovered.iter().any(|p| p.server_url.contains(":7850")) {
                 discovered.push(StoredProfile {
                     id: "local-hub-7850".to_string(),
-                    name: "Local Hub (7850)".to_string(),
+                    name: "Local Server".to_string(),
                     server_url: "http://127.0.0.1:7850".to_string(),
                     access_token: tok,
                     server_identity: None,
@@ -1791,7 +1868,7 @@ fn load_or_discover_profiles(
         discovered.push(StoredProfile {
             id: "local-default".to_string(),
             name: "Local Server".to_string(),
-            server_url: "http://127.0.0.1:7851".to_string(),
+            server_url: "http://127.0.0.1:7850".to_string(),
             access_token: String::new(),
             server_identity: None,
             server_setup_complete: false,
@@ -1815,6 +1892,24 @@ fn read_token_file(path: &Path) -> Option<String> {
         for k in ["token", "auth_token", "access_token", "api_token"] {
             if let Some(s) = v.get(k).and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
                 return Some(s.trim().to_string());
+            }
+        }
+        return None;
+    }
+    if path.file_name().and_then(|n| n.to_str()) == Some("env") || trimmed.contains('=') {
+        for line in trimmed.lines() {
+            let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                if matches!(key, "AGENT_TOKEN" | "AGENTSDOCK_TOKEN" | "AGENT_ACCESS_TOKEN" | "ACCESS_TOKEN") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
             }
         }
         return None;

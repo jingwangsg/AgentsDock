@@ -1,7 +1,7 @@
 use agentsdock_proto::{
     codec::{
-        wire_envelope, ControlCommand, ControlReply, SessionCursor, SyncDeltaBatch, SyncRequest,
-        WireEnvelope,
+        wire_envelope, ControlCommand, ControlReply, PushEvent, SessionCursor, SubscribeEventsReq,
+        SyncDeltaBatch, SyncRequest, WireEnvelope,
     },
     quic::{AdkQuicStreamReader, AdkQuicStreamWriter, QuicClient},
     AgentFile, BandwidthMode, CanvasSummary, Event, FrameFlags, GroupChat, Health, Job,
@@ -1167,6 +1167,148 @@ impl DualTransportClient {
             Some(wire_envelope::Body::ControlReply(reply)) => Ok(reply),
             _ => bail!("unexpected ADK2 reply for ControlCommand"),
         }
+    }
+
+    /// Opens a persistent real-time server-push stream (`SubscribeEventsReq` -> `PushEvent*`)
+    /// multiplexed over the pooled `quinn::Connection` (zero extra TCP/WS socket).
+    pub async fn open_quic_push_stream(
+        &self,
+        profile: &ServerProfile,
+        quic_addr: SocketAddr,
+        session_ids: Vec<String>,
+        include_summaries: bool,
+        client_global_lsn: u64,
+    ) -> Result<QuicPushStream> {
+        let cert_fp = profile.cert_fingerprint_sha256.clone();
+        let mut conn = self.get_or_connect_quic(quic_addr, cert_fp.clone()).await?;
+        let (send, recv) = match conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(_) => {
+                self.evict_quic(quic_addr, cert_fp.clone());
+                conn = self.get_or_connect_quic(quic_addr, cert_fp.clone()).await?;
+                match conn.open_bi().await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.evict_quic(quic_addr, cert_fp);
+                        return Err(e.into());
+                    }
+                }
+            }
+        };
+        let threshold = self.bw.lock().skeleton_threshold_bytes();
+        let mut writer = AdkQuicStreamWriter::new(send, Priority::P1ActiveStream, 7, true)?;
+        let mut reader = AdkQuicStreamReader::new(recv)?;
+        let req = WireEnvelope {
+            body: Some(wire_envelope::Body::SubscribeEvents(SubscribeEventsReq {
+                auth_token: profile.access_token.clone(),
+                session_ids,
+                include_summaries,
+                client_global_lsn,
+                skeleton_threshold_bytes: threshold,
+            })),
+        };
+        if let Err(e) = writer.write_payload(&req.to_bytes(), FrameFlags::NONE).await {
+            self.evict_quic(quic_addr, cert_fp);
+            return Err(e);
+        }
+
+        // Wait for the server's initial `PushEvent` (`global_lsn`) or `ControlReply` (401/error)
+        // so callers get immediate auth & capability confirmation before entering the push loop.
+        let init_res = tokio::time::timeout(Duration::from_secs(5), reader.read_frame()).await;
+        let (_frame, raw) = match init_res {
+            Ok(Ok(Some(pair))) => pair,
+            Ok(Ok(None)) => {
+                bail!("QUIC push stream closed without initial handshake");
+            }
+            Ok(Err(e)) => {
+                self.evict_quic(quic_addr, cert_fp);
+                return Err(e);
+            }
+            Err(_) => {
+                self.evict_quic(quic_addr, cert_fp);
+                bail!("QUIC push stream handshake timed out");
+            }
+        };
+        let initial_lsn = match WireEnvelope::from_bytes(&raw)?.body {
+            Some(wire_envelope::Body::PushEvent(ev)) => ev.server_global_lsn,
+            Some(wire_envelope::Body::ControlReply(reply)) => {
+                if reply.status_code == 401 {
+                    bail!("Unauthorized (401): invalid or missing server access token");
+                }
+                bail!("ADK2 push error ({}): {}", reply.status_code, reply.error);
+            }
+            _ => bail!("unexpected ADK2 reply for SubscribeEventsReq"),
+        };
+
+        Ok(QuicPushStream {
+            writer,
+            reader,
+            auth_token: profile.access_token.clone(),
+            skeleton_threshold_bytes: threshold,
+            initial_lsn,
+        })
+    }
+
+    pub async fn open_quic_push_stream_any_addr(
+        &self,
+        profile: &ServerProfile,
+        raw_addr: &str,
+        session_ids: Vec<String>,
+        include_summaries: bool,
+        client_global_lsn: u64,
+    ) -> Result<(SocketAddr, QuicPushStream)> {
+        let addrs = resolve_socket_addrs(raw_addr).await?;
+        let winner = self
+            .connect_quic_any(&addrs, profile.cert_fingerprint_sha256.clone())
+            .await?;
+        let stream = self
+            .open_quic_push_stream(profile, winner, session_ids, include_summaries, client_global_lsn)
+            .await?;
+        Ok((winner, stream))
+    }
+}
+
+/// Live bidirectional ADK2 QUIC server-push subscription (`SubscribeEventsReq` <-> `PushEvent`).
+pub struct QuicPushStream {
+    writer: AdkQuicStreamWriter,
+    reader: AdkQuicStreamReader,
+    auth_token: String,
+    skeleton_threshold_bytes: u32,
+    pub initial_lsn: u64,
+}
+
+impl QuicPushStream {
+    pub async fn recv(&mut self) -> Result<Option<PushEvent>> {
+        let Some((_frame, raw)) = self.reader.read_frame().await? else {
+            return Ok(None);
+        };
+        match WireEnvelope::from_bytes(&raw)?.body {
+            Some(wire_envelope::Body::PushEvent(ev)) => Ok(Some(ev)),
+            Some(wire_envelope::Body::ControlReply(reply)) => {
+                bail!("ADK2 push terminated ({}): {}", reply.status_code, reply.error)
+            }
+            _ => bail!("unexpected ADK2 envelope on push stream"),
+        }
+    }
+
+    pub async fn update_filter(
+        &mut self,
+        session_ids: Vec<String>,
+        include_summaries: bool,
+    ) -> Result<()> {
+        let req = WireEnvelope {
+            body: Some(wire_envelope::Body::SubscribeEvents(SubscribeEventsReq {
+                auth_token: self.auth_token.clone(),
+                session_ids,
+                include_summaries,
+                client_global_lsn: 0,
+                skeleton_threshold_bytes: self.skeleton_threshold_bytes,
+            })),
+        };
+        self.writer
+            .write_payload(&req.to_bytes(), FrameFlags::NONE)
+            .await
+            .map(|_| ())
     }
 }
 

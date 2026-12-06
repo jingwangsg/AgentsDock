@@ -102,10 +102,23 @@ pub async fn dispatch_ipc(state: &Arc<DesktopHostState>, channel: &str, args: &[
             let p = state.active_profile()?;
             Ok(state.public_profile(&p))
         }
-        "servers:update" => state.upsert_profile(arg_opt_str(args, 0), &arg_val(args, 1), false),
+        "servers:update" => {
+            let patch = arg_val(args, 1);
+            let pid_opt = arg_opt_str(args, 0);
+            let res = state.upsert_profile(pid_opt, &patch, false)?;
+            let conn_changed = patch.get("serverUrl").is_some()
+                || patch.get("accessToken").is_some()
+                || patch.get("resetServerIdentity").and_then(|v| v.as_bool()) == Some(true);
+            if conn_changed && pid_opt == Some(state.active_profile_id().as_str()) {
+                let _ = state.bootstrap_active().await;
+                state.spawn_hub_event_stream();
+            }
+            Ok(res)
+        }
         "servers:update-and-switch" => {
             let res = state.upsert_profile(arg_opt_str(args, 0), &arg_val(args, 1), true)?;
             let _ = state.bootstrap_active().await;
+            state.spawn_hub_event_stream();
             Ok(res)
         }
         "servers:remove" => Ok(json!(state.remove_profile(arg_str(args, 0))?)),

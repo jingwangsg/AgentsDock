@@ -241,10 +241,31 @@ async fn search_all_route(
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    let searchable_ids: std::collections::HashSet<String> = sessions
+        .into_iter()
+        .filter(is_session_searchable)
+        .map(|s| s.id)
+        .collect();
+    if searchable_ids.is_empty() {
+        return Json(serde_json::json!({ "query": query, "results": [] })).into_response();
+    }
+
+    // Use SQLite FTS5 (`events_fts`) + `searchable_text` index to fetch only candidate `(session_id, seq)`
+    // pairs instead of loading and deserializing every event of every session into RAM.
+    let candidate_pairs = match st.store.search_event_seqs(&query, None, (limit * 40).clamp(500, 4000)) {
+        Ok(rows) => rows,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut seqs_by_session: HashMap<String, Vec<i64>> = HashMap::new();
+    for (sid, seq) in candidate_pairs {
+        if searchable_ids.contains(&sid) {
+            seqs_by_session.entry(sid).or_default().push(seq);
+        }
+    }
 
     let mut hits: Vec<WireSearchHit> = Vec::new();
-    for sess in sessions.into_iter().filter(is_session_searchable) {
-        let Ok(events) = load_all_events_asc(&st.store, &sess.id) else { continue };
+    for (sid, seqs) in seqs_by_session {
+        let Ok(events) = st.store.load_events_by_seqs(&sid, &seqs) else { continue };
         let mut best: Option<WireSearchHit> = None;
         let mut count = 0usize;
         for ev in &events {
@@ -252,7 +273,7 @@ async fn search_all_route(
             if text.to_ascii_lowercase().contains(&q_lower) {
                 count += 1;
                 best = Some(WireSearchHit {
-                    session_id: sess.id.clone(),
+                    session_id: sid.clone(),
                     event_id: ev.id.clone(),
                     seq: ev.seq,
                     ts: ev.ts.clone(),
@@ -288,7 +309,11 @@ async fn search_session_route(
         return json_error(StatusCode::CONFLICT, "session is still initializing");
     }
     let q_lower = query.to_ascii_lowercase();
-    let Ok(events) = load_all_events_asc(&st.store, &session_id) else {
+    let candidate_seqs: Vec<i64> = match st.store.search_event_seqs(&query, Some(&session_id), (limit * 10).clamp(200, 2000)) {
+        Ok(rows) => rows.into_iter().map(|(_, seq)| seq).collect(),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let Ok(events) = st.store.load_events_by_seqs(&session_id, &candidate_seqs) else {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to load events");
     };
     let mut results = Vec::new();
@@ -589,7 +614,7 @@ mod tests {
         store.append_event(&s1.id, Event { event_type: "turn_started".into(), run_id: Some("r1".into()), prompt: Some("Investigate quantum latency".into()), ..Default::default() }, 4096).unwrap();
         store.append_event(&s1.id, Event { event_type: "tool_started".into(), run_id: Some("r1".into()), tool_name: Some("bash".into()), ..Default::default() }, 4096).unwrap();
         store.append_event(&s1.id, Event { event_type: "reasoning_summary".into(), run_id: Some("r1".into()), text: Some("checking quantum trace".into()), ..Default::default() }, 4096).unwrap();
-        store.append_event(&s1.id, Event { event_type: "assistant_text".into(), run_id: Some("r1".into()), text: Some("Quantum latency fixed.".into()), ..Default::default() }, 4096).unwrap();
+        store.append_event(&s1.id, Event { event_type: "assistant_text".into(), run_id: Some("r1".into()), text: Some("Quantum latency fixed (量子延迟已修复).".into()), ..Default::default() }, 4096).unwrap();
         store.append_event(&s2.id, Event { event_type: "assistant_text".into(), run_id: Some("r2".into()), text: Some("Quantum archived noise".into()), ..Default::default() }, 4096).unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -609,6 +634,13 @@ mod tests {
         assert_eq!(results[0]["session_id"], s1.id);
         assert_eq!(results[0]["match_count"], 3);
 
+        // Single-session FTS5 search + CJK substring search both return exact matches
+        let s_body: Value = client.get(format!("{}/api/sessions/{}/search?q=quantum&limit=10", base, s1.id)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(s_body["results"].as_array().unwrap().len(), 3);
+        let cjk_sess = client.get(format!("{}/api/sessions/search?q=%E9%87%8F%E5%AD%90%E5%BB%B6%E8%BF%9F&limit=10", base)).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(cjk_sess["results"].as_array().unwrap().len(), 1);
+        assert_eq!(cjk_sess["results"][0]["session_id"], s1.id);
+
         // Timeline index includes turn:r1 with meta "1 tool · 1 thought"
         let idx: Value = client.get(format!("{}/api/sessions/{}/timeline-index", base, s1.id)).send().await.unwrap().json().await.unwrap();
         let lm = &idx["landmarks"][0];
@@ -624,7 +656,7 @@ mod tests {
         // Export markdown & html
         let md = client.get(format!("{}/api/sessions/{}/export?format=markdown", base, s1.id)).send().await.unwrap();
         assert_eq!(md.headers().get("content-type").unwrap(), "text/markdown; charset=utf-8");
-        assert!(md.text().await.unwrap().contains("Quantum latency fixed."));
+        assert!(md.text().await.unwrap().contains("Quantum latency fixed"));
         let html = client.get(format!("{}/api/sessions/{}/export?format=html", base, s1.id)).send().await.unwrap();
         assert_eq!(html.headers().get("content-type").unwrap(), "text/html; charset=utf-8");
     }

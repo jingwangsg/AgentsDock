@@ -887,14 +887,33 @@ describe('ServerManagement', () => {
     expect(remoteRename).not.toHaveBeenCalled()
   })
 
-  it('shows no SSH host or install directory when editing the local server', async () => {
+  it('shows no SSH host or install directory when editing the local server, and lets users edit Server URL and Access token', async () => {
     useAppStore.setState({ profiles: [hub, gb300], activeProfileId: hub.id })
+    switchServer.mockImplementationOnce(async () => {
+      useAppStore.setState(state => ({ profileGeneration: state.profileGeneration + 1 }))
+      return true
+    })
     const user = userEvent.setup()
     render(<ServerManagement />)
 
     await user.click(screen.getByRole('button', { name: 'Edit This Mac' }))
     expect(screen.getByLabelText('Name on this Mac')).toHaveValue('This Mac')
+    expect(screen.getByLabelText('Server URL')).toHaveValue(hub.serverUrl)
     expect(screen.queryByLabelText('SSH host')).toBeNull()
+
+    const urlInput = screen.getByLabelText('Server URL')
+    await user.clear(urlInput)
+    await user.click(urlInput)
+    await user.paste('http://127.0.0.1:7860')
+    const tokenInput = screen.getByLabelText('Access token')
+    await user.click(tokenInput)
+    await user.paste('tok-edited-123')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(switchServer).toHaveBeenCalledWith(hub.id, true, {
+      serverUrl: 'http://127.0.0.1:7860',
+      accessToken: 'tok-edited-123'
+    }))
   })
 
   it('keeps an active identity reset pending until the guarded store switch completes', async () => {

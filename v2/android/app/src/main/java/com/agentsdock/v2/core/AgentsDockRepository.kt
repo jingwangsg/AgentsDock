@@ -29,6 +29,7 @@ class AgentsDockRepository(
     private val syncing = AtomicBoolean(false)
     private val pendingSync = AtomicBoolean(false)
     private val foreground = AtomicBoolean(true)
+    private val quicPushHealthy = AtomicBoolean(false)
     private var consecutiveFailures = 0
     private val snapshotLock = Any()
 
@@ -60,6 +61,7 @@ class AgentsDockRepository(
         refreshSync()
         injectStoredKeystoreTokens(_snapshot.value.profiles)
         startNotificationPolling()
+        startQuicPushListener()
         startAdaptiveAutoSync()
     }
 
@@ -189,12 +191,53 @@ class AgentsDockRepository(
         }
     }
 
+    private fun startQuicPushListener() {
+        scope.launch {
+            while (isActive && !closed.get()) {
+                val snap = _snapshot.value
+                val activeProfile = snap.profiles.firstOrNull { it.id == snap.activeProfileId }
+                if (!foreground.get() || activeProfile == null || activeProfile.quicAddr.isNullOrBlank()) {
+                    quicPushHealthy.set(false)
+                    delay(2_000L)
+                    continue
+                }
+                val token = tokenStore.readToken(activeProfile.id) ?: activeProfile.accessToken
+                val profJson = profileToJson(activeProfile, token).toString()
+                val activeSid = snap.activeSession?.id ?: ""
+                val raw = try {
+                    NativeBridge.nativeWaitQuicPushEventJson(profJson, activeSid, 1_200L)
+                } catch (_: Throwable) {
+                    quicPushHealthy.set(false)
+                    delay(3_000L)
+                    continue
+                }
+                val parsed = try {
+                    JSONObject(raw)
+                } catch (_: Throwable) {
+                    quicPushHealthy.set(false)
+                    delay(3_000L)
+                    continue
+                }
+                if (parsed.optBoolean("ok", false)) {
+                    quicPushHealthy.set(true)
+                    if (!parsed.optBoolean("timeout", false) && parsed.optString("kind", "") != "heartbeat") {
+                        syncNowInternal()
+                    }
+                } else {
+                    quicPushHealthy.set(false)
+                    delay(3_000L)
+                }
+            }
+        }
+    }
+
     private fun startAdaptiveAutoSync() {
         scope.launch {
             while (isActive && !closed.get()) {
                 val snap = _snapshot.value
                 val baseMs = when {
                     !foreground.get() -> 15_000L
+                    quicPushHealthy.get() -> 30_000L
                     snap.activeSession?.running == true -> 1_500L
                     else -> 6_000L
                 }

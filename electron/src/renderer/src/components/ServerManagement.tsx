@@ -20,6 +20,8 @@ interface ServerDraft {
   name: string
   /** The profile's name when the editor opened: a rename another device made meanwhile is not sent back. */
   openedName: string
+  serverUrl: string
+  accessToken: string
   sshHost: string
   installDir: string
   /** Only for adding: the hub installs its SSH key with it once and keeps nothing. */
@@ -31,6 +33,8 @@ const emptyDraft = (): ServerDraft => ({
   profileId: null,
   name: '',
   openedName: '',
+  serverUrl: '',
+  accessToken: '',
   sshHost: '',
   installDir: '~/.agentsdock-server',
   password: '',
@@ -132,7 +136,7 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
   }, [draft])
 
   const beginEdit = (profile: PublicServerProfile) => {
-    openEditor({ profileId: profile.id, name: profile.name, openedName: profile.name, sshHost: profile.sshHost ?? '', installDir: '', password: '', resetServerIdentity: false })
+    openEditor({ profileId: profile.id, name: profile.name, openedName: profile.name, serverUrl: profile.serverUrl, accessToken: '', sshHost: profile.sshHost ?? '', installDir: '', password: '', resetServerIdentity: false })
     setConfirmRemoveId(null)
   }
 
@@ -196,15 +200,21 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
       if (!editedProfile) throw new Error('This server profile no longer exists.')
       const name = draft.name.trim() || editedProfile.name
       const renamed = name !== draft.openedName
+      const serverUrl = draft.serverUrl.trim()
+      const urlChanged = !hubRemote && Boolean(serverUrl) && serverUrl !== editedProfile.serverUrl
+      const accessToken = draft.accessToken.trim()
+      const tokenChanged = !hubRemote && Boolean(accessToken)
       // A hub remote is renamed on the hub, not in this Mac's profile: the profile then takes the name the hub saved.
       const patch = {
         ...(renamed && !hubRemote ? { name } : {}),
+        ...(urlChanged ? { serverUrl } : {}),
+        ...(tokenChanged ? { accessToken } : {}),
         ...(draft.resetServerIdentity ? { resetServerIdentity: true } : {})
       }
       const current = useAppStore.getState()
       if (current.switchingProfileId) throw new Error('Wait for the current server switch to finish, then save again.')
       if (renamed && hubRemote) await window.agentsDock.remoteServers.rename(draft.profileId, name)
-      if (draft.profileId === current.activeProfileId && patch.resetServerIdentity) {
+      if (draft.profileId === current.activeProfileId && (patch.resetServerIdentity || patch.serverUrl || patch.accessToken)) {
         const generation = current.profileGeneration
         const switched = await switchServer(draft.profileId, true, patch)
         const reopened = useAppStore.getState()
@@ -791,6 +801,10 @@ export function ServerManagement({ addRequest = 0, manageRequest = 0 }: { addReq
       </div>
       {draft.profileId ? <>
         <label><span>{t(hubRemote ? 'ui.ServerManagement.ServerManagement.name_dcd1d52' : 'serverProfile.nameOnThisMac')}</span><input ref={nameInputRef} value={draft.name} onChange={event => updateDraft({ name: event.target.value })} placeholder={t("ui.ServerManagement.ServerManagement.production_home_mac_lab_b241246")} title={t(hubRemote ? 'serverProfile.hubNameHint' : 'serverProfile.localNameHint')} /></label>
+        {!hubRemote && <>
+          <label><span>Server URL</span><input value={draft.serverUrl} disabled={Boolean(busy)} onChange={event => updateDraft({ serverUrl: event.target.value })} placeholder={DEFAULT_SERVER_URL} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} /></label>
+          <label><span>Access token</span><input type="password" value={draft.accessToken} disabled={Boolean(busy)} onChange={event => updateDraft({ accessToken: event.target.value })} placeholder={editedProfile?.hasAccessToken ? 'Leave blank to keep current token' : 'Optional access token'} autoComplete="off" /></label>
+        </>}
         {hubRemote && <>
           <label><span>{t('sshTunnel.host')}</span><div className="input-with-icon"><Server size={14} /><input value={draft.sshHost} disabled={Boolean(busy)} onChange={event => updateDraft({ sshHost: event.target.value })} placeholder="osmo_9000 or user@host" autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} /></div></label>
           <label><span>{t('sshTunnel.installDir')}</span><input value={draft.installDir} disabled={Boolean(busy)} onChange={event => updateDraft({ installDir: event.target.value })} placeholder={t('serverProfile.installDirUnchanged')} title={t('sshTunnel.installDirHint')} autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} /></label>

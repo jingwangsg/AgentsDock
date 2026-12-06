@@ -203,7 +203,8 @@ class ParityUnitTest {
             "nativeFleetRemoveSession",
             "nativeFleetIngestJson",
             "nativeFleetQueryJson",
-            "nativeQuicSyncDeltaJson"
+            "nativeQuicSyncDeltaJson",
+            "nativeWaitQuicPushEventJson"
         )
         val declared = NativeBridge::class.java.declaredMethods.map { it.name }.toSet()
         for (name in jniMethods) {

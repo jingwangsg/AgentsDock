@@ -2,7 +2,7 @@ package com.agentsdock.v2.core
 
 /**
  * Direct JNI bridge to Rust `libagentsdock_core.so` (compiled from `agentsdock-android-jni`).
- * Matches all 13 `Java_com_agentsdock_v2_core_NativeBridge_*` exports in `agentsdock-android-jni/src/lib.rs`.
+ * Matches all 14 `Java_com_agentsdock_v2_core_NativeBridge_*` exports in `agentsdock-android-jni/src/lib.rs`.
  */
 object NativeBridge {
     @Volatile
@@ -35,6 +35,7 @@ object NativeBridge {
     @JvmStatic external fun nativeFleetIngestJson(handle: Long, serverId: String, sessionsJson: String): String
     @JvmStatic external fun nativeFleetQueryJson(handle: Long, filterJson: String): String
 
-    // Direct ADK2 QUIC delta sync (1)
+    // Direct ADK2 QUIC delta sync & live push stream (2)
     @JvmStatic external fun nativeQuicSyncDeltaJson(profileJson: String, clientLsn: Long, cursorsJson: String): String
+    @JvmStatic external fun nativeWaitQuicPushEventJson(profileJson: String, sessionId: String, timeoutMs: Long): String
 }

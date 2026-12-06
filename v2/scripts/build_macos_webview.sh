@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Builds the lightweight native macOS WKWebView desktop app bundle & installer:
-#   v2/dist/AgentsDockV2.app (~25 MB, zero Chromium, zero Node.js)
-#   v2/dist/AgentsDockV2-2.0.0-mac-arm64.pkg (~9 MB)
+#   v2/dist/AgentsDock.app (~25 MB, zero Chromium, zero Node.js)
+#   v2/dist/AgentsDock-2.0.0-mac-arm64.pkg (~9 MB)
 #
 # Reuses the compiled React 19 UI (electron/out/renderer/) inside Apple's native
 # WKWebView backed by embedded Rust agentsdock-desktop-host + agentsdock-core (ADK2 QUIC + SQLite WAL).
@@ -10,7 +10,7 @@ set -euo pipefail
 V2_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$V2_ROOT/.." && pwd)"
 DIST="$V2_ROOT/dist"
-APP_NAME="AgentsDockV2"
+APP_NAME="AgentsDock"
 APP_BUNDLE="$DIST/${APP_NAME}.app"
 PKG_PATH="$DIST/${APP_NAME}-2.0.0-mac-arm64.pkg"
 RENDERER_OUT="$REPO_ROOT/electron/out/renderer"
@@ -66,17 +66,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>AgentsDockV2</string>
+  <string>AgentsDock</string>
   <key>CFBundleExecutable</key>
-  <string>AgentsDockV2</string>
+  <string>AgentsDock</string>
   <key>CFBundleIconFile</key>
   <string>AgentsDock</string>
   <key>CFBundleIdentifier</key>
-  <string>com.zhengyiluo.AgentsDockV2</string>
+  <string>com.zhengyiluo.AgentsDock</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>AgentsDockV2</string>
+  <string>AgentsDock</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -104,7 +104,7 @@ rm -f "$PKG_PATH"
 pkgbuild \
   --component "$APP_BUNDLE" \
   --install-location "/Applications" \
-  --identifier "com.zhengyiluo.AgentsDockV2" \
+  --identifier "com.zhengyiluo.AgentsDock" \
   --version "2.0.0" \
   "$PKG_PATH"
 

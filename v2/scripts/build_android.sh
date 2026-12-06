@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
-APK_OUT="$DIST/AgentsDockV2-2.0.0-android-arm64.apk"
+APK_OUT="$DIST/AgentsDock-2.0.0-android-arm64.apk"
 
 export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
 export ANDROID_HOME="/opt/homebrew/share/android-commandlinetools"
@@ -59,15 +59,21 @@ if load_count == 0:
 print(f'Verified 16 KB ELF alignment ({load_count} PT_LOAD segments >= 0x4000): {so_path}')
 PY
 
+if [[ "${BUILD_SO_ONLY:-0}" == "1" ]]; then
+  echo "SUCCESS: Built and verified $SO_OUT (BUILD_SO_ONLY=1)"
+  exit 0
+fi
+
 echo "==> [2/4] Running Android Kotlin JUnit parity tests..."
 (cd "$ROOT/android" && ./gradlew testDebugUnitTest --no-daemon)
 
-echo "==> [3/4] Assembling signed sideloadable APK (assembleDebug + assembleRelease)..."
-(cd "$ROOT/android" && ./gradlew assembleRelease --no-daemon)
-
-BUILT_APK="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
-if [[ ! -f "$BUILT_APK" ]]; then
-  BUILT_APK="$ROOT/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+echo "==> [3/4] Assembling signed sideloadable APK..."
+if [[ -n "${AGENTSDOCK_RELEASE_STORE_FILE:-${AGENTSDOCK_ANDROID_KEYSTORE_PATH:-}}" ]]; then
+  (cd "$ROOT/android" && ./gradlew assembleRelease --no-daemon)
+  BUILT_APK="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
+else
+  (cd "$ROOT/android" && ./gradlew assembleSideload --no-daemon)
+  BUILT_APK="$ROOT/android/app/build/outputs/apk/sideload/app-sideload.apk"
 fi
 [[ -f "$BUILT_APK" ]] || { echo "APK not found after gradle build" >&2; exit 1; }
 cp "$BUILT_APK" "$APK_OUT"

@@ -243,11 +243,11 @@ def main() -> None:
         "legacy_python_venv_plus_server": round(
             dir_size_mib(legacy_server_venv) + dir_size_mib(ROOT / "server" / "agent_server.py"), 2
         ),
-        "native_macos_v2_app": dir_size_mib(V2 / "dist" / "AgentsDockV2.app"),
-        "native_macos_v2_pkg": dir_size_mib(V2 / "dist" / "AgentsDockV2-2.0.0-mac-arm64.pkg"),
+        "native_macos_v2_app": dir_size_mib(V2 / "dist" / "AgentsDock.app"),
+        "native_macos_v2_pkg": dir_size_mib(V2 / "dist" / "AgentsDock-2.0.0-mac-arm64.pkg"),
         "legacy_electron_app": dir_size_mib(legacy_electron_app),
         "native_android_v2_jni_so": dir_size_mib(V2 / "android" / "app" / "src" / "main" / "jniLibs" / "arm64-v8a" / "libagentsdock_core.so"),
-        "native_android_v2_apk": dir_size_mib(V2 / "dist" / "AgentsDockV2-2.0.0-android-arm64.apk"),
+        "native_android_v2_apk": dir_size_mib(V2 / "dist" / "AgentsDock-2.0.0-android-arm64.apk"),
     }
 
     # Speedup ratios

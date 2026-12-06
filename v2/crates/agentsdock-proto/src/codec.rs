@@ -268,8 +268,36 @@ pub struct BlobChunkFrame {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct SubscribeEventsReq {
+    #[prost(string, tag = "1")]
+    pub auth_token: String,
+    /// Optional session_id filter for `timeline_event` frames; empty subscribes to all sessions.
+    #[prost(string, repeated, tag = "2")]
+    pub session_ids: Vec<String>,
+    #[prost(bool, tag = "3")]
+    pub include_summaries: bool,
+    #[prost(uint64, tag = "4")]
+    pub client_global_lsn: u64,
+    #[prost(uint32, tag = "5")]
+    pub skeleton_threshold_bytes: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PushEvent {
+    /// `"session_summary" | "timeline_event" | "global_lsn" | "heartbeat"`
+    #[prost(string, tag = "1")]
+    pub kind: String,
+    #[prost(uint64, tag = "2")]
+    pub server_global_lsn: u64,
+    #[prost(string, tag = "3")]
+    pub session_id: String,
+    #[prost(bytes = "vec", tag = "4")]
+    pub payload_json: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct WireEnvelope {
-    #[prost(oneof = "wire_envelope::Body", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "wire_envelope::Body", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub body: Option<wire_envelope::Body>,
 }
 
@@ -289,6 +317,10 @@ pub mod wire_envelope {
         Terminal(TerminalFrame),
         #[prost(message, tag = "6")]
         BlobChunk(BlobChunkFrame),
+        #[prost(message, tag = "7")]
+        SubscribeEvents(SubscribeEventsReq),
+        #[prost(message, tag = "8")]
+        PushEvent(PushEvent),
     }
 }
 

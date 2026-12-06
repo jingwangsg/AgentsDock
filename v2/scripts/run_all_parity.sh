@@ -18,7 +18,7 @@ echo "[Step 2/6] Quantitative low-bandwidth & 1,000-agent benchmarks..."
 (cd "$ROOT" && cargo build --release -p agentsdock-bench -p agentsdock-server-rs -p agentsdock-core && ./target/release/agentsdock-bench | tee "$DIST/benchmark_report.json")
 
 echo ""
-echo "[Step 3/6] Native macOS Swift 6 tests + AgentsDockV2.app + signed .pkg..."
+echo "[Step 3/6] Native macOS Swift 6 tests + AgentsDock.app + signed .pkg..."
 "$ROOT/scripts/build_macos.sh"
 
 echo ""
@@ -37,8 +37,8 @@ echo ""
 echo "=================================================================="
 echo " ALL AUTOMATED PARITY SUITES, BENCHMARKS, PKG & APK PASSED!"
 echo " Artifacts:"
-ls -lh "$DIST/AgentsDockV2-2.0.0-mac-arm64.pkg" \
-       "$DIST/AgentsDockV2-2.0.0-android-arm64.apk" \
+ls -lh "$DIST/AgentsDock-2.0.0-mac-arm64.pkg" \
+       "$DIST/AgentsDock-2.0.0-android-arm64.apk" \
        "$ROOT/target/release/agentsdock-server-rs" \
        "$DIST/benchmark_report.json" \
        "$DIST/head_to_head_evidence.json"

@@ -1,5 +1,5 @@
 use agentsdock_core::fleet::FleetAggregator;
-use agentsdock_core::sync::DualTransportClient;
+use agentsdock_core::sync::{DualTransportClient, QuicPushStream};
 use agentsdock_core::{AgentsDockEngine, EngineCommand, EngineCommandResult};
 use agentsdock_proto::{ServerProfile, Session};
 use jni::objects::{JClass, JObject, JString};
@@ -20,6 +20,17 @@ fn engines() -> &'static Mutex<HashMap<i64, Arc<AgentsDockEngine>>> {
 
 fn fleets() -> &'static Mutex<HashMap<i64, Arc<FleetAggregator>>> {
     static MAP: OnceLock<Mutex<HashMap<i64, Arc<FleetAggregator>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CachedPushStream {
+    stream: QuicPushStream,
+    last_session_id: String,
+}
+
+fn push_streams() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<CachedPushStream>>>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<CachedPushStream>>>>>> =
+        OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -449,6 +460,139 @@ pub extern "system" fn Java_com_agentsdock_v2_core_NativeBridge_nativeQuicSyncDe
         let out = match res {
             Ok(val) => val.to_string(),
             Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        };
+        safe_jstring(env, out)
+    })
+}
+
+/// Waits for the next real-time `PushEvent` on a persistent per-profile ADK2 QUIC push stream
+/// multiplexed over the pooled QUIC connection. Returns immediately (<5ms) on any server push,
+/// or `{"ok":true,"timeout":true}` after `timeout_ms` while keeping the stream open in Rust.
+#[no_mangle]
+pub extern "system" fn Java_com_agentsdock_v2_core_NativeBridge_nativeWaitQuicPushEventJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    profile_json: JString<'local>,
+    session_id: JString<'local>,
+    timeout_ms: jlong,
+) -> JString<'local> {
+    jni_guard(&mut env, JString::from(JObject::null()), |env| {
+        let raw_profile: String = match env.get_string(&profile_json) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                return safe_jstring(
+                    env,
+                    serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+                );
+            }
+        };
+        let sid: String = env
+            .get_string(&session_id)
+            .map(Into::into)
+            .unwrap_or_default();
+        let profile: ServerProfile = match serde_json::from_str(&raw_profile) {
+            Ok(p) => p,
+            Err(e) => {
+                return safe_jstring(
+                    env,
+                    serde_json::json!({"ok":false,"error":format!("invalid profile: {}", e)})
+                        .to_string(),
+                );
+            }
+        };
+        let Some(raw_q) = profile.quic_addr.clone().filter(|s| !s.trim().is_empty()) else {
+            return safe_jstring(env, r#"{"ok":false,"error":"profile.quic_addr is required"}"#);
+        };
+        let rt = match quic_runtime() {
+            Ok(r) => r,
+            Err(e) => {
+                return safe_jstring(env, serde_json::json!({"ok":false,"error":e}).to_string())
+            }
+        };
+        let transport = match shared_transport() {
+            Ok(t) => t,
+            Err(e) => {
+                return safe_jstring(env, serde_json::json!({"ok":false,"error":e}).to_string())
+            }
+        };
+
+        let key = format!(
+            "{}|{}|{}|{}",
+            profile.id,
+            raw_q,
+            profile.cert_fingerprint_sha256.as_deref().unwrap_or(""),
+            profile.access_token.len()
+        );
+        let slot = {
+            let mut map = push_streams().lock();
+            if map.len() > 16 {
+                map.retain(|k, _| k == &key);
+            }
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+                .clone()
+        };
+        let wait_ms = timeout_ms.clamp(250, 30_000) as u64;
+        let res = rt.block_on(async move {
+            let mut guard = slot.lock().await;
+            if guard.is_none() {
+                let filter = if sid.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![sid.clone()]
+                };
+                let (_addr, stream) = transport
+                    .open_quic_push_stream_any_addr(&profile, &raw_q, filter, true, 0)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                *guard = Some(CachedPushStream {
+                    stream,
+                    last_session_id: sid.clone(),
+                });
+            }
+            let cached = guard.as_mut().unwrap();
+            if cached.last_session_id != sid {
+                let filter = if sid.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![sid.clone()]
+                };
+                if let Err(e) = cached.stream.update_filter(filter, true).await {
+                    *guard = None;
+                    return Err(e.to_string());
+                }
+                cached.last_session_id = sid;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(wait_ms),
+                cached.stream.recv(),
+            )
+            .await
+            {
+                Ok(Ok(Some(ev))) => Ok::<serde_json::Value, String>(serde_json::json!({
+                    "ok": true,
+                    "timeout": false,
+                    "kind": ev.kind,
+                    "server_global_lsn": ev.server_global_lsn,
+                    "session_id": ev.session_id,
+                })),
+                Ok(Ok(None)) => {
+                    *guard = None;
+                    Err("QUIC push stream closed by server".into())
+                }
+                Ok(Err(e)) => {
+                    *guard = None;
+                    Err(e.to_string())
+                }
+                Err(_) => Ok(serde_json::json!({
+                    "ok": true,
+                    "timeout": true,
+                })),
+            }
+        });
+        let out = match res {
+            Ok(val) => val.to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
         };
         safe_jstring(env, out)
     })

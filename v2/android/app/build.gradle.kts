@@ -29,11 +29,11 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.zhengyiluo.agentsdock.v2"
+        applicationId = "com.zhengyiluo.agentsdock"
         minSdk = 26
         targetSdk = 35
         versionCode = 200
-        versionName = "2.0.0-rust-native"
+        versionName = "2.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

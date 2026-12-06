@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
@@ -281,34 +283,27 @@ fn append_tar_entry(buf: &mut Vec<u8>, arcname: &str, mode: u32, data: &[u8]) {
 }
 
 fn gzip_compress(raw: &[u8]) -> Result<Vec<u8>> {
-    let mut child = Command::new("gzip").args(["-n", "-6", "-c"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    if let Some(mut stdin) = child.stdin.take() { stdin.write_all(raw)?; }
-    let out = child.wait_with_output()?;
-    if !out.status.success() { bail!("gzip compression failed"); }
-    Ok(out.stdout)
+    let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
 }
 
 fn gzip_decompress_safe(compressed: &[u8], max_out: usize) -> Result<Vec<u8>> {
-    let mut child = Command::new("gzip").args(["-dc"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no gzip stdin"))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("no gzip stdout"))?;
-    let comp = compressed.to_vec();
-    let writer = std::thread::spawn(move || { let _ = stdin.write_all(&comp); });
+    let mut dec = GzDecoder::new(compressed);
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let n = stdout.read(&mut chunk)?;
-        if n == 0 { break; }
+        let n = dec
+            .read(&mut chunk)
+            .map_err(|_| anyhow!("Invalid Antigravity skills archive: gzip decompression failed"))?;
+        if n == 0 {
+            break;
+        }
         if out.len() + n > max_out {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
             bail!("Antigravity skills archive exceeds uncompressed size limit.");
         }
         out.extend_from_slice(&chunk[..n]);
     }
-    let _ = writer.join();
-    if !child.wait()?.success() { bail!("Invalid Antigravity skills archive: gzip decompression failed"); }
     Ok(out)
 }
 

@@ -848,6 +848,7 @@ impl ServerStore {
         );
         caps.insert("browser_tunnel_hosts_v1".into(), serde_json::json!({ "available": true }));
         caps.insert("atomic_checkpoint_rewind_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("adk2_quic_push_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
         caps.insert(
             "local_interrupted_turn_resume_v1".into(),
             serde_json::Value::Bool(self.resume_interrupted_turns),
@@ -2489,6 +2490,19 @@ impl ServerStore {
         self.local.search_fts(PROFILE_LOCAL, query, session_id, limit)
     }
 
+    pub fn search_event_seqs(
+        &self,
+        query: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64)>> {
+        self.local.search_event_seqs(PROFILE_LOCAL, query, session_id, limit)
+    }
+
+    pub fn load_events_by_seqs(&self, session_id: &str, seqs: &[i64]) -> Result<Vec<Event>> {
+        self.local.load_events_by_seqs(PROFILE_LOCAL, session_id, seqs)
+    }
+
     pub fn list_jobs(&self) -> Result<Vec<Job>> {
         self.local.list_jobs(PROFILE_LOCAL)
     }
@@ -2520,6 +2534,16 @@ impl ServerStore {
 
     pub fn list_files(&self, session_id: &str) -> Result<Vec<agentsdock_proto::AgentFile>> {
         self.local.list_files(PROFILE_LOCAL, session_id)
+    }
+
+    pub fn upsert_file(&self, file: &agentsdock_proto::AgentFile) -> Result<()> {
+        self.local.upsert_file(PROFILE_LOCAL, file)?;
+        self.bump_lsn();
+        Ok(())
+    }
+
+    pub fn get_file_by_id(&self, file_id: &str) -> Result<Option<agentsdock_proto::AgentFile>> {
+        self.local.get_file_by_id(PROFILE_LOCAL, file_id)
     }
 
     pub fn upsert_pin(&self, pin: &PinnedItem) -> Result<()> {

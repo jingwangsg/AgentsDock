@@ -104,13 +104,84 @@ pub fn read_available_memory_mb() -> Option<u64> {
     measured
 }
 
+/// Direct Mach `host_statistics64(HOST_VM_INFO64)` + `sysconf(_SC_PAGESIZE)` FFI on macOS,
+/// eliminating periodic `sysctl`/`vm_stat` subprocess forks.
+#[cfg(target_os = "macos")]
+fn macos_available_memory_mb_ffi() -> Option<u64> {
+    use std::os::raw::{c_int, c_long};
+
+    // Stable rev0 prefix of `struct vm_statistics64` (24 x u32 = 96 bytes).
+    // Note: in Mach `vm_statistics64`, `free_count` already includes `speculative_count`.
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct VmStatistics64Rev0 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+    }
+
+    const HOST_VM_INFO64: c_int = 4;
+    const HOST_VM_INFO64_REV0_COUNT: u32 =
+        (std::mem::size_of::<VmStatistics64Rev0>() / std::mem::size_of::<u32>()) as u32;
+    const SC_PAGESIZE: c_int = 29;
+
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: c_int,
+            host_info_out: *mut c_int,
+            host_info_out_cnt: *mut u32,
+        ) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+    }
+
+    let page_size = unsafe { sysconf(SC_PAGESIZE) };
+    if page_size <= 0 {
+        return None;
+    }
+    let mut stats = VmStatistics64Rev0::default();
+    let mut count = HOST_VM_INFO64_REV0_COUNT;
+    let kr = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            (&mut stats as *mut VmStatistics64Rev0).cast::<c_int>(),
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        return None;
+    }
+    let reclaimable = (stats.free_count as u64)
+        .saturating_add(stats.inactive_count as u64)
+        .saturating_add(stats.purgeable_count as u64);
+    Some(reclaimable.saturating_mul(page_size as u64) / (1024 * 1024))
+}
+
 /// Uncached host available memory measurement.
 pub fn read_available_memory_mb_uncached() -> Option<u64> {
     if cfg!(target_os = "linux") {
         let text = fs::read_to_string("/proc/meminfo").ok()?;
         return parse_proc_meminfo_available_mb(&text);
     }
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(mb) = macos_available_memory_mb_ffi() {
+            return Some(mb);
+        }
         let page_size = Command::new("sysctl")
             .args(["-n", "hw.pagesize"])
             .stdin(Stdio::null())
@@ -132,7 +203,10 @@ pub fn read_available_memory_mb_uncached() -> Option<u64> {
         }
         return parse_vm_stat_available_mb(&String::from_utf8_lossy(&out.stdout), page_size);
     }
-    None
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 pub fn configured_min_start_available_mem_mb() -> u64 {
@@ -630,5 +704,24 @@ Pages purgeable:                            768.
         }
 
         server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mach_ffi_available_memory_matches_vm_stat() {
+        let ffi_mb = macos_available_memory_mb_ffi().expect("Mach host_statistics64 should succeed");
+        assert!(ffi_mb > 0, "expected positive available memory MiB");
+        let out = Command::new("vm_stat").output().unwrap();
+        assert!(out.status.success());
+        let vm_mb = parse_vm_stat_available_mb(&String::from_utf8_lossy(&out.stdout), 16384)
+            .expect("vm_stat parse");
+        let diff = ffi_mb.abs_diff(vm_mb);
+        // Memory fluctuates slightly between consecutive samples; allow generous tolerance
+        // while proving units (pages -> MiB) and reclaimable page accounting match vm_stat.
+        let tol = (vm_mb / 5).max(512);
+        assert!(
+            diff <= tol,
+            "Mach FFI ({ffi_mb} MiB) diverged from vm_stat ({vm_mb} MiB) by {diff} MiB"
+        );
     }
 }

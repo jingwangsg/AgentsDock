@@ -7,7 +7,7 @@
     <application
         android:allowBackup="false"
         android:icon="@drawable/agentsdock_icon"
-        android:label="AgentsDockV2"
+        android:label="AgentsDock"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.NoActionBar">

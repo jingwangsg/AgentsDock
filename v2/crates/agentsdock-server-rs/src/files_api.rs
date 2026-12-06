@@ -99,6 +99,7 @@ impl FilesStore {
         meta.seq = Some(ev.seq);
         meta.event_seq = Some(ev.seq);
         let _ = atomic_write_json(&dest_dir.join("meta.json"), &meta);
+        let _ = self.store.upsert_file(&meta);
         Ok((meta, ev))
     }
 
@@ -168,7 +169,7 @@ impl FilesStore {
                 }
             }
         }
-        if let Ok(events) = load_all_events_asc(&self.store, session_id) {
+        if let Ok(events) = self.store.load_session_events_by_types(session_id, &["file_uploaded", "artifact_created"]) {
             for ev in events {
                 for key in ["file", "artifact"] {
                     if let Some(Ok(mut f)) = ev.extra.get(key).map(|v| serde_json::from_value::<AgentFile>(v.clone())) {
@@ -190,6 +191,11 @@ impl FilesStore {
     }
 
     pub fn resolve_session_file(&self, session_id: &str, file_id: &str) -> Option<AgentFile> {
+        if let Ok(Some(f)) = self.store.get_file_by_id(file_id) {
+            if f.session_id.is_empty() || f.session_id == session_id {
+                return Some(f);
+            }
+        }
         if let Ok(text) = std::fs::read_to_string(self.file_dir(session_id, file_id).join("meta.json")) {
             if let Ok(f) = serde_json::from_str::<AgentFile>(&text) {
                 if f.session_id.is_empty() || f.session_id == session_id { return Some(f); }
@@ -199,6 +205,9 @@ impl FilesStore {
     }
 
     pub fn resolve_any_file(&self, file_id: &str) -> Option<AgentFile> {
+        if let Ok(Some(f)) = self.store.get_file_by_id(file_id) {
+            return Some(f);
+        }
         if let Ok(entries) = std::fs::read_dir(self.state_dir.join("sessions")) {
             for entry in entries.flatten() {
                 let mp = entry.path().join("files").join(sanitize_segment(file_id)).join("meta.json");

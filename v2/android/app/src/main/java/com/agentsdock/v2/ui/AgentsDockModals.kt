@@ -256,7 +256,7 @@ fun SettingsModal(
     val activeProf = if (creatingNew) null else snap.activeProfile
     val profKey = if (creatingNew) "profile-" + System.currentTimeMillis() else (snap.activeProfileId ?: activeProf?.id ?: "default")
     var name by remember(profKey, creatingNew) { mutableStateOf(activeProf?.name ?: "Local Hub") }
-    var url by remember(profKey, creatingNew) { mutableStateOf(activeProf?.serverUrl ?: "http://127.0.0.1:7851") }
+    var url by remember(profKey, creatingNew) { mutableStateOf(activeProf?.serverUrl ?: "http://127.0.0.1:7850") }
     var quic by remember(profKey, creatingNew) { mutableStateOf(activeProf?.quicAddr ?: "") }
     var fingerprint by remember(profKey, creatingNew) { mutableStateOf(activeProf?.certFingerprintSha256 ?: "") }
     var token by remember(profKey, creatingNew) { mutableStateOf(if (creatingNew) "" else repo.readStoredToken(profKey)) }
@@ -333,19 +333,21 @@ fun SettingsModal(
                     Text(msg, color = palette.red, fontSize = 11.5.sp)
                 }
 
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile Name") })
-                OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("HTTP URL") })
-                OutlinedTextField(value = quic, onValueChange = { quic = it }, label = { Text("QUIC Addr (optional)") })
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Profile Name") }, singleLine = true)
+                OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("HTTP URL") }, singleLine = true)
+                OutlinedTextField(value = quic, onValueChange = { quic = it }, label = { Text("QUIC Addr (optional)") }, singleLine = true)
                 OutlinedTextField(
                     value = token,
                     onValueChange = { token = it },
                     label = { Text("Access Token (Keystore)") },
-                    visualTransformation = PasswordVisualTransformation()
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true
                 )
                 OutlinedTextField(
                     value = fingerprint,
                     onValueChange = { fingerprint = it },
-                    label = { Text("QUIC Cert SHA-256 (optional)") }
+                    label = { Text("QUIC Cert SHA-256 (optional)") },
+                    singleLine = true
                 )
                 Text("Bandwidth Mode", color = palette.muted, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -382,14 +384,15 @@ fun SettingsModal(
                 val trimmedQuic = quic.trim().ifBlank { null }
                 val trimmedFp = fingerprint.trim().ifBlank { null }
                 val trimmedName = name.trim().ifBlank { activeProf?.name ?: "Local Hub" }
+                val trimmedUrl = url.trim().ifBlank { "http://127.0.0.1:7850" }
                 val updated = ServerProfileUi(
                     id = profKey,
                     name = trimmedName,
-                    serverUrl = url.trim().ifBlank { "http://127.0.0.1:7851" },
+                    serverUrl = trimmedUrl,
                     quicAddr = trimmedQuic,
                     certFingerprintSha256 = trimmedFp,
                     accessToken = "",
-                    serverIdentity = activeProf?.serverIdentity,
+                    serverIdentity = if (trimmedUrl == activeProf?.serverUrl) activeProf.serverIdentity else null,
                     sshHost = activeProf?.sshHost,
                     hidden = activeProf?.hidden ?: false,
                     preferredTransport = if (trimmedQuic != null) "adk2quic" else "adk2quic",

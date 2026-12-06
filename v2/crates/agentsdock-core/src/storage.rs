@@ -258,6 +258,8 @@ impl LocalStore {
                 json TEXT NOT NULL,
                 PRIMARY KEY (profile_id, session_id, id)
             );
+            CREATE INDEX IF NOT EXISTS idx_files_profile_id
+                ON files(profile_id, id);
 
             CREATE TABLE IF NOT EXISTS canvases (
                 profile_id TEXT NOT NULL,
@@ -1378,6 +1380,143 @@ impl LocalStore {
         Ok((kept, removed))
     }
 
+    /// Loads only the specified `seqs` for one session (primary-key lookup in ascending seq order),
+    /// avoiding deserializing unrelated events on FTS5 search hits.
+    pub fn load_events_by_seqs(
+        &self,
+        profile_id: &str,
+        session_id: &str,
+        seqs: &[i64],
+    ) -> Result<Vec<Event>> {
+        if seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<i64> = seqs.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let conn = self.reader();
+        let mut out = Vec::with_capacity(unique.len());
+        for chunk in unique.chunks(400) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT json FROM events
+                 WHERE profile_id = ?1 AND session_id = ?2 AND seq IN ({placeholders})
+                 ORDER BY seq ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            bind_vals.push(rusqlite::types::Value::Text(profile_id.to_string()));
+            bind_vals.push(rusqlite::types::Value::Text(session_id.to_string()));
+            for &s in chunk {
+                bind_vals.push(rusqlite::types::Value::Integer(s));
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+                r.get::<_, String>(0)
+            })?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fast candidate `(session_id, seq)` index query for server search:
+    /// 1. Uses SQLite FTS5 (`events_fts MATCH`) for ASCII word/prefix queries in O(hits log N).
+    /// 2. Falls back to an in-SQLite `instr(lower(searchable_text), ?)` scan (zero JSON parsing)
+    ///    for CJK substrings, punctuation, or mid-word infixes where unicode61 returns empty.
+    pub fn search_event_seqs(
+        &self,
+        profile_id: &str,
+        query: &str,
+        session_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64)>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 5000) as i64;
+        let conn = self.reader();
+
+        let fts_query: String = trimmed
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+
+        let mut out: Vec<(String, i64)> = Vec::new();
+        // FTS5 unicode61 excels on ASCII word/prefix queries; for non-ASCII (e.g. CJK substrings
+        // without spaces) go directly to the SQLite `instr()` scan on `searchable_text`.
+        if trimmed.is_ascii() && !fts_query.is_empty() {
+            if let Some(sid) = session_filter {
+                let mut stmt = conn.prepare(
+                    "SELECT f.session_id, CAST(f.seq AS INTEGER)
+                     FROM events_fts f
+                     WHERE events_fts MATCH ?1 AND f.profile_id = ?2 AND f.session_id = ?3
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(params![fts_query, profile_id, sid, cap], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT f.session_id, CAST(f.seq AS INTEGER)
+                     FROM events_fts f
+                     WHERE events_fts MATCH ?1 AND f.profile_id = ?2
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![fts_query, profile_id, cap], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+        }
+
+        if out.is_empty() {
+            let needle = trimmed.to_lowercase();
+            if let Some(sid) = session_filter {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id, seq FROM events
+                     WHERE profile_id = ?1 AND session_id = ?2
+                       AND searchable_text != '' AND instr(lower(searchable_text), ?3) > 0
+                     ORDER BY seq DESC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(params![profile_id, sid, needle, cap], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT session_id, seq FROM events
+                     WHERE profile_id = ?1
+                       AND searchable_text != '' AND instr(lower(searchable_text), ?2) > 0
+                     ORDER BY seq DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![profile_id, needle, cap], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     pub fn search_fts(
         &self,
         profile_id: &str,
@@ -1770,7 +1909,7 @@ impl LocalStore {
     }
 
     pub fn list_files(&self, profile_id: &str, session_id: &str) -> Result<Vec<AgentFile>> {
-        let conn = self.conn.lock();
+        let conn = self.reader();
         let mut stmt =
             conn.prepare("SELECT json FROM files WHERE profile_id = ?1 AND session_id = ?2")?;
         let rows = stmt.query_map(params![profile_id, session_id], |r| r.get::<_, String>(0))?;
@@ -1779,6 +1918,22 @@ impl LocalStore {
             out.push(serde_json::from_str(&r?)?);
         }
         Ok(out)
+    }
+
+    /// O(1) indexed lookup of a file record across all sessions of a profile (`idx_files_profile_id`).
+    pub fn get_file_by_id(&self, profile_id: &str, file_id: &str) -> Result<Option<AgentFile>> {
+        let conn = self.reader();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json FROM files WHERE profile_id = ?1 AND id = ?2 LIMIT 1",
+                params![profile_id, file_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn upsert_canvas(&self, profile_id: &str, canvas: &CanvasSummary) -> Result<()> {
@@ -2686,6 +2841,19 @@ fn extract_searchable_text(ev: &Event) -> String {
     {
         if !s.trim().is_empty() {
             parts.push(s);
+        }
+    }
+    if matches!(ev.event_type.as_str(), "file_uploaded" | "artifact_created") {
+        for key in ["file", "artifact"] {
+            if let Some(obj) = ev.extra.get(key) {
+                for field in ["filename", "name"] {
+                    if let Some(fname) = obj.get(field).and_then(|v| v.as_str()) {
+                        if !fname.trim().is_empty() {
+                            parts.push(fname);
+                        }
+                    }
+                }
+            }
         }
     }
     parts.join("\n")

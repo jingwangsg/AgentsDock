@@ -3,8 +3,9 @@ use crate::store::ServerStore;
 use agentsdock_core::timeline::{client_safe_event_json, compact_event_for_bandwidth};
 use agentsdock_proto::{
     codec::{
-        wire_envelope, AdkFrame, BlobChunkFrame, ControlCommand, ControlReply, SyncDeltaBatch,
-        TerminalFrame, WireEnvelope, ADK2_MAGIC, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD,
+        wire_envelope, AdkFrame, BlobChunkFrame, ControlCommand, ControlReply, PushEvent,
+        SubscribeEventsReq, SyncDeltaBatch, TerminalFrame, WireEnvelope, ADK2_MAGIC,
+        FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD,
     },
     compress::{
         StreamZstdDecoder, DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
@@ -346,6 +347,10 @@ async fn handle_quic_stream(
             handle_terminal_stream(&store, &mut reader, &mut writer, first_frame).await?;
         }
 
+        Some(wire_envelope::Body::SubscribeEvents(req)) => {
+            handle_subscribe_events_stream(&store, &mut reader, &mut writer, req).await?;
+        }
+
         _ => {}
     }
 
@@ -525,6 +530,172 @@ async fn handle_terminal_stream(
     Ok(())
 }
 
+async fn write_push_event(writer: &mut AdkQuicStreamWriter, ev: PushEvent) -> Result<()> {
+    let env = WireEnvelope {
+        body: Some(wire_envelope::Body::PushEvent(ev)),
+    };
+    writer
+        .write_payload(&env.to_bytes(), FrameFlags::NONE)
+        .await
+        .map(|_| ())
+}
+
+async fn handle_subscribe_events_stream(
+    store: &Arc<ServerStore>,
+    reader: &mut PrefixedAdkStreamReader,
+    writer: &mut AdkQuicStreamWriter,
+    first: SubscribeEventsReq,
+) -> Result<()> {
+    if !store.authorize_token(Some(&first.auth_token)) {
+        return send_control_reply(
+            writer,
+            ControlReply {
+                client_request_id: String::new(),
+                ok: false,
+                status_code: 401,
+                error: "unauthorized".into(),
+                body_json: Vec::new(),
+            },
+        )
+        .await;
+    }
+    reader.set_max_frame_bytes(DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES);
+
+    // Subscribe BEFORE snapshotting global_lsn so no concurrent publish is missed.
+    let mut sum_rx = store.subscribe_summaries();
+    let mut wire_rx = store.subscribe_wire_events();
+    let mut session_filter: BTreeSet<String> = first
+        .session_ids
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let mut include_summaries = first.include_summaries;
+    let mut threshold = first.skeleton_threshold_bytes as usize;
+
+    write_push_event(
+        writer,
+        PushEvent {
+            kind: "global_lsn".into(),
+            server_global_lsn: store.global_lsn(),
+            session_id: String::new(),
+            payload_json: Vec::new(),
+        },
+    )
+    .await?;
+
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(25));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await; // consume immediate first tick
+
+    loop {
+        tokio::select! {
+            incoming = reader.read_frame() => {
+                match incoming {
+                    Ok(Some((_frame, raw))) => {
+                        if let Ok(WireEnvelope { body: Some(wire_envelope::Body::SubscribeEvents(upd)) }) = WireEnvelope::from_bytes(&raw) {
+                            if !upd.auth_token.is_empty() && !store.authorize_token(Some(&upd.auth_token)) {
+                                break;
+                            }
+                            session_filter = upd.session_ids.into_iter().filter(|s| !s.trim().is_empty()).collect();
+                            include_summaries = upd.include_summaries;
+                            threshold = upd.skeleton_threshold_bytes as usize;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            sum = sum_rx.recv() => {
+                match sum {
+                    Ok(sess) => {
+                        if include_summaries {
+                            if let Ok(payload_json) = serde_json::to_vec(&sess) {
+                                if write_push_event(writer, PushEvent {
+                                    kind: "session_summary".into(),
+                                    server_global_lsn: store.global_lsn(),
+                                    session_id: sess.id,
+                                    payload_json,
+                                }).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if write_push_event(writer, PushEvent {
+                            kind: "global_lsn".into(),
+                            server_global_lsn: store.global_lsn(),
+                            session_id: String::new(),
+                            payload_json: Vec::new(),
+                        }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ev = wire_rx.recv() => {
+                match ev {
+                    Ok(wire) => {
+                        if wire.hidden_from_client {
+                            continue;
+                        }
+                        if !session_filter.is_empty() && !session_filter.contains(&wire.session_id) {
+                            continue;
+                        }
+                        let payload_json = if threshold > 0 && wire.safe_json.len() > threshold {
+                            if let Ok(mut parsed) = serde_json::from_slice::<agentsdock_proto::Event>(&wire.safe_json) {
+                                if let Some((_sha, raw_bytes)) = compact_event_for_bandwidth(&mut parsed, threshold) {
+                                    let _ = store.put_blob(&raw_bytes, Some("text/plain"));
+                                }
+                                let serialized = serde_json::to_string(&parsed).unwrap_or_default();
+                                match client_safe_event_json(&serialized, &wire.session_id) {
+                                    Some(s) => s.into_bytes(),
+                                    None => continue,
+                                }
+                            } else {
+                                wire.safe_json.to_vec()
+                            }
+                        } else {
+                            wire.safe_json.to_vec()
+                        };
+                        if write_push_event(writer, PushEvent {
+                            kind: "timeline_event".into(),
+                            server_global_lsn: store.global_lsn(),
+                            session_id: wire.session_id.clone(),
+                            payload_json,
+                        }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if write_push_event(writer, PushEvent {
+                            kind: "global_lsn".into(),
+                            server_global_lsn: store.global_lsn(),
+                            session_id: String::new(),
+                            payload_json: Vec::new(),
+                        }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                if write_push_event(writer, PushEvent {
+                    kind: "heartbeat".into(),
+                    server_global_lsn: store.global_lsn(),
+                    session_id: String::new(),
+                    payload_json: Vec::new(),
+                }).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = writer.finish().await;
+    Ok(())
+}
+
 fn apply_terminal_frame(pty: &crate::pty::PtySession, tf: &TerminalFrame) {
     match tf.kind {
         0 if !tf.data.is_empty() => {
@@ -559,7 +730,10 @@ async fn send_terminal_diff(
             auth_token: String::new(),
         })),
     };
-    writer.write_payload(&env.to_bytes(), FrameFlags::NONE).await?;
+    writer
+        .write_payload(&env.to_bytes(), FrameFlags::NONE)
+        .await
+        .map(|_| ())?;
     Ok(())
 }
 
@@ -1161,7 +1335,94 @@ mod tests {
         assert_eq!(kept[0].seq, e1.seq);
         assert_eq!(kept[2].extra["from_seq"], e3.seq);
         assert_eq!(kept[2].extra["through_seq"], e4.seq);
+        srv.abort();
+    }
 
+    #[tokio::test]
+    async fn adk2_quic_push_stream_delivers_live_summaries_and_events_and_rejects_bad_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("push.sqlite3");
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "push-srv".into(), "push-tok".into())
+                .unwrap(),
+        );
+        let qsrv = Arc::new(
+            QuicServer::bind(QuicServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                server_name: "agentsdock.local".into(),
+            })
+            .unwrap(),
+        );
+        let addr = qsrv.local_addr().unwrap();
+        let fp = qsrv.cert_fingerprint_sha256().to_string();
+        let srv = tokio::spawn(serve_quic_with_db(qsrv.clone(), store.clone(), Some(db_path)));
+
+        let client = agentsdock_core::sync::DualTransportClient::new().unwrap();
+        let bad_profile = agentsdock_proto::ServerProfile {
+            id: "p_bad".into(),
+            name: "p".into(),
+            server_url: "http://127.0.0.1:1".into(),
+            quic_addr: Some(addr.to_string()),
+            cert_fingerprint_sha256: Some(fp.clone()),
+            access_token: "wrong-tok".into(),
+            server_identity: None,
+            ssh_host: None,
+            hidden: false,
+            preferred_transport: agentsdock_proto::TransportKind::Adk2Quic,
+            bandwidth_mode: agentsdock_proto::BandwidthMode::Auto,
+        };
+        let bad_err = client
+            .open_quic_push_stream(&bad_profile, addr, vec![], true, 0)
+            .await
+            .err()
+            .expect("bad token must be rejected");
+        assert!(bad_err.to_string().contains("401"), "unexpected error: {bad_err}");
+
+        let ok_profile = agentsdock_proto::ServerProfile {
+            access_token: "push-tok".into(),
+            ..bad_profile
+        };
+        let mut sub = client
+            .open_quic_push_stream(&ok_profile, addr, vec![], true, 0)
+            .await
+            .unwrap();
+
+        // Mutate server state -> expect live session_summary AND timeline_event push frames!
+        let sess = store
+            .create_session(None, "Live Push Chat".into(), Backend::Claude, None, None, None, None)
+            .unwrap();
+        let _ = store
+            .append_event(
+                &sess.id,
+                agentsdock_proto::Event {
+                    event_type: "assistant_text".into(),
+                    text: Some("pushed over single QUIC mux!".into()),
+                    ..Default::default()
+                },
+                4096,
+            )
+            .unwrap();
+
+        let mut saw_summary = false;
+        let mut saw_event = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !(saw_summary && saw_event) && tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("push stream closed early");
+            if ev.kind == "session_summary" && ev.session_id == sess.id {
+                saw_summary = true;
+            } else if ev.kind == "timeline_event" && ev.session_id == sess.id {
+                let parsed: serde_json::Value = serde_json::from_slice(&ev.payload_json).unwrap();
+                if parsed["text"] == "pushed over single QUIC mux!" {
+                    saw_event = true;
+                }
+            }
+        }
+        assert!(saw_summary, "expected live session_summary over ADK2 QUIC push");
+        assert!(saw_event, "expected live timeline_event over ADK2 QUIC push");
         srv.abort();
     }
 }

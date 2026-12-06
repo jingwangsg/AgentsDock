@@ -1,13 +1,13 @@
 #!/bin/zsh
 # Builds & audits the ultra-slim native Android Kotlin + Jetpack Compose + Rust JNI APK:
-#   v2/dist/AgentsDockV2-2.0.0-android-arm64.apk (zero React Native, zero Hermes, R8 + arm64-v8a)
+#   v2/dist/AgentsDock-2.0.0-android-arm64.apk (zero React Native, zero Hermes, R8 + arm64-v8a)
 set -euo pipefail
 
 V2_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ANDROID_DIR="$V2_ROOT/android"
 DIST_DIR="$V2_ROOT/dist"
 SO_PATH="$ANDROID_DIR/app/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
-OUT_APK="$DIST_DIR/AgentsDockV2-2.0.0-android-arm64.apk"
+OUT_APK="$DIST_DIR/AgentsDock-2.0.0-android-arm64.apk"
 
 mkdir -p "$DIST_DIR"
 
@@ -35,7 +35,7 @@ fi
 
 if [[ ! -f "$SO_PATH" || "${REBUILD_RUST_JNI:-0}" == "1" ]]; then
   echo "==> [1/4] Building Rust libagentsdock_core.so (--profile release-client)..."
-  bash "$V2_ROOT/scripts/build_android.sh"
+  BUILD_SO_ONLY=1 bash "$V2_ROOT/scripts/build_android.sh"
 fi
 
 echo "==> [2/4] Auditing libagentsdock_core.so (16 KB ELF alignment + privacy scan)..."
