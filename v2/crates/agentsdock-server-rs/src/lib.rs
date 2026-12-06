@@ -8,6 +8,7 @@ pub mod files_api;
 pub mod gemini_acp;
 pub mod host_monitor;
 pub mod http_compat;
+pub mod interactive_shares;
 pub mod jobs_daemon;
 pub mod local_sessions;
 pub mod opencode_runner;
