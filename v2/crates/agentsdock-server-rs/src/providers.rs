@@ -2,16 +2,49 @@
 //! Claude (`claude`), Codex (`codex`), Cursor (`cursor-agent`/`agent`),
 //! Antigravity / Gemini (`agy`/`gemini`), and OpenCode (`opencode`).
 
+use crate::claude_runner::{
+    build_claude_command, claude_runtime_diagnostic_from, ensure_claude_oauth_token,
+    ClaudeCommandOptions, ClaudeInterruptionTracker, ClaudeStreamNormalizer,
+};
+use crate::codex_app_server::{
+    active_codex_manager, build_exec_rollover_prompt, detect_exec_rollover_recovery,
+    set_active_codex_manager, CodexAppServerSupervisor, CodexEventProjector, ThreadStartOptions,
+};
+use crate::cursor_runner::{
+    build_cursor_command, build_cursor_subprocess_env, CursorCommandOptions, CursorRecoveryAction,
+    CursorRecoveryController, CursorStreamNormalizer,
+};
+use crate::opencode_runner::{
+    build_opencode_command, build_opencode_subprocess_env, is_opencode_resume_failure,
+    merge_opencode_usage, normalize_opencode_stream_event, opencode_stderr_diagnostic,
+    quarantine_missing_opencode_session, OpenCodeCommandOptions, OpenCodeUsage,
+};
+use crate::process_guard::{
+    configure_process_group, drain_stderr_tail, read_unbounded_line, resolve_session_cwd,
+    scrub_std_subprocess_env, scrub_subprocess_env, terminate_process_tree, write_stdin_async,
+    IdleAction, IdleWatchdog, ModelCapacityResendContext, ModelCapacityResendTracker,
+    ProviderChildrenLedger, StreamLineOutcome, DEFAULT_MAX_STREAM_LINE_BYTES,
+    DEFAULT_STDERR_TAIL_BYTES, IDLE_KILL_SECONDS, IDLE_WARN_SECONDS,
+};
+use crate::runtime_catalog::{
+    record_runtime_failure, record_runtime_success, runtime_error_state,
+};
 use crate::store::ServerStore;
+use crate::workspace_git_api::{capture_turn_git_baseline, record_turn_code_diff};
 use agentsdock_proto::{Backend, Event, Session};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::oneshot;
+
+static CAPACITY_TRACKER: LazyLock<ModelCapacityResendTracker> =
+    LazyLock::new(ModelCapacityResendTracker::new);
+static VERSION_PROBE_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct ProviderCommandSpec {
@@ -90,22 +123,20 @@ pub fn resolve_provider_binary(backend: Backend) -> Option<String> {
         Backend::Claude => resolve_candidate_bins("CLAUDE_BIN", &["claude"]),
         Backend::Codex => resolve_candidate_bins("CODEX_BIN", &["codex"]),
         Backend::Cursor => resolve_candidate_bins("CURSOR_BIN", &["cursor-agent", "agent"]),
-        Backend::Gemini => resolve_candidate_bins("AGY_BIN", &["agy"])
-            .or_else(|| resolve_candidate_bins("GEMINI_BIN", &["gemini"])),
+        // Strictly AGY_BIN / agy — never fall back to GEMINI_BIN.
+        Backend::Gemini => resolve_candidate_bins("AGY_BIN", &["agy"]),
         Backend::OpenCode => resolve_candidate_bins("OPENCODE_BIN", &["opencode"]),
     }
 }
 
 fn probe_version(executable: &str) -> Option<String> {
-    let out = std::process::Command::new(executable)
-        .arg("--version")
-        .env_remove("AGENTSDOCK_TOKEN")
-        .env_remove("AGENTSDOCK_AGENT_TOKEN")
+    let mut cmd = std::process::Command::new(executable);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+        .stderr(Stdio::piped());
+    scrub_std_subprocess_env(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -123,15 +154,15 @@ fn probe_version(executable: &str) -> Option<String> {
 
 type ProviderMap = BTreeMap<&'static str, ProviderBinaryInfo>;
 
-static INSTALLED: LazyLock<RwLock<Arc<ProviderMap>>> = LazyLock::new(|| {
-    let mut map = BTreeMap::new();
-    for backend in [
-        Backend::Claude, Backend::Codex, Backend::Cursor, Backend::Gemini, Backend::OpenCode,
-    ] {
-        map.insert(backend.as_str(), probe_provider(backend));
+fn probe_provider_fast(backend: Backend) -> ProviderBinaryInfo {
+    let executable = resolve_provider_binary(backend);
+    ProviderBinaryInfo {
+        backend: backend.as_str(),
+        available: executable.is_some(),
+        executable,
+        version: None,
     }
-    RwLock::new(Arc::new(map))
-});
+}
 
 fn probe_provider(backend: Backend) -> ProviderBinaryInfo {
     let executable = resolve_provider_binary(backend);
@@ -144,7 +175,45 @@ fn probe_provider(backend: Backend) -> ProviderBinaryInfo {
     }
 }
 
+/// Fast, non-blocking initial probe (filesystem check only); full `--version` probes run off
+/// Tokio worker threads via `spawn_blocking` on first access.
+static INSTALLED: LazyLock<RwLock<Arc<ProviderMap>>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    for backend in [
+        Backend::Claude,
+        Backend::Codex,
+        Backend::Cursor,
+        Backend::Gemini,
+        Backend::OpenCode,
+    ] {
+        map.insert(backend.as_str(), probe_provider_fast(backend));
+    }
+    RwLock::new(Arc::new(map))
+});
+
+fn trigger_background_version_probe() {
+    if VERSION_PROBE_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(|| {
+            let mut map = BTreeMap::new();
+            for backend in [
+                Backend::Claude,
+                Backend::Codex,
+                Backend::Cursor,
+                Backend::Gemini,
+                Backend::OpenCode,
+            ] {
+                map.insert(backend.as_str(), probe_provider(backend));
+            }
+            *INSTALLED.write() = Arc::new(map);
+        });
+    }
+}
+
 pub fn discover_installed_providers() -> Arc<ProviderMap> {
+    trigger_background_version_probe();
     Arc::clone(&INSTALLED.read())
 }
 
@@ -157,6 +226,25 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
     let discovered = discover_installed_providers();
     let probe = discovered.get(backend);
     let available_bin = probe.map(|p| p.available).unwrap_or(false);
+    let version = probe.and_then(|p| p.version.clone());
+    let err_state = runtime_error_state(backend);
+
+    if backend == "claude" {
+        let oauth_tok = std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok();
+        let mut diag = claude_runtime_diagnostic_from(
+            available_bin,
+            version.as_deref(),
+            oauth_tok.as_deref(),
+            err_state.last_error.as_deref(),
+        );
+        if let Some(obj) = diag.as_object_mut() {
+            obj.insert("checked_at".into(), serde_json::json!(checked_at));
+            obj.insert("last_error".into(), serde_json::json!(err_state.last_error));
+            obj.insert("last_error_at".into(), serde_json::json!(err_state.last_error_at));
+        }
+        return diag;
+    }
+
     let authenticated = if backend == "gemini" {
         available_bin && crate::gemini_acp::is_hub_credential_configured()
     } else {
@@ -174,15 +262,13 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
     } else {
         "ready"
     };
-    let version = probe.and_then(|p| p.version.clone());
     let label = match backend {
-        "claude" => "Claude Code",
         "codex" => "Codex",
         "cursor" => "Cursor",
         "gemini" => "Antigravity CLI",
         _ => "OpenCode",
     };
-    let mut diagnostic = serde_json::json!({
+    serde_json::json!({
         "backend": backend,
         "status": status,
         "available": available,
@@ -204,15 +290,9 @@ pub fn runtime_diagnostic_for(backend: &str, checked_at: &str) -> serde_json::Va
             serde_json::Value::String(format!("Install {label} on PATH, then recheck runtimes."))
         },
         "checked_at": checked_at,
-        "last_error": serde_json::Value::Null,
-        "last_error_at": serde_json::Value::Null,
-    });
-    if backend == "claude" {
-        if let Some(obj) = diagnostic.as_object_mut() {
-            obj.insert("oauth_token_configured".into(), serde_json::Value::Bool(available));
-        }
-    }
-    diagnostic
+        "last_error": err_state.last_error,
+        "last_error_at": err_state.last_error_at,
+    })
 }
 
 pub fn runtime_diagnostics_snapshot() -> BTreeMap<String, serde_json::Value> {
@@ -228,8 +308,9 @@ pub const GEMINI_PROVIDER_RETRY_WAITS_SECONDS: [u64; 6] = [15, 30, 60, 120, 180,
 pub const GEMINI_PROVIDER_RETRY_PROMPT: &str = "go on";
 
 pub(crate) fn gemini_turn_timeout_seconds() -> u64 {
-    std::env::var("GEMINI_TURN_TIMEOUT_SECONDS")
+    std::env::var("AGENTSDOCK_GEMINI_TURN_TIMEOUT_SECONDS")
         .ok()
+        .or_else(|| std::env::var("GEMINI_TURN_TIMEOUT_SECONDS").ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0)
 }
@@ -482,6 +563,16 @@ pub fn build_provider_command(
     prompt: &str,
     program_override: Option<&str>,
 ) -> anyhow::Result<ProviderCommandSpec> {
+    build_provider_command_with_cwd(sess, prompt, program_override, resolved_cwd(sess), false)
+}
+
+fn build_provider_command_with_cwd(
+    sess: &Session,
+    prompt: &str,
+    program_override: Option<&str>,
+    cwd: PathBuf,
+    cursor_single_turn: bool,
+) -> anyhow::Result<ProviderCommandSpec> {
     let program = match program_override {
         Some(p) if !p.is_empty() => p.to_string(),
         _ => resolve_provider_binary(sess.backend).ok_or_else(|| {
@@ -491,7 +582,6 @@ pub fn build_provider_command(
             )
         })?,
     };
-    let cwd = resolved_cwd(sess);
     let resume_id = existing_resume_id(sess);
     let mut args = Vec::new();
     let mut stdin_prompt = None;
@@ -501,36 +591,26 @@ pub fn build_provider_command(
 
     match sess.backend {
         Backend::Claude => {
-            args.extend([
-                "-p".into(),
-                "--output-format".into(),
-                "stream-json".into(),
-                "--verbose".into(),
-            ]);
-            match perm_mode {
-                "plan" => args.extend(["--permission-mode".into(), "plan".into()]),
-                "accept_edits" => args.extend(["--permission-mode".into(), "acceptEdits".into()]),
-                "default" => args.extend(["--permission-mode".into(), "default".into()]),
-                _ => args.push("--dangerously-skip-permissions".into()),
-            }
-            if let Some(ref sys) = sess.system_prompt {
-                if !sys.trim().is_empty() {
-                    args.extend(["--append-system-prompt".into(), sys.clone()]);
-                }
-            }
-            if let Some(ref m) = sess.model {
-                if !m.trim().is_empty() {
-                    args.extend(["--model".into(), m.clone()]);
-                }
-            }
-            if let Some(ref e) = sess.effort {
-                if !e.trim().is_empty() {
-                    args.extend(["--effort".into(), e.clone()]);
-                }
-            }
-            if let Some(ref rid) = resume_id {
-                args.extend(["--resume".into(), rid.clone()]);
-            }
+            let claude_perm = match perm_mode {
+                "plan" => Some("plan".to_string()),
+                "accept_edits" => Some("acceptEdits".to_string()),
+                "default" => Some("default".to_string()),
+                _ => Some("bypassPermissions".to_string()),
+            };
+            let full_cmd = build_claude_command(&ClaudeCommandOptions {
+                claude_bin: program.clone(),
+                model: sess.model.clone(),
+                effort: sess.effort.clone(),
+                permission_mode: claude_perm,
+                resume_session_id: resume_id,
+                fork_session: false,
+                resume_session_at: None,
+                disallowed_tools: Vec::new(),
+                system_prompt_snapshot_off: true,
+                append_system_prompt: sess.system_prompt.clone(),
+                prompt: None,
+            });
+            args.extend(full_cmd.into_iter().skip(1));
             stdin_prompt = Some(prompt.to_string());
             env_overrides.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()));
         }
@@ -568,78 +648,58 @@ pub fn build_provider_command(
             args.push(prompt.to_string());
         }
         Backend::Cursor => {
+            let full_cmd = build_cursor_command(&CursorCommandOptions {
+                cursor_bin: program.clone(),
+                resume_session_id: resume_id,
+                model: sess.model.clone(),
+                permission_mode: Some(perm_mode.to_string()),
+                single_turn: cursor_single_turn,
+            });
+            args.extend(full_cmd.into_iter().skip(1));
+            // Prompt ALWAYS piped over stdin (never in argv).
+            stdin_prompt = Some(prompt.to_string());
+        }
+        Backend::Gemini => {
             args.extend([
                 "-p".into(),
+                prompt.to_string(),
                 "--output-format".into(),
                 "stream-json".into(),
             ]);
             match perm_mode {
-                "plan" => args.extend(["--mode".into(), "plan".into()]),
-                "default" | "accept_edits" => args.push("--trust".into()),
-                _ => args.extend(["--trust".into(), "--force".into()]),
+                "plan" => args.extend(["--permission-mode".into(), "plan".into()]),
+                "accept_edits" => args.extend(["--permission-mode".into(), "acceptEdits".into()]),
+                "default" => {}
+                _ => args.push("--dangerously-skip-permissions".into()),
             }
             if let Some(ref m) = sess.model {
                 if !m.trim().is_empty() {
                     args.extend(["--model".into(), m.clone()]);
+                }
+            }
+            if let Some(ref e) = sess.effort {
+                if !e.trim().is_empty() {
+                    args.extend(["--effort".into(), e.clone()]);
                 }
             }
             if let Some(ref rid) = resume_id {
                 args.extend(["--resume".into(), rid.clone()]);
             }
-            args.push(prompt.to_string());
-        }
-        Backend::Gemini => {
-            let is_agy = Path::new(&program)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.contains("agy"))
-                .unwrap_or(true);
-            args.extend(["-p".into(), prompt.to_string(), "--output-format".into(), "stream-json".into()]);
-            if is_agy {
-                match perm_mode {
-                    "plan" => args.extend(["--permission-mode".into(), "plan".into()]),
-                    "accept_edits" => args.extend(["--permission-mode".into(), "acceptEdits".into()]),
-                    "default" => {}
-                    _ => args.push("--dangerously-skip-permissions".into()),
-                }
-                if let Some(ref m) = sess.model {
-                    if !m.trim().is_empty() {
-                        args.extend(["--model".into(), m.clone()]);
-                    }
-                }
-                if let Some(ref e) = sess.effort {
-                    if !e.trim().is_empty() {
-                        args.extend(["--effort".into(), e.clone()]);
-                    }
-                }
-                if let Some(ref rid) = resume_id {
-                    args.extend(["--resume".into(), rid.clone()]);
-                }
-            } else {
-                if perm_mode == "full_access" {
-                    args.push("--yolo".into());
-                }
-                if let Some(ref m) = sess.model {
-                    if !m.trim().is_empty() {
-                        args.extend(["--model".into(), m.clone()]);
-                    }
-                }
-            }
         }
         Backend::OpenCode => {
-            args.extend(["run".into(), "--format".into(), "json".into()]);
-            if perm_mode == "plan" {
-                args.extend(["--agent".into(), "plan".into()]);
-            }
-            if let Some(ref m) = sess.model {
-                if !m.trim().is_empty() {
-                    args.extend(["--model".into(), m.clone()]);
-                }
-            }
-            if let Some(ref rid) = resume_id {
-                args.extend(["--session".into(), rid.clone()]);
-            }
-            args.push(prompt.to_string());
+            let full_cmd = build_opencode_command(&OpenCodeCommandOptions {
+                opencode_bin: program.clone(),
+                workdir: Some(cwd.to_string_lossy().into_owned()),
+                resume_session_id: resume_id,
+                model: sess.model.clone(),
+                effort: sess.effort.clone(),
+                attachment_paths: Vec::new(),
+                enforced_agent_name: None,
+                force_fork: false,
+            })?;
+            args.extend(full_cmd.into_iter().skip(1));
+            // Prompt ALWAYS piped over stdin (never in argv).
+            stdin_prompt = Some(prompt.to_string());
         }
     }
 
@@ -677,6 +737,14 @@ pub fn parse_provider_ndjson_line(
         backend: Some(backend),
         ..Default::default()
     };
+    let mk_tool = |tid: &str, name: &str, input: serde_json::Value| {
+        serde_json::json!({
+            "id": tid,
+            "name": name,
+            "title": name,
+            "input": input,
+        })
+    };
 
     match backend {
         Backend::Claude => {
@@ -697,6 +765,7 @@ pub fn parse_provider_ndjson_line(
                                         if !t.is_empty() {
                                             let mut ev = mk_event("reasoning_summary");
                                             ev.text = Some(t.to_string());
+                                            ev.phase = Some("reasoning".into());
                                             out.events.push(ev);
                                         }
                                     }
@@ -704,7 +773,7 @@ pub fn parse_provider_ndjson_line(
                                 "text" => {
                                     if let Some(t) = blk.get("text").and_then(|v| v.as_str()) {
                                         if !t.is_empty() {
-                                            let mut ev = mk_event("assistant_message");
+                                            let mut ev = mk_event("assistant_text");
                                             ev.text = Some(t.to_string());
                                             out.events.push(ev);
                                             out.final_result_text = Some(t.to_string());
@@ -712,12 +781,19 @@ pub fn parse_provider_ndjson_line(
                                     }
                                 }
                                 "tool_use" => {
-                                    let mut ev = mk_event("tool_use");
-                                    ev.tool_name = blk
-                                        .get("name")
+                                    let tid = blk
+                                        .get("id")
                                         .and_then(|v| v.as_str())
-                                        .map(ToString::to_string);
-                                    ev.tool_input = blk.get("input").cloned();
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| format!("tool_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                                    let name = blk.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
+                                    let input = blk.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                                    let mut ev = mk_event("tool_started");
+                                    ev.tool_id = Some(tid.clone());
+                                    ev.tool = Some(mk_tool(&tid, &name, input.clone()));
+                                    ev.tool_name = Some(name);
+                                    ev.tool_input = Some(input);
                                     out.events.push(ev);
                                 }
                                 _ => {}
@@ -732,7 +808,18 @@ pub fn parse_provider_ndjson_line(
                     {
                         for blk in blocks {
                             if blk.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
-                                let mut ev = mk_event("tool_result");
+                                let tid = blk
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| format!("tool_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                                let is_err = blk.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let mut ev = mk_event("tool_finished");
+                                ev.tool_id = Some(tid.clone());
+                                ev.tool = Some(mk_tool(&tid, "tool", serde_json::json!({})));
+                                ev.is_error = Some(is_err);
+                                ev.exit_code = Some(if is_err { 1 } else { 0 });
                                 ev.output = blk.get("content").map(|c| {
                                     c.as_str()
                                         .map(ToString::to_string)
@@ -784,7 +871,7 @@ pub fn parse_provider_ndjson_line(
                             "agent_message" if typ == "item.completed" => {
                                 if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                                     if !t.is_empty() {
-                                        let mut ev = mk_event("assistant_message");
+                                        let mut ev = mk_event("assistant_text");
                                         ev.text = Some(t.to_string());
                                         out.events.push(ev);
                                         out.final_result_text = Some(t.to_string());
@@ -792,14 +879,30 @@ pub fn parse_provider_ndjson_line(
                                 }
                             }
                             "command_execution" => {
+                                let tid = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| format!("cmd_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                                let input = serde_json::json!({
+                                    "command": item.get("command").cloned().unwrap_or(serde_json::Value::Null)
+                                });
                                 if typ == "item.started" {
-                                    let mut ev = mk_event("tool_use");
+                                    let mut ev = mk_event("tool_started");
+                                    ev.tool_id = Some(tid.clone());
+                                    ev.tool = Some(mk_tool(&tid, "shell", input.clone()));
                                     ev.tool_name = Some("shell".into());
-                                    ev.tool_input = item.get("command").cloned();
+                                    ev.tool_input = Some(input);
                                     out.events.push(ev);
                                 } else {
-                                    let mut ev = mk_event("tool_result");
+                                    let code = item.get("exit_code").and_then(|v| v.as_i64()).map(|c| c as i32);
+                                    let mut ev = mk_event("tool_finished");
+                                    ev.tool_id = Some(tid.clone());
+                                    ev.tool = Some(mk_tool(&tid, "shell", input));
                                     ev.tool_name = Some("shell".into());
+                                    ev.exit_code = code;
+                                    ev.is_error = code.map(|c| c != 0);
                                     ev.output = item
                                         .get("aggregated_output")
                                         .and_then(|v| v.as_str())
@@ -808,12 +911,22 @@ pub fn parse_provider_ndjson_line(
                                 }
                             }
                             "mcp_tool_call" | "file_change" if typ == "item.completed" => {
-                                let mut ev = mk_event("tool_result");
-                                ev.tool_name = item
+                                let tid = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| format!("tool_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                                let name = item
                                     .get("tool")
                                     .or_else(|| item.get("type"))
                                     .and_then(|v| v.as_str())
-                                    .map(ToString::to_string);
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let mut ev = mk_event("tool_finished");
+                                ev.tool_id = Some(tid.clone());
+                                ev.tool = Some(mk_tool(&tid, &name, serde_json::json!({})));
+                                ev.tool_name = Some(name);
                                 ev.output = Some(item.to_string());
                                 out.events.push(ev);
                             }
@@ -858,7 +971,7 @@ pub fn parse_provider_ndjson_line(
                     if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
                         for blk in blocks {
                             if let Some(t) = blk.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                let mut ev = mk_event("assistant_message");
+                                let mut ev = mk_event("assistant_text");
                                 ev.text = Some(t.to_string());
                                 out.events.push(ev);
                                 out.final_result_text = Some(t.to_string());
@@ -868,12 +981,22 @@ pub fn parse_provider_ndjson_line(
                 }
                 "tool_call" => {
                     let sub = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
-                    let mut ev = mk_event(if sub == "completed" { "tool_result" } else { "tool_use" });
-                    ev.tool_name = val
+                    let tid = val
+                        .get("call_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("tool_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                    let name = val
                         .get("tool_call")
                         .and_then(|v| v.as_object())
                         .and_then(|m| m.keys().next())
-                        .cloned();
+                        .cloned()
+                        .unwrap_or_else(|| "tool".into());
+                    let mut ev = mk_event(if sub == "completed" { "tool_finished" } else { "tool_started" });
+                    ev.tool_id = Some(tid.clone());
+                    ev.tool = Some(mk_tool(&tid, &name, val.get("tool_call").cloned().unwrap_or_else(|| serde_json::json!({}))));
+                    ev.tool_name = Some(name);
                     ev.output = Some(val.to_string());
                     out.events.push(ev);
                 }
@@ -928,7 +1051,7 @@ pub fn parse_provider_ndjson_line(
                             .or_else(|| val.get("content"))
                             .and_then(|v| v.as_str());
                         if let Some(t) = txt.filter(|s| !s.is_empty()) {
-                            let mut ev = mk_event("assistant_message");
+                            let mut ev = mk_event("assistant_text");
                             ev.text = Some(t.to_string());
                             out.events.push(ev);
                             out.final_result_text = Some(t.to_string());
@@ -936,22 +1059,45 @@ pub fn parse_provider_ndjson_line(
                     }
                 }
                 "tool_call" | "tool_use" => {
-                    let mut ev = mk_event("tool_use");
-                    ev.tool_name = val
+                    let tid = val
+                        .get("tool_id")
+                        .or_else(|| val.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("tool_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                    let name = val
                         .get("tool_name")
                         .or_else(|| val.get("name"))
                         .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
-                    ev.tool_input = val.get("parameters").or_else(|| val.get("input")).cloned();
+                        .unwrap_or("tool")
+                        .to_string();
+                    let input = val.get("parameters").or_else(|| val.get("input")).cloned().unwrap_or_else(|| serde_json::json!({}));
+                    let mut ev = mk_event("tool_started");
+                    ev.tool_id = Some(tid.clone());
+                    ev.tool = Some(mk_tool(&tid, &name, input.clone()));
+                    ev.tool_name = Some(name);
+                    ev.tool_input = Some(input);
                     out.events.push(ev);
                 }
                 "tool_result" => {
-                    let mut ev = mk_event("tool_result");
-                    ev.tool_name = val
+                    let tid = val
+                        .get("tool_id")
+                        .or_else(|| val.get("id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("tool_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                    let name = val
                         .get("tool_name")
                         .or_else(|| val.get("name"))
                         .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
+                        .unwrap_or("tool")
+                        .to_string();
+                    let mut ev = mk_event("tool_finished");
+                    ev.tool_id = Some(tid.clone());
+                    ev.tool = Some(mk_tool(&tid, &name, serde_json::json!({})));
+                    ev.tool_name = Some(name);
                     ev.output = val.get("output").map(|o| {
                         o.as_str()
                             .map(ToString::to_string)
@@ -989,61 +1135,87 @@ pub fn parse_provider_ndjson_line(
             }
         }
         Backend::OpenCode => {
-            if let Some(sid) = val
-                .get("sessionID")
-                .or_else(|| val.get("session_id"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                out.provider_session_id = Some(sid.to_string());
-            }
-            let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match typ {
-                "reasoning" => {
-                    let txt = val
-                        .pointer("/part/text")
-                        .or_else(|| val.get("text"))
-                        .and_then(|v| v.as_str());
-                    if let Some(t) = txt.filter(|s| !s.is_empty()) {
-                        let mut ev = mk_event("reasoning_summary");
-                        ev.text = Some(t.to_string());
-                        out.events.push(ev);
+            if let Ok(Some(parsed)) = normalize_opencode_stream_event("", run_id, trimmed) {
+                out.provider_session_id = parsed.provider_session_id;
+                if let Some(ev) = parsed.event {
+                    if ev.event_type == "error" {
+                        out.is_error = true;
                     }
-                }
-                "text" | "message" => {
-                    let txt = val
-                        .pointer("/part/text")
-                        .or_else(|| val.get("text"))
-                        .and_then(|v| v.as_str());
-                    if let Some(t) = txt.filter(|s| !s.is_empty()) {
-                        let mut ev = mk_event("assistant_message");
-                        ev.text = Some(t.to_string());
-                        out.events.push(ev);
-                        out.final_result_text = Some(t.to_string());
+                    if ev.event_type == "assistant_text" {
+                        if let Some(ref t) = ev.text {
+                            out.final_result_text = Some(t.clone());
+                        }
                     }
-                }
-                "tool_use" => {
-                    let mut ev = mk_event("tool_use");
-                    ev.tool_name = val
-                        .pointer("/part/tool")
-                        .or_else(|| val.get("tool"))
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
-                    ev.tool_input = val.pointer("/part/state/input").cloned();
                     out.events.push(ev);
                 }
-                "error" => {
-                    out.is_error = true;
-                    let msg = val
-                        .pointer("/error/message")
-                        .or_else(|| val.get("message"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("OpenCode error");
-                    let mut ev = mk_event("error");
-                    ev.message = Some(msg.to_string());
-                    out.events.push(ev);
+            } else {
+                if let Some(sid) = val
+                    .get("sessionID")
+                    .or_else(|| val.get("session_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.provider_session_id = Some(sid.to_string());
                 }
-                _ => {}
+                let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match typ {
+                    "reasoning" => {
+                        let txt = val
+                            .pointer("/part/text")
+                            .or_else(|| val.get("text"))
+                            .and_then(|v| v.as_str());
+                        if let Some(t) = txt.filter(|s| !s.is_empty()) {
+                            let mut ev = mk_event("reasoning_summary");
+                            ev.text = Some(t.to_string());
+                            out.events.push(ev);
+                        }
+                    }
+                    "text" | "message" => {
+                        let txt = val
+                            .pointer("/part/text")
+                            .or_else(|| val.get("text"))
+                            .and_then(|v| v.as_str());
+                        if let Some(t) = txt.filter(|s| !s.is_empty()) {
+                            let mut ev = mk_event("assistant_text");
+                            ev.text = Some(t.to_string());
+                            out.events.push(ev);
+                            out.final_result_text = Some(t.to_string());
+                        }
+                    }
+                    "tool_use" => {
+                        let tid = val
+                            .pointer("/part/callID")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("tool_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                        let name = val
+                            .pointer("/part/tool")
+                            .or_else(|| val.get("tool"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let input = val.pointer("/part/state/input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let mut ev = mk_event("tool_started");
+                        ev.tool_id = Some(tid.clone());
+                        ev.tool = Some(mk_tool(&tid, &name, input.clone()));
+                        ev.tool_name = Some(name);
+                        ev.tool_input = Some(input);
+                        out.events.push(ev);
+                    }
+                    "error" => {
+                        out.is_error = true;
+                        let msg = val
+                            .pointer("/error/message")
+                            .or_else(|| val.get("message"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("OpenCode error");
+                        let mut ev = mk_event("error");
+                        ev.message = Some(msg.to_string());
+                        out.events.push(ev);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1055,6 +1227,196 @@ pub fn use_mock_provider() -> bool {
     std::env::var("AGENTSDOCK_MOCK_PROVIDER")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+fn codex_app_server_enabled() -> bool {
+    !matches!(
+        std::env::var("AGENTSDOCK_CODEX_USE_APP_SERVER")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+    )
+}
+
+/// Dispatch a Codex turn through the persistent multiplexed `CodexAppServerSupervisor`.
+/// Returns `Ok(())` when the turn ran to completion or cancellation via app-server, or `Err`
+/// when app-server is unavailable so caller can cleanly fall back to hardened `codex exec`.
+async fn run_codex_app_server_turn(
+    store: &Arc<ServerStore>,
+    sess: &Session,
+    run_id: &str,
+    prompt: &str,
+    cwd: &Path,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    let codex_bin = resolve_provider_binary(Backend::Codex)
+        .ok_or_else(|| anyhow::anyhow!("Codex CLI not installed"))?;
+    let manager = match active_codex_manager() {
+        Some(m) => m,
+        None => {
+            let created = CodexAppServerSupervisor::new(codex_bin, Vec::new(), cwd.to_path_buf(), 16);
+            set_active_codex_manager(created.clone());
+            created
+        }
+    };
+    manager.start().await?;
+    let perm_mode = resolve_permission_mode(sess);
+    let sandbox = match perm_mode {
+        "plan" => Some("read-only".to_string()),
+        "default" | "accept_edits" => Some("workspace-write".to_string()),
+        _ => Some("danger-full-access".to_string()),
+    };
+    let thread_id = if let Some(existing_tid) = existing_resume_id(sess) {
+        match manager.resume_thread(&existing_tid, serde_json::json!({})).await {
+            Ok(tid) => tid,
+            Err(_) => {
+                manager
+                    .start_thread(ThreadStartOptions {
+                        cwd: cwd.to_string_lossy().into_owned(),
+                        model: sess.model.clone(),
+                        effort: sess.effort.clone(),
+                        service_tier: None,
+                        approval_policy: sess.extra.get("codex_approval_policy").and_then(|v| v.as_str()).map(ToString::to_string),
+                        sandbox_mode: sandbox,
+                        codex_permission_profile: None,
+                        codex_approvals_reviewer: None,
+                        developer_instructions: sess.system_prompt.clone(),
+                        config: None,
+                    })
+                    .await?
+            }
+        }
+    } else {
+        manager
+            .start_thread(ThreadStartOptions {
+                cwd: cwd.to_string_lossy().into_owned(),
+                model: sess.model.clone(),
+                effort: sess.effort.clone(),
+                service_tier: None,
+                approval_policy: sess.extra.get("codex_approval_policy").and_then(|v| v.as_str()).map(ToString::to_string),
+                sandbox_mode: sandbox,
+                codex_permission_profile: None,
+                codex_approvals_reviewer: None,
+                developer_instructions: sess.system_prompt.clone(),
+                config: None,
+            })
+            .await?
+    };
+    manager.bind_thread_session(&thread_id, &sess.id);
+    let _ = store.record_provider_session_id(&sess.id, Backend::Codex, &thread_id);
+
+    let mut notif_rx = manager.subscribe_notifications();
+    let handle = manager
+        .start_turn(
+            &thread_id,
+            vec![serde_json::json!({ "type": "text", "text": prompt })],
+            serde_json::json!({}),
+        )
+        .await?;
+
+    let mut projector = CodexEventProjector::new(run_id.to_string());
+    let mut watchdog = IdleWatchdog::new(IDLE_WARN_SECONDS, IDLE_KILL_SECONDS);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    let mut stopped = false;
+    let mut acc_text = String::new();
+    let mut had_error = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => {
+                stopped = true;
+                let _ = manager.interrupt_turn(&thread_id, &handle.turn_id).await;
+                break;
+            }
+            _ = tick.tick() => {
+                match watchdog.poll(std::time::Instant::now()) {
+                    IdleAction::Active => {}
+                    IdleAction::Warn { idle_seconds } => {
+                        let _ = IdleWatchdog::emit_idle_warning(store, &sess.id, run_id, Backend::Codex, idle_seconds);
+                    }
+                    IdleAction::Kill { idle_seconds } => {
+                        let _ = manager.interrupt_turn(&thread_id, &handle.turn_id).await;
+                        let _ = store.append_event(&sess.id, Event {
+                            event_type: "error".into(),
+                            run_id: Some(run_id.to_string()),
+                            backend: Some(Backend::Codex),
+                            message: Some(format!("Codex app-server turn killed after {idle_seconds}s idle")),
+                            ..Default::default()
+                        }, 4096);
+                        had_error = true;
+                        break;
+                    }
+                }
+            }
+            notif = notif_rx.recv() => {
+                match notif {
+                    Ok(n) => {
+                        let n_tid = n.params.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
+                        if !n_tid.is_empty() && n_tid != thread_id {
+                            continue;
+                        }
+                        watchdog.record_activity(std::time::Instant::now());
+                        if n.method == "turn/completed" {
+                            break;
+                        }
+                        if n.method == "turn/failed" {
+                            had_error = true;
+                            let msg = n.params.pointer("/error/message").or_else(|| n.params.get("message"))
+                                .and_then(|v| v.as_str()).unwrap_or("Codex turn failed").to_string();
+                            CAPACITY_TRACKER.note_error_message(run_id, &msg);
+                            let _ = store.append_event(&sess.id, Event {
+                                event_type: "error".into(),
+                                run_id: Some(run_id.to_string()),
+                                backend: Some(Backend::Codex),
+                                message: Some(msg),
+                                ..Default::default()
+                            }, 4096);
+                            break;
+                        }
+                        let cur_seq = store.max_event_seq(&sess.id).unwrap_or(0);
+                        for ev in projector.project(&n, cur_seq) {
+                            if ev.event_type == "assistant_text" {
+                                if let Some(ref t) = ev.text {
+                                    acc_text.push_str(t);
+                                }
+                            }
+                            let _ = store.append_event(&sess.id, ev, 4096);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    manager.release_turn(&thread_id);
+    if stopped {
+        let _ = store.append_event(&sess.id, Event {
+            event_type: "turn_stopped".into(),
+            run_id: Some(run_id.to_string()),
+            backend: Some(Backend::Codex),
+            message: Some("Stopped by user".into()),
+            ..Default::default()
+        }, 4096);
+    } else {
+        if had_error {
+            record_runtime_failure("codex", "Codex app-server turn failed", false, None);
+        } else {
+            record_runtime_success("codex");
+        }
+        let _ = store.append_event(&sess.id, Event {
+            event_type: "turn_finished".into(),
+            run_id: Some(run_id.to_string()),
+            backend: Some(Backend::Codex),
+            result_text: (!acc_text.is_empty()).then_some(acc_text),
+            is_error: Some(had_error),
+            exit_code: Some(if had_error { 1 } else { 0 }),
+            ..Default::default()
+        }, 4096);
+    }
+    Ok(())
 }
 
 /// Spawn one live provider CLI turn in the background, streaming NDJSON events into
@@ -1097,7 +1459,7 @@ fn spawn_provider_turn_inner(
             let _ = store.append_event(
                 &session_id,
                 Event {
-                    event_type: "assistant_message".into(),
+                    event_type: "assistant_text".into(),
                     run_id: Some(run_id.clone()),
                     backend: Some(backend),
                     text: Some(format!("**[AgentsServer Rust v2]** Received: `{}`", prompt)),
@@ -1120,17 +1482,98 @@ fn spawn_provider_turn_inner(
             return;
         }
 
+        // Resolve working directory via process_guard (emitting `cwd_fallback` if missing).
+        let default_cwd = store.default_cwd();
+        let (effective_cwd, _used_fallback) = resolve_session_cwd(
+            &store,
+            &session_id,
+            &run_id,
+            sess.cwd.as_deref(),
+            &default_cwd,
+        )
+        .unwrap_or_else(|_| (resolved_cwd(&sess), false));
+
+        // Capture pre-turn git baseline off Tokio workers when session cwd is a git repo.
+        let git_baseline = {
+            let st_b = store.clone();
+            let sid_b = session_id.clone();
+            let rid_b = run_id.clone();
+            let cwd_b = effective_cwd.clone();
+            tokio::task::spawn_blocking(move || capture_turn_git_baseline(&st_b, &sid_b, &rid_b, &cwd_b))
+                .await
+                .ok()
+                .flatten()
+        };
+
         if backend == Backend::Gemini && program_override.is_none() {
             crate::gemini_acp::run_gemini_acp_turn(
-                store,
+                store.clone(),
                 sess,
-                run_id,
+                run_id.clone(),
                 prompt,
                 cancel_rx,
                 None,
             )
             .await;
+            if let Some(base) = git_baseline {
+                let st_d = store.clone();
+                let sid_d = session_id.clone();
+                let rid_d = run_id.clone();
+                let cwd_d = effective_cwd.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Gemini, &cwd_d, &base, &[])
+                })
+                .await;
+            }
             return;
+        }
+
+        if backend == Backend::Claude && program_override.is_none() {
+            if let Err(reason) = ensure_claude_oauth_token() {
+                record_runtime_failure("claude", &reason, false, Some(true));
+                let _ = store.append_event(
+                    &session_id,
+                    Event {
+                        event_type: "error".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(Backend::Claude),
+                        message: Some(reason),
+                        ..Default::default()
+                    },
+                    4096,
+                );
+                let _ = store.append_event(
+                    &session_id,
+                    Event {
+                        event_type: "turn_finished".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(Backend::Claude),
+                        is_error: Some(true),
+                        exit_code: Some(1),
+                        ..Default::default()
+                    },
+                    4096,
+                );
+                store.finish_active_run(&session_id, &run_id);
+                return;
+            }
+        }
+
+        if backend == Backend::Codex && program_override.is_none() && codex_app_server_enabled() {
+            if run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &mut cancel_rx).await.is_ok() {
+                if let Some(base) = git_baseline {
+                    let st_d = store.clone();
+                    let sid_d = session_id.clone();
+                    let rid_d = run_id.clone();
+                    let cwd_d = effective_cwd.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Codex, &cwd_d, &base, &[])
+                    })
+                    .await;
+                }
+                store.finish_active_run(&session_id, &run_id);
+                return;
+            }
         }
 
         let retry_waits = if let Some(custom) = retry_waits_override {
@@ -1148,6 +1591,7 @@ fn spawn_provider_turn_inner(
         let deadline = (timeout_secs > 0)
             .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs));
 
+        let ledger = ProviderChildrenLedger::new(store.state_dir());
         let mut current_sess = sess;
         let mut current_prompt = prompt;
         let mut consecutive_retries: usize = 0;
@@ -1157,11 +1601,24 @@ fn spawn_provider_turn_inner(
         let mut stopped = false;
         let mut final_stderr = String::new();
         let mut final_exit_ok = false;
+        let mut final_exit_code: Option<i32> = None;
+        let mut claude_turn_finished_emitted = false;
+        let mut cursor_recovery = CursorRecoveryController::default();
+        let mut cursor_single_turn = false;
+        let mut codex_rollover_attempted = false;
+        let mut opencode_resume_quarantined = false;
 
         loop {
-            let spec = match build_provider_command(&current_sess, &current_prompt, program_override.as_deref()) {
+            let spec = match build_provider_command_with_cwd(
+                &current_sess,
+                &current_prompt,
+                program_override.as_deref(),
+                effective_cwd.clone(),
+                cursor_single_turn,
+            ) {
                 Ok(s) => s,
                 Err(e) => {
+                    record_runtime_failure(backend.as_str(), &e.to_string(), true, None);
                     let _ = store.append_event(
                         &session_id,
                         Event {
@@ -1189,6 +1646,25 @@ fn spawn_provider_turn_inner(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            configure_process_group(&mut cmd);
+            match backend {
+                Backend::Cursor => {
+                    cmd.env_clear();
+                    cmd.envs(build_cursor_subprocess_env(std::env::vars(), store.state_dir()));
+                }
+                Backend::OpenCode => {
+                    let perm_mode = resolve_permission_mode(&current_sess);
+                    cmd.env_clear();
+                    if let Ok(env_map) = build_opencode_subprocess_env(std::env::vars(), perm_mode, &[], false, None) {
+                        cmd.envs(env_map);
+                    } else {
+                        scrub_subprocess_env(&mut cmd);
+                    }
+                }
+                _ => {
+                    scrub_subprocess_env(&mut cmd);
+                }
+            }
             for (k, v) in &spec.env_overrides {
                 cmd.env(k, v);
             }
@@ -1196,13 +1672,15 @@ fn spawn_provider_turn_inner(
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    let msg = format!("Failed to spawn {}: {}", spec.program, e);
+                    record_runtime_failure(backend.as_str(), &msg, true, None);
                     let _ = store.append_event(
                         &session_id,
                         Event {
                             event_type: "error".into(),
                             run_id: Some(run_id.clone()),
                             backend: Some(backend),
-                            message: Some(format!("Failed to spawn {}: {}", spec.program, e)),
+                            message: Some(msg),
                             ..Default::default()
                         },
                         4096,
@@ -1211,55 +1689,78 @@ fn spawn_provider_turn_inner(
                     break;
                 }
             };
-
-            if let Some(prompt_body) = spec.stdin_prompt {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(prompt_body.as_bytes()).await;
-                    let _ = stdin.write_all(b"\n").await;
-                    let _ = stdin.shutdown().await;
+            let child_pid = child.id().unwrap_or(0);
+            if child_pid > 0 {
+                let _ = ledger.register(child_pid, child_pid, backend.as_str());
+                if backend == Backend::Claude {
+                    let _ = store.append_event(
+                        &session_id,
+                        ClaudeStreamNormalizer::process_started_event(&session_id, &run_id, child_pid, "cli"),
+                        4096,
+                    );
                 }
             }
+
+            // Write stdin concurrently with stdout/stderr readers (prevents >64 KiB pipe deadlocks).
+            let stdin_task = spec.stdin_prompt.and_then(|prompt_body| {
+                child.stdin.take().map(|stdin| {
+                    let mut payload = prompt_body.into_bytes();
+                    payload.push(b'\n');
+                    write_stdin_async(stdin, payload)
+                })
+            });
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
 
             let stderr_task = tokio::spawn(async move {
-                let mut acc = String::new();
-                if let Some(se) = stderr {
-                    let mut rdr = BufReader::new(se).lines();
-                    while let Ok(Some(line)) = rdr.next_line().await {
-                        if acc.len() < 4096 {
-                            if !acc.is_empty() {
-                                acc.push('\n');
-                            }
-                            acc.push_str(&line);
-                        }
-                    }
+                match stderr {
+                    Some(se) => drain_stderr_tail(se, DEFAULT_STDERR_TAIL_BYTES)
+                        .await
+                        .map(|r| r.to_string_lossy())
+                        .unwrap_or_default(),
+                    None => String::new(),
                 }
-                acc
             });
 
             let mut attempt_tool_finished = false;
             let mut attempt_text_acc = String::new();
+            let mut attempt_stdout_acc = String::new();
             let mut attempt_error_text: Option<String> = None;
             let mut attempt_had_error = false;
             let mut timed_out = false;
+            let mut idle_killed = false;
+            let mut stream_ceiling_hit = false;
+            let mut claude_norm = ClaudeStreamNormalizer::default();
+            let mut claude_interruption = ClaudeInterruptionTracker::default();
+            let mut cursor_norm = CursorStreamNormalizer::default();
+            let mut opencode_usage = OpenCodeUsage::default();
+            let mut watchdog = IdleWatchdog::new(IDLE_WARN_SECONDS, IDLE_KILL_SECONDS);
+            let mut idle_tick = tokio::time::interval(std::time::Duration::from_secs(10));
 
             if let Some(so) = stdout {
-                let mut lines = BufReader::new(so).lines();
+                let mut reader = BufReader::new(so);
                 loop {
                     let remaining = deadline
                         .map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
                     if matches!(remaining, Some(r) if r.is_zero()) {
                         timed_out = true;
-                        let _ = child.kill().await;
+                        if child_pid > 0 {
+                            let _ = terminate_process_tree(child_pid, 500).await;
+                        } else {
+                            let _ = child.kill().await;
+                        }
                         break;
                     }
                     tokio::select! {
                         biased;
                         _ = &mut cancel_rx => {
                             stopped = true;
-                            let _ = child.kill().await;
+                            if child_pid > 0 {
+                                let _ = terminate_process_tree(child_pid, 500).await;
+                            } else {
+                                let _ = child.kill().await;
+                            }
                             break;
                         }
                         _ = async {
@@ -1269,81 +1770,218 @@ fn spawn_provider_turn_inner(
                             }
                         } => {
                             timed_out = true;
-                            let _ = child.kill().await;
+                            if child_pid > 0 {
+                                let _ = terminate_process_tree(child_pid, 500).await;
+                            } else {
+                                let _ = child.kill().await;
+                            }
                             break;
                         }
-                        next = lines.next_line() => {
+                        _ = idle_tick.tick() => {
+                            match watchdog.poll(std::time::Instant::now()) {
+                                IdleAction::Active => {}
+                                IdleAction::Warn { idle_seconds } => {
+                                    let _ = IdleWatchdog::emit_idle_warning(&store, &session_id, &run_id, backend, idle_seconds);
+                                }
+                                IdleAction::Kill { idle_seconds } => {
+                                    idle_killed = true;
+                                    if child_pid > 0 {
+                                        let _ = terminate_process_tree(child_pid, 500).await;
+                                    } else {
+                                        let _ = child.kill().await;
+                                    }
+                                    let _ = store.append_event(&session_id, Event {
+                                        event_type: "error".into(),
+                                        run_id: Some(run_id.clone()),
+                                        backend: Some(backend),
+                                        message: Some(format!("Provider turn killed after {idle_seconds}s idle")),
+                                        ..Default::default()
+                                    }, 4096);
+                                    had_error = true;
+                                    break;
+                                }
+                            }
+                        }
+                        next = read_unbounded_line(&mut reader, DEFAULT_MAX_STREAM_LINE_BYTES) => {
                             match next {
-                                Ok(Some(line)) => {
-                                    if let Some(parsed) = parse_provider_ndjson_line(backend, &run_id, &line) {
-                                        if let Some(pid) = parsed.provider_session_id {
-                                            let _ = store.record_provider_session_id(&session_id, backend, &pid);
-                                        }
-                                        if parsed.is_error {
-                                            attempt_had_error = true;
-                                            had_error = true;
-                                        }
-                                        let saw_terminal_result = parsed.is_terminal_result;
-                                        if let Some(rt) = parsed.final_result_text {
-                                            if backend == Backend::Gemini {
-                                                if !attempt_text_acc.is_empty() {
-                                                    attempt_text_acc.push('\n');
+                                Ok(StreamLineOutcome::Eof) | Err(_) => break,
+                                Ok(StreamLineOutcome::Oversized { bytes_discarded }) => {
+                                    watchdog.record_activity(std::time::Instant::now());
+                                    stream_ceiling_hit = true;
+                                    let _ = store.append_event(&session_id, Event {
+                                        event_type: "reasoning_summary".into(),
+                                        run_id: Some(run_id.clone()),
+                                        backend: Some(backend),
+                                        text: Some(format!("Skipped oversized provider stream frame ({bytes_discarded} bytes).")),
+                                        ..Default::default()
+                                    }, 4096);
+                                    continue;
+                                }
+                                Ok(StreamLineOutcome::Line(raw_bytes)) => {
+                                    watchdog.record_activity(std::time::Instant::now());
+                                    let line = String::from_utf8_lossy(&raw_bytes);
+                                    if attempt_stdout_acc.len() < 8192 {
+                                        if !attempt_stdout_acc.is_empty() { attempt_stdout_acc.push('\n'); }
+                                        attempt_stdout_acc.push_str(&line[..line.len().min(512)]);
+                                    }
+                                    let mut saw_terminal_result = false;
+                                    let mut batch_events: Vec<Event> = Vec::new();
+                                    match backend {
+                                        Backend::Claude => {
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                                                if let Some(origin) = claude_interruption.consume(&v) {
+                                                    let mut ev = Event {
+                                                        event_type: "provider_interruption".into(),
+                                                        run_id: Some(run_id.clone()),
+                                                        backend: Some(Backend::Claude),
+                                                        ..Default::default()
+                                                    };
+                                                    ev.extra.insert("origin".into(), origin);
+                                                    batch_events.push(ev);
                                                 }
-                                                attempt_text_acc.push_str(&rt);
                                             }
-                                            last_result_text = Some(rt);
+                                            let evs = claude_norm.normalize_line(&session_id, &run_id, &line);
+                                            if let Some(ref pid) = claude_norm.provider_session_id {
+                                                let _ = store.record_provider_session_id(&session_id, Backend::Claude, pid);
+                                            }
+                                            if claude_norm.terminal_result_received {
+                                                saw_terminal_result = true;
+                                                claude_turn_finished_emitted = true;
+                                            }
+                                            if !claude_norm.final_text.is_empty() {
+                                                last_result_text = Some(claude_norm.final_text.clone());
+                                            }
+                                            if claude_norm.result_error.is_some() {
+                                                attempt_had_error = true;
+                                                had_error = true;
+                                            }
+                                            batch_events.extend(evs);
                                         }
-                                        for ev in parsed.events {
-                                            if ev.event_type == "assistant_message" || ev.event_type == "assistant_text" {
-                                                if let Some(ref t) = ev.text {
-                                                    if !attempt_text_acc.is_empty()
-                                                        && !attempt_text_acc.ends_with('\n')
-                                                        && t.trim_start().starts_with('⚠')
-                                                    {
-                                                        attempt_text_acc.push('\n');
+                                        Backend::Cursor => {
+                                            if let Ok(evs) = cursor_norm.normalize_line(&session_id, &run_id, &line) {
+                                                if let Some(ref pid) = cursor_norm.provider_session_id {
+                                                    let _ = store.record_provider_session_id(&session_id, Backend::Cursor, pid);
+                                                }
+                                                for ev in evs {
+                                                    if ev.event_type == "result" {
+                                                        saw_terminal_result = true;
+                                                        if ev.is_error == Some(true) {
+                                                            attempt_had_error = true;
+                                                            had_error = true;
+                                                        }
+                                                        if let Some(ref rt) = ev.result_text {
+                                                            last_result_text = Some(rt.clone());
+                                                        }
                                                     }
-                                                    attempt_text_acc.push_str(t);
-                                                }
-                                                if backend != Backend::Gemini
-                                                    || ev.text.as_deref().and_then(|t| gemini_transient_error_label(t, true)).is_none()
-                                                {
-                                                    emitted_assistant = true;
-                                                }
-                                            } else if ev.event_type == "tool_finished" || ev.event_type == "tool_result" {
-                                                attempt_tool_finished = true;
-                                            } else if ev.event_type == "error" {
-                                                if let Some(ref msg) = ev.message {
-                                                    attempt_error_text = Some(msg.clone());
+                                                    batch_events.push(ev);
                                                 }
                                             }
-                                            let _ = store.append_event(&session_id, ev, 4096);
                                         }
-                                        // Break only on genuine terminal result frames (never on intermediate assistant text before tool calls).
-                                        if saw_terminal_result {
-                                            break;
+                                        Backend::OpenCode => {
+                                            if let Ok(Some(parsed)) = normalize_opencode_stream_event(&session_id, &run_id, &line) {
+                                                if let Some(pid) = parsed.provider_session_id {
+                                                    let _ = store.record_provider_session_id(&session_id, Backend::OpenCode, &pid);
+                                                }
+                                                if let Some(u) = parsed.step_usage {
+                                                    opencode_usage = merge_opencode_usage(&opencode_usage, &u);
+                                                }
+                                                if let Some(ev) = parsed.event {
+                                                    if ev.event_type == "error" {
+                                                        attempt_had_error = true;
+                                                        had_error = true;
+                                                    }
+                                                    if ev.event_type == "assistant_text" {
+                                                        if let Some(ref t) = ev.text {
+                                                            last_result_text = Some(t.clone());
+                                                        }
+                                                    }
+                                                    batch_events.push(ev);
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            if let Some(parsed) = parse_provider_ndjson_line(backend, &run_id, &line) {
+                                                if let Some(pid) = parsed.provider_session_id {
+                                                    let _ = store.record_provider_session_id(&session_id, backend, &pid);
+                                                }
+                                                if parsed.is_error {
+                                                    attempt_had_error = true;
+                                                    had_error = true;
+                                                }
+                                                saw_terminal_result = parsed.is_terminal_result;
+                                                if let Some(rt) = parsed.final_result_text {
+                                                    if backend == Backend::Gemini {
+                                                        if !attempt_text_acc.is_empty() {
+                                                            attempt_text_acc.push('\n');
+                                                        }
+                                                        attempt_text_acc.push_str(&rt);
+                                                    }
+                                                    last_result_text = Some(rt);
+                                                }
+                                                batch_events.extend(parsed.events);
+                                            }
                                         }
                                     }
+                                    for ev in batch_events {
+                                        if ev.event_type == "assistant_text" || ev.event_type == "assistant_message" {
+                                            if let Some(ref t) = ev.text {
+                                                if !attempt_text_acc.is_empty()
+                                                    && !attempt_text_acc.ends_with('\n')
+                                                    && t.trim_start().starts_with('⚠')
+                                                {
+                                                    attempt_text_acc.push('\n');
+                                                }
+                                                attempt_text_acc.push_str(t);
+                                            }
+                                            if backend != Backend::Gemini
+                                                || ev.text.as_deref().and_then(|t| gemini_transient_error_label(t, true)).is_none()
+                                            {
+                                                emitted_assistant = true;
+                                            }
+                                        } else if ev.event_type == "tool_finished" || ev.event_type == "tool_result" {
+                                            attempt_tool_finished = true;
+                                        } else if ev.event_type == "error" {
+                                            if let Some(ref msg) = ev.message {
+                                                CAPACITY_TRACKER.note_error_message(&run_id, msg);
+                                                attempt_error_text = Some(msg.clone());
+                                            }
+                                        }
+                                        let _ = store.append_event(&session_id, ev, 4096);
+                                    }
+                                    if saw_terminal_result {
+                                        break;
+                                    }
                                 }
-                                Ok(None) | Err(_) => break,
                             }
                         }
                     }
                 }
             }
 
+            if let Some(t) = stdin_task {
+                t.abort();
+            }
             let exit_status = match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => {
-                    let _ = child.kill().await;
+                    if child_pid > 0 {
+                        let _ = terminate_process_tree(child_pid, 300).await;
+                    } else {
+                        let _ = child.kill().await;
+                    }
                     child.wait().await.ok()
                 }
             };
+            if child_pid > 0 {
+                let _ = ledger.unregister(child_pid);
+            }
             let stderr_text = match tokio::time::timeout(std::time::Duration::from_secs(1), stderr_task).await {
                 Ok(Ok(s)) => s,
                 _ => String::new(),
             };
             let exit_ok = exit_status.map(|s| s.success()).unwrap_or(false);
             final_exit_ok = exit_ok;
+            final_exit_code = exit_status.and_then(|s| s.code());
             final_stderr = stderr_text.clone();
 
             if stopped {
@@ -1426,7 +2064,97 @@ fn spawn_provider_turn_inner(
                     }
                 }
             }
+
+            if idle_killed {
+                break;
+            }
+
+            // Claude silent empty turn detection
+            if backend == Backend::Claude {
+                if let Some(reason) = claude_norm.detect_silent_empty_turn(&current_prompt, stopped, had_error) {
+                    let _ = store.append_event(&session_id, Event {
+                        event_type: "error".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(Backend::Claude),
+                        message: Some(reason),
+                        ..Default::default()
+                    }, 4096);
+                    had_error = true;
+                }
+            }
+
+            // Codex exec rollover recovery (active writer lock / corrupt rollout / context overflow)
+            if backend == Backend::Codex && !codex_rollover_attempted && (!exit_ok || attempt_had_error) {
+                if let Some(reason) = detect_exec_rollover_recovery(&stderr_text, &attempt_stdout_acc) {
+                    codex_rollover_attempted = true;
+                    let _ = store.patch_session(&session_id, &serde_json::json!({
+                        "provider_session_id": serde_json::Value::Null,
+                        "codex_thread_id": serde_json::Value::Null,
+                    }));
+                    if let Ok(Some(refreshed)) = store.get_session(&session_id) {
+                        current_sess = refreshed;
+                    }
+                    current_prompt = build_exec_rollover_prompt(reason, "", &current_prompt);
+                    had_error = false;
+                    continue;
+                }
+            }
+
+            // Cursor multi-pass recovery on stream ceiling / timeout
+            if backend == Backend::Cursor {
+                let clean = exit_ok && !attempt_had_error;
+                match cursor_recovery.on_pass_outcome(clean, stream_ceiling_hit, timed_out, &stderr_text) {
+                    CursorRecoveryAction::ContinuePass { prompt: next_p, single_turn, .. } => {
+                        if let Ok(Some(refreshed)) = store.get_session(&session_id) {
+                            current_sess = refreshed;
+                        }
+                        current_prompt = next_p;
+                        cursor_single_turn = single_turn;
+                        had_error = false;
+                        continue;
+                    }
+                    CursorRecoveryAction::EscalateCutoff { reason } | CursorRecoveryAction::Fail { reason } if !reason.trim().is_empty() && !had_error => {
+                        let _ = store.append_event(&session_id, Event {
+                            event_type: "error".into(),
+                            run_id: Some(run_id.clone()),
+                            backend: Some(Backend::Cursor),
+                            message: Some(reason),
+                            ..Default::default()
+                        }, 4096);
+                        had_error = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            // OpenCode missing-session quarantine + one clean retry
+            if backend == Backend::OpenCode && !opencode_resume_quarantined && !exit_ok {
+                if is_opencode_resume_failure(&stderr_text) {
+                    if let Some(dead_id) = existing_resume_id(&current_sess) {
+                        opencode_resume_quarantined = true;
+                        let diag = opencode_stderr_diagnostic(&stderr_text);
+                        let _ = quarantine_missing_opencode_session(&store, &session_id, &run_id, &dead_id, &diag);
+                        if let Ok(Some(refreshed)) = store.get_session(&session_id) {
+                            current_sess = refreshed;
+                        }
+                        had_error = false;
+                        continue;
+                    }
+                }
+            }
             break;
+        }
+
+        // Record post-turn git checkpoint & code diff if session cwd is a git repository.
+        if let Some(base) = git_baseline {
+            let st_d = store.clone();
+            let sid_d = session_id.clone();
+            let rid_d = run_id.clone();
+            let cwd_d = effective_cwd.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                record_turn_code_diff(&st_d, &sid_d, &rid_d, backend, &cwd_d, &base, &[])
+            })
+            .await;
         }
 
         if stopped {
@@ -1448,7 +2176,7 @@ fn spawn_provider_turn_inner(
                         let _ = store.append_event(
                             &session_id,
                             Event {
-                                event_type: "assistant_message".into(),
+                                event_type: "assistant_text".into(),
                                 run_id: Some(run_id.clone()),
                                 backend: Some(backend),
                                 text: Some(rt.clone()),
@@ -1461,31 +2189,80 @@ fn spawn_provider_turn_inner(
                 }
             }
             if (!final_exit_ok || !emitted_assistant) && !had_error && !final_stderr.trim().is_empty() {
+                let diag_msg = if backend == Backend::OpenCode {
+                    opencode_stderr_diagnostic(&final_stderr)
+                } else {
+                    final_stderr.trim().to_string()
+                };
+                CAPACITY_TRACKER.note_error_message(&run_id, &diag_msg);
                 let _ = store.append_event(
                     &session_id,
                     Event {
                         event_type: "error".into(),
                         run_id: Some(run_id.clone()),
                         backend: Some(backend),
-                        message: Some(final_stderr.trim().to_string()),
+                        message: Some(diag_msg),
+                        ..Default::default()
+                    },
+                    4096,
+                );
+                had_error = true;
+            }
+            if had_error || !final_exit_ok {
+                let reason = if !final_stderr.trim().is_empty() {
+                    final_stderr.trim().chars().take(240).collect::<String>()
+                } else {
+                    format!("{:?} turn failed", backend)
+                };
+                record_runtime_failure(backend.as_str(), &reason, false, None);
+            } else {
+                record_runtime_success(backend.as_str());
+            }
+            if !claude_turn_finished_emitted {
+                let _ = store.append_event(
+                    &session_id,
+                    Event {
+                        event_type: "turn_finished".into(),
+                        run_id: Some(run_id.clone()),
+                        backend: Some(backend),
+                        result_text: last_result_text,
+                        exit_code: final_exit_code,
+                        is_error: Some(had_error || !final_exit_ok),
                         ..Default::default()
                     },
                     4096,
                 );
             }
-            let _ = store.append_event(
-                &session_id,
-                Event {
-                    event_type: "turn_finished".into(),
-                    run_id: Some(run_id.clone()),
-                    backend: Some(backend),
-                    result_text: last_result_text,
-                    ..Default::default()
-                },
-                4096,
-            );
         }
+        let resend_decision = CAPACITY_TRACKER.evaluate_turn_finished(
+            &session_id,
+            &run_id,
+            &ModelCapacityResendContext {
+                shutting_down: false,
+                has_purpose: false,
+                session_busy: false,
+                has_queued_turns: !store.list_queued(&session_id).unwrap_or_default().is_empty(),
+                has_run_now: false,
+                stopped,
+                exit_code: final_exit_code,
+                backend,
+            },
+        );
         store.finish_active_run(&session_id, &run_id);
+        if let Some(decision) = resend_decision {
+            if let Ok(Some(refreshed)) = store.get_session(&session_id) {
+                let next_run = format!("run_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                let _ = store.append_event(&session_id, Event {
+                    event_type: "turn_started".into(),
+                    run_id: Some(next_run.clone()),
+                    backend: Some(backend),
+                    prompt: Some(decision.prompt.clone()),
+                    provider_generated: true,
+                    ..Default::default()
+                }, 4096);
+                spawn_provider_turn(store, refreshed, next_run, decision.prompt);
+            }
+        }
     });
 }
 
@@ -1500,7 +2277,7 @@ mod tests {
             (Backend::Codex, "codex_thread_id", "resume"),
             (Backend::Cursor, "cursor_session_id", "--resume"),
             (Backend::Gemini, "gemini_session_id", "--resume"),
-            (Backend::OpenCode, "opencode_session_id", "--session"),
+            (Backend::OpenCode, "opencode_session_id", "-s"),
         ] {
             let mut extra = BTreeMap::new();
             extra.insert(extra_key.into(), serde_json::json!("prov-123"));
@@ -1543,7 +2320,7 @@ mod tests {
         assert_eq!(claude.provider_session_id.as_deref(), Some("cl-1"));
         assert_eq!(claude.events.len(), 2);
         assert_eq!(claude.events[0].event_type, "reasoning_summary");
-        assert_eq!(claude.events[1].event_type, "assistant_message");
+        assert_eq!(claude.events[1].event_type, "assistant_text");
 
         // 2. Codex
         let codex_t = parse_provider_ndjson_line(
@@ -1742,7 +2519,7 @@ mod tests {
             let events = store.load_events_page(&sess.id, 0, None, 50).unwrap();
             if events.iter().any(|e| e.event_type == "turn_finished") {
                 assert!(
-                    events.iter().any(|e| e.event_type == "assistant_message"
+                    events.iter().any(|e| e.event_type == "assistant_text"
                         && e.text.as_deref() == Some("Recovered cleanly after retry!")),
                     "expected recovered assistant message, got: {:?}",
                     events
@@ -1764,5 +2541,76 @@ mod tests {
         assert!(lines[0].contains("original user prompt"));
         assert!(lines[1].contains("--resume gm-live-77"), "second attempt must resume captured session: {}", lines[1]);
         assert!(lines[1].contains("go on"), "second attempt must use 'go on' continuation: {}", lines[1]);
+    }
+
+    #[test]
+    fn all_five_providers_emit_canonical_assistant_text_and_tool_started_finished_with_tool_id_and_tool() {
+        let claude_tool = parse_provider_ndjson_line(
+            Backend::Claude,
+            "r1",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"cmd":"ls"}}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(claude_tool.events[0].event_type, "tool_started");
+        assert_eq!(claude_tool.events[0].tool_id.as_deref(), Some("tu_1"));
+        assert!(claude_tool.events[0].tool.is_some());
+
+        let claude_res = parse_provider_ndjson_line(
+            Backend::Claude,
+            "r1",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"ok"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(claude_res.events[0].event_type, "tool_finished");
+        assert_eq!(claude_res.events[0].tool_id.as_deref(), Some("tu_1"));
+        assert!(claude_res.events[0].tool.is_some());
+
+        let codex_start = parse_provider_ndjson_line(
+            Backend::Codex,
+            "r2",
+            r#"{"type":"item.started","item":{"id":"cx_1","type":"command_execution","command":"pwd"}}"#,
+        )
+        .unwrap();
+        assert_eq!(codex_start.events[0].event_type, "tool_started");
+        assert_eq!(codex_start.events[0].tool_id.as_deref(), Some("cx_1"));
+        assert!(codex_start.events[0].tool.is_some());
+
+        let codex_done = parse_provider_ndjson_line(
+            Backend::Codex,
+            "r2",
+            r#"{"type":"item.completed","item":{"id":"cx_1","type":"command_execution","command":"pwd","aggregated_output":"/tmp","exit_code":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(codex_done.events[0].event_type, "tool_finished");
+        assert_eq!(codex_done.events[0].tool_id.as_deref(), Some("cx_1"));
+        assert!(codex_done.events[0].tool.is_some());
+
+        let cursor_tool = parse_provider_ndjson_line(
+            Backend::Cursor,
+            "r3",
+            r#"{"type":"tool_call","subtype":"started","call_id":"cu_1","tool_call":{"shellToolCall":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(cursor_tool.events[0].event_type, "tool_started");
+        assert_eq!(cursor_tool.events[0].tool_id.as_deref(), Some("cu_1"));
+        assert!(cursor_tool.events[0].tool.is_some());
+
+        let gem_tool = parse_provider_ndjson_line(
+            Backend::Gemini,
+            "r4",
+            r#"{"event":"tool_call","tool_id":"gm_1","tool_name":"read_file","parameters":{"path":"a.rs"}}"#,
+        )
+        .unwrap();
+        assert_eq!(gem_tool.events[0].event_type, "tool_started");
+        assert_eq!(gem_tool.events[0].tool_id.as_deref(), Some("gm_1"));
+        assert!(gem_tool.events[0].tool.is_some());
+
+        let oc_text = parse_provider_ndjson_line(
+            Backend::OpenCode,
+            "r5",
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"hi"}}"#,
+        )
+        .unwrap();
+        assert_eq!(oc_text.events[0].event_type, "assistant_text");
     }
 }
