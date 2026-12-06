@@ -5,6 +5,8 @@ pub mod pty;
 pub mod quic_api;
 mod runtime_update;
 pub mod store;
+pub mod workspace_api;
+pub mod workspace_git_api;
 
 use agentsdock_proto::{QuicServer, QuicServerConfig};
 use anyhow::Result;
