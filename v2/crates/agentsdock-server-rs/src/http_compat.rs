@@ -1,294 +1,275 @@
-use crate::store::ServerStore;
-use agentsdock_proto::{Backend, Job, Surface};
+use crate::auth_middleware::{
+    agents_server_cors_middleware, check_plain_http_auth, extract_ws_subprotocol_token,
+    is_bare_team_hub_mount, json_with_conditional_etag, select_ws_subprotocol,
+    should_skip_compression, unauthenticated_surface_or_terminal_browser_forbidden,
+    unsafe_mutation_gate_middleware, validate_strict_json_framing, AgentsServerCors, ApiError,
+    UnsafeMutationGate,
+};
+use crate::store::{is_hidden_from_session_list, public_session_summary, ServerStore};
+use crate::ws_close::{
+    close_ws_with_handshake, reject_ws_after_upgrade, WS_CLOSE_CONFLICT, WS_CLOSE_MISSING_PROTOCOL,
+    WS_CLOSE_NORMAL, WS_CLOSE_NOT_FOUND, WS_CLOSE_UNAUTHORIZED,
+};
+use agentsdock_core::timeline::client_safe_event;
+use agentsdock_proto::Backend;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
 
 pub fn build_router(store: Arc<ServerStore>) -> Router {
-    Router::new()
+    let state_dir = store.state_dir().to_path_buf();
+    let cors = Arc::new(AgentsServerCors::from_env(store.has_auth_token()));
+    let mutation_gate = UnsafeMutationGate::new();
+
+    let queue_coord = Arc::new(crate::queue_ops::QueueCoordinator::new(
+        store.clone(),
+        state_dir.clone(),
+    ));
+    let surfaces_store = Arc::new(crate::surfaces_folders::SurfacesFoldersStore::new(
+        store.clone(),
+        state_dir.clone(),
+    ));
+    store.set_surfaces_revision(surfaces_store.surfaces_revision());
+    store.set_folder_order_revision(surfaces_store.folder_order_revision());
+
+    let core_routes = Router::new()
         .route("/api/health", get(health))
+        .route("/api/host/diagnostics", get(host_diagnostics))
+        .route("/api/diagnostics/host", get(host_diagnostics))
+        .route("/api/runtime/catalog", get(runtime_catalog_route))
+        .route("/api/runtime-catalog", get(runtime_catalog_route))
+        .route(
+            "/api/admin/runtimes/:backend/update",
+            post(crate::runtime_update::update),
+        )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/sessions/:session_id",
             get(get_session).patch(patch_session).delete(delete_session),
         )
-        .route("/api/sessions/:session_id/turns", post(create_turn))
-        .route("/api/sessions/:session_id/stop", post(stop_session))
         .route("/api/sessions/:session_id/rewind", post(rewind_session))
         .route("/api/sessions/:session_id/fork", post(fork_session))
-        .route("/api/sessions/:session_id/events", get(session_events_ws))
-        .route(
-            "/api/sessions/:session_id/terminal/ws",
-            get(session_terminal_ws),
-        )
-        .route("/api/sessions/:session_id/terminal/resize", post(resize_terminal_route))
-        .route("/api/sessions/:session_id/terminal/windows", get(terminal_windows_route))
-        .route("/api/sessions/:session_id/terminal/action", post(terminal_action_route))
-        .route("/api/sessions/:session_id/terminal", delete(delete_terminal_route))
-        .route("/api/sessions/:session_id/tmux", get(list_tmux_panes_route))
-        .route("/api/sessions/:session_id/tmux/capture", get(capture_tmux_pane_route))
-        .route(
-            "/api/sessions/:session_id/ports/:remote_port/tunnel/ws",
-            get(port_tunnel_ws),
-        )
-        .route("/api/session-summaries/events", get(session_summaries_ws))
-        .route("/api/blobs/:sha256", get(get_blob))
-        .route("/api/search", get(search_history))
-        .route("/api/jobs", get(list_jobs).post(create_job))
-        .route("/api/surfaces", get(list_surfaces).post(create_surface))
-        .route("/api/surfaces/order", axum::routing::put(reorder_surfaces))
-        .route(
-            "/api/surfaces/:surface_id",
-            axum::routing::patch(patch_surface).delete(delete_surface),
-        )
-        .route("/api/group-chats", get(list_group_chats))
-        .route("/api/sessions/:session_id/pins", get(list_pins))
-        .route(
-            "/api/sessions/:session_id/pins/:pin_id",
-            axum::routing::put(put_pin).delete(delete_pin),
-        )
-        .route("/api/sessions/:session_id/files", get(list_session_files))
         .route("/api/sessions/:session_id/read", post(mark_session_read_route))
         .route("/api/sessions/:session_id/unread", post(mark_session_unread_route))
-        .route("/api/sessions/:session_id/emergency/acknowledge", post(ack_emergency_route))
-        .route("/api/sessions/:session_id/queue", get(list_queue))
-        .route("/api/sessions/:session_id/queue/:queued_id", delete(delete_queue_item))
-        .route("/api/sessions/:session_id/timeline-index", get(session_timeline_index))
+        .route("/api/sessions/:session_id/events", get(session_events_ws))
+        .route("/api/session-summaries/events", get(session_summaries_ws))
+        .route("/api/group-chats", get(list_group_chats))
+        .route(
+            "/api/sessions/:session_id/emergency/acknowledge",
+            post(ack_emergency_route),
+        )
         .route("/api/sessions/:session_id/side-chat", get(get_side_chat))
         .route("/api/sessions/:session_id/canvases", get(list_session_canvases))
-        .route("/api/sessions/:session_id/workspace", get(session_workspace_info))
-        .route("/api/sessions/:session_id/workspace/entries", get(session_workspace_entries))
-        .route("/api/sessions/:session_id/workspace/file", get(session_workspace_file))
-        .route("/api/sessions/:session_id/workspace/git/status", get(session_workspace_git_status))
-        .route("/api/sessions/:session_id/workspace/git/diff", get(session_workspace_git_diff))
-        .route("/api/folders/order", get(get_folder_order).put(put_folder_order))
-        .route("/api/admin/runtimes/:backend/update", post(crate::runtime_update::update))
-        .route("/api/runtime/catalog", get(runtime_catalog))
-        .route("/api/runtime-catalog", get(runtime_catalog))
-        .route("/api/admin/remote-servers", get(list_remote_servers).post(upsert_remote_server))
-        .route("/api/admin/remote-servers/:remote_id", delete(delete_remote_server))
-        .route("/api/local-sessions", get(list_local_sessions))
+        .route(
+            "/api/admin/remote-servers",
+            get(list_remote_servers).post(upsert_remote_server),
+        )
+        .route(
+            "/api/admin/remote-servers/:remote_id",
+            delete(delete_remote_server),
+        )
+        .with_state(store.clone());
+
+    core_routes
+        .merge(crate::host_monitor::connect_proof_router_with_token(
+            store.server_identity().to_string(),
+            store.auth_token().to_string(),
+        ))
+        .merge(crate::workspace_api::router(store.clone()))
+        .merge(crate::workspace_git_api::router(store.clone()))
+        .merge(crate::terminal_tmux::router(store.clone()))
+        .merge(crate::port_tunnel::router(store.clone()))
+        .merge(crate::queue_ops::router_with_state(queue_coord))
+        .merge(crate::files_api::router_with_state_dir(
+            store.clone(),
+            state_dir.clone(),
+        ))
+        .merge(crate::pins_api::router_with_state_dir(
+            store.clone(),
+            state_dir.clone(),
+        ))
+        .merge(crate::jobs_daemon::router_with_state_dir(
+            store.clone(),
+            state_dir.clone(),
+        ))
+        .merge(crate::search_export::router(store.clone()))
+        .merge(crate::local_sessions::router(store.clone()))
+        .merge(crate::surfaces_folders::router_with_state(surfaces_store))
+        .merge(crate::claude_runner::router(store.clone()))
+        .merge(crate::cursor_runner::router(store.clone()))
+        .merge(crate::provider_shared::router(store.clone()))
+        .merge(crate::codex_routes::router_with_config(
+            store.clone(),
+            state_dir.clone(),
+            crate::codex_app_server::active_codex_manager(),
+        ))
+        .merge(crate::gemini_history::router(store.clone()))
+        .merge(crate::gemini_skills::router_with_state_dir(
+            store.clone(),
+            state_dir,
+        ))
+        .fallback(json_not_found_fallback)
         .layer(CompressionLayer::new().gzip(true).zstd(true))
-        .with_state(store)
+        .layer(middleware::from_fn_with_state(
+            mutation_gate,
+            unsafe_mutation_gate_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            store.clone(),
+            global_security_and_framing_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            cors,
+            agents_server_cors_middleware,
+        ))
 }
 
-fn decode_base64url_utf8(input: &str) -> Option<String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in input.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            b'=' => continue,
-            _ => return None,
-        };
-        buf = (buf << 6) | (v as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
+async fn json_not_found_fallback() -> Response {
+    ApiError::not_found().into_response()
+}
+
+fn is_strict_json_framed_route(method: &Method, path: &str) -> bool {
+    if !matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/admin/restart"
+            | "/api/admin/claude/token"
+            | "/api/admin/provider-auth/import"
+            | "/api/agent/provider-tools/mcp"
+    ) || path.starts_with("/api/team-hub-server/")
+        || path.starts_with("/api/team-hub-secure/")
+}
+
+async fn global_security_and_framing_middleware(
+    State(store): State<Arc<ServerStore>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    if is_bare_team_hub_mount(&path) {
+        return ApiError::hub_not_found().into_response();
+    }
+    if unauthenticated_surface_or_terminal_browser_forbidden(
+        store.has_auth_token(),
+        &path,
+        req.headers(),
+    ) {
+        return ApiError::forbidden().into_response();
+    }
+    if is_strict_json_framed_route(req.method(), &path) {
+        if let Err(err) = validate_strict_json_framing(req.headers(), 1024 * 1024, 2, "API") {
+            return err.into_response();
         }
     }
-    String::from_utf8(out).ok()
+    // Strip Accept-Encoding before CompressionLayer on Range/connect-proof/media routes so
+    // uncompressed Content-Length and 206 Partial Content framing are preserved intact.
+    if should_skip_compression(&path) {
+        req.headers_mut().remove(header::ACCEPT_ENCODING);
+    }
+    let mut resp = next.run(req).await;
+    resp.headers_mut().remove(header::SERVER);
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=75"),
+        );
+    }
+    resp
 }
 
-fn extract_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(v) = headers.get("x-agentsdock-token").and_then(|v| v.to_str().ok()) {
-        return Some(v.to_string());
-    }
-    if let Some(v) = headers.get("x-zenithdock-token").and_then(|v| v.to_str().ok()) {
-        return Some(v.to_string());
-    }
-    if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = v.strip_prefix("Bearer ") {
-            return Some(tok.to_string());
-        }
-    }
-    if let Some(protos) = headers
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-    {
-        for p in protos.split(',').map(|s| s.trim()) {
-            if let Some(tok) = p.strip_prefix("agentsdock-token.") {
-                return Some(decode_base64url_utf8(tok).unwrap_or_else(|| tok.to_string()));
-            }
-        }
-    }
-    None
+fn check_http_auth(
+    store: &ServerStore,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), Response> {
+    let expected = store.has_auth_token().then(|| store.auth_token());
+    check_plain_http_auth(expected, headers, query_token).map_err(IntoResponse::into_response)
 }
 
-fn check_auth(store: &ServerStore, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if let Some(protos) = headers
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-    {
-        for p in protos.split(',').map(|s| s.trim()) {
-            if let Some(raw) = p.strip_prefix("agentsdock-token.") {
-                if store.authorize_token(Some(raw)) {
-                    return Ok(());
-                }
-                if let Some(decoded) = decode_base64url_utf8(raw) {
-                    if store.authorize_token(Some(&decoded)) {
-                        return Ok(());
-                    }
-                }
-            }
-        }
+fn check_ws_auth(store: &ServerStore, headers: &HeaderMap, query_token: Option<&str>) -> bool {
+    if !store.has_auth_token() {
+        return true;
     }
-    let tok = extract_token(headers);
-    if store.authorize_token(tok.as_deref()) {
-        Ok(())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
+    if check_plain_http_auth(Some(store.auth_token()), headers, query_token).is_ok() {
+        return true;
     }
+    extract_ws_subprotocol_token(headers)
+        .is_some_and(|(_, tok)| store.authorize_token(Some(&tok)))
 }
 
-fn json_with_etag(headers: &HeaderMap, value: &impl serde::Serialize) -> Response {
-    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    let etag = format!("W/\"{}\"", hex::encode(&Sha256::digest(&body)[..16]));
-    if let Some(inm) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-    {
-        if inm.split(',').any(|t| t.trim() == etag) {
-            return (
-                StatusCode::NOT_MODIFIED,
-                [
-                    (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
-                    (
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("private, no-cache"),
-                    ),
-                ],
-            )
-                .into_response();
-        }
-    }
-    (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-            (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-cache"),
-            ),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-async fn runtime_catalog(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let discovered = crate::providers::discover_installed_providers();
-    let cat = agentsdock_proto::RuntimeCatalogSnapshot::default();
-    let checked_at = chrono::Utc::now().to_rfc3339();
-    let mut backends = serde_json::Map::new();
-    for b in cat.backends {
-        let probe = discovered.get(b.backend.as_str());
-        let diagnostic = crate::providers::runtime_diagnostic_for(&b.backend, &checked_at);
-        let available = diagnostic
-            .get("available")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(b.available);
-        let version = probe.and_then(|p| p.version.clone());
-        let executable = probe.and_then(|p| p.executable.clone());
-        let (model_source, effort_source, perm_modes, default_perm) = match b.backend.as_str() {
-            "claude" => ("Claude CLI", "claude --help", None, None),
-            "codex" => ("codex CLI", "codex CLI", None, None),
-            "cursor" => (
-                "cursor-agent --list-models",
-                "none",
-                Some(vec!["default", "full_access", "plan"]),
-                Some("full_access"),
-            ),
-            "gemini" => (
-                "NVIDIA Inference Hub",
-                "none",
-                Some(vec!["default", "accept_edits", "plan", "full_access"]),
-                Some("full_access"),
-            ),
-            _ => (
-                if available { "opencode CLI" } else { "OpenCode runtime unavailable" },
-                "none",
-                Some(vec!["default", "full_access", "plan"]),
-                Some("full_access"),
-            ),
-        };
-        let mut entry = serde_json::json!({
-            "available": available,
-            "executable": executable,
-            "version": version,
-            "model_source": model_source,
-            "effort_source": effort_source,
-            "default_model": b.default_model,
-            "default_effort": b.default_effort,
-            "models": if available { b.models } else { Vec::new() },
-            "efforts": if available { b.efforts } else { Vec::new() },
-            "diagnostic": diagnostic,
-        });
-        if let (Some(modes), Some(def_mode)) = (perm_modes, default_perm) {
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert("permission_modes".into(), serde_json::json!(modes));
-                obj.insert("default_permission_mode".into(), serde_json::json!(def_mode));
-            }
-        }
-        backends.insert(b.backend.clone(), entry);
-    }
-    json_with_etag(
-        &headers,
-        &serde_json::json!({
-            "backends": backends,
-            "generated_at": checked_at
-        }),
-    )
-}
-
-async fn get_folder_order(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let order = store.get_folder_order().unwrap_or_default();
-    json_with_etag(&headers, &serde_json::json!({ "order": order, "revision": 1 }))
-}
-
-#[derive(Deserialize)]
-struct FolderOrderBody {
-    order: Vec<String>,
-}
-
-async fn put_folder_order(
+async fn runtime_catalog_route(
     State(store): State<Arc<ServerStore>>,
     headers: HeaderMap,
-    Json(body): Json<FolderOrderBody>,
+    Query(q): Query<crate::runtime_catalog::RuntimeCatalogQuery>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
-    let _ = store.set_folder_order(&body.order);
-    Json(serde_json::json!({ "order": body.order, "revision": 1 })).into_response()
+    if std::env::var("AGENTSDOCK_MOCK_PROVIDER").ok().as_deref() == Some("1") {
+        let checked_at = chrono::Utc::now().to_rfc3339();
+        let diags = crate::providers::runtime_diagnostics_snapshot();
+        let mut backends = serde_json::Map::new();
+        for name in ["claude", "codex", "cursor", "gemini", "opencode"] {
+            let diag = diags
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "status": "ready", "available": true }));
+            backends.insert(
+                name.into(),
+                serde_json::json!({
+                    "available": true,
+                    "models": [],
+                    "efforts": [],
+                    "model_source": "mock",
+                    "effort_source": "none",
+                    "default_model": null,
+                    "default_effort": null,
+                    "diagnostic": diag,
+                }),
+            );
+        }
+        return Json(serde_json::json!({
+            "generated_at": checked_at,
+            "backends": backends,
+        }))
+        .into_response();
+    }
+    Json(crate::runtime_catalog::get_runtime_catalog(q.refresh, q.handoff).await).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct HostDiagnosticsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn host_diagnostics(
+    State(store): State<Arc<ServerStore>>,
+    headers: HeaderMap,
+    Query(q): Query<HostDiagnosticsQuery>,
+) -> Response {
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
+    }
+    let body = match q.limit {
+        Some(limit) => crate::host_monitor::host_diagnostics_json_with_limit(store.state_dir(), limit),
+        None => crate::host_monitor::host_diagnostics_json(store.state_dir()),
+    };
+    Json(body).into_response()
 }
 
 async fn list_remote_servers(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     let servers = store.list_remote_servers();
     Json(serde_json::json!({ "servers": servers, "running_job_id": null })).into_response()
@@ -299,12 +280,12 @@ async fn upsert_remote_server(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     match store.upsert_remote_server(body) {
         Ok(servers) => Json(serde_json::json!({ "ok": true, "servers": servers })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 
@@ -313,57 +294,13 @@ async fn delete_remote_server(
     headers: HeaderMap,
     Path(remote_id): Path<String>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     match store.delete_remote_server(&remote_id) {
         Ok(servers) => Json(serde_json::json!({ "ok": true, "servers": servers })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
-}
-
-async fn session_timeline_index(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let Ok(Some(sess)) = store.get_session(&session_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let events = store.load_events_page(&session_id, 0, None, 2000).unwrap_or_default();
-    let landmarks: Vec<serde_json::Value> = events
-        .iter()
-        .filter(|e| matches!(e.event_type.as_str(), "turn_started" | "assistant_message" | "error"))
-        .map(|e| {
-            let (kind, title, raw) = match e.event_type.as_str() {
-                "turn_started" => ("user", "User", e.prompt.as_deref().unwrap_or("")),
-                "error" => ("error", "Error", e.message.as_deref().unwrap_or("")),
-                _ => ("assistant", "Assistant", e.text.as_deref().unwrap_or("")),
-            };
-            serde_json::json!({
-                "key": format!("{}:{}", kind, e.seq),
-                "kind": kind,
-                "start_seq": e.seq,
-                "end_seq": e.seq,
-                "title": title,
-                "preview": raw.chars().take(120).collect::<String>(),
-                "timestamp": e.ts,
-            })
-        })
-        .collect();
-    json_with_etag(
-        &headers,
-        &serde_json::json!({
-            "session_id": session_id,
-            "landmarks": landmarks,
-            "latest_seq": sess.latest_event_seq,
-            "event_count": events.len(),
-            "generated_at": chrono::Utc::now().to_rfc3339()
-        }),
-    )
 }
 
 async fn get_side_chat(
@@ -371,8 +308,8 @@ async fn get_side_chat(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     Json(serde_json::json!({
         "session_id": session_id,
@@ -388,259 +325,34 @@ async fn list_session_canvases(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     Json(serde_json::json!({ "session_id": session_id, "canvases": [] })).into_response()
 }
 
-fn session_workspace_root(store: &ServerStore, session_id: &str) -> Option<std::path::PathBuf> {
-    let cwd = store.get_session(session_id).ok().flatten()?.cwd?;
-    let p = std::path::PathBuf::from(cwd);
-    if p.is_dir() { Some(p) } else { None }
-}
-
-async fn session_workspace_info(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let Some(root) = session_workspace_root(&store, &session_id) else {
-        return (StatusCode::NOT_FOUND, "workspace not found").into_response();
-    };
-    Json(serde_json::json!({
-        "root": root.to_string_lossy(),
-        "exists": true,
-        "writable": true
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize)]
-struct WorkspaceEntriesQuery {
+#[derive(Deserialize, Default)]
+struct MarkReadBody {
     #[serde(default)]
-    path: String,
-    #[serde(default)]
-    offset: usize,
-    #[serde(default = "default_entries_limit")]
-    limit: usize,
-}
-fn default_entries_limit() -> usize { 200 }
-
-async fn session_workspace_entries(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Query(q): Query<WorkspaceEntriesQuery>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let Some(root) = session_workspace_root(&store, &session_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let target = if q.path.is_empty() { root.clone() } else { root.join(&q.path) };
-    let Ok(canon_root) = root.canonicalize() else { return StatusCode::NOT_FOUND.into_response(); };
-    let Ok(canon_target) = target.canonicalize() else { return StatusCode::NOT_FOUND.into_response(); };
-    if !canon_target.starts_with(&canon_root) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let mut entries = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&canon_target) {
-        for item in rd.flatten() {
-            let name = item.file_name().to_string_lossy().to_string();
-            let meta = item.metadata().ok();
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let rel = if q.path.is_empty() { name.clone() } else { format!("{}/{}", q.path.trim_end_matches('/'), name) };
-            entries.push(serde_json::json!({
-                "name": name,
-                "path": rel,
-                "kind": if is_dir { "directory" } else { "file" },
-                "size": meta.as_ref().map(|m| m.len()).unwrap_or(0)
-            }));
-        }
-    }
-    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    let total = entries.len();
-    let page: Vec<_> = entries.into_iter().skip(q.offset).take(q.limit).collect();
-    Json(serde_json::json!({ "path": q.path, "entries": page, "total": total })).into_response()
-}
-
-#[derive(Deserialize)]
-struct WorkspaceFileQuery {
-    path: String,
-}
-
-async fn session_workspace_file(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Query(q): Query<WorkspaceFileQuery>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let Some(root) = session_workspace_root(&store, &session_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(canon_root) = root.canonicalize() else { return StatusCode::NOT_FOUND.into_response(); };
-    let Ok(canon_file) = root.join(&q.path).canonicalize() else { return StatusCode::NOT_FOUND.into_response(); };
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if let Ok(meta) = std::fs::metadata(&canon_file) {
-        if meta.len() > 16 * 1024 * 1024 {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 16 MiB limit").into_response();
-        }
-    }
-    match std::fs::read_to_string(&canon_file) {
-        Ok(content) => Json(serde_json::json!({
-            "path": q.path,
-            "content": content,
-            "revision": format!("{}", content.len())
-        }))
-        .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn session_workspace_git_status(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let Some(root) = session_workspace_root(&store, &session_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match agentsdock_core::features::WorkspaceGitEngine::snapshot(&root) {
-        Ok(snap) => Json(snap).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn session_workspace_git_diff(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Query(q): Query<WorkspaceFileQuery>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let Some(root) = session_workspace_root(&store, &session_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let out = std::process::Command::new("git")
-        .args(["diff", "--", &q.path])
-        .current_dir(&root)
-        .output();
-    let diff = out
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    Json(serde_json::json!({ "path": q.path, "diff": diff })).into_response()
-}
-
-async fn list_local_sessions(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    Json(serde_json::json!({ "candidates": [] })).into_response()
-}
-
-async fn list_session_files(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let files = store.list_files(&session_id).unwrap_or_default();
-    let total = files.len();
-    Json(serde_json::json!({ "files": files, "total": total })).into_response()
-}
-
-async fn put_pin(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path((session_id, pin_id)): Path<(String, String)>,
-    Json(mut pin): Json<agentsdock_proto::PinnedItem>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    pin.session_id = session_id.clone();
-    pin.id = pin_id;
-    let _ = store.upsert_pin(&pin);
-    let items = store.list_pins(&session_id).unwrap_or_default();
-    let revision = if items.is_empty() { 0 } else { 1 };
-    let updated_at = if items.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(chrono::Utc::now().to_rfc3339())
-    };
-    Json(serde_json::json!({
-        "items": items,
-        "pins": items,
-        "revision": revision,
-        "updatedAt": updated_at,
-        "capabilityVersion": 1
-    }))
-    .into_response()
-}
-
-async fn delete_pin(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path((session_id, pin_id)): Path<(String, String)>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let _ = store.delete_pin(&session_id, &pin_id);
-    let items = store.list_pins(&session_id).unwrap_or_default();
-    let revision = if items.is_empty() { 0 } else { 1 };
-    let updated_at = if items.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(chrono::Utc::now().to_rfc3339())
-    };
-    Json(serde_json::json!({
-        "items": items,
-        "pins": items,
-        "revision": revision,
-        "updatedAt": updated_at,
-        "capabilityVersion": 1
-    }))
-    .into_response()
+    last_read_agent_event_seq: Option<i64>,
 }
 
 async fn mark_session_read_route(
     State(store): State<Arc<ServerStore>>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
+    body: Option<Json<MarkReadBody>>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
-    let latest = store
-        .get_session(&session_id)
-        .ok()
-        .flatten()
-        .map(|s| s.latest_agent_event_seq)
-        .unwrap_or(0);
-    match store.patch_session(
-        &session_id,
-        &serde_json::json!({ "manual_unread": false, "last_read_agent_event_seq": latest }),
-    ) {
+    let req_seq = body.and_then(|Json(b)| b.last_read_agent_event_seq);
+    match store.mark_session_read(&session_id, req_seq) {
         Ok(s) => Json(serde_json::json!({ "session": s })).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) if e.to_string().contains("initializing") => {
+            ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response()
+        }
+        Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }
 }
 
@@ -649,12 +361,15 @@ async fn mark_session_unread_route(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
-    match store.patch_session(&session_id, &serde_json::json!({ "manual_unread": true })) {
+    match store.mark_session_unread(&session_id) {
         Ok(s) => Json(serde_json::json!({ "session": s })).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) if e.to_string().contains("initializing") => {
+            ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response()
+        }
+        Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }
 }
 
@@ -663,23 +378,36 @@ async fn ack_emergency_route(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     match store.get_session(&session_id) {
         Ok(Some(s)) => Json(serde_json::json!({ "session": s })).into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => ApiError::not_found().into_response(),
     }
 }
 
 async fn health(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
-    match store.health() {
-        Ok(h) => json_with_etag(&headers, &h),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    // Omit ETag on /api/health so live active_runs / memory / revision probes are never 304-cached.
+    match store.health_json() {
+        Ok(h) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(h),
+        )
+            .into_response(),
+        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[derive(Deserialize)]
@@ -693,8 +421,8 @@ async fn list_sessions(
     headers: HeaderMap,
     Query(q): Query<ListSessionsQuery>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     if q.summary {
         match store.list_sessions_summary_http_cached() {
@@ -708,6 +436,7 @@ async fn list_sessions(
                             StatusCode::NOT_MODIFIED,
                             [
                                 (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
+                                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
                                 (
                                     header::CACHE_CONTROL,
                                     HeaderValue::from_static("private, no-cache"),
@@ -725,6 +454,7 @@ async fn list_sessions(
                             HeaderValue::from_static("application/json"),
                         ),
                         (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
+                        (header::VARY, HeaderValue::from_static("Accept-Encoding")),
                         (
                             header::CACHE_CONTROL,
                             HeaderValue::from_static("private, no-cache"),
@@ -734,17 +464,23 @@ async fn list_sessions(
                 )
                     .into_response();
             }
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
     match store.list_sessions() {
-        Ok(sessions) => json_with_etag(&headers, &serde_json::json!({ "sessions": sessions })),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(sessions) => json_with_conditional_etag(
+            "/api/sessions",
+            &headers,
+            &serde_json::json!({ "sessions": sessions }),
+        ),
+        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 #[derive(Deserialize)]
 struct CreateSessionBody {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -757,6 +493,16 @@ struct CreateSessionBody {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    provider_session_id: Option<String>,
+    #[serde(default)]
+    subagent_limit: Option<i64>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 async fn create_session(
@@ -764,20 +510,81 @@ async fn create_session(
     headers: HeaderMap,
     Json(body): Json<CreateSessionBody>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
+    }
+    if let Some(ref sid) = body.id {
+        if !is_valid_session_id(sid) {
+            return ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "Invalid session id").into_response();
+        }
+    }
+    let resolved_cwd = match body.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if !std::path::Path::new(raw).is_dir() {
+                return ApiError::detail(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Working directory does not exist: {raw}"),
+                )
+                .into_response();
+            }
+            Some(raw.to_string())
+        }
+        None => Some(store.default_cwd().to_string_lossy().into_owned()),
+    };
+    if let Some(limit) = body.subagent_limit {
+        if let Err((status, msg)) = crate::local_sessions::validate_session_subagent_limit(
+            body.backend,
+            None,
+            Some(limit),
+        ) {
+            return ApiError::detail(status, msg).into_response();
+        }
     }
     match store.create_session(
-        None,
+        body.id,
         body.title,
         body.backend,
         body.folder,
-        body.cwd,
+        resolved_cwd,
         body.model,
         body.effort,
     ) {
-        Ok(s) => (StatusCode::OK, Json(serde_json::json!({ "session": s, "id": s.id }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Ok(mut s) => {
+            let mut patch = serde_json::Map::new();
+            if let Some(pm) = body.permission_mode {
+                patch.insert("permission_mode".into(), serde_json::json!(pm));
+            }
+            if let Some(sp) = body.system_prompt {
+                patch.insert("system_prompt".into(), serde_json::json!(sp));
+            }
+            if let Some(psid) = body.provider_session_id {
+                patch.insert("provider_session_id".into(), serde_json::json!(psid));
+            }
+            if let Some(sl) = body.subagent_limit {
+                patch.insert("subagent_limit".into(), serde_json::json!(sl));
+            }
+            for k in [
+                "claude_permission_mode", "cursor_permission_mode", "gemini_permission_mode",
+                "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
+                "auto_title_enabled", "provider_jobs_access",
+            ] {
+                if let Some(v) = body.extra.get(k) {
+                    patch.insert(k.into(), v.clone());
+                }
+            }
+            if !patch.is_empty() {
+                if let Ok(updated) = store.patch_session(&s.id, &serde_json::Value::Object(patch)) {
+                    s = updated;
+                }
+            }
+            let _ = crate::surfaces_folders::SurfacesFoldersStore::new(
+                store.clone(),
+                store.state_dir().to_path_buf(),
+            )
+            .remember_folder(s.folder.as_deref());
+            (StatusCode::OK, Json(serde_json::json!({ "session": s, "id": s.id }))).into_response()
+        }
+        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 
@@ -789,6 +596,8 @@ struct SessionPageQuery {
     before: Option<i64>,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    skeleton: bool,
 }
 fn default_limit() -> usize {
     200
@@ -800,36 +609,36 @@ async fn get_session(
     Path(session_id): Path<String>,
     Query(q): Query<SessionPageQuery>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     let Ok(Some(mut session)) = store.get_session(&session_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return ApiError::not_found().into_response();
     };
     let latest_seq = session
         .latest_event_seq
         .max(store.max_event_seq(&session_id).unwrap_or(0));
     session.latest_event_seq = latest_seq;
+    let limit = q.limit.clamp(1, 1000);
+    let files = store.list_files(&session_id).unwrap_or_default();
     if q.after == 0 {
-        let fetch_limit = q.limit.saturating_add(1);
-        match store.load_events_page_raw_json(&session_id, q.before, fetch_limit) {
-            Ok(mut raw_events) => {
-                let mut has_more = raw_events.len() > q.limit;
-                if has_more {
-                    raw_events.remove(0);
-                }
+        match store.load_events_page_raw_json_with_options(&session_id, q.before, limit, q.skeleton) {
+            Ok(raw_events) => {
                 let total = raw_events.len();
                 let window_count = store
                     .count_events_window(&session_id, 0, q.before)
-                    .unwrap_or(total + usize::from(has_more));
+                    .unwrap_or(total);
                 let events_omitted_before = window_count.saturating_sub(total);
-                has_more = events_omitted_before > 0;
+                let has_more = events_omitted_before > 0;
                 let sess_json = serde_json::to_string(&session).unwrap_or_else(|_| "{}".into());
                 let queued_json = serde_json::to_string(&store.list_queued(&session_id).unwrap_or_default())
                     .unwrap_or_else(|_| "[]".into());
+                let files_json = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
                 let pins_json = serde_json::to_string(&store.list_pins(&session_id).unwrap_or_default())
                     .unwrap_or_else(|_| "[]".into());
-                let mut out = String::with_capacity(sess_json.len() + raw_events.iter().map(|s| s.len() + 1).sum::<usize>() + 224);
+                let mut out = String::with_capacity(
+                    sess_json.len() + raw_events.iter().map(|s| s.len() + 1).sum::<usize>() + files_json.len() + 256,
+                );
                 out.push_str(r#"{"session":"#);
                 out.push_str(&sess_json);
                 out.push_str(r#","events":["#);
@@ -849,7 +658,9 @@ async fn get_session(
                 out.push_str(if has_more { "true" } else { "false" });
                 out.push_str(r#","queued_turns":"#);
                 out.push_str(&queued_json);
-                out.push_str(r#","files":[],"pins":"#);
+                out.push_str(r#","files":"#);
+                out.push_str(&files_json);
+                out.push_str(r#","pins":"#);
                 out.push_str(&pins_json);
                 out.push_str(r#","latest_seq":"#);
                 out.push_str(&latest_seq.to_string());
@@ -857,54 +668,41 @@ async fn get_session(
                 return (
                     StatusCode::OK,
                     [
-                        (
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static("application/json"),
-                        ),
-                        (
-                            header::CACHE_CONTROL,
-                            HeaderValue::from_static("private, no-cache"),
-                        ),
+                        (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                        (header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache")),
                     ],
                     out,
                 )
                     .into_response();
             }
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
-    let fetch_limit = q.limit.saturating_add(1);
-    match store.load_events_page(&session_id, q.after, q.before, fetch_limit) {
-        Ok(mut events) => {
-            let mut has_more = events.len() > q.limit;
-            if has_more {
-                events.truncate(q.limit);
-            }
+    match store.load_events_page_with_options(&session_id, q.after, q.before, limit, q.skeleton) {
+        Ok(events) => {
             let window_count = store
                 .count_events_window(&session_id, q.after, q.before)
-                .unwrap_or(events.len() + usize::from(has_more));
+                .unwrap_or(events.len());
             let events_omitted_after = window_count.saturating_sub(events.len());
-            has_more = events_omitted_after > 0;
+            let has_more = events_omitted_after > 0;
             let queued_turns = store.list_queued(&session_id).unwrap_or_default();
             let pins = store.list_pins(&session_id).unwrap_or_default();
-            json_with_etag(
-                &headers,
-                &serde_json::json!({
-                    "session": session,
-                    "events": events,
-                    "total": events.len(),
-                    "event_count": window_count,
-                    "events_omitted_before": 0,
-                    "events_omitted_after": events_omitted_after,
-                    "has_more": has_more,
-                    "queued_turns": queued_turns,
-                    "files": [],
-                    "pins": pins,
-                    "latest_seq": latest_seq
-                }),
-            )
+            Json(serde_json::json!({
+                "session": session,
+                "events": events,
+                "total": events.len(),
+                "event_count": window_count,
+                "events_omitted_before": 0,
+                "events_omitted_after": events_omitted_after,
+                "has_more": has_more,
+                "queued_turns": queued_turns,
+                "files": files,
+                "pins": pins,
+                "latest_seq": latest_seq
+            }))
+            .into_response()
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -914,12 +712,40 @@ async fn patch_session(
     Path(session_id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
+    let Ok(Some(existing)) = store.get_session(&session_id) else {
+        return ApiError::not_found().into_response();
+    };
+    if let Some(req_backend) = body.get("backend") {
+        if let Ok(b) = serde_json::from_value::<Backend>(req_backend.clone()) {
+            if b != existing.backend && (existing.running || existing.backend_locked) {
+                return ApiError::detail(
+                    StatusCode::CONFLICT,
+                    "Cannot switch backend while session is busy or already started",
+                )
+                .into_response();
+            }
+        }
+    }
+    let archiving = body.get("archived").and_then(|v| v.as_bool()) == Some(true) && !existing.archived;
     match store.patch_session(&session_id, &body) {
-        Ok(s) => (StatusCode::OK, Json(serde_json::json!({ "session": s }))).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Ok(s) => {
+            if body.get("folder").is_some() {
+                let _ = crate::surfaces_folders::SurfacesFoldersStore::new(
+                    store.clone(),
+                    store.state_dir().to_path_buf(),
+                )
+                .remember_folder(s.folder.as_deref());
+            }
+            if archiving {
+                store.close_pty(&session_id);
+                let _ = crate::port_tunnel::retire_session_tunnels(&session_id).await;
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "session": s }))).into_response()
+        }
+        Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }
 }
 
@@ -928,67 +754,27 @@ async fn delete_session(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
-    match store.delete_session(&session_id) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    match store.delete_session_checked(&session_id) {
+        Ok(true) => {
+            let _ = crate::port_tunnel::retire_session_tunnels(&session_id).await;
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "deleted": true }))).into_response()
+        }
+        Ok(false) => ApiError::not_found().into_response(),
+        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-}
-
-#[derive(Deserialize)]
-struct TurnBody {
-    prompt: String,
-    #[serde(default)]
-    client_request_id: Option<String>,
-}
-
-async fn create_turn(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Json(body): Json<TurnBody>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    match store.admit_turn(&session_id, body.prompt, body.client_request_id.as_deref()) {
-        Ok((run_id, deduplicated)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "run_id": run_id, "deduplicated": deduplicated })),
-        )
-            .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn stop_session(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let killed = store.stop_active_run(&session_id);
-    if !killed {
-        let _ = store.append_event(
-            &session_id,
-            agentsdock_proto::Event {
-                event_type: "turn_stopped".into(),
-                message: Some("Stopped".into()),
-                ..Default::default()
-            },
-            4096,
-        );
-    }
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "stopped": true, "killed_process": killed }))).into_response()
 }
 
 #[derive(Deserialize)]
 struct RewindBody {
-    through_seq: i64,
+    #[serde(default)]
+    through_seq: Option<i64>,
+    #[serde(default)]
+    to_seq: Option<i64>,
+    #[serde(default)]
+    expected_latest_seq: Option<i64>,
 }
 
 async fn rewind_session(
@@ -997,12 +783,29 @@ async fn rewind_session(
     Path(session_id): Path<String>,
     Json(body): Json<RewindBody>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
-    match store.rewind_session(&session_id, body.through_seq) {
-        Ok(deleted) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "deleted": deleted }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    let Ok(Some(sess)) = store.get_session(&session_id) else {
+        return ApiError::not_found().into_response();
+    };
+    if sess.running {
+        return ApiError::rewind_provider_busy(2, "Cannot rewind while a turn is running").into_response();
+    }
+    if let Some(expected) = body.expected_latest_seq {
+        if expected != sess.latest_event_seq {
+            return ApiError::stale_latest_seq(expected, sess.latest_event_seq).into_response();
+        }
+    }
+    let Some(target_seq) = body.through_seq.or(body.to_seq) else {
+        return ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "through_seq or to_seq is required").into_response();
+    };
+    match store.rewind_session(&session_id, target_seq) {
+        Ok(deleted) => {
+            let updated = store.get_session(&session_id).ok().flatten();
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "deleted": deleted, "session": updated }))).into_response()
+        }
+        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 
@@ -1020,261 +823,31 @@ async fn fork_session(
     Path(session_id): Path<String>,
     Json(body): Json<ForkBody>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
     match store.fork_session(&session_id, body.through_seq, body.title) {
         Ok(s) => (StatusCode::OK, Json(serde_json::json!({ "session": s }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) if e.to_string().contains("not found") => ApiError::not_found().into_response(),
+        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
-}
-
-async fn get_blob(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(sha256): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    match store.get_blob(&sha256) {
-        Ok(Some(bytes)) => (
-            StatusCode::OK,
-            [(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=31536000, immutable"),
-            )],
-            bytes,
-        )
-            .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct SearchQuery {
-    q: String,
-    #[serde(default)]
-    session_id: Option<String>,
-}
-
-async fn search_history(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Query(q): Query<SearchQuery>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    match store.search_fts(&q.q, q.session_id.as_deref(), 50) {
-        Ok(hits) => Json(serde_json::json!({ "results": hits })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
-async fn list_jobs(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    json_with_etag(&headers, &serde_json::json!({ "jobs": store.list_jobs().unwrap_or_default() }))
-}
-
-async fn create_job(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Json(job): Json<Job>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    match store.upsert_job(&job) {
-        Ok(()) => Json(serde_json::json!({ "job": job })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn list_surfaces(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    json_with_etag(
-        &headers,
-        &serde_json::json!({ "surfaces": store.list_surfaces().unwrap_or_default(), "revision": 1 }),
-    )
-}
-
-#[derive(Deserialize)]
-struct CreateSurfaceBody {
-    #[serde(default)]
-    id: Option<String>,
-    kind: String,
-    #[serde(default = "default_surface_folder")]
-    folder: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    page_title: Option<String>,
-}
-fn default_surface_folder() -> String {
-    "General".into()
-}
-
-async fn create_surface(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Json(body): Json<CreateSurfaceBody>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let now = chrono::Utc::now().to_rfc3339();
-    let prefix = if body.kind == "terminal" { "term_" } else { "browser_" };
-    let id = body.id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        format!("{}{}", prefix, &uuid::Uuid::new_v4().simple().to_string()[..12])
-    });
-    let surface = Surface {
-        id,
-        kind: body.kind,
-        name: body.name,
-        folder: body.folder,
-        cwd: body.cwd,
-        url: body.url,
-        page_title: body.page_title,
-        created_at: now.clone(),
-        updated_at: now,
-    };
-    match store.upsert_surface(&surface) {
-        Ok(()) => Json(serde_json::json!({ "surface": surface })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn patch_surface(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(surface_id): Path<String>,
-    Json(patch): Json<serde_json::Value>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let surfaces = store.list_surfaces().unwrap_or_default();
-    let Some(mut surf) = surfaces.into_iter().find(|s| s.id == surface_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if let Some(v) = patch.get("name") {
-        surf.name = v.as_str().map(ToString::to_string);
-    }
-    if let Some(v) = patch.get("folder").and_then(|v| v.as_str()) {
-        surf.folder = v.to_string();
-    }
-    if let Some(v) = patch.get("cwd") {
-        surf.cwd = v.as_str().map(ToString::to_string);
-    }
-    if let Some(v) = patch.get("url") {
-        surf.url = v.as_str().map(ToString::to_string);
-    }
-    if let Some(v) = patch.get("page_title") {
-        surf.page_title = v.as_str().map(ToString::to_string);
-    }
-    surf.updated_at = chrono::Utc::now().to_rfc3339();
-    match store.upsert_surface(&surf) {
-        Ok(()) => Json(serde_json::json!({ "surface": surf })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn delete_surface(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(surface_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    match store.delete_surface(&surface_id) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
-async fn reorder_surfaces(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Json(_body): Json<serde_json::Value>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    Json(serde_json::json!({ "surfaces": store.list_surfaces().unwrap_or_default(), "revision": 1 })).into_response()
 }
 
 async fn list_group_chats(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_http_auth(&store, &headers, None) {
+        return resp;
     }
-    json_with_etag(
-        &headers,
-        &serde_json::json!({ "group_chats": store.list_group_chats().unwrap_or_default() }),
-    )
+    Json(serde_json::json!({ "group_chats": store.list_group_chats().unwrap_or_default() })).into_response()
 }
 
-async fn list_pins(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let items = store.list_pins(&session_id).unwrap_or_default();
-    let revision = if items.is_empty() { 0 } else { 1 };
-    let updated_at = if items.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(chrono::Utc::now().to_rfc3339())
-    };
-    Json(serde_json::json!({
-        "items": items,
-        "pins": items,
-        "revision": revision,
-        "updatedAt": updated_at,
-        "capabilityVersion": 1
-    }))
-    .into_response()
-}
-
-async fn list_queue(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    Json(serde_json::json!({ "queue": store.list_queued(&session_id).unwrap_or_default() })).into_response()
-}
-
-async fn delete_queue_item(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path((_session_id, _queued_id)): Path<(String, String)>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    Json(serde_json::json!({ "ok": true })).into_response()
-}
-
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct EventsWsQuery {
     #[serde(default)]
     after: i64,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    skeleton: bool,
 }
 
 async fn session_events_ws(
@@ -1284,11 +857,35 @@ async fn session_events_ws(
     Path(session_id): Path<String>,
     Query(q): Query<EventsWsQuery>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
+    let expected_tok = store.has_auth_token().then(|| store.auth_token());
+    let selected_proto = select_ws_subprotocol(&headers, Some("agentsdock-events-v1"), expected_tok);
+    let reject_proto = selected_proto.as_deref().map(|_| "agentsdock-events-v1");
+
+    if !check_ws_auth(&store, &headers, q.token.as_deref()) {
+        return reject_ws_after_upgrade(ws, WS_CLOSE_UNAUTHORIZED, "Unauthorized", reject_proto);
     }
-    ws.protocols(["agentsdock-events-v1"])
-        .on_upgrade(move |socket| handle_events_ws(socket, store, session_id, q.after))
+    let Some(sess) = store.get_session(&session_id).ok().flatten() else {
+        return reject_ws_after_upgrade(ws, WS_CLOSE_NOT_FOUND, "Session not found", reject_proto);
+    };
+    if sess.extra.get("_fork_initializing").and_then(|v| v.as_bool()) == Some(true) {
+        return reject_ws_after_upgrade(ws, WS_CLOSE_CONFLICT, "Session is initializing", reject_proto);
+    }
+    let upgrade = match selected_proto {
+        Some(proto) => ws.protocols([proto]),
+        None => ws.protocols(["agentsdock-events-v1"]),
+    };
+    upgrade.on_upgrade(move |socket| handle_events_ws(socket, store, session_id, q.after, q.skeleton))
+}
+
+fn is_ephemeral_ws_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "reasoning_summary_stream"
+            | "provider_runtime_changed"
+            | "provider_usage_changed"
+            | "timeline_pins_changed"
+            | "side_chat_updated"
+    )
 }
 
 async fn handle_events_ws(
@@ -1296,460 +893,227 @@ async fn handle_events_ws(
     store: Arc<ServerStore>,
     session_id: String,
     after: i64,
+    skeleton: bool,
 ) {
+    // Subscribe BEFORE reading catchup so zero live events are missed across the boundary.
     let mut rx = store.subscribe_session(&session_id);
-    if let Ok(catchup) = store.load_events_page(&session_id, after, None, 500) {
-        for ev in catchup {
+    let mut last_sent_seq = after.max(0);
+
+    // Full catchup pagination beyond 500 events.
+    loop {
+        let Ok(page) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, skeleton) else {
+            break;
+        };
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        for ev in page {
+            if ev.seq <= last_sent_seq {
+                continue;
+            }
+            last_sent_seq = ev.seq;
             if let Ok(txt) = serde_json::to_string(&ev) {
                 if socket.send(Message::Text(txt)).await.is_err() {
                     return;
                 }
             }
         }
+        if page_len < 500 {
+            break;
+        }
     }
-    while let Ok(ev) = rx.recv().await {
-        if let Ok(txt) = serde_json::to_string(&ev) {
-            if socket.send(Message::Text(txt)).await.is_err() {
-                break;
+
+    loop {
+        tokio::select! {
+            ws_msg = socket.recv() => {
+                match ws_msg {
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                }
+            }
+            ev_res = rx.recv() => {
+                match ev_res {
+                    Ok(ev) => {
+                        if ev.server_internal || ev.event_type == "_event_sequence_checkpoint" {
+                            continue;
+                        }
+                        if !is_ephemeral_ws_event(&ev.event_type) && ev.seq > 0 {
+                            if ev.seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = ev.seq;
+                        }
+                        let mut safe = client_safe_event(&ev);
+                        if !skeleton {
+                            store.rehydrate_event_output(&mut safe);
+                        }
+                        if let Ok(txt) = serde_json::to_string(&safe) {
+                            if socket.send(Message::Text(txt)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Resync missed events from SQLite instead of disconnecting the viewer.
+                        loop {
+                            let Ok(missed) = store.load_events_page_with_options(&session_id, last_sent_seq, None, 500, skeleton) else {
+                                break;
+                            };
+                            if missed.is_empty() {
+                                break;
+                            }
+                            let len = missed.len();
+                            for ev in missed {
+                                if ev.seq <= last_sent_seq {
+                                    continue;
+                                }
+                                last_sent_seq = ev.seq;
+                                if let Ok(txt) = serde_json::to_string(&ev) {
+                                    if socket.send(Message::Text(txt)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            if len < 500 {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     }
+    close_ws_with_handshake(socket, WS_CLOSE_NORMAL, "").await;
+}
+
+#[derive(Deserialize, Default)]
+struct SummariesWsQuery {
+    #[serde(default)]
+    token: Option<String>,
 }
 
 async fn session_summaries_ws(
     ws: WebSocketUpgrade,
     State(store): State<Arc<ServerStore>>,
     headers: HeaderMap,
+    Query(q): Query<SummariesWsQuery>,
 ) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    ws.protocols([
+    let offered: Vec<String> = headers
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let expected_tok = store.has_auth_token().then(|| store.auth_token());
+    let supported = [
         "agentsdock-session-summaries-v3",
         "agentsdock-session-summaries-v2",
         "agentsdock-session-summaries-v1",
-    ])
-    .on_upgrade(move |mut socket| async move {
+    ];
+    let matched_version = supported
+        .iter()
+        .copied()
+        .find(|p| offered.iter().any(|o| o == p));
+    let non_token_offered = offered
+        .iter()
+        .any(|p| !p.starts_with("agentsdock-token."));
+
+    if !check_ws_auth(&store, &headers, q.token.as_deref()) {
+        return reject_ws_after_upgrade(ws, WS_CLOSE_UNAUTHORIZED, "Unauthorized", matched_version);
+    }
+    if non_token_offered && matched_version.is_none() {
+        return reject_ws_after_upgrade(ws, WS_CLOSE_MISSING_PROTOCOL, "Unsupported summary protocol", None);
+    }
+    let selected = matched_version
+        .map(ToString::to_string)
+        .or_else(|| select_ws_subprotocol(&headers, None, expected_tok));
+    let send_folder_order = matches!(
+        matched_version,
+        Some("agentsdock-session-summaries-v2" | "agentsdock-session-summaries-v3")
+    );
+    let upgrade = match selected {
+        Some(proto) => ws.protocols([proto]),
+        None => ws.protocols(supported),
+    };
+    upgrade.on_upgrade(move |mut socket| async move {
         let server_identity = store.server_identity().to_string();
         let mut rx = store.subscribe_summaries();
-        while let Ok(sess) = rx.recv().await {
-            let summary = crate::store::project_session_summary(&sess);
-            let pkt = serde_json::json!({
-                "type": "session_summary",
+        if send_folder_order {
+            let sf = crate::surfaces_folders::SurfacesFoldersStore::new(
+                store.clone(),
+                store.state_dir().to_path_buf(),
+            );
+            let (order, rev) = sf.get_folder_order();
+            let frame = serde_json::json!({
+                "type": "folder_order",
                 "server_identity": server_identity,
-                "session": summary
+                "order": order,
+                "revision": rev,
             });
-            if socket.send(Message::Text(pkt.to_string())).await.is_err() {
-                break;
+            if socket.send(Message::Text(frame.to_string())).await.is_err() {
+                return;
             }
         }
-    })
-}
-
-#[derive(Deserialize)]
-struct TerminalWsQuery {
-    #[serde(default = "default_cols")]
-    columns: u16,
-    #[serde(default = "default_rows")]
-    rows: u16,
-    #[serde(default)]
-    screen_diff: bool,
-    #[serde(default)]
-    cwd: Option<String>,
-}
-fn default_cols() -> u16 {
-    120
-}
-fn default_rows() -> u16 {
-    36
-}
-
-async fn session_terminal_ws(
-    ws: WebSocketUpgrade,
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Query(q): Query<TerminalWsQuery>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let cwd = q
-        .cwd
-        .or_else(|| {
-            store
-                .get_session(&session_id)
-                .ok()
-                .flatten()
-                .and_then(|s| s.cwd)
-        })
-        .or_else(|| {
-            store
-                .list_surfaces()
-                .ok()
-                .and_then(|list| list.into_iter().find(|s| s.id == session_id))
-                .and_then(|s| s.cwd)
-        });
-    ws.protocols(["agentsdock-terminal-v1"])
-        .on_upgrade(move |socket| {
-            handle_terminal_ws(socket, store, session_id, cwd, q.columns, q.rows, q.screen_diff)
-        })
-}
-
-async fn handle_terminal_ws(
-    mut socket: WebSocket,
-    store: Arc<ServerStore>,
-    session_id: String,
-    cwd: Option<String>,
-    cols: u16,
-    rows: u16,
-    screen_diff: bool,
-) {
-    let Ok(pty) = store.get_or_spawn_pty(&session_id, cols, rows, cwd.as_deref()) else {
-        return;
-    };
-    let mut raw_rx = pty.subscribe_raw();
-    let replay = pty.scrollback_snapshot();
-    let _ = socket
-        .send(Message::Text(
-            serde_json::json!({
-                "type": "ready",
-                "session_id": session_id,
-                "name": session_id,
-                "columns": cols,
-                "rows": rows,
-                "replay_bytes": replay.len(),
-                "screen_diff": screen_diff
-            })
-            .to_string(),
-        ))
-        .await;
-
-    if !screen_diff && !replay.is_empty() {
-        let _ = socket.send(Message::Binary(replay)).await;
-    }
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
-    if screen_diff {
-        let initial = pty.take_screen_diff(true);
-        if let Ok(txt) = serde_json::to_string(&initial) {
-            let _ = socket.send(Message::Text(txt)).await;
-        }
-    }
-
-    loop {
-        tokio::select! {
-            msg = socket.recv() => {
-                match msg {
-                    Some(Ok(Message::Binary(b))) => {
-                        let _ = pty.write_input(&b);
-                    }
-                    Some(Ok(Message::Text(txt))) => {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                            match v.get("type").and_then(|t| t.as_str()) {
-                                Some("resize") => {
-                                    let c = v.get("columns").and_then(|x| x.as_u64()).unwrap_or(cols as u64) as u16;
-                                    let r = v.get("rows").and_then(|x| x.as_u64()).unwrap_or(rows as u64) as u16;
-                                    let _ = pty.resize(c, r);
-                                }
-                                Some("input") => {
-                                    if let Some(d) = v.get("data").and_then(|x| x.as_str()) {
-                                        let _ = pty.write_input(d.as_bytes());
-                                    }
-                                }
-                                Some("ack") => {}
-                                _ => {}
+        loop {
+            tokio::select! {
+                ws_msg = socket.recv() => {
+                    match ws_msg {
+                        Some(Ok(Message::Ping(p))) => {
+                            if socket.send(Message::Pong(p)).await.is_err() {
+                                break;
                             }
                         }
-                    }
-                    _ => break,
-                }
-            }
-            out = raw_rx.recv(), if !screen_diff => {
-                match out {
-                    Ok(bytes) => {
-                        if socket.send(Message::Binary(bytes)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let snap = pty.scrollback_snapshot();
-                        let _ = socket.send(Message::Text(serde_json::json!({
-                            "type": "resync",
-                            "replay_bytes": snap.len()
-                        }).to_string())).await;
-                        if !snap.is_empty() {
-                            let _ = socket.send(Message::Binary(snap)).await;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            _ = tick.tick(), if screen_diff => {
-                let diff = pty.take_screen_diff(false);
-                if !diff.changed_rows.is_empty() {
-                    if let Ok(txt) = serde_json::to_string(&diff) {
-                        if socket.send(Message::Text(txt)).await.is_err() {
-                            break;
-                        }
+                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {}
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     }
                 }
-            }
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct ResizeBody {
-    columns: u16,
-    rows: u16,
-}
-
-async fn resize_terminal_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Json(body): Json<ResizeBody>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    if let Some(pty) = store.get_pty(&session_id) {
-        let _ = pty.resize(body.columns, body.rows);
-    }
-    Json(serde_json::json!({ "ok": true })).into_response()
-}
-
-async fn terminal_windows_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let alive = store.get_pty(&session_id).map(|p| p.is_alive()).unwrap_or(false);
-    Json(serde_json::json!({
-        "session_id": session_id,
-        "windows": if alive {
-            vec![serde_json::json!({ "index": 0, "id": "@0", "name": "shell", "active": true })]
-        } else {
-            Vec::new()
-        }
-    }))
-    .into_response()
-}
-
-async fn terminal_action_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(_session_id): Path<String>,
-    Json(_body): Json<serde_json::Value>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    Json(serde_json::json!({ "ok": true })).into_response()
-}
-
-async fn delete_terminal_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    store.close_pty(&session_id);
-    Json(serde_json::json!({ "ok": true })).into_response()
-}
-
-async fn list_tmux_panes_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(_session_id): Path<String>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let mut panes = Vec::new();
-    if let Ok(out) = std::process::Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{pane_id}\t#{session_name}\t#{window_name}\t#{pane_current_command}"])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 4 {
-                    panes.push(serde_json::json!({
-                        "pane_id": parts[0],
-                        "session_name": parts[1],
-                        "window_name": parts[2],
-                        "command": parts[3]
-                    }));
-                }
-            }
-        }
-    }
-    Json(serde_json::json!({ "panes": panes })).into_response()
-}
-
-#[derive(Deserialize)]
-struct TmuxCaptureQuery {
-    #[serde(default)]
-    pane_id: Option<String>,
-}
-
-async fn capture_tmux_pane_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(_session_id): Path<String>,
-    Query(q): Query<TmuxCaptureQuery>,
-) -> Response {
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    let mut cmd = std::process::Command::new("tmux");
-    cmd.args(["capture-pane", "-p"]);
-    if let Some(pid) = q.pane_id.filter(|s| !s.is_empty()) {
-        cmd.args(["-t", &pid]);
-    }
-    let output = cmd
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    Json(serde_json::json!({ "text": output, "output": output })).into_response()
-}
-
-#[derive(Deserialize)]
-struct PortTunnelQuery {
-    #[serde(default)]
-    host: Option<String>,
-}
-
-/// Real bidirectional TCP-over-WebSocket tunnel powering Browser tabs (SOCKS5 proxy on Electron
-/// & Android loopback) and Port Forwarding with `agentsdock-port-tunnel-v1`.
-/// Enforces Python `agent_server.py` security parity:
-/// - Requires non-empty configured server auth token.
-/// - Restricts arbitrary `?host=` dialing strictly to verified existing `browser_*` surfaces.
-/// - Requires non-browser `session_id` to exist and not be archived (ports >= 1024 or SSH 22).
-/// - Enforces global (64) & per-session (16) active connection caps and 1 MiB client frame cap.
-async fn port_tunnel_ws(
-    ws: WebSocketUpgrade,
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path((session_id, remote_port)): Path<(String, u16)>,
-    Query(q): Query<PortTunnelQuery>,
-) -> Response {
-    if !store.has_auth_token() {
-        return (StatusCode::FORBIDDEN, "port tunneling requires server auth token").into_response();
-    }
-    if let Err(code) = check_auth(&store, &headers) {
-        return code.into_response();
-    }
-    if remote_port == 0 {
-        return (StatusCode::BAD_REQUEST, "invalid port").into_response();
-    }
-    let is_browser_surface = session_id.starts_with("browser_")
-        && store
-            .list_surfaces()
-            .unwrap_or_default()
-            .iter()
-            .any(|s| s.id == session_id && s.kind == "browser");
-
-    if !is_browser_surface {
-        if remote_port < 1024 && remote_port != 22 {
-            return (StatusCode::BAD_REQUEST, "port below 1024 requires browser surface or SSH 22").into_response();
-        }
-        match store.get_session(&session_id) {
-            Ok(Some(sess)) if !sess.archived => {}
-            Ok(Some(_)) => return (StatusCode::CONFLICT, "session is archived").into_response(),
-            _ => return (StatusCode::NOT_FOUND, "session not found").into_response(),
-        }
-    }
-
-    let requested_host = q.host.map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
-    let host = if let Some(h) = requested_host {
-        let low = h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-        let is_loopback = low == "127.0.0.1" || low == "localhost" || low == "::1";
-        if !is_loopback && !is_browser_surface {
-            return (StatusCode::FORBIDDEN, "non-loopback host tunneling requires a verified browser surface").into_response();
-        }
-        // Block cloud-metadata, link-local, and unspecified targets even for browser surfaces.
-        if low == "0.0.0.0"
-            || low == "::"
-            || low.starts_with("169.254.")
-            || low.starts_with("fe80:")
-            || low == "fd00:ec2::254"
-            || low == "metadata.google.internal"
-        {
-            return (StatusCode::FORBIDDEN, "blocked link-local/metadata host").into_response();
-        }
-        h
-    } else {
-        "127.0.0.1".into()
-    };
-
-    if let Err(msg) = store.acquire_port_tunnel_slot(&session_id) {
-        return (StatusCode::TOO_MANY_REQUESTS, msg).into_response();
-    }
-
-    let store_bg = store.clone();
-    let sid_bg = session_id.clone();
-    ws.max_message_size(1024 * 1024)
-        .protocols(["agentsdock-port-tunnel-v1"])
-        .on_upgrade(move |socket| async move {
-            handle_port_tunnel_ws(socket, host, remote_port).await;
-            store_bg.release_port_tunnel_slot(&sid_bg);
-        })
-}
-
-async fn handle_port_tunnel_ws(mut socket: WebSocket, host: String, remote_port: u16) {
-    const MAX_CLIENT_FRAME_BYTES: usize = 1024 * 1024;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let target = if host.contains(':') && !host.starts_with('[') {
-        format!("[{}]:{}", host, remote_port)
-    } else {
-        format!("{}:{}", host, remote_port)
-    };
-    let stream = match tokio::net::TcpStream::connect(&target).await {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = socket.close().await;
-            return;
-        }
-    };
-    let _ = stream.set_nodelay(true);
-    let (mut tcp_r, mut tcp_w) = stream.into_split();
-    let mut buf = vec![0u8; 32 * 1024];
-    loop {
-        tokio::select! {
-            ws_msg = socket.recv() => {
-                match ws_msg {
-                    Some(Ok(Message::Binary(data))) => {
-                        if data.len() > MAX_CLIENT_FRAME_BYTES {
-                            break;
+                res = rx.recv() => {
+                    match res {
+                        Ok(sess) => {
+                            if is_hidden_from_session_list(&sess) {
+                                continue;
+                            }
+                            let summary = public_session_summary(&sess);
+                            let pkt = serde_json::json!({
+                                "type": "session_summary",
+                                "server_identity": server_identity,
+                                "session": summary
+                            });
+                            if socket.send(Message::Text(pkt.to_string())).await.is_err() {
+                                break;
+                            }
                         }
-                        if tcp_w.write_all(&data).await.is_err() {
-                            break;
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(all) = store.list_sessions_summary() {
+                                for summary in all {
+                                    let pkt = serde_json::json!({
+                                        "type": "session_summary",
+                                        "server_identity": server_identity,
+                                        "session": summary
+                                    });
+                                    if socket.send(Message::Text(pkt.to_string())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
                         }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
-                }
-            }
-            tcp_res = tcp_r.read(&mut buf) => {
-                match tcp_res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if socket.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
-                            break;
-                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
         }
-    }
-    let _ = socket.close().await;
+        close_ws_with_handshake(socket, WS_CLOSE_NORMAL, "").await;
+    })
 }
 
 #[cfg(test)]
@@ -1796,7 +1160,7 @@ mod tests {
             State(store.clone()),
             headers.clone(),
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 0, before: None, limit: 4 }),
+            Query(SessionPageQuery { after: 0, before: None, limit: 4, skeleton: false }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1816,7 +1180,7 @@ mod tests {
             State(store.clone()),
             headers.clone(),
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 2, before: None, limit: 3 }),
+            Query(SessionPageQuery { after: 2, before: None, limit: 3, skeleton: false }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1836,7 +1200,7 @@ mod tests {
             State(store.clone()),
             headers,
             Path(sess.id.clone()),
-            Query(SessionPageQuery { after: 7, before: None, limit: 10 }),
+            Query(SessionPageQuery { after: 7, before: None, limit: 10, skeleton: false }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1849,5 +1213,209 @@ mod tests {
         assert_eq!(body["events_omitted_after"], 0);
         assert_eq!(body["event_count"], 3);
         assert_eq!(body["has_more"], false);
+    }
+
+    #[tokio::test]
+    async fn build_router_mounts_all_wave1_routers_without_collision_and_enforces_middleware() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("full_router.sqlite3");
+        let tok = "wire-secret-token";
+        let store = Arc::new(
+            ServerStore::open(db_path.to_str().unwrap(), "Wire Hub".into(), tok.into()).unwrap(),
+        );
+        let sess = store
+            .create_session(
+                None,
+                "Router Probe".into(),
+                Backend::Claude,
+                Some("General".into()),
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Building the full merged router MUST NOT panic on route collisions.
+        let app = build_router(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let auth_hdr = format!("Bearer {tok}");
+
+        // 1. /api/health — honest version, no ETag, CORS header present
+        let h_resp = client
+            .get(format!("{base}/api/health"))
+            .header("Authorization", &auth_hdr)
+            .header("Origin", "https://app.agentsdock.local")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h_resp.status(), StatusCode::OK);
+        assert!(h_resp.headers().get(header::ETAG).is_none());
+        assert!(h_resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_some());
+        let h_json: serde_json::Value = h_resp.json().await.unwrap();
+        assert_eq!(h_json["version"], crate::config::RELEASE_VERSION);
+
+        // 2. Plain HTTP MUST reject Sec-WebSocket-Protocol token auth
+        let bad_proto = client
+            .get(format!("{base}/api/health"))
+            .header("Sec-WebSocket-Protocol", "agentsdock-token.d2lyZS1zZWNyZXQtdG9rZW4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_proto.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. /api/connect-proof uncompressed Content-Length <= 1024
+        let nonce = "a".repeat(64);
+        let cp = client
+            .get(format!("{base}/api/connect-proof?nonce={nonce}"))
+            .header("Accept-Encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cp.status(), StatusCode::OK);
+        assert!(cp.headers().get(header::CONTENT_ENCODING).is_none());
+        let cp_json: serde_json::Value = cp.json().await.unwrap();
+        assert_eq!(cp_json["proof"], crate::host_monitor::compute_connect_proof(tok, store.server_identity(), &nonce));
+
+        // 4. Bare Team Hub mount -> 404 JSON hub envelope; unknown route -> 404 JSON detail envelope
+        let bare = client.get(format!("{base}/api/team-hub")).send().await.unwrap();
+        assert_eq!(bare.status(), StatusCode::NOT_FOUND);
+        let bare_json: serde_json::Value = bare.json().await.unwrap();
+        assert_eq!(bare_json["error"]["code"], "not_found");
+
+        let miss = client.get(format!("{base}/api/nonexistent-route")).send().await.unwrap();
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+        let miss_json: serde_json::Value = miss.json().await.unwrap();
+        assert_eq!(miss_json["detail"], "Not Found");
+
+        // 5. ETag + Vary: Accept-Encoding + 304 on /api/sessions
+        let s_resp = client
+            .get(format!("{base}/api/sessions?summary=true"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s_resp.status(), StatusCode::OK);
+        let etag = s_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        assert_eq!(s_resp.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+        let s_304 = client
+            .get(format!("{base}/api/sessions?summary=true"))
+            .header("Authorization", &auth_hdr)
+            .header("If-None-Match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 6. Probe routes from EVERY mounted Wave 1 domain (proving all 20 routers are live!)
+        let gem_sess = store
+            .create_session(
+                None,
+                "Gemini Probe".into(),
+                Backend::Gemini,
+                Some("General".into()),
+                Some(dir.path().to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+        let sid = &sess.id;
+        let gsid = &gem_sess.id;
+        for path in [
+            "/api/host/diagnostics".to_string(),
+            "/api/diagnostics/host".to_string(),
+            "/api/jobs".to_string(),
+            "/api/sessions/search?q=router".to_string(),
+            "/api/local-sessions?limit=5&backend=cursor".to_string(),
+            "/api/folders/order".to_string(),
+            "/api/surfaces".to_string(),
+            "/api/working-directories/complete?prefix=/tmp".to_string(),
+            format!("/api/sessions/{sid}/workspace"),
+            format!("/api/sessions/{sid}/terminal/windows"),
+            format!("/api/sessions/{sid}/queue"),
+            format!("/api/sessions/{sid}/files"),
+            format!("/api/sessions/{sid}/pins"),
+            format!("/api/sessions/{sid}/timeline-index"),
+            format!("/api/sessions/{sid}/claude/runtime"),
+            format!("/api/sessions/{sid}/cursor/runtime"),
+            format!("/api/sessions/{sid}/provider-commands"),
+            format!("/api/sessions/{sid}/codex/runtime"),
+            format!("/api/sessions/{gsid}/gemini/goal"),
+        ] {
+            let r = client
+                .get(format!("{base}{path}"))
+                .header("Authorization", &auth_hdr)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "expected 200 OK for mounted Wave 1 route {path}, got {}", r.status());
+        }
+
+        // Native admin control realm routes (X-AgentsDock-Token)
+        for admin_path in [
+            format!("/api/sessions/{sid}/workspace/git"),
+            "/api/admin/antigravity-skills/status".to_string(),
+        ] {
+            let r = client
+                .get(format!("{base}{admin_path}"))
+                .header("X-AgentsDock-Token", tok)
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(r.status(), StatusCode::NOT_FOUND, "mounted admin route {admin_path} must not 404");
+        }
+
+        // 6b. Hardened WebSockets: accept-then-close 4401 (unauth) and 4404 (missing session)
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            async fn ws_close_code(addr: std::net::SocketAddr, path: &str, extra_hdr: &str) -> u16 {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!(
+                    "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra_hdr}\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut hdr_buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !hdr_buf.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).await.unwrap();
+                    hdr_buf.push(byte[0]);
+                }
+                let hdr_str = String::from_utf8_lossy(&hdr_buf);
+                assert!(hdr_str.starts_with("HTTP/1.1 101"), "WS must accept-then-close: {hdr_str}");
+                let mut fh = [0u8; 2];
+                stream.read_exact(&mut fh).await.unwrap();
+                assert_eq!(fh[0] & 0x0f, 0x08, "expected WS close frame");
+                let len = (fh[1] & 0x7f) as usize;
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload).await.unwrap();
+                u16::from_be_bytes([payload[0], payload[1]])
+            }
+            assert_eq!(
+                ws_close_code(addr, &format!("/api/sessions/{sid}/events"), "Sec-WebSocket-Protocol: agentsdock-events-v1\r\n").await,
+                4401
+            );
+            assert_eq!(
+                ws_close_code(addr, "/api/sessions/nonexistent_sess/events", &format!("Authorization: Bearer {tok}\r\nSec-WebSocket-Protocol: agentsdock-events-v1\r\n")).await,
+                4404
+            );
+            assert_eq!(
+                ws_close_code(addr, "/api/session-summaries/events", "Sec-WebSocket-Protocol: agentsdock-session-summaries-v2\r\n").await,
+                4401
+            );
+        }
+
+        // 7. DELETE /api/sessions/:id returns 200 then 404 JSON
+        let del1 = client.delete(format!("{base}/api/sessions/{sid}")).header("Authorization", &auth_hdr).send().await.unwrap();
+        assert_eq!(del1.status(), StatusCode::OK);
+        let del2 = client.delete(format!("{base}/api/sessions/{sid}")).header("Authorization", &auth_hdr).send().await.unwrap();
+        assert_eq!(del2.status(), StatusCode::NOT_FOUND);
+
+        srv_handle.abort();
     }
 }

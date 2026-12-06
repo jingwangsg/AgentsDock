@@ -1,21 +1,29 @@
+use crate::auth_middleware::constant_time_eq_str;
+use crate::config::{agentsdock_setting, load_or_create_server_identity, RELEASE_VERSION};
 use crate::pty::PtySession;
 use agentsdock_core::storage::LocalStore;
-use agentsdock_core::timeline::compact_event_for_bandwidth;
+use agentsdock_core::timeline::{
+    client_safe_event, client_safe_event_json, compact_event_for_bandwidth,
+    is_internal_hidden_event,
+};
 use agentsdock_proto::{
     Backend, Event, GroupChat, Health, Job, PinnedItem, QueuedTurn, Session, Surface,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
 const PROFILE_LOCAL: &str = "server";
+const MAX_EVENT_RESPONSE_LIMIT: usize = 1000;
+const MAX_SESSION_BACKUPS: usize = 10;
 pub const RESTART_RESUME_PURPOSE: &str = "restart_resume";
 pub const RESTART_RESUME_CONTINUATION_PROMPT: &str = "AgentsServer recovered this original conversation after an unexpected restart. Continue from the existing native session state and reconcile any in-flight tool or job results without repeating completed work.";
 
@@ -28,6 +36,107 @@ pub struct RestartResumeCandidate {
     pub cwd: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AbandonedForkThread {
+    pub session_id: String,
+    pub backend: String,
+    pub provider_session_id: String,
+    pub created_at: String,
+}
+
+pub fn is_agent_visible_event(ev: &Event) -> bool {
+    if is_internal_hidden_event(ev) {
+        return false;
+    }
+    match ev.event_type.as_str() {
+        "assistant_text" | "assistant_message" => ev
+            .text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty()),
+        "result" => ev
+            .result_text
+            .as_deref()
+            .or(ev.text.as_deref())
+            .is_some_and(|t| !t.trim().is_empty()),
+        "turn_finished"
+        | "turn_stopped"
+        | "error"
+        | "emergency_alert_raised"
+        | "artifact_created"
+        | "job_ran"
+        | "job_error"
+        | "handoff_digest_received"
+        | "codex_interaction_requested"
+        | "claude_interaction_requested" => true,
+        t if t.starts_with("cross_chat_") || t.starts_with("chat_conversation_message_") => true,
+        _ => false,
+    }
+}
+
+pub fn should_bump_session_updated_at(ev: &Event) -> bool {
+    if is_internal_hidden_event(ev) {
+        return false;
+    }
+    if ev.event_type == "assistant_text" && ev.delta == Some(true) {
+        return false;
+    }
+    if is_agent_visible_event(ev) {
+        return true;
+    }
+    matches!(
+        ev.event_type.as_str(),
+        "turn_started"
+            | "turn_interrupted"
+            | "turn_queued"
+            | "user_message"
+            | "file_uploaded"
+            | "job_started"
+            | "history_rewound"
+    )
+}
+
+pub fn is_summary_push_event(event_type: &str) -> bool {
+    matches!(event_type, "turn_started" | "turn_finished" | "turn_stopped")
+}
+
+pub fn is_hidden_from_session_list(sess: &Session) -> bool {
+    sess.extra
+        .get("_fork_initializing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || sess
+            .extra
+            .get("_group_chat_internal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
+pub fn event_files_belong_to_session(ev: &Event, session_id: &str) -> bool {
+    let owner = if !session_id.trim().is_empty() {
+        session_id.trim()
+    } else {
+        ev.session_id.trim()
+    };
+    if owner.is_empty() {
+        return true;
+    }
+    for key in ["file", "artifact"] {
+        if let Some(rec_sid) = ev
+            .extra
+            .get(key)
+            .and_then(|v| v.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if rec_sid != owner {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn resume_interrupted_turns_from_env() -> bool {
     std::env::var("AGENTSDOCK_RESUME_INTERRUPTED_TURNS")
         .ok()
@@ -37,6 +146,8 @@ pub fn resume_interrupted_turns_from_env() -> bool {
 
 pub struct ServerStore {
     local: LocalStore,
+    db_path: Option<PathBuf>,
+    state_dir: PathBuf,
     server_identity: String,
     server_instance_id: String,
     server_name: String,
@@ -46,13 +157,19 @@ pub struct ServerStore {
     quic_port: AtomicU16,
     quic_cert_fingerprint: RwLock<Option<String>>,
     global_lsn: AtomicU64,
+    surfaces_revision: AtomicU64,
+    folder_order_revision: AtomicU64,
+    group_chats_revision: AtomicU64,
     idempotent_requests: Mutex<HashSet<String>>,
-    /// Serializes read-modify-write seq allocation in `append_event`.
+    /// Serializes session read-modify-write mutations (`append_event`, `patch_session`,
+    /// `rewind_session`, `delete_session`, `mark_read`/`unread`, `fork_session`).
     append_lock: Mutex<()>,
+    /// Fence preventing concurrent writers from resurrecting a session being deleted.
+    deleting_sessions: Mutex<HashSet<String>>,
     /// Bounded tombstone ring of `(lsn, session_id)` for ADK2 QUIC `session_deletes` propagation.
     deleted_sessions: Mutex<Vec<(u64, String)>>,
-    /// Live subprocess cancellation channels keyed by session_id -> (run_id, cancel_tx).
-    active_runs: Mutex<HashMap<String, (String, oneshot::Sender<()>)>>,
+    /// Live subprocess cancellation channels keyed by session_id -> (run_id, backend, cancel_tx).
+    active_runs: Mutex<HashMap<String, (String, Backend, oneshot::Sender<()>)>>,
     /// Active port tunnel counters enforcing global (64) & per-session (16) caps.
     active_tunnels_total: AtomicUsize,
     active_tunnels_per_session: Mutex<HashMap<String, usize>>,
@@ -85,25 +202,49 @@ impl ServerStore {
         resume_interrupted_turns: bool,
     ) -> Result<Self> {
         let local = LocalStore::open(db_path)?;
-        let server_identity = local
-            .get_pref("server", "identity")?
-            .unwrap_or_else(|| {
+        let (db_path_opt, state_dir) = if db_path == ":memory:" {
+            (
+                None,
+                std::env::temp_dir()
+                    .join("agentsdock-mem-state")
+                    .join(Uuid::new_v4().simple().to_string()),
+            )
+        } else {
+            let p = PathBuf::from(db_path);
+            let dir = p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (Some(p), dir)
+        };
+        let db_identity = local.get_pref("server", "identity")?;
+        let server_identity = if db_path_opt.is_some() {
+            let id = load_or_create_server_identity(&state_dir, db_identity.as_deref())?;
+            if db_identity.as_deref() != Some(id.as_str()) {
+                let _ = local.set_pref("server", "identity", &id);
+            }
+            id
+        } else {
+            db_identity.unwrap_or_else(|| {
                 let id = format!("srv_{}", &Uuid::new_v4().simple().to_string()[..16]);
                 let _ = local.set_pref("server", "identity", &id);
                 id
-            });
-        let stored_lsn = local
+            })
+        };
+        let mut stored_lsn = local
             .get_pref("server", "global_lsn")?
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(1);
         let (summary_tx, _) = broadcast::channel(256);
 
         // Recover any stale `running: true` left behind by a previous process crash/restart,
-        // emitting a durable `turn_stopped` marker (`recovered_after_restart: true`) and enrolling
-        // eligible native sessions when `AGENTSDOCK_RESUME_INTERRUPTED_TURNS=1` (5ae6c870 parity).
+        // emitting a durable `turn_stopped` marker (`recovered_after_restart: true`) atomically via
+        // `append_event_tx` and enrolling eligible native sessions when
+        // `AGENTSDOCK_RESUME_INTERRUPTED_TURNS=1`.
         let mut pending_restart_resumes = Vec::new();
         if let Ok(existing) = local.list_sessions(PROFILE_LOCAL) {
-            for mut s in existing {
+            for s in existing {
                 if !s.running {
                     continue;
                 }
@@ -132,6 +273,7 @@ impl ServerStore {
                     && !s.needs_user_action
                     && s.goal.as_ref().map(|g| g.status.as_str()) != Some("paused")
                     && !s.extra.contains_key("scheduled_job_run")
+                    && !is_hidden_from_session_list(&s)
                 {
                     if let (Some(start), Some(nid), Some(cwd_str)) =
                         (open_start, native_id.as_ref(), valid_cwd.as_ref())
@@ -177,10 +319,10 @@ impl ServerStore {
                     None
                 };
 
-                let stop_seq = s.latest_event_seq + 1;
+                stored_lsn += 1;
                 let stop_ts = Utc::now().to_rfc3339();
-                let stop_event = Event {
-                    seq: stop_seq,
+                let mut stop_event = Event {
+                    seq: 0,
                     id: format!("evt_{}", Uuid::new_v4().simple()),
                     session_id: s.id.clone(),
                     event_type: "turn_stopped".into(),
@@ -192,27 +334,45 @@ impl ServerStore {
                     local_resume_enrolled: eligible.as_ref().map(|_| true),
                     ..Default::default()
                 };
-                if local.upsert_events(PROFILE_LOCAL, &[stop_event]).is_ok() {
-                    s.latest_event_seq = stop_seq;
-                    s.latest_event_at = Some(stop_ts);
-                    s.latest_event_type = Some("turn_stopped".into());
+                if let Some((_, ref nid, ref cwd_str)) = eligible {
+                    stop_event.extra.insert(
+                        "restart_resume_binding".into(),
+                        serde_json::json!({
+                            "server": server_identity,
+                            "native_id": nid,
+                            "cwd": cwd_str,
+                        }),
+                    );
+                }
+                if let Ok((written_ev, _updated_sess)) = local.append_event_tx(
+                    PROFILE_LOCAL,
+                    &s.id,
+                    stop_event,
+                    stored_lsn,
+                    |sess, ev| {
+                        sess.running = false;
+                        sess.latest_agent_event_seq = ev.seq;
+                        sess.latest_agent_event_at = Some(ev.ts.clone());
+                        sess.latest_agent_event_type = Some(ev.event_type.clone());
+                    },
+                ) {
                     if let Some((orig_run_id, nid, cwd_str)) = eligible {
                         pending_restart_resumes.push(RestartResumeCandidate {
                             session_id: s.id.clone(),
                             original_run_id: orig_run_id,
-                            stop_marker_seq: stop_seq,
+                            stop_marker_seq: written_ev.seq,
                             native_session_id: nid,
                             cwd: cwd_str,
                         });
                     }
                 }
-                s.running = false;
-                let _ = local.upsert_session(PROFILE_LOCAL, &s);
             }
         }
 
         Ok(Self {
             local,
+            db_path: db_path_opt,
+            state_dir,
             server_identity,
             server_instance_id: format!("boot_{}", &Uuid::new_v4().simple().to_string()[..12]),
             server_name,
@@ -222,8 +382,12 @@ impl ServerStore {
             quic_port: AtomicU16::new(0),
             quic_cert_fingerprint: RwLock::new(None),
             global_lsn: AtomicU64::new(stored_lsn),
+            surfaces_revision: AtomicU64::new(0),
+            folder_order_revision: AtomicU64::new(0),
+            group_chats_revision: AtomicU64::new(0),
             idempotent_requests: Mutex::new(HashSet::new()),
             append_lock: Mutex::new(()),
+            deleting_sessions: Mutex::new(HashSet::new()),
             deleted_sessions: Mutex::new(Vec::new()),
             active_runs: Mutex::new(HashMap::new()),
             active_tunnels_total: AtomicUsize::new(0),
@@ -247,15 +411,72 @@ impl ServerStore {
         !self.auth_token.is_empty()
     }
 
+    pub(crate) fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    pub fn default_cwd(&self) -> PathBuf {
+        if let Some(configured) = agentsdock_setting("AGENT_CWD") {
+            let trimmed = configured.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return p;
+                }
+            }
+        }
+        std::env::current_dir()
+            .ok()
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_dir()))
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    pub fn active_runs_count(&self) -> usize {
+        self.active_runs.lock().len()
+    }
+
+    pub fn surfaces_revision(&self) -> u64 {
+        self.surfaces_revision.load(Ordering::Acquire)
+    }
+
+    pub fn set_surfaces_revision(&self, rev: u64) {
+        self.surfaces_revision.store(rev, Ordering::Release);
+    }
+
+    pub fn folder_order_revision(&self) -> u64 {
+        self.folder_order_revision.load(Ordering::Acquire)
+    }
+
+    pub fn set_folder_order_revision(&self, rev: u64) {
+        self.folder_order_revision.store(rev, Ordering::Release);
+    }
+
+    pub fn group_chats_revision(&self) -> u64 {
+        self.group_chats_revision.load(Ordering::Acquire)
+    }
+
+    pub fn set_group_chats_revision(&self, rev: u64) {
+        self.group_chats_revision.store(rev, Ordering::Release);
+    }
+
     pub fn acquire_port_tunnel_slot(&self, session_id: &str) -> Result<(), &'static str> {
         let mut per_sess = self.active_tunnels_per_session.lock();
         let total = self.active_tunnels_total.load(Ordering::Acquire);
-        if total >= 64 {
-            return Err("global port tunnel limit (64) reached");
+        if total >= 256 {
+            return Err("global port tunnel limit (256) reached");
         }
         let count = per_sess.entry(session_id.to_string()).or_insert(0);
-        if *count >= 16 {
-            return Err("per-session port tunnel limit (16) reached");
+        if *count >= 64 {
+            return Err("per-session port tunnel limit (64) reached");
         }
         *count += 1;
         self.active_tunnels_total.fetch_add(1, Ordering::AcqRel);
@@ -280,12 +501,18 @@ impl ServerStore {
         if after_lsn == 0 {
             return Vec::new();
         }
-        self.deleted_sessions
-            .lock()
-            .iter()
-            .filter(|(lsn, _)| *lsn > after_lsn)
-            .map(|(_, id)| id.clone())
-            .collect()
+        let mut merged = BTreeSet::new();
+        if let Ok(persisted) = self.local.list_deleted_sessions_since(PROFILE_LOCAL, after_lsn) {
+            for id in persisted {
+                merged.insert(id);
+            }
+        }
+        for (lsn, id) in self.deleted_sessions.lock().iter() {
+            if *lsn > after_lsn {
+                merged.insert(id.clone());
+            }
+        }
+        merged.into_iter().collect()
     }
 
     pub fn server_identity(&self) -> &str {
@@ -296,19 +523,29 @@ impl ServerStore {
         if self.auth_token.is_empty() {
             return true;
         }
-        token.map(|t| t == self.auth_token).unwrap_or(false)
+        token
+            .map(|t| constant_time_eq_str(t, &self.auth_token))
+            .unwrap_or(false)
     }
 
     pub fn global_lsn(&self) -> u64 {
         self.global_lsn.load(Ordering::Acquire)
     }
 
-    fn bump_lsn(&self) -> u64 {
-        let next = self.global_lsn.fetch_add(1, Ordering::AcqRel) + 1;
+    fn allocate_lsn(&self) -> u64 {
+        self.global_lsn.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn invalidate_cache_and_persist_lsn(&self, lsn: u64) {
         *self.sessions_cache.write() = None;
         let _ = self
             .local
-            .set_pref("server", "global_lsn", &next.to_string());
+            .set_pref("server", "global_lsn", &lsn.to_string());
+    }
+
+    fn bump_lsn(&self) -> u64 {
+        let next = self.allocate_lsn();
+        self.invalidate_cache_and_persist_lsn(next);
         next
     }
 
@@ -317,24 +554,72 @@ impl ServerStore {
     }
 
     pub fn import_legacy_state_dir(&self, state_dir: &Path) -> Result<(usize, usize)> {
+        let _guard = self.append_lock.lock();
         let res = self.local.import_legacy_state_dir(PROFILE_LOCAL, state_dir)?;
         self.bump_lsn();
         Ok(res)
     }
 
+    fn queued_counts_snapshot(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        let queues_dir = self.state_dir.join("queues");
+        if let Ok(entries) = std::fs::read_dir(&queues_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    if let Ok(items) = serde_json::from_str::<Vec<QueuedTurn>>(&text) {
+                        if let Some(sid) = items.first().map(|t| t.session_id.clone()).filter(|s| !s.is_empty()) {
+                            counts.insert(sid, items.len());
+                        }
+                    }
+                }
+            }
+        }
+        counts
+    }
+
     pub fn health(&self) -> Result<Health> {
-        // O(1) in-memory read of live active runs — zero SQLite scan on every health poll!
-        let active: Vec<String> = self.active_runs.lock().keys().cloned().collect();
+        let (active_sessions, active_runs): (Vec<String>, Vec<serde_json::Value>) = {
+            let guard = self.active_runs.lock();
+            let mut sids = Vec::with_capacity(guard.len());
+            let mut runs = Vec::with_capacity(guard.len());
+            for (sid, (rid, backend, _)) in guard.iter() {
+                sids.push(sid.clone());
+                runs.push(serde_json::json!({
+                    "session_id": sid,
+                    "run_id": rid,
+                    "backend": backend.as_str(),
+                }));
+            }
+            sids.sort();
+            (sids, runs)
+        };
+        let active_count = active_sessions.len();
+        let queued = self.queued_counts_snapshot();
         let qport = self.quic_port.load(Ordering::Acquire);
         let qfp = self.quic_cert_fingerprint.read().clone();
+        let tunnel_status = crate::port_tunnel::port_tunnel_status(self);
+
         let mut caps = BTreeMap::new();
         caps.insert(
             "adk2_quic_v1".into(),
             serde_json::json!({
-                "available": true,
+                "available": qport > 0,
                 "version": 1,
+                "port": qport,
                 "quic_port": qport,
-                "cert_fingerprint_sha256": qfp
+                "cert_fingerprint_sha256": qfp,
+            }),
+        );
+        caps.insert(
+            "connect_proof_v1".into(),
+            serde_json::json!({
+                "available": self.has_auth_token(),
+                "version": 1,
+                "path": crate::host_monitor::CONNECT_PROOF_PATH,
             }),
         );
         caps.insert("stateful_zstd_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
@@ -360,6 +645,7 @@ impl ServerStore {
                 "terminal_protocol": "agentsdock-terminal-v1"
             }),
         );
+        caps.insert("surfaces_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
         caps.insert(
             "folder_order_v1".into(),
             serde_json::json!({
@@ -370,69 +656,207 @@ impl ServerStore {
             }),
         );
         caps.insert(
-            "group_chats_v1".into(),
+            "timeline_pins_v1".into(),
             serde_json::json!({
                 "available": true,
                 "version": 1,
-                "dispatch_protocol": 1,
-                "stream_protocol": "agentsdock-session-summaries-v3"
+                "max_items_per_session": crate::pins_api::MAX_TIMELINE_PINS_PER_SESSION
             }),
         );
-        caps.insert("pinned_items".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("scheduled_jobs".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("session_rewind_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
-        caps.insert("workspace_files".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "pinned_items".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "max_items_per_session": crate::pins_api::MAX_TIMELINE_PINS_PER_SESSION
+            }),
+        );
+        caps.insert("scheduled_jobs_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "scheduled_jobs".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "context_modes": ["chat", "standalone"],
+                "features": { "rrule": true, "one_shot": true, "manual_run": true }
+            }),
+        );
+        caps.insert("provider_jobs_access_control_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "session_rewind_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "supported_backends": ["claude", "codex", "cursor", "gemini", "opencode"],
+                "checkpoint_restore": true,
+                "steer_backends": ["codex", "gemini"]
+            }),
+        );
+        caps.insert("workspace_v6".into(), serde_json::json!({ "available": true, "version": 6 }));
+        caps.insert(
+            "workspace_files".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 6,
+                "max_text_file_bytes": 16 * 1024 * 1024,
+                "absolute_file_transfers": true
+            }),
+        );
+        caps.insert("working_directory_completion".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("workspace_git_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("terminal_tmux_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("tmux".into(), serde_json::json!({ "available": true }));
         caps.insert(
             "port_forwarding_v1".into(),
             serde_json::json!({
                 "available": true,
                 "required": false,
                 "version": 1,
-                "websocket_path_template": "/api/sessions/{session_id}/ports/{remote_port}/tunnel/ws",
-                "websocket_protocol": "agentsdock-port-tunnel-v1",
-                "transport": "websocket",
+                "path_template": "/api/sessions/{session_id}/ports/{port}/ws",
+                "websocket_path_template": "/api/sessions/{session_id}/ports/{port}/tunnel/ws",
+                "websocket_protocol": crate::port_tunnel::PORT_TUNNEL_PROTOCOL,
+                "transport": "binary_websocket",
                 "destination_host": "127.0.0.1",
-                "minimum_port": 1,
+                "minimum_port": 1024,
                 "ssh_port": 22,
                 "maximum_port": 65535,
-                "max_active_connections": 64,
-                "max_active_connections_per_session": 16,
-                "max_client_frame_bytes": 1048576
+                "max_active_connections": 256,
+                "max_active_connections_per_session": 64,
+                "max_client_frame_bytes": 1048576,
+                "port_tunnel_status": tunnel_status,
             }),
         );
         caps.insert("browser_tunnel_hosts_v1".into(), serde_json::json!({ "available": true }));
-        caps.insert("tmux".into(), serde_json::json!({ "available": true }));
         caps.insert(
             "local_interrupted_turn_resume_v1".into(),
             serde_json::Value::Bool(self.resume_interrupted_turns),
         );
-        caps.insert("gemini_backend".into(), serde_json::json!({ "available": true, "version": 1, "native_resume": true, "goals": true }));
-        caps.insert("cursor_backend".into(), serde_json::json!({ "available": true, "version": 2 }));
-        caps.insert("opencode_backend".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("provider_commands_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("runtime_cli_updates_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("codex_interactive_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "codex_controls".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "interactive_client_capability": crate::process_guard::CODEX_INTERACTIVE_CLIENT_CAPABILITY,
+                "permission_modes": ["default", "workspace-write", "read-only", "danger-full-access"],
+                "features": { "goals": true, "background_terminals": true, "review": true, "compact": true, "rollback": true }
+            }),
+        );
+        caps.insert(
+            "codex_provider_v1".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "per_chat": true,
+                "per_chat_models": true,
+                "model_discovery": true,
+                "model_compatibility": true
+            }),
+        );
+        caps.insert("claude_sdk_interactive_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "claude_controls".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "permission_modes": crate::claude_runner::CLAUDE_PERMISSION_MODES
+            }),
+        );
+        caps.insert("claude_send_now_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert(
+            "cursor_controls".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "permission_modes": crate::cursor_runner::CURSOR_PERMISSION_MODES,
+                "features": { "goals": true }
+            }),
+        );
+        caps.insert(
+            "cursor_backend".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 2,
+                "permission_modes": crate::cursor_runner::CURSOR_PERMISSION_MODES
+            }),
+        );
+        caps.insert(
+            "gemini_backend".into(),
+            serde_json::json!({ "available": true, "version": 1, "native_resume": true, "goals": true }),
+        );
+        caps.insert(
+            "opencode_backend".into(),
+            serde_json::json!({
+                "available": true,
+                "version": 1,
+                "permission_modes": crate::opencode_runner::OPENCODE_PERMISSION_MODES
+            }),
+        );
+        caps.insert("local_session_import_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("local_session_import_cursor_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("local_session_import_gemini_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+        caps.insert("background_activity_v1".into(), serde_json::json!({ "available": true, "claude_tasks": true }));
+        caps.insert("subagent_limit_v1".into(), serde_json::json!({ "available": true, "version": 1 }));
+
+        let jobs_count = self.local.list_jobs(PROFILE_LOCAL).map(|j| j.len()).unwrap_or(0);
+        let default_cwd = self.default_cwd().to_string_lossy().to_string();
 
         Ok(Health {
             ok: true,
             server_identity: Some(self.server_identity.clone()),
             server_name: Some(self.server_name.clone()),
             server_instance_id: Some(self.server_instance_id.clone()),
-            server_version: Some("2.0.0-rust-alpha.1".into()),
+            server_version: Some(RELEASE_VERSION.into()),
             api_contract_version: 28,
             global_lsn: self.global_lsn(),
             quic_port: if qport > 0 { Some(qport) } else { None },
-            active,
-            queued: BTreeMap::new(),
-            surfaces_revision: 1,
-            folder_order_revision: 1,
-            group_chats_revision: 1,
-            default_cwd: std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string()),
+            active: active_sessions.clone(),
+            active_count,
+            active_runs,
+            active_sessions,
+            queued,
+            surfaces_revision: self.surfaces_revision(),
+            folder_order_revision: self.folder_order_revision(),
+            group_chats_revision: self.group_chats_revision(),
+            state_dir: Some(self.state_dir.to_string_lossy().to_string()),
+            default_backend: Some(
+                agentsdock_setting("DEFAULT_BACKEND")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "claude".into()),
+            ),
+            default_cwd: Some(default_cwd),
             auth_required: !self.auth_token.is_empty(),
+            managed_updates: false,
             websocket_runtime: true,
+            websocket_runtime_version: Some(1),
+            jobs: Some(serde_json::json!({ "count": jobs_count })),
+            job_guard: Some(serde_json::json!({
+                "min_available_mem_mb": crate::jobs_daemon::DEFAULT_JOB_MIN_AVAILABLE_MEM_MB,
+                "max_active_runs": crate::jobs_daemon::DEFAULT_JOB_MAX_ACTIVE_RUNS,
+            })),
+            host_health_log: Some(serde_json::json!({
+                "path": self.state_dir.join("host_health.jsonl").to_string_lossy(),
+                "max_bytes": crate::host_monitor::configured_host_health_max_bytes(),
+            })),
             capabilities: caps,
             runtimes: crate::providers::runtime_diagnostics_snapshot(),
             ..Default::default()
         })
+    }
+
+    pub fn health_json(&self) -> Result<serde_json::Value> {
+        let h = self.health()?;
+        let mut val = serde_json::to_value(&h)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("version".into(), serde_json::json!(RELEASE_VERSION));
+            obj.insert(
+                "port_tunnel_status".into(),
+                crate::port_tunnel::port_tunnel_status(self),
+            );
+        }
+        Ok(val)
     }
 
     pub fn create_session(
@@ -445,9 +869,13 @@ impl ServerStore {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<Session> {
-        let lsn = self.global_lsn.load(Ordering::Acquire) + 1;
+        let _guard = self.append_lock.lock();
+        let lsn = self.allocate_lsn();
         let now = Utc::now().to_rfc3339();
         let sid = id.unwrap_or_else(|| format!("sess_{}", &Uuid::new_v4().simple().to_string()[..16]));
+        if self.deleting_sessions.lock().contains(&sid) {
+            return Err(anyhow!("session is being deleted: {}", sid));
+        }
         let sess = Session {
             id: sid,
             title: if title.trim().is_empty() {
@@ -455,7 +883,12 @@ impl ServerStore {
             } else {
                 title
             },
-            folder: Some(folder.unwrap_or_else(|| "General".into())),
+            folder: Some(
+                folder
+                    .map(|f| f.trim().to_string())
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| "General".into()),
+            ),
             cwd,
             backend,
             model,
@@ -466,7 +899,7 @@ impl ServerStore {
             ..Default::default()
         };
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
-        self.bump_lsn();
+        self.invalidate_cache_and_persist_lsn(lsn);
         let _ = self.summary_tx.send(sess.clone());
         Ok(sess)
     }
@@ -479,13 +912,33 @@ impl ServerStore {
             }
         }
         let active_live: HashSet<String> = self.active_runs.lock().keys().cloned().collect();
-        let mut full = self.local.list_sessions(PROFILE_LOCAL)?;
+        let mut full: Vec<Session> = self
+            .local
+            .list_sessions(PROFILE_LOCAL)?
+            .into_iter()
+            .filter(|s| !is_hidden_from_session_list(s))
+            .collect();
         for s in &mut full {
             if active_live.contains(&s.id) {
                 s.running = true;
             }
         }
-        let summary: Vec<Session> = full.iter().map(project_session_summary).collect();
+        full.sort_by(|a, b| {
+            a.archived
+                .cmp(&b.archived)
+                .then_with(|| (!a.pinned).cmp(&(!b.pinned)))
+                .then_with(|| {
+                    a.folder
+                        .as_deref()
+                        .unwrap_or("General")
+                        .to_lowercase()
+                        .cmp(&b.folder.as_deref().unwrap_or("General").to_lowercase())
+                })
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.created_at.as_deref().unwrap_or("").cmp(b.created_at.as_deref().unwrap_or("")))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let summary: Vec<Session> = full.iter().map(public_session_summary).collect();
         let summary_vec = serde_json::to_vec(&serde_json::json!({ "sessions": &summary }))?;
         let summary_http_etag = format!(
             "W/\"{}\"",
@@ -546,8 +999,37 @@ impl ServerStore {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<String>> {
-        self.local
-            .load_events_page_raw_json(PROFILE_LOCAL, session_id, before, limit)
+        self.load_events_page_raw_json_with_options(session_id, before, limit, false)
+    }
+
+    pub fn load_events_page_raw_json_with_options(
+        &self,
+        session_id: &str,
+        before: Option<i64>,
+        limit: usize,
+        skeleton_client: bool,
+    ) -> Result<Vec<String>> {
+        let clamped = limit.clamp(1, MAX_EVENT_RESPONSE_LIMIT);
+        let raw_rows = self
+            .local
+            .load_events_page_raw_json(PROFILE_LOCAL, session_id, before, clamped)?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for raw in raw_rows {
+            let Some(mut safe) = client_safe_event_json(&raw, session_id) else {
+                continue;
+            };
+            if !skeleton_client && safe.contains("\"output_blob\"") {
+                if let Ok(mut ev) = serde_json::from_str::<Event>(&safe) {
+                    if self.rehydrate_event_output(&mut ev) {
+                        if let Ok(re_ser) = serde_json::to_string(&ev) {
+                            safe = re_ser;
+                        }
+                    }
+                }
+            }
+            out.push(safe);
+        }
+        Ok(out)
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<Session>> {
@@ -561,6 +1043,10 @@ impl ServerStore {
     }
 
     pub fn patch_session(&self, session_id: &str, patch: &serde_json::Value) -> Result<Session> {
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Err(anyhow!("session not found: {}", session_id));
+        }
         let mut sess = self
             .local
             .get_session(PROFILE_LOCAL, session_id)?
@@ -569,7 +1055,7 @@ impl ServerStore {
             sess.title = t.to_string();
         }
         if let Some(f) = patch.get("folder").and_then(|v| v.as_str()) {
-            sess.folder = Some(f.to_string());
+            sess.folder = Some(if f.trim().is_empty() { "General".into() } else { f.trim().to_string() });
         }
         if let Some(c) = patch.get("cwd").and_then(|v| v.as_str()) {
             sess.cwd = if c.trim().is_empty() { None } else { Some(c.to_string()) };
@@ -582,29 +1068,42 @@ impl ServerStore {
             sess.archived = a;
             sess.archived_at = if a { Some(Utc::now().to_rfc3339()) } else { None };
         }
-        if let Some(m) = patch.get("model").and_then(|v| v.as_str()) {
-            sess.model = Some(m.to_string());
+        if let Some(so) = patch.get("sort_order").and_then(|v| v.as_i64()) {
+            sess.sort_order = so;
         }
-        if let Some(e) = patch.get("effort").and_then(|v| v.as_str()) {
-            sess.effort = Some(e.to_string());
+        if let Some(m) = patch.get("model") {
+            sess.model = m.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
         }
-        if let Some(pm) = patch.get("permission_mode").and_then(|v| v.as_str()) {
-            sess.permission_mode = Some(pm.to_string());
+        if let Some(e) = patch.get("effort") {
+            sess.effort = e.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        }
+        if let Some(pm) = patch.get("permission_mode") {
+            sess.permission_mode = pm.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        }
+        if let Some(psid) = patch.get("provider_session_id") {
+            sess.provider_session_id = psid.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        }
+        if let Some(sl) = patch.get("subagent_limit") {
+            sess.subagent_limit = if sl.is_null() { None } else { sl.as_u64().map(|n| n as u32) };
         }
         for key in [
-            "claude_permission_mode",
-            "cursor_permission_mode",
-            "gemini_permission_mode",
-            "opencode_permission_mode",
-            "codex_sandbox_mode",
-            "codex_approval_policy",
+            "claude_permission_mode", "cursor_permission_mode", "gemini_permission_mode",
+            "opencode_permission_mode", "codex_sandbox_mode", "codex_approval_policy",
+            "claude_session_id", "codex_thread_id", "cursor_session_id",
+            "gemini_session_id", "opencode_session_id", "provider_jobs_access",
+            "auto_title_enabled", "gemini_goal", "codex_goal",
+            "_fork_initializing", "_group_chat_internal", "_reconfiguring", "_server_maintenance",
         ] {
             if let Some(val) = patch.get(key) {
                 if val.is_null() {
                     sess.extra.remove(key);
                 } else {
                     sess.extra.insert(key.into(), val.clone());
-                    if key != "codex_approval_policy" {
+                    if matches!(
+                        key,
+                        "claude_permission_mode" | "cursor_permission_mode" | "gemini_permission_mode"
+                            | "opencode_permission_mode" | "codex_sandbox_mode"
+                    ) {
                         if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                             sess.permission_mode = Some(s.to_string());
                         }
@@ -612,8 +1111,14 @@ impl ServerStore {
                 }
             }
         }
-        if let Some(sp) = patch.get("system_prompt").and_then(|v| v.as_str()) {
-            sess.system_prompt = if sp.is_empty() { None } else { Some(sp.to_string()) };
+        if let Some(gg) = patch.get("gemini_goal") {
+            sess.gemini_goal = if gg.is_null() { None } else { Some(gg.clone()) };
+        }
+        if let Some(cg) = patch.get("codex_goal") {
+            sess.codex_goal = if cg.is_null() { None } else { Some(cg.clone()) };
+        }
+        if let Some(sp) = patch.get("system_prompt") {
+            sess.system_prompt = sp.as_str().filter(|s| !s.is_empty()).map(ToString::to_string);
         }
         if let Some(b_val) = patch.get("backend") {
             if !sess.backend_locked {
@@ -629,7 +1134,14 @@ impl ServerStore {
             sess.handover_and_archive = h;
         }
         if let Some(lr) = patch.get("last_read_agent_event_seq").and_then(|v| v.as_i64()) {
-            sess.last_read_agent_event_seq = sess.last_read_agent_event_seq.max(lr);
+            if patch.get("manual_unread").and_then(|v| v.as_bool()) == Some(true) {
+                sess.last_read_agent_event_seq = lr.max(0);
+            } else {
+                sess.last_read_agent_event_seq = sess.last_read_agent_event_seq.max(lr.max(0));
+            }
+        }
+        if let Some(lra) = patch.get("last_read_agent_event_at") {
+            sess.last_read_agent_event_at = lra.as_str().map(ToString::to_string);
         }
         if let Some(g_val) = patch.get("goal") {
             if g_val.is_null() {
@@ -638,28 +1150,130 @@ impl ServerStore {
                 sess.goal = Some(goal);
             }
         }
-        sess.global_lsn = self.global_lsn.load(Ordering::Acquire) + 1;
-        sess.updated_at = Some(Utc::now().to_rfc3339());
+        let read_only_patch = patch.as_object().is_some_and(|m| {
+            !m.is_empty()
+                && m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "manual_unread" | "last_read_agent_event_seq" | "last_read_agent_event_at"
+                    )
+                })
+        });
+        let lsn = self.allocate_lsn();
+        sess.global_lsn = lsn;
+        if !read_only_patch {
+            sess.updated_at = Some(Utc::now().to_rfc3339());
+        }
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
-        self.bump_lsn();
+        self.invalidate_cache_and_persist_lsn(lsn);
         let _ = self.summary_tx.send(sess.clone());
         Ok(sess)
     }
 
-    pub fn delete_session(&self, session_id: &str) -> Result<()> {
-        self.local.delete_session(PROFILE_LOCAL, session_id)?;
-        let lsn = self.bump_lsn();
-        let mut tombstones = self.deleted_sessions.lock();
-        tombstones.push((lsn, session_id.to_string()));
-        if tombstones.len() > 2048 {
-            let excess = tombstones.len() - 2048;
-            tombstones.drain(..excess);
+    pub fn mark_session_read(
+        &self,
+        session_id: &str,
+        requested_seq: Option<i64>,
+    ) -> Result<Session> {
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Err(anyhow!("session not found: {}", session_id));
         }
+        let mut sess = self
+            .local
+            .get_session(PROFILE_LOCAL, session_id)?
+            .ok_or_else(|| anyhow!("session not found: {}", session_id))?;
+        if sess.extra.get("_fork_initializing").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(anyhow!("session is still initializing"));
+        }
+        let target = requested_seq.unwrap_or(sess.latest_agent_event_seq).max(0);
+        if target > sess.latest_agent_event_seq {
+            sess.latest_agent_event_seq = target;
+        }
+        sess.last_read_agent_event_seq = sess.last_read_agent_event_seq.max(target);
+        sess.last_read_agent_event_at = Some(Utc::now().to_rfc3339());
+        sess.manual_unread = false;
+        let lsn = self.allocate_lsn();
+        sess.global_lsn = lsn;
+        self.local.upsert_session(PROFILE_LOCAL, &sess)?;
+        self.invalidate_cache_and_persist_lsn(lsn);
+        let _ = self.summary_tx.send(sess.clone());
+        Ok(sess)
+    }
+
+    pub fn mark_session_unread(&self, session_id: &str) -> Result<Session> {
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Err(anyhow!("session not found: {}", session_id));
+        }
+        let mut sess = self
+            .local
+            .get_session(PROFILE_LOCAL, session_id)?
+            .ok_or_else(|| anyhow!("session not found: {}", session_id))?;
+        if sess.extra.get("_fork_initializing").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(anyhow!("session is still initializing"));
+        }
+        sess.last_read_agent_event_seq = (sess.latest_agent_event_seq - 1).max(0);
+        sess.last_read_agent_event_at = Some(Utc::now().to_rfc3339());
+        sess.manual_unread = true;
+        let lsn = self.allocate_lsn();
+        sess.global_lsn = lsn;
+        self.local.upsert_session(PROFILE_LOCAL, &sess)?;
+        self.invalidate_cache_and_persist_lsn(lsn);
+        let _ = self.summary_tx.send(sess.clone());
+        Ok(sess)
+    }
+
+    pub fn delete_session_checked(&self, session_id: &str) -> Result<bool> {
+        let _guard = self.append_lock.lock();
+        self.deleting_sessions.lock().insert(session_id.to_string());
+        let res = (|| -> Result<bool> {
+            // Check existence first so retrying DELETE on an already-deleted session never wipes
+            // its persisted tombstone from `deleted_sessions`.
+            if self.local.get_session(PROFILE_LOCAL, session_id)?.is_none() {
+                return Ok(false);
+            }
+            if let Some((_rid, _backend, tx)) = self.active_runs.lock().remove(session_id) {
+                let _ = tx.send(());
+            }
+            self.close_pty(session_id);
+            let removed = self.local.delete_session_checked(PROFILE_LOCAL, session_id)?;
+            self.event_hub.lock().remove(session_id);
+            if !removed {
+                return Ok(false);
+            }
+            let lsn = self.allocate_lsn();
+            let _ = self.local.record_deleted_session(PROFILE_LOCAL, session_id, lsn);
+            self.invalidate_cache_and_persist_lsn(lsn);
+            let mut tombstones = self.deleted_sessions.lock();
+            tombstones.push((lsn, session_id.to_string()));
+            if tombstones.len() > 2048 {
+                let excess = tombstones.len() - 2048;
+                tombstones.drain(..excess);
+            }
+            Ok(true)
+        })();
+        self.deleting_sessions.lock().remove(session_id);
+        if matches!(res, Ok(true)) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let sid = session_id.to_string();
+                handle.spawn(async move {
+                    let _ = crate::port_tunnel::retire_session_tunnels(&sid).await;
+                });
+            }
+        }
+        res
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<()> {
+        let _ = self.delete_session_checked(session_id)?;
         Ok(())
     }
 
-    /// Appends an event, stores any large tool output in the content-addressed Zstd blob store,
-    /// updates session cursors, and broadcasts to subscribed clients with bounded queues.
+    /// Appends an event atomically via `LocalStore::append_event_tx`, stores any large tool output
+    /// in the content-addressed Zstd blob store, updates session cursors and `global_lsn` in one
+    /// SQLite transaction, and broadcasts to subscribed clients (filtering `summary_tx` to
+    /// `turn_started`/`turn_finished`/`turn_stopped` so token deltas never flood the summary WS).
     pub fn append_event(
         &self,
         session_id: &str,
@@ -667,59 +1281,69 @@ impl ServerStore {
         skeleton_threshold: usize,
     ) -> Result<Event> {
         let _guard = self.append_lock.lock();
-        let mut sess = self
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Err(anyhow!("session is being deleted: {}", session_id));
+        }
+        let prev_updated_at = self
             .local
             .get_session(PROFILE_LOCAL, session_id)?
-            .ok_or_else(|| anyhow!("session not found: {}", session_id))?;
-        let next_seq = sess.latest_event_seq + 1;
-        ev.seq = next_seq;
-        ev.session_id = session_id.to_string();
-        if ev.id.is_empty() {
-            ev.id = format!("evt_{}", Uuid::new_v4().simple());
-        }
-        if ev.ts.is_empty() {
-            ev.ts = Utc::now().to_rfc3339();
-        }
+            .ok_or_else(|| anyhow!("session not found: {}", session_id))?
+            .updated_at;
         if let Some((_sha, raw_bytes)) = compact_event_for_bandwidth(&mut ev, skeleton_threshold) {
             self.local.put_blob(&raw_bytes, Some("text/plain"))?;
         }
-        self.local.upsert_events(PROFILE_LOCAL, &[ev.clone()])?;
+        let next_lsn = self.allocate_lsn();
+        let bump_updated_at = should_bump_session_updated_at(&ev);
+        let agent_visible = is_agent_visible_event(&ev);
+        let push_summary = is_summary_push_event(&ev.event_type);
 
-        sess.latest_event_seq = next_seq;
-        sess.latest_event_at = Some(ev.ts.clone());
-        sess.latest_event_type = Some(ev.event_type.clone());
-        if matches!(
-            ev.event_type.as_str(),
-            "assistant_message" | "result" | "turn_finished"
-        ) {
-            sess.latest_agent_event_seq = next_seq;
-        }
-        if ev.event_type == "turn_started" {
-            sess.running = true;
-            sess.backend_locked = true;
-        } else if matches!(
-            ev.event_type.as_str(),
-            "turn_finished" | "turn_stopped" | "turn_interrupted"
-        ) {
-            sess.running = false;
-        }
-        sess.global_lsn = self.global_lsn.load(Ordering::Acquire) + 1;
-        sess.updated_at = Some(Utc::now().to_rfc3339());
-        self.local.upsert_session(PROFILE_LOCAL, &sess)?;
-        self.bump_lsn();
+        let (written_ev, sess) = self.local.append_event_tx(
+            PROFILE_LOCAL,
+            session_id,
+            ev,
+            next_lsn,
+            |sess, written| {
+                if !bump_updated_at {
+                    sess.updated_at = prev_updated_at.clone();
+                }
+                if agent_visible {
+                    sess.latest_agent_event_seq = written.seq;
+                    sess.latest_agent_event_at = Some(written.ts.clone());
+                    sess.latest_agent_event_type = Some(written.event_type.clone());
+                }
+                if written.event_type == "turn_started" {
+                    sess.running = true;
+                    sess.backend_locked = true;
+                } else if matches!(
+                    written.event_type.as_str(),
+                    "turn_finished" | "turn_stopped" | "turn_interrupted"
+                ) {
+                    sess.running = false;
+                }
+            },
+        )?;
+        *self.sessions_cache.write() = None;
 
         let tx = self.session_channel(session_id);
-        let _ = tx.send(ev.clone());
-        let _ = self.summary_tx.send(sess);
-        Ok(ev)
+        let _ = tx.send(written_ev.clone());
+        if push_summary {
+            let _ = self.summary_tx.send(sess);
+        }
+        Ok(written_ev)
     }
 
     pub fn register_active_run(&self, session_id: &str, run_id: &str, cancel_tx: oneshot::Sender<()>) {
-        if let Some((_old_run, old_tx)) = self
-            .active_runs
-            .lock()
-            .insert(session_id.to_string(), (run_id.to_string(), cancel_tx))
-        {
+        let backend = self
+            .local
+            .get_session(PROFILE_LOCAL, session_id)
+            .ok()
+            .flatten()
+            .map(|s| s.backend)
+            .unwrap_or(Backend::Claude);
+        if let Some((_old_run, _old_backend, old_tx)) = self.active_runs.lock().insert(
+            session_id.to_string(),
+            (run_id.to_string(), backend, cancel_tx),
+        ) {
             let _ = old_tx.send(());
         }
         let _ = self.set_session_running(session_id, true);
@@ -729,7 +1353,7 @@ impl ServerStore {
         let mut runs = self.active_runs.lock();
         let matches = runs
             .get(session_id)
-            .map(|(rid, _)| rid == run_id)
+            .map(|(rid, _, _)| rid == run_id)
             .unwrap_or(false);
         if matches {
             runs.remove(session_id);
@@ -741,7 +1365,7 @@ impl ServerStore {
     }
 
     pub fn stop_active_run(&self, session_id: &str) -> bool {
-        let stopped = if let Some((_rid, tx)) = self.active_runs.lock().remove(session_id) {
+        let stopped = if let Some((_rid, _backend, tx)) = self.active_runs.lock().remove(session_id) {
             let _ = tx.send(());
             true
         } else {
@@ -851,13 +1475,17 @@ impl ServerStore {
 
     fn set_session_running(&self, session_id: &str, running: bool) -> Result<()> {
         let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Ok(());
+        }
         if let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? {
             if sess.running != running {
+                let lsn = self.allocate_lsn();
                 sess.running = running;
-                sess.global_lsn = self.global_lsn.load(Ordering::Acquire) + 1;
+                sess.global_lsn = lsn;
                 sess.updated_at = Some(Utc::now().to_rfc3339());
                 self.local.upsert_session(PROFILE_LOCAL, &sess)?;
-                self.bump_lsn();
+                self.invalidate_cache_and_persist_lsn(lsn);
                 let _ = self.summary_tx.send(sess);
             }
         }
@@ -874,6 +1502,9 @@ impl ServerStore {
             return Ok(());
         }
         let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Ok(());
+        }
         if let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? {
             let extra_key = match backend {
                 Backend::Claude => "claude_session_id",
@@ -882,14 +1513,15 @@ impl ServerStore {
                 Backend::Gemini => "gemini_session_id",
                 Backend::OpenCode => "opencode_session_id",
             };
+            let lsn = self.allocate_lsn();
             sess.provider_session_id = Some(provider_id.to_string());
             sess.extra
                 .insert(extra_key.into(), serde_json::json!(provider_id));
             sess.extra
                 .insert("session_id".into(), serde_json::json!(provider_id));
-            sess.global_lsn = self.global_lsn.load(Ordering::Acquire) + 1;
+            sess.global_lsn = lsn;
             self.local.upsert_session(PROFILE_LOCAL, &sess)?;
-            self.bump_lsn();
+            self.invalidate_cache_and_persist_lsn(lsn);
             let _ = self.summary_tx.send(sess);
         }
         Ok(())
@@ -968,6 +1600,22 @@ impl ServerStore {
         Ok((run_id, false))
     }
 
+    /// Rehydrates `ev.output` from the content-addressed blob store for non-`skeleton_events_v1`
+    /// clients when `ev.output` was compacted into `ev.output_blob`.
+    pub fn rehydrate_event_output(&self, ev: &mut Event) -> bool {
+        if ev.output.is_some() {
+            return false;
+        }
+        let Some(ref blob) = ev.output_blob else {
+            return false;
+        };
+        if let Ok(Some(bytes)) = self.local.get_blob(&blob.sha256) {
+            ev.output = Some(String::from_utf8_lossy(&bytes).into_owned());
+            return true;
+        }
+        false
+    }
+
     pub fn load_events_page(
         &self,
         session_id: &str,
@@ -975,13 +1623,62 @@ impl ServerStore {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Event>> {
-        if after > 0 {
-            self.local
-                .load_events_after(PROFILE_LOCAL, session_id, after, limit)
-        } else {
-            self.local
-                .load_events_page(PROFILE_LOCAL, session_id, before, limit)
+        self.load_events_page_with_options(session_id, after, before, limit, false)
+    }
+
+    pub fn load_events_page_with_options(
+        &self,
+        session_id: &str,
+        after: i64,
+        before: Option<i64>,
+        limit: usize,
+        skeleton_client: bool,
+    ) -> Result<Vec<Event>> {
+        let clamped = limit.clamp(1, MAX_EVENT_RESPONSE_LIMIT);
+        let raw = self
+            .local
+            .load_events_window(PROFILE_LOCAL, session_id, after, before, clamped)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for ev in raw {
+            if ev.server_internal
+                || ev.event_type == "_event_sequence_checkpoint"
+                || !event_files_belong_to_session(&ev, session_id)
+            {
+                continue;
+            }
+            let mut safe = client_safe_event(&ev);
+            if !skeleton_client {
+                self.rehydrate_event_output(&mut safe);
+            }
+            out.push(safe);
         }
+        Ok(out)
+    }
+
+    pub fn load_events_range_asc(
+        &self,
+        session_id: &str,
+        through_seq: Option<i64>,
+        skeleton_client: bool,
+    ) -> Result<Vec<Event>> {
+        let raw = self
+            .local
+            .load_events_range_asc(PROFILE_LOCAL, session_id, through_seq)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for ev in raw {
+            if ev.server_internal
+                || ev.event_type == "_event_sequence_checkpoint"
+                || !event_files_belong_to_session(&ev, session_id)
+            {
+                continue;
+            }
+            let mut safe = client_safe_event(&ev);
+            if !skeleton_client {
+                self.rehydrate_event_output(&mut safe);
+            }
+            out.push(safe);
+        }
+        Ok(out)
     }
 
     pub fn count_events_window(
@@ -999,8 +1696,24 @@ impl ServerStore {
     }
 
     pub fn rewind_session(&self, session_id: &str, through_seq: i64) -> Result<usize> {
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Err(anyhow!("session not found: {}", session_id));
+        }
+        if self.local.get_session(PROFILE_LOCAL, session_id)?.is_none() {
+            return Err(anyhow!("session not found: {}", session_id));
+        }
         let deleted = self.local.apply_rewind(PROFILE_LOCAL, session_id, through_seq)?;
-        self.bump_lsn();
+        let lsn = self.allocate_lsn();
+        if let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? {
+            sess.global_lsn = lsn;
+            sess.updated_at = Some(Utc::now().to_rfc3339());
+            self.local.upsert_session(PROFILE_LOCAL, &sess)?;
+            self.invalidate_cache_and_persist_lsn(lsn);
+            let _ = self.summary_tx.send(sess);
+        } else {
+            self.invalidate_cache_and_persist_lsn(lsn);
+        }
         Ok(deleted)
     }
 
@@ -1010,36 +1723,94 @@ impl ServerStore {
         through_seq: Option<i64>,
         title: Option<String>,
     ) -> Result<Session> {
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(source_id) {
+            return Err(anyhow!("session not found"));
+        }
         let src = self
             .local
             .get_session(PROFILE_LOCAL, source_id)?
             .ok_or_else(|| anyhow!("session not found"))?;
-        let mut events = self.local.load_events_page(PROFILE_LOCAL, source_id, None, 5000)?;
-        if let Some(cap) = through_seq {
-            events.retain(|e| e.seq <= cap);
+        let mut events = self
+            .local
+            .load_events_range_asc(PROFILE_LOCAL, source_id, through_seq)?;
+        let lsn = self.allocate_lsn();
+        let now = Utc::now().to_rfc3339();
+        let new_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..16]);
+
+        let mut forked_extra = src.extra.clone();
+        for strip_key in [
+            "claude_session_id",
+            "codex_thread_id",
+            "cursor_session_id",
+            "gemini_session_id",
+            "opencode_session_id",
+            "session_id",
+            "_stop_recovery_through_seq",
+            "_fork_initializing",
+            "_group_chat_internal",
+        ] {
+            forked_extra.remove(strip_key);
         }
-        let mut forked = self.create_session(
-            None,
-            title.unwrap_or_else(|| format!("{} (Fork)", src.title)),
-            src.backend,
-            src.folder,
-            src.cwd,
-            src.model,
-            src.effort,
-        )?;
+
         let mut max_seq = 0i64;
+        let mut latest_event_at = None;
+        let mut latest_event_type = None;
+        let mut latest_agent_seq = 0i64;
+        let mut latest_agent_at = None;
+        let mut latest_agent_type = None;
         for ev in &mut events {
-            ev.session_id = forked.id.clone();
-            max_seq = max_seq.max(ev.seq);
+            ev.session_id = new_id.clone();
+            if ev.seq >= max_seq {
+                max_seq = ev.seq;
+                latest_event_at = Some(ev.ts.clone());
+                latest_event_type = Some(ev.event_type.clone());
+            }
+            if is_agent_visible_event(ev) && ev.seq >= latest_agent_seq {
+                latest_agent_seq = ev.seq;
+                latest_agent_at = Some(ev.ts.clone());
+                latest_agent_type = Some(ev.event_type.clone());
+            }
         }
-        self.local.upsert_events(PROFILE_LOCAL, &events)?;
-        if max_seq > 0 {
-            forked.latest_event_seq = max_seq;
-            forked.latest_agent_event_seq = max_seq;
-            forked.global_lsn = self.global_lsn.load(Ordering::Acquire) + 1;
-            self.local.upsert_session(PROFILE_LOCAL, &forked)?;
-            self.bump_lsn();
+
+        let forked = Session {
+            id: new_id,
+            title: title.unwrap_or_else(|| format!("{} (Fork)", src.title)),
+            folder: Some(src.folder.unwrap_or_else(|| "General".into())),
+            cwd: src.cwd,
+            backend: src.backend,
+            model: src.model,
+            effort: src.effort,
+            permission_mode: src.permission_mode,
+            system_prompt: src.system_prompt,
+            backend_locked: !events.is_empty(),
+            parent_id: Some(source_id.to_string()),
+            fork_from: Some(serde_json::json!({
+                "session_id": source_id,
+                "through_seq": through_seq.or((max_seq > 0).then_some(max_seq)),
+            })),
+            sort_order: src.sort_order,
+            subagent_limit: src.subagent_limit,
+            codex_provider: src.codex_provider,
+            created_at: Some(now.clone()),
+            updated_at: Some(now),
+            latest_event_seq: max_seq,
+            latest_event_at,
+            latest_event_type,
+            latest_agent_event_seq: latest_agent_seq,
+            latest_agent_event_at: latest_agent_at,
+            latest_agent_event_type: latest_agent_type,
+            last_read_agent_event_seq: latest_agent_seq,
+            global_lsn: lsn,
+            extra: forked_extra,
+            ..Default::default()
+        };
+        self.local.upsert_session(PROFILE_LOCAL, &forked)?;
+        if !events.is_empty() {
+            self.local.upsert_events(PROFILE_LOCAL, &events)?;
         }
+        self.invalidate_cache_and_persist_lsn(lsn);
+        let _ = self.summary_tx.send(forked.clone());
         Ok(forked)
     }
 
@@ -1049,6 +1820,95 @@ impl ServerStore {
 
     pub fn get_blob(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
         self.local.get_blob(sha256)
+    }
+
+    pub fn get_blob_with_mime(&self, sha256: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        self.local.get_blob_with_mime(sha256)
+    }
+
+    pub fn head_blob(&self, sha256: &str) -> Result<Option<(u64, Option<String>)>> {
+        self.local.head_blob(sha256)
+    }
+
+    /// Snapshot all sessions into `<state_dir>/sessions-backups/` with 10-snapshot rotation.
+    pub fn rotate_sessions_backup(&self) -> Result<PathBuf> {
+        let backup_dir = self.state_dir.join("sessions-backups");
+        std::fs::create_dir_all(&backup_dir)?;
+        let sessions = self.local.list_sessions(PROFILE_LOCAL)?;
+        let ts = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+        let target = backup_dir.join(format!("sessions-{ts}-{}.json", &Uuid::new_v4().simple().to_string()[..6]));
+        let body = serde_json::to_vec_pretty(&serde_json::json!({
+            "server_identity": self.server_identity,
+            "created_at": Utc::now().to_rfc3339(),
+            "sessions": sessions,
+        }))?;
+        let tmp = backup_dir.join(format!(".backup-{}.tmp", Uuid::new_v4().simple()));
+        crate::process_guard::write_private_atomic_file(&tmp, &target, &body)?;
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&backup_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("sessions-") && n.ends_with(".json"))
+            })
+            .collect();
+        entries.sort();
+        if entries.len() > MAX_SESSION_BACKUPS {
+            let excess = entries.len() - MAX_SESSION_BACKUPS;
+            for old in entries.into_iter().take(excess) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(target)
+    }
+
+    fn abandoned_fork_threads_path(&self) -> PathBuf {
+        self.state_dir.join("admin").join("abandoned-fork-threads.json")
+    }
+
+    pub fn list_abandoned_fork_threads(&self) -> Vec<AbandonedForkThread> {
+        std::fs::read_to_string(self.abandoned_fork_threads_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<AbandonedForkThread>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn record_abandoned_fork_thread(
+        &self,
+        session_id: &str,
+        backend: Backend,
+        provider_session_id: &str,
+    ) -> Result<()> {
+        let path = self.abandoned_fork_threads_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut items = self.list_abandoned_fork_threads();
+        items.retain(|i| !(i.session_id == session_id && i.provider_session_id == provider_session_id));
+        items.push(AbandonedForkThread {
+            session_id: session_id.to_string(),
+            backend: backend.as_str().to_string(),
+            provider_session_id: provider_session_id.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        });
+        let body = serde_json::to_vec_pretty(&items)?;
+        let tmp = path.with_file_name(format!(".abandoned-fork-{}.tmp", Uuid::new_v4().simple()));
+        crate::process_guard::write_private_atomic_file(&tmp, &path, &body)?;
+        Ok(())
+    }
+
+    pub fn clear_abandoned_fork_thread(&self, session_id: &str, provider_session_id: &str) -> Result<()> {
+        let path = self.abandoned_fork_threads_path();
+        let mut items = self.list_abandoned_fork_threads();
+        let before = items.len();
+        items.retain(|i| !(i.session_id == session_id && i.provider_session_id == provider_session_id));
+        if items.len() != before {
+            let body = serde_json::to_vec_pretty(&items)?;
+            let tmp = path.with_file_name(format!(".abandoned-fork-{}.tmp", Uuid::new_v4().simple()));
+            crate::process_guard::write_private_atomic_file(&tmp, &path, &body)?;
+        }
+        Ok(())
     }
 
     pub fn search_fts(&self, query: &str, session_id: Option<&str>, limit: usize) -> Result<Vec<agentsdock_core::SearchHit>> {
@@ -1178,29 +2038,55 @@ struct SessionsCacheEntry {
     summary_per_item_json: Vec<(u64, Vec<u8>)>,
 }
 
-/// Strip heavy internal checkpoints, subagent logs, and token-usage snapshots when serving
-/// `/api/sessions?summary=true` and ADK2 QUIC summary deltas, matching Python
-/// `public_session(..., summary=True)` while preserving every UI-visible field.
-pub fn project_session_summary(s: &Session) -> Session {
+/// Strip detail-only fields, heavy internal checkpoints, subagent logs, and token-usage snapshots
+/// when serving `/api/sessions?summary=true` and ADK2 QUIC summary deltas, matching Python
+/// `public_session(..., summary=True)` while keeping `emergency_alert` sparse (omitted when null).
+pub fn public_session_summary(s: &Session) -> Session {
     let mut out = s.clone();
     out.system_prompt = None;
-    out.extra.retain(|k, _| {
+    out.provider_session_id = None;
+    out.permission_mode = None;
+    out.extra.retain(|k, v| {
+        if k == "emergency_alert" && v.is_null() {
+            return false;
+        }
         !k.starts_with('_')
             && !k.ends_with("_snapshot")
             && !k.ends_with("_audit")
             && !k.starts_with("provider_team_mail")
             && !k.starts_with("provider_cross_chat")
             && !k.starts_with("cross_chat_")
-            && k != "agent_handoff_routes"
-            && k != "codex_token_usage"
-            && k != "codex_thread_lineage"
-            && k != "codex_instruction_hash"
-            && k != "codex_thread_status"
-            && k != "claude_background_reconciliation"
-            && k != "codex_subagents"
-            && k != "memory_seed"
+            && !matches!(
+                k.as_str(),
+                "agent_handoff_routes"
+                    | "codex_token_usage"
+                    | "codex_thread_lineage"
+                    | "codex_instruction_hash"
+                    | "codex_thread_status"
+                    | "claude_background_reconciliation"
+                    | "codex_subagents"
+                    | "memory_seed"
+                    | "claude_session_id"
+                    | "codex_thread_id"
+                    | "cursor_session_id"
+                    | "gemini_session_id"
+                    | "opencode_session_id"
+                    | "session_id"
+                    | "claude_permission_mode"
+                    | "cursor_permission_mode"
+                    | "gemini_permission_mode"
+                    | "opencode_permission_mode"
+                    | "codex_approval_policy"
+                    | "codex_sandbox_mode"
+                    | "provider_jobs_access"
+                    | "auto_title_enabled"
+            )
     });
     out
+}
+
+pub fn project_session_summary(s: &Session) -> Session {
+    public_session_summary(s)
 }
 
 #[cfg(test)]
@@ -1376,5 +2262,130 @@ mod tests {
 
         // Calling resume_interrupted_turns() a second time must be a no-op
         assert_eq!(restarted.resume_interrupted_turns(), 0);
+    }
+
+    #[test]
+    fn store_atomicity_tombstones_read_state_rewind_pagination_health_and_hygiene() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store_wire.sqlite3");
+
+        let store = ServerStore::open(db.to_str().unwrap(), "Wire Test".into(), "tok123".into()).unwrap();
+        let id1 = store.server_identity().to_string();
+        assert!(dir.path().join("server-identity").exists());
+
+        // Honest health contract: quic unavailable when port==0, Wave 2 caps omitted
+        let hj = store.health_json().unwrap();
+        assert_eq!(hj["version"], RELEASE_VERSION);
+        assert_eq!(hj["server_version"], RELEASE_VERSION);
+        assert_eq!(hj["capabilities"]["adk2_quic_v1"]["available"], false);
+        assert!(hj["capabilities"].get("canvas_v1").is_none());
+        assert!(hj["capabilities"].get("side_questions").is_none());
+        assert!(hj["capabilities"].get("server_updates").is_none());
+        assert!(hj.get("port_tunnel_status").is_some());
+        store.set_quic_port(7851);
+        assert_eq!(store.health_json().unwrap()["capabilities"]["adk2_quic_v1"]["available"], true);
+
+        // Create visible + hidden sessions
+        let s1 = store.create_session(Some("s1".into()), "Chat 1".into(), Backend::Claude, Some("Work".into()), None, None, None).unwrap();
+        let s_hidden = store.create_session(Some("s_hidden".into()), "Hidden".into(), Backend::Claude, None, None, None, None).unwrap();
+        store.patch_session(&s_hidden.id, &serde_json::json!({ "_fork_initializing": true })).unwrap();
+        let listed = store.list_sessions().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "s1");
+
+        // Summary broadcast filter & updated_at discipline
+        let mut sum_rx = store.subscribe_summaries();
+        let before_upd = store.get_session("s1").unwrap().unwrap().updated_at;
+        let mut delta_ev = Event {
+            event_type: "assistant_text".into(),
+            text: Some("chunk".into()),
+            delta: Some(true),
+            ..Default::default()
+        };
+        delta_ev.extra.insert("provider_cross_chat_route_snapshot".into(), serde_json::json!({"secret": 1}));
+        store.append_event("s1", delta_ev, 0).unwrap();
+        assert!(sum_rx.try_recv().is_err(), "delta event must not flood summary_tx");
+        assert_eq!(store.get_session("s1").unwrap().unwrap().updated_at, before_upd);
+
+        // Agent-visible event tracking + blob compaction + non-skeleton rehydration
+        let big_out = "x".repeat(5000);
+        store.append_event("s1", Event {
+            event_type: "tool_finished".into(),
+            output: Some(big_out.clone()),
+            ..Default::default()
+        }, 512).unwrap();
+        store.append_event("s1", Event {
+            event_type: "turn_finished".into(),
+            result_text: Some("done".into()),
+            ..Default::default()
+        }, 512).unwrap();
+        assert!(sum_rx.try_recv().is_ok(), "turn_finished must broadcast to summary_tx");
+        let after_turn = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(after_turn.latest_agent_event_seq, 3);
+        assert_eq!(after_turn.latest_agent_event_type.as_deref(), Some("turn_finished"));
+        assert!(after_turn.latest_agent_event_at.is_some());
+
+        // Window pagination (after + before) + egress sanitization + blob rehydration
+        let win = store.load_events_page("s1", 1, Some(3), 100).unwrap();
+        assert_eq!(win.len(), 1);
+        assert_eq!(win[0].seq, 2);
+        assert_eq!(win[0].output.as_deref(), Some(big_out.as_str()));
+        let all_safe = store.load_events_page("s1", 0, None, 100).unwrap();
+        assert!(!all_safe[0].extra.contains_key("provider_cross_chat_route_snapshot"));
+        let skel = store.load_events_page_with_options("s1", 1, Some(3), 100, true).unwrap();
+        assert!(skel[0].output.is_none());
+        assert!(skel[0].output_blob.is_some());
+
+        // Read / Unread parity (no updated_at bump, bypass .max on unread)
+        let upd_before_read = store.get_session("s1").unwrap().unwrap().updated_at;
+        let read_s = store.mark_session_read("s1", None).unwrap();
+        assert_eq!(read_s.last_read_agent_event_seq, 3);
+        assert!(read_s.last_read_agent_event_at.is_some());
+        assert!(!read_s.manual_unread);
+        assert_eq!(read_s.updated_at, upd_before_read);
+        let unread_s = store.mark_session_unread("s1").unwrap();
+        assert_eq!(unread_s.last_read_agent_event_seq, 2);
+        assert!(unread_s.manual_unread);
+        assert_eq!(unread_s.updated_at, upd_before_read);
+
+        // Rewind updates global_lsn, emits checkpoint preventing seq reuse, broadcasts summary
+        let lsn_before_rw = store.global_lsn();
+        let rw_del = store.rewind_session("s1", 1).unwrap();
+        assert_eq!(rw_del, 2);
+        assert!(store.global_lsn() > lsn_before_rw);
+        let next_after_rw = store.append_event("s1", Event {
+            event_type: "assistant_text".into(),
+            text: Some("after rewind".into()),
+            ..Default::default()
+        }, 0).unwrap();
+        assert_eq!(next_after_rw.seq, 4, "rewound seqs 2..=3 must never be reused");
+
+        // Fork cap-free ascending + summary projection strips detail fields
+        let forked = store.fork_session("s1", None, Some("Forked".into())).unwrap();
+        assert_eq!(forked.parent_id.as_deref(), Some("s1"));
+        let sum = public_session_summary(&forked);
+        assert!(sum.provider_session_id.is_none());
+        assert!(!serde_json::to_value(&sum).unwrap().as_object().unwrap().contains_key("emergency_alert"));
+
+        // Backup rotation (10 snapshots) & abandoned fork ledger
+        for _ in 0..12 {
+            store.rotate_sessions_backup().unwrap();
+        }
+        let bcount = std::fs::read_dir(dir.path().join("sessions-backups")).unwrap().count();
+        assert_eq!(bcount, MAX_SESSION_BACKUPS);
+        store.record_abandoned_fork_thread("s1", Backend::Codex, "th_dead").unwrap();
+        assert_eq!(store.list_abandoned_fork_threads().len(), 1);
+        store.clear_abandoned_fork_thread("s1", "th_dead").unwrap();
+        assert!(store.list_abandoned_fork_threads().is_empty());
+
+        // Tombstone persistence across restart
+        let pre_del_lsn = store.global_lsn();
+        assert!(store.delete_session_checked(&s1.id).unwrap());
+        assert!(!store.delete_session_checked(&s1.id).unwrap());
+        drop(store);
+
+        let reopened = ServerStore::open(db.to_str().unwrap(), "Wire Test".into(), "tok123".into()).unwrap();
+        assert_eq!(reopened.server_identity(), id1);
+        assert!(reopened.deleted_sessions_since_lsn(pre_del_lsn).contains(&"s1".to_string()));
     }
 }
