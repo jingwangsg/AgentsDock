@@ -1,0 +1,631 @@
+use crate::files_api::rfc5987_content_disposition;
+use crate::store::ServerStore;
+use crate::surfaces_folders::{check_auth, json_error, load_all_events_asc};
+use agentsdock_core::features::{
+    export_session_html, export_session_jsonl, export_session_markdown,
+};
+use agentsdock_core::timeline::{client_safe_event, is_internal_hidden_event};
+use agentsdock_proto::{Backend, Event, Session};
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::Utc;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+const TIMELINE_TITLE_MAX_CHARS: usize = 72;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WireSearchHit {
+    pub session_id: String,
+    pub event_id: String,
+    pub seq: i64,
+    pub ts: String,
+    pub role: String,
+    pub snippet: String,
+    pub match_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineLandmark {
+    pub key: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub visible_count: usize,
+    pub ts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_timeline_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counterpart_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineIndexResponse {
+    pub session_id: String,
+    pub landmarks: Vec<TimelineLandmark>,
+    pub latest_seq: i64,
+    pub event_count: usize,
+    pub generated_at: String,
+}
+
+#[derive(Clone)]
+struct CachedIndex {
+    latest_seq: i64,
+    history_revision: i64,
+    payload: TimelineIndexResponse,
+}
+
+pub struct SearchExportState {
+    store: Arc<ServerStore>,
+    index_cache: Mutex<HashMap<String, CachedIndex>>,
+}
+
+impl SearchExportState {
+    pub fn new(store: Arc<ServerStore>) -> Self {
+        Self { store, index_cache: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn build_timeline_index(&self, session: &Session) -> Result<TimelineIndexResponse, anyhow::Error> {
+        {
+            let cache = self.index_cache.lock();
+            if let Some(hit) = cache.get(&session.id) {
+                if hit.latest_seq == session.latest_event_seq && hit.history_revision == session.history_revision {
+                    return Ok(hit.payload.clone());
+                }
+            }
+        }
+        let events = load_all_events_asc(&self.store, &session.id)?;
+        let payload = compute_timeline_index(&session.id, &events);
+        {
+            let mut cache = self.index_cache.lock();
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(session.id.clone(), CachedIndex {
+                latest_seq: session.latest_event_seq,
+                history_revision: session.history_revision,
+                payload: payload.clone(),
+            });
+        }
+        Ok(payload)
+    }
+}
+
+pub fn router(store: Arc<ServerStore>) -> Router {
+    let state = Arc::new(SearchExportState::new(store));
+    Router::new()
+        .route("/api/sessions/search", get(search_all_route))
+        .route("/api/search", get(search_all_route))
+        .route("/api/sessions/:session_id/search", get(search_session_route))
+        .route("/api/chats/search", get(search_chats_route))
+        .route("/api/sessions/:session_id/timeline-index", get(timeline_index_route))
+        .route("/api/sessions/:session_id/export", get(export_session_route))
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+fn default_search_limit() -> usize { 40 }
+
+#[derive(Deserialize)]
+struct ChatsSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_chats_limit")]
+    limit: usize,
+    exclude_session_id: Option<String>,
+}
+
+fn default_chats_limit() -> usize { 20 }
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    #[serde(default = "default_export_format")]
+    format: String,
+}
+
+fn default_export_format() -> String { "markdown".into() }
+
+fn validate_search_query(q: &str) -> Result<String, Response> {
+    let trimmed = q.trim();
+    let len = trimmed.chars().count();
+    if len < 2 || len > 500 {
+        return Err(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "query q must be between 2 and 500 characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_session_searchable(s: &Session) -> bool {
+    !s.archived
+        && !s.extra.get("_fork_initializing").and_then(|v| v.as_bool()).unwrap_or(false)
+        && !s.extra.get("_group_chat_internal").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn is_search_noise_event(ev: &Event) -> bool {
+    is_internal_hidden_event(ev)
+        || matches!(
+            ev.event_type.as_str(),
+            "tool_started" | "tool_finished" | "tool_result" | "raw_event" | "provider_session" | "process_started"
+        )
+}
+
+fn event_search_role_and_text(ev: &Event) -> Option<(&'static str, String)> {
+    if is_search_noise_event(ev) {
+        return None;
+    }
+    match ev.event_type.as_str() {
+        "turn_started" | "turn_steered" => {
+            let text = ev.prompt.as_deref().unwrap_or("").trim();
+            (!text.is_empty()).then(|| ("user", text.to_string()))
+        }
+        "assistant_text" | "assistant_message" | "result" | "turn_finished" => {
+            let text = ev.text.as_deref().or(ev.result_text.as_deref()).unwrap_or("").trim();
+            (!text.is_empty()).then(|| ("assistant", text.to_string()))
+        }
+        "reasoning_summary" => {
+            let text = ev.text.as_deref().unwrap_or("").trim();
+            (!text.is_empty()).then(|| ("assistant", text.to_string()))
+        }
+        "error" | "job_error" | "artifact_error" => {
+            let text = ev.message.as_deref().or(ev.text.as_deref()).unwrap_or("").trim();
+            (!text.is_empty()).then(|| ("system", text.to_string()))
+        }
+        t if t.starts_with("job_") || t.starts_with("handoff_digest_") => {
+            let text = ev.message.as_deref().or(ev.text.as_deref()).or(ev.prompt.as_deref()).unwrap_or("").trim();
+            (!text.is_empty()).then(|| ("system", text.to_string()))
+        }
+        "file_uploaded" | "artifact_created" => {
+            let fname = ["file", "artifact"]
+                .iter()
+                .filter_map(|k| ev.extra.get(*k).and_then(|v| v.get("filename")).and_then(|v| v.as_str()))
+                .next()
+                .unwrap_or("");
+            (!fname.is_empty()).then(|| ("system", fname.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn build_snippet(text: &str, query_lower: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = flat.to_ascii_lowercase();
+    if let Some(pos) = lower.find(query_lower) {
+        let start = flat.floor_char_boundary(pos.saturating_sub(48));
+        let end = flat.ceil_char_boundary((pos + query_lower.len() + 96).min(flat.len()));
+        let mut s = String::new();
+        if start > 0 { s.push('…'); }
+        s.push_str(&flat[start..end]);
+        if end < flat.len() { s.push('…'); }
+        s
+    } else {
+        flat.chars().take(160).collect()
+    }
+}
+
+async fn search_all_route(
+    State(st): State<Arc<SearchExportState>>,
+    Query(q): Query<SearchQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+    let query = match validate_search_query(&q.q) { Ok(v) => v, Err(r) => return r };
+    let limit = q.limit.clamp(1, 100);
+    let q_lower = query.to_ascii_lowercase();
+    let sessions = match st.store.list_sessions() {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut hits: Vec<WireSearchHit> = Vec::new();
+    for sess in sessions.into_iter().filter(is_session_searchable) {
+        let Ok(events) = load_all_events_asc(&st.store, &sess.id) else { continue };
+        let mut best: Option<WireSearchHit> = None;
+        let mut count = 0usize;
+        for ev in &events {
+            let Some((role, text)) = event_search_role_and_text(ev) else { continue };
+            if text.to_ascii_lowercase().contains(&q_lower) {
+                count += 1;
+                best = Some(WireSearchHit {
+                    session_id: sess.id.clone(),
+                    event_id: ev.id.clone(),
+                    seq: ev.seq,
+                    ts: ev.ts.clone(),
+                    role: role.to_string(),
+                    snippet: build_snippet(&text, &q_lower),
+                    match_count: count,
+                });
+            }
+        }
+        if let Some(mut hit) = best {
+            hit.match_count = count;
+            hits.push(hit);
+        }
+    }
+    hits.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.seq.cmp(&a.seq)));
+    hits.truncate(limit);
+    Json(serde_json::json!({ "query": query, "results": hits })).into_response()
+}
+
+async fn search_session_route(
+    State(st): State<Arc<SearchExportState>>,
+    Path(session_id): Path<String>,
+    Query(q): Query<SearchQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+    let query = match validate_search_query(&q.q) { Ok(v) => v, Err(r) => return r };
+    let limit = q.limit.clamp(1, 100);
+    let Some(sess) = st.store.get_session(&session_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    };
+    if sess.extra.get("_fork_initializing").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return json_error(StatusCode::CONFLICT, "session is still initializing");
+    }
+    let q_lower = query.to_ascii_lowercase();
+    let Ok(events) = load_all_events_asc(&st.store, &session_id) else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to load events");
+    };
+    let mut results = Vec::new();
+    for ev in events.iter().rev() {
+        let Some((role, text)) = event_search_role_and_text(ev) else { continue };
+        if text.to_ascii_lowercase().contains(&q_lower) {
+            results.push(serde_json::json!({
+                "session_id": session_id,
+                "event_id": ev.id,
+                "seq": ev.seq,
+                "ts": ev.ts,
+                "role": role,
+                "snippet": build_snippet(&text, &q_lower),
+            }));
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
+    Json(serde_json::json!({ "session_id": session_id, "query": query, "results": results })).into_response()
+}
+
+async fn search_chats_route(
+    State(st): State<Arc<SearchExportState>>,
+    Query(q): Query<ChatsSearchQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+    let limit = q.limit.clamp(1, 200);
+    let norm_q: String = q.q.trim().to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let sessions = match st.store.list_sessions() {
+        Ok(s) => s,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut candidates: Vec<((u8, i64, String), Value)> = Vec::new();
+    for s in sessions {
+        if !is_session_searchable(&s) || q.exclude_session_id.as_deref() == Some(s.id.as_str()) {
+            continue;
+        }
+        let title = if s.title.trim().is_empty() { "Untitled".to_string() } else { s.title.clone() };
+        let folder = s.folder.clone().unwrap_or_default();
+        let pid = s.provider_session_id.clone().unwrap_or_default();
+        let hay = format!("{}\n{}\n{}\n{}", title, folder, s.id, pid).to_ascii_lowercase();
+        if !norm_q.is_empty() && !hay.contains(&norm_q) {
+            continue;
+        }
+        let t_low = title.to_ascii_lowercase();
+        let rank = if norm_q.is_empty() || t_low.starts_with(&norm_q) { 0 } else if t_low.contains(&norm_q) { 1 } else { 2 };
+        let handoff_ok = matches!(s.backend, Backend::Claude | Backend::Codex | Backend::Cursor | Backend::Gemini);
+        candidates.push((
+            (rank, -s.sort_order, t_low),
+            serde_json::json!({
+                "id": s.id,
+                "title": title,
+                "folder": s.folder,
+                "cwd": s.cwd,
+                "backend": s.backend.as_str(),
+                "provider_session_id": s.provider_session_id,
+                "cross_chat_handoff_supported": handoff_ok,
+                "updated_at": s.updated_at,
+            }),
+        ));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let truncated = candidates.len() > limit;
+    let chats: Vec<Value> = candidates.into_iter().take(limit).map(|(_, v)| v).collect();
+    Json(serde_json::json!({ "chats": chats, "query": q.q, "limit": limit, "truncated": truncated })).into_response()
+}
+
+async fn timeline_index_route(
+    State(st): State<Arc<SearchExportState>>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+    let Some(sess) = st.store.get_session(&session_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    };
+    match st.build_timeline_index(&sess) {
+        Ok(idx) => Json(idx).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn export_session_route(
+    State(st): State<Arc<SearchExportState>>,
+    Path(session_id): Path<String>,
+    Query(q): Query<ExportQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
+    let Some(sess) = st.store.get_session(&session_id).ok().flatten() else {
+        return json_error(StatusCode::NOT_FOUND, "session not found");
+    };
+    if sess.extra.get("_fork_initializing").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return json_error(StatusCode::CONFLICT, "session is still initializing");
+    }
+    let fmt = q.format.trim().to_ascii_lowercase();
+    let (ext, media_type) = match fmt.as_str() {
+        "markdown" => ("md", "text/markdown; charset=utf-8"),
+        "html" => ("html", "text/html; charset=utf-8"),
+        "jsonl" => ("jsonl", "application/x-ndjson"),
+        _ => return json_error(StatusCode::UNPROCESSABLE_ENTITY, "format must be markdown, html, or jsonl"),
+    };
+    let raw_events = match load_all_events_asc(&st.store, &session_id) {
+        Ok(ev) => ev,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let safe_events: Vec<Event> = raw_events
+        .iter()
+        .filter(|e| !is_internal_hidden_event(e))
+        .map(client_safe_event)
+        .collect();
+
+    let body = match fmt.as_str() {
+        "markdown" => export_session_markdown(&sess, &safe_events),
+        "html" => export_session_html(&sess, &safe_events),
+        "jsonl" => {
+            let mut s = export_session_jsonl(&safe_events);
+            if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
+            s
+        }
+        _ => unreachable!(),
+    };
+    let stem = export_filename_stem(&sess.title);
+    let filename = format!("{}.{}", stem, ext);
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(media_type));
+    if let Ok(v) = HeaderValue::from_str(&rfc5987_content_disposition("attachment", &filename)) {
+        resp_headers.insert(CONTENT_DISPOSITION, v);
+    }
+    (StatusCode::OK, resp_headers, Body::from(body)).into_response()
+}
+
+fn export_filename_stem(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { ' ' } else { c })
+        .collect();
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for ch in collapsed.chars() {
+        if out.len() + ch.len_utf8() > 200 { break; }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() { "conversation".into() } else { trimmed.to_string() }
+}
+
+pub fn compute_timeline_index(session_id: &str, events: &[Event]) -> TimelineIndexResponse {
+    struct Acc {
+        key: String,
+        kind: String,
+        title: String,
+        tools: usize,
+        thoughts: usize,
+        files: usize,
+        start_seq: i64,
+        end_seq: i64,
+        visible_count: usize,
+        ts: String,
+        run_id: Option<String>,
+        job_id: Option<String>,
+        job_timeline_group_id: Option<String>,
+        counterpart_session_id: Option<String>,
+        direction: Option<String>,
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut latest_seq = 0i64;
+    let mut visible_total = 0usize;
+
+    for ev in events {
+        latest_seq = latest_seq.max(ev.seq);
+        if is_internal_hidden_event(ev) {
+            continue;
+        }
+        visible_total += 1;
+        let t = ev.event_type.as_str();
+        let job_id = ev.extra.get("job_id").and_then(|v| v.as_str()).map(ToString::to_string);
+        let job_group = ev.extra.get("job_timeline_group_id").and_then(|v| v.as_str()).map(ToString::to_string);
+        let (key, kind) = if let Some(ref jid) = job_id {
+            let rid = ev.run_id.as_deref().unwrap_or("job");
+            (format!("job:{}:{}", jid, rid), "job")
+        } else if t.starts_with("handoff_digest_") {
+            (format!("digest:{}", ev.handoff_id.as_deref().unwrap_or(&ev.id)), "digest")
+        } else if t.starts_with("cross_chat_") || t.starts_with("chat_conversation_") {
+            let cid = ev.handoff_id.as_deref().or(ev.run_id.as_deref()).unwrap_or(&ev.id);
+            (format!("cross_chat:{}", cid), "cross_chat")
+        } else if matches!(t, "file_uploaded" | "artifact_created") && ev.run_id.is_none() {
+            (format!("media:{}", ev.seq), "media")
+        } else if let Some(ref rid) = ev.run_id {
+            (format!("turn:{}", rid), "turn")
+        } else {
+            (format!("trace:{}", ev.seq), "trace")
+        };
+
+        let entry = map.entry(key.clone()).or_insert_with(|| {
+            order.push(key.clone());
+            Acc {
+                key,
+                kind: kind.to_string(),
+                title: String::new(),
+                tools: 0,
+                thoughts: 0,
+                files: 0,
+                start_seq: ev.seq,
+                end_seq: ev.seq,
+                visible_count: 0,
+                ts: ev.ts.clone(),
+                run_id: ev.run_id.clone(),
+                job_id: job_id.clone(),
+                job_timeline_group_id: job_group.clone(),
+                counterpart_session_id: ev.target_session_id.clone().or_else(|| ev.source_session_id.clone()),
+                direction: if ev.target_session_id.is_some() { Some("outbound".into()) } else if ev.source_session_id.is_some() { Some("inbound".into()) } else { None },
+            }
+        });
+        entry.end_seq = entry.end_seq.max(ev.seq);
+        entry.visible_count += 1;
+        if entry.job_id.is_none() { entry.job_id = job_id; }
+        if entry.job_timeline_group_id.is_none() { entry.job_timeline_group_id = job_group; }
+        match t {
+            "tool_started" => entry.tools += 1,
+            "reasoning_summary" | "reasoning_done" => entry.thoughts += 1,
+            "file_uploaded" | "artifact_created" => entry.files += 1,
+            _ => {}
+        }
+        if entry.title.is_empty() {
+            let raw = match t {
+                "turn_started" | "turn_steered" => ev.prompt.as_deref(),
+                "assistant_text" | "assistant_message" | "result" => ev.text.as_deref().or(ev.result_text.as_deref()),
+                "file_uploaded" | "artifact_created" => ["file", "artifact"]
+                    .iter()
+                    .filter_map(|k| ev.extra.get(*k).and_then(|v| v.get("filename")).and_then(|v| v.as_str()))
+                    .next(),
+                _ => ev.message.as_deref().or(ev.text.as_deref()).or(ev.prompt.as_deref()),
+            };
+            if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                entry.title = derive_landmark_title(s);
+            }
+        }
+    }
+
+    let landmarks = order
+        .into_iter()
+        .filter_map(|k| map.remove(&k))
+        .map(|a| {
+            let mut parts = Vec::new();
+            if a.tools > 0 { parts.push(format!("{} {}", a.tools, if a.tools == 1 { "tool" } else { "tools" })); }
+            if a.thoughts > 0 { parts.push(format!("{} {}", a.thoughts, if a.thoughts == 1 { "thought" } else { "thoughts" })); }
+            if a.files > 0 { parts.push(format!("{} {}", a.files, if a.files == 1 { "file" } else { "files" })); }
+            let meta = (!parts.is_empty()).then(|| parts.join(" · "));
+            let title = if a.title.is_empty() { format!("{} #{}", a.kind, a.start_seq) } else { a.title };
+            TimelineLandmark {
+                key: a.key, kind: a.kind, title, meta, start_seq: a.start_seq, end_seq: a.end_seq,
+                visible_count: a.visible_count, ts: a.ts, run_id: a.run_id, job_id: a.job_id,
+                job_timeline_group_id: a.job_timeline_group_id, counterpart_session_id: a.counterpart_session_id,
+                direction: a.direction,
+            }
+        })
+        .collect();
+
+    TimelineIndexResponse {
+        session_id: session_id.to_string(),
+        landmarks,
+        latest_seq,
+        event_count: visible_total,
+        generated_at: Utc::now().to_rfc3339(),
+    }
+}
+
+fn derive_landmark_title(raw: &str) -> String {
+    let flat: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let head: String = chars.by_ref().take(TIMELINE_TITLE_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        let cut: String = head.chars().take(TIMELINE_TITLE_MAX_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn search_timeline_index_and_export_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("se.sqlite3");
+        let store = Arc::new(ServerStore::open(db.to_str().unwrap(), "test".into(), String::new()).unwrap());
+        let s1 = store.create_session(None, "Alpha 项目".into(), Backend::Claude, Some("Work".into()), None, None, None).unwrap();
+        let s2 = store.create_session(None, "Archived".into(), Backend::Codex, None, None, None, None).unwrap();
+        store.patch_session(&s2.id, &serde_json::json!({"archived": true})).unwrap();
+
+        store.append_event(&s1.id, Event { event_type: "turn_started".into(), run_id: Some("r1".into()), prompt: Some("Investigate quantum latency".into()), ..Default::default() }, 4096).unwrap();
+        store.append_event(&s1.id, Event { event_type: "tool_started".into(), run_id: Some("r1".into()), tool_name: Some("bash".into()), ..Default::default() }, 4096).unwrap();
+        store.append_event(&s1.id, Event { event_type: "reasoning_summary".into(), run_id: Some("r1".into()), text: Some("checking quantum trace".into()), ..Default::default() }, 4096).unwrap();
+        store.append_event(&s1.id, Event { event_type: "assistant_text".into(), run_id: Some("r1".into()), text: Some("Quantum latency fixed.".into()), ..Default::default() }, 4096).unwrap();
+        store.append_event(&s2.id, Event { event_type: "assistant_text".into(), run_id: Some("r2".into()), text: Some("Quantum archived noise".into()), ..Default::default() }, 4096).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(store);
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::new();
+
+        // Search validation (<2 chars -> 422)
+        assert_eq!(client.get(format!("{}/api/sessions/search?q=a", base)).send().await.unwrap().status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Global search excludes archived & deduplicates per chat with match_count
+        let body: Value = client.get(format!("{}/api/sessions/search?q=quantum&limit=10", base)).send().await.unwrap().json().await.unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["session_id"], s1.id);
+        assert_eq!(results[0]["match_count"], 3);
+
+        // Timeline index includes turn:r1 with meta "1 tool · 1 thought"
+        let idx: Value = client.get(format!("{}/api/sessions/{}/timeline-index", base, s1.id)).send().await.unwrap().json().await.unwrap();
+        let lm = &idx["landmarks"][0];
+        assert_eq!(lm["key"], "turn:r1");
+        assert_eq!(lm["meta"], "1 tool · 1 thought");
+
+        // Export jsonl -> application/x-ndjson + RFC 5987 Content-Disposition
+        let resp = client.get(format!("{}/api/sessions/{}/export?format=jsonl", base, s1.id)).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.headers().get("content-type").unwrap(), "application/x-ndjson");
+        assert!(resp.headers().get("content-disposition").unwrap().to_str().unwrap().contains("filename*=UTF-8''"));
+
+        // Export markdown & html
+        let md = client.get(format!("{}/api/sessions/{}/export?format=markdown", base, s1.id)).send().await.unwrap();
+        assert_eq!(md.headers().get("content-type").unwrap(), "text/markdown; charset=utf-8");
+        assert!(md.text().await.unwrap().contains("Quantum latency fixed."));
+        let html = client.get(format!("{}/api/sessions/{}/export?format=html", base, s1.id)).send().await.unwrap();
+        assert_eq!(html.headers().get("content-type").unwrap(), "text/html; charset=utf-8");
+    }
+}
