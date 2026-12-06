@@ -1510,6 +1510,59 @@ fn spawn_provider_turn_inner(
                 .flatten()
         };
 
+        // Provision session canvas dir & mint per-run loopback provider authority lease
+        // (mode-0600 AGENTSDOCK_PROVIDER_AUTHORITY_FILE, auto-revoked on turn drop).
+        let canvas_dir = crate::canvas_api::provision_session_canvas_dir(store.state_dir(), &session_id).ok();
+        let (agent_cli_env, _authority_lease) = {
+            let mut scopes = vec![
+                crate::agent_authority::AgentScope::Chats,
+                crate::agent_authority::AgentScope::Publish,
+                crate::agent_authority::AgentScope::Artifacts,
+                crate::agent_authority::AgentScope::Emergency,
+                crate::agent_authority::AgentScope::Mail,
+                crate::agent_authority::AgentScope::Team,
+            ];
+            let jobs_access = sess
+                .extra
+                .get("provider_jobs_access")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if jobs_access != Some("blocked") {
+                scopes.push(crate::agent_authority::AgentScope::Jobs);
+            }
+            let server_origin = store.http_origin();
+            let mut mint_req = crate::agent_authority::MintCapabilityRequest::new(
+                &session_id,
+                &run_id,
+                scopes.iter().copied(),
+            );
+            mint_req.purpose = sess
+                .extra
+                .get("turn_purpose")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            mint_req.provider_jobs_access = jobs_access.map(ToString::to_string);
+            mint_req.server_origin = Some(server_origin.clone());
+            let helper_root = std::env::var_os("AGENTSDOCK_SERVER_ROOT")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| store.state_dir().to_path_buf());
+            match crate::agent_authority::registry_for_store(&store).mint_leased(mint_req) {
+                Ok((minted, lease)) => {
+                    let env_map = crate::agent_authority::build_agent_cli_env(
+                        &session_id,
+                        &server_origin,
+                        &minted.authority_file,
+                        &helper_root,
+                        &scopes,
+                    );
+                    (env_map, Some(lease))
+                }
+                Err(_) => (BTreeMap::new(), None),
+            }
+        };
+
         if backend == Backend::Gemini && program_override.is_none() {
             crate::gemini_acp::run_gemini_acp_turn(
                 store.clone(),
@@ -1527,6 +1580,15 @@ fn spawn_provider_turn_inner(
                 let cwd_d = effective_cwd.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Gemini, &cwd_d, &base, &[])
+                })
+                .await;
+            }
+            {
+                let sd = store.state_dir().to_path_buf();
+                let sid_c = session_id.clone();
+                let rid_c = run_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
                 })
                 .await;
             }
@@ -1573,6 +1635,15 @@ fn spawn_provider_turn_inner(
                     let cwd_d = effective_cwd.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         record_turn_code_diff(&st_d, &sid_d, &rid_d, Backend::Codex, &cwd_d, &base, &[])
+                    })
+                    .await;
+                }
+                {
+                    let sd = store.state_dir().to_path_buf();
+                    let sid_c = session_id.clone();
+                    let rid_c = run_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
                     })
                     .await;
                 }
@@ -1669,6 +1740,12 @@ fn spawn_provider_turn_inner(
                 _ => {
                     scrub_subprocess_env(&mut cmd);
                 }
+            }
+            if let Some(ref cdir) = canvas_dir {
+                cmd.env("AGENTSDOCK_CANVAS_DIR", cdir);
+            }
+            for (k, v) in &agent_cli_env {
+                cmd.env(k, v);
             }
             for (k, v) in &spec.env_overrides {
                 cmd.env(k, v);
@@ -2158,6 +2235,15 @@ fn spawn_provider_turn_inner(
             let cwd_d = effective_cwd.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 record_turn_code_diff(&st_d, &sid_d, &rid_d, backend, &cwd_d, &base, &[])
+            })
+            .await;
+        }
+        {
+            let sd = store.state_dir().to_path_buf();
+            let sid_c = session_id.clone();
+            let rid_c = run_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::canvas_api::snapshot_session_canvases(&sd, &sid_c, &rid_c);
             })
             .await;
         }

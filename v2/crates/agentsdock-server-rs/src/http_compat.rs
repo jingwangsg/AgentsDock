@@ -3,7 +3,6 @@ use crate::auth_middleware::{
     is_bare_team_hub_mount, json_with_conditional_etag, select_ws_subprotocol,
     should_skip_compression, unauthenticated_surface_or_terminal_browser_forbidden,
     unsafe_mutation_gate_middleware, validate_strict_json_framing, AgentsServerCors, ApiError,
-    UnsafeMutationGate,
 };
 use crate::store::{is_hidden_from_session_list, public_session_summary, ServerStore};
 use crate::ws_close::{
@@ -13,11 +12,11 @@ use crate::ws_close::{
 use agentsdock_core::timeline::client_safe_event;
 use agentsdock_proto::Backend;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -26,7 +25,11 @@ use tower_http::compression::CompressionLayer;
 pub fn build_router(store: Arc<ServerStore>) -> Router {
     let state_dir = store.state_dir().to_path_buf();
     let cors = Arc::new(AgentsServerCors::from_env(store.has_auth_token()));
-    let mutation_gate = UnsafeMutationGate::new();
+    let lifecycle_mgr = crate::server_lifecycle::ServerLifecycleManager::from_store(store.clone());
+    let mutation_gate = lifecycle_mgr.mutation_gate.clone();
+    let remote_mgr = crate::remote_servers_api::RemoteServerManager::from_store(store.clone());
+    let group_mgr = crate::group_chats_api::GroupChatManager::from_store(store.clone())
+        .expect("open group_chats.db");
 
     let queue_coord = Arc::new(crate::queue_ops::QueueCoordinator::new(
         store.clone(),
@@ -38,6 +41,7 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
     ));
     store.set_surfaces_revision(surfaces_store.surfaces_revision());
     store.set_folder_order_revision(surfaces_store.folder_order_revision());
+    store.set_group_chats_revision(group_mgr.revision());
 
     let core_routes = Router::new()
         .route("/api/health", get(health))
@@ -60,21 +64,6 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
         .route("/api/sessions/:session_id/unread", post(mark_session_unread_route))
         .route("/api/sessions/:session_id/events", get(session_events_ws))
         .route("/api/session-summaries/events", get(session_summaries_ws))
-        .route("/api/group-chats", get(list_group_chats))
-        .route(
-            "/api/sessions/:session_id/emergency/acknowledge",
-            post(ack_emergency_route),
-        )
-        .route("/api/sessions/:session_id/side-chat", get(get_side_chat))
-        .route("/api/sessions/:session_id/canvases", get(list_session_canvases))
-        .route(
-            "/api/admin/remote-servers",
-            get(list_remote_servers).post(upsert_remote_server),
-        )
-        .route(
-            "/api/admin/remote-servers/:remote_id",
-            delete(delete_remote_server),
-        )
         .with_state(store.clone());
 
     core_routes
@@ -115,6 +104,45 @@ pub fn build_router(store: Arc<ServerStore>) -> Router {
             store.clone(),
             state_dir,
         ))
+        // Wave 2 — Domain E: Canvas, Side Chat, Public & Interactive Shares, Shared Media
+        .merge(
+            crate::canvas_api::router(store.clone())
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .merge(crate::side_chat::router(store.clone()))
+        .merge(crate::chat_shares::router(store.clone()))
+        .merge(
+            crate::interactive_shares::router(store.clone())
+                .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .merge(crate::shared_media::router(store.clone()))
+        // Wave 2 — Domain F: Emergency Alerts, Agent Authority, Group Chats, Cross-Chat & Team Mail
+        .merge(crate::emergency_api::router(store.clone()))
+        .merge(crate::agent_authority::router(store.clone()))
+        .merge(crate::group_chats_api::router_with_manager(group_mgr))
+        .merge(crate::mailbox_cross_chat::router(store.clone()))
+        .merge(
+            crate::cross_server_mail::router(store.clone())
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(crate::team_mail_hints::router(store.clone()))
+        // Wave 2 — Domain G: Remote Servers, Reverse Proxy, Team Hub, Secure Peers, Server Lifecycle
+        .merge(crate::remote_servers_api::router_with_manager(
+            remote_mgr.clone(),
+        ))
+        .merge(
+            crate::remote_proxy::router_with_manager(remote_mgr)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(
+            crate::team_hub_api::router(store.clone())
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(
+            crate::secure_peer_api::router(store.clone())
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .merge(crate::server_lifecycle::router_with_manager(lifecycle_mgr))
         .fallback(json_not_found_fallback)
         .layer(CompressionLayer::new().gzip(true).zstd(true))
         .layer(middleware::from_fn_with_state(
@@ -145,8 +173,8 @@ fn is_strict_json_framed_route(method: &Method, path: &str) -> bool {
             | "/api/admin/claude/token"
             | "/api/admin/provider-auth/import"
             | "/api/agent/provider-tools/mcp"
-    ) || path.starts_with("/api/team-hub-server/")
-        || path.starts_with("/api/team-hub-secure/")
+    ) || ((path.starts_with("/api/team-hub-server/") || path.starts_with("/api/team-hub-secure/"))
+        && !path.ends_with("/content"))
 }
 
 async fn global_security_and_framing_middleware(
@@ -170,9 +198,14 @@ async fn global_security_and_framing_middleware(
             return err.into_response();
         }
     }
-    // Strip Accept-Encoding before CompressionLayer on Range/connect-proof/media routes so
-    // uncompressed Content-Length and 206 Partial Content framing are preserved intact.
-    if should_skip_compression(&path) {
+    // Strip Accept-Encoding before CompressionLayer on Range/connect-proof/media/SSE/proxy routes so
+    // uncompressed Content-Length, 206 Partial Content, and chunked event streaming stay intact.
+    if should_skip_compression(&path)
+        || path.starts_with("/api/shared-media/")
+        || path.starts_with("/api/remote/")
+        || (path.starts_with("/interactive-chat/") && path.ends_with("/events"))
+        || (path.starts_with("/api/admin/cross-server/outbox/") && path.contains("/attachments/"))
+    {
         req.headers_mut().remove(header::ACCEPT_ENCODING);
     }
     let mut resp = next.run(req).await;
@@ -267,70 +300,6 @@ async fn host_diagnostics(
     Json(body).into_response()
 }
 
-async fn list_remote_servers(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    let servers = store.list_remote_servers();
-    Json(serde_json::json!({ "servers": servers, "running_job_id": null })).into_response()
-}
-
-async fn upsert_remote_server(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    match store.upsert_remote_server(body) {
-        Ok(servers) => Json(serde_json::json!({ "ok": true, "servers": servers })).into_response(),
-        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn delete_remote_server(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(remote_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    match store.delete_remote_server(&remote_id) {
-        Ok(servers) => Json(serde_json::json!({ "ok": true, "servers": servers })).into_response(),
-        Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    }
-}
-
-async fn get_side_chat(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    Json(serde_json::json!({
-        "session_id": session_id,
-        "revision": 0,
-        "active_side_chat_id": null,
-        "threads": []
-    }))
-    .into_response()
-}
-
-async fn list_session_canvases(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    Json(serde_json::json!({ "session_id": session_id, "canvases": [] })).into_response()
-}
-
 #[derive(Deserialize, Default)]
 struct MarkReadBody {
     #[serde(default)]
@@ -370,20 +339,6 @@ async fn mark_session_unread_route(
             ApiError::detail(StatusCode::CONFLICT, e.to_string()).into_response()
         }
         Err(e) => ApiError::detail(StatusCode::NOT_FOUND, e.to_string()).into_response(),
-    }
-}
-
-async fn ack_emergency_route(
-    State(store): State<Arc<ServerStore>>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    match store.get_session(&session_id) {
-        Ok(Some(s)) => Json(serde_json::json!({ "session": s })).into_response(),
-        _ => ApiError::not_found().into_response(),
     }
 }
 
@@ -831,13 +786,6 @@ async fn fork_session(
         Err(e) if e.to_string().contains("not found") => ApiError::not_found().into_response(),
         Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
-}
-
-async fn list_group_chats(State(store): State<Arc<ServerStore>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_http_auth(&store, &headers, None) {
-        return resp;
-    }
-    Json(serde_json::json!({ "group_chats": store.list_group_chats().unwrap_or_default() })).into_response()
 }
 
 #[derive(Deserialize, Default)]

@@ -95,7 +95,6 @@ pub struct CrossChatMailbox {
     registry: Arc<AgentAuthorityRegistry>,
     db: Mutex<Connection>,
     live_waiters: Mutex<HashMap<(String, String), watch::Sender<Option<Value>>>>,
-    skipped_queue_deliveries: Mutex<HashMap<(String, String), String>>,
 }
 
 impl CrossChatMailbox {
@@ -117,7 +116,6 @@ impl CrossChatMailbox {
         Ok(Arc::new(Self {
             store, registry, db: Mutex::new(conn),
             live_waiters: Mutex::new(HashMap::new()),
-            skipped_queue_deliveries: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -358,7 +356,6 @@ pub fn router_with_mailbox(mb: Arc<CrossChatMailbox>) -> Router {
         .route("/api/agent/cross-chat/exchanges/:exchange_id/legs/:inbound_leg_id/live-response", get(live_response_h))
         .route("/api/cross-chat/exchanges/:exchange_id", get(get_exchange_h))
         .route("/api/cross-chat/exchanges/:exchange_id/cancel", post(cancel_exchange_h))
-        .route("/api/sessions/:id/queue/:queued_id/skip-cross-chat-delivery", post(skip_queue_delivery_h))
         .route("/api/agent/cross-chat/title", post(agent_title_h))
         .route("/api/agent/cross-chat/chat-action", post(agent_chat_action_h))
         .route("/api/agent/cross-chat/new-chat", post(agent_new_chat_h))
@@ -512,12 +509,6 @@ async fn cancel_exchange_h(State(mb): State<Arc<CrossChatMailbox>>, Path(ex_id):
     let changed = mb.db.lock().execute("UPDATE cross_chat_exchanges SET status='cancelled', updated_at=?1 WHERE id=?2", params![Utc::now().to_rfc3339(), ex_id]).unwrap_or(0);
     if changed == 0 { return ApiError::detail(StatusCode::NOT_FOUND, "cross-chat exchange was not found").into_response(); }
     (StatusCode::OK, Json(json!({ "exchange": { "id": ex_id, "status": "cancelled" } }))).into_response()
-}
-
-async fn skip_queue_delivery_h(State(mb): State<Arc<CrossChatMailbox>>, Path((sid, qid)): Path<(String, String)>, h: HeaderMap) -> Response {
-    if let Err(r) = check_auth(&mb.store, &h) { return r; }
-    mb.skipped_queue_deliveries.lock().insert((sid.clone(), qid.clone()), Utc::now().to_rfc3339());
-    (StatusCode::OK, Json(json!({ "ok": true, "session_id": sid, "queued_id": qid, "skipped": true }))).into_response()
 }
 
 async fn agent_title_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) -> Response {
