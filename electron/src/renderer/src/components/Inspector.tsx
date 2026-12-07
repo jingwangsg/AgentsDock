@@ -1,6 +1,7 @@
 // Localized display strings use semantic catalog keys.
 import { t, getLocale } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Bot, ChevronDown, ChevronRight, Copy, Download, ExternalLink, File, FileCode2, FileStack, FolderOpen, LoaderCircle, Pin, Play, RefreshCw, X } from 'lucide-react'
 import { effectiveFileContentType, isEditorTextFile, isPreviewableFile } from '@shared/file-content-type'
@@ -175,16 +176,18 @@ function SubagentsSection({ sessionId }: { sessionId: string }) {
     || output
   )
   const [, setClock] = useState(0)
+  const visible = useDocumentVisible()
 
   useEffect(() => {
     if (activeCount > 0) setOpen(true)
   }, [activeCount])
 
   useEffect(() => {
-    if (!activeCount) return
+    if (!activeCount || !visible) return
+    setClock(value => value + 1)
     const timer = window.setInterval(() => setClock(value => value + 1), 1000)
     return () => window.clearInterval(timer)
-  }, [activeCount])
+  }, [activeCount, visible])
 
   if (!agents.length) return null
   return <section className="inspector-section collapsible-section subagents-section">

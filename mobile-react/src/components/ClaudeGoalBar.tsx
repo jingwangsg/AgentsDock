@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { AppState } from 'react-native'
 import { useClaudeRuntime } from './ClaudeRuntimeContext'
 import { GoalBar, GoalFeedbackLine, goalElapsed } from './GoalBar'
 
@@ -12,12 +13,17 @@ export function ClaudeGoalBar({ onEdit, onClear }: { onEdit: () => void; onClear
   const busy = runtime?.status?.type === 'active'
   const starting = runtime?.goal_starting === true
   const [now, setNow] = useState(() => Date.now())
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active')
   useEffect(() => {
-    if (goal?.status !== 'active' || goal.set_at == null) return
+    const subscription = AppState.addEventListener('change', state => setAppActive(state === 'active'))
+    return () => subscription.remove()
+  }, [])
+  useEffect(() => {
+    if (!appActive || goal?.status !== 'active' || goal.set_at == null || goal.duration_ms != null) return
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1_000)
     return () => clearInterval(timer)
-  }, [goal?.status, goal?.set_at])
+  }, [appActive, goal?.duration_ms, goal?.status, goal?.set_at])
   if (!supported || runtime?.features?.goals !== true) return null
   const active = goal?.status === 'active'
   if (!active && !starting) return null

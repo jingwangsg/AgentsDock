@@ -141,23 +141,64 @@ enum PreloadBridgeScript {
           }
           window.__agentsDockEmitEvent = emitLocal;
 
+          let eventsRetryMs = 1500;
+          let eventsRetryTimer = null;
+          let eventsClosing = false;
+          let activeEventSource = null;
+
+          function scheduleEventReconnect() {
+            if (eventsClosing || eventsRetryTimer !== null) return;
+            const delay = eventsRetryMs;
+            eventsRetryMs = Math.min(eventsRetryMs * 2, 30000);
+            eventsRetryTimer = setTimeout(() => {
+              eventsRetryTimer = null;
+              connectEvents();
+            }, delay);
+          }
+
           function connectEvents() {
+            if (eventsClosing) return;
             try {
               const es = new EventSource(BRIDGE_BASE + '/__bridge/events?bridge_token=' + encodeURIComponent(BRIDGE_TOKEN));
+              activeEventSource = es;
+              es.onopen = () => {
+                eventsRetryMs = 1500;
+              };
               es.onmessage = (ev) => {
+                eventsRetryMs = 1500;
                 try {
                   const parsed = JSON.parse(ev.data);
                   if (parsed && typeof parsed.name === 'string') emitLocal(parsed.name, parsed.payload);
                 } catch (_) {}
               };
               es.onerror = () => {
+                if (activeEventSource === es) activeEventSource = null;
                 try { es.close(); } catch (_) {}
-                setTimeout(connectEvents, 1500);
+                scheduleEventReconnect();
               };
             } catch (_) {
-              setTimeout(connectEvents, 1500);
+              scheduleEventReconnect();
             }
           }
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && !eventsClosing && !activeEventSource && eventsRetryTimer !== null) {
+              clearTimeout(eventsRetryTimer);
+              eventsRetryTimer = null;
+              eventsRetryMs = 1500;
+              connectEvents();
+            }
+          });
+          window.addEventListener('beforeunload', () => {
+            eventsClosing = true;
+            if (eventsRetryTimer !== null) {
+              clearTimeout(eventsRetryTimer);
+              eventsRetryTimer = null;
+            }
+            if (activeEventSource) {
+              try { activeEventSource.close(); } catch (_) {}
+              activeEventSource = null;
+            }
+          });
           setTimeout(connectEvents, 0);
 
           const enc = (s) => encodeURIComponent(String(s ?? ''));

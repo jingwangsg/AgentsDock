@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
-import { Linking, Platform, StyleSheet, type NativeSyntheticEvent } from 'react-native'
+import { AppState, Linking, Platform, StyleSheet, type NativeSyntheticEvent } from 'react-native'
 import { Alert } from '../../lib/alert'
 import * as Clipboard from 'expo-clipboard'
 import { WebView, type WebViewMessageEvent } from 'react-native-webview'
@@ -64,6 +64,7 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
   }), [backgroundHex, copyOnSelect, cursorBlink, cursorHex, cursorStyle, dark, fontSize, foregroundHex, scrollback, screenReader, selectionHex])
   const optionsRef = useRef(options)
   const visibleRef = useRef(visible)
+  const appActiveRef = useRef(AppState.currentState === 'active')
   const exitedRef = useRef(exited)
   exitedRef.current = exited
   const socketKey = useMemo(() => {
@@ -104,6 +105,15 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
     visibleRef.current = visible
     call('setVisible', visible)
   }, [visible])
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => {
+      const next = state === 'active'
+      if (appActiveRef.current === next) return
+      appActiveRef.current = next
+      call('setAppActive', next)
+    })
+    return () => subscription.remove()
+  }, [])
 
   useEffect(() => {
     pageReadyRef.current = false
@@ -176,6 +186,7 @@ export const TerminalViewport = forwardRef<TerminalViewportHandle, TerminalViewp
         pageReadyRef.current = true
         call('configure', optionsRef.current)
         call('setVisible', visibleRef.current)
+        call('setAppActive', appActiveRef.current)
         return
       case 'status':
         emitStatus({ status: message.status, name: message.name, message: message.message })

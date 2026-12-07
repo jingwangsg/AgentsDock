@@ -111,4 +111,41 @@ describe('renderer responsiveness monitor', () => {
     emit('event', { name: 'keydown', startTime: 2_000, duration: 120 })
     expect(report).not.toHaveBeenCalled()
   })
+
+  it('schedules zero polling timers when long-animation-frame is supported', () => {
+    const stop = installRendererStallMonitor(
+      () => ({ sessionId: null, eventCount: 0, fileCount: 0, syncStatus: 'idle' }),
+      vi.fn()
+    )
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
+
+  it('arms the fallback heartbeat only on interaction and disarms when idle or hidden', () => {
+    class EventOnlyObserver extends TestPerformanceObserver {
+      static override supportedEntryTypes = ['event']
+    }
+    vi.stubGlobal('PerformanceObserver', EventOnlyObserver)
+
+    const stop = installRendererStallMonitor(
+      () => ({ sessionId: null, eventCount: 0, fileCount: 0, syncStatus: 'idle' }),
+      vi.fn()
+    )
+    expect(vi.getTimerCount()).toBe(0)
+
+    window.dispatchEvent(new Event('keydown'))
+    expect(vi.getTimerCount()).toBe(1)
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(vi.getTimerCount()).toBe(0)
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    window.dispatchEvent(new Event('pointerdown'))
+    expect(vi.getTimerCount()).toBe(1)
+    // After the 5s activity window expires with no further input, the timer disarms itself.
+    vi.advanceTimersByTime(5_500)
+    expect(vi.getTimerCount()).toBe(0)
+    stop()
+  })
 })

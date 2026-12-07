@@ -64,6 +64,7 @@ export interface RustCoreMockHandlers {
     data?: T
     revision?: number
   } | null>
+  suspendTransport?: () => Promise<number>
 }
 
 let mockHandlers: RustCoreMockHandlers = {}
@@ -138,4 +139,9 @@ export async function rustEngineDispatchAsync<T = unknown>(command: Record<strin
 } | null> {
   if (!mockHandlers.engineDispatch) return null
   return mockHandlers.engineDispatch<T>(command)
+}
+
+export async function rustSuspendTransportAsync(): Promise<number> {
+  if (!mockHandlers.suspendTransport) return 0
+  return mockHandlers.suspendTransport()
 }

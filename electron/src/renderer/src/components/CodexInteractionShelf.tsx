@@ -1,6 +1,7 @@
 // Localized display strings use semantic catalog keys.
 import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Check,
@@ -881,14 +882,15 @@ function AutoResolveNotice({ interaction, providerName = 'Codex', compact = fals
 }) {
   useLocale()
   const duration = interaction.auto_resolution_ms
+  const visible = useDocumentVisible()
   const [remaining, setRemaining] = useState(() => remainingAutoResolveSeconds(interaction))
   useEffect(() => {
-    if (!duration) return
+    if (!duration || !visible) return
     const update = () => setRemaining(remainingAutoResolveSeconds(interaction))
     const timer = window.setInterval(update, 1_000)
     update()
     return () => window.clearInterval(timer)
-  }, [duration, interaction])
+  }, [duration, interaction, visible])
   if (!duration || remaining === null) return null
   return <small className={`codex-auto-resolve${compact ? ' compact' : ''}`} title={t("ui.CodexInteractionShelf.AutoResolveNotice.will_continue_with_an_empty_response_if_ti_485d78c", { "provider": String(providerName) })}>
     {compact ? t("ui.CodexInteractionShelf.AutoResolveNotice.s_5307d20", { "seconds": String(remaining) }) : t("ui.CodexInteractionShelf.AutoResolveNotice.auto_continues_in_s_f8e34b5", { "seconds": String(remaining) })}

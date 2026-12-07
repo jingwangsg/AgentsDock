@@ -291,3 +291,36 @@ test('openTerminalConnection forwards subprotocols and reconnectNow wakes a wait
     mock.timers.reset()
   }
 })
+
+test('suspend closes the terminal socket without background retries and resume reconnects', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    let allowed = true
+    FakeSocket.sockets.length = 0
+    const states: string[] = []
+    const link = openTerminalConnection({
+      url: 'ws://localhost/ws',
+      canConnect: () => allowed,
+      createSocket: (url, protocols) => new FakeSocket(url, protocols),
+      onData: () => undefined,
+      onState: state => states.push(state),
+    })
+    assert.equal(FakeSocket.sockets.length, 1)
+    FakeSocket.sockets[0].open()
+    FakeSocket.sockets[0].text(JSON.stringify({ type: 'ready', replay_bytes: 0 }))
+
+    allowed = false
+    link.suspend()
+    assert.equal(FakeSocket.sockets[0].readyState, 3)
+    // Advancing well past max retry backoff must not open any background socket.
+    mock.timers.tick(60_000)
+    assert.equal(FakeSocket.sockets.length, 1)
+
+    allowed = true
+    link.resume()
+    assert.equal(FakeSocket.sockets.length, 2)
+    link.close()
+  } finally {
+    mock.timers.reset()
+  }
+})

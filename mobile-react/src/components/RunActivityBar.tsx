@@ -2,7 +2,7 @@
 // the desktop's "Worked for …" summary once the turn ends. The turn's subagent
 // rows sit beneath it, as in the Claude Code CLI.
 import { useEffect, useMemo, useState } from 'react'
-import { StyleSheet, View } from 'react-native'
+import { AppState, StyleSheet, View } from 'react-native'
 import { ActivityIndicator } from './material/ActivityIndicator'
 import { latestRunActivity, runActivityLabel } from '../lib/run-activity'
 import { activeRunSubagents } from '../lib/run-subagents'
@@ -33,12 +33,17 @@ export function RunActivityBar({ sessionId }: { sessionId: string }) {
   )
   const anySubagentActive = subagents.some(isSubagentActive)
   const [now, setNow] = useState(() => Date.now())
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active')
   useEffect(() => {
-    if (!active && !anySubagentActive) return
+    const subscription = AppState.addEventListener('change', state => setAppActive(state === 'active'))
+    return () => subscription.remove()
+  }, [])
+  useEffect(() => {
+    if (!appActive || (!active && !anySubagentActive)) return
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [active, anySubagentActive])
+  }, [active, anySubagentActive, appActive])
   const label = runActivityLabel(activity, active, now, subagents.filter(isSubagentActive).map(subagentDisplayName))
   if (!label) return null
   return <>

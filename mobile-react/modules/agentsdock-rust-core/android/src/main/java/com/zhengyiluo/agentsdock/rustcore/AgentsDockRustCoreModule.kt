@@ -116,7 +116,22 @@ class AgentsDockRustCoreModule : Module() {
       }
     }
 
+    AsyncFunction("suspendTransportAsync") Coroutine { ->
+      withContext(Dispatchers.IO) {
+        if (!NativeBridge.loaded) 0L else runCatching { NativeBridge.nativeSuspendTransport() }.getOrDefault(0L)
+      }
+    }
+
+    OnActivityEntersBackground {
+      if (NativeBridge.loaded) {
+        runCatching { NativeBridge.nativeSuspendTransport() }
+      }
+    }
+
     OnDestroy {
+      if (NativeBridge.loaded) {
+        runCatching { NativeBridge.nativeSuspendTransport() }
+      }
       synchronized(lock) {
         if (engineHandle != 0L) {
           runCatching { NativeBridge.nativeDestroy(engineHandle) }

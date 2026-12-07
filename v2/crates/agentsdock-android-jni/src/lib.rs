@@ -48,9 +48,42 @@ fn quic_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     .map_err(Clone::clone)
 }
 
+static SHARED_TRANSPORT: OnceLock<Result<DualTransportClient, String>> = OnceLock::new();
+static QUIC_IDLE_REAPER: OnceLock<Mutex<Option<tokio::task::AbortHandle>>> = OnceLock::new();
+const QUIC_RPC_IDLE_EVICT_SECS: u64 = 10;
+
+fn quic_idle_reaper() -> &'static Mutex<Option<tokio::task::AbortHandle>> {
+    QUIC_IDLE_REAPER.get_or_init(|| Mutex::new(None))
+}
+
+fn cancel_quic_idle_reaper() {
+    if let Some(handle) = quic_idle_reaper().lock().take() {
+        handle.abort();
+    }
+}
+
+/// Arms a single one-shot timer to close pooled RPC-only QUIC sockets after brief inactivity.
+/// Needed even in foreground because already-deployed older servers send 5s UDP keepalive PINGs
+/// for as long as a pooled connection stays open; when no push streams exist, closing after 10s
+/// stops all idle radio wakeups while still reusing the connection across multi-page delta syncs.
+fn arm_quic_idle_reaper(rt: &'static tokio::runtime::Runtime) {
+    let mut slot = quic_idle_reaper().lock();
+    if let Some(old) = slot.take() {
+        old.abort();
+    }
+    let handle = rt.spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(QUIC_RPC_IDLE_EVICT_SECS)).await;
+        if push_streams().lock().is_empty() {
+            if let Some(Ok(transport)) = SHARED_TRANSPORT.get() {
+                transport.close_all_quic();
+            }
+        }
+    });
+    *slot = Some(handle.abort_handle());
+}
+
 fn shared_transport() -> Result<&'static DualTransportClient, String> {
-    static CLIENT: OnceLock<Result<DualTransportClient, String>> = OnceLock::new();
-    CLIENT
+    SHARED_TRANSPORT
         .get_or_init(|| {
             DualTransportClient::new()
                 .map_err(|e| format!("failed to init DualTransportClient: {}", e))
@@ -411,12 +444,14 @@ pub extern "system" fn Java_com_agentsdock_v2_core_NativeBridge_nativeQuicSyncDe
             }
         };
         let lsn = client_lsn.max(0) as u64;
+        cancel_quic_idle_reaper();
         let res = rt.block_on(async {
             // Multi-address DNS resolution racing all IPv4/IPv6 SocketAddr candidates.
             let (_addr, batch) = transport
                 .sync_quic_delta_any_addr(&profile, &raw_q, lsn, cursors)
                 .await
                 .map_err(|e| e.to_string())?;
+            let has_more = batch.has_more;
             let sessions: Vec<serde_json::Value> = batch
                 .session_upserts_json
                 .iter()
@@ -442,26 +477,66 @@ pub extern "system" fn Java_com_agentsdock_v2_core_NativeBridge_nativeQuicSyncDe
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             let metrics = transport.metrics.lock().clone();
-            Ok::<serde_json::Value, String>(serde_json::json!({
-                "ok": true,
-                "server_global_lsn": batch.server_global_lsn,
-                "server_instance_id": server_instance_id,
-                "server_identity": server_identity,
-                "has_more": batch.has_more,
-                "sessions": sessions,
-                "session_deletes": batch.session_deletes,
-                "deleted_session_ids": batch.session_deletes,
-                "events": events,
-                "health": health,
-                "metrics": metrics
-            }))
+            Ok::<(bool, serde_json::Value), String>((
+                has_more,
+                serde_json::json!({
+                    "ok": true,
+                    "server_global_lsn": batch.server_global_lsn,
+                    "server_instance_id": server_instance_id,
+                    "server_identity": server_identity,
+                    "has_more": has_more,
+                    "sessions": sessions,
+                    "session_deletes": batch.session_deletes,
+                    "deleted_session_ids": batch.session_deletes,
+                    "events": events,
+                    "health": health,
+                    "metrics": metrics
+                }),
+            ))
         });
 
         let out = match res {
-            Ok(val) => val.to_string(),
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            Ok((has_more, val)) => {
+                if !has_more {
+                    arm_quic_idle_reaper(rt);
+                }
+                val.to_string()
+            }
+            Err(e) => {
+                if transport.pooled_quic_count() > 0 {
+                    arm_quic_idle_reaper(rt);
+                }
+                serde_json::json!({"ok": false, "error": e.to_string()}).to_string()
+            }
         };
         safe_jstring(env, out)
+    })
+}
+
+/// Immediately closes all pooled QUIC connections, UDP endpoints, and cached push streams when
+/// Android backgrounds the activity so no background radio or CPU wakeups occur.
+#[no_mangle]
+pub extern "system" fn Java_com_agentsdock_v2_core_NativeBridge_nativeSuspendTransport(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jlong {
+    jni_guard(&mut env, 0, |_| {
+        cancel_quic_idle_reaper();
+        let dropped_streams = {
+            let mut map = push_streams().lock();
+            let count = map.len();
+            map.clear();
+            count
+        };
+        let mut closed = dropped_streams;
+        if let Some(Ok(transport)) = SHARED_TRANSPORT.get() {
+            closed += transport.close_all_quic();
+        }
+        let live_engines: Vec<Arc<AgentsDockEngine>> = engines().lock().values().cloned().collect();
+        for engine in live_engines {
+            closed += engine.suspend_transport();
+        }
+        closed as jlong
     })
 }
 

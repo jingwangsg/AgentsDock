@@ -49,6 +49,7 @@ interface AgentsDockRustCoreNativeModule {
   fleetRemoveSessionAsync?(serverId: string, sessionId: string): Promise<boolean>
   engineDispatchAsync(commandJson: string): Promise<string>
   engineSnapshotAsync(): Promise<string>
+  suspendTransportAsync?(): Promise<number>
 }
 
 const nativeModule = requireOptionalNativeModule<AgentsDockRustCoreNativeModule>('AgentsDockRustCore')
@@ -164,5 +165,14 @@ export async function rustEngineDispatchAsync<T = unknown>(command: Record<strin
     return JSON.parse(raw) as { ok: boolean; error?: string | null; data?: T; revision?: number }
   } catch {
     return null
+  }
+}
+
+export async function rustSuspendTransportAsync(): Promise<number> {
+  if (!nativeModule || typeof nativeModule.suspendTransportAsync !== 'function') return 0
+  try {
+    return await nativeModule.suspendTransportAsync()
+  } catch {
+    return 0
   }
 }

@@ -6,6 +6,7 @@ import type { CursorGoalInput } from '@shared/types'
 import { useLocale } from '../lib/i18n'
 import { errorMessage } from '../lib/provider-runtime'
 import { useAppStore } from '../store/app-store'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { useCursorRuntime } from './CursorRuntimeContext'
 import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar } from './GoalDialog'
 
@@ -39,6 +40,7 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
   const [objective, setObjective] = useState('')
   const [error, setError] = useState<string | null>(null)
   const errorAction = useRef<'set' | 'clear' | null>(null)
+  const visible = useDocumentVisible()
   const [now, setNow] = useState(Date.now)
   const wasOpen = useRef(false)
   const objectiveEdited = useRef(false)
@@ -72,11 +74,11 @@ export function CursorGoalControls({ open, onOpenChange, disabled = false }: {
   useEffect(() => {
     // Cursor's headless interrupt leaves GoalState.status == active while
     // stopped. Only tick the elapsed clock while Cursor is actively running.
-    if (!liveRunning) return
+    if (!liveRunning || !visible) return
     setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [liveRunning, goal?.last_accrued_at_ms])
+  }, [liveRunning, visible, goal?.last_accrued_at_ms])
 
   const changeGoal = async (next: CursorGoalInput | null) => {
     if (blocked || mutating) return

@@ -318,6 +318,27 @@ impl DualTransportClient {
         }
     }
 
+    /// Closes and evicts every pooled QUIC connection and UDP endpoint immediately (e.g. when a
+    /// mobile app enters the background or macOS goes to sleep) so neither client nor an older
+    /// server with transport keepalives can keep waking the radio/CPU.
+    pub fn close_all_quic(&self) -> usize {
+        let entries: Vec<(Arc<QuicClient>, quinn::Connection)> = {
+            let mut pool = self.quic_pool.lock();
+            pool.drain().map(|(_, v)| v).collect()
+        };
+        let count = entries.len();
+        for (client, conn) in entries {
+            conn.close(0u32.into(), b"suspend");
+            client.close();
+        }
+        count
+    }
+
+    /// Returns the number of currently pooled QUIC connections.
+    pub fn pooled_quic_count(&self) -> usize {
+        self.quic_pool.lock().len()
+    }
+
     /// Races QUIC connection establishment across all resolved dual-stack `SocketAddr` candidates
     /// so IPv6/IPv4 fallback succeeds immediately without waiting for dead address families.
     pub async fn connect_quic_any(
@@ -1547,6 +1568,33 @@ mod tests {
         let err = client.get_or_connect_quic(addr1, wrong_fp).await;
         assert!(err.is_err());
         assert_eq!(client.quic_pool.lock().len(), 0);
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn close_all_quic_drains_and_closes_pooled_connections() {
+        let srv = agentsdock_proto::quic::QuicServer::bind(agentsdock_proto::quic::QuicServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            server_name: "agentsdock.local".into(),
+        })
+        .unwrap();
+        let addr = srv.local_addr().unwrap();
+        let fp = srv.cert_fingerprint_sha256().to_string();
+        let accept_task = tokio::spawn(async move {
+            while let Some(inc) = srv.accept().await {
+                let _ = inc.await;
+            }
+        });
+
+        let client = DualTransportClient::new().unwrap();
+        let conn = client.get_or_connect_quic(addr, Some(fp)).await.unwrap();
+        assert_eq!(client.pooled_quic_count(), 1);
+        assert!(conn.close_reason().is_none());
+
+        assert_eq!(client.close_all_quic(), 1);
+        assert_eq!(client.pooled_quic_count(), 0);
+        assert!(conn.close_reason().is_some());
+        assert_eq!(client.close_all_quic(), 0);
         accept_task.abort();
     }
 

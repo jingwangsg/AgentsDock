@@ -1301,6 +1301,10 @@ impl AgentsDockEngine {
         &self.store
     }
 
+    pub fn suspend_transport(&self) -> usize {
+        self.transport.close_all_quic()
+    }
+
     pub fn dispatch(&self, cmd: EngineCommand) -> EngineCommandResult {
         match self.dispatch_inner(cmd) {
             Ok(data) => EngineCommandResult {

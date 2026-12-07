@@ -23,6 +23,7 @@ import { chatReferenceCopyText, exactQueuedDeliverySkipAvailable, liveChatRefere
 import { liveChatTitle } from '../lib/live-chat-title'
 import { isSubagentActive, subagentDisplayName, subagentLogText, subagentStatusLabel, subagentsForRun, type SubagentActivity, type SubagentStatus } from '../lib/subagents'
 import { useAppStore } from '../store/app-store'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { MarkdownContent } from './MarkdownContent'
 import { MediaGrid } from './MediaGrid'
 import { ChatInboxGroup } from './ChatInboxGroup'
@@ -169,13 +170,15 @@ function Message({ item, sessionId, profileScope, pinned, rewindIdle, checkpoint
 function HeldSteerStatus({ call, sessionId }: { call: Event; sessionId: string }) {
   useLocale()
   const shown = useAppStore(state => claudeHeldStateShown(state.health))
+  const visible = useDocumentVisible()
   const [now, setNow] = useState(() => Date.now())
   const [sending, setSending] = useState(false)
   useEffect(() => {
-    if (!shown) return
+    if (!shown || !visible) return
+    setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [shown])
+  }, [shown, visible])
   if (!shown) return null
   const duration = formatDuration(Math.max(0, now - Date.parse(call.ts)) / 1000)
   const sendNow = () => {
@@ -939,13 +942,14 @@ function RunActivityHeader({ sessionId, item, events, open, detailsId, onToggle,
   const activeSubagents = subagents.filter(isSubagentActive)
   // Codex collaborators can outlive their turn; their elapsed time keeps ticking.
   const ticking = live || activeSubagents.length > 0
+  const visible = useDocumentVisible()
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    if (!ticking) return
+    if (!ticking || !visible) return
     setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [ticking])
+  }, [ticking, visible])
   const duration = activityDuration(item, events, now)
   const compacting = live && item.lifecycle?.some(marker => isCompactionStartedEvent(marker.event.type))
   const title = item.continues ? t('timeline.activity.progress') : stopped

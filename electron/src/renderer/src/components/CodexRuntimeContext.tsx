@@ -296,11 +296,8 @@ export function CodexRuntimeProvider({ session, capability, focused = true, chil
     }
     const poll = async () => {
       if (cancelled || polling) return
-      if (
-        document.visibilityState !== 'visible'
-        || mutationCount.current > 0
-        || refreshCount.current > 0
-      ) {
+      if (document.visibilityState !== 'visible') return
+      if (mutationCount.current > 0 || refreshCount.current > 0) {
         schedule()
         return
       }
@@ -322,18 +319,22 @@ export function CodexRuntimeProvider({ session, capability, focused = true, chil
         // polling is deliberately quiet and will retry while the turn is live.
       } finally {
         polling = false
-        schedule()
+        if (document.visibilityState === 'visible') schedule()
       }
     }
     const onVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return
+      if (document.visibilityState !== 'visible') {
+        if (timer !== null) window.clearTimeout(timer)
+        timer = null
+        return
+      }
       if (timer !== null) window.clearTimeout(timer)
       timer = null
       void poll()
     }
 
     document.addEventListener('visibilitychange', onVisibilityChange)
-    schedule()
+    if (document.visibilityState === 'visible') schedule()
     return () => {
       cancelled = true
       document.removeEventListener('visibilitychange', onVisibilityChange)

@@ -42,4 +42,5 @@ object NativeBridge {
   @JvmStatic external fun nativeFleetIngestJson(handle: Long, serverId: String, sessionsJson: String): String
   @JvmStatic external fun nativeFleetQueryJson(handle: Long, filterJson: String): String
   @JvmStatic external fun nativeQuicSyncDeltaJson(profileJson: String, clientLsn: Long, cursorsJson: String): String
+  @JvmStatic external fun nativeSuspendTransport(): Long
 }

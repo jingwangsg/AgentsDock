@@ -8,6 +8,7 @@ import { isImportedHistoryRecord, isImportedProviderControlMetadata } from '../l
 import { AppState as NativeAppState, Linking } from 'react-native'
 import NetInfo from '@react-native-community/netinfo'
 import * as Notifications from 'expo-notifications'
+import { rustSuspendTransportAsync } from 'agentsdock-rust-core'
 import type {
   AgentFile,
   AgentCrossChatRoutesSnapshot,
@@ -162,6 +163,7 @@ const OLDER_TARGET_EVENTS = 96
 const OLDER_MAX_REQUESTS = 6
 const HISTORY_SEEK_SIDE_LIMIT = 80
 const FOREGROUND_REFRESH_MS = 60_000
+const BACKGROUND_SUMMARY_STREAM_MAX_MS = 5 * 60_000
 const LIVE_SNAPSHOT_SAVE_DEBOUNCE_MS = 2_000
 const READ_RECEIPT_DEBOUNCE_MS = 3_000
 const SUBAGENT_POLL_MS = 5_000
@@ -552,9 +554,10 @@ function forgetSecondAddresses(): void {
   const profile = useAppStore.getState().profiles.find(value => value.id === scope.profileId)
   if (!profile || !usesSecondAddress(scope)) return
   // Requests already on their way there are aborted, and nothing waits on the connection while a profile switch holds
-  // the move back.
+  // the move back. Do not open a fresh primary connection while the app is backgrounded; foreground return routes it.
   scope.client.revokeValidation()
   useAppStore.setState({ connected: false, liveConnected: false })
+  if (NativeAppState.currentState !== 'active') return
   moveActiveConnection(scope, profile, normalizeServerURL(profile.serverURL))
 }
 
@@ -6074,17 +6077,13 @@ function openChatEventsWhileActive(state: AppState): Event[] | undefined {
   return sessionId && state.activeSessionIds.has(sessionId) ? state.snapshots[sessionId]?.events : undefined
 }
 
-// The 5 s subagent poll is a derived effect of (open chat, its children,
-// connection); reconcile it from the store rather than from every writer of
-// activeSessionIds. Only the open chat has a stream and a strip on screen.
-useAppStore.subscribe((state, previous) => {
-  if (
-    state.selectedSessionId === previous.selectedSessionId
-    && state.activeSessionIds === previous.activeSessionIds
-    && state.connected === previous.connected
-    && state.subagentsBySession === previous.subagentsBySession
-    && openChatEventsWhileActive(state) === openChatEventsWhileActive(previous)
-  ) return
+function stopSubagentPoll(): void {
+  if (!subagentPoll) return
+  clearInterval(subagentPoll.timer)
+  subagentPoll = null
+}
+
+function reconcileSubagentPoll(state: AppState, previous?: AppState): void {
   const sessionId = state.selectedSessionId
   // Polled only while a child runs. During a turn its Agent or spawn_agent tool shows the child first; a child
   // outlives its turn (a Claude background agent, a Codex collaborator), and then the server's states keep the poll.
@@ -6096,15 +6095,16 @@ useAppStore.subscribe((state, previous) => {
   const wanted = sessionId && state.connected && liveChild ? sessionId : null
   // When a turn ends or polling stops, fetch once more: final child statuses arrive after either. The turn-end fetch
   // also finds a child the turn's events never showed.
-  const turnEnded = sessionId !== null && sessionId === previous.selectedSessionId
+  const turnEnded = previous !== undefined && sessionId !== null && sessionId === previous.selectedSessionId
     && previous.activeSessionIds.has(sessionId) && !state.activeSessionIds.has(sessionId)
   const wasPolling = subagentPoll !== null && subagentPoll.sessionId === sessionId
   if (sessionId && !wanted && (turnEnded || wasPolling)) void state.refreshSubagents(sessionId)
-  if (subagentPoll?.sessionId === wanted) return
-  if (subagentPoll) {
-    clearInterval(subagentPoll.timer)
-    subagentPoll = null
+  if (NativeAppState.currentState !== 'active') {
+    stopSubagentPoll()
+    return
   }
+  if (subagentPoll?.sessionId === wanted) return
+  stopSubagentPoll()
   if (!wanted) return
   subagentPoll = {
     sessionId: wanted,
@@ -6112,6 +6112,20 @@ useAppStore.subscribe((state, previous) => {
       if (NativeAppState.currentState === 'active') void useAppStore.getState().refreshSubagents(wanted)
     }, SUBAGENT_POLL_MS),
   }
+}
+
+// The 5 s subagent poll is a derived effect of (open chat, its children,
+// connection); reconcile it from the store rather than from every writer of
+// activeSessionIds. Only the open chat has a stream and a strip on screen.
+useAppStore.subscribe((state, previous) => {
+  if (
+    state.selectedSessionId === previous.selectedSessionId
+    && state.activeSessionIds === previous.activeSessionIds
+    && state.connected === previous.connected
+    && state.subagentsBySession === previous.subagentsBySession
+    && openChatEventsWhileActive(state) === openChatEventsWhileActive(previous)
+  ) return
+  reconcileSubagentPoll(state, previous)
 })
 
 // Warming (lib/chat-warming): the cached timelines of chats nobody has open follow the server a small page at a time,
@@ -6148,7 +6162,16 @@ export function noteUserScroll(): void {
   lastUserScrollAt = Date.now()
 }
 
+function cancelWarming(): void {
+  if (warming.timer) {
+    clearTimeout(warming.timer)
+    warming.timer = null
+  }
+  warming.rekick = false
+}
+
 function scheduleWarming(delayMs: number): void {
+  if (NativeAppState.currentState !== 'active') return
   if (warming.running) warming.rekick = true
   if (warming.timer || warming.running) return
   warming.timer = setTimeout(() => {
@@ -6426,13 +6449,31 @@ function installAppLifecycle(
       if (revokedSecondAddress) activeConnection.client.revokeValidation()
       cancelSyncRecovery(set)
       stopForegroundRefreshTimer()
+      stopSubagentPoll()
+      cancelWarming()
       stopSelectedStream()
+      stopGroupChatStream()
+      if (pendingSessionRowRefresh) {
+        clearTimeout(pendingSessionRowRefresh.timer)
+        pendingSessionRowRefresh = null
+      }
+      if (pendingJobsRefreshTimer) {
+        clearTimeout(pendingJobsRefreshTimer)
+        pendingJobsRefreshTimer = null
+      }
+      void rustSuspendTransportAsync()
       const state = get()
       if (activeConnection.client.isValidated && !revokedSecondAddress
         && state.health?.capabilities?.session_summary_events_v1?.available) {
         backgroundTurnIds = new Set([...state.activeSessionIds, ...state.sendingSessionIds])
       }
-      if (!backgroundTurnIds.size) stopSessionSummaryStream()
+      if (!backgroundTurnIds.size) {
+        stopSessionSummaryStream()
+      } else {
+        // Bound background summary socket lifetime so long-running goals/daemons cannot keep
+        // the radio awake overnight; foreground return reconciles missed sessions immediately.
+        armBackgroundSummaryCapTimer()
+      }
       if (readReceiptTimer) clearTimeout(readReceiptTimer)
       readReceiptTimer = null
       set(state => ({
@@ -6444,10 +6485,18 @@ function installAppLifecycle(
       if (get().activeProfileId) void saveCurrentWorkspace(get).catch(() => undefined)
       return
     }
+    clearBackgroundSummaryCapTimer()
     startForegroundRefreshTimer(get, set)
+    reconcileSubagentPoll(get())
     // Nothing waits on a connection at a second address until the address proves itself again.
     if (usesSecondAddress(activeConnection)) set({ connected: false, liveConnected: false })
     startSessionSummaryStream()
+    const currentGroupId = get().selectedGroupChatId
+    if (currentGroupId && get().connected && activeConnection.client.isValidated) {
+      const existingEvents = get().groupChatEvents[currentGroupId] ?? []
+      const lastSeq = existingEvents.length ? existingEvents[existingEvents.length - 1]!.seq : 0
+      startGroupChatStream(captureConnection(), currentGroupId, lastSeq)
+    }
     if (!shouldAutoConnectServer(get())) return
     void (async () => {
       await repairSelectedSnapshotFromCache(get, set)
@@ -6780,6 +6829,22 @@ function scheduleReadReceipt(scope: ConnectionScope, sessionId: string, get: () 
 let summaryStreamStop: (() => void) | null = null
 // Keep only the summaries for turns already underway when the app leaves the screen.
 let backgroundTurnIds = new Set<string>()
+let backgroundSummaryCapTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearBackgroundSummaryCapTimer(): void {
+  if (!backgroundSummaryCapTimer) return
+  clearTimeout(backgroundSummaryCapTimer)
+  backgroundSummaryCapTimer = null
+}
+
+function armBackgroundSummaryCapTimer(): void {
+  clearBackgroundSummaryCapTimer()
+  backgroundSummaryCapTimer = setTimeout(() => {
+    backgroundSummaryCapTimer = null
+    if (NativeAppState.currentState !== 'active') stopSessionSummaryStream()
+  }, BACKGROUND_SUMMARY_STREAM_MAX_MS)
+  ;(backgroundSummaryCapTimer as { unref?: () => void }).unref?.()
+}
 
 /**
  * Chats without an open timeline learn turn boundaries and provider questions
@@ -6892,6 +6957,7 @@ let summaryCacheSaveScope: ConnectionScope | null = null
 const pendingSummaryBatch = new Map<string, Session>()
 
 function stopSessionSummaryStream(): void {
+  clearBackgroundSummaryCapTimer()
   if (summaryBatchTimer) { clearTimeout(summaryBatchTimer); summaryBatchTimer = null }
   if (summaryCacheSaveTimer) {
     clearTimeout(summaryCacheSaveTimer)
@@ -6996,6 +7062,7 @@ function applyPushedSessionSummary(scope: ConnectionScope, incoming: Session): v
   const before = state.sessions.find(session => session.id === incoming.id)
   const transition = classifyPushedSessionSummary(incoming, before)
   const background = NativeAppState.currentState !== 'active'
+  // Drop irrelevant background frames before touching Zustand or allocating session maps.
   if (background && (!backgroundTurnIds.has(incoming.id) || !transition.terminal)) return
   pendingSummaryBatch.set(incoming.id, incoming)
   const activeChange = (transition.active === true && !state.activeSessionIds.has(incoming.id))

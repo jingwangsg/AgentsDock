@@ -53,6 +53,7 @@ const host = document.getElementById('terminal')!
 let options = config.options
 // In front of the user: shown by the host, and the app not in the background.
 let shown = config.visible
+let appActive = !document.hidden
 const selectLayer = document.createElement('div')
 selectLayer.id = 'select-layer'
 selectLayer.style.fontFamily = config.fontFamily
@@ -388,7 +389,10 @@ const STATUS: Record<TerminalLinkState['state'], TerminalPageStatus> = {
   connecting: 'Connecting', reconnecting: 'Reconnecting', connected: 'Connected', exited: 'Exited', error: 'Error',
 }
 // Every attach is passive. A tab out of sight leaves the pty's size, and so the active viewer, to the device in use.
-const outOfSight = () => !shown || document.hidden
+const outOfSight = () => !shown || !appActive || document.hidden
+const syncCursorBlink = () => {
+  term.options.cursorBlink = !outOfSight() && options.cursorBlink
+}
 // A replay, after `ready` or a `resync`, rebuilds the screen. RIS goes through the write queue, so output still
 // queued from before cannot land after it.
 const startReplay = (replayBytes: number | null) => {
@@ -404,6 +408,7 @@ const connect = (): TerminalLink => openTerminalConnection({
   standalone: config.standalone,
   columns: term.cols,
   rows: term.rows,
+  canConnect: () => appActive && !document.hidden,
   onState: state => {
     if (state.state === 'connected') {
       startReplay(state.replayBytes)
@@ -425,7 +430,7 @@ const connect = (): TerminalLink => openTerminalConnection({
 // The first attempt asks for the size the view has now. A shell that exited stays exited until restart().
 fitIfLaidOut()
 // load-bearing: onState reads `link` only for `connected`, which arrives after this assignment.
-let link: TerminalLink = config.exited ? { write() {}, writeBinary() {}, resize() {}, reconnectNow() {}, close() {} } : connect()
+let link: TerminalLink = config.exited ? { write() {}, writeBinary() {}, resize() {}, reconnectNow() {}, suspend() {}, resume() {}, close() {} } : connect()
 term.onData(data => link.write(withModifiers(data)))
 term.onBinary(data => link.writeBinary(data))
 term.onResize(({ cols, rows }) => {
@@ -436,6 +441,7 @@ term.onResize(({ cols, rows }) => {
 // its renderer until it is shown again.
 const setDisplay = () => {
   host.style.display = shown ? '' : 'none'
+  syncCursorBlink()
   if (shown) fitIfLaidOut()
 }
 // A tab that comes into sight sends its size once, which makes this device the one that sizes the pty.
@@ -474,6 +480,7 @@ window.__agentsDockTerminal = {
     const resized = next.fontSize !== options.fontSize
     options = next
     Object.assign(term.options, xtermOptions(next))
+    syncCursorBlink()
     applyTheme()
     if (resized) fitIfLaidOut()
   },
@@ -503,6 +510,21 @@ window.__agentsDockTerminal = {
     claimSize(wasOutOfSight)
     if (!outOfSight()) link.reconnectNow()
   },
+  setAppActive: active => {
+    const wasOutOfSight = outOfSight()
+    appActive = active
+    syncCursorBlink()
+    if (!active) {
+      term.blur()
+      link.suspend()
+      return
+    }
+    if (!document.hidden) {
+      link.resume()
+      claimSize(wasOutOfSight)
+      if (shown) link.reconnectNow()
+    }
+  },
   restart: () => {
     link.close()
     link = connect()
@@ -519,9 +541,18 @@ window.addEventListener('beforeunload', () => {
 // The app coming back to the front with this tab shown.
 let hiddenPage = document.hidden
 document.addEventListener('visibilitychange', () => {
-  claimSize(!shown || hiddenPage)
-  if (!document.hidden && shown) link.reconnectNow()
+  const wasOutOfSight = !shown || !appActive || hiddenPage
   hiddenPage = document.hidden
+  syncCursorBlink()
+  if (document.hidden) {
+    link.suspend()
+    return
+  }
+  if (appActive) {
+    link.resume()
+    claimSize(wasOutOfSight)
+    if (shown) link.reconnectNow()
+  }
 })
 setDisplay()
 if (config.exited) post({ type: 'status', status: 'Exited' })

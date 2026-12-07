@@ -22,6 +22,7 @@ import { trailingSequencesStart } from '../lib/terminal-replay'
 import { DEFAULT_TERMINAL_FONT_FAMILY, clampTerminalFontSize, readTerminalSettings, useTerminalSettings, type TerminalSettings } from '../lib/terminal-settings'
 import { clearTerminalStatus, updateTerminalStatus } from '../lib/terminal-status'
 import { useTransientClose } from '../lib/transient-close'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { currentShortcutPlatform } from './ShortcutTooltip'
 import { handleMenuCommand, useAppStore } from '../store/app-store'
 
@@ -80,6 +81,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
   // 0 while the find bar is closed; each Find request bumps it so an open bar takes the focus again.
   const [findRequest, setFindRequest] = useState(0)
   const [menuHasSelection, setMenuHasSelection] = useState(false)
+  const documentVisible = useDocumentVisible()
 
   useEffect(() => {
     activeRef.current = active
@@ -94,6 +96,7 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
     const mac = currentShortcutPlatform() === 'mac'
     const terminal = new Terminal({
       ...xtermOptions(readTerminalSettings(), 0),
+      cursorBlink: activeRef.current && document.visibilityState === 'visible' && readTerminalSettings().cursorBlink,
       allowProposedApi: true,
       macOptionClickForcesSelection: true,
       theme: terminalTheme(),
@@ -280,9 +283,20 @@ export function TerminalSurface({ surface, active }: { surface: Surface; active:
   useEffect(() => {
     const terminal = terminalRef.current
     if (!ready || !terminal) return
-    Object.assign(terminal.options, xtermOptions(settings, fontZoom))
+    Object.assign(terminal.options, {
+      ...xtermOptions(settings, fontZoom),
+      cursorBlink: activeRef.current && document.visibilityState === 'visible' && settings.cursorBlink
+    })
     if (hostRef.current && fitRef.current) fitIfLaidOut(hostRef.current, fitRef.current)
   }, [ready, settings, fontZoom])
+
+  useEffect(() => {
+    const terminal = terminalRef.current
+    if (!ready || !terminal) return
+    // Pause xterm's 530ms cursor blink timer while the tab or window is hidden so
+    // offscreen WebGL/canvas terminals do not wake the compositor while idle.
+    terminal.options.cursorBlink = active && documentVisible && settings.cursorBlink
+  }, [ready, active, documentVisible, settings.cursorBlink])
 
   useEffect(() => {
     const terminal = terminalRef.current

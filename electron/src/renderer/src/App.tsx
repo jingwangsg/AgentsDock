@@ -351,6 +351,17 @@ export function App() {
 
   useEffect(() => { trackEvent('app_launched') }, [])
   useEffect(() => { void initialize() }, [initialize])
+  useEffect(() => {
+    const syncVisibilityClass = () => {
+      document.documentElement.classList.toggle('document-hidden', document.visibilityState !== 'visible')
+    }
+    syncVisibilityClass()
+    document.addEventListener('visibilitychange', syncVisibilityClass)
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibilityClass)
+      document.documentElement.classList.remove('document-hidden')
+    }
+  }, [])
   useEffect(() => installRendererStallMonitor(
     () => {
       const state = useAppStore.getState()

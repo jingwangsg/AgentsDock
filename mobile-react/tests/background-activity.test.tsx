@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import React from 'react'
 import { act, create } from 'react-test-renderer'
-import { Alert } from './component-mocks/react-native'
+import { Alert, AppState } from './component-mocks/react-native'
 import { resetComponentStore, setTestClient } from './component-mocks/app-store'
 import { BackgroundActivityButton } from '../src/components/BackgroundActivity'
 import type { BackgroundActivityItem } from '../src/lib/background-activity'
@@ -75,4 +75,43 @@ test('stays hidden, without asking, on a server without it', async () => {
   await act(async () => { tree = create(<BackgroundActivityButton sessionId="chat-a" />) })
   assert.equal(tree!.toJSON(), null)
   assert.equal(asked, false)
+})
+
+test('does not poll while AppState is backgrounded and reloads once returning to active', async () => {
+  let calls = 0
+  const originalSetInterval = globalThis.setInterval
+  const originalClearInterval = globalThis.clearInterval
+  const intervals = new Map<number, () => void>()
+  let nextId = 1
+  globalThis.setInterval = ((fn: () => void) => {
+    const id = nextId++
+    intervals.set(id, fn)
+    return id as unknown as ReturnType<typeof setInterval>
+  }) as typeof setInterval
+  globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+    intervals.delete(id as unknown as number)
+  }) as typeof clearInterval
+  try {
+    AppState.__emitAppState('active')
+    setTestClient({ backgroundActivity: async () => { calls += 1; return [shell] } })
+    resetComponentStore({
+      sessions: [{ id: 'chat-a', title: 'Research', backend: 'claude' }] as never,
+      activeSessionIds: new Set(['chat-a']),
+      health: { ok: true, capabilities: { background_activity_v1: { available: true } } } as never,
+    })
+    await act(async () => { tree = create(<BackgroundActivityButton sessionId="chat-a" />) })
+    assert.equal(calls, 1)
+    assert.equal(intervals.size, 1)
+
+    await act(async () => { AppState.__emitAppState('background') })
+    assert.equal(intervals.size, 0, 'backgrounding must clear the 15s recheck interval')
+
+    await act(async () => { AppState.__emitAppState('active') })
+    assert.equal(calls, 2, 'returning to foreground refreshes once')
+    assert.equal(intervals.size, 1)
+  } finally {
+    AppState.__emitAppState('active')
+    globalThis.setInterval = originalSetInterval
+    globalThis.clearInterval = originalClearInterval
+  }
 })

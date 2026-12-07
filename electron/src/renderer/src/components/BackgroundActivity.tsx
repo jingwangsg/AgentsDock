@@ -4,6 +4,7 @@ import { LoaderCircle } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { BackgroundActivityItem, Session } from '@shared/types'
 import { useLocale } from '../lib/i18n'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { useAppStore } from '../store/app-store'
 
 // Codex has no push when a background terminal exits, and a Claude task starts mid-turn without one; listed items, and a running Claude turn, are re-checked on this interval.
@@ -25,11 +26,12 @@ export function BackgroundActivityButton({ session }: { session: Session }) {
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [stopping, setStopping] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const visible = useDocumentVisible()
   const request = useRef(0)
 
   const load = useCallback(() => {
     const api = window.agentsDock.backgroundActivity
-    if (!available || !scope || !api) return
+    if (!available || !scope || !api || document.visibilityState !== 'visible') return
     const current = ++request.current
     void api.list(scope, session.id)
       .then(next => { if (request.current === current) setItems(next) })
@@ -38,13 +40,15 @@ export function BackgroundActivityButton({ session }: { session: Session }) {
 
   useEffect(() => setItems([]), [load])
   // `running`: a Codex background terminal starts during a turn and is listed from its end.
-  useEffect(load, [load, running])
+  useEffect(() => {
+    if (visible) load()
+  }, [visible, load, running])
   // A Claude task starts mid-turn and keeps the turn open, so a Claude turn is re-checked too.
   useEffect(() => {
-    if (!items.length && !(isClaude && running)) return
+    if (!visible || (!items.length && !(isClaude && running))) return
     const timer = window.setInterval(load, RECHECK_MS)
     return () => window.clearInterval(timer)
-  }, [items, isClaude, running, load])
+  }, [visible, items, isClaude, running, load])
 
   const stop = async (item: BackgroundActivityItem) => {
     const api = window.agentsDock.backgroundActivity

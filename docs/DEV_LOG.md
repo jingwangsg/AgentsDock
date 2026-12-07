@@ -1,5 +1,23 @@
 # Public development log
 
+## 2026-12-08 — Reduce Android APK and macOS PKG background battery drain and idle wakeups
+
+- **Shared QUIC transport & pool lifecycle (`agentsdock-proto`, `agentsdock-core`):**
+  - Disabled the hardcoded 5-second idle `keep_alive_interval` on both `QuicClient` and `QuicServer` (`v2/crates/agentsdock-proto/src/quic.rs`), relying on the existing 25-second application-level push heartbeat while active streams are open and a 60-second `max_idle_timeout`.
+  - Added `DualTransportClient::close_all_quic()` and `AgentsDockEngine::suspend_transport()` (`v2/crates/agentsdock-core/src/sync.rs`, `engine.rs`) so clients can deterministically tear down pooled QUIC sockets on backgrounding or sleep.
+- **Android APK (`agentsdock-android-jni`, `mobile-react`):**
+  - Exported `nativeSuspendTransport` through JNI (`v2/crates/agentsdock-android-jni/src/lib.rs`, `NativeBridge.kt`, `AgentsDockRustCoreModule.kt`), invoked automatically from Expo's `OnActivityEntersBackground`/`OnDestroy` hooks and JS `AppState` transitions, plus a 10-second idle QUIC reaper after delta syncs so un-upgraded servers cannot keep sockets alive overnight via legacy 5-second UDP pings.
+  - Updated `mobile-react/src/store/useAppStore.ts` to stop background `subagentPoll`, warming, and group chat streams, cap background summary notification streams to 5 minutes, suppress background `NetInfo` reconnects, and skip store allocations for irrelevant background summary frames.
+  - Guarded `BackgroundActivity`, `RunActivityBar`, `ClaudeGoalBar`, and `AntigravityGoalBar` timers/polls with `AppState`, and added `suspend()`/`resume()` + visibility-gated cursor blink to kept mobile terminal WebViews (`terminalProtocol.ts`, `terminal-page-entry.ts`, `TerminalViewport.native.tsx`, regenerated `xtermAssets.ts`).
+- **macOS PKG (`agentsdock-desktop-host`, `AgentsDockWebViewApp`, `electron/src/renderer`):**
+  - Converted `DesktopHostState`'s `quic_loop` to passive failover when WebSocket fails instead of running in parallel (eliminating duplicate `/api/sessions?summary=true` fetches, 3-second idle polling when QUIC is absent, and constant 5-second QUIC pings), added exponential backoff (up to 30s) to WS/QUIC/session/group reconnect loops, and removed the 15-second loopback SSE `keep_alive` on `127.0.0.1` `/__bridge/events`.
+  - Added `agentsdock_desktop_host_set_suspended` FFI (`lib.rs`, `state.rs`, `browser_proxy.rs`) wired to `NSWorkspace.willSleepNotification`/`didWakeNotification` in `main.swift`, and added exponential backoff + immediate visibility recovery to `PreloadBridgeScript.swift`'s SSE reconnect loop.
+  - Updated `renderer-stall-monitor.ts` to schedule zero timers when `long-animation-frame` is supported and arm the WebKit fallback timer only for 5 seconds after user input; added `useDocumentVisible` to pause hidden-window timers/polls (`BackgroundActivity`, `CodexRuntimeContext`, `Inspector`, `TimelineRows`, goal controls, `CodexInteractionShelf`, `Dialogs`), pause offscreen `TerminalSurface` cursor blink, and pause CSS animations via `html.document-hidden`.
+- **Verification:**
+  - Automated suites: `cargo test -p agentsdock-proto -p agentsdock-core -p agentsdock-desktop-host -p agentsdock-android-jni` passed (`12/12` proto, `66/66` core, `26/26` desktop-host after rebasing onto `7e11c004`); `mobile-react` `tsc --noEmit`, `test:terminal` (`40/40`), store lifecycle/batcher/ADK2/active-sessions, and component/contract tests passed; `electron` `tsc --noEmit` and `349/349` targeted vitest tests passed.
+  - Build & isolated real-app checks: built and verified `v2/dist/AgentsDock-2.0.0-android-arm64.apk` (16 KB ELF alignment, APK signature, privacy check) and `v2/dist/AgentsDock-2.0.0-mac-arm64.pkg` (`codesign`, `binary privacy_hits=0`), and passed all 4 real-app WKWebView smoke scenarios (`startup`, `reopen`, `crash-page`, `bridge-rejection`) via `v2/scripts/test_macos_pkg_smoke.py` against an isolated Rust Hub.
+  - Remaining boundaries: physical Android overnight battery/Doze profiling and MacBook lid-sleep/Activity Monitor Energy Impact measurement require installing the rebuilt local APK/PKG on hardware; server update is optional for client idle power improvements.
+
 ## 2026-12-08 — On-demand Rust server rebuild from the main worktree during Redeploy, Update & redeploy all, and Hub Restart
 
 - **Main-worktree on-demand Rust builder (`server/rust_release_builder.py`, `server/remote_servers.py`, `server/README.md`):**

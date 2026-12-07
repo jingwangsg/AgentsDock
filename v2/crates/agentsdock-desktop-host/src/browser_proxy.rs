@@ -384,6 +384,23 @@ impl BrowserProxyManager {
         self.dispose_surface(session_id);
     }
 
+    /// Closes cached QUIC tunnel connections (e.g. on macOS sleep) while keeping local proxy
+    /// listeners bound so requests reconnect cleanly after wake.
+    pub fn suspend_quic(&self) -> usize {
+        let entries: Vec<(Arc<QuicClient>, quinn::Connection)> = self
+            .quic_conns
+            .lock()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        let count = entries.len();
+        for (client, conn) in entries {
+            conn.close(0u32.into(), b"suspend");
+            client.close();
+        }
+        count
+    }
+
     pub fn dispose_all(&self) {
         for (_, p) in self.proxies.lock().drain() {
             p.abort.abort();

@@ -31,6 +31,7 @@ import type {
   JsonValue
 } from '@shared/types'
 import { useAppStore } from '../store/app-store'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import {
   formatCompactTokens,
   formatContextUsage,
@@ -188,6 +189,7 @@ export function CodexGoalBar() {
   const { supported, runtime, session, mutating, error, refresh, run, applyGoalSnapshot } = useCodexRuntime()
   const [dialogOpen, setDialogOpen] = useState(false)
   const [focusGoal, setFocusGoal] = useState(false)
+  const visible = useDocumentVisible()
   const [observedAt, setObservedAt] = useState(() => Date.now())
   const [clock, setClock] = useState(() => Date.now())
   const [statusAction, setStatusAction] = useState<{
@@ -207,10 +209,11 @@ export function CodexGoalBar() {
     setClock(Date.now())
   }, [goal?.status, goal?.timeUsedSeconds, goal?.updatedAt, session?.id])
   useEffect(() => {
-    if (!goalsEnabled || !goal || goal.status !== 'active' || !threadActive) return
+    if (!visible || !goalsEnabled || !goal || goal.status !== 'active' || !threadActive) return
+    setClock(Date.now())
     const timer = window.setInterval(() => setClock(Date.now()), 1_000)
     return () => window.clearInterval(timer)
-  }, [goal, goalsEnabled, threadActive])
+  }, [goal, goalsEnabled, threadActive, visible])
   useEffect(() => {
     statusActionEpoch.current += 1
     statusActionInFlight.current = false

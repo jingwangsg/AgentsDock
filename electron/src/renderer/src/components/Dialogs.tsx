@@ -27,6 +27,7 @@ import { historyResultsBySession, openSessionHistoryResult, useSessionHistorySea
 import { effectiveScheduleKind, formatScheduleWallTime, jobLoopsForever, parseScheduleWallTime, supportedTimezones, validateJobSchedule } from '../lib/job-schedule'
 import { digestTargetSections, orderedActiveSessions, rankSessionsForSearch, sessionNameMatchRank, sidebarFolders } from '../lib/sessions'
 import { useTransientClose } from '../lib/transient-close'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { captureWorkspaceScope } from '../lib/workspace-preferences'
 import { saveNewChatDefaults, useAppStore, waitForWorkspaceReady } from '../store/app-store'
 import { BackendMark } from './BackendMark'
@@ -775,6 +776,7 @@ export function ServerOnboardingDialog() {
   const [diagnosticNotice, setDiagnosticNotice] = useState<string | null>(null)
   const [installStartedAt, setInstallStartedAt] = useState<number | null>(null)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
+  const visible = useDocumentVisible()
   const [capabilities, setCapabilities] = useState<ServerSetupCapabilities | null>(null)
   const cancelRequestedRef = useRef(false)
   const roleChangeInFlightRef = useRef(false)
@@ -839,12 +841,12 @@ export function ServerOnboardingDialog() {
     setProgress(current => [...current.slice(-49), value])
   }), [])
   useEffect(() => {
-    if (!installing || installStartedAt === null) return
+    if (!installing || installStartedAt === null || !visible) return
     const updateElapsed = () => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - installStartedAt) / 1000)))
     updateElapsed()
     const timer = window.setInterval(updateElapsed, 1_000)
     return () => window.clearInterval(timer)
-  }, [installStartedAt, installing])
+  }, [installStartedAt, installing, visible])
 
   const install = async () => {
     cancelRequestedRef.current = false

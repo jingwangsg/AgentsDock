@@ -3572,3 +3572,10 @@ button.tool-event-toggle:hover { background: #242424; }
 .group-chat-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .group-chat-form select { padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: 13px; }
 .group-chat-form-error { padding: 8px 10px; border-radius: 7px; background: color-mix(in srgb, var(--danger), transparent 86%); color: var(--danger); font-size: 12px; }
+
+/* Pause infinite CSS animations (spinners, status rings/pulses) when the window is hidden or occluded. */
+html.document-hidden *,
+html.document-hidden *::before,
+html.document-hidden *::after {
+  animation-play-state: paused !important;
+}

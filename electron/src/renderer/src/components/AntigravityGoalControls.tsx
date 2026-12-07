@@ -6,6 +6,7 @@ import type { Session } from '@shared/types'
 import { useLocale } from '../lib/i18n'
 import { errorMessage } from '../lib/provider-runtime'
 import { useAppStore } from '../store/app-store'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar, goalElapsed } from './GoalDialog'
 
 export function useAntigravityGoalsAvailable(session: Session | null): boolean {
@@ -42,6 +43,7 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
   // server cannot start leaves the queue without a turn; another queued message removed then also ends the wait.
   const request = useRef<{ goalKey: string; started: boolean } | null>(null)
   const [waiting, setWaiting] = useState(false)
+  const visible = useDocumentVisible()
   const [now, setNow] = useState(Date.now)
   const wasOpen = useRef(false)
   const objectiveEdited = useRef(false)
@@ -85,12 +87,12 @@ export function AntigravityGoalControls({ session, running, open, onOpenChange, 
   }, [activeProfileId, available, profileGeneration, session.id])
 
   useEffect(() => {
-    if (!active) return
+    if (!active || !visible) return
     setNow(Date.now())
     // Presentation-only clock: no polling or store updates.
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [active, goal?.set_at])
+  }, [active, visible, goal?.set_at])
 
   const changeGoal = async (next: string | null) => {
     if (blocked || mutating) return

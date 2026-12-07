@@ -128,6 +128,10 @@ export interface TerminalLink {
   resize(columns: number, rows: number): void
   /** If waiting on reconnect backoff, reset delay and attempt immediately (e.g. app foregrounded). */
   reconnectNow(): void
+  /** Closes any open socket and pauses retries while the app is backgrounded without ending the link. */
+  suspend(): void
+  /** Reconnects after suspend() once the app returns to the foreground. */
+  resume(): void
   close(): void
 }
 
@@ -139,6 +143,8 @@ interface TerminalLinkOptions {
   standalone: boolean
   columns: number
   rows: number
+  /** Consulted before opening or retrying a socket; returning false pauses connection attempts while backgrounded. */
+  canConnect?(): boolean
   onState(state: TerminalLinkState): void
   /**
    * A viewer that is not the active one and fell behind gets no live output until it has acknowledged
@@ -161,6 +167,7 @@ export function openTerminalConnection(options: TerminalLinkOptions): TerminalLi
   let columns = options.columns
   let rows = options.rows
   let stopped = false
+  let suspended = false
   let socket: WebSocket | null = null
   let retry: ReturnType<typeof setTimeout> | null = null
   let watchdog: ReturnType<typeof setTimeout> | null = null
@@ -200,7 +207,11 @@ export function openTerminalConnection(options: TerminalLinkOptions): TerminalLi
     if (stopped || !socket) return
     socket = null
     clearWatchdog()
+    if (ackTimer) clearTimeout(ackTimer)
+    ackTimer = null
+    unacknowledged = 0
     options.onState({ state: 'reconnecting', ...(error ? { error } : {}) })
+    if (suspended || (options.canConnect && !options.canConnect())) return
     const jitter = Math.floor(Math.random() * Math.min(250, retryDelay / 3))
     retry = setTimeout(connect, retryDelay + jitter)
     retryDelay = Math.min(10_000, retryDelay * 2)
@@ -230,7 +241,8 @@ export function openTerminalConnection(options: TerminalLinkOptions): TerminalLi
   }
 
   const connect = () => {
-    if (stopped) return
+    if (stopped || suspended) return
+    if (options.canConnect && !options.canConnect()) return
     retry = null
     options.onState({ state: attempt++ === 0 ? 'connecting' : 'reconnecting' })
     const url = new URL(options.url)
@@ -341,8 +353,32 @@ export function openTerminalConnection(options: TerminalLinkOptions): TerminalLi
       if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'resize', columns, rows }))
     },
     reconnectNow() {
-      if (stopped || socket || retry === null) return
-      clearTimeout(retry)
+      if (stopped || suspended || socket) return
+      if (retry === null && (!options.canConnect || !options.canConnect())) return
+      if (retry !== null) clearTimeout(retry)
+      retry = null
+      retryDelay = 500
+      connect()
+    },
+    suspend() {
+      if (stopped || suspended) return
+      suspended = true
+      if (retry) clearTimeout(retry)
+      retry = null
+      if (ackTimer) clearTimeout(ackTimer)
+      ackTimer = null
+      unacknowledged = 0
+      clearWatchdog()
+      ready = false
+      const current = socket
+      socket = null
+      current?.close()
+    },
+    resume() {
+      if (stopped) return
+      suspended = false
+      if (socket) return
+      if (retry) clearTimeout(retry)
       retry = null
       retryDelay = 500
       connect()

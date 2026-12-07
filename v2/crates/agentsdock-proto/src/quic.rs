@@ -73,8 +73,11 @@ impl QuicServer {
             quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)?,
         ));
         let mut transport = TransportConfig::default();
-        transport.keep_alive_interval(Some(Duration::from_secs(5)));
-        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
+        // load-bearing: keep_alive_interval stays None so idle RPC-only clients (e.g. mobile delta
+        // sync) are never woken by server UDP PINGs and expire cleanly on max_idle_timeout. Active
+        // QUIC push streams send an application-level PushEvent heartbeat every 25s (< 60s idle).
+        transport.keep_alive_interval(None);
+        transport.max_idle_timeout(Some(Duration::from_secs(60).try_into()?));
         transport.max_concurrent_bidi_streams(128u32.into());
         transport.max_concurrent_uni_streams(128u32.into());
         server_config.transport_config(Arc::new(transport));
@@ -224,8 +227,11 @@ impl QuicClient {
             quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)?,
         ));
         let mut transport = TransportConfig::default();
-        transport.keep_alive_interval(Some(Duration::from_secs(5)));
-        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
+        // load-bearing: disable client-side UDP keepalive pings so pooled RPC connections do not
+        // wake mobile radios or macOS CPUs while idle; active push streams stay alive via server
+        // 25s heartbeats (< 60s idle timeout) and short-lived RPCs reconnect on demand.
+        transport.keep_alive_interval(None);
+        transport.max_idle_timeout(Some(Duration::from_secs(60).try_into()?));
         client_config.transport_config(Arc::new(transport));
 
         Ok(Self {

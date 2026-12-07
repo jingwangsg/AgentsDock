@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as Notifications from 'expo-notifications'
 import * as SecureStore from 'expo-secure-store'
+import * as RustCore from 'agentsdock-rust-core'
 import { AppState as NativeAppState } from 'react-native'
 import { SNAPSHOT_CACHE_VERSION } from '../lib/history'
 import {
@@ -412,7 +413,12 @@ try {
   })
   assert.equal(useAppStore.getState().activeSessionIds.has(session.id), true, 'stale summary older than observed latest_event_seq must not clear active state')
   useAppStore.setState({ onScreenSessionId: session.id })
+  let suspendTransportCalls = 0
+  ;(RustCore as typeof RustCore & { __setRustCoreMock(h: { suspendTransport: () => Promise<number> }): void }).__setRustCoreMock({
+    suspendTransport: async () => { suspendTransportCalls += 1; return 1 },
+  })
   appState.__emitAppState('background')
+  assert.equal(suspendTransportCalls, 1, 'backgrounding must suspend pooled Rust QUIC transport')
   assert.equal(timelineSockets().at(-1)?.readyState, FakeWebSocket.CLOSED)
   assert.notEqual(summaries.readyState, FakeWebSocket.CLOSED, 'Home keeps the running chat’s summary subscription')
   const prior = notices.length

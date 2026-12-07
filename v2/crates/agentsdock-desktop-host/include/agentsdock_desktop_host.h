@@ -26,6 +26,11 @@ char *agentsdock_desktop_host_start(
 /* Stops the loopback server and background Hub/QUIC tasks for handle. */
 void agentsdock_desktop_host_stop(uint64_t handle);
 
+/* Suspends (suspended != 0) or resumes (suspended == 0) background Hub/QUIC/WebSocket
+ * streams (e.g. across macOS sleep/wake). Returns 1 if handle exists, 0 otherwise.
+ */
+int32_t agentsdock_desktop_host_set_suspended(uint64_t handle, int32_t suspended);
+
 /* Broadcasts a native host event (e.g. native:menu, native:close-request,
  * native:secure-peer-invite, native:notification) to all connected WKWebView subscribers.
  * Returns 1 on success, 0 if handle is unknown.

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -160,6 +160,7 @@ pub struct DesktopHostState {
     runtime_retry_abort: Mutex<Option<tokio::task::AbortHandle>>,
     session_ws_aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     group_ws_aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    power_suspended_tx: watch::Sender<bool>,
 }
 
 impl DesktopHostState {
@@ -239,6 +240,7 @@ impl DesktopHostState {
             .to_string();
 
         let (event_tx, _) = broadcast::channel(512);
+        let (power_suspended_tx, _) = watch::channel(false);
         let mut runtimes = HashMap::new();
         for p in &profiles {
             runtimes.insert(
@@ -290,6 +292,7 @@ impl DesktopHostState {
             runtime_retry_abort: Mutex::new(None),
             session_ws_aborts: Mutex::new(HashMap::new()),
             group_ws_aborts: Mutex::new(HashMap::new()),
+            power_suspended_tx,
         });
         state.persist_profiles();
         Ok(state)
@@ -300,6 +303,21 @@ impl DesktopHostState {
             name: name.into(),
             payload,
         });
+    }
+
+    /// Suspends or resumes background Hub/QUIC/WebSocket loops (e.g. on macOS sleep/wake).
+    /// Suspending closes pooled QUIC connections immediately and pauses retry loops; resuming
+    /// wakes waiting loops immediately with reset backoff.
+    pub fn set_power_suspended(&self, suspended: bool) {
+        self.power_suspended_tx.send_replace(suspended);
+        if suspended {
+            self.quic_client.close_all_quic();
+            self.browser_proxy.suspend_quic();
+        }
+    }
+
+    pub fn is_power_suspended(&self) -> bool {
+        *self.power_suspended_tx.borrow()
     }
 
     pub fn active_profile_id(&self) -> String {
@@ -1612,26 +1630,82 @@ impl DesktopHostState {
     }
 
     /// Connect live real-time event streams to the active Hub: runs `/api/session-summaries/events`
-    /// WebSocket (for folder_order, jobs_changed, group_chat_summary/deleted, session summaries)
-    /// alongside ADK2 QUIC push when available so QUIC never starves WS-only control events.
+    /// WebSocket (for folder_order, jobs_changed, group_chat_summary/deleted, session summaries),
+    /// activating ADK2 QUIC push only as a failover while the WebSocket is unavailable so normal
+    /// operation avoids redundant QUIC connections, duplicate session fetches, and idle wakeups.
     pub fn spawn_hub_event_stream(self: &Arc<Self>) {
         if let Some(old) = self.hub_ws_abort.lock().take() {
             old.abort();
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum WsLinkState {
+            Connecting,
+            Connected,
+            Failed,
+        }
+        const STABLE_CONN_SECS: u64 = 10;
+        const WS_RETRY_INITIAL_MS: u64 = 500;
+        const QUIC_RETRY_INITIAL_MS: u64 = 1_000;
+        const RETRY_MAX_MS: u64 = 30_000;
+
         let state = Arc::clone(self);
         let handle = tokio::spawn(async move {
+            let (ws_state_tx, ws_state_rx) = watch::channel(WsLinkState::Connecting);
             let state_quic = Arc::clone(&state);
+            let mut quic_power_rx = state_quic.power_suspended_tx.subscribe();
+            let mut quic_ws_rx = ws_state_rx;
             let quic_loop = async move {
+                let mut backoff_ms = QUIC_RETRY_INITIAL_MS;
                 loop {
+                    if *quic_power_rx.borrow() {
+                        if quic_power_rx.wait_for(|&s| !s).await.is_err() {
+                            break;
+                        }
+                        backoff_ms = QUIC_RETRY_INITIAL_MS;
+                        continue;
+                    }
+                    if *quic_ws_rx.borrow() != WsLinkState::Failed {
+                        tokio::select! {
+                            res = quic_ws_rx.wait_for(|&s| s == WsLinkState::Failed) => {
+                                if res.is_err() { break; }
+                            }
+                            res = quic_power_rx.changed() => {
+                                if res.is_err() { break; }
+                            }
+                        }
+                        backoff_ms = QUIC_RETRY_INITIAL_MS;
+                        continue;
+                    }
                     let Ok(profile) = state_quic.active_profile() else {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                                backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                            }
+                            res = quic_ws_rx.changed() => {
+                                if res.is_err() { break; }
+                                backoff_ms = QUIC_RETRY_INITIAL_MS;
+                            }
+                            res = quic_power_rx.changed() => {
+                                if res.is_err() { break; }
+                                backoff_ms = QUIC_RETRY_INITIAL_MS;
+                            }
+                        }
                         continue;
                     };
                     let pid = profile.id.clone();
                     let gen = state_quic.profile_generation();
                     let (qaddr_opt, cert_fp_opt) = state_quic.profile_quic_target(&pid);
                     let Some(qaddr) = qaddr_opt.filter(|s| !s.trim().is_empty()) else {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        // No QUIC endpoint advertised for this profile: sleep passively until
+                        // WS state changes or `spawn_hub_event_stream` restarts on reconnect.
+                        tokio::select! {
+                            res = quic_ws_rx.changed() => {
+                                if res.is_err() { break; }
+                            }
+                            res = quic_power_rx.changed() => {
+                                if res.is_err() { break; }
+                            }
+                        }
                         continue;
                     };
                     let core_profile = ServerProfile {
@@ -1647,12 +1721,23 @@ impl DesktopHostState {
                         preferred_transport: TransportKind::Adk2Quic,
                         bandwidth_mode: BandwidthMode::Auto,
                     };
+                    let opened_at = Instant::now();
+                    let mut was_connected = false;
                     if let Ok((_addr, mut push_stream)) = state_quic
                         .quic_client
                         .open_quic_push_stream_any_addr(&core_profile, &qaddr, Vec::new(), true, 0)
                         .await
                     {
-                        while let Ok(Some(ev)) = push_stream.recv().await {
+                        was_connected = true;
+                        loop {
+                            let ev = tokio::select! {
+                                _ = quic_ws_rx.wait_for(|&s| s != WsLinkState::Failed) => break,
+                                _ = quic_power_rx.wait_for(|&s| s) => break,
+                                next = push_stream.recv() => match next {
+                                    Ok(Some(ev)) => ev,
+                                    _ => break,
+                                }
+                            };
                             if state_quic.profile_generation() != gen || state_quic.active_profile_id() != pid {
                                 break;
                             }
@@ -1692,20 +1777,59 @@ impl DesktopHostState {
                             }
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if was_connected && opened_at.elapsed() >= Duration::from_secs(STABLE_CONN_SECS) {
+                        backoff_ms = QUIC_RETRY_INITIAL_MS;
+                    }
+                    if *quic_power_rx.borrow() || *quic_ws_rx.borrow() != WsLinkState::Failed {
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                            backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                        }
+                        res = quic_ws_rx.changed() => {
+                            if res.is_err() { break; }
+                            backoff_ms = QUIC_RETRY_INITIAL_MS;
+                        }
+                        res = quic_power_rx.changed() => {
+                            if res.is_err() { break; }
+                            backoff_ms = QUIC_RETRY_INITIAL_MS;
+                        }
+                    }
                 }
             };
 
             let state_ws = Arc::clone(&state);
+            let mut ws_power_rx = state_ws.power_suspended_tx.subscribe();
             let ws_loop = async move {
+                let mut backoff_ms = WS_RETRY_INITIAL_MS;
                 loop {
+                    if *ws_power_rx.borrow() {
+                        let _ = ws_state_tx.send_replace(WsLinkState::Connecting);
+                        if ws_power_rx.wait_for(|&s| !s).await.is_err() {
+                            break;
+                        }
+                        backoff_ms = WS_RETRY_INITIAL_MS;
+                        continue;
+                    }
                     let Ok(profile) = state_ws.active_profile() else {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = ws_state_tx.send_replace(WsLinkState::Failed);
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                                backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                            }
+                            res = ws_power_rx.changed() => {
+                                if res.is_err() { break; }
+                                backoff_ms = WS_RETRY_INITIAL_MS;
+                            }
+                        }
                         continue;
                     };
                     let pid = profile.id.clone();
                     let gen = state_ws.profile_generation();
                     let ws_url = http_to_ws_url(&profile.server_url, "/api/session-summaries/events", &profile.access_token);
+                    let mut was_connected = false;
+                    let mut opened_at = Instant::now();
                     if let Ok(mut req) = ws_url.into_client_request() {
                         let proto_header = ws_protocol_header(
                             &[
@@ -1724,7 +1848,17 @@ impl DesktopHostState {
                             }
                         }
                         if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
-                            while let Some(msg_res) = ws.next().await {
+                            was_connected = true;
+                            opened_at = Instant::now();
+                            let _ = ws_state_tx.send_replace(WsLinkState::Connected);
+                            loop {
+                                let msg_res = tokio::select! {
+                                    _ = ws_power_rx.wait_for(|&s| s) => break,
+                                    next = ws.next() => match next {
+                                        Some(m) => m,
+                                        None => break,
+                                    }
+                                };
                                 if state_ws.profile_generation() != gen || state_ws.active_profile_id() != pid {
                                     break;
                                 }
@@ -1908,7 +2042,23 @@ impl DesktopHostState {
                             }
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if was_connected && opened_at.elapsed() >= Duration::from_secs(STABLE_CONN_SECS) {
+                        backoff_ms = WS_RETRY_INITIAL_MS;
+                    }
+                    if *ws_power_rx.borrow() {
+                        let _ = ws_state_tx.send_replace(WsLinkState::Connecting);
+                        continue;
+                    }
+                    let _ = ws_state_tx.send_replace(WsLinkState::Failed);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                            backoff_ms = (backoff_ms * 2).min(RETRY_MAX_MS);
+                        }
+                        res = ws_power_rx.changed() => {
+                            if res.is_err() { break; }
+                            backoff_ms = WS_RETRY_INITIAL_MS;
+                        }
+                    }
                 }
             };
 
@@ -2024,10 +2174,18 @@ impl DesktopHostState {
                 })
                 .unwrap_or(false);
             let mut backoff_ms = 250u64;
+            let mut power_rx = state.power_suspended_tx.subscribe();
 
             loop {
                 if state.profile_generation() != gen || state.active_profile_id() != pid {
                     break;
+                }
+                if *power_rx.borrow() {
+                    if power_rx.wait_for(|&s| !s).await.is_err() {
+                        break;
+                    }
+                    backoff_ms = 250;
+                    continue;
                 }
                 let Some(profile) = state.profile_by_id(&pid) else { break };
                 let ident = profile.server_identity.clone();
@@ -2049,7 +2207,7 @@ impl DesktopHostState {
 
                 match tokio_tungstenite::connect_async(req).await {
                     Ok((mut ws, _)) => {
-                        backoff_ms = 250;
+                        let opened_at = Instant::now();
                         state.emit(
                             "server:sync",
                             json!({
@@ -2060,8 +2218,24 @@ impl DesktopHostState {
                                 "state": "live",
                             }),
                         );
-                        while let Some(Ok(msg)) = ws.next().await {
-                            let WsMessage::Text(txt) = msg else { continue };
+                        loop {
+                            let msg_res = tokio::select! {
+                                _ = power_rx.wait_for(|&s| s) => break,
+                                next = ws.next() => match next {
+                                    Some(m) => m,
+                                    None => break,
+                                }
+                            };
+                            let txt = match msg_res {
+                                Ok(WsMessage::Ping(payload)) => {
+                                    let _ = ws.send(WsMessage::Pong(payload)).await;
+                                    continue;
+                                }
+                                Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => continue,
+                                Ok(WsMessage::Close(_)) | Err(_) => break,
+                                Ok(WsMessage::Text(t)) => t,
+                                _ => continue,
+                            };
                             let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
                             let pkt_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
                             match pkt_type {
@@ -2190,8 +2364,14 @@ impl DesktopHostState {
                                 _ => {}
                             }
                         }
+                        if opened_at.elapsed() >= Duration::from_secs(10) {
+                            backoff_ms = 250;
+                        }
                         if state.profile_generation() != gen || state.active_profile_id() != pid {
                             break;
+                        }
+                        if *power_rx.borrow() {
+                            continue;
                         }
                         state.emit(
                             "server:sync",
@@ -2208,6 +2388,9 @@ impl DesktopHostState {
                         if state.profile_generation() != gen || state.active_profile_id() != pid {
                             break;
                         }
+                        if *power_rx.borrow() {
+                            continue;
+                        }
                         state.emit(
                             "server:sync",
                             json!({
@@ -2220,8 +2403,15 @@ impl DesktopHostState {
                         );
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(2000);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                    }
+                    res = power_rx.changed() => {
+                        if res.is_err() { break; }
+                        backoff_ms = 250;
+                    }
+                }
             }
         });
         self.session_ws_aborts
@@ -2249,10 +2439,18 @@ impl DesktopHostState {
             let mut last_seq = after_seq.unwrap_or(0);
             let mut has_after = after_seq.is_some();
             let mut backoff_ms = 250u64;
+            let mut power_rx = state.power_suspended_tx.subscribe();
 
             loop {
                 if state.profile_generation() != gen {
                     break;
+                }
+                if *power_rx.borrow() {
+                    if power_rx.wait_for(|&s| !s).await.is_err() {
+                        break;
+                    }
+                    backoff_ms = 250;
+                    continue;
                 }
                 let Ok((hub_url, token, profile)) =
                     state.resolve_cross_server_endpoint(profile_override.as_deref())
@@ -2280,8 +2478,15 @@ impl DesktopHostState {
                 }
 
                 if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
-                    backoff_ms = 250;
-                    while let Some(msg_res) = ws.next().await {
+                    let opened_at = Instant::now();
+                    loop {
+                        let msg_res = tokio::select! {
+                            _ = power_rx.wait_for(|&s| s) => break,
+                            next = ws.next() => match next {
+                                Some(m) => m,
+                                None => break,
+                            }
+                        };
                         if state.profile_generation() != gen {
                             break;
                         }
@@ -2317,12 +2522,25 @@ impl DesktopHostState {
                             _ => {}
                         }
                     }
+                    if opened_at.elapsed() >= Duration::from_secs(10) {
+                        backoff_ms = 250;
+                    }
                 }
                 if state.profile_generation() != gen {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(2000);
+                if *power_rx.borrow() {
+                    continue;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                    }
+                    res = power_rx.changed() => {
+                        if res.is_err() { break; }
+                        backoff_ms = 250;
+                    }
+                }
             }
         });
         self.group_ws_aborts
@@ -3206,6 +3424,7 @@ impl DesktopHostState {
     }
 
     pub fn shutdown(&self) {
+        self.quic_client.close_all_quic();
         self.browser_proxy.dispose_all();
         if let Some(h) = self.runtime_retry_abort.lock().take() {
             h.abort();

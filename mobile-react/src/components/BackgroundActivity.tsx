@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native'
+import { AppState, Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native'
 import { ActivityIndicator } from './material/ActivityIndicator'
 import { Alert } from '../lib/alert'
 import type { BackgroundActivityItem } from '../lib/background-activity'
@@ -28,10 +28,16 @@ export function BackgroundActivityButton({ sessionId }: { sessionId: string }) {
   const [items, setItems] = useState<BackgroundActivityItem[]>([])
   const [open, setOpen] = useState(false)
   const [stopping, setStopping] = useState<string | null>(null)
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active')
   const request = useRef(0)
 
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => setAppActive(state === 'active'))
+    return () => subscription.remove()
+  }, [])
+
   const load = useCallback(() => {
-    if (!available || !connected) return
+    if (!available || !connected || AppState.currentState !== 'active') return
     const connection = client
     const current = ++request.current
     void connection.backgroundActivity(sessionId)
@@ -41,13 +47,15 @@ export function BackgroundActivityButton({ sessionId }: { sessionId: string }) {
 
   useEffect(() => setItems([]), [load])
   // `running`: a Codex background terminal starts during a turn and is listed from its end.
-  useEffect(load, [load, running])
+  useEffect(() => {
+    if (appActive) load()
+  }, [appActive, load, running])
   // A Claude task starts mid-turn and keeps the turn open, so a Claude turn is re-checked too.
   useEffect(() => {
-    if (!items.length && !(isClaude && running)) return
+    if (!appActive || (!items.length && !(isClaude && running))) return
     const timer = setInterval(load, RECHECK_MS)
     return () => clearInterval(timer)
-  }, [items, isClaude, running, load])
+  }, [appActive, items, isClaude, running, load])
 
   const stop = (item: BackgroundActivityItem) => Alert.alert(`Stop “${item.command || item.id}”?`, undefined, [
     { text: 'Cancel', style: 'cancel' },

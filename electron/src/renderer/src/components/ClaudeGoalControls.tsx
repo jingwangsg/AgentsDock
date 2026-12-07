@@ -5,6 +5,7 @@ import { t } from '@shared/i18n'
 import { useLocale } from '../lib/i18n'
 import { errorMessage } from '../lib/provider-runtime'
 import { useAppStore } from '../store/app-store'
+import { useDocumentVisible } from '../lib/use-document-visible'
 import { useClaudeRuntime } from './ClaudeRuntimeContext'
 import { GoalConditionField, GoalDialogContent, GoalProgress, GoalSummaryBar, goalElapsed } from './GoalDialog'
 
@@ -36,6 +37,7 @@ export function ClaudeGoalControls({ open, onOpenChange, disabled = false }: {
   const [error, setError] = useState<string | null>(null)
   const errorAction = useRef<'set' | 'clear' | null>(null)
   const [clearRequested, setClearRequested] = useState(false)
+  const visible = useDocumentVisible()
   const [now, setNow] = useState(Date.now)
   const wasOpen = useRef(false)
   const conditionEdited = useRef(false)
@@ -81,12 +83,12 @@ export function ClaudeGoalControls({ open, onOpenChange, disabled = false }: {
   }, [goal?.status])
 
   useEffect(() => {
-    if (!active) return
+    if (!active || !visible || goal?.duration_ms != null) return
     setNow(Date.now())
     // Presentation-only clock: no runtime polling or composer/store updates.
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [active, goal?.set_at])
+  }, [active, visible, goal?.duration_ms, goal?.set_at])
 
   const changeGoal = async (next: string | null) => {
     if (blocked || mutating) return

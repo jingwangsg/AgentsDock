@@ -75,6 +75,10 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         self.bridgePort = port
         self.bridgeToken = token
 
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(self, selector: #selector(handleWorkspaceWillSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleWorkspaceDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+
         setupMenuBar()
         setupWindowAndWebView()
         if !isSmokeTest {
@@ -141,6 +145,7 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let pending = pendingTermination {
             pending.timeoutWorkItem.cancel()
             pendingTermination = nil
@@ -149,6 +154,18 @@ final class AgentsDockWebViewDelegate: NSObject, NSApplicationDelegate, NSWindow
         if hostHandle != 0 {
             agentsdock_desktop_host_stop(hostHandle)
             hostHandle = 0
+        }
+    }
+
+    @objc private func handleWorkspaceWillSleep(_ notification: Notification) {
+        if hostHandle != 0 {
+            _ = agentsdock_desktop_host_set_suspended(hostHandle, 1)
+        }
+    }
+
+    @objc private func handleWorkspaceDidWake(_ notification: Notification) {
+        if hostHandle != 0 {
+            _ = agentsdock_desktop_host_set_suspended(hostHandle, 0)
         }
     }
 

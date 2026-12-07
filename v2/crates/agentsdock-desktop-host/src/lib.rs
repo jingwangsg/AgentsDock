@@ -10,7 +10,7 @@ pub mod updater;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method as AxumMethod, StatusCode, Uri};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -178,9 +178,10 @@ async fn handle_sse_events(
             }
         }
     });
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    // load-bearing: no periodic SSE keep_alive on 127.0.0.1 loopback — NAT/proxy timeouts do not
+    // exist on loopback, and a 15s keepalive wakes Rust + WebKit Networking + WebContent forever,
+    // blocking macOS App Nap.
+    Sse::new(stream).into_response()
 }
 
 /// Proxies `agentsdock-media://{file|workspace|absolute|team}/...` with raw-URI single percent
@@ -645,6 +646,22 @@ pub unsafe extern "C" fn agentsdock_desktop_host_stop(handle: u64) {
             running.stop();
         }
     }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn agentsdock_desktop_host_set_suspended(handle: u64, suspended: i32) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| -> i32 {
+        let guard = hosts().lock();
+        if let Some(running) = guard.get(&handle) {
+            running.state.set_power_suspended(suspended != 0);
+            1
+        } else {
+            0
+        }
+    })) {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
 }
 
 #[no_mangle]
@@ -3684,6 +3701,58 @@ mod tests {
         assert_eq!(*instance_id.lock(), "boot-2");
 
         state.shutdown();
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn power_suspend_toggles_flag_and_closes_pooled_quic() {
+        use agentsdock_proto::quic::{QuicServer, QuicServerConfig};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            tmp.path().join("userdata"),
+            tmp.path().join("renderer"),
+            "test-bridge-token".into(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let server = std::sync::Arc::new(
+            QuicServer::bind(QuicServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                server_name: "agentsdock.local".into(),
+            })
+            .unwrap(),
+        );
+        let addr = server.local_addr().unwrap();
+        let fp = server.cert_fingerprint_sha256().to_string();
+        let srv_bg = server.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Some(inc) = srv_bg.accept().await {
+                if let Ok(conn) = inc.await {
+                    let _ = conn.closed().await;
+                }
+            }
+        });
+
+        let _ = state
+            .quic_client
+            .connect_quic_any(&[addr], Some(fp))
+            .await
+            .unwrap();
+        assert_eq!(state.quic_client.pooled_quic_count(), 1);
+        assert!(!state.is_power_suspended());
+
+        state.set_power_suspended(true);
+        assert!(state.is_power_suspended());
+        assert_eq!(state.quic_client.pooled_quic_count(), 0);
+
+        state.set_power_suspended(false);
+        assert!(!state.is_power_suspended());
+
+        state.shutdown();
+        server.close();
         srv_task.abort();
     }
 }

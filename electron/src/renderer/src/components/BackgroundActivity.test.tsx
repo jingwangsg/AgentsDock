@@ -81,4 +81,27 @@ describe('BackgroundActivityButton', () => {
     expect(render(<BackgroundActivityButton session={session} />).container).toBeEmptyDOMElement()
     expect(list).not.toHaveBeenCalled()
   })
+
+  it('pauses 15s polling while the document is hidden and reloads once visible again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    try {
+      list.mockResolvedValue([])
+      useAppStore.setState({ activeSessionIds: new Set(['chat-a']) })
+      render(<BackgroundActivityButton session={{ ...session, backend: 'claude' }} />)
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(1))
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      await act(() => vi.advanceTimersByTimeAsync(60_000))
+      expect(list).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2))
+    } finally {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      vi.useRealTimers()
+    }
+  })
 })

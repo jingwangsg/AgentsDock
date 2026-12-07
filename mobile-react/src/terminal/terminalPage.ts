@@ -94,6 +94,8 @@ export interface TerminalPageApi {
   selectText(on: boolean): void
   /** False while the tab is kept hidden behind another tab or chat. */
   setVisible(on: boolean): void
+  /** False while the mobile app is in the background; suspends the terminal socket and cursor blink. */
+  setAppActive(active: boolean): void
   /** Connects again after the shell exited or the connection failed; a new shell starts if the old one ended. */
   restart(): void
 }

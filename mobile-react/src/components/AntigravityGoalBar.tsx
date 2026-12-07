@@ -35,12 +35,17 @@ export function AntigravityGoalBar({ sessionId, waiting = false, error = null, o
   const busy = useAppStore(state => state.activeSessionIds.has(sessionId))
   const [clearing, setClearing] = useState(false)
   const [now, setNow] = useState(() => Date.now())
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active')
   useEffect(() => {
-    if (goal?.status !== 'active' || !goal.set_at) return
+    const subscription = AppState.addEventListener('change', state => setAppActive(state === 'active'))
+    return () => subscription.remove()
+  }, [])
+  useEffect(() => {
+    if (!appActive || goal?.status !== 'active' || !goal.set_at) return
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1_000)
     return () => clearInterval(timer)
-  }, [goal?.status, goal?.set_at])
+  }, [appActive, goal?.status, goal?.set_at])
   if (!available) return null
   const active = goal?.status === 'active'
   if (!active && !waiting && !error) return null
