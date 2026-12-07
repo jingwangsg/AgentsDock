@@ -347,7 +347,7 @@ async fn search_chats_route(
     headers: HeaderMap,
 ) -> Response {
     if let Err(resp) = check_auth(&st.store, &headers) { return resp; }
-    let limit = q.limit.clamp(1, 200);
+    let limit = q.limit.clamp(1, 500);
     let norm_q: String = q.q.trim().to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     let sessions = match st.store.list_sessions() {
         Ok(s) => s,

@@ -78,6 +78,8 @@ impl ServerServices {
                 .expect("open cross_server_mail.sqlite3");
         cross_server_mail.set_remote_manager(remote_mgr.clone());
         cross_server_mail.set_mailbox(mailbox.clone());
+        mailbox.set_cross_server_mail(cross_server_mail.clone());
+        queue_coord.set_cross_server_mail(cross_server_mail.clone());
 
         let mail_hints_broker =
             crate::team_mail_hints::RuntimeMailHintsBroker::from_store(store.clone());

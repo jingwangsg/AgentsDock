@@ -548,6 +548,7 @@ mod tests {
         assert_eq!(hub_a.services.mailbox.live_waiter_count(), 0, "live_waiters must not leak after response");
 
         // 3. Cross-server mail QUIC push relay + multi-server chat aggregation!
+        // Deliberately omit `peer_server_identity` to match real SSH remote-servers.json entries.
         let _reg_b = client
             .post(format!("http://{}{}", hub_a.http_addr, remote_servers_api::ADMIN_PATH))
             .header("X-AgentsDock-Token", tok_a)
@@ -557,7 +558,6 @@ mod tests {
                 "install_dir": "~/.agentsdock-server",
                 "remote_port": hub_b.http_addr.port(),
                 "token": tok_b,
-                "peer_server_identity": hub_b.server_identity,
                 "quic_host": "127.0.0.1",
                 "quic_port": hub_b.quic_addr.port(),
                 "quic_cert_fingerprint": hub_b.quic_cert_fingerprint,
@@ -578,13 +578,52 @@ mod tests {
             .unwrap();
         let servers_arr = chats_agg["servers"].as_array().unwrap();
         assert_eq!(servers_arr.len(), 2, "expected local + remote server in aggregated chats: {chats_agg}");
-        assert!(servers_arr.iter().any(|s| s["server_identity"] == hub_b.server_identity));
+        let hub_b_entry = servers_arr
+            .iter()
+            .find(|s| s["server_identity"] == hub_b.server_identity)
+            .expect("Hub B must be reported under its real /api/health server_identity");
+        assert!(
+            hub_b_entry["chats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == sess_b1.id && c["cross_chat_handoff_supported"] == true),
+            "Hub B chats must expose cross_chat_handoff_supported=true: {hub_b_entry}"
+        );
+
+        // Pair sess_a1 <-> sess_b1 via Hub A and verify bidirectional route installation.
+        let pair_resp: serde_json::Value = client
+            .post(format!("http://{}/api/cross-server/pairs", hub_a.http_addr))
+            .header("X-AgentsDock-Token", tok_a)
+            .json(&serde_json::json!({
+                "source_server_identity": hub_a.server_identity,
+                "source_session_id": sess_a1.id,
+                "target_server_identity": hub_b.server_identity,
+                "target_session_id": sess_b1.id,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pair_id = pair_resp["pair"]["pair_id"].as_str().unwrap().to_string();
+        let route_a = hub_a
+            .services
+            .cross_server_mail
+            .find_route_by_peer(&sess_a1.id, Some(&hub_b.server_identity), &sess_b1.id)
+            .expect("Hub A must install local half of cross-server pair");
+        let route_b = hub_b
+            .services
+            .cross_server_mail
+            .find_route_by_peer(&sess_b1.id, Some(&hub_a.server_identity), &sess_a1.id)
+            .expect("Hub B must receive remote half of cross-server pair");
 
         // Enqueue cross-server mail on Hub A -> live relay task pushes over QUIC into Hub B's inbox!
         let enq = hub_a
             .services
             .cross_server_mail
-            .enqueue_outbox("mail", "pair_ab", "route_ab", &sess_a1.id, &hub_b.server_identity, &sess_b1.id, "cross-hub quic hello", None, None)
+            .enqueue_outbox("mail", &pair_id, &route_a.route_id, &sess_a1.id, &hub_b.server_identity, &sess_b1.id, "cross-hub quic hello", None, None)
             .unwrap();
         let msg_id = enq["message_id"].as_str().unwrap().to_string();
         let mut delivered = false;
@@ -597,6 +636,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(delivered, "Hub A relay supervisor must automatically push mail over QUIC to Hub B inbox");
+
+        // Reverse direction: Hub B -> Hub A pulled by Hub A's relay supervisor and recorded in mailbox + timeline!
+        let rev = hub_b
+            .services
+            .cross_server_mail
+            .enqueue_outbox("mail", &pair_id, &route_b.route_id, &sess_b1.id, &hub_a.server_identity, &sess_a1.id, "reply from hub b", None, None)
+            .unwrap();
+        let rev_id = rev["message_id"].as_str().unwrap().to_string();
+        let _ = hub_a.services.cross_server_mail.deliver_due_outbox_once().await;
+        let insp_a = hub_a.services.cross_server_mail.inspect_inbox(&[rev_id.clone()]);
+        assert_eq!(insp_a[&rev_id]["present"], true, "Hub A relay must pull Hub B outbox into Hub A inbox");
+        let a_evs = hub_a.store.load_all_events_asc(&sess_a1.id).unwrap();
+        assert!(
+            a_evs.iter().any(|e| e.event_type == "chat_conversation_message_received" && e.handoff_id.as_deref() == Some(rev_id.as_str())),
+            "Hub A timeline must record inbound cross-server DM card"
+        );
 
         // 4. Concurrent Group Chat wave dispatch (2 members x 120ms run in parallel < 550ms total incl 250ms coalesce).
         let g = hub_a

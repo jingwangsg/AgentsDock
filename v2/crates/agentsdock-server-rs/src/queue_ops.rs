@@ -58,6 +58,7 @@ pub struct QueueCoordinator {
     in_flight_run_now: Mutex<HashMap<String, (String, Arc<Notify>)>>,
     recent_run_now: Mutex<HashMap<(String, String), (Instant, TurnReceipt)>>,
     mailbox: RwLock<Option<Arc<crate::mailbox_cross_chat::CrossChatMailbox>>>,
+    cross_server_mail: RwLock<Option<Arc<crate::cross_server_mail::CrossServerMailService>>>,
     launcher: TurnLauncher,
     steer_hook: Mutex<Option<SteerHook>>,
     stop_timeout: Duration,
@@ -76,6 +77,7 @@ impl QueueCoordinator {
             in_flight_run_now: Mutex::new(HashMap::new()),
             recent_run_now: Mutex::new(HashMap::new()),
             mailbox: RwLock::new(None),
+            cross_server_mail: RwLock::new(None),
             launcher, steer_hook: Mutex::new(None),
             stop_timeout: Duration::from_secs(DEFAULT_STOP_TIMEOUT_SECS),
         }
@@ -87,6 +89,9 @@ impl QueueCoordinator {
     pub fn set_steer_hook(&self, hook: Option<SteerHook>) { *self.steer_hook.lock() = hook; }
     pub fn set_mailbox(&self, mailbox: Arc<crate::mailbox_cross_chat::CrossChatMailbox>) {
         *self.mailbox.write() = Some(mailbox);
+    }
+    pub fn set_cross_server_mail(&self, cs: Arc<crate::cross_server_mail::CrossServerMailService>) {
+        *self.cross_server_mail.write() = Some(cs);
     }
 
     fn admission_lock(&self, sid: &str) -> Result<Arc<AsyncMutex<()>>, (StatusCode, Value)> {
@@ -332,6 +337,7 @@ impl QueueCoordinator {
         }
         chips.sort_by_key(|c| c.source_text_start.unwrap_or(usize::MAX));
         let mb = self.mailbox.read().clone();
+        let cs = self.cross_server_mail.read().clone();
         let utf16: Vec<u16> = prompt.encode_utf16().collect();
         let mut lines = Vec::with_capacity(chips.len());
         for chip in chips {
@@ -354,25 +360,45 @@ impl QueueCoordinator {
             let prefix = String::from_utf16_lossy(&utf16[..start_u16]);
             let occurrence = prefix.matches(&marker).count() + 1;
             let label = serde_json::to_string(&marker).unwrap_or_else(|_| format!("\"{marker}\""));
-            let route_info = if chip.target_kind.is_none() {
-                mb.as_ref().and_then(|m| {
+            let found = if chip.target_kind.is_none() {
+                let route_info = mb.as_ref().and_then(|m| {
                     m.ensure_chat_reference_route(&sess.id, &chip.session_id, &title, true).ok()
-                })
-            } else {
-                None
-            };
-            let found = match route_info {
-                Some(ref r) => {
-                    let rid = r["route_id"].as_str().unwrap_or("");
-                    let alias = r["alias"].as_str().unwrap_or(&title);
-                    let ha = if r["handover_and_archive"].as_bool() == Some(true) {
-                        " handover_and_archive=true"
-                    } else {
-                        ""
-                    };
-                    format!("route_id={rid} alias={alias}{ha}")
+                });
+                match route_info {
+                    Some(ref r) => {
+                        let rid = r["route_id"].as_str().unwrap_or("");
+                        let alias = r["alias"].as_str().unwrap_or(&title);
+                        let ha = if r["handover_and_archive"].as_bool() == Some(true) {
+                            " handover_and_archive=true"
+                        } else {
+                            ""
+                        };
+                        format!("route_id={rid} alias={alias}{ha}")
+                    }
+                    None => "no route (unavailable to this chat)".to_string(),
                 }
-                None => "no route (unavailable to this chat)".to_string(),
+            } else if chip.target_kind.as_deref() == Some("cross_server") {
+                let cs_route = cs.as_ref().and_then(|c| {
+                    chip.target_route_id
+                        .as_deref()
+                        .and_then(|rid| c.find_route_by_id(&sess.id, rid))
+                        .or_else(|| {
+                            c.find_route_by_peer(
+                                &sess.id,
+                                chip.target_server_identity.as_deref(),
+                                &chip.session_id,
+                            )
+                        })
+                });
+                match cs_route {
+                    Some(r) => {
+                        let srv = if r.peer_server_name.trim().is_empty() { "hub" } else { r.peer_server_name.trim() };
+                        format!("route_id={} alias={} server={srv}", r.route_id, r.alias)
+                    }
+                    None => "no route (unavailable to this chat)".to_string(),
+                }
+            } else {
+                "no route (unavailable to this chat)".to_string()
             };
             lines.push(format!("{label} #{occurrence}: {found}"));
         }

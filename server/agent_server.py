@@ -84995,6 +84995,8 @@ async def restart_hub_process(*, kick: bool = True) -> str | None:
     service unit. Raises remote_servers.HubRestartUnknown when launchctl does not say whether it is.
     """
     global HUB_LAUNCHD_LABEL, HUB_SYSTEMD_UNIT
+    rust_hub_unit = os.environ.get("AGENTSDOCK_RUST_HUB_SYSTEMD_UNIT", "").strip()
+    rust_hub_label = os.environ.get("AGENTSDOCK_RUST_HUB_LAUNCHD_LABEL", "").strip()
     if sys.platform.startswith("linux"):
         if HUB_SYSTEMD_UNIT is None:
             unit = linux_systemd_user_unit_for_current_process()
@@ -85004,6 +85006,11 @@ async def restart_hub_process(*, kick: bool = True) -> str | None:
                 return "systemctl is not available on this host, so this server cannot restart itself."
             HUB_SYSTEMD_UNIT = unit
         if kick:
+            if rust_hub_unit and rust_hub_unit != HUB_SYSTEMD_UNIT:
+                subprocess.Popen(
+                    ["systemctl", "--user", "restart", "--no-block", rust_hub_unit],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
             subprocess.Popen(
                 ["systemctl", "--user", "restart", "--no-block", HUB_SYSTEMD_UNIT],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -85024,7 +85031,24 @@ async def restart_hub_process(*, kick: bool = True) -> str | None:
         if not owned:
             return "This server is not run by launchd, so it cannot restart itself; restart it by hand."
         HUB_LAUNCHD_LABEL = label
+    if rust_hub_label and rust_hub_label != HUB_LAUNCHD_LABEL and not kick:
+        # Verify the managed Rust Hub launchd service exists before approving hub_first restart.
+        check = await asyncio.to_thread(
+            lambda: subprocess.run(
+                ["/bin/launchctl", "print", f"gui/{os.getuid()}/{rust_hub_label}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            ).returncode == 0
+        )
+        if not check:
+            return f"The Rust hub launchd service ({rust_hub_label}) is not loaded; restart it by hand."
     if kick:
+        # When running as the Rust Hub's sidecar SSH worker, restart the Rust Hub service itself
+        # alongside this worker so Update & redeploy all produces a new Rust Hub instance.
+        if rust_hub_label and rust_hub_label != HUB_LAUNCHD_LABEL:
+            subprocess.Popen(
+                ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{rust_hub_label}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
         # kickstart -k sends this process SIGTERM; launchctl, in a session of its own, outlives it. The caller
         # has waited out remote_servers.HUB_RESTART_DELAY_SECONDS, so a client's poll has read the restart line.
         subprocess.Popen(
@@ -88557,7 +88581,11 @@ async def lifespan(app: FastAPI):
         removed_authority_files,
     )
     await REMOTE_SERVERS.start()
-    CROSS_SERVER_RELAY.start()
+    # load-bearing: when running as the Rust Hub's sidecar SSH worker (AGENTSDOCK_RUST_HUB_URL set),
+    # the Rust Hub owns cross-server mail pairs and relaying; starting a second relay with an empty
+    # ledger in the sidecar would back off remote outbox messages for 300s with "no such chat pair".
+    if not os.environ.get("AGENTSDOCK_RUST_HUB_URL", "").strip():
+        CROSS_SERVER_RELAY.start()
 
     async def recover_group_chats_after_queue_recovery() -> None:
         with suppress(Exception):
@@ -112823,10 +112851,30 @@ async def hub_update_all_restart_blockers() -> dict[str, Any]:
     """Full Hub restart blocker snapshot for Update & redeploy all preflight."""
     snapshot = await current_server_restart_blocker_snapshot()
     stop_fence_count = len(CLAUDE_STOP_FENCE_SESSIONS)
+    rust_hub_url = os.environ.get("AGENTSDOCK_RUST_HUB_URL", "").strip().rstrip("/")
+    rust_active = 0
+    if rust_hub_url:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                headers = {"X-AgentsDock-Token": AGENT_TOKEN} if AGENT_TOKEN else {}
+                resp = await client.get(f"{rust_hub_url}/api/health", headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    active = data.get("active")
+                    if isinstance(active, list):
+                        rust_active = len(active)
+        except Exception:
+            pass
+    counts = dict(snapshot.get("blocker_counts") or {})
+    active_count = max(int(snapshot.get("active_count") or 0), rust_active)
+    if rust_active > 0:
+        counts["active_runs"] = max(int(counts.get("active_runs") or 0), rust_active)
     return {
         **snapshot,
+        "active_count": active_count,
+        "blocker_counts": counts,
         "claude_stop_fence_count": stop_fence_count,
-        "has_blockers": bool(snapshot.get("has_blockers")) or stop_fence_count > 0,
+        "has_blockers": bool(snapshot.get("has_blockers")) or stop_fence_count > 0 or rust_active > 0,
     }
 
 

@@ -20,12 +20,13 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -184,6 +185,28 @@ impl Drop for RelaySupervisorHandle {
     fn drop(&mut self) { self.shutdown(); }
 }
 
+#[derive(Debug, Clone)]
+pub struct RemotePeerInfo {
+    pub server_identity: String,
+    pub default_cwd: String,
+    pub group_chats_supported: bool,
+    pub cross_server_mail_supported: bool,
+    pub probed_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct CrossServerRouteRow {
+    pub route_id: String,
+    pub pair_id: String,
+    pub session_id: String,
+    pub alias: String,
+    pub peer_server_identity: String,
+    pub peer_server_name: String,
+    pub peer_session_id: String,
+    pub peer_title: String,
+    pub peer_archived: bool,
+}
+
 pub struct CrossServerMailService {
     store: Arc<ServerStore>,
     state_dir: PathBuf,
@@ -191,6 +214,8 @@ pub struct CrossServerMailService {
     pub outbox_notify: Arc<Notify>,
     remote_mgr: parking_lot::RwLock<Option<Arc<crate::remote_servers_api::RemoteServerManager>>>,
     mailbox: parking_lot::RwLock<Option<Arc<crate::mailbox_cross_chat::CrossChatMailbox>>>,
+    peer_cache: parking_lot::RwLock<HashMap<String, RemotePeerInfo>>,
+    http: reqwest::Client,
 }
 
 impl CrossServerMailService {
@@ -209,6 +234,11 @@ impl CrossServerMailService {
             outbox_notify: Arc::new(Notify::new()),
             remote_mgr: parking_lot::RwLock::new(None),
             mailbox: parking_lot::RwLock::new(None),
+            peer_cache: parking_lot::RwLock::new(HashMap::new()),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }))
     }
 
@@ -345,12 +375,35 @@ impl CrossServerMailService {
             }
         }
         let att_json = attachments.filter(|a| !a.is_empty()).map(|a| serde_json::to_string(a).unwrap_or_default());
-        self.db.write(|conn| {
-            conn.execute("INSERT OR IGNORE INTO cross_server_inbox (message_id,pair_id,source_server_identity,source_server_name,source_session_id,target_session_id,body,attachments_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![msg_id, pair_id, src_srv, src_name, src_sid, dst_sid, body, att_json, Utc::now().to_rfc3339()])
+        let (inserted, peer_title): (usize, Option<String>) = self.db.write(|conn| {
+            let n = conn.execute(
+                "INSERT OR IGNORE INTO cross_server_inbox (message_id,pair_id,source_server_identity,source_server_name,source_session_id,target_session_id,body,attachments_json,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![msg_id, pair_id, src_srv, src_name, src_sid, dst_sid, body, att_json, Utc::now().to_rfc3339()],
+            )?;
+            let title: Option<String> = conn.query_row(
+                "SELECT peer_title FROM cross_server_routes WHERE pair_id=?1 AND session_id=?2",
+                params![pair_id, dst_sid],
+                |r| r.get(0),
+            ).optional().unwrap_or(None);
+            Ok::<_, rusqlite::Error>((n, title))
         }).map_err(db_err)?;
-        // Immediately reserve & notify a coalesced wake on the destination session mailbox.
+        // Record into the session mailbox (publishing the timeline card & waking the destination chat).
         if let Some(mb) = self.mailbox.read().clone() {
-            mb.notify_external_mail_wake(dst_sid);
+            if inserted > 0 {
+                let src_title = peer_title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(src_sid);
+                let _ = mb.record_cross_server_inbox_message(
+                    msg_id,
+                    pair_id,
+                    src_srv,
+                    src_name,
+                    src_sid,
+                    src_title,
+                    dst_sid,
+                    body,
+                );
+            } else {
+                mb.notify_external_mail_wake(dst_sid);
+            }
         }
         Ok(())
     }
@@ -394,6 +447,403 @@ impl CrossServerMailService {
         });
     }
 
+    pub fn list_session_routes(&self, session_id: &str) -> Vec<Value> {
+        self.db.read(|conn| {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT route_id,pair_id,alias,peer_server_identity,peer_server_name,peer_session_id,peer_title,peer_archived FROM cross_server_routes WHERE session_id=?1 ORDER BY created_at ASC",
+            ) else {
+                return Vec::new();
+            };
+            stmt.query_map([session_id], |r| {
+                let peer_name: String = r.get(4)?;
+                let peer_archived = r.get::<_, i64>(7).unwrap_or(0) != 0;
+                Ok(json!({
+                    "route_id": r.get::<_, String>(0)?,
+                    "pair_id": r.get::<_, String>(1)?,
+                    "alias": r.get::<_, String>(2)?,
+                    "target_server_identity": r.get::<_, String>(3)?,
+                    "server": if peer_name.trim().is_empty() { "hub" } else { peer_name.as_str() },
+                    "target_session_id": r.get::<_, String>(5)?,
+                    "title": r.get::<_, String>(6)?,
+                    "target_kind": "cross_server",
+                    "backend": "unknown",
+                    "allowed_actions": ["instruction"],
+                    "available": !peer_archived,
+                    "reason": if peer_archived { Value::String("target chat is archived".into()) } else { Value::Null },
+                    "mode": "async_route_v1",
+                }))
+            })
+            .ok()
+            .map(|rs| rs.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+        })
+    }
+
+    pub fn find_route_by_id(&self, session_id: &str, route_id: &str) -> Option<CrossServerRouteRow> {
+        self.db.read(|conn| {
+            conn.query_row(
+                "SELECT route_id,pair_id,session_id,alias,peer_server_identity,peer_server_name,peer_session_id,peer_title,peer_archived FROM cross_server_routes WHERE session_id=?1 AND route_id=?2",
+                params![session_id, route_id],
+                |r| {
+                    Ok(CrossServerRouteRow {
+                        route_id: r.get(0)?,
+                        pair_id: r.get(1)?,
+                        session_id: r.get(2)?,
+                        alias: r.get(3)?,
+                        peer_server_identity: r.get(4)?,
+                        peer_server_name: r.get(5)?,
+                        peer_session_id: r.get(6)?,
+                        peer_title: r.get(7)?,
+                        peer_archived: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                    })
+                },
+            )
+            .optional()
+            .unwrap_or(None)
+        })
+    }
+
+    pub fn find_route_by_peer(
+        &self,
+        session_id: &str,
+        peer_server_identity: Option<&str>,
+        peer_session_id: &str,
+    ) -> Option<CrossServerRouteRow> {
+        self.db.read(|conn| {
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CrossServerRouteRow> {
+                Ok(CrossServerRouteRow {
+                    route_id: r.get(0)?,
+                    pair_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    alias: r.get(3)?,
+                    peer_server_identity: r.get(4)?,
+                    peer_server_name: r.get(5)?,
+                    peer_session_id: r.get(6)?,
+                    peer_title: r.get(7)?,
+                    peer_archived: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                })
+            };
+            if let Some(srv) = peer_server_identity.filter(|s| !s.trim().is_empty()) {
+                conn.query_row(
+                    "SELECT route_id,pair_id,session_id,alias,peer_server_identity,peer_server_name,peer_session_id,peer_title,peer_archived FROM cross_server_routes WHERE session_id=?1 AND peer_server_identity=?2 AND peer_session_id=?3",
+                    params![session_id, srv, peer_session_id],
+                    map_row,
+                )
+                .optional()
+                .unwrap_or(None)
+            } else {
+                conn.query_row(
+                    "SELECT route_id,pair_id,session_id,alias,peer_server_identity,peer_server_name,peer_session_id,peer_title,peer_archived FROM cross_server_routes WHERE session_id=?1 AND peer_session_id=?2 LIMIT 1",
+                    params![session_id, peer_session_id],
+                    map_row,
+                )
+                .optional()
+                .unwrap_or(None)
+            }
+        })
+    }
+
+    async fn remote_http_request(
+        &self,
+        remote_mgr: &crate::remote_servers_api::RemoteServerManager,
+        remote: &crate::remote_servers_api::RemoteServerRecord,
+        method: &str,
+        path_and_query: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), ApiError> {
+        let quic_target = remote.quic_federation_target();
+        let base_http = remote_mgr.target_base_http(remote);
+        if let Some(ref qt) = quic_target {
+            let mut headers = vec![("x-agentsdock-token".to_string(), remote.token.clone())];
+            if body.is_some() {
+                headers.push(("content-type".to_string(), "application/json".to_string()));
+            }
+            if let Ok(resp) = crate::federation_quic::FederationQuicPool::global()
+                .proxy_http_with_timeout(
+                    qt,
+                    crate::federation_quic::FedHttpRequest {
+                        auth_token: remote.token.clone(),
+                        method: method.to_string(),
+                        path_and_query: path_and_query.to_string(),
+                        headers,
+                        priority: agentsdock_proto::Priority::P2Metadata as u8,
+                        body: body.clone().unwrap_or_default(),
+                    },
+                    timeout,
+                )
+                .await
+            {
+                return Ok((resp.status, resp.body));
+            }
+        }
+        let parsed_method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut req = self
+            .http
+            .request(parsed_method, format!("{base_http}{path_and_query}"))
+            .header("X-AgentsDock-Token", &remote.token)
+            .timeout(timeout);
+        if let Some(bytes) = body {
+            req = req.header("Content-Type", "application/json").body(bytes);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::detail(StatusCode::BAD_GATEWAY, format!("remote request failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| ApiError::detail(StatusCode::BAD_GATEWAY, format!("remote body failed: {e}")))?;
+        Ok((status, bytes.to_vec()))
+    }
+
+    async fn probe_remote_health(
+        &self,
+        remote_mgr: &crate::remote_servers_api::RemoteServerManager,
+        remote: &crate::remote_servers_api::RemoteServerRecord,
+    ) -> Option<RemotePeerInfo> {
+        let (status, body) = self
+            .remote_http_request(remote_mgr, remote, "GET", "/api/health", None, Duration::from_secs(3))
+            .await
+            .ok()?;
+        if status != 200 {
+            return None;
+        }
+        let parsed: Value = serde_json::from_slice(&body).ok()?;
+        let server_identity = parsed
+            .get("server_identity")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let default_cwd = parsed
+            .get("default_cwd")
+            .and_then(Value::as_str)
+            .or_else(|| parsed.get("cwd").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let caps = parsed.get("capabilities");
+        let group_chats_supported = caps
+            .and_then(|c| c.get("group_chats_v1"))
+            .and_then(|g| g.get("available"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cross_server_mail_supported = caps
+            .and_then(|c| c.get("cross_server_mail_v1"))
+            .and_then(|m| m.get("available"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let info = RemotePeerInfo {
+            server_identity,
+            default_cwd,
+            group_chats_supported,
+            cross_server_mail_supported,
+            probed_at: Instant::now(),
+        };
+        self.peer_cache.write().insert(remote.id.clone(), info.clone());
+        Some(info)
+    }
+
+    pub async fn resolve_remote_by_identity(
+        &self,
+        identity: &str,
+    ) -> Option<(crate::remote_servers_api::RemoteServerRecord, RemotePeerInfo)> {
+        let target = identity.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let remote_mgr = self.remote_mgr.read().clone()?;
+        let records = remote_mgr.list_records();
+        {
+            let cache = self.peer_cache.read();
+            for rec in &records {
+                if let Some(info) = cache.get(&rec.id) {
+                    if info.server_identity == target {
+                        return Some((rec.clone(), info.clone()));
+                    }
+                } else if rec.peer_server_identity.as_deref() == Some(target) {
+                    return Some((
+                        rec.clone(),
+                        RemotePeerInfo {
+                            server_identity: target.to_string(),
+                            default_cwd: String::new(),
+                            group_chats_supported: true,
+                            cross_server_mail_supported: true,
+                            probed_at: Instant::now(),
+                        },
+                    ));
+                }
+            }
+        }
+        let to_probe: Vec<_> = {
+            let cache = self.peer_cache.read();
+            records
+                .iter()
+                .filter(|r| {
+                    cache
+                        .get(&r.id)
+                        .is_none_or(|info| info.probed_at.elapsed() > Duration::from_secs(30))
+                })
+                .cloned()
+                .collect()
+        };
+        if !to_probe.is_empty() {
+            let probed = futures_util::future::join_all(to_probe.iter().map(|rec| {
+                let mgr = remote_mgr.clone();
+                let r = rec.clone();
+                async move { (r.clone(), self.probe_remote_health(&mgr, &r).await) }
+            }))
+            .await;
+            for (rec, info_opt) in probed {
+                if let Some(info) = info_opt {
+                    if info.server_identity == target {
+                        return Some((rec, info));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    async fn describe_endpoint_session(&self, server_identity: &str, session_id: &str) -> Result<(String, String), ApiError> {
+        if server_identity == self.store.server_identity() {
+            let sess = self
+                .store
+                .get_session(session_id)
+                .map_err(db_err)?
+                .ok_or_else(|| ApiError::detail(StatusCode::NOT_FOUND, "session not found"))?;
+            let title = if sess.title.trim().is_empty() { "Untitled".to_string() } else { sess.title };
+            return Ok((String::new(), title));
+        }
+        let Some(remote_mgr) = self.remote_mgr.read().clone() else {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail"));
+        };
+        let Some((remote, info)) = self.resolve_remote_by_identity(server_identity).await else {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail"));
+        };
+        if !info.cross_server_mail_supported {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail"));
+        }
+        let (status, body) = self
+            .remote_http_request(
+                &remote_mgr,
+                &remote,
+                "GET",
+                &format!("/api/admin/cross-server/sessions/{session_id}"),
+                None,
+                Duration::from_secs(6),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            let detail = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("detail").and_then(Value::as_str).map(ToString::to_string))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            let mapped = if matches!(status, 404 | 409 | 422) { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
+            return Err(ApiError::detail(mapped, detail));
+        }
+        let parsed: Value = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::detail(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let title = parsed
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled")
+            .to_string();
+        Ok((remote.name, title))
+    }
+
+    async fn install_endpoint_route(
+        &self,
+        server_identity: &str,
+        route_id: &str,
+        pair_id: &str,
+        session_id: &str,
+        peer_server_identity: &str,
+        peer_server_name: &str,
+        peer_session_id: &str,
+        peer_title: &str,
+    ) -> Result<(), ApiError> {
+        if server_identity == self.store.server_identity() {
+            return self.install_route(
+                route_id,
+                pair_id,
+                session_id,
+                peer_server_identity,
+                peer_server_name,
+                peer_session_id,
+                peer_title,
+                false,
+            );
+        }
+        let Some(remote_mgr) = self.remote_mgr.read().clone() else {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail"));
+        };
+        let Some((remote, _)) = self.resolve_remote_by_identity(server_identity).await else {
+            return Err(ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail"));
+        };
+        let payload = json!({
+            "route_id": route_id,
+            "pair_id": pair_id,
+            "session_id": session_id,
+            "peer_server_identity": peer_server_identity,
+            "peer_server_name": peer_server_name,
+            "peer_session_id": peer_session_id,
+            "peer_title": peer_title,
+        });
+        let bytes = serde_json::to_vec(&payload).map_err(db_err)?;
+        let (status, body) = self
+            .remote_http_request(
+                &remote_mgr,
+                &remote,
+                "POST",
+                "/api/admin/cross-server/routes",
+                Some(bytes),
+                Duration::from_secs(6),
+            )
+            .await?;
+        if !(200..300).contains(&status) {
+            let detail = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("detail").and_then(Value::as_str).map(ToString::to_string))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            let mapped = if matches!(status, 404 | 409 | 422) { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
+            return Err(ApiError::detail(mapped, detail));
+        }
+        Ok(())
+    }
+
+    async fn uninstall_endpoint_pair(&self, server_identity: &str, pair_id: &str) -> Result<(), ApiError> {
+        if server_identity == self.store.server_identity() {
+            self.uninstall_pair_routes(pair_id);
+            return Ok(());
+        }
+        let Some(remote_mgr) = self.remote_mgr.read().clone() else {
+            return Err(ApiError::detail(StatusCode::BAD_GATEWAY, "remote manager unavailable"));
+        };
+        let Some((remote, _)) = self.resolve_remote_by_identity(server_identity).await else {
+            return Err(ApiError::detail(StatusCode::BAD_GATEWAY, "remote unreachable"));
+        };
+        let (status, _) = self
+            .remote_http_request(
+                &remote_mgr,
+                &remote,
+                "DELETE",
+                &format!("/api/admin/cross-server/pairs/{pair_id}"),
+                None,
+                Duration::from_secs(5),
+            )
+            .await?;
+        if (200..300).contains(&status) || status == 404 {
+            Ok(())
+        } else {
+            Err(ApiError::detail(StatusCode::BAD_GATEWAY, format!("remote uninstall HTTP {status}")))
+        }
+    }
+
     /// Delivers a cross-server mail payload over the pooled QUIC mTLS `MuxTunnel` when the peer
     /// advertises ADK2 QUIC, falling back transparently to plain HTTP for legacy Python Hubs.
     pub async fn deliver_via_federation(
@@ -428,20 +878,31 @@ impl CrossServerMailService {
             .map_err(|e| ApiError::detail(StatusCode::BAD_GATEWAY, format!("cross-server blob relay failed: {e}")))
     }
 
-    /// Actively pushes due outbox entries to their target peer Hubs over QUIC `MuxTunnel`
-    /// (falling back to HTTP automatically when the peer lacks QUIC).
+    /// Actively pushes due outbox entries from the hub AND relays due outbox entries from
+    /// reachable remotes (local -> remote, remote -> local, and remote -> remote).
     pub async fn deliver_due_outbox_once(&self) -> usize {
         let Some(remote_mgr) = self.remote_mgr.read().clone() else {
             return 0;
         };
-        let items = self.due_outbox(20, true);
+        let local_sent = Box::pin(self.relay_local_outbox_once(&remote_mgr)).await;
+        let remote_sent = Box::pin(self.relay_remote_outboxes_once(&remote_mgr)).await;
+        local_sent + remote_sent
+    }
+
+    async fn relay_local_outbox_once(
+        &self,
+        remote_mgr: &crate::remote_servers_api::RemoteServerManager,
+    ) -> usize {
         let mut delivered = 0usize;
+
+        // 1. Drain this hub's own local outbox to remote targets.
+        let items = self.due_outbox(20, true);
         for item in items {
             let item_id = item["id"].as_str().unwrap_or("").to_string();
             let kind = item["kind"].as_str().unwrap_or("mail");
             let target_srv = item["target_server_identity"].as_str().unwrap_or("");
             let attempts = item["attempts"].as_i64().unwrap_or(0).max(0) as u32;
-            let Some(remote) = remote_mgr.find_by_server_identity(target_srv) else {
+            let Some((remote, _info)) = self.resolve_remote_by_identity(target_srv).await else {
                 continue;
             };
             let quic_target = remote.quic_federation_target();
@@ -474,7 +935,7 @@ impl CrossServerMailService {
                                     .await
                                     .is_ok_and(|r| (200..300).contains(&r.status))
                             } else {
-                                reqwest::Client::new()
+                                self.http
                                     .put(format!("{base_http}{att_path}"))
                                     .header("X-AgentsDock-Token", &remote.token)
                                     .body(bytes)
@@ -519,7 +980,7 @@ impl CrossServerMailService {
                         "message_id": msg_id,
                         "pair_id": item["pair_id"],
                         "source_server_identity": self.store.server_identity(),
-                        "source_server_name": self.store.server_name(),
+                        "source_server_name": "",
                         "source_session_id": item["source_session_id"],
                         "target_session_id": item["target_session_id"],
                         "body": item["body"],
@@ -548,6 +1009,178 @@ impl CrossServerMailService {
                 Err(e) => {
                     let backoff = (2u64 << attempts.min(5)) as f64;
                     let _ = self.record_outbox_result(&item_id, "pending", Some(&format!("{e:?}")), backoff);
+                }
+            }
+        }
+        delivered
+    }
+
+    async fn relay_remote_outboxes_once(
+        &self,
+        remote_mgr: &crate::remote_servers_api::RemoteServerManager,
+    ) -> usize {
+        let mut delivered = 0usize;
+        // 2. Poll reachable remotes' outboxes and relay paired items (remote -> local / remote -> remote).
+        let has_pairs: bool = self.db.read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM cross_server_pairs", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                > 0
+        });
+        if has_pairs {
+            let local_id = self.store.server_identity().to_string();
+            let remotes = remote_mgr.list_records();
+            for remote in remotes {
+                let cached = self.peer_cache.read().get(&remote.id).cloned();
+                let peer_info = match cached {
+                    Some(info) => info,
+                    None => match self.probe_remote_health(remote_mgr, &remote).await {
+                        Some(info) => info,
+                        None => continue,
+                    },
+                };
+                if !peer_info.cross_server_mail_supported {
+                    continue;
+                }
+                let src_srv = peer_info.server_identity.clone();
+                let outbox_path = format!("/api/admin/cross-server/outbox?wait=0&attachments=true&hub={local_id}");
+                let Ok((200, body)) = self
+                    .remote_http_request(remote_mgr, &remote, "GET", &outbox_path, None, Duration::from_secs(3))
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_slice::<Value>(&body) else { continue; };
+                let Some(rem_items) = parsed.get("items").and_then(Value::as_array) else { continue; };
+                for item in rem_items {
+                    let item_id = item["id"].as_str().unwrap_or("");
+                    let pair_id = item["pair_id"].as_str().unwrap_or("");
+                    let src_sid = item["source_session_id"].as_str().unwrap_or("");
+                    let kind = item["kind"].as_str().unwrap_or("mail");
+                    let msg_id = item["message_id"].as_str().unwrap_or(item_id);
+                    let body_str = item["body"].as_str().unwrap_or("");
+                    if item_id.is_empty() || pair_id.is_empty() {
+                        continue;
+                    }
+                    let dest: Option<(String, String)> = self.db.read(|conn| {
+                        conn.query_row(
+                            "SELECT a_server_identity,a_session_id,b_server_identity,b_session_id FROM cross_server_pairs WHERE pair_id=?1",
+                            [pair_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+                        )
+                        .optional()
+                        .unwrap_or(None)
+                        .and_then(|(a_srv, a_sid, b_srv, b_sid)| {
+                            if a_srv == src_srv && (src_sid.is_empty() || a_sid == src_sid) {
+                                Some((b_srv, b_sid))
+                            } else if b_srv == src_srv && (src_sid.is_empty() || b_sid == src_sid) {
+                                Some((a_srv, a_sid))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let Some((dst_srv, dst_sid)) = dest else {
+                        continue;
+                    };
+                    let deliver_res: Result<(), (bool, String)> = if dst_srv == local_id {
+                        match kind {
+                            "read" => self
+                                .accept_receipt(msg_id, item["created_at"].as_str().unwrap_or(""))
+                                .map_err(|e| (true, format!("{e:?}"))),
+                            "title" => self
+                                .accept_title(&dst_sid, body_str, None)
+                                .map_err(|e| (true, format!("{e:?}"))),
+                            _ => {
+                                let atts = item.get("attachments").and_then(Value::as_array).cloned();
+                                let mut att_err = None;
+                                if let Some(ref arr) = atts {
+                                    for (idx, _att) in arr.iter().enumerate() {
+                                        let get_path = format!("/api/admin/cross-server/outbox/{item_id}/attachments/{idx}");
+                                        match self.remote_http_request(remote_mgr, &remote, "GET", &get_path, None, Duration::from_secs(15)).await {
+                                            Ok((200, bytes)) => {
+                                                if let Ok(dst_path) = self.attachment_path("inbox", msg_id, idx) {
+                                                    if let Some(p) = dst_path.parent() { let _ = fs::create_dir_all(p); }
+                                                    if let Err(e) = fs::write(&dst_path, &bytes) {
+                                                        att_err = Some((false, e.to_string()));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Ok((404, _)) => { att_err = Some((true, "source attachment missing".into())); break; }
+                                            _ => { att_err = Some((false, "attachment download failed".into())); break; }
+                                        }
+                                    }
+                                }
+                                if let Some(e) = att_err {
+                                    Err(e)
+                                } else {
+                                    self.deliver_inbox(msg_id, pair_id, &src_srv, &remote.name, src_sid, &dst_sid, body_str, atts.as_deref())
+                                        .map_err(|e| (false, format!("{e:?}")))
+                                }
+                            }
+                        }
+                    } else if let Some((dst_remote, _)) = self.resolve_remote_by_identity(&dst_srv).await {
+                        let dst_base = remote_mgr.target_base_http(&dst_remote);
+                        let dst_qt = dst_remote.quic_federation_target();
+                        let (path, payload) = match kind {
+                            "read" => (
+                                "/api/admin/cross-server/receipts",
+                                json!({ "message_id": msg_id, "read_at": item["created_at"].as_str().unwrap_or("") }),
+                            ),
+                            "title" => (
+                                "/api/admin/cross-server/titles",
+                                json!({ "pair_id": pair_id, "source_server_identity": src_srv, "source_session_id": src_sid, "target_session_id": dst_sid, "title": body_str }),
+                            ),
+                            _ => (
+                                "/api/admin/cross-server/inbox",
+                                json!({
+                                    "message_id": msg_id,
+                                    "pair_id": pair_id,
+                                    "source_server_identity": src_srv,
+                                    "source_server_name": remote.name,
+                                    "source_session_id": src_sid,
+                                    "target_session_id": dst_sid,
+                                    "body": body_str,
+                                    "attachments": item.get("attachments").cloned().unwrap_or_else(|| json!([])),
+                                }),
+                            ),
+                        };
+                        match self.deliver_via_federation(dst_qt.as_ref(), &format!("{dst_base}{path}"), &dst_remote.token, &payload).await {
+                            Ok((st, _)) if (200..300).contains(&st) => Ok(()),
+                            Ok((st, b)) if (400..500).contains(&st) && !matches!(st, 401 | 408 | 429) => {
+                                Err((true, format!("peer rejected ({st}): {}", String::from_utf8_lossy(&b))))
+                            }
+                            Ok((st, b)) => Err((false, format!("peer error ({st}): {}", String::from_utf8_lossy(&b)))),
+                            Err(e) => Err((false, format!("{e:?}"))),
+                        }
+                    } else {
+                        Err((false, "target server unreachable".into()))
+                    };
+                    let result_payload = match deliver_res {
+                        Ok(()) => {
+                            delivered += 1;
+                            json!({ "state": "delivered", "error": "", "retry_after": 0.0, "hub": local_id })
+                        }
+                        Err((permanent, msg)) => {
+                            if permanent {
+                                json!({ "state": "failed", "error": msg, "retry_after": 0.0, "hub": local_id })
+                            } else {
+                                json!({ "state": "pending", "error": msg, "retry_after": 15.0, "hub": local_id })
+                            }
+                        }
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&result_payload) {
+                        let _ = self
+                            .remote_http_request(
+                                remote_mgr,
+                                &remote,
+                                "POST",
+                                &format!("/api/admin/cross-server/outbox/{item_id}/result"),
+                                Some(bytes),
+                                Duration::from_secs(4),
+                            )
+                            .await;
+                    }
                 }
             }
         }
@@ -607,7 +1240,14 @@ struct InspectBody { entries: Vec<InspectEntry> }
 #[derive(Deserialize)]
 struct CreateChatBody { server_identity: String, title: String, folder: Option<String>, cwd: Option<String>, backend: Option<String>, model: Option<String>, effort: Option<String>, client_request_id: Option<String> }
 #[derive(Deserialize)]
-struct CreatePairBody { source_server_identity: String, source_session_id: String, target_server_identity: String, target_session_id: String }
+struct CreatePairBody {
+    source_server_identity: String,
+    source_session_id: String,
+    target_server_identity: String,
+    target_session_id: String,
+    #[serde(default)]
+    target_label: Option<String>,
+}
 #[derive(Deserialize)]
 struct ListPairsQuery { server_identity: String, session_id: String }
 
@@ -617,93 +1257,128 @@ async fn json_admin<T: for<'de> Deserialize<'de>>(svc: &CrossServerMailService, 
     serde_json::from_slice(&bytes).map_err(|e| ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, format!("invalid json: {e}")).into_response())
 }
 
+fn format_local_cross_server_chat(c: &agentsdock_proto::Session) -> Value {
+    let title = if c.title.trim().is_empty() { "Untitled" } else { c.title.as_str() };
+    let handoff_ok = matches!(c.backend, Backend::Claude | Backend::Codex | Backend::Cursor | Backend::Gemini);
+    json!({
+        "id": c.id,
+        "title": title,
+        "folder": c.folder,
+        "cwd": c.cwd,
+        "backend": c.backend.as_str(),
+        "provider_session_id": c.provider_session_id,
+        "cross_chat_handoff_supported": handoff_ok,
+        "updated_at": c.updated_at,
+    })
+}
+
+fn format_remote_session_as_chat(c: &Value) -> Option<Value> {
+    if c.get("archived").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let id = c.get("id")?.as_str()?;
+    let backend = c.get("backend").and_then(Value::as_str).unwrap_or("codex");
+    let handoff_ok = c
+        .get("cross_chat_handoff_supported")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| matches!(backend, "claude" | "codex" | "cursor" | "gemini"));
+    Some(json!({
+        "id": id,
+        "title": c.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("Untitled"),
+        "folder": c.get("folder").cloned().unwrap_or(Value::Null),
+        "cwd": c.get("cwd").cloned().unwrap_or(Value::Null),
+        "backend": backend,
+        "provider_session_id": c.get("provider_session_id").cloned().unwrap_or(Value::Null),
+        "cross_chat_handoff_supported": handoff_ok,
+        "updated_at": c.get("updated_at").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 async fn client_list_chats_h(State(s): State<Arc<CrossServerMailService>>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
-    let local_chats: Vec<Value> = s.store.list_sessions().unwrap_or_default().into_iter().map(|c| json!({ "id": c.id, "title": c.title, "folder": c.folder, "archived": c.archived })).collect();
+    let local_identity = s.store.server_identity().to_string();
+    let local_default_cwd = std::env::var("AGENTSDOCK_AGENT_CWD")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("HOME").ok())
+        .unwrap_or_default();
+    let local_chats: Vec<Value> = s
+        .store
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| !c.archived)
+        .map(|c| format_local_cross_server_chat(&c))
+        .collect();
     let mut servers = vec![json!({
-        "server_identity": s.store.server_identity(),
-        "name": s.store.server_name(),
+        "server_identity": local_identity,
+        "name": "",
         "chats": local_chats,
         "hidden": false,
         "group_chats_supported": true,
-        "default_cwd": "",
+        "default_cwd": local_default_cwd,
     })];
 
     let remote_mgr = s.remote_mgr.read().clone();
     if let Some(remote_mgr) = remote_mgr {
         let remotes = remote_mgr.list_records();
         let futs = remotes.into_iter().map(|remote| {
-            let base_http = remote_mgr.target_base_http(&remote);
+            let svc = s.clone();
+            let mgr = remote_mgr.clone();
             async move {
-                let quic_target = remote.quic_federation_target();
-                let resp_bytes = if let Some(ref qt) = quic_target {
-                    crate::federation_quic::FederationQuicPool::global()
-                        .proxy_http_with_timeout(
-                            qt,
-                            crate::federation_quic::FedHttpRequest {
-                                auth_token: remote.token.clone(),
-                                method: "GET".into(),
-                                path_and_query: "/api/sessions".into(),
-                                headers: vec![("x-agentsdock-token".into(), remote.token.clone())],
-                                priority: agentsdock_proto::Priority::P2Metadata as u8,
-                                body: Vec::new(),
-                            },
-                            Duration::from_secs(2),
-                        )
-                        .await
+                // Probe /api/health (for real server_identity + capabilities) and /api/chats/search in parallel.
+                let (health_opt, search_res) = tokio::join!(
+                    svc.probe_remote_health(&mgr, &remote),
+                    svc.remote_http_request(&mgr, &remote, "GET", "/api/chats/search?limit=500", None, Duration::from_secs(4)),
+                );
+                let peer_info = health_opt?;
+                if !peer_info.cross_server_mail_supported {
+                    return None;
+                }
+                let chats: Vec<Value> = match search_res {
+                    Ok((200, body)) => serde_json::from_slice::<Value>(&body)
                         .ok()
-                        .filter(|r| r.status == 200)
-                        .map(|r| r.body)
-                } else {
-                    None
-                };
-                let body = match resp_bytes {
-                    Some(b) => Some(b),
-                    None => match reqwest::Client::new()
-                        .get(format!("{base_http}/api/sessions"))
-                        .header("X-AgentsDock-Token", &remote.token)
-                        .timeout(Duration::from_secs(2))
-                        .send()
+                        .and_then(|v| v.get("chats").and_then(Value::as_array).cloned())
+                        .map(|arr| arr.iter().filter_map(format_remote_session_as_chat).collect())
+                        .unwrap_or_default(),
+                    Ok((404, _)) => match svc
+                        .remote_http_request(&mgr, &remote, "GET", "/api/sessions?summary=true", None, Duration::from_secs(3))
                         .await
                     {
-                        Ok(r) if r.status().is_success() => r.bytes().await.ok().map(|b| b.to_vec()),
-                        _ => None,
+                        Ok((200, body)) => serde_json::from_slice::<Value>(&body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("sessions")
+                                    .and_then(Value::as_array)
+                                    .or_else(|| v.as_array())
+                                    .cloned()
+                            })
+                            .map(|arr| arr.iter().filter_map(format_remote_session_as_chat).collect())
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
                     },
+                    // Keep reachable servers listed with empty chats on search timeout so clients
+                    // on that server still match their own server_identity and see peer nodes.
+                    _ => Vec::new(),
                 };
-                let parsed: Value = body.and_then(|b| serde_json::from_slice(&b).ok())?;
-                let raw_list = parsed
-                    .get("sessions")
-                    .and_then(Value::as_array)
-                    .or_else(|| parsed.as_array())?;
-                let chats: Vec<Value> = raw_list
-                    .iter()
-                    .filter_map(|c| {
-                        let id = c.get("id")?.as_str()?;
-                        Some(json!({
-                            "id": id,
-                            "title": c.get("title").and_then(Value::as_str).unwrap_or("Untitled"),
-                            "folder": c.get("folder").cloned().unwrap_or(Value::Null),
-                            "archived": c.get("archived").and_then(Value::as_bool).unwrap_or(false),
-                        }))
-                    })
-                    .collect();
-                let identity = remote
-                    .peer_server_identity
-                    .clone()
-                    .unwrap_or_else(|| remote.id.clone());
                 Some(json!({
-                    "server_identity": identity,
+                    "server_identity": peer_info.server_identity,
                     "remote_id": remote.id,
                     "name": remote.name,
                     "chats": chats,
                     "hidden": remote.hidden,
-                    "group_chats_supported": true,
-                    "default_cwd": "",
+                    "group_chats_supported": peer_info.group_chats_supported,
+                    "default_cwd": peer_info.default_cwd,
                 }))
             }
         });
+        let mut seen = std::collections::HashSet::from([s.store.server_identity().to_string()]);
         for entry in futures_util::future::join_all(futs).await.into_iter().flatten() {
-            servers.push(entry);
+            if let Some(id) = entry.get("server_identity").and_then(Value::as_str) {
+                if seen.insert(id.to_string()) {
+                    servers.push(entry);
+                }
+            }
         }
     }
     (StatusCode::OK, Json(json!({ "servers": servers, "create_chats": true }))).into_response()
@@ -711,7 +1386,6 @@ async fn client_list_chats_h(State(s): State<Arc<CrossServerMailService>>, h: He
 
 async fn client_create_chat_h(State(s): State<Arc<CrossServerMailService>>, h: HeaderMap, Json(b): Json<CreateChatBody>) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
-    if b.server_identity != s.store.server_identity() { return ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail").into_response(); }
     if let Some(ref cid) = b.client_request_id {
         let existing = s.db.read(|conn| {
             conn.query_row("SELECT session_json FROM cross_server_chat_creations WHERE client_request_id=?1", [cid], |r| r.get::<_, String>(0)).optional().unwrap_or(None)
@@ -720,9 +1394,44 @@ async fn client_create_chat_h(State(s): State<Arc<CrossServerMailService>>, h: H
             if let Ok(sess) = serde_json::from_str::<Value>(&existing) { return (StatusCode::OK, Json(json!({ "session": sess, "deduplicated": true }))).into_response(); }
         }
     }
-    let backend = match b.backend.as_deref().unwrap_or("claude") { "codex" => Backend::Codex, "gemini" => Backend::Gemini, "cursor" => Backend::Cursor, "opencode" => Backend::OpenCode, _ => Backend::Claude };
-    let sess = match s.store.create_session(None, b.title, backend, b.folder, b.cwd, b.model, b.effort) { Ok(c) => c, Err(e) => return db_err(e).into_response() };
-    let val = serde_json::to_value(&sess).unwrap_or_else(|_| json!({ "id": sess.id }));
+    let val = if b.server_identity == s.store.server_identity() {
+        let backend = match b.backend.as_deref().unwrap_or("claude") { "codex" => Backend::Codex, "gemini" => Backend::Gemini, "cursor" => Backend::Cursor, "opencode" => Backend::OpenCode, _ => Backend::Claude };
+        let sess = match s.store.create_session(None, b.title, backend, b.folder, b.cwd, b.model, b.effort) { Ok(c) => c, Err(e) => return db_err(e).into_response() };
+        serde_json::to_value(&sess).unwrap_or_else(|_| json!({ "id": sess.id }))
+    } else {
+        let Some(remote_mgr) = s.remote_mgr.read().clone() else {
+            return ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail").into_response();
+        };
+        let Some((remote, info)) = s.resolve_remote_by_identity(&b.server_identity).await else {
+            return ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail").into_response();
+        };
+        if !info.cross_server_mail_supported {
+            return ApiError::detail(StatusCode::CONFLICT, "that server is unreachable or does not support cross-server mail").into_response();
+        }
+        let mut req_obj = serde_json::Map::new();
+        req_obj.insert("title".into(), Value::String(b.title));
+        if let Some(f) = b.folder { req_obj.insert("folder".into(), Value::String(f)); }
+        if let Some(c) = b.cwd { req_obj.insert("cwd".into(), Value::String(c)); }
+        if let Some(bk) = b.backend { req_obj.insert("backend".into(), Value::String(bk)); }
+        if let Some(m) = b.model { req_obj.insert("model".into(), Value::String(m)); }
+        if let Some(e) = b.effort { req_obj.insert("effort".into(), Value::String(e)); }
+        let bytes = match serde_json::to_vec(&Value::Object(req_obj)) { Ok(v) => v, Err(e) => return db_err(e).into_response() };
+        match s.remote_http_request(&remote_mgr, &remote, "POST", "/api/sessions", Some(bytes), Duration::from_secs(10)).await {
+            Ok((st, body)) if (200..300).contains(&st) => {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                parsed.get("session").cloned().unwrap_or(parsed)
+            }
+            Ok((st, body)) => {
+                let detail = serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("detail").and_then(Value::as_str).map(ToString::to_string))
+                    .unwrap_or_else(|| format!("HTTP {st}"));
+                let mapped = if st == 400 || st == 409 || st == 422 { StatusCode::CONFLICT } else { StatusCode::BAD_GATEWAY };
+                return ApiError::detail(mapped, detail).into_response();
+            }
+            Err(e) => return e.into_response(),
+        }
+    };
     if let Some(ref cid) = b.client_request_id {
         s.db.write(|conn| {
             let _ = conn.execute("INSERT OR IGNORE INTO cross_server_chat_creations (client_request_id,server_identity,session_json,created_at) VALUES (?1,?2,?3,?4)", params![cid, b.server_identity, val.to_string(), Utc::now().to_rfc3339()]);
@@ -734,6 +1443,34 @@ async fn client_create_chat_h(State(s): State<Arc<CrossServerMailService>>, h: H
 async fn client_create_pair_h(State(s): State<Arc<CrossServerMailService>>, h: HeaderMap, Json(b): Json<CreatePairBody>) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
     if b.source_server_identity == b.target_server_identity { return ApiError::detail(StatusCode::BAD_REQUEST, "chats on the same server use @Chat routes").into_response(); }
+
+    let has_remote_mgr = s.remote_mgr.read().is_some();
+    let endpoints = if has_remote_mgr {
+        let (src_res, dst_res) = tokio::join!(
+            s.describe_endpoint_session(&b.source_server_identity, &b.source_session_id),
+            s.describe_endpoint_session(&b.target_server_identity, &b.target_session_id),
+        );
+        match (src_res, dst_res) {
+            (Ok(src), Ok(dst)) => Some((src, dst)),
+            (Err(e), _) | (_, Err(e)) => {
+                // If the pair already exists and a remote is temporarily unreachable, still return it.
+                let existing: Option<Value> = s.db.read(|conn| {
+                    conn.query_row(
+                        "SELECT pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id FROM cross_server_pairs WHERE (a_server_identity=?1 AND a_session_id=?2 AND b_server_identity=?3 AND b_session_id=?4) OR (a_server_identity=?3 AND a_session_id=?4 AND b_server_identity=?1 AND b_session_id=?2)",
+                        params![b.source_server_identity, b.source_session_id, b.target_server_identity, b.target_session_id],
+                        |r| Ok(json!({ "pair_id": r.get::<_, String>(0)?, "a_server_identity": r.get::<_, String>(1)?, "a_session_id": r.get::<_, String>(2)?, "a_route_id": r.get::<_, String>(3)?, "b_server_identity": r.get::<_, String>(4)?, "b_session_id": r.get::<_, String>(5)?, "b_route_id": r.get::<_, String>(6)? })),
+                    ).optional().unwrap_or(None)
+                });
+                if let Some(pair) = existing {
+                    return (StatusCode::OK, Json(json!({ "pair": pair, "created": false }))).into_response();
+                }
+                return e.into_response();
+            }
+        }
+    } else {
+        None
+    };
+
     let res: Result<(Value, bool), ApiError> = s.db.write(|conn| {
         let existing = conn.query_row("SELECT pair_id,a_server_identity,a_session_id,a_route_id,b_server_identity,b_session_id,b_route_id FROM cross_server_pairs WHERE (a_server_identity=?1 AND a_session_id=?2 AND b_server_identity=?3 AND b_session_id=?4) OR (a_server_identity=?3 AND a_session_id=?4 AND b_server_identity=?1 AND b_session_id=?2)", params![b.source_server_identity, b.source_session_id, b.target_server_identity, b.target_session_id], |r| Ok(json!({ "pair_id": r.get::<_, String>(0)?, "a_server_identity": r.get::<_, String>(1)?, "a_session_id": r.get::<_, String>(2)?, "a_route_id": r.get::<_, String>(3)?, "b_server_identity": r.get::<_, String>(4)?, "b_session_id": r.get::<_, String>(5)?, "b_route_id": r.get::<_, String>(6)? }))).optional().unwrap_or(None);
         if let Some(pair) = existing { return Ok((pair, false)); }
@@ -742,10 +1479,59 @@ async fn client_create_pair_h(State(s): State<Arc<CrossServerMailService>>, h: H
         let pair = json!({ "pair_id": pid, "a_server_identity": b.source_server_identity, "a_session_id": b.source_session_id, "a_route_id": a_rid, "b_server_identity": b.target_server_identity, "b_session_id": b.target_session_id, "b_route_id": b_rid, "created_at": now });
         Ok((pair, true))
     });
-    match res {
-        Ok((pair, created)) => (StatusCode::OK, Json(json!({ "pair": pair, "created": created }))).into_response(),
-        Err(e) => e.into_response(),
+    let (pair, created) = match res {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(((src_name, src_title), (dst_name, dst_title))) = endpoints {
+        let pair_id = pair["pair_id"].as_str().unwrap_or("");
+        let (src_route_id, dst_route_id) = if pair["a_server_identity"].as_str() == Some(b.source_server_identity.as_str())
+            && pair["a_session_id"].as_str() == Some(b.source_session_id.as_str())
+        {
+            (pair["a_route_id"].as_str().unwrap_or(""), pair["b_route_id"].as_str().unwrap_or(""))
+        } else {
+            (pair["b_route_id"].as_str().unwrap_or(""), pair["a_route_id"].as_str().unwrap_or(""))
+        };
+        let dst_label = b.target_label.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(&dst_title);
+        // Install target half first so the sender never sees an active route before the receiver accepts it.
+        let install_res = match s
+            .install_endpoint_route(
+                &b.target_server_identity,
+                dst_route_id,
+                pair_id,
+                &b.target_session_id,
+                &b.source_server_identity,
+                &src_name,
+                &b.source_session_id,
+                &src_title,
+            )
+            .await
+        {
+            Ok(()) => {
+                s.install_endpoint_route(
+                    &b.source_server_identity,
+                    src_route_id,
+                    pair_id,
+                    &b.source_session_id,
+                    &b.target_server_identity,
+                    &dst_name,
+                    &b.target_session_id,
+                    dst_label,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = install_res {
+            if created {
+                let _ = s.db.write(|conn| conn.execute("DELETE FROM cross_server_pairs WHERE pair_id=?1", [pair_id]));
+                let _ = s.uninstall_endpoint_pair(&b.target_server_identity, pair_id).await;
+                let _ = s.uninstall_endpoint_pair(&b.source_server_identity, pair_id).await;
+                return e.into_response();
+            }
+        }
     }
+    (StatusCode::OK, Json(json!({ "pair": pair, "created": created }))).into_response()
 }
 
 async fn client_list_pairs_h(State(s): State<Arc<CrossServerMailService>>, Query(q): Query<ListPairsQuery>, h: HeaderMap) -> Response {
@@ -759,10 +1545,40 @@ async fn client_list_pairs_h(State(s): State<Arc<CrossServerMailService>>, Query
 
 async fn client_delete_pair_h(State(s): State<Arc<CrossServerMailService>>, AxumPath(pair_id): AxumPath<String>, h: HeaderMap) -> Response {
     if let Err(r) = check_auth(&s.store, &h) { return r; }
-    let deleted = s.db.write(|conn| conn.execute("DELETE FROM cross_server_pairs WHERE pair_id=?1", [&pair_id]).unwrap_or(0));
-    if deleted == 0 { return ApiError::detail(StatusCode::NOT_FOUND, "chat pair was not found").into_response(); }
-    s.uninstall_pair_routes(&pair_id);
-    (StatusCode::OK, Json(json!({ "ok": true, "pair_id": pair_id, "unreachable_server_identities": [] }))).into_response()
+    let existing: Option<(String, String)> = s.db.write(|conn| {
+        let row = conn
+            .query_row(
+                "SELECT a_server_identity,b_server_identity FROM cross_server_pairs WHERE pair_id=?1",
+                [&pair_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        if row.is_some() {
+            let _ = conn.execute("DELETE FROM cross_server_pairs WHERE pair_id=?1", [&pair_id]);
+        }
+        row
+    });
+    let Some((a_srv, b_srv)) = existing else {
+        return ApiError::detail(StatusCode::NOT_FOUND, "chat pair was not found").into_response();
+    };
+    let mut unreachable = Vec::new();
+    if s.remote_mgr.read().is_some() {
+        for srv in [a_srv, b_srv] {
+            if s.uninstall_endpoint_pair(&srv, &pair_id).await.is_err() {
+                let _ = s.db.write(|conn| {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO cross_server_pending_uninstalls (pair_id,server_identity,created_at) VALUES (?1,?2,?3)",
+                        params![pair_id, srv, Utc::now().to_rfc3339()],
+                    )
+                });
+                unreachable.push(srv);
+            }
+        }
+    } else {
+        s.uninstall_pair_routes(&pair_id);
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "pair_id": pair_id, "unreachable_server_identities": unreachable }))).into_response()
 }
 
 async fn admin_get_outbox_h(State(s): State<Arc<CrossServerMailService>>, Query(q): Query<OutboxQuery>, req: Request) -> Response {

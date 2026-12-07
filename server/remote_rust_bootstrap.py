@@ -47,7 +47,87 @@ def unit_action(*args):
     subprocess.run(["systemctl", "--user", *args], check=True, timeout=160, stdout=subprocess.DEVNULL)
 
 
-def sync_env_file(env_path, directory, port, token, claude_token):
+def has_systemd_user():
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).returncode == 0
+    except OSError:
+        return False
+
+
+def stop_pidfile_server(directory, port, binary=None):
+    """Stop a non-systemd managed AgentsServer process tracked by server.pid."""
+    pid_file = directory / "server.pid"
+    pid = None
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8", errors="replace").strip())
+        except ValueError:
+            pid = None
+    if pid is not None and pid > 1 and pid != os.getpid():
+        try:
+            exe = Path(f"/proc/{pid}/exe").resolve()
+            expected_dir = str((directory / "rust-releases").resolve())
+            if binary is not None and exe != binary.resolve() and not str(exe).startswith(expected_dir + "/"):
+                pid = None
+        except OSError:
+            pid = None
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pid = None
+        if pid is not None:
+            for _ in range(150):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                time.sleep(0.2)
+    # Clean up stale tmux session for this port if present so start.sh can recreate cleanly.
+    if shutil.which("tmux"):
+        subprocess.run(
+            ["tmux", "kill-session", "-t", f"agentsdock-{port}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def start_non_systemd_script(directory, port):
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+set -a
+. "$DIR/env"
+set +a
+mkdir -p "$DIR/logs"
+sock="${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)/default"
+if [[ -S "$sock" ]] && ! tmux -S "$sock" list-sessions >/dev/null 2>&1; then rm -f "$sock"; fi
+SESSION="agentsdock-{port}"
+if command -v tmux >/dev/null 2>&1; then
+  tmux kill-session -t "$SESSION" >/dev/null 2>&1 || true
+  if tmux new-session -d -s "$SESSION" "exec bash '$DIR/run.sh'"; then
+    exit 0
+  fi
+fi
+nohup setsid bash "$DIR/run.sh" </dev/null >> "$DIR/logs/server.log" 2>&1 &
+"""
+
+
+def sync_env_file(env_path, directory, port, token, claude_token, home_dir=None):
     """Ensure managed hub-auth settings and hub Claude token are present in env without clobbering user entries."""
     existing_text = env_path.read_text(encoding="utf-8", errors="replace") if env_path.is_file() else ""
     lines = existing_text.splitlines()
@@ -56,6 +136,9 @@ def sync_env_file(env_path, directory, port, token, claude_token):
             f"export AGENTSDOCK_AGENT_TOKEN={token}",
             f"export AGENTSDOCK_AGENT_PORT={port}",
         ]
+        if home_dir:
+            lines.append(f"export HOME={shlex.quote(home_dir)}")
+            lines.append(f"export AGENTSDOCK_AGENT_CWD={shlex.quote(home_dir)}")
     out = []
     hub_auth_val = "1"
     for line in lines:
@@ -213,6 +296,7 @@ def install():
     os.umask(0o077)
     directory = Path(sys.argv[1]).expanduser().resolve()
     port = int(sys.argv[2])
+    home_dir = sys.argv[3].strip() if len(sys.argv) > 3 and sys.argv[3].strip() else None
     if not (0 < port < 65536 and directory.is_dir() and directory.stat().st_uid == os.getuid()):
         raise RuntimeError("Invalid remote installation directory or port")
     directory.chmod(stat.S_IMODE(directory.stat().st_mode) & ~0o022)
@@ -247,9 +331,10 @@ def install():
         replace(binary, data, 0o700)
     del data
     name = "agentsdock-rust-" + hashlib.sha256(os.fsencode(directory)).hexdigest()[:12] + ".service"
+    use_systemd = has_systemd_user()
     unit_path = Path.home() / ".config/systemd/user" / name
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["systemctl", "--user", "show-environment"], check=True, stdout=subprocess.DEVNULL)
+    if use_systemd:
+        unit_path.parent.mkdir(parents=True, exist_ok=True)
     state = directory / "rust-state"
     legacy = directory / "state"
     was_rust = (directory / "rust-current").is_symlink()
@@ -270,19 +355,35 @@ def install():
     else:
         token = secrets.token_urlsafe(32)
     saved = Path(tempfile.mkdtemp(prefix="rollback-", dir=releases))
-    originals = [env_path, directory / "run.sh", directory / "start.sh", directory / ".hub-provider-proof", unit_path]
+    originals = [env_path, directory / "run.sh", directory / "start.sh", directory / ".hub-provider-proof"]
+    if use_systemd:
+        originals.append(unit_path)
     for path in originals:
         if path.is_file():
             shutil.copy2(path, saved / path.name)
     old_link = os.readlink("rust-current") if was_rust else None
-    previous = request(port, token) if had_env else None
-    old_ids = {s["id"] for s in request(port, token, "sessions?summary=true")["sessions"]} if previous else set()
+    previous = None
+    if had_env:
+        try:
+            previous = request(port, token)
+        except OSError:
+            previous = None
+    if previous:
+        old_ids = {s["id"] for s in request(port, token, "sessions?summary=true")["sessions"]}
+    elif not was_rust and (legacy / "sessions.json").is_file():
+        old_ids = set(json.loads((legacy / "sessions.json").read_bytes()))
+    else:
+        old_ids = set()
     if previous and (previous.get("active") or previous.get("queued")) and not os.environ.get("AGENTSDOCK_DEPLOY_FORCE"):
         raise RuntimeError("Remote has running or queued turns; retry once idle")
     if was_rust and previous and Path(old_link).resolve() == release and previous["server_version"].startswith("2."):
-        env_changed = sync_env_file(env_path, directory, port, token, claude_token)
+        env_changed = sync_env_file(env_path, directory, port, token, claude_token, home_dir=home_dir)
         if env_changed:
-            unit_action("restart", name)
+            if use_systemd:
+                unit_action("restart", name)
+            else:
+                stop_pidfile_server(directory, port, binary=binary)
+                subprocess.run(["bash", str(directory / "start.sh")], check=True, timeout=30)
             for _ in range(160):
                 try:
                     new = request(port, token)
@@ -308,12 +409,17 @@ def install():
         new_unit = False
         try:
             if was_rust:
-                unit_action("stop", name)
+                if use_systemd:
+                    unit_action("stop", name)
+                else:
+                    stop_pidfile_server(directory, port)
                 stopped = True
                 shutil.copytree(state, saved / "rust-state", symlinks=True, ignore=shutil.ignore_patterns("*.sock"))
             elif previous:
                 # Uses the existing bootstrap's verified state owner, idle check, and pidfd drain.
-                cmd = [str(directory / "server/.venv/bin/python"), str(directory / "server/remote_deploy_drain.py"), str(port), str(port)]
+                venv_py = directory / "server/.venv/bin/python"
+                drain_py = str(venv_py) if venv_py.is_file() else sys.executable
+                cmd = [drain_py, str(directory / "server/remote_deploy_drain.py"), str(port), str(port)]
                 if os.environ.get("AGENTSDOCK_DEPLOY_FORCE"):
                     cmd.append("force")
                 subprocess.run(cmd, env=os.environ | {"AGENTSDOCK_STATE_DIR": str(legacy), "AGENTSDOCK_AGENT_TOKEN": token}, check=True)
@@ -326,12 +432,13 @@ def install():
                     if previous and pre["server_identity"] != previous["server_identity"]:
                         raise RuntimeError("Server identity changed while draining")
                     fresh.rename(state)
-            sync_env_file(env_path, directory, port, token, claude_token)
+            sync_env_file(env_path, directory, port, token, claude_token, home_dir=home_dir)
             pending = directory / ".next-rust"
             pending.unlink(missing_ok=True)
             pending.symlink_to(release)
             pending.replace("rust-current")
-            wrapper = """#!/bin/bash
+            if use_systemd:
+                wrapper = """#!/bin/bash
 set -e
 cd "$(dirname "$0")"
 set -a
@@ -343,12 +450,31 @@ unset AGENTSDOCK_SSH_WORKER_DIR
 echo $$ > server.pid
 exec "$PWD/rust-current/agentsdock-server-rs" --state-dir "$PWD/rust-state" --http "127.0.0.1:$AGENTSDOCK_AGENT_PORT" --quic "127.0.0.1:0"
 """
-            replace(directory / "run.sh", wrapper.encode(), 0o700)
-            replace(directory / "start.sh", f"#!/bin/sh\nexec systemctl --user start {name}\n".encode(), 0o700)
-            replace(unit_path, f"[Unit]\nDescription=AgentsDock managed Rust server\n[Service]\nExecStart=/bin/bash {directory}/run.sh\nRestart=on-failure\nUMask=0077\nTimeoutStopSec=145\n[Install]\nWantedBy=default.target\n".encode())
-            unit_action("daemon-reload")
-            new_unit = True
-            unit_action("enable", "--now", name)
+                replace(directory / "run.sh", wrapper.encode(), 0o700)
+                replace(directory / "start.sh", f"#!/bin/sh\nexec systemctl --user start {name}\n".encode(), 0o700)
+                replace(unit_path, f"[Unit]\nDescription=AgentsDock managed Rust server\n[Service]\nExecStart=/bin/bash {directory}/run.sh\nRestart=on-failure\nUMask=0077\nTimeoutStopSec=145\n[Install]\nWantedBy=default.target\n".encode())
+                unit_action("daemon-reload")
+                new_unit = True
+                unit_action("enable", "--now", name)
+            else:
+                (directory / "logs").mkdir(mode=0o700, exist_ok=True)
+                wrapper = """#!/bin/bash
+set -e
+cd "$(dirname "$0")"
+set -a
+. ./env
+set +a
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+export AGENTSDOCK_STATE_DIR="$PWD/rust-state" AGENTS_SERVER_CONFIG_DIR="$PWD"
+unset AGENTSDOCK_SSH_WORKER_DIR
+mkdir -p "$PWD/logs"
+echo $$ > "$PWD/server.pid"
+exec "$PWD/rust-current/agentsdock-server-rs" --state-dir "$PWD/rust-state" --http "127.0.0.1:$AGENTSDOCK_AGENT_PORT" --quic "127.0.0.1:0" >> "$PWD/logs/server.log" 2>&1
+"""
+                replace(directory / "run.sh", wrapper.encode(), 0o700)
+                replace(directory / "start.sh", start_non_systemd_script(directory, port).encode(), 0o700)
+                new_unit = True
+                subprocess.run(["bash", str(directory / "start.sh")], check=True, timeout=30)
             for _ in range(160):
                 try:
                     new = request(port, token)
@@ -360,16 +486,22 @@ exec "$PWD/rust-current/agentsdock-server-rs" --state-dir "$PWD/rust-state" --ht
                 time.sleep(.25)
             else:
                 raise RuntimeError("The production Rust service did not become healthy")
-            pid = int(subprocess.check_output(["systemctl", "--user", "show", "-p", "MainPID", "--value", name], text=True))
+            if use_systemd:
+                pid = int(subprocess.check_output(["systemctl", "--user", "show", "-p", "MainPID", "--value", name], text=True))
+            else:
+                pid = int((directory / "server.pid").read_text(encoding="utf-8").strip())
             if pid <= 0 or Path(f"/proc/{pid}/exe").resolve() != binary:
-                raise RuntimeError("systemd did not start the selected release")
+                raise RuntimeError("Managed supervisor did not start the selected release")
             if ids != {s["id"] for s in request(port, token, "sessions?summary=true")["sessions"]}:
                 raise RuntimeError("Post-cutover chat inventory differs")
         except BaseException:
             if new_unit:
-                unit_action("stop", name)
-                if not was_rust:
-                    subprocess.run(["systemctl", "--user", "disable", name], stdout=subprocess.DEVNULL)
+                if use_systemd:
+                    unit_action("stop", name)
+                    if not was_rust:
+                        subprocess.run(["systemctl", "--user", "disable", name], stdout=subprocess.DEVNULL)
+                else:
+                    stop_pidfile_server(directory, port)
             for path in originals:
                 backup = saved / path.name
                 if backup.is_file():
@@ -385,7 +517,8 @@ exec "$PWD/rust-current/agentsdock-server-rs" --state-dir "$PWD/rust-state" --ht
                     state.rename(saved / "failed-state")
                     if was_rust:
                         shutil.copytree(saved / "rust-state", state, symlinks=True)
-                unit_action("daemon-reload")
+                if use_systemd:
+                    unit_action("daemon-reload")
                 if had_env:
                     subprocess.run(["bash", str(directory / "start.sh")], check=True)
             raise

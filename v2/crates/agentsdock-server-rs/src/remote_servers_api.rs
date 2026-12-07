@@ -733,6 +733,9 @@ pub fn router_with_manager(mgr: Arc<RemoteServerManager>) -> Router {
     if mgr.store.ssh_worker.is_some() {
         return Router::new()
             .route(ADMIN_PATH, axum::routing::any(ssh_worker_admin))
+            // load-bearing: handle hub/restart directly on the Rust Hub so callers restart
+            // the Rust Hub process itself rather than only the sidecar Python SSH worker.
+            .route(&format!("{ADMIN_PATH}/hub/restart"), post(h_hub_restart))
             .route(&format!("{ADMIN_PATH}/*operation"), axum::routing::any(ssh_worker_admin))
             .with_state(mgr);
     }
@@ -848,7 +851,74 @@ async fn h_update_all(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, R
 async fn h_hub_restart(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, RawQuery(q): RawQuery) -> Result<Response, ApiError> {
     auth(&m, &Method::POST, &h, q.as_deref())?;
     if m.drain.hub_restart_pending.swap(true, Ordering::AcqRel) { return Err(ApiError::detail(StatusCode::CONFLICT, HUB_RESTART_PENDING_MSG)); }
+    schedule_rust_hub_self_restart();
     Ok((StatusCode::ACCEPTED, Json(json!({ "restarting": true }))).into_response())
+}
+
+fn schedule_rust_hub_self_restart() {
+    #[cfg(target_os = "macos")]
+    {
+        let label = std::env::var("XPC_SERVICE_NAME").unwrap_or_default().trim().to_string();
+        if label.is_empty() || label == "0" {
+            return;
+        }
+        let pid = std::process::id().to_string();
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        let uid = unsafe { getuid() };
+        let target = format!("gui/{uid}/{label}");
+        let owned = std::process::Command::new("/bin/launchctl")
+            .args(["print", &target])
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                if !out.status.success() {
+                    return false;
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines().any(|line| {
+                    let trimmed = line.trim();
+                    trimmed.starts_with("pid = ") && trimmed.trim_start_matches("pid = ").trim() == pid
+                })
+            });
+        if !owned {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = std::process::Command::new("/bin/launchctl")
+                .args(["kickstart", "-k", &target])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let unit = cgroup.lines().find_map(|line| {
+            let path = line.rsplit(':').next()?;
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            if !parts.iter().any(|p| p.starts_with("user@") && p.ends_with(".service")) {
+                return None;
+            }
+            parts.into_iter().rev().find(|p| p.ends_with(".service") && !p.starts_with("user@")).map(ToString::to_string)
+        });
+        let Some(unit) = unit else {
+            return;
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "restart", "--no-block", &unit])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        });
+    }
 }
 async fn h_del_get(State(m): State<Arc<RemoteServerManager>>, h: HeaderMap, RawQuery(q): RawQuery) -> Result<Json<Value>, ApiError> {
     auth(&m, &Method::GET, &h, q.as_deref())?; Ok(Json(json!({ "delegated_hub": m.delegated_hub_status() })))

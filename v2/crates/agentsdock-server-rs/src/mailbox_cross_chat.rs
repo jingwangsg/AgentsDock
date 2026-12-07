@@ -111,6 +111,7 @@ pub struct CrossChatMailbox {
     live_waiters: Mutex<HashMap<(String, String), watch::Sender<Option<Value>>>>,
     pub wake_notify: Arc<Notify>,
     wake_launcher: RwLock<Option<MailboxWakeLauncher>>,
+    cross_server_mail: RwLock<Option<Arc<crate::cross_server_mail::CrossServerMailService>>>,
 }
 
 impl CrossChatMailbox {
@@ -127,11 +128,16 @@ impl CrossChatMailbox {
             live_waiters: Mutex::new(HashMap::new()),
             wake_notify: Arc::new(Notify::new()),
             wake_launcher: RwLock::new(None),
+            cross_server_mail: RwLock::new(None),
         }))
     }
 
     pub fn set_wake_launcher(&self, launcher: MailboxWakeLauncher) {
         *self.wake_launcher.write() = Some(launcher);
+    }
+
+    pub fn set_cross_server_mail(&self, cs: Arc<crate::cross_server_mail::CrossServerMailService>) {
+        *self.cross_server_mail.write() = Some(cs);
     }
 
     pub fn enable_default_wake_launcher(&self) {
@@ -564,6 +570,171 @@ impl CrossChatMailbox {
             8192,
         );
         Ok(json!({ "message_id": env_id, "mailbox_seq": seq, "source_session_id": source_sid, "target_session_id": target_sid, "pair_id": pair_id, "status": "stored", "delivery_mode": "mailbox", "stored_at": now }))
+    }
+
+    /// Persists an inbound cross-server mail into this session's mailbox, publishes the
+    /// timeline card, and reserves a coalesced wake so the target agent receives & reads it.
+    pub fn record_cross_server_inbox_message(
+        &self,
+        msg_id: &str,
+        pair_id: &str,
+        source_server_identity: &str,
+        source_server_name: &str,
+        source_sid: &str,
+        source_title: &str,
+        target_sid: &str,
+        body: &str,
+    ) -> Result<i64, ApiError> {
+        let sender_key = format!("cross_server:{source_server_identity}:{source_sid}");
+        let now = Utc::now().to_rfc3339();
+        let seq = self.db.write(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO cross_chat_envelopes (id,source_session_id,target_session_id,kind,delivery_mode,status,authorization_kind,authorization_pair_id,source_run_id,body,reply_to_message_id,created_at,updated_at) VALUES (?1,?2,?3,'instruction','mailbox','stored','cross_server_route',?4,'',?5,NULL,?6,?6)",
+                params![msg_id, sender_key, target_sid, pair_id, body, now],
+            ).map_err(db_err)?;
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO chat_mailbox_messages (message_id,source_session_id,target_session_id,pair_id,stored_at,in_reply_to_message_id) VALUES (?1,?2,?3,?4,?5,NULL)",
+                params![msg_id, sender_key, target_sid, pair_id, now],
+            ).map_err(db_err)?;
+            let seq: i64 = if inserted > 0 {
+                conn.last_insert_rowid()
+            } else {
+                conn.query_row(
+                    "SELECT mailbox_seq FROM chat_mailbox_messages WHERE message_id=?1",
+                    [msg_id],
+                    |r| r.get(0),
+                ).unwrap_or(0)
+            };
+            if inserted > 0 {
+                let _ = conn.execute(
+                    "INSERT INTO chat_mailbox_wakes (target_session_id,last_attempt_seq,through_seq,claim_id,state,updated_at) VALUES (?1,0,?2,?3,'reserved',?4) ON CONFLICT(target_session_id) DO UPDATE SET through_seq=MAX(through_seq,excluded.through_seq), state=CASE WHEN state='admitted' THEN state ELSE 'reserved' END, updated_at=excluded.updated_at",
+                    params![target_sid, seq, new_id("wake", 16), now],
+                );
+            }
+            Ok::<_, ApiError>((seq, inserted > 0))
+        })?;
+        if seq.1 {
+            self.wake_notify.notify_one();
+            let tgt_title = self
+                .store
+                .get_session(target_sid)
+                .ok()
+                .flatten()
+                .map(|s| s.title)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| target_sid.to_string());
+            let src_label = if source_server_name.trim().is_empty() {
+                source_title.to_string()
+            } else {
+                format!("{source_title} ({source_server_name})")
+            };
+            let preview: String = body.chars().take(4096).collect();
+            let body_chars = body.chars().count();
+            let body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
+            let extra = BTreeMap::from([
+                ("cross_chat_envelope_id".into(), json!(msg_id)),
+                ("message_id".into(), json!(msg_id)),
+                ("conversation_id".into(), json!(pair_id)),
+                ("conversation_mode".into(), json!("async_route_v1")),
+                ("inbox_state".into(), json!("unread")),
+                ("handoff_action".into(), json!("instruction")),
+                ("action".into(), json!("instruction")),
+                ("kind".into(), json!("instruction")),
+                ("handoff_preview".into(), json!(preview)),
+                ("message_body".into(), json!(body)),
+                ("handoff_body_chars".into(), json!(body_chars)),
+                ("handoff_body_sha256".into(), json!(body_sha256)),
+                ("handoff_body_truncated".into(), json!(body_chars > 4096)),
+                ("mailbox_seq".into(), json!(seq.0)),
+                ("stored_at".into(), json!(now)),
+                ("source_server_identity".into(), json!(source_server_identity)),
+                ("source_server_name".into(), json!(source_server_name)),
+            ]);
+            let _ = self.store.append_event(
+                target_sid,
+                Event {
+                    event_type: "chat_conversation_message_received".into(),
+                    message: Some("Cross-server agent mail stored in the chat inbox.".into()),
+                    source_session_id: Some(sender_key),
+                    target_session_id: Some(target_sid.to_string()),
+                    source_title: Some(src_label),
+                    target_title: Some(tgt_title),
+                    handoff_id: Some(msg_id.to_string()),
+                    handoff_status: Some("stored".into()),
+                    delivery_mode: Some("mailbox".into()),
+                    extra,
+                    ..Default::default()
+                },
+                8192,
+            );
+        }
+        Ok(seq.0)
+    }
+
+    pub fn record_cross_server_sent_event(
+        &self,
+        source_sid: &str,
+        run_id: &str,
+        msg_id: &str,
+        pair_id: &str,
+        target_server_identity: &str,
+        target_server_name: &str,
+        target_sid: &str,
+        target_title: &str,
+        body: &str,
+    ) {
+        let src_title = self
+            .store
+            .get_session(source_sid)
+            .ok()
+            .flatten()
+            .map(|s| s.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| source_sid.to_string());
+        let tgt_label = if target_server_name.trim().is_empty() {
+            target_title.to_string()
+        } else {
+            format!("{target_title} ({target_server_name})")
+        };
+        let preview: String = body.chars().take(4096).collect();
+        let body_chars = body.chars().count();
+        let body_sha256 = hex::encode(Sha256::digest(body.as_bytes()));
+        let extra = BTreeMap::from([
+            ("cross_chat_envelope_id".into(), json!(msg_id)),
+            ("message_id".into(), json!(msg_id)),
+            ("conversation_id".into(), json!(pair_id)),
+            ("conversation_mode".into(), json!("async_route_v1")),
+            ("inbox_state".into(), json!("unread")),
+            ("handoff_action".into(), json!("instruction")),
+            ("action".into(), json!("instruction")),
+            ("kind".into(), json!("instruction")),
+            ("handoff_preview".into(), json!(preview)),
+            ("message_body".into(), json!(body)),
+            ("handoff_body_chars".into(), json!(body_chars)),
+            ("handoff_body_sha256".into(), json!(body_sha256)),
+            ("handoff_body_truncated".into(), json!(body_chars > 4096)),
+            ("target_server_identity".into(), json!(target_server_identity)),
+            ("target_server_name".into(), json!(target_server_name)),
+            ("stored_at".into(), json!(Utc::now().to_rfc3339())),
+        ]);
+        let _ = self.store.append_event(
+            source_sid,
+            Event {
+                event_type: "chat_conversation_message_registered".into(),
+                run_id: (!run_id.is_empty()).then(|| run_id.to_string()),
+                message: Some("Cross-server agent mail queued for delivery.".into()),
+                source_session_id: Some(source_sid.to_string()),
+                target_session_id: Some(format!("cross_server:{target_server_identity}:{target_sid}")),
+                source_title: Some(src_title),
+                target_title: Some(tgt_label),
+                handoff_id: Some(msg_id.to_string()),
+                handoff_status: Some("stored".into()),
+                delivery_mode: Some("mailbox".into()),
+                extra,
+                ..Default::default()
+            },
+            8192,
+        );
     }
 
     pub fn list_reserved_wakes(&self, limit: i64) -> Vec<(String, i64)> {
@@ -1091,20 +1262,53 @@ async fn delete_route_h(State(mb): State<Arc<CrossChatMailbox>>, Path((id, rid))
 
 async fn agent_list_routes_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) -> Response {
     let cap = match mb.registry.authorize(peer_addr_from_request(&req), req.headers(), AgentScope::Chats, None) { Ok(c) => c, Err(e) => return e.into_response() };
-    res_json(mb.list_routes(&cap.session_id).map(|routes| json!({ "routes": routes, "next_cursor": Value::Null })))
+    let mut routes = match mb.list_routes(&cap.session_id) { Ok(r) => r, Err(e) => return e.into_response() };
+    if let Some(cs) = mb.cross_server_mail.read().clone() {
+        routes.extend(cs.list_session_routes(&cap.session_id));
+    }
+    (StatusCode::OK, Json(json!({ "routes": routes, "next_cursor": Value::Null }))).into_response()
 }
 
 async fn agent_route_handoff_h(State(mb): State<Arc<CrossChatMailbox>>, Path(route_id): Path<String>, req: Request) -> Response {
     let (peer, headers, body) = match parse_json::<HandoffBody>(req).await { Ok(x) => x, Err(r) => return r };
     let cap = match mb.registry.authorize(peer, &headers, AgentScope::Chats, None) { Ok(c) => c, Err(e) => return e.into_response() };
-    let (target, pair, _) = match mb.resolve_route_by_id(&cap.session_id, &route_id) {
-        Ok(Some(found)) => found,
-        Ok(None) => return ApiError::detail(StatusCode::FORBIDDEN, "agent handoff route is not authorized").into_response(),
-        Err(e) => return e.into_response(),
-    };
-    let env = match mb.store_mailbox_envelope(&cap.session_id, &target, &pair, &cap.run_id, &body.body, body.reply_to_message_id.as_deref()) { Ok(e) => e, Err(e) => return e.into_response() };
-    let exchange = if body.wait_for_response { mb.create_exchange(&cap.session_id, &target, true).ok() } else { None };
-    (StatusCode::OK, Json(json!({ "ok": true, "accepted": true, "route_id": route_id, "message_id": env["message_id"], "handoff": env, "exchange": exchange }))).into_response()
+    if let Ok(Some((target, pair, _))) = mb.resolve_route_by_id(&cap.session_id, &route_id) {
+        let env = match mb.store_mailbox_envelope(&cap.session_id, &target, &pair, &cap.run_id, &body.body, body.reply_to_message_id.as_deref()) { Ok(e) => e, Err(e) => return e.into_response() };
+        let exchange = if body.wait_for_response { mb.create_exchange(&cap.session_id, &target, true).ok() } else { None };
+        return (StatusCode::OK, Json(json!({ "ok": true, "accepted": true, "route_id": route_id, "message_id": env["message_id"], "handoff": env, "exchange": exchange }))).into_response();
+    }
+    if let Some(cs) = mb.cross_server_mail.read().clone() {
+        if let Some(r) = cs.find_route_by_id(&cap.session_id, &route_id) {
+            let env = match cs.enqueue_outbox(
+                "mail",
+                &r.pair_id,
+                &r.route_id,
+                &cap.session_id,
+                &r.peer_server_identity,
+                &r.peer_session_id,
+                &body.body,
+                None,
+                None,
+            ) {
+                Ok(e) => e,
+                Err(e) => return e.into_response(),
+            };
+            let msg_id = env["message_id"].as_str().unwrap_or("");
+            mb.record_cross_server_sent_event(
+                &cap.session_id,
+                &cap.run_id,
+                msg_id,
+                &r.pair_id,
+                &r.peer_server_identity,
+                &r.peer_server_name,
+                &r.peer_session_id,
+                &r.peer_title,
+                &body.body,
+            );
+            return (StatusCode::OK, Json(json!({ "ok": true, "accepted": true, "route_id": route_id, "message_id": msg_id, "handoff": env }))).into_response();
+        }
+    }
+    ApiError::detail(StatusCode::FORBIDDEN, "agent handoff route is not authorized").into_response()
 }
 
 async fn post_handoff_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) -> Response {
