@@ -746,12 +746,17 @@ impl LocalStore {
             )?;
 
             for ev in events {
-                if let Some(ranges) = rewind_ranges.get(ev.session_id.as_str()) {
-                    if ranges
-                        .iter()
-                        .any(|&(f, t, tseq)| ev.seq >= f && ev.seq <= t && ev.seq != tseq)
-                    {
-                        continue;
+                // load-bearing: match the SQL DELETE above — never drop internal
+                // `_event_sequence_checkpoint` high-water marks covered by a `history_rewound`
+                // range in the same batch (e.g. legacy Python rewind history import).
+                if ev.event_type != EVENT_SEQUENCE_CHECKPOINT_TYPE {
+                    if let Some(ranges) = rewind_ranges.get(ev.session_id.as_str()) {
+                        if ranges
+                            .iter()
+                            .any(|&(f, t, tseq)| ev.seq >= f && ev.seq <= t && ev.seq != tseq)
+                        {
+                            continue;
+                        }
                     }
                 }
                 let searchable = extract_searchable_text(ev);
@@ -3882,5 +3887,78 @@ mod tests {
             "Edited Live"
         );
         assert!(store.get_session("server", "s2").unwrap().is_none());
+    }
+
+    #[test]
+    fn import_legacy_preserves_sequence_checkpoint_covered_by_history_rewound() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path();
+        let db_path = state_dir.join("v2.sqlite3");
+        let store = LocalStore::open(db_path.to_str().unwrap()).unwrap();
+
+        std::fs::write(
+            state_dir.join("sessions.json"),
+            serde_json::json!({
+                "s_rewound": {
+                    "id": "s_rewound",
+                    "title": "Rewound Chat",
+                    "backend": "claude",
+                    "latest_event_seq": 82
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s_dir = state_dir.join("sessions").join("s_rewound");
+        std::fs::create_dir_all(&s_dir).unwrap();
+        let events_jsonl = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({
+                "seq": 74,
+                "id": "evt_74",
+                "session_id": "s_rewound",
+                "type": "assistant_message",
+                "ts": "2026-11-06T16:29:00Z",
+                "text": "before rewind"
+            }),
+            serde_json::json!({
+                "seq": 81,
+                "id": "evt_checkpoint_81",
+                "session_id": "s_rewound",
+                "type": "_event_sequence_checkpoint",
+                "ts": "2026-11-06T16:29:24Z",
+                "server_internal": true
+            }),
+            serde_json::json!({
+                "seq": 82,
+                "id": "evt_rewound_82",
+                "session_id": "s_rewound",
+                "type": "history_rewound",
+                "ts": "2026-11-06T16:29:24Z",
+                "from_seq": 75,
+                "through_seq": 81,
+                "removed_events": 7
+            })
+        );
+        std::fs::write(s_dir.join("events.jsonl"), events_jsonl).unwrap();
+
+        let (imported_s, imported_e) = store.import_legacy_state_dir("server", state_dir).unwrap();
+        assert_eq!(imported_s, 1);
+        assert_eq!(imported_e, 3);
+
+        // Checkpoint row at seq 81 must exist in SQLite events table while staying hidden from visible pages.
+        let conn = store.conn.lock();
+        let cp_type: Option<String> = conn
+            .query_row(
+                "SELECT event_type FROM events WHERE profile_id = 'server' AND session_id = 's_rewound' AND seq = 81",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        drop(conn);
+        assert_eq!(cp_type.as_deref(), Some("_event_sequence_checkpoint"));
+        let visible = store.load_events_page("server", "s_rewound", None, 20).unwrap();
+        assert_eq!(visible.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![74, 82]);
     }
 }
