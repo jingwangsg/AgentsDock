@@ -18,8 +18,10 @@ echo "[Step 2/6] Quantitative low-bandwidth & 1,000-agent benchmarks..."
 (cd "$ROOT" && cargo build --release -p agentsdock-bench -p agentsdock-server-rs -p agentsdock-core && ./target/release/agentsdock-bench | tee "$DIST/benchmark_report.json")
 
 echo ""
-echo "[Step 3/6] Native macOS Swift 6 tests + AgentsDock.app + signed .pkg..."
+echo "[Step 3/6] Rust desktop host, React UI, macOS installer and Swift tests..."
 "$ROOT/scripts/build_macos.sh"
+(cd "$ROOT" && cargo build --release -p agentsdock-core)
+(cd "$ROOT/macos" && swift test)
 
 echo ""
 echo "[Step 4/6] Android Rust JNI, React Native UI and signed sideload APK..."

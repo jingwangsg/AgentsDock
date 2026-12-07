@@ -872,7 +872,7 @@ impl DesktopHostState {
                     .and_then(|o| o.as_array())
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>())
                     .unwrap_or_default();
-                let shared = v.get("shared").and_then(|b| b.as_bool()).unwrap_or(!arr.is_empty());
+                let shared = v.get("shared").and_then(|b| b.as_bool()).unwrap_or(v["order"].is_array());
                 (arr, shared)
             }
             Err(_) => (Vec::new(), false),
@@ -1088,8 +1088,9 @@ impl DesktopHostState {
                                         }
                                     }
                                 }
-                                "folder_order_changed" => {
-                                    if let Some(order) = val.get("order") {
+                                "folder_order" | "folder_order_changed" => {
+                                    // An unset shared order is null; keep the sidebar's local order.
+                                    if let Some(order) = val.get("order").and_then(Value::as_array) {
                                         state.emit(
                                             "server:folder-order",
                                             json!({

@@ -26,10 +26,8 @@ fi
 
 mkdir -p "$DIST"
 
-if [[ ! -f "$RENDERER_OUT/index.html" || "${REBUILD_RENDERER:-0}" == "1" ]]; then
-  echo "==> [0/4] Building electron/out/renderer..."
-  (cd "$REPO_ROOT/electron" && ./node_modules/.bin/electron-vite build)
-fi
+echo "==> [0/4] Building electron/out/renderer..."
+(cd "$REPO_ROOT/electron" && ./node_modules/.bin/electron-vite build)
 
 echo "==> [1/4] Building Rust agentsdock-desktop-host staticlib (--profile release-client)..."
 (
@@ -39,11 +37,14 @@ echo "==> [1/4] Building Rust agentsdock-desktop-host staticlib (--profile relea
 ls -lh "$V2_ROOT/target/release-client/libagentsdock_desktop_host.a"
 
 echo "==> [2/4] Building Swift 6 WKWebView shell (AgentsDockWebView -> ${APP_NAME}, release)..."
+# SwiftPM does not track changes to the external Rust archive supplied via -l.
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/agentsdock-webview-pkg.XXXXXX")"
+trap 'rm -rf "$SCRATCH"' EXIT
 (
   cd "$V2_ROOT/macos"
-  swift build -c release --product AgentsDockWebView
+  swift build --scratch-path "$SCRATCH/swift" -c release --product AgentsDockWebView
 )
-BIN_DIR="$(cd "$V2_ROOT/macos" && swift build -c release --show-bin-path)"
+BIN_DIR="$(cd "$V2_ROOT/macos" && swift build --scratch-path "$SCRATCH/swift" -c release --show-bin-path)"
 EXEC_PATH="$BIN_DIR/AgentsDockWebView"
 [[ -x "$EXEC_PATH" ]] || { echo "Missing compiled executable at $EXEC_PATH" >&2; exit 1; }
 strip -x "$EXEC_PATH" || true
@@ -82,7 +83,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key>
   <string>2.0.0</string>
   <key>CFBundleVersion</key>
-  <string>200</string>
+  <string>201</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
@@ -100,13 +101,18 @@ codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> [4/4] Packaging ${PKG_PATH}..."
-rm -f "$PKG_PATH"
 pkgbuild \
   --component "$APP_BUNDLE" \
   --install-location "/Applications" \
   --identifier "com.zhengyiluo.AgentsDock" \
   --version "2.0.0" \
-  "$PKG_PATH"
+  "$SCRATCH/candidate.pkg"
+pkgutil --expand-full "$SCRATCH/candidate.pkg" "$SCRATCH/expanded"
+PACKED="$SCRATCH/expanded/Payload/${APP_NAME}.app"
+codesign --verify --strict --deep "$PACKED"
+cmp "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$PACKED/Contents/MacOS/$APP_NAME"
+diff -qr "$RENDERER_OUT" "$PACKED/Contents/Resources/renderer"
+mv -f "$SCRATCH/candidate.pkg" "$PKG_PATH"
 
 echo "==> PRIVACY & SIZE SUMMARY =="
 echo "binary privacy_hits=$(strings "$APP_BUNDLE/Contents/MacOS/${APP_NAME}" | grep -cE '/Users/|jingwang' || true)"
