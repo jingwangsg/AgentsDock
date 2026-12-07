@@ -1512,13 +1512,26 @@ impl ServerStore {
         if self.deleting_sessions.lock().contains(&sid) {
             return Err(anyhow!("session is being deleted: {}", sid));
         }
+        let is_placeholder = crate::session_titles::is_placeholder_creation_title(&title);
+        let resolved_title = if title.trim().is_empty() {
+            "New chat".to_string()
+        } else {
+            title
+        };
+        let mut extra = BTreeMap::new();
+        extra.insert("auto_title_enabled".into(), serde_json::Value::Bool(true));
+        if is_placeholder {
+            extra.insert("_title_source".into(), serde_json::Value::String("placeholder".into()));
+            extra.insert(
+                "_title_auto_value".into(),
+                serde_json::Value::String(resolved_title.clone()),
+            );
+        } else {
+            extra.insert("_title_source".into(), serde_json::Value::String("manual".into()));
+        }
         let sess = Session {
             id: sid,
-            title: if title.trim().is_empty() {
-                "New chat".into()
-            } else {
-                title
-            },
+            title: resolved_title,
             folder: Some(
                 folder
                     .map(|f| f.trim().to_string())
@@ -1532,6 +1545,7 @@ impl ServerStore {
             created_at: Some(now.clone()),
             updated_at: Some(now),
             global_lsn: lsn,
+            extra,
             ..Default::default()
         };
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
@@ -1721,8 +1735,14 @@ impl ServerStore {
             .local
             .get_session(PROFILE_LOCAL, session_id)?
             .ok_or_else(|| anyhow!("session not found: {}", session_id))?;
+        let mut cancel_auto_title = false;
         if let Some(t) = patch.get("title").and_then(|v| v.as_str()) {
             sess.title = t.to_string();
+            sess.extra
+                .insert("_title_source".into(), serde_json::Value::String("manual".into()));
+            sess.extra.remove("_title_auto_value");
+            sess.extra.remove("_title_seed");
+            cancel_auto_title = true;
         }
         if let Some(f) = patch.get("folder").and_then(|v| v.as_str()) {
             sess.folder = Some(if f.trim().is_empty() { "General".into() } else { f.trim().to_string() });
@@ -1737,12 +1757,16 @@ impl ServerStore {
         if let Some(a) = patch.get("archived").and_then(|v| v.as_bool()) {
             sess.archived = a;
             sess.archived_at = if a { Some(Utc::now().to_rfc3339()) } else { None };
+            if a {
+                cancel_auto_title = true;
+            }
         }
         if let Some(so) = patch.get("sort_order").and_then(|v| v.as_i64()) {
             sess.sort_order = so;
         }
         if let Some(m) = patch.get("model") {
             sess.model = m.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+            cancel_auto_title = true;
         }
         if let Some(e) = patch.get("effort") {
             sess.effort = e.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
@@ -1765,6 +1789,9 @@ impl ServerStore {
             "_fork_initializing", "_group_chat_internal", "_reconfiguring", "_server_maintenance",
         ] {
             if let Some(val) = patch.get(key) {
+                if key == "auto_title_enabled" && val.as_bool() == Some(false) {
+                    cancel_auto_title = true;
+                }
                 if val.is_null() {
                     sess.extra.remove(key);
                 } else {
@@ -1790,6 +1817,10 @@ impl ServerStore {
             sess.extra.remove("codex_goal");
             sess.codex_goal = if cg.is_null() { None } else { Some(cg.clone()) };
         }
+        if let Some(sjr) = patch.get("scheduled_job_run") {
+            sess.scheduled_job_run = if sjr.is_null() { None } else { Some(sjr.clone()) };
+            sess.extra.remove("scheduled_job_run");
+        }
         if let Some(sp) = patch.get("system_prompt") {
             sess.system_prompt = sp.as_str().filter(|s| !s.is_empty()).map(ToString::to_string);
         }
@@ -1797,6 +1828,7 @@ impl ServerStore {
             if !sess.backend_locked {
                 if let Ok(b) = serde_json::from_value::<Backend>(b_val.clone()) {
                     sess.backend = b;
+                    cancel_auto_title = true;
                 }
             }
         }
@@ -1840,7 +1872,198 @@ impl ServerStore {
         self.local.upsert_session(PROFILE_LOCAL, &sess)?;
         self.invalidate_cache_and_persist_lsn(lsn);
         let _ = self.summary_tx.send(sess.clone());
+        if cancel_auto_title {
+            crate::session_titles::cancel_generated_title(session_id);
+        }
         Ok(sess)
+    }
+
+    /// Compare and persist an automatic title (`prompt`, `provider`, or `generated`) under the
+    /// same lock as manual renames. Never overwrites manual or agent-chosen titles.
+    pub fn adopt_auto_title(
+        &self,
+        session_id: &str,
+        title: &str,
+        source: &str,
+        backend: Option<Backend>,
+        provider_id: Option<&str>,
+        expected_title: Option<&str>,
+        prompt_seed: Option<&str>,
+    ) -> Result<bool> {
+        if !matches!(source, "prompt" | "provider" | "generated") || title.trim().is_empty() {
+            return Ok(false);
+        }
+        if source == "prompt" && title.eq_ignore_ascii_case("new chat") {
+            return Ok(false);
+        }
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Ok(false);
+        }
+        let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? else {
+            return Ok(false);
+        };
+        if !crate::session_titles::session_accepts_auto_title(&sess) {
+            return Ok(false);
+        }
+        if source == "prompt"
+            && sess.extra.get("_title_source").and_then(|v| v.as_str()) != Some("placeholder")
+        {
+            return Ok(false);
+        }
+        if matches!(source, "provider" | "generated") {
+            let Some(pid) = provider_id.filter(|s| !s.is_empty()) else {
+                return Ok(false);
+            };
+            if backend.is_some_and(|b| b != sess.backend) {
+                return Ok(false);
+            }
+            if crate::providers::existing_resume_id(&sess).as_deref() != Some(pid) {
+                return Ok(false);
+            }
+        }
+        if let Some(exp) = expected_title {
+            if sess.title != exp {
+                return Ok(false);
+            }
+        }
+        if source == "generated" && !crate::session_titles::generated_title_eligible(&sess, true) {
+            return Ok(false);
+        }
+        if sess.title == title
+            && sess.extra.get("_title_source").and_then(|v| v.as_str()) == Some(source)
+        {
+            return Ok(false);
+        }
+        sess.title = title.to_string();
+        sess.extra
+            .insert("_title_source".into(), serde_json::Value::String(source.into()));
+        sess.extra.insert(
+            "_title_auto_value".into(),
+            serde_json::Value::String(title.into()),
+        );
+        if source == "prompt" {
+            if let Some(seed) = prompt_seed.filter(|s| !s.trim().is_empty()) {
+                let bounded: String = seed
+                    .chars()
+                    .take(crate::session_titles::TITLE_SEED_MAX_CHARS)
+                    .collect();
+                sess.extra
+                    .insert("_title_seed".into(), serde_json::Value::String(bounded));
+            }
+        } else {
+            sess.extra.remove("_title_seed");
+        }
+        let lsn = self.allocate_lsn();
+        sess.global_lsn = lsn;
+        sess.updated_at = Some(Utc::now().to_rfc3339());
+        self.local.upsert_session(PROFILE_LOCAL, &sess)?;
+        self.invalidate_cache_and_persist_lsn(lsn);
+        let _ = self.summary_tx.send(sess);
+        Ok(true)
+    }
+
+    /// Convenience wrapper for adopting the first non-empty line of an ordinary user prompt.
+    pub fn adopt_prompt_title(&self, session_id: &str, prompt: &str) -> Result<bool> {
+        let Some(title) = crate::session_titles::first_prompt_title(prompt) else {
+            return Ok(false);
+        };
+        self.adopt_auto_title(session_id, &title, "prompt", None, None, None, Some(prompt))
+    }
+
+    /// Durably mark `_title_generation_attempted = true` before running an optional background
+    /// title request so at most one attempt runs per chat across restarts.
+    pub fn claim_title_generation_attempt(
+        &self,
+        session_id: &str,
+        expected_title: &str,
+        backend: Backend,
+        provider_id: &str,
+    ) -> Result<bool> {
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Ok(false);
+        }
+        let Some(mut sess) = self.local.get_session(PROFILE_LOCAL, session_id)? else {
+            return Ok(false);
+        };
+        if !crate::session_titles::generated_title_eligible(&sess, false)
+            || sess.title != expected_title
+            || sess.backend != backend
+            || crate::providers::existing_resume_id(&sess).as_deref() != Some(provider_id)
+        {
+            return Ok(false);
+        }
+        sess.extra
+            .insert("_title_generation_attempted".into(), serde_json::Value::Bool(true));
+        self.local.upsert_session(PROFILE_LOCAL, &sess)?;
+        Ok(true)
+    }
+
+    /// Store an agent-chosen title (`_title_source = "agent"`). Automatic titles never overwrite
+    /// it, while a user's manual rename still does. Refuses scheduled job run chats (409).
+    pub fn adopt_agent_title(
+        &self,
+        session_id: &str,
+        raw_title: &str,
+    ) -> std::result::Result<(String, bool), crate::auth_middleware::ApiError> {
+        let Some(clean) = crate::session_titles::clean_agent_title(raw_title) else {
+            return Err(crate::auth_middleware::ApiError::detail(
+                axum::http::StatusCode::BAD_REQUEST,
+                "the title is empty",
+            ));
+        };
+        let _guard = self.append_lock.lock();
+        if self.deleting_sessions.lock().contains(session_id) {
+            return Err(crate::auth_middleware::ApiError::detail(
+                axum::http::StatusCode::NOT_FOUND,
+                "session not found",
+            ));
+        }
+        let Some(mut sess) = self
+            .local
+            .get_session(PROFILE_LOCAL, session_id)
+            .map_err(|e| {
+                crate::auth_middleware::ApiError::detail(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    e.to_string(),
+                )
+            })?
+        else {
+            return Err(crate::auth_middleware::ApiError::detail(
+                axum::http::StatusCode::NOT_FOUND,
+                "session not found",
+            ));
+        };
+        if crate::session_titles::is_scheduled_job_run(&sess) {
+            return Err(crate::auth_middleware::ApiError::detail(
+                axum::http::StatusCode::CONFLICT,
+                "a scheduled job's run chat keeps the job's title",
+            ));
+        }
+        if sess.title == clean
+            && sess.extra.get("_title_source").and_then(|v| v.as_str()) == Some("agent")
+        {
+            return Ok((clean, false));
+        }
+        sess.title = clean.clone();
+        sess.extra
+            .insert("_title_source".into(), serde_json::Value::String("agent".into()));
+        sess.extra.remove("_title_auto_value");
+        sess.extra.remove("_title_seed");
+        let lsn = self.allocate_lsn();
+        sess.global_lsn = lsn;
+        sess.updated_at = Some(Utc::now().to_rfc3339());
+        self.local.upsert_session(PROFILE_LOCAL, &sess).map_err(|e| {
+            crate::auth_middleware::ApiError::detail(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                e.to_string(),
+            )
+        })?;
+        self.invalidate_cache_and_persist_lsn(lsn);
+        let _ = self.summary_tx.send(sess);
+        crate::session_titles::cancel_generated_title(session_id);
+        Ok((clean, true))
     }
 
     pub fn mark_session_read(
@@ -1909,6 +2132,7 @@ impl ServerStore {
             if let Some(entry) = self.active_runs.lock().remove(session_id) {
                 let _ = entry.cancel_tx.send(());
             }
+            crate::session_titles::cancel_generated_title(session_id);
             self.close_pty(session_id);
             let removed = self.local.delete_session_checked(PROFILE_LOCAL, session_id)?;
             self.event_hub.lock().remove(session_id);
@@ -2673,8 +2897,10 @@ impl ServerStore {
             },
             4096,
         )?;
+        let _ = self.adopt_prompt_title(session_id, &prompt);
+        let refreshed = self.get_session(session_id)?.unwrap_or(sess);
 
-        crate::providers::spawn_provider_turn(self.clone(), sess, run_id.clone(), prompt);
+        crate::providers::spawn_provider_turn(self.clone(), refreshed, run_id.clone(), prompt);
 
         Ok((run_id, false))
     }
@@ -3014,9 +3240,15 @@ impl ServerStore {
             "_stop_recovery_through_seq",
             "_fork_initializing",
             "_group_chat_internal",
+            "_title_source",
+            "_title_auto_value",
+            "_title_seed",
+            "_title_generation_attempted",
+            "scheduled_job_run",
         ] {
             forked_extra.remove(strip_key);
         }
+        forked_extra.insert("_title_source".into(), serde_json::Value::String("manual".into()));
 
         let mut max_seq = 0i64;
         let mut latest_event_at = None;

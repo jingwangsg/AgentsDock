@@ -355,12 +355,16 @@ impl JobsStore {
         self.active_runs.fetch_add(1, Ordering::AcqRel);
         let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let target_sess = if job.context_mode == "standalone" {
-            self.store.create_session(
+            let created = self.store.create_session(
                 None, format!("{} (Job)", job.title), job.backend.unwrap_or(parent.backend),
                 parent.folder.clone(), parent.cwd.clone(),
                 job.model.clone().or_else(|| parent.model.clone()),
                 job.effort.clone().or_else(|| parent.effort.clone()),
-            ).map_err(|e| { self.active_runs.fetch_sub(1, Ordering::AcqRel); (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) })?
+            ).map_err(|e| { self.active_runs.fetch_sub(1, Ordering::AcqRel); (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) })?;
+            // load-bearing: standalone job run chats keep the job's title; agents and auto-title must not rename them.
+            self.store
+                .patch_session(&created.id, &serde_json::json!({ "scheduled_job_run": true }))
+                .unwrap_or(created)
         } else { parent };
         let target_session_id = target_sess.id.clone();
 

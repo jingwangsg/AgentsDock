@@ -193,7 +193,7 @@ impl std::fmt::Display for CursorParseError {
 }
 impl std::error::Error for CursorParseError {}
 
-fn valid_cursor_id(s: &str) -> bool {
+pub(crate) fn valid_cursor_id(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && b.len() <= 256 && b[0].is_ascii_alphanumeric()
         && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b':' | b'-'))

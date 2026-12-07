@@ -44,6 +44,7 @@ mod runtime_update;
 pub mod search_export;
 pub mod secure_peer_api;
 pub mod server_lifecycle;
+pub mod session_titles;
 pub mod shared_media;
 pub mod side_chat;
 pub mod store;

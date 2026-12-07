@@ -650,21 +650,22 @@ async fn create_session(
             return ApiError::detail(status, msg).into_response();
         }
     }
-    match tokio::task::spawn_blocking(move || -> Response {
+    let store_bg = store.clone();
+    let created = match tokio::task::spawn_blocking(move || -> Result<agentsdock_proto::Session, Response> {
         let resolved_cwd = match body.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 if !std::path::Path::new(raw).is_dir() {
-                    return ApiError::detail(
+                    return Err(ApiError::detail(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         format!("Working directory does not exist: {raw}"),
                     )
-                    .into_response();
+                    .into_response());
                 }
                 Some(raw.to_string())
             }
-            None => Some(store.default_cwd().to_string_lossy().into_owned()),
+            None => Some(store_bg.default_cwd().to_string_lossy().into_owned()),
         };
-        match store.create_session(
+        match store_bg.create_session(
             body.id,
             body.title,
             body.backend,
@@ -697,25 +698,44 @@ async fn create_session(
                     }
                 }
                 if !patch.is_empty() {
-                    if let Ok(updated) = store.patch_session(&s.id, &serde_json::Value::Object(patch)) {
+                    if let Ok(updated) = store_bg.patch_session(&s.id, &serde_json::Value::Object(patch)) {
                         s = updated;
                     }
                 }
                 let _ = crate::surfaces_folders::SurfacesFoldersStore::new(
-                    store.clone(),
-                    store.state_dir().to_path_buf(),
+                    store_bg.clone(),
+                    store_bg.state_dir().to_path_buf(),
                 )
                 .remember_folder(s.folder.as_deref());
-                (StatusCode::OK, Json(serde_json::json!({ "session": s, "id": s.id }))).into_response()
+                Ok(s)
             }
-            Err(e) => ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            Err(e) => Err(ApiError::detail(StatusCode::BAD_REQUEST, e.to_string()).into_response()),
         }
     })
     .await
     {
-        Ok(resp) => resp,
-        Err(e) => ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(Ok(s)) => s,
+        Ok(Err(resp)) => return resp,
+        Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let mut s = created;
+    if crate::providers::existing_resume_id(&s).is_some()
+        && crate::session_titles::session_accepts_auto_title(&s)
+    {
+        let _ = crate::session_titles::refresh_native_session_title(
+            store.clone(),
+            s.id.clone(),
+        )
+        .await;
+        let sid_reload = s.id.clone();
+        let store_reload = store.clone();
+        if let Ok(Ok(Some(refreshed))) =
+            tokio::task::spawn_blocking(move || store_reload.get_session(&sid_reload)).await
+        {
+            s = refreshed;
+        }
     }
+    (StatusCode::OK, Json(serde_json::json!({ "session": s, "id": s.id }))).into_response()
 }
 
 #[derive(Deserialize)]

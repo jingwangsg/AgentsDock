@@ -817,7 +817,9 @@ impl CrossChatMailbox {
             let prompt = format!(
                 "You have {} unread peer mail message(s) in your AgentsDock mailbox (through_seq={}). \
                  Read them with `\"$AGENTSDOCK_HELPER_BIN\" helper chats inbox` (and use `chats list` + \
-                 `chats send --route <route_id> --message \"...\"` to reply) and respond as needed.",
+                 `chats send --route <route_id> --message \"...\"` to reply) and respond as needed. \
+                 If this chat was created for the delegated task, name it after that task with \
+                 `chats title \"<title>\"` once the task is clear, and update the title when the work's focus changes.",
                 unread_count.max(1),
                 through_seq
             );
@@ -1387,18 +1389,47 @@ async fn cancel_exchange_h(State(mb): State<Arc<CrossChatMailbox>>, Path(ex_id):
 async fn agent_title_h(State(mb): State<Arc<CrossChatMailbox>>, req: Request) -> Response {
     let (peer, headers, body) = match parse_json::<AgentTitleBody>(req).await { Ok(x) => x, Err(r) => return r };
     let cap = match mb.registry.authorize(peer, &headers, AgentScope::Chats, None) { Ok(c) => c, Err(e) => return e.into_response() };
-    let title: String = body.title.trim().trim_start_matches('@').trim().chars().take(120).collect();
-    if title.is_empty() { return ApiError::detail(StatusCode::BAD_REQUEST, "the title is empty").into_response(); }
+    let Some(title) = crate::session_titles::clean_agent_title(&body.title) else {
+        return ApiError::detail(StatusCode::BAD_REQUEST, "the title is empty").into_response();
+    };
     let target = match body.route_id.as_deref() {
         None => cap.session_id.clone(),
-        Some(rid) => match mb.list_routes(&cap.session_id).ok().and_then(|rs| rs.into_iter().find(|r| r["route_id"].as_str() == Some(rid))) {
-            Some(r) => r["target_session_id"].as_str().unwrap_or("").to_string(),
-            None => return ApiError::detail(StatusCode::FORBIDDEN, "agent handoff route is no longer authorized").into_response(),
-        },
+        Some(rid) => {
+            if let Some(cs) = mb.cross_server_mail.read().clone() {
+                if let Some(cs_route) = cs.find_route_by_id(&cap.session_id, rid) {
+                    if cs_route.peer_archived {
+                        return ApiError::detail(StatusCode::CONFLICT, "The target chat is archived.").into_response();
+                    }
+                    let ikey = new_id("title", 16);
+                    return match cs.enqueue_outbox(
+                        "title",
+                        &cs_route.pair_id,
+                        rid,
+                        &cap.session_id,
+                        &cs_route.peer_server_identity,
+                        &cs_route.peer_session_id,
+                        &title,
+                        Some(&ikey),
+                        None,
+                    ) {
+                        Ok(_) => (
+                            StatusCode::OK,
+                            Json(json!({ "ok": true, "title": title, "route_id": rid, "state": "queued" })),
+                        )
+                            .into_response(),
+                        Err(e) => e.into_response(),
+                    };
+                }
+            }
+            match mb.list_routes(&cap.session_id).ok().and_then(|rs| rs.into_iter().find(|r| r["route_id"].as_str() == Some(rid))) {
+                Some(r) => r["target_session_id"].as_str().unwrap_or("").to_string(),
+                None => return ApiError::detail(StatusCode::FORBIDDEN, "agent handoff route is no longer authorized").into_response(),
+            }
+        }
     };
-    match mb.store.patch_session(&target, &json!({ "title": title })) {
-        Ok(_) => (StatusCode::OK, Json(json!({ "ok": true, "title": title, "changed": true, "route_id": body.route_id }))).into_response(),
-        Err(e) => db_err(e).into_response(),
+    match mb.store.adopt_agent_title(&target, &title) {
+        Ok((stored, changed)) => (StatusCode::OK, Json(json!({ "ok": true, "title": stored, "changed": changed, "route_id": body.route_id }))).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 

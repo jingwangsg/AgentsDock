@@ -56,7 +56,7 @@ const PROVIDER_TOOL_TIMEOUT_SECS: u64 = 90;
 pub fn provider_tool_definition() -> Value {
     json!({
         "name": "run",
-        "description": "Run one capability-scoped AgentsDock helper for the exact live turn.",
+        "description": crate::session_titles::PROVIDER_MCP_TOOL_DESCRIPTION,
         "inputSchema": {
             "type": "object",
             "required": ["helper", "arguments"],
@@ -433,6 +433,40 @@ pub fn build_native_provider_mcp_server(port: u16, secret: &str) -> Value {
             { "name": ENV_PROVIDER_MCP_SECRET, "value": secret },
         ],
     })
+}
+
+/// Write a mode-0600 temporary `--mcp-config` JSON file for Claude CLI pointing to `ProviderToolBroker`.
+/// Dropping the returned `NamedTempFile` cleans up the file when the turn finishes.
+pub fn write_claude_provider_mcp_config(port: u16, secret: &str) -> Result<tempfile::NamedTempFile> {
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("agentsdock-server-rs"))
+        .to_string_lossy()
+        .into_owned();
+    let cfg = json!({
+        "mcpServers": {
+            PROVIDER_MCP_SERVER_NAME: {
+                "type": "stdio",
+                "command": exe,
+                "args": ["provider-mcp"],
+                "env": {
+                    ENV_PROVIDER_MCP_PORT: port.to_string(),
+                    ENV_PROVIDER_MCP_SECRET: secret,
+                }
+            }
+        }
+    });
+    let mut file = tempfile::Builder::new()
+        .prefix("agentsdock-claude-mcp-")
+        .suffix(".json")
+        .tempfile()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(&serde_json::to_vec(&cfg)?)?;
+    file.flush()?;
+    Ok(file)
 }
 
 fn env_first(keys: &[&str]) -> Option<String> {

@@ -419,12 +419,13 @@ impl CrossServerMailService {
     }
 
     pub fn accept_title(&self, session_id: &str, title: &str, route_id: Option<&str>) -> Result<(), ApiError> {
-        let clean = title.trim();
-        if clean.is_empty() { return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "empty title")); }
-        let _ = self.store.patch_session(session_id, &json!({ "title": clean })).map_err(|_| ApiError::detail(StatusCode::NOT_FOUND, "session not found"))?;
+        let Some(clean) = crate::session_titles::clean_agent_title(title) else {
+            return Err(ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, "empty title"));
+        };
+        let (stored, _) = self.store.adopt_agent_title(session_id, &clean)?;
         if let Some(rid) = route_id {
             self.db.write(|conn| {
-                let _ = conn.execute("UPDATE cross_server_routes SET peer_title=?1 WHERE route_id=?2", params![clean, rid]);
+                let _ = conn.execute("UPDATE cross_server_routes SET peer_title=?1 WHERE route_id=?2", params![stored, rid]);
             });
         }
         Ok(())

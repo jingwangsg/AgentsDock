@@ -791,9 +791,19 @@ async fn execute_control_cmd(
             let cwd = parsed.get("cwd").and_then(|v| v.as_str()).map(ToString::to_string);
             let model = parsed.get("model").and_then(|v| v.as_str()).map(ToString::to_string);
             let effort = parsed.get("effort").and_then(|v| v.as_str()).map(ToString::to_string);
-            let sess = store
+            let mut sess = store
                 .create_session(requested_id, title, backend, folder, cwd, model, effort)
                 .map_err(|e| (400, e.to_string()))?;
+            if let Some(enabled) = parsed.get("auto_title_enabled").and_then(|v| v.as_bool()) {
+                if !enabled {
+                    if let Ok(updated) = store.patch_session(
+                        &sess.id,
+                        &serde_json::json!({ "auto_title_enabled": false }),
+                    ) {
+                        sess = updated;
+                    }
+                }
+            }
             serde_json::to_vec(&sess).map_err(|e| (500, e.to_string()))
         }
         "send_turn" => {

@@ -90,7 +90,8 @@ pub struct ClaudeCommandOptions {
     pub claude_bin: String, pub model: Option<String>, pub effort: Option<String>,
     pub permission_mode: Option<String>, pub resume_session_id: Option<String>,
     pub fork_session: bool, pub resume_session_at: Option<String>,
-    pub disallowed_tools: Vec<String>, pub system_prompt_snapshot_off: bool,
+    pub allowed_tools: Vec<String>, pub disallowed_tools: Vec<String>,
+    pub mcp_config: Option<String>, pub system_prompt_snapshot_off: bool,
     pub append_system_prompt: Option<String>, pub prompt: Option<String>,
 }
 
@@ -104,6 +105,9 @@ pub fn build_claude_command(opts: &ClaudeCommandOptions) -> Vec<String> {
     if let Some(m) = opts.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--model".into(), m.into()]); }
     if let Some(e) = opts.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--effort".into(), e.into()]); }
     if let Some(m) = opts.permission_mode.as_deref().filter(|m| CLAUDE_PERMISSION_MODES.contains(m) && *m != "default") { cmd.extend(["--permission-mode".into(), m.into()]); }
+    if let Some(cfg) = opts.mcp_config.as_deref().map(str::trim).filter(|s| !s.is_empty()) { cmd.extend(["--mcp-config".into(), cfg.into()]); }
+    let allow: Vec<&str> = opts.allowed_tools.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if !allow.is_empty() { cmd.extend(["--allowedTools".into(), allow.join(",")]); }
     let dis: Vec<&str> = opts.disallowed_tools.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     if !dis.is_empty() { cmd.extend(["--disallowedTools".into(), dis.join(",")]); }
     if let Some(sys) = opts.append_system_prompt.as_deref().filter(|s| !s.trim().is_empty()) { cmd.extend(["--append-system-prompt".into(), sys.into()]); }

@@ -441,6 +441,10 @@ impl QueueCoordinator {
         let provider_prompt = self.build_provider_prompt(sess, &req.prompt, &req.file_ids, &req.chat_references);
         // Snapshot readers must see the dequeue at the same boundary as its durable start event.
         let mut queues = queued_id.as_ref().map(|_| self.queues.lock());
+        let is_ordinary_user_turn = req.purpose.is_none()
+            && sess.extra.get("_group_chat_internal").and_then(Value::as_bool) != Some(true)
+            && !crate::session_titles::is_scheduled_job_run(sess);
+        let raw_user_prompt = req.prompt.clone();
         let ev = self.store.append_event(&sess.id, Event {
             event_type: "turn_started".into(), run_id: Some(run_id.clone()), queued_id,
             backend: req.backend.or(Some(sess.backend)), prompt: Some(req.prompt.clone()), purpose: req.purpose,
@@ -456,6 +460,9 @@ impl QueueCoordinator {
             }
         }
         drop(queues);
+        if is_ordinary_user_turn {
+            let _ = self.store.adopt_prompt_title(&sess.id, &raw_user_prompt);
+        }
         let updated_sess = self.store.get_session(&sess.id).ok().flatten().unwrap_or_else(|| sess.clone());
         (self.launcher)(self.store.clone(), updated_sess.clone(), run_id, provider_prompt);
 
