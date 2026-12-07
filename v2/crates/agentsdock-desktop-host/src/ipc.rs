@@ -1249,18 +1249,30 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
         "hub:restart-local-server" => {
             let force = arg_bool(args, 0);
             let hub_pid = state.hub_profile_id()?;
+            let health = state
+                .hub_json_with_timeout(
+                    Some(&hub_pid),
+                    Method::GET,
+                    "/api/health",
+                    None,
+                    HubAuthMode::Bearer,
+                    Duration::from_secs(5),
+                )
+                .await
+                .ok();
+            let previous_instance_id = health
+                .as_ref()
+                .and_then(|h| h.get("server_instance_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let supports_hub_restart_api = health
+                .as_ref()
+                .and_then(|h| h.pointer("/capabilities/remote_servers_v1/update_all_hub_first"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
             if !force {
-                if let Ok(h) = state
-                    .hub_json_with_timeout(
-                        Some(&hub_pid),
-                        Method::GET,
-                        "/api/health",
-                        None,
-                        HubAuthMode::Bearer,
-                        Duration::from_secs(5),
-                    )
-                    .await
-                {
+                if let Some(ref h) = health {
                     let running = h
                         .get("active")
                         .or_else(|| h.get("active_sessions"))
@@ -1272,8 +1284,8 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
                     }
                 }
             }
-            if state.mirror_hub_url().is_some() {
-                let _ = state
+            if state.mirror_hub_url().is_some() || supports_hub_restart_api {
+                let started = state
                     .hub_json(
                         Some(&hub_pid),
                         Method::POST,
@@ -1282,6 +1294,110 @@ async fn dispatch_servers_and_hub(state: &Arc<DesktopHostState>, channel: &str, 
                         HubAuthMode::NativeAdmin,
                     )
                     .await?;
+                if let Some(job_id) = started
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let path = format!("/api/admin/remote-servers/deploy/{}", pct_encode(job_id));
+                    let started_at = Instant::now();
+                    let build_timeout = Duration::from_secs(45 * 60);
+                    let mut unanswered_since: Option<Instant> = None;
+                    loop {
+                        if started_at.elapsed() > build_timeout {
+                            return Err(anyhow!("Hub rebuild before restart timed out."));
+                        }
+                        match state
+                            .hub_json_with_status(
+                                Some(&hub_pid),
+                                Method::GET,
+                                &path,
+                                None,
+                                HubAuthMode::NativeAdmin,
+                            )
+                            .await
+                        {
+                            Ok((status, parsed)) if (200..300).contains(&status) => {
+                                unanswered_since = None;
+                                if let Some(err) = parsed
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    return Err(anyhow!("{err}"));
+                                }
+                                let restarting = parsed
+                                    .get("restarting")
+                                    .and_then(|v| v.as_bool())
+                                    == Some(true);
+                                let done =
+                                    parsed.get("done").and_then(|v| v.as_bool()) == Some(true);
+                                if restarting || done {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                            // 404 means the hub/worker already restarted and cleared in-memory jobs.
+                            Ok((404, _)) => break,
+                            Ok((status, parsed)) if matches!(status, 502 | 503 | 504) => {
+                                let since = *unanswered_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() > HUB_DEPLOY_NO_ANSWER_WINDOW {
+                                    return Err(anyhow!(
+                                        "Hub did not answer during rebuild ({})",
+                                        DesktopHostState::format_hub_error(status, &parsed)
+                                    ));
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                            Ok((status, parsed)) => {
+                                return Err(anyhow!(
+                                    "{}",
+                                    DesktopHostState::format_hub_error(status, &parsed)
+                                ));
+                            }
+                            Err(err) => {
+                                let since = *unanswered_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() > HUB_DEPLOY_NO_ANSWER_WINDOW {
+                                    return Err(anyhow!(
+                                        "Hub did not answer during rebuild: {err}"
+                                    ));
+                                }
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(prev) = previous_instance_id {
+                    let deadline = Instant::now() + HUB_DEPLOY_NO_ANSWER_WINDOW;
+                    loop {
+                        if let Ok(h) = state
+                            .hub_json_with_timeout(
+                                Some(&hub_pid),
+                                Method::GET,
+                                "/api/health",
+                                None,
+                                HubAuthMode::Bearer,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                        {
+                            let current = h
+                                .get("server_instance_id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty());
+                            if current.is_some_and(|c| c != prev) {
+                                break;
+                            }
+                        }
+                        if Instant::now() > deadline {
+                            return Err(anyhow!(
+                                "The hub did not come back within 2 minutes of its restart."
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
             } else {
                 let kickstarted = launchctl_kickstart_local_server(true).unwrap_or(false);
                 if !kickstarted {

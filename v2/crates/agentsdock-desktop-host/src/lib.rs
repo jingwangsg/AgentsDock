@@ -3579,4 +3579,111 @@ mod tests {
         state.shutdown();
         srv_task.abort();
     }
+
+    #[tokio::test]
+    async fn hub_restart_local_server_follows_build_job_and_surfaces_compile_errors() {
+        use axum::{routing::{get, post}, Json, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::TcpListener;
+
+        let fail_build = Arc::new(AtomicBool::new(true));
+        let instance_id = Arc::new(parking_lot::Mutex::new("boot-1".to_string()));
+        let inst_h = Arc::clone(&instance_id);
+        let fail_r = Arc::clone(&fail_build);
+        let inst_j = Arc::clone(&instance_id);
+
+        let app = Router::new()
+            .route(
+                "/api/health",
+                get(move || {
+                    let inst = inst_h.lock().clone();
+                    async move {
+                        Json(json!({
+                            "ok": true,
+                            "active": [],
+                            "server_instance_id": inst,
+                            "capabilities": {
+                                "remote_servers_v1": { "update_all_hub_first": true }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/admin/remote-servers/hub/restart",
+                post(move || {
+                    let fail = fail_r.load(Ordering::SeqCst);
+                    async move {
+                        (
+                            axum::http::StatusCode::ACCEPTED,
+                            Json(json!({
+                                "restarting": true,
+                                "job_id": if fail { "job-fail" } else { "job-ok" }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/admin/remote-servers/deploy/:job_id",
+                get(move |axum::extract::Path(job_id): axum::extract::Path<String>| {
+                    let inst = Arc::clone(&inst_j);
+                    async move {
+                        if job_id == "job-fail" {
+                            Json(json!({
+                                "job_id": job_id,
+                                "phase": "hub-restart",
+                                "done": true,
+                                "restarting": false,
+                                "error": "Rust build failed for darwin-arm64: E0425",
+                                "log": [],
+                                "server": null
+                            }))
+                        } else {
+                            *inst.lock() = "boot-2".to_string();
+                            Json(json!({
+                                "job_id": job_id,
+                                "phase": "restart",
+                                "done": true,
+                                "restarting": true,
+                                "error": null,
+                                "log": [],
+                                "server": null
+                            }))
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DesktopHostState::new(
+            tmp.path().join("userdata"),
+            tmp.path().join("renderer"),
+            "test-bridge-token".into(),
+            Some(format!("http://127.0.0.1:{}", addr.port())),
+            Some("test-token".into()),
+        )
+        .unwrap();
+
+        let err = ipc::dispatch_ipc(&state, "hub:restart-local-server", &[json!(false)])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("E0425"), "unexpected error: {err}");
+
+        fail_build.store(false, Ordering::SeqCst);
+        let ok = ipc::dispatch_ipc(&state, "hub:restart-local-server", &[json!(false)])
+            .await
+            .unwrap();
+        assert_eq!(ok, json!({ "restarted": true, "running": 0 }));
+        assert_eq!(*instance_id.lock(), "boot-2");
+
+        state.shutdown();
+        srv_task.abort();
+    }
 }

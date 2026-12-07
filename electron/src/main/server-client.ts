@@ -1077,7 +1077,7 @@ export class AgentServerClient {
     return this.privilegedNativeRequest('/api/admin/remote-servers/update-all', { method: 'POST', body: JSON.stringify({ force, hub_first: true }) })
   }
   /** The hub restarts itself through launchd; a Mac mirroring it cannot reach that Mac's launchctl. */
-  restartHub(): Promise<{ restarting: boolean }> {
+  restartHub(): Promise<{ restarting: boolean; job_id?: string }> {
     return this.privilegedNativeRequest('/api/admin/remote-servers/hub/restart', { method: 'POST' })
   }
   /**

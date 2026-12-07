@@ -2252,10 +2252,39 @@ export class AppService {
   private async restartHubAndAwaitNewInstance(hub: PublicServerProfile): Promise<void> {
     const client = this.clientFactory(hub.serverUrl, await this.settings.accessTokenForConnectionAsync(hub.id))
     try {
-      const previous = await hubInstanceId(client)
-      // load-bearing: a mirrored hub runs on the other Mac, out of reach of this Mac's launchctl.
-      if (this.settings.mirrorHubUrl()) await client.restartHub()
-      else await startLocalServerAgent(true)
+      const health = await client.health().catch(() => null)
+      const previous = health?.server_instance_id ?? null
+      // load-bearing: a mirrored hub runs on the other Mac, out of reach of this Mac's launchctl; a local hub that
+      // advertises `update_all_hub_first` also owns `/hub/restart` so it can rebuild Rust from the main worktree first.
+      if (this.settings.mirrorHubUrl() || health?.capabilities?.remote_servers_v1?.update_all_hub_first) {
+        const started = await client.restartHub()
+        if (started.job_id) {
+          const buildDeadline = Date.now() + 45 * 60_000
+          let unansweredUntil = 0
+          for (;;) {
+            const sent = Date.now()
+            let status: RemoteServerDeployJob
+            try {
+              status = await client.remoteDeployStatus(started.job_id)
+            } catch (error) {
+              // 404 means the hub/worker already restarted and cleared in-memory jobs.
+              if (error instanceof ServerError && error.status === 404) break
+              if (error instanceof ServerError && error.status < 500) throw error
+              unansweredUntil ||= sent + HUB_NO_ANSWER_MS
+              if (sent > unansweredUntil) throw new Error(t('hub.jobNoAnswer', { minutes: HUB_NO_ANSWER_MS / 60_000, error: errorText(error) }))
+              await new Promise(resolve => setTimeout(resolve, 1_000))
+              continue
+            }
+            unansweredUntil = 0
+            if (status.error) throw new Error(status.error)
+            if (status.restarting || status.done) break
+            if (Date.now() > buildDeadline) throw new Error('Hub rebuild before restart timed out.')
+            await new Promise(resolve => setTimeout(resolve, 1_000))
+          }
+        }
+      } else {
+        await startLocalServerAgent(true)
+      }
       await this.awaitNewHubInstance(client, previous)
     } finally {
       client.dispose()

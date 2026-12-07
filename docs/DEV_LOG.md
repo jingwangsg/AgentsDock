@@ -1,5 +1,19 @@
 # Public development log
 
+## 2026-12-08 — On-demand Rust server rebuild from the main worktree during Redeploy, Update & redeploy all, and Hub Restart
+
+- **Main-worktree on-demand Rust builder (`server/rust_release_builder.py`, `server/remote_servers.py`, `server/README.md`):**
+  - Added `server/rust_release_builder.py`, gated by `AGENTSDOCK_ENABLE_RUST_AUTO_BUILD=1` (with `AGENTSDOCK_RUST_HUB_BIN` for the installed local Rust hub binary and optional `AGENTSDOCK_RUST_SOURCE_DIR` override). By default it resolves the `refs/heads/main` git worktree via `git worktree list --porcelain` even when invoked from a linked worktree.
+  - Computes a content SHA-256 fingerprint across `v2/Cargo.toml`, `v2/Cargo.lock`, `v2/.cargo/`, `v2/crates/{agentsdock-proto,agentsdock-core,agentsdock-server-rs}`, compile-time embedded `server/canvas_runtime/` assets, target key, and toolchain version; skips compilation when the installed binary and its `.build-meta.json` sidecar match; serializes concurrent builds per target with per-loop `asyncio.Lock` and cross-process `fcntl.flock`; builds natively via `cargo` for host targets or cross-compiles Linux `x86_64` / `aarch64` (`glibc 2.28`) via `cargo-zigbuild` (`zig`) with `--remap-path-prefix`; and installs binaries atomically without disturbing running processes or overwriting existing binaries on compiler error.
+  - Wired on-demand rebuilds into single-remote `Deploy` / `Redeploy`, `Update & redeploy all` (Hub before restart and Linux remotes after restart), and `POST /api/admin/remote-servers/hub/restart` (returning a trackable `job_id` so build failures abort before `launchctl` restart and surface compiler diagnostics).
+- **Desktop Hub Restart wiring (`v2/crates/agentsdock-desktop-host/src/ipc.rs`, `electron/src/main/server-client.ts`, `electron/src/main/service.ts`):**
+  - Updated `hub:restart-local-server` and `restartHubAndAwaitNewInstance` to route local Hub restarts through `POST /api/admin/remote-servers/hub/restart` whenever `/api/health` advertises `remote_servers_v1.update_all_hub_first`, poll any returned `job_id` to surface build errors immediately before awaiting a new `server_instance_id`, and retain direct `launchctl` fallback when the Hub is unreachable or legacy.
+- **Verification:**
+  - Source / branch: `main` (on top of `5f8ab6c3`).
+  - Automated suites: Python `test_rust_release_builder.py` (`6/6` passed covering linked-worktree resolution, `server/canvas_runtime/` fingerprint invalidation, concurrent build deduplication, atomic replacement, compile-error preservation, remote `_deploy`, `_update_all`, and `/hub/restart` HTTP flow); `test_remote_servers.py` (`125/127` passed; the 2 failures are pre-existing unrelated proxy client-close and `_update_clis` retry assertions); Electron `tsc --noEmit`, `server-client.test.ts` (`217/217`), and `service.test.ts` Hub restart suite (`6/6`, full file `534/535` with 1 unrelated `umask 077` clipboard temp-dir test); Rust `cargo test -p agentsdock-desktop-host` (`27/27`, including `hub_restart_local_server_follows_build_job_and_surfaces_compile_errors`).
+  - Real end-to-end 3-target builder check against the `main` worktree into an isolated temp directory: verified linked-worktree resolution to `main`, `linux-x86_64` (`32.8 MB`, `GLIBC_2.28`, `privacy_hits=0`, repeat cache hit `0.67s`), `linux-aarch64` (`28.6 MB`, `GLIBC_2.28`, `privacy_hits=0`, repeat cache hit `4.56s`), and `darwin-arm64` (`28.5 MB`, `privacy_hits=0`, repeat cache hit `0.53s`).
+  - Remaining boundaries: live Hub and SSH worker services were not restarted and live remote servers were not redeployed; desktop `.pkg` / Android `.apk` packages were not rebuilt or installed.
+
 ## 2026-12-08 — Restore automatic and agent-driven session titling in Rust v2 server
 
 - **Title ownership, immediate prompt fallback, native metadata sync, and background generation (`agentsdock-server-rs`):**

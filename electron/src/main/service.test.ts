@@ -11761,6 +11761,45 @@ describe('server profile lifecycle', () => {
     expect(startLocalServerAgent).not.toHaveBeenCalled()
   })
 
+  it('restarts a local hub through /hub/restart when supported, following build jobs and surfacing compile errors', async () => {
+    let instance = 'boot-1'
+    let failBuild = true
+    const hub = Object.assign(
+      fakeClient({
+        health: async () => ({
+          ok: true,
+          active: [],
+          server_instance_id: instance,
+          capabilities: { remote_servers_v1: { ...hubRemotesCapability(), update_all_hub_first: true } }
+        })
+      }),
+      {
+        restartHub: vi.fn(async () => ({ restarting: true, job_id: failBuild ? 'job-fail' : 'job-ok' })),
+        remoteDeployStatus: vi.fn(async (jobId: string) => {
+          if (jobId === 'job-fail') {
+            return { job_id: jobId, phase: 'hub-restart', done: true, restarting: false, error: 'Rust build failed: E0425', log: [], server: null }
+          }
+          instance = 'boot-2'
+          return { job_id: jobId, phase: 'restart', done: true, restarting: true, error: null, log: [], server: null }
+        })
+      }
+    )
+    const { service, settings } = createProfileService({
+      'http://a.test:7850': [fakeClient(), fakeClient()],
+      [DEFAULT_SERVER_URL]: Array(16).fill(hub)
+    })
+    settings.updateProfile('b', { name: 'Hub', serverUrl: DEFAULT_SERVER_URL })
+    vi.mocked(startLocalServerAgent).mockReset()
+
+    await expect(service.restartLocalHub(false)).rejects.toThrow('Rust build failed: E0425')
+    expect(startLocalServerAgent).not.toHaveBeenCalled()
+
+    failBuild = false
+    await expect(service.restartLocalHub(false)).resolves.toEqual({ restarted: true, running: 0 })
+    expect(hub.restartHub).toHaveBeenCalledTimes(2)
+    expect(startLocalServerAgent).not.toHaveBeenCalled()
+  })
+
   it('in mirror mode never offers this Mac\'s token files to the other Mac\'s hub', async () => {
     const macA = 'http://mac-a.tailnet.ts.net:7850'
     const { settings } = profileSettings(undefined, true)

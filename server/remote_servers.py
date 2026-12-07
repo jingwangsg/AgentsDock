@@ -46,6 +46,7 @@ import gemini_gateway
 import hub_antigravity_skills
 import hub_provider_auth
 import remote_deploy_drain
+import rust_release_builder
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
@@ -2740,7 +2741,7 @@ class RemoteServerManager:
 
         self._hub_restart = asyncio.create_task(restart(), name="hub-restart")
 
-    async def request_hub_restart(self, hub_restart: Callable[..., Awaitable[str | None]]) -> None:
+    async def request_hub_restart(self, hub_restart: Callable[..., Awaitable[str | None]]) -> DeployJob | None:
         """Atomically reserve the hub restart slot across the launchd ownership probe so concurrent callers cannot double-kickstart."""
         if self.job_running():
             raise HTTPException(status_code=409, detail="A remote deployment is running; restart the hub after it finishes.")
@@ -2756,7 +2757,43 @@ class RemoteServerManager:
                 raise HTTPException(status_code=409, detail=error)
             if self._stopping:
                 raise HTTPException(status_code=409, detail=HUB_RESTART_PENDING)
+            if rust_release_builder.auto_build_enabled() and rust_release_builder.configured_hub_binary() is not None:
+                job = DeployJob(job_id=secrets.token_hex(8))
+                self.jobs[job.job_id] = job
+                del_ids = [job_id for job_id, old in list(self.jobs.items()) if old.done][:-20]
+                for job_id in del_ids:
+                    self.jobs.pop(job_id, None)
+
+                async def build_and_restart() -> None:
+                    try:
+                        await rust_release_builder.ensure_local_hub_binary(
+                            fallback_repo_root=self.source_dir.parent,
+                            on_progress=lambda msg: job.progress("hub-restart", msg),
+                        )
+                        job.progress("restart", "Restarting the hub…")
+                        job.restarting = True
+                        restart_err = await self._restart_hub(hub_restart)
+                        if restart_err:
+                            logger.warning("the hub's restart was not asked for: %s", restart_err)
+                            job.restarting = False
+                            job.error = restart_err
+                            job.progress("restart", restart_err)
+                    except asyncio.CancelledError:
+                        job.error = "Hub restart cancelled."
+                        job.progress(job.phase, job.error)
+                    except Exception as exc:  # noqa: BLE001 - surfaced to the polling client
+                        job.error = str(exc) or exc.__class__.__name__
+                        job.progress(job.phase, job.error)
+                        logger.warning("hub rebuild before restart failed: %s", job.error)
+                    finally:
+                        job.done = True
+
+                task = asyncio.create_task(build_and_restart(), name=f"hub-restart:{job.job_id}")
+                job.task = task
+                self._hub_restart = task
+                return job
             self.restart_hub_later(hub_restart)
+            return None
         finally:
             self._hub_restart_probing = False
 
@@ -2988,6 +3025,11 @@ class RemoteServerManager:
                     hub_failures.append(restart_error)
                     job.progress("hub-restart", f"{restart_error} The remote servers are redeployed without it.")
                 else:
+                    if rust_release_builder.auto_build_enabled() and rust_release_builder.configured_hub_binary() is not None:
+                        await rust_release_builder.ensure_local_hub_binary(
+                            fallback_repo_root=self.source_dir.parent,
+                            on_progress=lambda msg: hub.progress("hub-restart", msg),
+                        )
                     job.progress("hub-restart", "Restarting the hub…")
                     # Before launchd is asked: the process it starts has to find the record.
                     self._save_update_all(job, "restart", force, restart_requested_at, targets)
@@ -3048,6 +3090,14 @@ class RemoteServerManager:
                     restart_error = await hub_restart(kick=False)
                 except HubRestartUnknown as exc:
                     restart_error = str(exc)
+                if not restart_error and rust_release_builder.auto_build_enabled() and rust_release_builder.configured_hub_binary() is not None:
+                    try:
+                        await rust_release_builder.ensure_local_hub_binary(
+                            fallback_repo_root=self.source_dir.parent,
+                            on_progress=lambda msg: hub.progress("hub-restart", msg),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - report hub build failure without kicking launchd
+                        restart_error = str(exc) or exc.__class__.__name__
                 finish(hub, [*hub.cli_failures, *([restart_error] if restart_error else [])])
                 # load-bearing: the restart line is this job's last one. An app from before hub_first reads a
                 # hub that stops answering after a line of phase "restart" as the end of the update.
@@ -3187,6 +3237,14 @@ class RemoteServerManager:
                 if system != "linux" or arch not in ("x86_64", "aarch64"):
                     raise RuntimeError(f"No Rust remote package for {system}/{arch}.")
                 binary = Path(rust_dir) / f"agentsdock-server-rs-linux-{arch}"
+                if rust_release_builder.auto_build_enabled():
+                    await rust_release_builder.ensure_remote_rust_binary(
+                        system=system,
+                        arch=arch,
+                        dest=binary,
+                        fallback_repo_root=self.source_dir.parent,
+                        on_progress=lambda msg: job.progress("download", msg),
+                    )
                 if not binary.is_file():
                     raise RuntimeError(f"The hub has no Rust remote package for {system}/{arch}.")
                 job.progress("download", f"Uploading the Rust AgentsServer for {system}/{arch} to {ssh_host}…")
@@ -4384,8 +4442,8 @@ def register_remote_server_routes(
         """Restart this hub through launchd: a desktop mirroring it from another Mac cannot run launchctl here."""
         authorize_admin(request)
         # Two Macs can manage this hub: a restart would end a deploy the other one started.
-        await manager.request_hub_restart(hub_restart)
-        return {"restarting": True}
+        job = await manager.request_hub_restart(hub_restart)
+        return {"restarting": True, **({"job_id": job.job_id} if job is not None else {})}
 
     @app.post(f"{ADMIN_PATH}/{{remote_id}}/redeploy", status_code=202)
     async def remote_servers_redeploy(request: Request, remote_id: str, body: RedeployRequest | None = None) -> Any:

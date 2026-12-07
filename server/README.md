@@ -129,6 +129,8 @@ On Unix, set `AGENTSDOCK_SSH_WORKER_DIR` on the Rust hub to a private directory 
 
 For Rust targets, set `AGENTSDOCK_REMOTE_RUST_RELEASE_DIR` in the worker environment. Place the selected Linux release binary there as `agentsdock-server-rs-linux-x86_64` or `agentsdock-server-rs-linux-aarch64`. Deploy and Redeploy verify the SHA-256 digest, start a canary and check its identity and histories before replacing the service. The remote needs a working systemd user manager. The Python state remains in `state/`, the Rust service uses `rust-state/`, and `rust-releases/rollback-*` retains the launch configuration. A reinstall of the same running Rust release retains its state.
 
+To rebuild Rust binaries on demand from the `main` git worktree during Redeploy, Deploy, Update & redeploy all, and Hub Restart, set `AGENTSDOCK_ENABLE_RUST_AUTO_BUILD=1` (and `AGENTSDOCK_RUST_HUB_BIN` to the installed local Rust hub binary path; optionally override the source root with `AGENTSDOCK_RUST_SOURCE_DIR`). The builder hashes the Rust workspace and embedded `server/canvas_runtime/` inputs alongside the target and toolchain version, skips compilation when the installed binary and its `.build-meta.json` sidecar match, and otherwise builds natively with `cargo` (host target) or cross-compiles Linux targets with `cargo-zigbuild` (`zig`) before atomically replacing the target binary.
+
 ## Updating
 
 For the default server installed from a checkout:
