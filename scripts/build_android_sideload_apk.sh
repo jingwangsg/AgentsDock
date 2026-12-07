@@ -59,10 +59,12 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
 export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
 # The debug keystore of the generated project: every local sideload build so far carries its certificate, and
 # Android refuses to install a package over one signed with another. Gradle refuses release tasks without the four.
-export AGENTSDOCK_ANDROID_KEYSTORE_PATH="$PROJECT/android/app/debug.keystore"
-export AGENTSDOCK_ANDROID_KEYSTORE_PASSWORD=android
-export AGENTSDOCK_ANDROID_KEY_ALIAS=androiddebugkey
-export AGENTSDOCK_ANDROID_KEY_PASSWORD=android
+if [[ -z "${AGENTSDOCK_ANDROID_KEYSTORE_PATH:-}" ]]; then
+  export AGENTSDOCK_ANDROID_KEYSTORE_PATH="$PROJECT/android/app/debug.keystore"
+  export AGENTSDOCK_ANDROID_KEYSTORE_PASSWORD=android
+  export AGENTSDOCK_ANDROID_KEY_ALIAS=androiddebugkey
+  export AGENTSDOCK_ANDROID_KEY_PASSWORD=android
+fi
 
 (cd android && ./gradlew --no-daemon -q assembleSideloadRelease)
 

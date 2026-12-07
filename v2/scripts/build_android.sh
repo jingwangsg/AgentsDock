@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MOBILE="$ROOT/../mobile-react"
 DIST="$ROOT/dist"
 APK_OUT="$DIST/AgentsDock-2.0.0-android-arm64.apk"
 
@@ -27,7 +28,7 @@ echo "==> [1/4] Cross-compiling Rust JNI libagentsdock_core.so (aarch64-linux-an
   export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384 --remap-path-prefix=${ROOT}=/workspace --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup --remap-path-prefix=${HOME}=/src"
   cargo build --profile release-client --target aarch64-linux-android -p agentsdock-android-jni
 )
-SO_OUT="$ROOT/android/app/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
+SO_OUT="$MOBILE/modules/agentsdock-rust-core/android/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
 cp "$ROOT/target/aarch64-linux-android/release-client/libagentsdock_core.so" "$SO_OUT"
 ls -lh "$SO_OUT"
 python3 - "$SO_OUT" <<'PY'
@@ -60,31 +61,33 @@ print(f'Verified 16 KB ELF alignment ({load_count} PT_LOAD segments >= 0x4000): 
 PY
 
 if [[ "${BUILD_SO_ONLY:-0}" == "1" ]]; then
+  cp "$SO_OUT" "$ROOT/android/app/src/main/jniLibs/arm64-v8a/libagentsdock_core.so"
   echo "SUCCESS: Built and verified $SO_OUT (BUILD_SO_ONLY=1)"
   exit 0
 fi
 
-echo "==> [2/4] Running Android Kotlin JUnit parity tests..."
-(cd "$ROOT/android" && ./gradlew testDebugUnitTest --no-daemon)
-
-echo "==> [3/4] Assembling signed sideloadable APK..."
-if [[ -n "${AGENTSDOCK_RELEASE_STORE_FILE:-${AGENTSDOCK_ANDROID_KEYSTORE_PATH:-}}" ]]; then
-  (cd "$ROOT/android" && ./gradlew assembleRelease --no-daemon)
-  BUILT_APK="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
-else
-  (cd "$ROOT/android" && ./gradlew assembleSideload --no-daemon)
-  BUILT_APK="$ROOT/android/app/build/outputs/apk/sideload/app-sideload.apk"
+echo "==> Building the React Native sideload UI with the Rust JNI library..."
+if [[ -n "${AGENTSDOCK_RELEASE_STORE_FILE:-}" ]]; then
+  export AGENTSDOCK_ANDROID_KEYSTORE_PATH="$AGENTSDOCK_RELEASE_STORE_FILE"
+  export AGENTSDOCK_ANDROID_KEYSTORE_PASSWORD="$AGENTSDOCK_RELEASE_STORE_PASSWORD"
+  export AGENTSDOCK_ANDROID_KEY_ALIAS="$AGENTSDOCK_RELEASE_KEY_ALIAS"
+  export AGENTSDOCK_ANDROID_KEY_PASSWORD="$AGENTSDOCK_RELEASE_KEY_PASSWORD"
+elif [[ -z "${AGENTSDOCK_ANDROID_KEYSTORE_PATH:-}" ]]; then
+  # Local v2 build 200 used Gradle's default debug certificate; retain its upgrade path.
+  export AGENTSDOCK_ANDROID_KEYSTORE_PATH="${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore"
+  export AGENTSDOCK_ANDROID_KEYSTORE_PASSWORD=android AGENTSDOCK_ANDROID_KEY_PASSWORD=android
+  export AGENTSDOCK_ANDROID_KEY_ALIAS=androiddebugkey
 fi
-[[ -f "$BUILT_APK" ]] || { echo "APK not found after gradle build" >&2; exit 1; }
-cp "$BUILT_APK" "$APK_OUT"
-
-echo "==> [4/4] Verifying APK contents & JNI .so packaging..."
-unzip -l "$APK_OUT" | grep "lib/arm64-v8a/libagentsdock_core.so"
+"$ROOT/../scripts/build_android_sideload_apk.sh" --no-bump
+BUILT_APK="$MOBILE/android/app/build/outputs/apk/sideload/release/app-sideload-release.apk"
 BUILD_TOOLS=("$ANDROID_HOME"/build-tools/*)
-APKSIGNER="${BUILD_TOOLS[-1]}/apksigner"
-if [[ -x "$APKSIGNER" ]]; then
-  "$APKSIGNER" verify --print-certs "$APK_OUT"
+"${BUILD_TOOLS[-1]}/apksigner" verify "$BUILT_APK"
+# Both clients ship the Rust library. Only the original UI ships the RN bundle and launcher.
+"${BUILD_TOOLS[-1]}/aapt2" dump badging "$BUILT_APK" | grep -F "launchable-activity: name='com.zhengyiluo.agentsdock.MainActivity'"
+unzip -t "$BUILT_APK" assets/index.android.bundle lib/arm64-v8a/libagentsdock_core.so
+if strings "$SO_OUT" | grep '/Users/' >/dev/null; then
+  echo "Personal build path in Rust JNI library" >&2
+  exit 1
 fi
-
+cp "$BUILT_APK" "$APK_OUT"
 ls -lh "$APK_OUT"
-echo "SUCCESS: Built and verified $APK_OUT"

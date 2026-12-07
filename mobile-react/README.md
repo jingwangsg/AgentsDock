@@ -66,6 +66,10 @@ installation. Do not edit it manually.
 
 ## Local Android sideload package
 
+On the Rust branch, run `./v2/scripts/build_android_v2_apk.sh` from the repository
+root to rebuild the Rust JNI core and package it with this React Native UI. The
+v2 sideload uses the same local signing key as build 200 for in-place updates.
+
 On a Mac with Homebrew's `openjdk@17` and Android command-line tools, once
 `pnpm exec expo prebuild --platform android` has generated `android/`, from the
 repository root:

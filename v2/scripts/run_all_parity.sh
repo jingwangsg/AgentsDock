@@ -22,7 +22,7 @@ echo "[Step 3/6] Native macOS Swift 6 tests + AgentsDock.app + signed .pkg..."
 "$ROOT/scripts/build_macos.sh"
 
 echo ""
-echo "[Step 4/6] Native Android JNI (.so) + Kotlin JUnit tests + signed .apk..."
+echo "[Step 4/6] Android Rust JNI, React Native UI and signed sideload APK..."
 "$ROOT/scripts/build_android.sh"
 
 echo ""
