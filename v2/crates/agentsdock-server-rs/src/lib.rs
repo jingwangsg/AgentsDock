@@ -19,6 +19,7 @@ pub mod gemini_history;
 pub mod gemini_skills;
 pub mod group_chats_api;
 pub mod helper_cli;
+pub mod provider_mcp;
 pub mod host_monitor;
 pub mod http_compat;
 pub mod hub_provider_auth;

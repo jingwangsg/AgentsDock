@@ -751,7 +751,6 @@ impl QueueCoordinator {
                 match crate::gemini_acp::steer_gemini_turn(session_id, steer_input).await {
                     Ok(res) => {
                         let remaining = {
-                            let _guard = lock.lock().await;
                             let mut q = self.queues.lock();
                             if let Some(list) = q.get_mut(session_id) {
                                 if let Some(idx) = list.iter().position(|t| t.id == queued_id) {
@@ -796,6 +795,12 @@ impl QueueCoordinator {
                     }
                 }
             } else if steer_only {
+                drop(_in_flight_guard);
+                // load-bearing: release `in_flight_run_now` before checking idle drain so a turn
+                // finishing during admission never leaves the queued item stranded.
+                if !self.stop_fences.lock().contains(session_id) && !self.store.is_session_running(session_id) {
+                    let _ = self.drain_next_queued_turn(session_id).await;
+                }
                 return Ok(TurnReceipt {
                     status_code: StatusCode::OK.as_u16(),
                     body: serde_json::json!({ "ok": false, "deferred": true, "queued_id": queued_id }),

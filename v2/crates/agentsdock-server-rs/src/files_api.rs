@@ -86,13 +86,15 @@ impl FilesStore {
         dest_dir: &FsPath,
         mut meta: AgentFile,
         kind: &str,
+        run_id: Option<String>,
+        extra_fields: BTreeMap<String, Value>,
     ) -> Result<(AgentFile, Event), (StatusCode, String)> {
         let (event_type, extra_key) = if kind == "artifact" { ("artifact_created", "artifact") } else { ("file_uploaded", "file") };
-        let mut extra = BTreeMap::new();
+        let mut extra = extra_fields;
         extra.insert(extra_key.into(), serde_json::to_value(&meta).unwrap_or(Value::Null));
         let ev = self.store.append_event(
             session_id,
-            Event { event_type: event_type.into(), file_ids: vec![meta.id.clone()], extra, ..Default::default() },
+            Event { event_type: event_type.into(), run_id, file_ids: vec![meta.id.clone()], extra, ..Default::default() },
             4096,
         ).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         meta.event_id = Some(ev.id.clone());
@@ -113,6 +115,56 @@ impl FilesStore {
         title: Option<String>,
         text: Option<String>,
     ) -> Result<(AgentFile, Event), (StatusCode, String)> {
+        self.register_file_from_disk_inner(
+            session_id,
+            None,
+            source_path,
+            filename_override,
+            content_type_override,
+            kind,
+            title,
+            text,
+            BTreeMap::new(),
+        )
+    }
+
+    pub fn register_artifact_for_run(
+        &self,
+        session_id: &str,
+        run_id: Option<String>,
+        source_path: &FsPath,
+        filename_override: Option<&str>,
+        content_type_override: Option<&str>,
+        title: Option<String>,
+        text: Option<String>,
+        extra_fields: BTreeMap<String, Value>,
+    ) -> Result<(AgentFile, Event), (StatusCode, String)> {
+        self.register_file_from_disk_inner(
+            session_id,
+            run_id,
+            source_path,
+            filename_override,
+            content_type_override,
+            "artifact",
+            title,
+            text,
+            extra_fields,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_file_from_disk_inner(
+        &self,
+        session_id: &str,
+        run_id: Option<String>,
+        source_path: &FsPath,
+        filename_override: Option<&str>,
+        content_type_override: Option<&str>,
+        kind: &str,
+        title: Option<String>,
+        text: Option<String>,
+        extra_fields: BTreeMap<String, Value>,
+    ) -> Result<(AgentFile, Event), (StatusCode, String)> {
         if !source_path.is_file() {
             return Err((StatusCode::NOT_FOUND, format!("source file not found: {}", source_path.display())));
         }
@@ -120,7 +172,8 @@ impl FilesStore {
             .or_else(|| source_path.file_name().and_then(|n| n.to_str()).map(ToString::to_string))
             .unwrap_or_else(|| "artifact.bin".into());
         let filename = sanitize_filename(&decode_rfc5987_filename(&raw_name));
-        let file_id = format!("file_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let prefix = if kind == "artifact" { "art" } else { "file" };
+        let file_id = format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..16]);
         let dest_dir = self.file_dir(session_id, &file_id);
         std::fs::create_dir_all(&dest_dir).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let dest_path = dest_dir.join(&filename);
@@ -147,7 +200,7 @@ impl FilesStore {
             source_path: Some(source_path.to_string_lossy().to_string()), kind: Some(kind.to_string()),
             title, text, source: Some(kind.to_string()), event_id: None, seq: None, event_seq: None, extra: BTreeMap::new(),
         };
-        self.commit_file_record(session_id, &dest_dir, meta, kind)
+        self.commit_file_record(session_id, &dest_dir, meta, kind, run_id, extra_fields)
     }
 
     pub fn list_session_files(&self, session_id: &str) -> Vec<AgentFile> {
@@ -351,7 +404,7 @@ async fn upload_file_route(
         source_path: None, kind: Some("upload".into()), title: None, text: None,
         source: Some("upload".into()), event_id: None, seq: None, event_seq: None, extra: BTreeMap::new(),
     };
-    match st.commit_file_record(&session_id, &dest_dir, meta, "upload") {
+    match st.commit_file_record(&session_id, &dest_dir, meta, "upload", None, BTreeMap::new()) {
         Ok((file_meta, _)) => Json(serde_json::json!({ "file": file_meta })).into_response(),
         Err((status, msg)) => json_error(status, msg),
     }

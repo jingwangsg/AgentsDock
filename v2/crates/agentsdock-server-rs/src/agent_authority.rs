@@ -8,7 +8,6 @@
 use crate::auth_middleware::{constant_time_eq_str, ApiError};
 use crate::store::ServerStore;
 use crate::surfaces_folders::default_state_dir;
-use agentsdock_proto::Event;
 use anyhow::{anyhow, Result};
 use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -531,25 +530,74 @@ async fn publish_artifacts_handler(State(st): State<AuthorityAppState>, AxumPath
         if existing.publication_digest != digest { return ApiError::detail(StatusCode::CONFLICT, "publication_id reused with different files").into_response(); }
         return (StatusCode::OK, Json(json!({ "ok": true, "chat_id": session_id, "publication_id": pub_id, "run_id": existing.run_id, "receipts": existing.receipts }))).into_response();
     }
-    let mut receipts = Vec::with_capacity(body.files.len());
+    let mut normalized: Vec<(PathBuf, Option<String>, Option<String>, Option<String>, Option<String>)> =
+        Vec::with_capacity(body.files.len());
     for entry in &body.files {
-        let raw_path = match entry { Value::String(s) => s.as_str(), Value::Object(o) => o.get("path").and_then(Value::as_str).unwrap_or(""), _ => "" };
+        let (raw_path, filename, content_type, title, text) = match entry {
+            Value::String(s) => (s.trim(), None, None, None, None),
+            Value::Object(o) => {
+                let path = o.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                let filename = o.get("filename").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                let content_type = o.get("content_type").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                let title = o.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                let text = o.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+                (path, filename, content_type, title, text)
+            }
+            _ => ("", None, None, None, None),
+        };
         let path = Path::new(raw_path);
-        if !path.is_absolute() || !path.is_file() {
+        if raw_path.is_empty() || !path.is_absolute() || !path.is_file() {
             return ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, format!("artifact must be an existing absolute file: {raw_path}")).into_response();
         }
-        let data = match fs::read(path) { Ok(d) => d, Err(e) => return ApiError::detail(StatusCode::UNPROCESSABLE_ENTITY, format!("failed to read artifact: {e}")).into_response() };
-        let (file_sha, file_id) = (sha256_hex(&data), format!("file_{}", &Uuid::new_v4().simple().to_string()[..16]));
-        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("artifact").to_string();
-        let extra = BTreeMap::from([
-            ("publication_id".into(), json!(pub_id)), ("publication_digest".into(), json!(digest)),
-            ("file_id".into(), json!(file_id)), ("filename".into(), json!(filename)),
-            ("path".into(), json!(raw_path)), ("sha256".into(), json!(file_sha)), ("size".into(), json!(data.len())),
-        ]);
-        let ev = Event { event_type: "artifact_published".into(), run_id: Some(cap.run_id.clone()), file_ids: vec![file_id.clone()], extra, ..Default::default() };
-        let committed = match st.store.append_event(&session_id, ev, 32 * 1024) { Ok(c) => c, Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response() };
-        receipts.push(json!({ "event_id": committed.id, "event_seq": committed.seq, "file_id": file_id, "filename": filename, "path": raw_path, "size": data.len(), "sha256": file_sha }));
+        normalized.push((path.to_path_buf(), filename, content_type, title, text));
     }
+
+    let store_bg = st.store.clone();
+    let state_dir_bg = st.registry.state_dir.clone();
+    let sid_bg = session_id.clone();
+    let run_id_bg = cap.run_id.clone();
+    let pub_id_bg = pub_id.clone();
+    let digest_bg = digest.clone();
+    let total_count = normalized.len();
+    let receipts = match tokio::task::spawn_blocking(move || -> std::result::Result<Vec<Value>, (StatusCode, String)> {
+        let files_store = crate::files_api::FilesStore::new(store_bg, state_dir_bg);
+        let mut out = Vec::with_capacity(total_count);
+        for (idx, (path, filename, content_type, title, text)) in normalized.into_iter().enumerate() {
+            let extra_fields = BTreeMap::from([
+                ("publication_id".into(), json!(pub_id_bg)),
+                ("publication_digest".into(), json!(digest_bg)),
+                ("publication_index".into(), json!(idx)),
+                ("publication_count".into(), json!(total_count)),
+            ]);
+            let (meta, committed) = files_store.register_artifact_for_run(
+                &sid_bg,
+                Some(run_id_bg.clone()),
+                &path,
+                filename.as_deref(),
+                content_type.as_deref(),
+                title,
+                text,
+                extra_fields,
+            )?;
+            out.push(json!({
+                "artifact_id": meta.id,
+                "file_id": meta.id,
+                "event_id": committed.id,
+                "event_seq": committed.seq,
+                "run_id": run_id_bg,
+                "filename": meta.name,
+                "content_type": meta.mime_type,
+                "path": path.to_string_lossy(),
+                "size": meta.size,
+                "sha256": meta.sha256,
+            }));
+        }
+        Ok(out)
+    }).await {
+        Ok(Ok(r)) => r,
+        Ok(Err((code, detail))) => return ApiError::detail(code, detail).into_response(),
+        Err(e) => return ApiError::detail(StatusCode::INTERNAL_SERVER_ERROR, format!("artifact publication task failed: {e}")).into_response(),
+    };
     st.registry.publications.lock().insert((session_id.clone(), pub_id.clone()), PublishedReceipt { publication_digest: digest, run_id: cap.run_id.clone(), receipts: receipts.clone() });
     (StatusCode::OK, Json(json!({ "ok": true, "chat_id": session_id, "publication_id": pub_id, "run_id": cap.run_id, "receipts": receipts }))).into_response()
 }
@@ -680,20 +728,24 @@ mod tests {
             .send().await.unwrap();
         assert_eq!(r_proxy.status(), StatusCode::FORBIDDEN);
 
-        // Valid loopback capability -> 200
+        // Valid loopback capability -> 200 and emits downloadable `artifact_created` event
         let r1 = client.post(&url)
             .header(PROVIDER_CAPABILITY_HEADER, &minted.token)
-            .json(&json!({"publication_id": "pub_1", "files": [artifact.to_str().unwrap()]}))
+            .json(&json!({"publication_id": "pub_1", "files": [{"path": artifact.to_str().unwrap(), "title": "Report Title"}]}))
             .send().await.unwrap();
         assert_eq!(r1.status(), StatusCode::OK);
         let b1: Value = r1.json().await.unwrap();
         assert_eq!(b1["ok"], true);
         assert_eq!(b1["receipts"].as_array().unwrap().len(), 1);
+        assert!(b1["receipts"][0]["artifact_id"].as_str().unwrap().starts_with("art_"));
+        let created_evs = store.load_session_events_by_types(&sess.id, &["artifact_created"]).unwrap();
+        assert_eq!(created_evs.len(), 1);
+        assert_eq!(created_evs[0].extra["artifact"]["title"], "Report Title");
 
         // Idempotent retry returns identical receipt
         let r2 = client.post(&url)
             .header(PROVIDER_CAPABILITY_HEADER, &minted.token)
-            .json(&json!({"publication_id": "pub_1", "files": [artifact.to_str().unwrap()]}))
+            .json(&json!({"publication_id": "pub_1", "files": [{"path": artifact.to_str().unwrap(), "title": "Report Title"}]}))
             .send().await.unwrap();
         assert_eq!(r2.status(), StatusCode::OK);
         let b2: Value = r2.json().await.unwrap();

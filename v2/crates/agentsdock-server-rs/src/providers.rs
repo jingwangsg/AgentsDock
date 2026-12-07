@@ -1314,6 +1314,7 @@ async fn run_codex_app_server_turn(
     run_id: &str,
     prompt: &str,
     cwd: &Path,
+    agent_cli_env: &BTreeMap<String, String>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let codex_bin = resolve_provider_binary(Backend::Codex)
@@ -1333,8 +1334,15 @@ async fn run_codex_app_server_turn(
         "default" | "accept_edits" => Some("workspace-write".to_string()),
         _ => Some("danger-full-access".to_string()),
     };
+    let mcp_cfg = (!agent_cli_env.is_empty()).then(|| {
+        serde_json::Value::Object(crate::provider_mcp::codex_provider_mcp_config(&store.http_origin()))
+    });
     let thread_id = if let Some(existing_tid) = existing_resume_id(sess) {
-        match manager.resume_thread(&existing_tid, serde_json::json!({})).await {
+        let resume_overrides = match &mcp_cfg {
+            Some(cfg) => serde_json::json!({ "config": cfg }),
+            None => serde_json::json!({}),
+        };
+        match manager.resume_thread(&existing_tid, resume_overrides).await {
             Ok(tid) => tid,
             Err(_) => {
                 manager
@@ -1348,7 +1356,7 @@ async fn run_codex_app_server_turn(
                         codex_permission_profile: None,
                         codex_approvals_reviewer: None,
                         developer_instructions: sess.system_prompt.clone(),
-                        config: None,
+                        config: mcp_cfg.clone(),
                     })
                     .await?
             }
@@ -1365,19 +1373,35 @@ async fn run_codex_app_server_turn(
                 codex_permission_profile: None,
                 codex_approvals_reviewer: None,
                 developer_instructions: sess.system_prompt.clone(),
-                config: None,
+                config: mcp_cfg,
             })
             .await?
     };
     manager.bind_thread_session(&thread_id, &sess.id);
     let _ = store.record_provider_session_id(&sess.id, Backend::Codex, &thread_id);
 
+    let (turn_overrides, _codex_mcp_guard) = if !agent_cli_env.is_empty() {
+        let (proof, guard) =
+            crate::provider_mcp::register_codex_mcp_run(&sess.id, &thread_id, run_id, agent_cli_env);
+        (
+            serde_json::json!({
+                "responsesapiClientMetadata": {
+                    "agentsdock_run_id": run_id,
+                    "agentsdock_run_proof": proof,
+                }
+            }),
+            Some(guard),
+        )
+    } else {
+        (serde_json::json!({}), None)
+    };
+
     let mut notif_rx = manager.subscribe_notifications();
     let handle = manager
         .start_turn(
             &thread_id,
             vec![serde_json::json!({ "type": "text", "text": prompt })],
-            serde_json::json!({}),
+            turn_overrides,
         )
         .await?;
 
@@ -1633,19 +1657,51 @@ fn spawn_provider_turn_inner(
                     cdir.to_string_lossy().to_string(),
                 );
             }
-            let runtime_context = if gemini_env.contains_key("AGENTSDOCK_HELPER_BIN") {
-                Some(
-                    "You are operating inside AgentsDock (chat_id=".to_string()
-                        + &session_id
-                        + "). Authorized AgentsDock actions are available through \"$AGENTSDOCK_HELPER_BIN\" helper:\n"
-                        + "- Cross-chat DMs/handoffs: when the user @-mentions another chat (listed under [AgentsDock chat reference routes] with its route_id) or asks to message another agent, run:\n"
-                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats list` (list authorized routes)\n"
-                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats send --route <route_id> --message \"...\"` (send a DM/instruction to that chat)\n"
-                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats ask --route <route_id> --message \"...\"` (send a question expecting a reply)\n"
-                        + "  - `\"$AGENTSDOCK_HELPER_BIN\" helper chats inbox` (read unread peer mail in this chat's inbox)\n"
-                        + "- Always match each @Title to its exact `route_id` in `[AgentsDock chat reference routes]`.\n"
-                        + "- Publish user-facing files/images via `\"$AGENTSDOCK_HELPER_BIN\" helper publish <abs_path>`."
+            let mut mcp_servers = Vec::new();
+            let mut extra_secrets = Vec::new();
+            let _provider_mcp_broker = if gemini_env.contains_key("AGENTSDOCK_PROVIDER_AUTHORITY_FILE") {
+                match crate::provider_mcp::ProviderToolBroker::start(
+                    store.clone(),
+                    session_id.clone(),
+                    run_id.clone(),
+                    gemini_env.clone(),
                 )
+                .await
+                {
+                    Ok(broker) => {
+                        mcp_servers.push(crate::provider_mcp::build_native_provider_mcp_server(
+                            broker.port(),
+                            broker.secret(),
+                        ));
+                        extra_secrets.push(broker.secret().to_string());
+                        Some(broker)
+                    }
+                    Err(e) => {
+                        tracing::warn!(%session_id, %run_id, error = %e, "Could not start Gemini ProviderToolBroker");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let runtime_context = if !mcp_servers.is_empty() || gemini_env.contains_key("AGENTSDOCK_HELPER_BIN") {
+                let mut ctx = format!(
+                    "You are operating inside AgentsDock (chat_id={session_id}).\n"
+                );
+                if !mcp_servers.is_empty() {
+                    ctx.push_str(&format!(
+                        "- Use the run-bound MCP server {} and its `run` tool (`helper`: `chats`|`jobs`|`publish`|`emergency`|`mail`|`team`, `arguments`: string[], optional `stdin`) for authorized AgentsDock actions.\n",
+                        crate::provider_mcp::PROVIDER_MCP_SERVER_NAME
+                    ));
+                }
+                if gemini_env.contains_key("AGENTSDOCK_HELPER_BIN") {
+                    ctx.push_str(
+                        "- Authorized CLI fallback via `\"$AGENTSDOCK_HELPER_BIN\" helper`:\n\
+                         - Cross-chat DMs/handoffs: match each @Title to its exact `route_id` in `[AgentsDock chat reference routes]` and run `chats list|send|ask|inbox`.\n\
+                         - Publish user-facing files/images via `helper=publish` (`arguments: [\"--entry-json\", '{\"path\":\"/abs/path\",\"title\":\"...\"}']` or `[\"/abs/path\"]`) or `\"$AGENTSDOCK_HELPER_BIN\" helper publish <abs_path>`."
+                    );
+                }
+                Some(ctx)
             } else {
                 None
             };
@@ -1656,6 +1712,8 @@ fn spawn_provider_turn_inner(
                 prompt,
                 cancel_rx,
                 Some(crate::gemini_acp::GeminiRunOverrides {
+                    mcp_servers,
+                    extra_secrets,
                     extra_env: gemini_env,
                     runtime_context,
                     state_dir: Some(store.state_dir().to_path_buf()),
@@ -1717,7 +1775,7 @@ fn spawn_provider_turn_inner(
         }
 
         if backend == Backend::Codex && program_override.is_none() && codex_app_server_enabled() {
-            match run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &mut cancel_rx).await {
+            match run_codex_app_server_turn(&store, &sess, &run_id, &prompt, &effective_cwd, &agent_cli_env, &mut cancel_rx).await {
                 Ok(()) => {
                     if let Some(base) = git_baseline {
                         let st_d = store.clone();

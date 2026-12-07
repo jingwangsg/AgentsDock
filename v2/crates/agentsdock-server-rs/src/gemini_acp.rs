@@ -1813,8 +1813,8 @@ pub fn build_run_bound_mcp_server(port: u16, secret: &str, script_path: &Path) -
         "command": "python3",
         "args": [script_path.to_string_lossy().to_string(), "--mcp"],
         "env": [
-            { "name": "AGENTSDOCK_CURSOR_MCP_PORT", "value": port.to_string() },
-            { "name": "AGENTSDOCK_CURSOR_MCP_SECRET", "value": secret },
+            { "name": "AGENTSDOCK_CURSOR_TOOL_PORT", "value": port.to_string() },
+            { "name": "AGENTSDOCK_CURSOR_TOOL_SECRET", "value": secret },
         ],
     })
 }
@@ -2105,6 +2105,8 @@ pub async fn run_gemini_acp_turn(
         (Some(h), Some(rid)) => gemini_history::prompt_count(h, rid).unwrap_or(0),
         _ => 0,
     };
+    let mut steered_total: usize = 0;
+    let mut last_committed_steer: Option<String> = None;
 
     let context_parts: Vec<&str> = [
         sess.system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()),
@@ -2360,7 +2362,7 @@ pub async fn run_gemini_acp_turn(
                 store: &Arc<ServerStore>,
                 session_id: &str,
                 stopped: &mut bool,
-                mut steer_rx: Option<&mut mpsc::Receiver<GeminiSteerRequest>>,
+                mut steer_rx: Option<(&mut mpsc::Receiver<GeminiSteerRequest>, &mut Vec<String>)>,
                 run_id: &str,
                 per_attempt_timeout_secs: u64,
             ) -> Result<serde_json::Value, String> {
@@ -2393,8 +2395,12 @@ pub async fn run_gemini_acp_turn(
                 let commit_steer = |pending: PendingSteer,
                                     active_req_id: &mut u64,
                                     step_deadline: &mut Option<tokio::time::Instant>,
-                                    projector: &mut AcpTurnProjector| {
+                                    projector: &mut AcpTurnProjector,
+                                    committed_prompts: Option<&mut Vec<String>>| {
                     *active_req_id = pending.steer_req_id;
+                    if let Some(list) = committed_prompts {
+                        list.push(pending.req.input.prompt.clone());
+                    }
                     if per_attempt_timeout_secs > 0 {
                         *step_deadline = Some(
                             tokio::time::Instant::now()
@@ -2484,15 +2490,15 @@ pub async fn run_gemini_acp_turn(
                             // Verified with agy acp 1.5.24: if the CLI does not reject the new
                             // session/prompt within 1s, the mid-turn steer is accepted.
                             if let Some(pending) = pending_steer.take() {
-                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector);
+                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector, steer_rx.as_mut().map(|(_, v)| &mut **v));
                             }
                         }
                         steer_opt = async {
                             if pending_steer.is_some() {
                                 std::future::pending().await
                             } else {
-                                match steer_rx.as_deref_mut() {
-                                    Some(rx) => rx.recv().await,
+                                match steer_rx.as_mut() {
+                                    Some((rx, _)) => rx.recv().await,
                                     None => std::future::pending().await,
                                 }
                             }
@@ -2569,7 +2575,7 @@ pub async fn run_gemini_acp_turn(
                                                     let _ = pending.req.reply.send(Err(msg.to_string()));
                                                     continue;
                                                 }
-                                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector);
+                                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector, steer_rx.as_mut().map(|(_, v)| &mut **v));
                                                 let mut res = val.get("result").cloned().unwrap_or_else(|| serde_json::json!({}));
                                                 if res.get("usage").is_none() {
                                                     if let Some(u) = superseded_usage.take() {
@@ -2586,7 +2592,7 @@ pub async fn run_gemini_acp_turn(
                                                 if let Some(u) = val.pointer("/result/usage").filter(|v| v.is_object()) {
                                                     superseded_usage = Some(u.clone());
                                                 }
-                                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector);
+                                                commit_steer(pending, &mut active_req_id, &mut step_deadline, projector, steer_rx.as_mut().map(|(_, v)| &mut **v));
                                                 continue;
                                             }
                                             pending_steer = Some(pending);
@@ -2870,6 +2876,7 @@ pub async fn run_gemini_acp_turn(
 
                 // 5. session/prompt with per-attempt timeout & live mid-turn steering
                 let (steer_tx, mut steer_rx) = mpsc::channel::<GeminiSteerRequest>(1);
+                let mut attempt_steers: Vec<String> = Vec::new();
                 active_steer_queues()
                     .lock()
                     .insert(session_id.clone(), (run_id.clone(), steer_tx));
@@ -2890,7 +2897,7 @@ pub async fn run_gemini_acp_turn(
                     &store,
                     &session_id,
                     &mut stopped,
-                    Some(&mut steer_rx),
+                    Some((&mut steer_rx, &mut attempt_steers)),
                     &run_id,
                     timeout_secs,
                 )
@@ -2900,6 +2907,10 @@ pub async fn run_gemini_acp_turn(
                     queues.remove(&session_id);
                 }
                 drop(queues);
+                if let Some(last_steer) = attempt_steers.last() {
+                    steered_total = steered_total.saturating_add(attempt_steers.len());
+                    last_committed_steer = Some(last_steer.clone());
+                }
                 prompt_res
             }
             .await;
@@ -3038,19 +3049,27 @@ pub async fn run_gemini_acp_turn(
                         .and_then(|h| conversation_db_path(h, nid))
                         .map(|p| p.is_file())
                         .unwrap_or(false);
+                    let expected_prompts = prompts_before_turn.saturating_add(1).saturating_add(steered_total);
+                    let current_prompts = home
+                        .as_deref()
+                        .and_then(|h| gemini_history::prompt_count(h, nid).ok())
+                        .unwrap_or(0);
                     let prompt_saved = if db_exists {
-                        projector.attempt_tool_finished
-                            || !attempt_clean.is_empty()
-                            || home
-                                .as_deref()
-                                .and_then(|h| gemini_history::prompt_count(h, nid).ok())
-                                .map(|cnt| cnt > prompts_before_turn)
-                                .unwrap_or(false)
+                        if steered_total > 0 {
+                            current_prompts >= expected_prompts
+                        } else {
+                            projector.attempt_tool_finished
+                                || !attempt_clean.is_empty()
+                                || current_prompts > prompts_before_turn
+                        }
                     } else {
                         isolate_override == Some(false)
                     };
                     if prompt_saved {
                         attempt_prompt = retry_prompt.clone();
+                    } else if let Some(ref steered_text) = last_committed_steer {
+                        // Retry the steered prompt directly if the CLI failed before persisting it.
+                        attempt_prompt = steered_text.clone();
                     }
                 }
                 continue;
@@ -3195,6 +3214,30 @@ pub async fn run_gemini_side_chat(
                     .into(),
             )
         })?;
+    // If the main chat is currently active in its isolated app-data directory, sync any newer
+    // live conversation snapshot back so Side Chat sees live turns (including turn 1).
+    if let Ok(safe_sid) = sanitize_path_segment(&session.id) {
+        let iso_app = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join(".agentsdock-sessions")
+            .join(safe_sid);
+        let iso_db = iso_app.join("conversations").join(format!("{parent_id}.db"));
+        if iso_db.is_file() {
+            let shared_db = gemini_history::conversation_path(&home, &parent_id).ok();
+            let iso_newer = match shared_db.as_ref().and_then(|p| std::fs::metadata(p).ok()) {
+                None => true,
+                Some(sm) => std::fs::metadata(&iso_db)
+                    .ok()
+                    .and_then(|im| im.modified().ok().zip(sm.modified().ok()))
+                    .map(|(it, st)| it > st)
+                    .unwrap_or(false),
+            };
+            if iso_newer {
+                sync_conversation_back(&home, &iso_app, &parent_id);
+            }
+        }
+    }
     let conv_exists = gemini_history::conversation_path(&home, &parent_id)
         .map(|p| p.is_file())
         .unwrap_or(false);

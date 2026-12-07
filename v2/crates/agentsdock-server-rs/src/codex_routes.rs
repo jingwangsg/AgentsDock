@@ -625,7 +625,21 @@ fn mcp_err(id: serde_json::Value, code: i64, msg: &str) -> Response {
 }
 
 async fn post_provider_tools_mcp(State(st): State<CodexRouteState>, headers: HeaderMap, Json(msg): Json<serde_json::Value>) -> Response {
-    if let Err(r) = check_session_auth(&st.store, &headers) { return r; }
+    let mcp_header_ok = headers
+        .get(crate::provider_mcp::CODEX_PROVIDER_MCP_HEADER_NAME)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|tok| {
+            crate::auth_middleware::constant_time_eq_str(
+                tok,
+                crate::provider_mcp::codex_provider_mcp_header_secret(),
+            )
+        });
+    if !mcp_header_ok {
+        if let Err(r) = check_session_auth(&st.store, &headers) {
+            return r;
+        }
+    }
     let Some(obj) = msg.as_object() else { return mcp_err(serde_json::Value::Null, -32600, "Invalid Request"); };
     if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") { return mcp_err(serde_json::Value::Null, -32600, "Invalid Request"); }
     let req_id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
@@ -641,7 +655,7 @@ async fn post_provider_tools_mcp(State(st): State<CodexRouteState>, headers: Hea
         "ping" => (StatusCode::OK, Json(serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }))).into_response(),
         "tools/list" => (StatusCode::OK, Json(serde_json::json!({
             "jsonrpc": "2.0", "id": req_id,
-            "result": { "tools": [{ "name": "run", "description": "Run one capability-scoped AgentsDock helper for the exact live turn.", "inputSchema": { "type": "object", "required": ["helper", "arguments"], "properties": { "helper": { "type": "string", "enum": ["chats", "emergency", "jobs", "mail", "publish", "team"] }, "arguments": { "type": "array", "items": { "type": "string" } }, "stdin": { "type": "string" } } } }] }
+            "result": { "tools": [crate::provider_mcp::provider_tool_definition()] }
         }))).into_response(),
         "tools/call" => {
             if params.get("name").and_then(|v| v.as_str()) != Some("run") || !params.get("arguments").map(|v| v.is_object()).unwrap_or(false) { return mcp_err(req_id, -32602, "Invalid params"); }
@@ -656,8 +670,20 @@ async fn post_provider_tools_mcp(State(st): State<CodexRouteState>, headers: Hea
             if tid.is_empty() || turn_id.is_empty() || call_id.is_empty() || run_id.is_empty() || proof.len() != 64 || !proof.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return mcp_err(req_id, -32602, "Incomplete turn metadata");
             }
-            let helper = params.pointer("/arguments/helper").and_then(|v| v.as_str()).unwrap_or("");
-            (StatusCode::OK, Json(serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "result": { "content": [{ "type": "text", "text": serde_json::json!({ "ok": true, "helper": helper, "call_id": call_id, "run_id": run_id }).to_string() }], "isError": false } }))).into_response()
+            let args = params.get("arguments").unwrap_or(&serde_json::Value::Null);
+            let (text, is_error) = match crate::provider_mcp::execute_codex_mcp_call(
+                &st.store, tid, run_id, proof, call_id, args,
+            )
+            .await
+            {
+                Ok((t, err)) => (t, err),
+                Err(msg) => (msg.to_string(), true),
+            };
+            (StatusCode::OK, Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "content": [{ "type": "text", "text": text }], "isError": is_error }
+            }))).into_response()
         }
         _ => mcp_err(req_id, -32601, "Method not found"),
     }
@@ -756,7 +782,64 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "AgentsDock");
         let sub_rej: serde_json::Value = cli.post(format!("{base}/api/agent/provider-tools/mcp")).header("x-agentsdock-token", "adm").json(&serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "run", "arguments": { "helper": "chats", "arguments": ["list"] }, "_meta": { "callId": "c1", "x-codex-turn-metadata": { "parent_thread_id": "p1", "thread_id": "t1", "turn_id": "u1" } } } })).send().await.unwrap().json().await.unwrap();
         assert_eq!(sub_rej["error"]["code"], -32602);
-        let ok_call: serde_json::Value = cli.post(format!("{base}/api/agent/provider-tools/mcp")).header("x-agentsdock-token", "adm").json(&serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "run", "arguments": { "helper": "chats", "arguments": ["list"] }, "_meta": { "callId": "c2", "x-codex-turn-metadata": { "thread_id": "t1", "turn_id": "u1", "responsesapi_client_metadata": { "agentsdock_run_id": "run_1", "agentsdock_run_proof": "a".repeat(64) } } } } })).send().await.unwrap().json().await.unwrap();
-        assert_eq!(ok_call["result"]["isError"], false);
+        // Unregistered/expired proof MUST fail closed with isError: true.
+        let unreg: serde_json::Value = cli.post(format!("{base}/api/agent/provider-tools/mcp")).header(crate::provider_mcp::CODEX_PROVIDER_MCP_HEADER_NAME, crate::provider_mcp::codex_provider_mcp_header_secret()).json(&serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "run", "arguments": { "helper": "chats", "arguments": ["list"] }, "_meta": { "callId": "c2", "x-codex-turn-metadata": { "thread_id": "t1", "turn_id": "u1", "responsesapi_client_metadata": { "agentsdock_run_id": "run_1", "agentsdock_run_proof": "a".repeat(64) } } } } })).send().await.unwrap().json().await.unwrap();
+        assert_eq!(unreg["result"]["isError"], true);
+        assert_eq!(unreg["result"]["content"][0]["text"], crate::provider_mcp::PROVIDER_TOOL_UNAVAILABLE_MSG);
+    }
+
+    #[tokio::test]
+    async fn codex_provider_mcp_executes_real_publish_for_live_registered_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ServerStore::open(dir.path().join("c2.sqlite3").to_str().unwrap(), "test".into(), "adm".into()).unwrap());
+        let sess = store.create_session(Some("s_cx_mcp".into()), "Codex MCP".into(), Backend::Codex, None, Some(dir.path().to_string_lossy().to_string()), None, None).unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        store.register_active_run(&sess.id, "run_cx_1", tx);
+
+        let reg = crate::agent_authority::registry_for_store(&store);
+        let app = Router::new()
+            .merge(router_with_config(store.clone(), dir.path().to_path_buf(), None))
+            .merge(crate::agent_authority::router_with_registry(store.clone(), reg.clone()))
+            .merge(crate::files_api::router_with_state_dir(store.clone(), dir.path().to_path_buf()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move { let _ = axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await; });
+
+        let origin = format!("http://{addr}");
+        let mut mreq = crate::agent_authority::MintCapabilityRequest::new(&sess.id, "run_cx_1", [crate::agent_authority::AgentScope::Publish]);
+        mreq.server_origin = Some(origin.clone());
+        let (minted, _lease) = reg.mint_leased(mreq).unwrap();
+        let cli_env = crate::agent_authority::build_agent_cli_env(&sess.id, &origin, &minted.authority_file, dir.path(), &[crate::agent_authority::AgentScope::Publish]);
+        let (proof, guard) = crate::provider_mcp::register_codex_mcp_run(&sess.id, "thr_live", "run_cx_1", &cli_env);
+
+        let artifact = dir.path().join("out.txt");
+        std::fs::write(&artifact, b"CODEX_MCP_DATA").unwrap();
+        let entry = serde_json::json!({ "path": artifact.to_string_lossy(), "title": "Codex Out" }).to_string();
+
+        let cli = reqwest::Client::new();
+        let resp: serde_json::Value = cli.post(format!("{origin}/api/agent/provider-tools/mcp"))
+            .header(crate::provider_mcp::CODEX_PROVIDER_MCP_HEADER_NAME, crate::provider_mcp::codex_provider_mcp_header_secret())
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "run",
+                    "arguments": { "helper": "publish", "arguments": ["--entry-json", entry] },
+                    "_meta": { "callId": "call_pub_1", "x-codex-turn-metadata": { "thread_id": "thr_live", "turn_id": "u1", "responsesapi_client_metadata": { "agentsdock_run_id": "run_cx_1", "agentsdock_run_proof": proof } } }
+                }
+            }))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let receipt: serde_json::Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["ok"], true);
+        let art_id = receipt["receipts"][0]["artifact_id"].as_str().unwrap();
+
+        let dl = cli.get(format!("{origin}/api/sessions/{}/files/{art_id}", sess.id))
+            .header("X-AgentsDock-Token", "adm").send().await.unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        assert_eq!(dl.bytes().await.unwrap().as_ref(), b"CODEX_MCP_DATA");
+
+        drop(guard);
+        store.finish_active_run(&sess.id, "run_cx_1");
+        srv.abort();
     }
 }

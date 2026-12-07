@@ -17,6 +17,10 @@ fn main() -> Result<()> {
         let code = agentsdock_server_rs::helper_cli::run_helper_cli(&raw_args[2..]);
         std::process::exit(code);
     }
+    if raw_args.get(1).map(String::as_str) == Some("provider-mcp") {
+        let code = agentsdock_server_rs::provider_mcp::run_provider_mcp_stdio();
+        std::process::exit(code);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

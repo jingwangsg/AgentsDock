@@ -1124,48 +1124,129 @@ fn handle_publish(
 ) -> std::result::Result<Value, CliErr> {
     if args.is_empty() {
         return Err(CliErr::usage(
-            "publish requires 'file PATH' or 'artifact PATH'",
+            "publish requires at least one file PATH, --entry-json, or --manifest",
         ));
     }
     let (endpoint_suffix, rest) = match args[0].as_str() {
         "file" => ("publish", &args[1..]),
         "artifact" => ("artifacts", &args[1..]),
-        _ => ("publish", args),
+        _ => ("artifacts", args),
     };
-    let p = parse_args(rest, &[])?;
-    if p.positionals.is_empty() {
-        return Err(CliErr::usage("publish requires at least one file PATH"));
+    let mut positionals: Vec<String> = Vec::new();
+    let mut entry_jsons: Vec<String> = Vec::new();
+    let mut manifest_path: Option<String> = None;
+    let mut chat_id_flag: Option<String> = None;
+    let mut pub_id_flag: Option<String> = None;
+    let mut title_flag: Option<String> = None;
+    let mut text_flag: Option<String> = None;
+    let mut i = 0;
+    let mut after_dd = false;
+    while i < rest.len() {
+        let cur = &rest[i];
+        if !after_dd && cur == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && cur.starts_with("--") {
+            let trimmed = &cur[2..];
+            let (key, val) = if let Some((k, v)) = trimmed.split_once('=') {
+                i += 1;
+                (k, v.to_string())
+            } else {
+                if i + 1 >= rest.len() {
+                    return Err(CliErr::usage(format!("option --{trimmed} requires a value")));
+                }
+                let v = rest[i + 1].clone();
+                i += 2;
+                (trimmed, v)
+            };
+            match key {
+                "entry-json" => entry_jsons.push(val),
+                "manifest" => manifest_path = Some(val),
+                "chat-id" => chat_id_flag = Some(val),
+                "publication-id" => pub_id_flag = Some(val),
+                "title" => title_flag = Some(val),
+                "text" => text_flag = Some(val),
+                other => return Err(CliErr::usage(format!("unknown publish option --{other}"))),
+            }
+            continue;
+        }
+        positionals.push(cur.clone());
+        i += 1;
     }
-    let title = p.flags.get("title");
-    let text = p.flags.get("text");
-    let mut files = Vec::with_capacity(p.positionals.len());
-    for raw_path in &p.positionals {
-        let path = Path::new(raw_path);
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
+
+    if let Some(ref requested_chat) = chat_id_flag {
+        let trimmed = requested_chat.trim();
+        if !trimmed.is_empty() && trimmed != ctx.session_id {
+            return Err(CliErr::usage("--chat-id does not match the authority file"));
+        }
+    }
+
+    let resolve_abs = |raw: &str| -> std::result::Result<String, CliErr> {
+        let p = Path::new(raw);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
         } else {
             std::env::current_dir()
                 .map_err(|e| CliErr::runtime(format!("resolve cwd: {e}")))?
-                .join(path)
+                .join(p)
         };
-        if title.is_some() || text.is_some() {
+        Ok(abs.to_string_lossy().into_owned())
+    };
+
+    let mut files: Vec<Value> = Vec::new();
+    for raw_path in &positionals {
+        let abs = resolve_abs(raw_path)?;
+        if title_flag.is_some() || text_flag.is_some() {
             let mut entry = Map::new();
-            entry.insert("path".into(), json!(abs.to_string_lossy()));
-            if let Some(t) = title {
+            entry.insert("path".into(), json!(abs));
+            if let Some(ref t) = title_flag {
                 entry.insert("title".into(), json!(t));
             }
-            if let Some(msg) = text {
+            if let Some(ref msg) = text_flag {
                 entry.insert("text".into(), json!(msg));
             }
             files.push(Value::Object(entry));
         } else {
-            files.push(json!(abs.to_string_lossy()));
+            files.push(json!(abs));
         }
     }
-    let pub_id = p
-        .flags
-        .get("publication-id")
-        .cloned()
+    for raw_entry in &entry_jsons {
+        let parsed: Value = serde_json::from_str(raw_entry)
+            .map_err(|e| CliErr::usage(format!("invalid --entry-json: {e}")))?;
+        let mut obj = parsed
+            .as_object()
+            .cloned()
+            .ok_or_else(|| CliErr::usage("--entry-json must decode to an object"))?;
+        if let Some(p) = obj.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let abs = resolve_abs(p)?;
+            obj.insert("path".into(), json!(abs));
+        } else {
+            return Err(CliErr::usage("--entry-json requires a non-empty string 'path'"));
+        }
+        files.push(Value::Object(obj));
+    }
+    if let Some(ref mpath) = manifest_path {
+        let raw = fs::read_to_string(mpath)
+            .map_err(|e| CliErr::usage(format!("could not read manifest '{mpath}': {e}")))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|e| CliErr::usage(format!("invalid manifest '{mpath}': {e}")))?;
+        let arr = parsed
+            .as_object()
+            .and_then(|o| o.get("files"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| CliErr::usage("manifest must be a JSON object with a files array"))?;
+        for item in arr {
+            files.push(item.clone());
+        }
+    }
+    if files.is_empty() {
+        return Err(CliErr::usage("provide at least one absolute file path"));
+    }
+
+    let pub_id = pub_id_flag
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("pub_{}", Uuid::new_v4().simple()));
     let sid = pct_encode(&ctx.session_id);
     let path = format!("/api/agent/sessions/{sid}/{endpoint_suffix}");
