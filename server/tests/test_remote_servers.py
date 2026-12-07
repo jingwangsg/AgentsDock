@@ -1100,6 +1100,52 @@ time.sleep(30)
             rmtree.assert_called_once_with(str(created2), ignore_errors=True)
             shutil.rmtree(created2, ignore_errors=True)
 
+    def test_rust_bootstrap_stage_suppresses_and_restores_jobs_and_queues(self) -> None:
+        import remote_rust_bootstrap as rrb
+
+        legacy = self.tmp_path / "legacy"
+        (legacy / "queues").mkdir(parents=True)
+        (legacy / "queues" / "sess_a.json").write_text('[{"id":"q1"}]')
+        (legacy / "jobs_state.json").write_text('{"jobs":[{"id":"j1"}]}')
+        state = self.tmp_path / "rust-state"
+        observed: dict[str, object] = {}
+
+        class FakeProc:
+            def __init__(self, _argv, cwd, env, stdout, stderr):
+                observed["canary_env"] = env.get("AGENTSDOCK_CANARY_MODE")
+                observed["jobs_during"] = json.loads((state / "jobs_state.json").read_text())
+                observed["queues_during"] = (state / "queues").exists()
+                stdout.write(b"ready | http=127.0.0.1:45678 |\n")
+                stdout.flush()
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_request(_port, _token, resource="health"):
+            if resource == "health":
+                return {"ok": True, "auth_required": True, "server_version": "2.0.0-beta.1", "server_identity": "abc"}
+            return {"sessions": [{"id": "sess_a"}]}
+
+        with (
+            mock.patch.object(rrb.subprocess, "Popen", FakeProc),
+            mock.patch.object(rrb, "request", fake_request),
+        ):
+            health, ids = rrb.stage("/bin/false", legacy, state, "tok", False)
+
+        self.assertEqual(health["server_version"], "2.0.0-beta.1")
+        self.assertEqual(ids, {"sess_a"})
+        self.assertEqual(observed["canary_env"], "1")
+        self.assertEqual(observed["jobs_during"], {"jobs": []})
+        self.assertFalse(observed["queues_during"])
+        self.assertEqual(json.loads((state / "jobs_state.json").read_text()), {"jobs": [{"id": "j1"}]})
+        self.assertEqual((state / "queues" / "sess_a.json").read_text(), '[{"id":"q1"}]')
+
     def test_a_password_installs_the_hubs_key_once_before_the_probe(self) -> None:
         calls = self.fake_host(existing_port=None)
         self.enterContext(mock.patch.object(rs, "hub_public_key", mock.AsyncMock(return_value="ssh-ed25519 AAAAtest hub")))

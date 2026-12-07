@@ -92,6 +92,13 @@ pub struct RunningServer {
     task_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
+fn canary_mode_from_env() -> bool {
+    std::env::var("AGENTSDOCK_CANARY_MODE")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
 impl RunningServer {
     pub async fn start(opts: ServerOptions) -> Result<Self> {
         Self::start_with_legacy_import(opts, None).await
@@ -100,6 +107,14 @@ impl RunningServer {
     pub async fn start_with_legacy_import(
         opts: ServerOptions,
         import_legacy_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::start_inner(opts, import_legacy_dir, canary_mode_from_env()).await
+    }
+
+    async fn start_inner(
+        opts: ServerOptions,
+        import_legacy_dir: Option<&Path>,
+        canary_mode: bool,
     ) -> Result<Self> {
         std::fs::create_dir_all(&opts.state_dir)?;
 
@@ -161,10 +176,12 @@ impl RunningServer {
         let http_addr = listener.local_addr()?;
         store.set_http_port(http_addr.port());
         let services = http_compat::ServerServices::new(store.clone(), emergency_hub.clone());
-        services
-            .jobs_store
-            .enable_live_execution(services.queue_coord.clone());
-        services.mailbox.enable_default_wake_launcher();
+        if !canary_mode {
+            services
+                .jobs_store
+                .enable_live_execution(services.queue_coord.clone());
+            services.mailbox.enable_default_wake_launcher();
+        }
         let app = http_compat::build_router_with_services(store.clone(), &services);
         let shared_router = app.clone();
 
@@ -215,94 +232,98 @@ impl RunningServer {
             .await;
         }));
 
-        // Reconcile persisted emergency alerts, group dispatches, queued turns, and in-flight
-        // secure-peer deliveries off the critical startup path using the shared `services` graph.
-        let em_store = store.clone();
-        let em_services = services.clone();
-        handles.push(tokio::spawn(async move {
-            let em_store_bg = em_store.clone();
-            let em_services_bg = em_services.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let active_emergencies = emergency_api::reconcile_emergency_alerts_on_startup(&em_store_bg);
-                em_store_bg.set_unacknowledged_emergency_counts(&active_emergencies);
-                if !active_emergencies.is_empty() {
-                    let total: usize = active_emergencies.values().map(Vec::len).sum();
-                    tracing::info!(
-                        "Reconciled {} active emergency alert(s) across {} session(s) on startup",
-                        total,
-                        active_emergencies.len()
-                    );
-                }
-                em_services_bg.emergency_hub.apply_reconciled(active_emergencies);
-                em_store_bg.set_group_chats_revision(em_services_bg.group_mgr.revision());
-                let recovered_groups = em_services_bg.group_mgr.recover_on_startup();
-                if recovered_groups > 0 {
-                    tracing::info!(
-                        "Recovered {} pending group chat dispatch(es) on startup",
-                        recovered_groups
-                    );
-                }
-                let recovered_deliveries = em_services_bg.secure_peer_mgr.recover_on_startup();
-                if recovered_deliveries > 0 {
-                    tracing::info!(
-                        "Recovered {} in-flight secure-peer delivery(s) on startup",
-                        recovered_deliveries
-                    );
-                }
-                let cleaned_side_copies = em_services_bg.side_chat.cleanup_leftover_copies();
-                if cleaned_side_copies > 0 {
-                    tracing::info!(
-                        "Cleaned up {} leftover side-chat provider copy(ies) on startup",
-                        cleaned_side_copies
-                    );
-                }
-            })
-            .await;
+        if canary_mode {
+            tracing::info!("Canary mode enabled (AGENTSDOCK_CANARY_MODE=1); background execution daemons disabled");
+        } else {
+            // Reconcile persisted emergency alerts, group dispatches, queued turns, and in-flight
+            // secure-peer deliveries off the critical startup path using the shared `services` graph.
+            let em_store = store.clone();
+            let em_services = services.clone();
+            handles.push(tokio::spawn(async move {
+                let em_store_bg = em_store.clone();
+                let em_services_bg = em_services.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let active_emergencies = emergency_api::reconcile_emergency_alerts_on_startup(&em_store_bg);
+                    em_store_bg.set_unacknowledged_emergency_counts(&active_emergencies);
+                    if !active_emergencies.is_empty() {
+                        let total: usize = active_emergencies.values().map(Vec::len).sum();
+                        tracing::info!(
+                            "Reconciled {} active emergency alert(s) across {} session(s) on startup",
+                            total,
+                            active_emergencies.len()
+                        );
+                    }
+                    em_services_bg.emergency_hub.apply_reconciled(active_emergencies);
+                    em_store_bg.set_group_chats_revision(em_services_bg.group_mgr.revision());
+                    let recovered_groups = em_services_bg.group_mgr.recover_on_startup();
+                    if recovered_groups > 0 {
+                        tracing::info!(
+                            "Recovered {} pending group chat dispatch(es) on startup",
+                            recovered_groups
+                        );
+                    }
+                    let recovered_deliveries = em_services_bg.secure_peer_mgr.recover_on_startup();
+                    if recovered_deliveries > 0 {
+                        tracing::info!(
+                            "Recovered {} in-flight secure-peer delivery(s) on startup",
+                            recovered_deliveries
+                        );
+                    }
+                    let cleaned_side_copies = em_services_bg.side_chat.cleanup_leftover_copies();
+                    if cleaned_side_copies > 0 {
+                        tracing::info!(
+                            "Cleaned up {} leftover side-chat provider copy(ies) on startup",
+                            cleaned_side_copies
+                        );
+                    }
+                })
+                .await;
 
-            let recovered_q = em_services.queue_coord.recover_queued_turns_on_startup().await;
-            if recovered_q > 0 {
-                tracing::info!("Recovered {} queued turn(s) on startup", recovered_q);
-            }
-        }));
+                let recovered_q = em_services.queue_coord.recover_queued_turns_on_startup().await;
+                if recovered_q > 0 {
+                    tracing::info!("Recovered {} queued turn(s) on startup", recovered_q);
+                }
+            }));
 
-        // Spawn all background daemons against the single shared `ServerServices` instances:
-        // 1. Host memory/health monitor
-        handles.push(host_monitor::spawn_host_monitor_loop(
-            opts.state_dir.clone(),
-            shutdown_watch_rx,
-        ));
-        // 2. Scheduled jobs daemon (shared `JobsStore` with HTTP router)
-        handles.push(jobs_daemon::spawn_jobs_daemon(
-            services.jobs_store.clone(),
-            shutdown_tx.subscribe(),
-        ));
-        // 3. Same-server peer DM coalesced wake dispatcher (EventBus + Notify driven)
-        handles.push(
-            services
-                .mailbox
-                .clone()
-                .spawn_wake_dispatcher(shutdown_tx.subscribe()),
-        );
-        // 4. Cross-server mail QUIC-first push relay supervisor
-        handles.push(cross_server_mail::RelaySupervisorHandle::spawn_task(
-            services.cross_server_mail.clone(),
-            Duration::from_secs(5),
-            shutdown_tx.subscribe(),
-        ));
-        // 5. Concurrent multi-agent group chat dispatch pump
-        handles.push(
-            services
-                .group_mgr
-                .clone()
-                .spawn_dispatch_pump(shutdown_tx.subscribe()),
-        );
-
-        let resumed_count = store.resume_interrupted_turns();
-        if resumed_count > 0 {
-            tracing::info!(
-                "Resumed {} interrupted interactive turn(s) in original native sessions",
-                resumed_count
+            // Spawn all background daemons against the single shared `ServerServices` instances:
+            // 1. Host memory/health monitor
+            handles.push(host_monitor::spawn_host_monitor_loop(
+                opts.state_dir.clone(),
+                shutdown_watch_rx,
+            ));
+            // 2. Scheduled jobs daemon (shared `JobsStore` with HTTP router)
+            handles.push(jobs_daemon::spawn_jobs_daemon(
+                services.jobs_store.clone(),
+                shutdown_tx.subscribe(),
+            ));
+            // 3. Same-server peer DM coalesced wake dispatcher (EventBus + Notify driven)
+            handles.push(
+                services
+                    .mailbox
+                    .clone()
+                    .spawn_wake_dispatcher(shutdown_tx.subscribe()),
             );
+            // 4. Cross-server mail QUIC-first push relay supervisor
+            handles.push(cross_server_mail::RelaySupervisorHandle::spawn_task(
+                services.cross_server_mail.clone(),
+                Duration::from_secs(5),
+                shutdown_tx.subscribe(),
+            ));
+            // 5. Concurrent multi-agent group chat dispatch pump
+            handles.push(
+                services
+                    .group_mgr
+                    .clone()
+                    .spawn_dispatch_pump(shutdown_tx.subscribe()),
+            );
+
+            let resumed_count = store.resume_interrupted_turns();
+            if resumed_count > 0 {
+                tracing::info!(
+                    "Resumed {} interrupted interactive turn(s) in original native sessions",
+                    resumed_count
+                );
+            }
         }
 
         Ok(Self {
@@ -717,5 +738,75 @@ mod tests {
 
         hub_a.shutdown_and_wait(Duration::from_secs(5)).await;
         hub_b.shutdown_and_wait(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn canary_mode_imports_overdue_job_without_executing_or_appending_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(state_dir.join("sessions/sess_canary")).unwrap();
+        std::fs::write(
+            state_dir.join("sessions.json"),
+            serde_json::json!({
+                "sess_canary": {
+                    "id": "sess_canary",
+                    "title": "Canary Session",
+                    "cwd": "/tmp",
+                    "backend": "codex",
+                    "created_at": "2026-12-07T00:00:00Z",
+                    "updated_at": "2026-12-07T00:00:00Z",
+                    "latest_event_seq": 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            state_dir.join("sessions/sess_canary/events.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({"seq": 1, "type": "user_message", "ts": "2026-12-07T00:00:00Z", "text": "hello"})
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            state_dir.join("jobs.json"),
+            serde_json::json!({
+                "jobs": [{
+                    "id": "job_overdue",
+                    "session_id": "sess_canary",
+                    "title": "Overdue Loop",
+                    "prompt": "must not run during canary",
+                    "enabled": true,
+                    "interval_seconds": 60,
+                    "context_mode": "chat",
+                    "loop": true,
+                    "next_run_at": 1.0
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let srv = RunningServer::start_inner(
+            ServerOptions {
+                bind_http: "127.0.0.1:0".parse().unwrap(),
+                bind_quic: "127.0.0.1:0".parse().unwrap(),
+                state_dir,
+                auth_token: "canary-tok".into(),
+                server_name: "Canary".into(),
+            },
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let jobs = srv.store.list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "job_overdue");
+        let events = srv.store.load_events_page("sess_canary", 0, None, 50).unwrap();
+        assert_eq!(events.len(), 1, "canary mode must not append job_started/turn_started events");
+        srv.shutdown_and_wait(Duration::from_secs(5)).await;
     }
 }

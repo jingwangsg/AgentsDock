@@ -305,12 +305,31 @@ def stage(binary, legacy, state, token, migrate):
         state.mkdir(mode=0o700)
     state.chmod(0o700)
     with safe_temp_dir(".canary-", state.parent) as tmp:
+        # load-bearing: AGENTSDOCK_CANARY_MODE=1 disables background daemons in new Rust builds;
+        # stashing queues/ and masking jobs_state.json prevents overdue jobs/queued turns from executing
+        # in staged pre-canary-mode 2.0.0-beta.1 binaries without altering SQLite jobs.json import.
+        stashed_queues = Path(tmp) / "stashed-queues"
+        stashed_jobs_state = Path(tmp) / "stashed-jobs_state.json"
+        queues_path = state / "queues"
+        jobs_state_path = state / "jobs_state.json"
+        if queues_path.exists():
+            queues_path.rename(stashed_queues)
+        if jobs_state_path.exists():
+            jobs_state_path.rename(stashed_jobs_state)
+        jobs_state_path.write_text('{"jobs":[]}', encoding="utf-8")
         output = Path(tmp) / "startup.log"
-        with output.open("wb") as log_file:
-            env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "AGENTSDOCK_AGENT_TOKEN": token, "AGENTSDOCK_STATE_DIR": str(state)}
-            proc = subprocess.Popen([binary, "--http", "127.0.0.1:0", "--quic", "127.0.0.1:0", "--state-dir", state],
-                                    cwd=tmp, env=env, stdout=log_file, stderr=subprocess.STDOUT)
+        proc = None
         try:
+            with output.open("wb") as log_file:
+                env = {
+                    "HOME": tmp,
+                    "PATH": "/usr/bin:/bin",
+                    "AGENTSDOCK_AGENT_TOKEN": token,
+                    "AGENTSDOCK_STATE_DIR": str(state),
+                    "AGENTSDOCK_CANARY_MODE": "1",
+                }
+                proc = subprocess.Popen([binary, "--http", "127.0.0.1:0", "--quic", "127.0.0.1:0", "--state-dir", state],
+                                        cwd=tmp, env=env, stdout=log_file, stderr=subprocess.STDOUT)
             for _ in range(600):
                 match = re.search(rb"http=127\.0\.0\.1:(\d+)", output.read_bytes())
                 if match:
@@ -327,12 +346,18 @@ def stage(binary, legacy, state, token, migrate):
             ids = check_import(state, port, token) if migrate else {s["id"] for s in request(port, token, "sessions")["sessions"]}
             return health, ids
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            jobs_state_path.unlink(missing_ok=True)
+            if stashed_jobs_state.exists():
+                stashed_jobs_state.rename(jobs_state_path)
+            if stashed_queues.exists():
+                stashed_queues.rename(queues_path)
 
 
 def install():
