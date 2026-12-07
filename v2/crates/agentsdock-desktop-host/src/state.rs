@@ -1326,11 +1326,15 @@ impl DesktopHostState {
             .and_then(|o| o.get("rows").and_then(|v| v.as_u64()))
             .unwrap_or(32);
         let path = format!(
-            "/api/sessions/{}/terminal/ws?cols={cols}&rows={rows}",
+            "/api/sessions/{}/terminal/ws?columns={cols}&rows={rows}",
             pct_encode(&session_id)
         );
         let ws_url = http_to_ws_url(&profile.server_url, &path, &profile.access_token);
         let mut req = ws_url.into_client_request()?;
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("agentsdock-terminal-v1"),
+        );
         if !profile.access_token.trim().is_empty() {
             req.headers_mut().insert(
                 "Authorization",
